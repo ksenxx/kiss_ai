@@ -34,7 +34,33 @@ That variable is the owner's.  A guest's run
 and nowhere else: it is neither exported nor counted, so one user's
 choice never reaches another user's run and no user waits for another.
 A channel's ``tools()`` asks :func:`active_workspace`, which answers
-from the thread for a guest and from the variable for the owner.
+with the binding described below where there is one (the run's staged
+tools hook, on whatever thread the run calls it), else from the thread
+for a guest and from the variable for the owner.
+
+The bundled connectors do not read the variable when they look for an
+account's files and vault entry: code of the daemon that is no channel
+tool (a tool of an ordinary run, the daemon's own use of a connector's
+credential) would read the account of whatever channel run holds it.
+They ask :func:`current_workspace`, the account of a **binding**: a
+block (:func:`use_workspace`), or the whole process of a channel CLI
+(:func:`use_workspace_in_process`).  The block's binding is a
+:class:`contextvars.ContextVar`: it follows the calling thread and
+every copy of its context, but a plain :class:`threading.Thread` starts
+without it, so a thread that must work on the account of the code that
+starts it is started through :func:`run_in_workspace`::
+
+    threading.Thread(target=run_in_workspace, args=(current_workspace(), poll)).start()
+
+The task runner binds the run's workspace where the run's SEA builds
+its tools, a channel agent keeps the account it was built for and binds
+it around each of its tools, and the status probe binds each account it
+looks at.  Outside every binding the account is ``"default"``.
+
+The variable is this process's alone: no process it starts is given it
+(:func:`kiss.core.processes.child_environ`).  A command of another
+task, a shell of the user or a helper that outlives the run would find
+a workspace that nothing of its own entered.
 
 The helpers live in the sorcar layer so the daemon and the dispatch
 tool can use them without importing
@@ -48,13 +74,16 @@ import logging
 import os
 import threading
 import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any
 
 from kiss.core import user_context
 from kiss.core.locked import locked_call
+from kiss.core.processes import WORKSPACE_ENV_VAR
 
 logger = logging.getLogger(__name__)
-
-WORKSPACE_ENV_VAR = "KISS_CHANNEL_WORKSPACE"
 
 WORKSPACE_WAIT_TIMEOUT_SECONDS = 900.0
 """Bound on a run's wait for a conflicting channel workspace to free up.
@@ -76,6 +105,76 @@ _WORKSPACE_COND = threading.Condition()
 _ACTIVE_WORKSPACES: dict[str, int] = {}
 _HELD = threading.local()
 
+_bound: ContextVar[str] = ContextVar("kiss_channel_workspace", default="")
+"""The account of the innermost :func:`use_workspace` block; ``""`` outside every block."""
+
+_process_workspace = ""
+"""The account of this process (:func:`use_workspace_in_process`); ``""`` when none was set."""
+
+
+@contextmanager
+def use_workspace(workspace: str) -> Iterator[None]:
+    """Run the block for the account *workspace* and give the previous binding back afterwards.
+
+    Blocks nest: inside a block for one account, a block for another
+    (``"default"`` included) works on that other account until it ends.
+
+    Args:
+        workspace: The account to work on; ``""`` binds nothing, so the
+            block keeps the account of the code around it.
+    """
+    if not workspace:
+        yield
+        return
+    token = _bound.set(workspace)
+    try:
+        yield
+    finally:
+        _bound.reset(token)
+
+
+def run_in_workspace[T](workspace: str, fn: Callable[..., T], *args: Any) -> T:
+    """Call ``fn(*args)`` for the account *workspace*; how a thread or a staged callable keeps it.
+
+    Args:
+        workspace: The account to work on: what :func:`current_workspace`
+            returned where the thread or the callable was created (``""``
+            binds nothing).
+        fn: What to call.
+        *args: Its arguments.
+
+    Returns:
+        What *fn* returned.
+    """
+    with use_workspace(workspace):
+        return fn(*args)
+
+
+def use_workspace_in_process(workspace: str) -> None:
+    """Make *workspace* the account of every thread of this process that is in no block.
+
+    A channel CLI works on one account for its whole life: its poll
+    loop, its worker threads and the threads its backend starts all read
+    that account's credentials.
+
+    Args:
+        workspace: The account of the process; ``""`` takes the setting back.
+    """
+    global _process_workspace
+    _process_workspace = workspace
+
+
+def current_workspace() -> str:
+    """Return the account the calling code works on.
+
+    Returns:
+        The account of the innermost :func:`use_workspace` block, else
+        the process's (:func:`use_workspace_in_process`), else
+        ``"default"``.  Never the ``KISS_CHANNEL_WORKSPACE`` variable,
+        which is the choice of whatever channel run holds it.
+    """
+    return _bound.get() or _process_workspace or "default"
+
 
 def held_workspace() -> str:
     """Return the workspace the calling thread entered and has not exited yet, else ``""``."""
@@ -86,11 +185,17 @@ def active_workspace() -> str:
     """Return the workspace a channel's ``tools()`` built on this thread loads.
 
     Returns:
-        For a guest's run the workspace its thread entered, for the
-        owner's the exported one; ``"default"`` when there is none.  A
-        guest's run never reads the exported value, which is the choice
-        of a run of the owner.
+        The account the calling code is bound to (:func:`use_workspace`,
+        :func:`use_workspace_in_process`): a run's staged tools hook is
+        bound to the run's workspace on whatever thread the run calls
+        it.  Where nothing is bound, for a guest's run the workspace its
+        thread entered, for the owner's the exported one; ``"default"``
+        when there is none.  A guest's run never reads the exported
+        value, which is the choice of a run of the owner.
     """
+    bound = _bound.get() or _process_workspace
+    if bound:
+        return bound
     if user_context.current() is not None:
         return str(getattr(_HELD, "private", "") or "default")
     return os.environ.get(WORKSPACE_ENV_VAR, "default") or "default"

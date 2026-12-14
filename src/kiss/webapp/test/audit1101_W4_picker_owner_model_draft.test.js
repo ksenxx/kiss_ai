@@ -738,7 +738,7 @@ async function main() {
     // The retry sends the first draft as it was typed, and frees the box.
     byId(win, 'custom-model-add-btn').click();
     const retry = lastMsg(posted, 'saveMyModel');
-    assert.deepStrictEqual(plain(retry), {type: 'saveMyModel', ...A});
+    assert.deepStrictEqual(plain(retry), {type: 'saveMyModel', generation: 3, ...A});
     assert.deepStrictEqual(boxValues(win), B, 'BUG: the second refused Add is lost');
     // Typing since a save stands over that save's refusal until sent.
     typeInto(win, 'cfg-custom-model-name', 'model-c');
@@ -746,6 +746,51 @@ async function main() {
     assert.deepStrictEqual(boxValues(win), {...B, name: 'model-c'}, 'the newer typing stands');
     byId(win, 'custom-model-add-btn').click();
     assert.deepStrictEqual(boxValues(win), A, 'the refused retry is back once that is sent');
+  });
+
+  await test('a refusal reaches the save it names, not the oldest one awaiting an answer', () => {
+    const {win, posted} = makePage();
+    pages.push(win);
+    openSettings(win);
+    const A = {name: 'model-a', endpoint: '', api_key: '', headers: ''};
+    const B = {name: 'model-b', endpoint: 'https://b.example/v1', api_key: '', headers: ''};
+    send(win, {type: 'myModelsData', models: [B]});
+    // model-a is added twice before the daemon answers, then model-b saved.
+    for (let i = 0; i < 2; i++) {
+      typeInto(win, 'cfg-custom-model-name', A.name);
+      byId(win, 'custom-model-add-btn').click();
+    }
+    win.document.querySelector('.custom-model-edit-btn').click();
+    typeInto(win, 'cfg-custom-endpoint', 'https://b-new.example/v1');
+    byId(win, 'custom-model-save-btn').click();
+    const sent = posted.filter(m => m.type === 'saveMyModel');
+    assert.deepStrictEqual(sent.map(m => m.generation), [1, 2, 3]);
+
+    // The first Add landed (its list answers both, sent alike), the
+    // second is refused as a duplicate, model-b's save lands.
+    send(win, {type: 'myModelsData', models: [A, B]});
+    send(win, {
+      type: 'error',
+      command: 'saveMyModel',
+      generation: 2,
+      text: "A custom model named 'model-a' already exists",
+    });
+    assert.strictEqual(editVisible(win), false, "BUG: model-b's save was taken for the refused one");
+    assert.strictEqual(boxValues(win).name, '', 'model-a is listed as sent: nothing to bring back');
+    send(win, {
+      type: 'myModelsData',
+      models: [A, {...B, endpoint: 'https://b-new.example/v1'}],
+    });
+    assert.strictEqual(editVisible(win), false);
+
+    // A refusal naming a save still awaited brings that one back, not
+    // the older save beside it.
+    typeInto(win, 'cfg-custom-model-name', 'model-c');
+    byId(win, 'custom-model-add-btn').click();
+    typeInto(win, 'cfg-custom-model-name', 'model-d');
+    byId(win, 'custom-model-add-btn').click();
+    send(win, {type: 'error', command: 'saveMyModel', generation: 5, text: 'refused'});
+    assert.strictEqual(boxValues(win).name, 'model-d');
   });
 
   await test("F2: a remote machine's refusal brings the draft back while its sheet shows", () => {

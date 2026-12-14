@@ -23,8 +23,9 @@ underneath, which fails the command on the tab and ends the stream as
 a lost connection.
 
 The remote daemon stand-in is the sorcar-core fixer's loopback TLS
-server: it completes the WebSocket upgrade, answers ``auth`` with
-``auth_ok`` and never reads again, so a large ``submit`` fills the
+server: it completes the WebSocket upgrade, admits the link as a
+daemon does and never reads again, so a large ``submit`` (one that
+deflating does not shrink: the link deflates what it seals) fills the
 kernel buffers.  Before the fix this test times out waiting for the
 tab's ``error`` (and its teardown hangs in ``close_all``).
 """
@@ -32,7 +33,9 @@ tab's ``error`` (and its teardown hangs in ``close_all``).
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+import os
 import shutil
 import tempfile
 import time
@@ -41,9 +44,12 @@ from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
 import kiss.agents.sorcar.persistence as th
+from kiss.agents.sorcar import machine_channel
 from kiss.agents.sorcar import machines as mach
+from kiss.core import pqc
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.agents.sorcar.test_audit1012_sorcar_core_machine_link_send import (
+    _PAD_BYTES,
     _auth_ok_then_deaf_server,
 )
 from kiss.tests.conftest import find_free_port
@@ -67,17 +73,21 @@ class TestRemoteTabDeafDaemon(IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp(prefix="kiss-deaf-tab-")
-        # The daemon records the 32 MiB prompt in the composer history of
+        # The daemon records the 16 MiB prompt in the composer history of
         # its database; the process-wide one would replay it to every
-        # later test's ``ready`` (a 33 MB ``inputHistory`` frame).  A
+        # later test's ``ready`` (a 17 MB ``inputHistory`` frame).  A
         # cleanup restores the shared one however setup or teardown end.
         self.addCleanup(_restore_db, (th._KISS_DIR, th._DB_PATH))
         th._KISS_DIR, th._DB_PATH = Path(self.tmpdir), Path(self.tmpdir) / "history.db"
         close_db()
+        sign_key = pqc.new_sign_key()
         self.deaf_thread, port, ca_file, self.deaf_stop = _auth_ok_then_deaf_server(
-            Path(self.tmpdir) / "deaf",
+            Path(self.tmpdir) / "deaf", sign_key,
         )
-        deaf = mach.Machine(name="deaf", url=f"https://127.0.0.1:{port}", password="pw")
+        deaf = mach.Machine(
+            name="deaf", url=f"https://127.0.0.1:{port}",
+            key=machine_channel.encoded(sign_key.public),
+        )
         deaf.cert_file().parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(ca_file, deaf.cert_file())
         mach.save_machines([deaf])
@@ -132,13 +142,15 @@ class TestRemoteTabDeafDaemon(IsolatedAsyncioTestCase):
                 "type": "submit",
                 "tabId": _TAB,
                 "machine": "deaf",
-                "prompt": "x" * (32 * 1024 * 1024),
+                "prompt": base64.b64encode(os.urandom(_PAD_BYTES)).decode(),
                 "workDir": self.tmpdir,
             }
         )
         error = await self._until("error", timeout=60.0)
         self.assertEqual(error.get("tabId"), _TAB)
-        self.assertIn("deaf", error["text"])
+        # The stream was bound and its write is what failed: a machine
+        # that cannot be reached at all is refused as "unreachable".
+        self.assertEqual(error["text"], "lost the connection to deaf")
         self.assertLess(time.monotonic() - started, 40.0)
         # The stream is gone and the tab is home again.
         deadline = time.monotonic() + 10.0

@@ -20,11 +20,8 @@ non-loopback destination.  After enrollment the plaintext token is
 scrubbed from ``config.json`` (the non-secret ``base_url`` survives).
 
 Home Assistant's plain REST API has no meaningful inbound message
-stream, so this adapter is outbound-only: ``poll_messages`` always
-returns no messages and the ``--channel`` poll mode is disabled
-(``main`` passes ``make_backend=None`` to ``channel_main``).
-``send_message`` delivers text as a Home Assistant persistent
-notification.
+stream, so this adapter is outbound-only: the ``--channel`` poll mode
+is disabled (``main`` passes ``make_backend=None`` to ``channel_main``).
 
 Usage::
 
@@ -49,9 +46,10 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     ChannelConfig,
     ToolMethodBackend,
     channel_main,
-    save_json_config,
+    clear_enrollment,
+    config_file_lock,
+    enroll_credential,
 )
-from kiss.core.brand import PRODUCT_NAME
 from kiss.core.config import kiss_home
 
 logger = logging.getLogger(__name__)
@@ -132,25 +130,6 @@ def _read_base_url() -> str:
     return str(cfg.get("base_url") or "")
 
 
-def _scrub_config_token() -> None:
-    """Remove a vault-migrated ``token`` from config.json.
-
-    Finishes the Muse migration automatically: the non-secret
-    ``base_url`` metadata is kept and the file is deleted when nothing
-    but the token was stored.
-    """
-    try:
-        cfg = json.loads(_config.path.read_text())
-    except (OSError, ValueError):
-        return
-    if not isinstance(cfg, dict) or "token" not in cfg:
-        return
-    if cfg.get("base_url"):
-        save_json_config(_config.path, {"base_url": str(cfg["base_url"])})
-    else:
-        _config.clear()
-
-
 def _extra_hosts(base_url: str) -> tuple[str, ...]:
     """Return the Muse enrollment origins for a Home Assistant base URL.
 
@@ -203,8 +182,7 @@ class HomeAssistantChannelBackend(ToolMethodBackend):
 
     Talks to a Home Assistant instance over HTTP with a long-lived
     access token.  Outbound-only: there is no inbound message stream
-    over plain REST, so :meth:`poll_messages` always returns no
-    messages.
+    over plain REST.
     """
 
     def __init__(self) -> None:
@@ -245,7 +223,11 @@ class HomeAssistantChannelBackend(ToolMethodBackend):
         connect, together with the instance's host — flagged as a
         consent-scoped insecure host when the base URL is plain
         ``http://``); this process only holds a surrogate and every API
-        call is executed at the daemon boundary.
+        call is executed at the daemon boundary.  The config lock is
+        held from the read to the scrub, so a sign-in or clear in
+        another backend or process lands whole before the read or whole
+        after the scrub: the token stored and scrubbed is the one the
+        file holds, for the address the file holds.
 
         Returns:
             True if a valid config with ``base_url`` and ``token`` was loaded.
@@ -253,52 +235,51 @@ class HomeAssistantChannelBackend(ToolMethodBackend):
         from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
 
         if muse_auth_enabled():
+            from kiss.agents.third_party_agents.muse_auth._common import valid_http_url
             from kiss.agents.third_party_agents.muse_auth.client import (
                 MuseBoundarySession,
                 mint_surrogate,
+                store_credentials,
             )
 
-            # Metadata-only read: an enrolled process needs base_url but
-            # never the plaintext token (which may already be deleted).
-            self._base_url = _read_base_url()
-            if not self._base_url:
-                self._connection_info = "No Home Assistant config found."
-                return False
-            # Validate before any credential state changes: a malformed
-            # legacy base_url (e.g. "http://localhost..:8123") must not
-            # auto-migrate the token into a host scope Sentinel can
-            # never match, nor scrub the plaintext copy.
-            from kiss.agents.third_party_agents.muse_auth._common import valid_http_url
-
-            if not valid_http_url(self._base_url):
-                self._connection_info = (
-                    f"Home Assistant base_url {self._base_url!r} is not a valid "
-                    "http(s):// URL; fix config.json and reconnect."
-                )
-                return False
-            muse_cfg = _config.load() or {}
-            if muse_cfg.get("token"):
-                # A plaintext token in config.json is the newest user
-                # intent (initial migration, or a rotation done while
-                # Muse was off): it replaces any vault enrollment.
-                from kiss.agents.third_party_agents.muse_auth.client import store_credentials
-
-                store_credentials(
-                    "homeassistant",
-                    {"kind": "bearer", "token": muse_cfg["token"]},
-                    [],
-                    hosts=_extra_hosts(self._base_url),
-                    insecure_hosts=_insecure_extra_hosts(self._base_url),
-                )
-            handle = mint_surrogate("homeassistant")
-            if handle is None:
-                self._connection_info = (
-                    "No Home Assistant credential in the Muse vault or config."
-                )
-                return False
-            # The credential lives in the vault now; scrub any plaintext
-            # copy left in config.json (keeping base_url).
-            _scrub_config_token()
+            with config_file_lock(_config.path):
+                # Metadata-only read: an enrolled process needs base_url but
+                # never the plaintext token (which may already be deleted).
+                self._base_url = _read_base_url()
+                if not self._base_url:
+                    self._connection_info = "No Home Assistant config found."
+                    return False
+                # Validate before any credential state changes: a malformed
+                # legacy base_url (e.g. "http://localhost..:8123") must not
+                # auto-migrate the token into a host scope Sentinel can
+                # never match, nor scrub the plaintext copy.
+                if not valid_http_url(self._base_url):
+                    self._connection_info = (
+                        f"Home Assistant base_url {self._base_url!r} is not a valid "
+                        "http(s):// URL; fix config.json and reconnect."
+                    )
+                    return False
+                muse_cfg = _config.load() or {}
+                if muse_cfg.get("token"):
+                    # A plaintext token in config.json is the newest user
+                    # intent (initial migration, or a rotation done while
+                    # Muse was off): it replaces any vault enrollment.
+                    store_credentials(
+                        "homeassistant",
+                        {"kind": "bearer", "token": muse_cfg["token"]},
+                        [],
+                        hosts=_extra_hosts(self._base_url),
+                        insecure_hosts=_insecure_extra_hosts(self._base_url),
+                    )
+                handle = mint_surrogate("homeassistant")
+                if handle is None:
+                    self._connection_info = (
+                        "No Home Assistant credential in the Muse vault or config."
+                    )
+                    return False
+                # The credential lives in the vault now; scrub any plaintext
+                # copy left in config.json (keeping base_url).
+                _config.scrub_secrets_locked(("token",))
             self._token = handle.token
             self._http = MuseBoundarySession("homeassistant")
             self._muse = True
@@ -346,40 +327,6 @@ class HomeAssistantChannelBackend(ToolMethodBackend):
         except ValueError:
             result = resp.text
         return json.dumps({"ok": True, "result": result})
-
-    def poll_messages(
-        self, channel_id: str, oldest: str, limit: int = 10
-    ) -> tuple[list[dict[str, Any]], str]:
-        """Return no messages: Home Assistant REST has no inbound message stream.
-
-        Args:
-            channel_id: Ignored.
-            oldest: Cursor, returned unchanged.
-            limit: Ignored.
-
-        Returns:
-            ``([], oldest)``.
-        """
-        return [], oldest
-
-    def send_message(self, channel_id: str, text: str, thread_ts: str = "") -> None:
-        """Deliver *text* as a Home Assistant persistent notification.
-
-        Args:
-            channel_id: Used as the notification title; defaults to
-                ``"KISS Sorcar"`` when empty.
-            text: Notification message body.
-            thread_ts: Ignored (Home Assistant has no threads).
-
-        Raises:
-            RuntimeError: If the notification service call fails.
-        """
-        payload = {"message": text, "title": channel_id or PRODUCT_NAME}
-        result = json.loads(
-            self._request("POST", "/api/services/persistent_notification/create", payload)
-        )
-        if not result.get("ok"):
-            raise RuntimeError(f"Home Assistant notification failed: {result.get('error')}")
 
     def ha_get_states(self, entity_id: str = "") -> str:
         """Get the state of one entity or of all entities.
@@ -588,35 +535,29 @@ class HomeAssistantAgent(BaseChannelAgent):
 
             if muse_auth_enabled():
                 # Transactional: the token goes straight into the Muse
-                # vault (never onto disk) BEFORE any state changes, so
-                # a failed enrollment leaves the previous credential
-                # and config untouched; config.json only ever keeps the
-                # non-secret base_url.
+                # vault (never onto disk) together with the address in
+                # config.json, which only ever keeps the non-secret
+                # base_url; a failed enrollment leaves the previous
+                # credential and config untouched.
                 from kiss.agents.third_party_agents.muse_auth._common import valid_http_url
-                from kiss.agents.third_party_agents.muse_auth.client import (
-                    MuseAuthError,
-                    store_credentials,
-                )
+                from kiss.agents.third_party_agents.muse_auth.client import MuseAuthError
 
                 base = base_url.strip()
                 if not valid_http_url(base):
                     return "base_url must be an http(s):// URL with a hostname and valid port."
                 try:
-                    # Write the non-secret metadata FIRST: it never holds
-                    # the token, so a failure here leaves the prior vault
-                    # credential and config intact (transactional order).
-                    save_json_config(_config.path, {"base_url": base})
-                    store_credentials(
+                    enroll_credential(
+                        _config.path,
+                        {"base_url": base},
                         "homeassistant",
                         {"kind": "bearer", "token": token.strip()},
-                        [],
                         hosts=_extra_hosts(base),
                         insecure_hosts=_insecure_extra_hosts(base),
                     )
                     # connect() mints a surrogate for the enrollment and
-                    # wires the boundary session.  Defense in depth:
-                    # with the credential just stored, connect() can
-                    # only fail by raising (caught below).
+                    # wires the boundary session.  With the credential
+                    # just stored it fails only by raising (caught below)
+                    # or when a clear elsewhere removed the enrollment.
                     if not agent._backend.connect():  # pragma: no cover
                         return json.dumps(
                             {"ok": False, "error": agent._backend._connection_info}
@@ -637,15 +578,9 @@ class HomeAssistantAgent(BaseChannelAgent):
             Returns:
                 Status message.
             """
-            _config.clear()
+            clear_enrollment(_config.path, "homeassistant")
             agent._backend._base_url = ""
             agent._backend._token = ""
-            from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
-
-            if muse_auth_enabled():
-                from kiss.agents.third_party_agents.muse_auth.client import clear_credentials
-
-                clear_credentials("homeassistant")
             return "Home Assistant configuration cleared."
 
         return [check_homeassistant_auth, authenticate_homeassistant, clear_homeassistant_auth]

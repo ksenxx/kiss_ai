@@ -14,6 +14,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -144,6 +145,54 @@ def test_split_commands_balance_by_recorded_durations(tmp_path: Path) -> None:
     # test_mid.py has no record: it weighs its size at the median recorded rate
     # (far under 90 s) and shares the split of the quick file.
     assert _paths(by_time[1]) == ["src/kiss/tests/test_mid.py", "src/kiss/tests/test_top.py"]
+
+
+def test_split_commands_spread_what_weighs_nothing_and_leave_out_what_is_gone(
+    tmp_path: Path,
+) -> None:
+    """Audit K1-9: one record of 0 s made every file weigh nothing, and all of them one split."""
+    src = _tree(tmp_path)
+    tests = script.impacted_tests([src / "kiss" / "core" / "core.py"], src, depth=0)
+    names = [test.relative_to(tmp_path).as_posix() for test in tests]
+    # A record rounded to 0 s is no rate: the files without one weigh their sizes.
+    commands = script.split_commands(tests, 3, root=tmp_path, durations={names[0]: 0.0})
+    assert sorted(_paths(command) for command in commands) == [[name] for name in names]
+    # Every file recorded as 0 s: no split is lighter than another, so they are dealt out.
+    nothing = dict.fromkeys(names, 0.0)
+    commands = script.split_commands(tests, 2, root=tmp_path, durations=nothing)
+    assert sorted(len(_paths(command)) for command in commands) == [1, 2]
+    assert sorted(path for command in commands for path in _paths(command)) == names
+    # A file that a sibling removed since it was selected was a FileNotFoundError.
+    tests[0].unlink()
+    commands = script.split_commands(tests, 3, root=tmp_path, durations={names[0]: 5.0})
+    assert sorted(_paths(command) for command in commands) == [[name] for name in names[1:]]
+
+
+def _empty_and_refill(path: Path, stop: threading.Event) -> None:
+    """Until *stop*: a sibling's editor, which empties the file *path* and writes it again."""
+    while not stop.is_set():
+        path.write_text("")
+        path.write_text("import kiss.top\n")
+
+
+def test_split_commands_look_at_a_file_once_while_a_sibling_edits_it(tmp_path: Path) -> None:
+    """Audit K1-9: the size that was checked and the size divided by were two looks at the file.
+
+    Emptied between the two, a file with a record raised ZeroDivisionError.
+    """
+    src = _tree(tmp_path)
+    tests = script.impacted_tests([src / "kiss" / "core" / "core.py"], src, depth=0)
+    names = [test.relative_to(tmp_path).as_posix() for test in tests]
+    stop = threading.Event()
+    editor = threading.Thread(target=_empty_and_refill, args=(tests[0], stop))
+    editor.start()
+    try:
+        for _ in range(4000):
+            commands = script.split_commands(tests, 2, root=tmp_path, durations={names[0]: 2.0})
+            assert sorted(path for command in commands for path in _paths(command)) == names
+    finally:
+        stop.set()
+        editor.join()
 
 
 def test_split_commands_quote_their_paths_for_the_shell(tmp_path: Path) -> None:
@@ -501,3 +550,155 @@ def test_changes_of_a_project_below_the_repository_root_are_found_renames_includ
     assert done.returncode == 0, done.stderr
     [command] = json.loads(done.stdout)
     assert ("src/kiss/tests/test_carriage\rreturn.py" in shlex.split(command)) is odd.exists()
+
+
+def _private_tree(tmp_path: Path) -> Path:
+    """:func:`_tree` and, next to it, a private package reached through ``kiss.core.singularity``.
+
+    ``kiss.access`` is a facade: its private module takes its function over and imports it
+    back; ``kiss.gate`` calls the facade.  ``kiss.panel`` asks for a private module by name.
+    Each has a test, as the two private modules have under ``singularity/tests``, whose
+    conftest imports the released one.
+    """
+    src = _tree(tmp_path)
+    for rel, text in {
+        "src/kiss/core/singularity.py": "",
+        "src/kiss/access.py": (
+            "from kiss.core import singularity\n"
+            "@singularity.takes_over('multiuser.access')\ndef allowed(): return True\n"
+        ),
+        "src/kiss/panel.py": (
+            "import kiss.core.singularity\n"
+            "users = kiss.core.singularity.module('multiuser.users')\n"
+        ),
+        "src/kiss/gate.py": "import kiss.access\n",
+        "src/kiss/tests/conftest.py": "",
+        "src/kiss/tests/test_access.py": "import kiss.access\n",
+        "src/kiss/tests/test_gate.py": "import kiss.gate\n",
+        "src/kiss/tests/test_users.py": "import kiss.panel\n",
+        "singularity/__init__.py": "",
+        "singularity/multiuser/__init__.py": "",
+        "singularity/multiuser/users.py": "from kiss.core.core import X\n",
+        "singularity/multiuser/access.py": "from kiss.access import allowed\nfrom . import users\n",
+        "singularity/tests/__init__.py": "",
+        "singularity/tests/conftest.py": "from kiss.tests import conftest as released\n",
+        "singularity/tests/helper.py": "",
+        "singularity/tests/test_access.py": "from singularity.multiuser import access\n",
+        "singularity/tests/test_users.py": "import singularity.multiuser.users\n",
+        "singularity/tests/deep/test_users_groups.py": "",
+    }.items():
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    return src
+
+
+PRIVATE, RELEASED = "singularity/tests/", "src/kiss/tests/"
+"""The two test folders of :func:`_private_tree`: each has a ``test_users.py``."""
+
+
+def _impacted(root: Path, *changed: str, depth: int = script.DEFAULT_DEPTH) -> list[str]:
+    """Return the tests impacted by *changed* in the tree at *root*, as paths relative to it."""
+    tests = script.impacted_tests([root / path for path in changed], root / "src", depth)
+    return [test.relative_to(root).as_posix() for test in tests]
+
+
+def test_the_private_package_is_a_second_tree_of_the_import_graph(tmp_path: Path) -> None:
+    """A checkout may hold ``singularity/`` next to ``src/``: its modules and tests are listed.
+
+    Released code reaches a private module through ``kiss.core.singularity`` alone, by a
+    literal name, which is an import for the graph as the statements of private code are.
+    """
+    src = _private_tree(tmp_path)
+    users, access = "singularity/multiuser/users.py", "singularity/multiuser/access.py"
+    # A private module: its own test, then the tests of its importers, the released one
+    # that asks for it by name and the private one (``from . import users``).  That one
+    # takes a facade over: the facade's test is as near as its own.
+    assert _impacted(tmp_path, users, depth=1) == [PRIVATE + "test_users.py"]
+    assert _impacted(tmp_path, users) == [
+        PRIVATE + "test_access.py", PRIVATE + "test_users.py",
+        RELEASED + "test_access.py", RELEASED + "test_users.py",
+    ]
+    # A private module that takes a facade over is the facade to its callers: its change
+    # is two hops from the test of ``kiss.gate``, as a change of the facade is.  The
+    # facade's own change reaches the private test through the import back.
+    both = [PRIVATE + "test_access.py", RELEASED + "test_access.py"]
+    assert _impacted(tmp_path, access, depth=1) == both
+    # No hop, whatever else the facade imports that changed with the private module.
+    assert _impacted(tmp_path, "src/kiss/core/singularity.py", access, depth=1) == both
+    assert _impacted(tmp_path, "src/kiss/access.py", depth=1) == both[1:]
+    callers = [*both, RELEASED + "test_gate.py"]
+    assert _impacted(tmp_path, access) == _impacted(tmp_path, "src/kiss/access.py") == callers
+    # Released code that private code imports reaches the private tests.
+    assert _impacted(tmp_path, "src/kiss/core/core.py") == [
+        PRIVATE + "test_users.py", RELEASED + "test_core.py", RELEASED + "test_mid.py",
+    ]
+    # Only a literal name handed to one of the two hooks is an import.
+    hooks = tmp_path / "hooks.py"
+    hooks.write_text(
+        "import kiss.core.singularity\nfrom kiss.core import singularity\n"
+        "singularity.module('a.b')\nkiss.core.singularity.module('c')\n"
+        "@singularity.takes_over('d.e')\ndef f(): pass\n"
+        "singularity.module(NAME)\nsingularity.module()\nsingularity.module(1)\n"
+        "singularity.installed('x')\nother.module('x')\nmodule('x')\n"
+    )
+    assert script.imported_modules(hooks, src) == {
+        "kiss.core", "kiss.core.singularity", "singularity.a.b", "singularity.c", "singularity.d.e",
+    }
+    # The private conftest stands for the private tests.  It imports the released one,
+    # so a change of that one reaches them too, as the repository's own conftest does.
+    below = [
+        PRIVATE + name for name in ("deep/test_users_groups.py", "test_access.py", "test_users.py")
+    ]
+    released = [
+        RELEASED + f"test_{name}.py"
+        for name in ("access", "core", "gate", "mid", "other", "top", "users")
+    ]
+    assert _impacted(tmp_path, "singularity/tests/conftest.py") == below
+    assert _impacted(tmp_path, "src/kiss/tests/conftest.py") == below + released
+    assert _impacted(tmp_path, "conftest.py") == below + released
+    # A private module that is gone is a deleted module: the tests that reached it break.
+    reached = _impacted(tmp_path, users)
+    (tmp_path / users).unlink()
+    assert _impacted(tmp_path, users) == reached
+    # Without the folder the graph is the released tree's, as it was: a path below the
+    # folder is of neither tree, whatever hook names it.
+    shutil.rmtree(tmp_path / "singularity")
+    assert _impacted(tmp_path, "src/kiss/core/core.py") == [
+        RELEASED + "test_core.py", RELEASED + "test_mid.py",
+    ]
+    assert _impacted(tmp_path, "src/kiss/tests/conftest.py") == released
+    assert _impacted(tmp_path, users) == _impacted(tmp_path, access) == []
+    assert script.owned_tests([tmp_path / access], src) == []
+
+
+def test_owned_tests_and_splits_name_the_private_tests(tmp_path: Path) -> None:
+    """``--owned`` looks in both test folders, and a split weighs a private test by its record."""
+    src = _private_tree(tmp_path)
+    users = [PRIVATE + "deep/test_users_groups.py", PRIVATE + "test_users.py"]
+    for changed, owned in {
+        # A module, private or released, owns the tests named for it in both folders.
+        "singularity/multiuser/users.py": [*users, RELEASED + "test_users.py"],
+        "src/kiss/access.py": [PRIVATE + "test_access.py", RELEASED + "test_access.py"],
+        # A changed private test owns itself, a helper beside it nothing.
+        "singularity/tests/test_access.py": [PRIVATE + "test_access.py"],
+        "singularity/tests/helper.py": [],
+    }.items():
+        tests = script.owned_tests([Path(changed)], src)
+        assert [test.relative_to(tmp_path).as_posix() for test in tests] == owned, changed
+    # The program itself, as a copy whose project is this tree: the slow private test
+    # gets a split of its own, by the record the suite keeps under its path.
+    copy = src / "kiss" / "scripts" / "impacted_tests.py"
+    copy.parent.mkdir()
+    shutil.copy(script.__file__, copy)
+    store = tmp_path / "durations.json"
+    store.write_text(json.dumps({users[1]: 90.0, RELEASED + "test_users.py": 1.0}))
+    env = {"KISS_TEST_DURATIONS": str(store)}
+    done = _cli(env, str(copy), "singularity/multiuser/users.py", "--splits", "2")
+    assert done.returncode == 0, done.stderr
+    rest = f"{PRIVATE}test_access.py {RELEASED}test_access.py {RELEASED}test_users.py"
+    assert json.loads(done.stdout) == [PREFIX + users[1], PREFIX + rest]
+    store.unlink()  # by size, the largest file leads
+    done = _cli(env, str(copy), "singularity/multiuser/users.py", "--splits", "2")
+    largest = f"{PRIVATE}test_access.py {RELEASED}test_users.py"
+    assert json.loads(done.stdout)[0] == PREFIX + largest, done.stderr

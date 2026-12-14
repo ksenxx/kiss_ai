@@ -21,6 +21,7 @@
 // starts the next worker after Chrome killed this one anyway.
 
 const RECONNECT_ALARM = 'kiss-bridge-reconnect';
+const DISPLACED_ALARM = 'kiss-bridge-displaced'; // never rings: see displaced
 const PING_INTERVAL_MS = 25000;
 const QUICK_RETRY_MS = 3000;
 const HANDSHAKE_DEADLINE_MS = 10000; // KISS waits as long for the hello
@@ -34,6 +35,11 @@ const FOCUS_MUTATING = new Set(['open_tab', 'navigate', 'activate_tab', 'close_t
 let ws = null;
 let latest = null; // the link (see connect) of the socket made last: closed tabs are told to it
 let connecting = false;
+// Another Chrome profile's extension has the bridge (close code 4002):
+// this one stays down until its user wakes it (wake). Chrome ends an idle
+// worker and starts the next one for whatever comes (a closed tab), so
+// the word is kept for that worker too, in an alarm of its own.
+let displaced = false;
 let pingTimer = null;
 let retryTimer = null;
 let uidSpace = null; // names the live connection's uids (see the interaction layer)
@@ -45,6 +51,14 @@ const tabChains = new Map(); // tabId -> promise chain (one debugger attach per 
 async function readJson(name) {
   const resp = await fetch(chrome.runtime.getURL(name), { cache: 'no-store' });
   return resp.json();
+}
+
+// Settles after ms. Raced against a call of Chrome's that everything
+// later waits for (the cleanup of a starting worker, the load that
+// brings a tab's page back), so that one Chrome never answers holds up
+// only itself.
+function after(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 // Rejects while the file is missing (KISS has not started its bridge yet).
@@ -181,7 +195,9 @@ async function connect() {
   try {
     // allSettled: whatever became of the cleanup, the worker connects.
     await Promise.allSettled([orphansDropped]);
-    const cfg = await getConfig();
+    // A file that is not read within the handshake's time is no file: the
+    // attempt is over, and the next one reads it again.
+    const cfg = await Promise.race([getConfig(), after(HANDSHAKE_DEADLINE_MS).then(() => Promise.reject())]);
     const sock = new WebSocket(`ws://127.0.0.1:${cfg.port}`);
     ws = sock;
     // The connection's own from its first moment: the name of its uids
@@ -218,8 +234,10 @@ async function connect() {
         // Replaced by another Chrome profile: stay down until the user
         // wakes us (toolbar click) — and disarm the reconnect alarm, or
         // two profiles replace each other forever.
+        displaced = true;
         clearTimeout(retryTimer);
         chrome.alarms.clear(RECONNECT_ALARM);
+        chrome.alarms.create(DISPLACED_ALARM, { delayInMinutes: 60 * 24 * 365 * 100 });
         return;
       }
       if (event.code === 4004) refused(); // KISS installed another build than this one
@@ -248,12 +266,15 @@ function tabInfo(t) {
 // and its queue slot released, so no stage that has not started its side
 // effects yet may start them (a renderer that was busy for the whole
 // deadline must not run the injection once it recovers, nor the CSP
-// fallback's debugger attach).
+// fallback's debugger attach). A command whose socket is no longer open
+// is past its deadline too: KISS dropped the connection, or another took
+// its place, and what the command has not begun by then (an injection, a
+// switch of tabs) would land on a page nobody asked it of any more.
 function pastDeadline(limit) {
   // `expired` is set by the timer that answered "exceeded": a timer may
   // fire a fraction of a millisecond before Date.now() reaches `at`, and
   // the answered command must never pass this check again.
-  return limit.expired === true || Date.now() >= limit.at;
+  return limit.expired === true || Date.now() >= limit.at || limit.sock.readyState !== WebSocket.OPEN;
 }
 
 function deadlineError(limit) {
@@ -429,15 +450,17 @@ function releaseDebugger(tabId, user) {
 // what it finds before it takes its first command (connect waits for
 // orphansDropped), when no command of its own can be attached yet. An
 // attachment that is not this extension's (an open DevTools) refuses the
-// detach and stays.
+// detach and stays. The worker waits for the cleanup as long as for a
+// handshake: where Chrome answers later than that, the cleanup goes on
+// beside the commands and leaves alone the tabs they have attached to.
 async function dropOrphanedDebuggers() {
   for (const target of await chrome.debugger.getTargets()) {
-    if (target.attached && target.tabId !== undefined) {
+    if (target.attached && target.tabId !== undefined && !debuggers.has(target.tabId)) {
       await chrome.debugger.detach({ tabId: target.tabId }).catch(() => {});
     }
   }
 }
-const orphansDropped = dropOrphanedDebuggers();
+const orphansDropped = Promise.race([dropOrphanedDebuggers(), after(HANDSHAKE_DEADLINE_MS)]);
 
 async function evalViaDebugger(tabId, script, limit) {
   const target = { tabId };
@@ -571,9 +594,12 @@ function onTabRemoved(tabId) {
 // the evaluate that started the load) waits for that same load.
 const restores = new Map(); // tabId -> the load that brings the tab's page back
 
-async function restore(tabId) {
-  await chrome.tabs.reload(tabId);
-  await waitForLoad(tabId, 15000);
+// Fifteen seconds, whatever Chrome answers and whether it answers at all:
+// a load that never ended would be waited for by every later command of
+// the tab.
+function restore(tabId) {
+  const load = chrome.tabs.reload(tabId).then(() => waitForLoad(tabId, 15000));
+  return Promise.race([load, after(15000)]);
 }
 
 async function loaded(tabId, limit) {
@@ -596,6 +622,9 @@ async function loaded(tabId, limit) {
 async function evaluate(args, limit) {
   const { tabId, script } = args;
   await loaded(tabId, limit);
+  // A page that took its time to load again: nothing is injected for a
+  // command answered, or dropped with its connection, meanwhile.
+  if (pastDeadline(limit)) throw deadlineError(limit);
   return evalViaScripting(tabId, script, limit).catch((e1) => {
     // Only a CSP refusal (probe failed, the script never ran) may fall
     // back to the debugger; a script's own error must not replay its
@@ -619,11 +648,9 @@ async function evaluate(args, limit) {
 // registry entries, so a copy of an element, or a replacement that took
 // its place, never answers to its uid. A uid is stable across snapshots
 // and never reused, for another element or in another document: a fresh
-// one comes from the block of numbers that is the snapshot command's own
-// (KISS numbers its commands 1, 2, 3, ... for as long as its bridge
-// runs), and a registry is one connection's (uidSpace): the next
-// connection may be another bridge's, which numbers its commands from 1
-// again, so the uids of an earlier connection are void. Every task
+// one comes from a block of numbers that is the snapshot's own
+// (reserveUids), and a registry is one connection's (uidSpace): the uids
+// of an earlier connection are void. Every task
 // shares the one Chrome, so a handle from an earlier snapshot, another
 // agent's or one taken before the page changed or the tab navigated,
 // still names its element or fails as stale, never a control that took
@@ -631,7 +658,7 @@ async function evaluate(args, limit) {
 // only plain string concatenation (no backticks, no ${) so they can live
 // inside this file's template literals safely; the one interpolation is
 // KISS_TARGET_JS, such a source itself, into the two that share it.
-const KISS_SNAPSHOT_JS = `(function (id, space) {
+const KISS_SNAPSHOT_JS = `(function (block, space) {
   var MAX = 200;
   var ROLES = { button: 1, link: 1, menuitem: 1, menuitemcheckbox: 1, menuitemradio: 1, tab: 1, option: 1, checkbox: 1, switch: 1, radio: 1, combobox: 1, listbox: 1, textbox: 1, searchbox: 1, slider: 1, spinbutton: 1, treeitem: 1 };
   // What a person can press or edit whatever role and tabindex it carries
@@ -722,7 +749,7 @@ const KISS_SNAPSHOT_JS = `(function (id, space) {
   // gone from the snapshot fails instead of resolving to its successor.
   var listed = new Set(els.slice(0, shown));
   walk(document, function (el) { if (!listed.has(el)) el.removeAttribute('data-kiss-uid'); });
-  var next = (id - 1) * MAX + 1; // this command's block of MAX uids
+  var next = (block - 1) * MAX + 1; // this snapshot's block of MAX uids
   // Another connection's registry is dropped, and its uids with it.
   var uids = document.kissUids;
   if (!uids || uids.space !== space) uids = document.kissUids = { space: space, of: new WeakMap() };
@@ -903,6 +930,35 @@ const KISS_TYPE_JS = `(function (uid, text, space) {
   return 'typed ' + text.length + ' chars into [' + uid + '] <' + tag + '>';
 })`;
 
+// The count of the blocks of uids given out so far: what the extension's
+// storage held when this worker first asked, counted on by the worker.
+let uidCount = null;
+
+// Reserves the next block of uids, which no snapshot of this browser
+// profile ever had. The count is kept in the extension's storage, not
+// taken from KISS's numbering of its commands: an agent holds a handle
+// for longer than a worker, a connection or a KISS process lasts (a chat
+// goes on after KISS restarted), and each KISS process numbers its
+// commands from 1, so the first snapshot of the next one gave the
+// handles of an earlier snapshot to other elements. Stored before a uid
+// of the block is given out.
+//
+// A profile with no count stored starts past FIRST_UID_BLOCK: the worker
+// before the count numbered a snapshot's block after KISS's command and
+// stored nothing, and a chat of its time goes on under this worker, in the
+// same profile and tabs. Counted on from 0, this worker's first snapshots
+// gave that chat's handles to other elements; no KISS process sent 2**32
+// commands. From there the uids stay exact integers for 4.5e13 snapshots.
+const FIRST_UID_BLOCK = 2 ** 32;
+
+async function reserveUids() {
+  uidCount ??= chrome.storage.local.get({ uidBlocks: FIRST_UID_BLOCK });
+  const count = await uidCount;
+  const block = ++count.uidBlocks;
+  await chrome.storage.local.set({ uidBlocks: block });
+  return block;
+}
+
 // Runs one of the interaction functions in the page through evaluate()'s
 // CSP cascade. Args are interpolated, never the page's data: uid is checked
 // to be an integer and text is JSON-encoded, so a page cannot smuggle code
@@ -989,8 +1045,8 @@ const COMMANDS = {
 
   evaluate,
 
-  async snapshot(args, limit, id) {
-    const script = `(${KISS_SNAPSHOT_JS})(${id}, ${JSON.stringify(uidSpace)})`;
+  async snapshot(args, limit) {
+    const script = `(${KISS_SNAPSHOT_JS})(${await reserveUids()}, ${JSON.stringify(uidSpace)})`;
     return evaluate({ tabId: args.tabId, script }, limit);
   },
 
@@ -1010,17 +1066,40 @@ const COMMANDS = {
     if (pastDeadline(limit)) throw deadlineError(limit);
     await chrome.windows.update(tab.windowId, { focused: true });
     if (pastDeadline(limit)) throw deadlineError(limit);
-    await chrome.tabs.update(args.tabId, { active: true });
-    if (pastDeadline(limit)) throw deadlineError(limit);
-    // Let the tab paint, and keep the captures inside Chrome's quota: a
-    // third one within a second fails, whichever task asked for it.
-    const pause = Math.max(250, lastCaptureAt + CAPTURE_GAP_MS - Date.now());
-    await new Promise((r) => setTimeout(r, pause));
-    // Answered "exceeded" meanwhile: the window's active tab may be the
-    // next command's by now, and a capture spends Chrome's capture quota.
-    if (pastDeadline(limit)) throw deadlineError(limit);
-    lastCaptureAt = Date.now();
-    return chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' }); // data URL
+    // The capture is of whatever tab the window shows. The queue keeps the
+    // other focus commands out, not the user, a page that opens a tab or
+    // the tab's own end: a picture during which another tab of the window
+    // was activated is not handed back as this tab's.
+    let strayed = false;
+    const watch = (info) => {
+      if (info.windowId === tab.windowId && info.tabId !== args.tabId) strayed = true;
+    };
+    chrome.tabs.onActivated.addListener(watch);
+    // Watched until the deadline at the latest: a call below that Chrome
+    // never answers would keep the listener for as long as the worker lives.
+    const unwatch = () => chrome.tabs.onActivated.removeListener(watch);
+    const atDeadline = setTimeout(unwatch, limit.at - Date.now());
+    try {
+      await chrome.tabs.update(args.tabId, { active: true });
+      if (pastDeadline(limit)) throw deadlineError(limit);
+      // Let the tab paint, and keep the captures inside Chrome's quota: a
+      // third one within a second fails, whichever task asked for it.
+      const pause = Math.max(250, lastCaptureAt + CAPTURE_GAP_MS - Date.now());
+      await new Promise((r) => setTimeout(r, pause));
+      // Answered "exceeded" meanwhile: the window's active tab may be the
+      // next command's by now, and a capture spends Chrome's capture quota.
+      if (pastDeadline(limit)) throw deadlineError(limit);
+      lastCaptureAt = Date.now();
+      const image = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' }); // data URL
+      const now = await chrome.tabs.get(args.tabId);
+      if (strayed || !now.active || now.windowId !== tab.windowId) {
+        throw new Error(`tab ${args.tabId} was not the tab its window showed while its picture was taken (another tab was activated): take the screenshot again`);
+      }
+      return image;
+    } finally {
+      clearTimeout(atDeadline);
+      unwatch();
+    }
   },
 
   // The tunnel is its socket's from the first moment: a socket that
@@ -1118,7 +1197,7 @@ async function handleCommand(sock, msg) {
   try {
     const args = msg.args || {};
     const budget = Number.isFinite(msg.timeout_ms) ? msg.timeout_ms : COMMAND_DEADLINE_MS;
-    const limit = { at: Date.now() + budget, ms: budget };
+    const limit = { at: Date.now() + budget, ms: budget, sock };
     // A command whose socket closed while it waited in a queue (KISS timed
     // it out and dropped the connection), or whose deadline passed there,
     // must not run: its effect (a navigation, a click) would land after the
@@ -1141,6 +1220,7 @@ async function handleCommand(sock, msg) {
     // share a tab's debugger with its scripts instead of waiting for
     // them (a viewer attaches, clicks and leaves while a script runs).
     let work;
+    let letGo = null; // what the deadline of a command outside the queues does
     if (FOCUS_MUTATING.has(msg.cmd)) {
       work = enqueue('focus', run, null, limit);
     } else if (msg.cmd === 'evaluate' || msg.cmd === 'snapshot' || msg.cmd === 'click' || msg.cmd === 'type_text') {
@@ -1151,10 +1231,14 @@ async function handleCommand(sock, msg) {
       }, limit);
     } else {
       work = Promise.resolve().then(run);
+      // At the deadline an attach lets go of the tab, as a detach of its
+      // tunnel does: KISS takes the tab for unwatched, and an attach
+      // Chrome never answers must not be what the next viewer waits for.
+      if (msg.cmd === 'debugger_attach') letGo = () => COMMANDS.debugger_detach(args, limit, msg.id, sock);
     }
     // Raced here as well as inside the queue slot: a command still waiting
     // in a queue at its deadline is answered then, not once its slot starts.
-    const result = await withDeadline(work, null, limit);
+    const result = await withDeadline(work, letGo, limit);
     sendOn(sock, { id: msg.id, ok: true, result });
   } catch (e) {
     sendOn(sock, { id: msg.id, ok: false, error: String((e && e.message) || e) });
@@ -1163,16 +1247,29 @@ async function handleCommand(sock, msg) {
 
 // ---------------------------------------------------------------- lifecycle
 
-chrome.runtime.onStartup.addListener(connect);
-chrome.runtime.onInstalled.addListener(connect);
-chrome.action.onClicked.addListener(connect); // clicking the toolbar icon wakes the bridge
+// The user's own doing (Chrome started, the extension installed, the
+// toolbar icon clicked) connects whoever has the bridge.
+function wake() {
+  displaced = false;
+  chrome.alarms.clear(DISPLACED_ALARM);
+  connect();
+}
+
+// What comes by itself (the alarm's tick, a worker Chrome started for a
+// closed tab) connects only a profile no other one displaced: the alarm
+// that says so is this worker's or an earlier one's, and `displaced` tells
+// of a replacement that came while the alarm was read.
+async function reconnect() {
+  const marker = await chrome.alarms.get(DISPLACED_ALARM);
+  if (!marker && !displaced) connect();
+}
+
+chrome.runtime.onStartup.addListener(wake);
+chrome.runtime.onInstalled.addListener(wake);
+chrome.action.onClicked.addListener(wake); // clicking the toolbar icon wakes the bridge
 chrome.debugger.onEvent.addListener(onDebuggerEvent);
 chrome.debugger.onDetach.addListener(onDebuggerDetach);
 chrome.tabs.onRemoved.addListener(onTabRemoved);
-// A tick that finds the alarm gone was on its way when a replacement by
-// another profile (close code 4002) disarmed it: this profile stays down.
-chrome.alarms.onAlarm.addListener(async () => {
-  if (await chrome.alarms.get(RECONNECT_ALARM)) connect();
-});
+chrome.alarms.onAlarm.addListener(reconnect);
 
-connect();
+reconnect();

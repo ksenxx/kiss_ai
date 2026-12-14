@@ -284,7 +284,7 @@ class TestSlowReaderKeepsBigFrame(_SlowReaderCase):
 
 
 class TestSlowReaderKeepsBigFrameDeflate(_SlowReaderCase):
-    """With permessage-deflate (browsers, the daemon links)."""
+    """With permessage-deflate (browsers)."""
 
     compression = "deflate"
 

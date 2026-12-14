@@ -78,6 +78,12 @@ class TestDisplayEventTypes(unittest.TestCase):
             # The end of a typed message's wait (the agent read it, or the
             # user deleted it): a replay settles the message's panel by it.
             "steer_settled",
+            # The new text of a typed message the user edited while it
+            # waited: a replay shows the message's panel with it.
+            "steer_edited",
+            # The files a task's prompt was sent with: a replay shows them
+            # in the task's panel.
+            "attachments",
         }
         assert _DISPLAY_EVENT_TYPES == expected
 

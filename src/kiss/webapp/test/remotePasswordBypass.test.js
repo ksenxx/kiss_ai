@@ -6,10 +6,7 @@
 'use strict';
 
 const assert = require('assert');
-const fs = require('fs');
-const path = require('path');
-const {JSDOM, VirtualConsole} = require('jsdom');
-const {fakeIntervals, sleep} = require('./simplify2_harness');
+const {fakeIntervals} = require('./simplify2_harness');
 const {
   installFakeWebSocket,
   installFakeTimers,
@@ -18,175 +15,16 @@ const {
   ok,
   fail,
 } = require('./transport_page_helpers');
-const {freezeClock} = require('./history_helpers');
-
-const FROZEN_NOW_MS = 1_700_000_000_000;
-
-const MEDIA = path.resolve(__dirname, '..', 'media');
-
-// The asset-load guard is the page's first <head> script (_build_html
-// inlines it into chat.html's HEAD_SCRIPT placeholder), installed before
-// any stylesheet or script.
-function readAssetGuardJs() {
-  return fs.readFileSync(path.join(MEDIA, 'assetLoadGuard.js'), 'utf-8');
-}
-
-function buildDom(opts) {
-  opts = opts || {};
-  const modal = opts.noModal
-    ? ''
-    : `
-      <div id="auth-modal" style="display:none;">
-        <input id="auth-modal-input" type="password">
-        <div id="auth-modal-error" role="alert"></div>
-        <button id="auth-modal-ok"></button>
-        <button id="auth-modal-cancel"></button>
-      </div>`;
-  const msgNode = opts.noModal
-    ? ''
-    : '<div id="kiss-server-loading-msg" class="kiss-server-loading-msg">' +
-      'KISS Sorcar Server is starting ...</div>';
-  const head = opts.offlineShell
-    ? '<meta name="kiss-offline-shell" content="1">'
-    : '';
-  const html = `<!DOCTYPE html><html><head>${head}</head><body>
-    <div id="kiss-server-loading" role="status">${msgNode}</div>
-    <div id="app" style="display:none;">${modal}
-    </div>
-  </body></html>`;
-  const jsdomOpts = {
-    runScripts: 'outside-only',
-    pretendToBeVisual: true,
-  };
-  if (!opts.opaqueOrigin) jsdomOpts.url = 'https://example.test/';
-  if (opts.silent) jsdomOpts.virtualConsole = new VirtualConsole();
-  if (opts.reloads) {
-    // jsdom cannot navigate: every window.location.reload() surfaces
-    // as a "Not implemented: navigation" jsdomError, which is how the
-    // tests count reload requests.
-    const vc = new VirtualConsole();
-    vc.on('jsdomError', err => {
-      if (/navigation/.test(String(err && err.message))) opts.reloads.push(1);
-    });
-    jsdomOpts.virtualConsole = vc;
-  }
-  const dom = new JSDOM(html, jsdomOpts);
-  // The shim's overlay escalation, lockout and reload budgets are windows
-  // of the page's clock: every page reads a frozen one (a scenario that
-  // needs time to pass moves it itself), and fixtures date from it.
-  freezeClock(dom.window, FROZEN_NOW_MS);
-  return dom;
-}
-
-function wireOverlayContract(window) {
-  function setServerLoading(loading) {
-    const overlay = window.document.getElementById('kiss-server-loading');
-    const app = window.document.getElementById('app');
-    if (overlay) overlay.style.display = loading ? '' : 'none';
-    if (app) app.style.display = loading ? 'none' : '';
-  }
-  window.addEventListener('message', ev => {
-    const d = ev.data;
-    if (d && d.type === 'daemonStatus') setServerLoading(!d.connected);
-  });
-}
-
-/**
- * Wrap `window.setTimeout` / `clearTimeout` so every timer still runs
- * for real but is also recorded as `{id, fn, ms, ran, cleared}`, which
- * lets `fireReconnect` fire the shim's jittered (0.5-60 s) reconnect
- * backoff at once instead of sleeping across it.
- */
-function recordTimers(window) {
-  const timers = [];
-  const realSetTimeout = window.setTimeout;
-  const realClearTimeout = window.clearTimeout;
-  window.setTimeout = function (fn, ms, ...args) {
-    const timer = {fn, ms, ran: false, cleared: false};
-    timer.id = realSetTimeout.call(
-      window,
-      () => {
-        timer.ran = true;
-        fn(...args);
-      },
-      ms,
-    );
-    timers.push(timer);
-    return timer.id;
-  };
-  window.clearTimeout = function (id) {
-    const timer = timers.find(t => t.id === id);
-    if (timer) timer.cleared = true;
-    return realClearTimeout.call(window, id);
-  };
-  // For fireReconnect: some blocks later replace window.clearTimeout
-  // with one that throws, to pin the shim's tolerance of that.
-  timers.cancel = id => realClearTimeout.call(window, id);
-  return timers;
-}
-
-/**
- * Fire the shim's pending reconnect backoff (the last recorded timer of
- * 500 ms or more that neither ran nor was cleared) now, cancelling its
- * real timer, and return the socket it opened.
- */
-function fireReconnect(pg) {
-  const {sockets, timers} = pg;
-  const pending = timers.filter(t => !t.ran && !t.cleared && t.ms >= 500);
-  assert.ok(
-    pending.length > 0,
-    'the shim must have a reconnect backoff pending',
-  );
-  const timer = pending[pending.length - 1];
-  const before = sockets.length;
-  timers.cancel(timer.id);
-  timer.ran = true;
-  timer.fn();
-  assert.strictEqual(
-    sockets.length,
-    before + 1,
-    'firing the backoff timer must open the next socket',
-  );
-  return sockets[before];
-}
-
-/**
- * A page with the overlay contract, a fake WebSocket and the timer
- * recorder wired, ready for `bootShim`; *opts* are `buildDom`'s
- * switches, plus `noOverlay` to leave the overlay contract out.  The
- * `statuses` / `appFrames` arrays collect the `daemonStatus` frames,
- * respectively every other frame, the shim posts to the app.
- */
-function page(opts) {
-  opts = opts || {};
-  const {window} = buildDom(opts);
-  const sockets = [];
-  installFakeWebSocket(window, sockets, {connecting: true});
-  const timers = recordTimers(window);
-  if (!opts.noOverlay) wireOverlayContract(window);
-  const statuses = [];
-  const appFrames = [];
-  window.addEventListener('message', ev => {
-    if (!ev.data) return;
-    if (ev.data.type === 'daemonStatus') statuses.push(ev.data);
-    else appFrames.push(ev.data);
-  });
-  return {window, sockets, timers, statuses, appFrames, reloads: opts.reloads};
-}
-
-function isVisible(el) {
-  return el.style.display !== 'none';
-}
-
-function tick() {
-  return sleep(5);
-}
-
-// Frames dispatched into the page arrive as jsdom objects whose
-// prototype differs from a literal's; compare them as plain data.
-function plain(x) {
-  return JSON.parse(JSON.stringify(x));
-}
+const {
+  FROZEN_NOW_MS,
+  readAssetGuardJs,
+  buildDom,
+  fireReconnect,
+  page,
+  isVisible,
+  tick,
+  plain,
+} = require('./remotePasswordBypass_helpers');
 
 // The offline app-shell service worker is registered best-effort: a
 // rejected registration (self-signed certificate) and a throwing one
@@ -204,552 +42,8 @@ function installFakeServiceWorker(window, mode, calls) {
   });
 }
 
-/**
- * Give `window` a `fetch` that plays the daemon's two sign-in routes:
- * every request to them is recorded with the means to answer it
- * (`answer(json)`, `fail()` for a dead link, `answerHtml()` for a
- * proxy's error page).  The shim's other request, GET /api/daemon after
- * `auth_ok`, gets a 404, which it ignores.
- */
-function installSignInFetch(window) {
-  const requests = [];
-  window.fetch = function (path, opts) {
-    if (!path.startsWith('/api/sign-in/')) {
-      return Promise.resolve({ok: false, status: 404});
-    }
-    return new Promise((resolve, reject) => {
-      const request = {
-        path,
-        opts,
-        answer: body => resolve({json: () => Promise.resolve(body)}),
-        fail: () => reject(new TypeError('Failed to fetch')),
-        answerHtml: () =>
-          resolve({json: () => Promise.reject(new SyntaxError('not JSON'))}),
-      };
-      requests.push(request);
-      if (opts.signal) {
-        const abort = () => reject(new window.DOMException('Aborted', 'AbortError'));
-        if (opts.signal.aborted) abort();
-        else opts.signal.addEventListener('abort', abort, {once: true});
-      }
-    });
-  };
-  return requests;
-}
-
-/**
- * A page whose daemon asked for the password and named `provider` as
- * its sign-in (none when undefined), with the sign-in routes played by
- * `requests`.  `el(id)` is the page's element of that id.  A daemon
- * that also lists the providers a visitor may pick is one of
- * `providers` (absent: an older daemon, which names the one alone).
- */
-function signInPage(provider, providers) {
-  const pg = page();
-  pg.requests = installSignInFetch(pg.window);
-  bootShim(pg.window);
-  pg.sock = pg.sockets[0];
-  pg.sock.fireOpen();
-  pg.sock.fireMessage(authRequired(provider, providers));
-  pg.sock.sent.length = 0;
-  pg.el = id => pg.window.document.getElementById(id);
-  return pg;
-}
-
-/** The `auth_required` of a daemon that names `provider`, and `providers` when given. */
-function authRequired(provider, providers) {
-  const frame = {type: 'auth_required', signIn: provider};
-  if (providers) frame.signInProviders = providers;
-  return frame;
-}
-
-/** The dialog's sign-in buttons of `pg`, in their order. */
-function signInButtons(pg) {
-  return Array.from(pg.window.document.querySelectorAll('.auth-modal-sign-in'));
-}
-
-// The poll intervals of these tests: the daemon's 5 s, and the 1 s floor.
-// No other timer of the shim is armed for either.
-const POLL_INTERVALS_MS = [1000, 5000];
-
-/** The sign-in's poll timers of `pg` that are still to fire. */
-function pollTimers(pg) {
-  return pg.timers.filter(
-    t => !t.ran && !t.cleared && POLL_INTERVALS_MS.includes(t.ms),
-  );
-}
-
-/** Fire the one pending poll timer of `pg`, armed for `ms`, now. */
-function firePoll(pg, ms) {
-  const pending = pollTimers(pg);
-  assert.deepStrictEqual(
-    pending.map(t => t.ms),
-    [ms],
-    'one poll is armed',
-  );
-  pg.timers.cancel(pending[0].id);
-  pending[0].ran = true;
-  pending[0].fn();
-}
-
-/**
- * Press the first sign-in button of `pg` and answer the start request
- * with `reply` (a ticket, page and code by default, with `reply` on
- * top).
- */
-async function startSignIn(pg, reply) {
-  const btn = signInButtons(pg)[0];
-  btn.click();
-  const request = pg.requests[pg.requests.length - 1];
-  assert.strictEqual(
-    request.path,
-    '/api/sign-in/start?provider=' + btn.dataset.provider,
-  );
-  request.answer({
-    ticket: 'T-1',
-    url: 'https://tunnel.example.com/device',
-    code: 'ABCD-EFGH',
-    ...reply,
-  });
-  await tick();
-}
-
-/** Fire the poll armed for `ms` and answer it with `reply`. */
-async function answerPoll(pg, ms, reply) {
-  firePoll(pg, ms);
-  pg.requests[pg.requests.length - 1].answer(reply);
-  await tick();
-}
-
-/** The `auth` frames `pg`'s socket was sent, as passwords. */
-function authPasswords(pg) {
-  return pg.sock.sent
-    .map(d => JSON.parse(d))
-    .filter(f => f.type === 'auth')
-    .map(f => f.password);
-}
-
-/**
- * The password dialog of a daemon that names a sign-in provider: the
- * button with the provider's logo beside the password box, the code
- * to enter, the polls, and the password of an approved sign-in sent as
- * a typed one and stored only after `auth_ok`.
- */
-async function testDialogSignInApproved() {
-  const pg = signInPage('google');
-  const {window, sock, requests, el} = pg;
-  const btn = el('auth-modal-sign-in-google');
-  const note = el('auth-modal-sign-in-note');
-  const input = el('auth-modal-input');
-  assert.deepStrictEqual(signInButtons(pg), [btn], 'the one provider has the one button');
-  assert.strictEqual(btn.textContent, 'Sign in with Google');
-  assert.strictEqual(btn.type, 'button', 'the button submits nothing');
-  const logo = btn.querySelector('svg.brand-logo');
-  assert.strictEqual(logo.getAttribute('aria-hidden'), 'true');
-  assert.strictEqual(
-    logo.querySelector('use').getAttribute('href'),
-    '#brand-logo-google',
-  );
-  assert.ok(
-    btn.compareDocumentPosition(input) &
-      window.Node.DOCUMENT_POSITION_FOLLOWING,
-    'the button stands above the password box, which stays',
-  );
-  assert.ok(isVisible(el('auth-modal')));
-  assert.strictEqual(note.getAttribute('aria-live'), 'polite');
-
-  // The auth_required of a quiet reconnect leaves the button alone.
-  sock.fireMessage({type: 'auth_required', signIn: 'google'});
-  assert.strictEqual(el('auth-modal-sign-in-google'), btn);
-
-  // The button asks the daemon to start a sign-in with its provider,
-  // with the header a cross-site page cannot send.
-  btn.click();
-  assert.strictEqual(requests[0].path, '/api/sign-in/start?provider=google');
-  assert.strictEqual(requests[0].opts.cache, 'no-store');
-  assert.deepStrictEqual(plain(requests[0].opts.headers), {'X-Kiss-Sign-In': 'start'});
-  assert.ok(requests[0].opts.signal instanceof window.AbortSignal);
-  assert.deepStrictEqual(
-    [btn.disabled, note.textContent],
-    [true, 'Starting the sign-in ...'],
-  );
-  requests[0].answer({
-    ticket: 'T-1',
-    url: 'https://tunnel.example.com/device',
-    completeUrl: 'https://tunnel.example.com/device?user_code=ABCD-EFGH',
-    code: 'ABCD-EFGH',
-    provider: 'google',
-    interval: 5,
-    expiresIn: 600,
-  });
-  await tick();
-  const link = note.querySelector('a');
-  assert.deepStrictEqual(
-    [link.href, link.textContent, link.target, link.rel],
-    [
-      'https://tunnel.example.com/device?user_code=ABCD-EFGH',
-      'https://tunnel.example.com/device',
-      '_blank',
-      'noopener noreferrer',
-    ],
-  );
-  assert.strictEqual(
-    note.textContent,
-    'Open https://tunnel.example.com/device and enter the code ABCD-EFGH',
-  );
-  assert.strictEqual(note.querySelector('code').textContent, 'ABCD-EFGH');
-  assert.strictEqual(btn.disabled, false);
-
-  // The poll names the ticket.  Told to wait, or left without an
-  // answer (a dead link, a proxy's error page), it asks again.
-  await answerPoll(pg, 5000, {status: 'pending'});
-  assert.strictEqual(requests[1].path, '/api/sign-in/poll');
-  assert.strictEqual(requests[1].opts.cache, 'no-store');
-  assert.deepStrictEqual(plain(requests[1].opts.headers), {'X-Kiss-Sign-In': 'T-1'});
-  assert.ok(requests[1].opts.signal instanceof window.AbortSignal);
-  firePoll(pg, 5000);
-  requests[2].fail();
-  await tick();
-  firePoll(pg, 5000);
-  requests[3].answerHtml();
-  await tick();
-  assert.strictEqual(el('auth-modal-error').textContent, '');
-
-  // Approved by the owner's account: the password goes out as a typed
-  // one and is stored only once the server has accepted it.
-  await answerPoll(pg, 5000, {status: 'ok', password: 's3cret'});
-  assert.deepStrictEqual(
-    sock.sent.map(d => JSON.parse(d)),
-    [{type: 'auth', password: 's3cret', parts: true}],
-  );
-  assert.strictEqual(window.localStorage.getItem('sorcar-remote-pwd'), null);
-  assert.deepStrictEqual([note.textContent, pollTimers(pg).length], ['', 0]);
-  sock.fireMessage({type: 'auth_ok'});
-  assert.strictEqual(
-    window.localStorage.getItem('sorcar-remote-pwd'),
-    's3cret',
-  );
-  assert.ok(!isVisible(el('auth-modal')));
-  const stored =
-    JSON.stringify(window.localStorage) + JSON.stringify(window.sessionStorage);
-  assert.ok(
-    !/T-1|ABCD-EFGH/.test(stored),
-    'neither the ticket nor the code is stored',
-  );
-  window.close();
-}
-
-/**
- * The ways a dialog sign-in ends without a password: the daemon's
- * refusal, a dead link, a denial, an expiry; and the answers that
- * arrive for a sign-in that is no longer the running one.
- */
-async function testDialogSignInRefused() {
-  const pg = signInPage('okta');
-  const {window, sock, requests, el} = pg;
-  const btn = el('auth-modal-sign-in-okta');
-  const note = el('auth-modal-sign-in-note');
-  const error = el('auth-modal-error');
-  assert.strictEqual(btn.textContent, 'Sign in with Okta');
-  assert.strictEqual(
-    btn.querySelector('use').getAttribute('href'),
-    '#brand-logo-okta',
-  );
-
-  // The daemon's refusal (403, 429, 502) is shown in its words.
-  btn.click();
-  requests[0].answer({
-    error: 'Too many sign-in attempts. Try again in a minute.',
-  });
-  await tick();
-  assert.deepStrictEqual(
-    [error.textContent, note.textContent, btn.disabled, pollTimers(pg).length],
-    ['Too many sign-in attempts. Try again in a minute.', '', false, 0],
-  );
-
-  // A new try clears the line; a dead link and an answer without a
-  // ticket have their own words.
-  btn.click();
-  assert.strictEqual(error.textContent, '');
-  requests[1].fail();
-  await tick();
-  assert.strictEqual(
-    error.textContent,
-    'The server did not answer. Try again.',
-  );
-  await startSignIn(pg, {ticket: ''});
-  assert.strictEqual(error.textContent, 'The sign-in failed. Try again.');
-
-  // A page that is no https one is text, not a link; the polls come no
-  // faster than one a second.  Another account than the owner's is
-  // denied, and nothing was sent as a password.
-  await startSignIn(pg, {url: 'http://tunnel.test/device', interval: 0.2});
-  assert.strictEqual(note.querySelector('a'), null);
-  assert.strictEqual(
-    note.textContent,
-    'Open http://tunnel.test/device and enter the code ABCD-EFGH',
-  );
-  await answerPoll(pg, 1000, {
-    status: 'denied',
-    error: 'This account is not the owner of this machine.',
-  });
-  assert.deepStrictEqual(
-    [error.textContent, note.textContent, pollTimers(pg).length],
-    ['This account is not the owner of this machine.', '', 0],
-  );
-
-  // An approval that carries no password is a failed sign-in.
-  await startSignIn(pg, {});
-  await answerPoll(pg, 5000, {status: 'ok'});
-  assert.strictEqual(error.textContent, 'The sign-in failed. Try again.');
-
-  // Past the time the daemon gave it, the sign-in ends without
-  // another request.
-  await startSignIn(pg, {expiresIn: 10});
-  freezeClock(window, FROZEN_NOW_MS + 11_000);
-  const asked = requests.length;
-  firePoll(pg, 5000);
-  assert.deepStrictEqual(
-    [error.textContent, requests.length, pollTimers(pg).length],
-    ['The sign-in expired. Try again.', asked, 0],
-  );
-  freezeClock(window, FROZEN_NOW_MS);
-
-  // A second press replaces the running sign-in: the answer to the
-  // first one's poll is dropped, whatever it says.
-  await startSignIn(pg, {});
-  firePoll(pg, 5000);
-  const stalePoll = requests[requests.length - 1];
-  btn.click();
-  const staleStart = requests[requests.length - 1];
-  stalePoll.answer({status: 'ok', password: 'stale'});
-  await tick();
-  assert.deepStrictEqual(authPasswords(pg), []);
-
-  // A daemon that names no provider any more (its owner signed out),
-  // or one this page does not know, has the password box alone; the
-  // answer to the start then arms nothing.
-  sock.fireMessage({type: 'auth_required'});
-  assert.strictEqual(el('auth-modal-sign-in-block'), null);
-  staleStart.answer({ticket: 'T-2', url: 'https://t.test/device', code: 'X'});
-  await tick();
-  assert.strictEqual(pollTimers(pg).length, 0);
-  sock.fireMessage({type: 'auth_required', signIn: 'evil'});
-  assert.strictEqual(el('auth-modal-sign-in-block'), null);
-  sock.fireMessage({type: 'auth_required', signIn: 'okta'});
-  sock.fireMessage({type: 'auth_required', signIn: 'google'});
-  assert.deepStrictEqual(
-    signInButtons(pg).map(b => b.textContent),
-    ['Sign in with Google'],
-    'the button of the provider named last, alone',
-  );
-
-  // A wrong password typed while the sign-in runs: the approved
-  // sign-in's password waits for the server's answer to it, then goes.
-  await startSignIn(pg, {});
-  await unlockWith(pg, 'typo');
-  await answerPoll(pg, 5000, {status: 'ok', password: 'right'});
-  assert.deepStrictEqual(authPasswords(pg), ['typo']);
-  sock.fireMessage({type: 'auth_required', signIn: 'google'});
-  assert.deepStrictEqual(authPasswords(pg), ['typo', 'right']);
-
-  // A password the owner changed meanwhile is refused like a typed
-  // one: the dialog asks again.  Cancel then ends the running sign-in
-  // with the dialog.
-  sock.fireMessage({type: 'auth_required', signIn: 'google'});
-  await startSignIn(pg, {});
-  assert.strictEqual(pollTimers(pg).length, 1);
-  el('auth-modal-cancel').click();
-  await tick();
-  assert.deepStrictEqual(
-    [pollTimers(pg).length, isVisible(el('auth-modal'))],
-    [0, false],
-  );
-  window.close();
-
-  // A page without the dialog (the prompt() fallback) gets no button.
-  const bare = page({noModal: true});
-  bare.window.prompt = () => null;
-  bootShim(bare.window);
-  bare.sockets[0].fireOpen();
-  bare.sockets[0].fireMessage({type: 'auth_required', signIn: 'google'});
-  await tick();
-  assert.deepStrictEqual(signInButtons(bare), []);
-  bare.window.close();
-}
-
-/**
- * A daemon whose owner let other people sign in lists every provider
- * (`signInProviders`): the dialog has a button for each, in the
- * daemon's order, and each starts a sign-in with its own provider.  The
- * approval of a user the owner allowed carries a session token, which
- * is sent and stored as a typed password is.
- */
-async function testDialogSignInProviders() {
-  const pg = signInPage('google', ['google', 'okta']);
-  const {window, sock, requests, el} = pg;
-  const [google, okta] = signInButtons(pg);
-  const note = el('auth-modal-sign-in-note');
-  const input = el('auth-modal-input');
-  assert.strictEqual(signInButtons(pg).length, 2);
-  assert.deepStrictEqual(
-    [google.id, google.textContent, google.dataset.provider, google.type],
-    ['auth-modal-sign-in-google', 'Sign in with Google', 'google', 'button'],
-  );
-  assert.deepStrictEqual(
-    [okta.id, okta.textContent, okta.dataset.provider, okta.type],
-    ['auth-modal-sign-in-okta', 'Sign in with Okta', 'okta', 'button'],
-  );
-  assert.deepStrictEqual(
-    [google, okta].map(b => b.querySelector('use').getAttribute('href')),
-    ['#brand-logo-google', '#brand-logo-okta'],
-  );
-  const FOLLOWING = window.Node.DOCUMENT_POSITION_FOLLOWING;
-  assert.ok(google.compareDocumentPosition(okta) & FOLLOWING, 'the owner\u2019s provider is first');
-  assert.ok(okta.compareDocumentPosition(note) & FOLLOWING, 'one note under the buttons');
-  assert.ok(note.compareDocumentPosition(input) & FOLLOWING, 'the password box stays, below');
-
-  // Okta's button starts a sign-in with Okta; neither button can be
-  // pressed until the daemon has answered.
-  okta.click();
-  assert.strictEqual(requests[0].path, '/api/sign-in/start?provider=okta');
-  assert.deepStrictEqual(plain(requests[0].opts.headers), {'X-Kiss-Sign-In': 'start'});
-  assert.deepStrictEqual(
-    [google.disabled, okta.disabled, note.textContent],
-    [true, true, 'Starting the sign-in ...'],
-  );
-  requests[0].answer({ticket: 'T-okta', url: 'https://tunnel.example.com/device', code: 'OKTA-CODE'});
-  await tick();
-  assert.deepStrictEqual([google.disabled, okta.disabled], [false, false]);
-  assert.strictEqual(note.querySelector('code').textContent, 'OKTA-CODE');
-
-  // The auth_required of a quiet reconnect names the same providers:
-  // the buttons and the code on show stay.
-  sock.fireMessage(authRequired('google', ['google', 'okta']));
-  assert.deepStrictEqual(signInButtons(pg), [google, okta]);
-  assert.strictEqual(note.querySelector('code').textContent, 'OKTA-CODE');
-
-  // The other button replaces the running sign-in with one of its
-  // provider: the first one's poll answer is dropped.
-  firePoll(pg, 5000);
-  const stalePoll = requests[1];
-  google.click();
-  assert.strictEqual(requests[2].path, '/api/sign-in/start?provider=google');
-  assert.ok(stalePoll.opts.signal.aborted);
-  stalePoll.answer({status: 'ok', password: 'stale'});
-  requests[2].answer({ticket: 'T-google', url: 'https://tunnel.example.com/device', code: 'GOOG-CODE'});
-  await tick();
-  assert.deepStrictEqual(authPasswords(pg), []);
-  assert.strictEqual(note.querySelector('code').textContent, 'GOOG-CODE');
-
-  // Approved by a user the owner allowed: the session token of the
-  // answer goes out as a typed password and is stored after auth_ok.
-  await answerPoll(pg, 5000, {status: 'ok', password: 'token-of-b', user: 'b@y.org'});
-  assert.deepStrictEqual(plain(requests[3].opts.headers), {'X-Kiss-Sign-In': 'T-google'});
-  assert.deepStrictEqual(authPasswords(pg), ['token-of-b']);
-  assert.strictEqual(window.localStorage.getItem('sorcar-remote-pwd'), null);
-  sock.fireMessage({type: 'auth_ok'});
-  assert.strictEqual(window.localStorage.getItem('sorcar-remote-pwd'), 'token-of-b');
-  assert.ok(!isVisible(el('auth-modal')));
-
-  // The list is what counts once the daemon sends one: each provider
-  // once, those this page knows only, none for an empty list whatever
-  // `signIn` says.  A changed list replaces the buttons and ends the
-  // sign-in whose code was under them.
-  sock.fireMessage(authRequired('google', ['google', 'okta']));
-  await startSignIn(pg, {});
-  assert.strictEqual(pollTimers(pg).length, 1);
-  sock.fireMessage(authRequired('okta', ['okta', 'evil', 'okta', 7]));
-  assert.deepStrictEqual(signInButtons(pg).map(b => b.id), ['auth-modal-sign-in-okta']);
-  assert.deepStrictEqual(
-    [pollTimers(pg).length, el('auth-modal-sign-in-note').textContent],
-    [0, ''],
-  );
-  sock.fireMessage(authRequired('google', []));
-  assert.strictEqual(el('auth-modal-sign-in-block'), null);
-  window.close();
-}
-
-/** Fire the outstanding sign-in request's real watchdog now. */
-function fireRequestTimeout(pg) {
-  const pending = pg.timers.filter(t => !t.ran && !t.cleared && t.ms === 20_000);
-  assert.strictEqual(pending.length, 1, 'one request watchdog is armed');
-  pg.timers.cancel(pending[0].id);
-  pending[0].ran = true;
-  pending[0].fn();
-}
-
-/** A hung start or poll is aborted by its deadline, Cancel, or a new run. */
-async function testDialogSignInHungRequest() {
-  const pg = signInPage('google');
-  const {window, sock, requests, el} = pg;
-  const btn = el('auth-modal-sign-in-google');
-
-  btn.click();
-  fireRequestTimeout(pg);
-  await tick();
-  assert.ok(requests[0].opts.signal.aborted);
-  assert.strictEqual(el('auth-modal-error').textContent, 'The server did not answer. Try again.');
-  assert.strictEqual(btn.disabled, false);
-
-  await startSignIn(pg, {});
-  firePoll(pg, 5000);
-  fireRequestTimeout(pg);
-  await tick();
-  assert.ok(requests[2].opts.signal.aborted);
-  assert.strictEqual(el('auth-modal-error').textContent, '');
-  assert.strictEqual(pollTimers(pg).length, 1, 'a timed-out poll is retried');
-
-  firePoll(pg, 5000);
-  el('auth-modal-cancel').click();
-  assert.ok(requests[3].opts.signal.aborted, 'Cancel aborts its outstanding poll');
-  assert.ok(!isVisible(el('auth-modal')));
-
-  sock.fireMessage({type: 'auth_required', signIn: 'google'});
-  await startSignIn(pg, {});
-  firePoll(pg, 5000);
-  btn.click();
-  assert.ok(requests[5].opts.signal.aborted, 'a new run aborts the old poll');
-  assert.strictEqual(requests[6].path, '/api/sign-in/start?provider=google');
-  requests[6].answer({error: 'stopped'});
-  await tick();
-  window.close();
-}
-
-/** Type `text` into the dialog of `pg` and press Unlock. */
-async function unlockWith(pg, text) {
-  pg.el('auth-modal-input').value = text;
-  pg.el('auth-modal-ok').click();
-  await tick();
-}
-
 async function run() {
   const shimJs = readShimJs();
-
-  try {
-    await testDialogSignInApproved();
-    ok('the dialog signs in with the provider the daemon names');
-  } catch (err) {
-    fail('dialog sign-in (approved)', err);
-  }
-  try {
-    await testDialogSignInRefused();
-    ok('a refused, denied, expired or replaced dialog sign-in sends nothing');
-  } catch (err) {
-    fail('dialog sign-in (refused)', err);
-  }
-  try {
-    await testDialogSignInProviders();
-    ok('the dialog has a sign-in button for each provider the daemon lists');
-  } catch (err) {
-    fail('dialog sign-in (several providers)', err);
-  }
-  try {
-    await testDialogSignInHungRequest();
-    ok('a hung dialog request is aborted by its deadline, Cancel or replacement');
-  } catch (err) {
-    fail('dialog sign-in (hung request)', err);
-  }
 
   for (const mode of ['reject', 'throw']) {
     const {window, sockets} = page();
@@ -993,8 +287,16 @@ async function run() {
       fail('saved password not replayed', err);
     }
 
+    // A frame for the connection that is up alone (a terminal's
+    // keystrokes) is refused while none is, and waits in no queue (the
+    // frames that follow `auth_ok` below are without it); on the
+    // connection that is up it goes out at once.
+    assert.strictEqual(api.postLive({type: 'terminalInput', data: 'a'}), false);
     s0.sent.length = 0;
     s0.fireMessage({type: 'auth_ok'});
+    assert.strictEqual(api.postLive({type: 'terminalInput', data: 'b'}), true);
+    const live = JSON.parse(s0.sent.pop());
+    assert.deepStrictEqual([live.type, live.data], ['terminalInput', 'b']);
     try {
       assert.deepStrictEqual(
         s0.sent.map(d => JSON.parse(d).type),
@@ -1251,7 +553,9 @@ async function run() {
       offlineShell: true,
       reloads,
     });
-    window.prompt = function () {
+    const nativePrompts = [];
+    window.prompt = function (label) {
+      nativePrompts.push(label);
       return 'promptpwd';
     };
     bootShim(window);
@@ -1268,17 +572,21 @@ async function run() {
       fail('opaque-origin open handshake broken', err);
     }
 
+    // This page has no password view to ask in: the browser's own
+    // prompt is not asked in its place, and no guess is sent.
     sock.sent.length = 0;
     sock.fireMessage({type: 'auth_required'});
     await tick();
     try {
-      assert.ok(
-        sock.sent.some(d => /"type":"auth"/.test(d) && /promptpwd/.test(d)),
-        'missing modal nodes must fall back to prompt()',
+      assert.deepStrictEqual(
+        nativePrompts,
+        [],
+        'missing password-view nodes must not fall back to window.prompt()',
       );
-      ok('missing auth-modal nodes fall back to prompt()');
+      assert.deepStrictEqual(sock.sent, [], 'no guess is sent');
+      ok('missing password-view nodes never fall back to window.prompt()');
     } catch (err) {
-      fail('prompt() fallback broken', err);
+      fail('a page without the password view used window.prompt()', err);
     }
 
     sock.sent.length = 0;
@@ -1568,6 +876,48 @@ async function run() {
       );
     } catch (err) {
       fail('pre-parse ordering broken', err);
+    }
+    window.close();
+  }
+
+  {
+    // A password asked for while the page is still parsing opens the
+    // password view inside a hidden #app: the ``daemonStatus`` that
+    // puts #app on screen waits in the queue, and a browser gives the
+    // keyboard to no field of a hidden box, so the view's own focus()
+    // comes to nothing there.  The flush hands the keyboard to the
+    // password field once #app is shown.  (No task may pass before
+    // the flush here: jsdom ends its parse on the next one.)
+    const {window, sockets} = page();
+    window.eval(shimJs + '\n//# sourceURL=ws-shim.js');
+    const doc = window.document;
+    const sock = sockets[0];
+    sock.fireOpen();
+    sock.fireMessage({type: 'auth_required'});
+    const app = doc.getElementById('app');
+    const field = doc.getElementById('auth-modal-input');
+    try {
+      assert.ok(
+        isVisible(doc.getElementById('auth-modal')),
+        'the password view opened while the page parsed',
+      );
+      assert.ok(!isVisible(app), '#app waits for the queued daemonStatus');
+      assert.strictEqual(doc.activeElement, doc.body);
+      doc.dispatchEvent(new window.Event('DOMContentLoaded', {bubbles: true}));
+      assert.ok(isVisible(app), 'the flush puts #app on screen');
+      assert.strictEqual(
+        doc.activeElement,
+        field,
+        'the password field has the keyboard once #app is shown',
+      );
+      ok(
+        'a password view opened while the page parsed takes the keyboard at the flush',
+      );
+    } catch (err) {
+      fail(
+        'password view opened while parsing: the keyboard is not handed over',
+        err,
+      );
     }
     window.close();
   }
@@ -1883,13 +1233,12 @@ async function run() {
         'the app is told the connection is down (reconnecting banner)',
       );
       const backoff = timers[timers.length - 1];
-      assert.notStrictEqual(backoff.ms, 15000, 'a reconnect is scheduled');
+      assert.ok(
+        backoff.ms >= 500 && backoff.ms < 1000,
+        `first retry: ${backoff.ms}`,
+      );
       backoff.fn();
       assert.strictEqual(sockets.length, 2, 'the backoff opens a new socket');
-      // A stale-check callback that outlives its socket is a no-op.
-      const stale = timers.filter(t => t.ms === 15000);
-      stale[stale.length - 1].fn();
-      assert.strictEqual(sockets.length, 2);
       ok('a half-open socket is dropped by the stale check and reconnected');
     } catch (err) {
       fail('stale-socket detection broken', err);
@@ -1899,8 +1248,6 @@ async function run() {
       // a socket that dies right after auth_ok (a daemon that accepts
       // the connection and then drops it during the replay) escalates
       // the next delay instead of retrying every half second.
-      const first = timers[timers.length - 1];
-      assert.ok(first.ms >= 500 && first.ms < 1000, `first retry: ${first.ms}`);
       const s1 = sockets[1];
       s1.fireOpen();
       s1.fireMessage({type: 'auth_ok'});
@@ -1924,6 +1271,16 @@ async function run() {
       s2.fireClose();
       const third = timers[timers.length - 1];
       assert.ok(third.ms >= 500 && third.ms < 1000, `forgiven: ${third.ms}`);
+      // A socket that is closing is left to its ``onclose``: the check
+      // armed when it was created neither drops it nor runs again.
+      third.fn();
+      const check = timers[timers.length - 1];
+      assert.strictEqual(check.ms, 15000, 'a new socket arms the stale check');
+      sockets[3].readyState = window.WebSocket.CLOSING;
+      now += 45000;
+      check.fn();
+      assert.strictEqual(sockets[3].closed, false, 'not dropped');
+      assert.strictEqual(timers[timers.length - 1], check, 'not re-armed');
       ok(
         'the backoff escalates across short-lived sessions and resets after a stable one',
       );
@@ -2074,6 +1431,149 @@ async function run() {
     window.close();
   }
 
+  // Audit 2026-12-13 (W1-14): a page script whose response neither
+  // ends nor fails fires no event, and the parser waited for it for
+  // good.  The guard's minute is the window's 60 s timer, kept here
+  // and run by hand; re-evaluating the guard stands for the reloaded
+  // document, as above.
+  {
+    const STALLS = 'sorcar-asset-stalls';
+    const opened = [];
+    // A parsing document whose 60 s timers `minute()` runs; `opts` are
+    // buildDom's.
+    const parsing = opts => {
+      const reloads = [];
+      const {window} = buildDom({...opts, reloads});
+      opened.push(window);
+      const sockets = [];
+      installFakeWebSocket(window, sockets, {connecting: true});
+      const abandoned = [];
+      window.addEventListener('kiss-load-abandoned', e => abandoned.push(e));
+      const waits = new Set();
+      let armed = 0;
+      const {setTimeout: set, clearTimeout: clear} = window;
+      window.setTimeout = (fn, ms) => {
+        if (ms !== 60000) return set.call(window, fn, ms);
+        armed++;
+        waits.add(fn);
+        return fn;
+      };
+      window.clearTimeout = id => {
+        if (!waits.delete(id)) clear.call(window, id);
+      };
+      const escaped = [];
+      window.addEventListener('error', e => escaped.push(e.message));
+      return {
+        window,
+        reloads,
+        sockets,
+        abandoned,
+        waits,
+        escaped,
+        armed: () => armed,
+        stalls: () => window.sessionStorage.getItem(STALLS),
+        guard: () =>
+          window.eval(readAssetGuardJs() + '\n//# sourceURL=asset-guard.js'),
+        arrive: () => {
+          const script = window.document.createElement('script');
+          window.document.head.appendChild(script);
+          script.dispatchEvent(new window.Event('load'));
+        },
+        minute: () => {
+          const due = [...waits];
+          waits.clear();
+          due.forEach(fn => fn());
+        },
+      };
+    };
+    try {
+      const page = parsing();
+      page.guard();
+      assert.strictEqual(page.window.document.readyState, 'loading');
+      page.arrive();
+      assert.deepStrictEqual(
+        [page.armed(), page.waits.size, page.reloads.length],
+        [2, 1, 0],
+        'an asset that arrives begins the wait again',
+      );
+      page.minute();
+      assert.deepStrictEqual([page.reloads.length, page.stalls()], [1, '1']);
+      // An asset that arrives while the reload is on its way.
+      page.arrive();
+      page.minute();
+      assert.deepStrictEqual([page.reloads.length, page.stalls()], [1, '1']);
+      page.guard();
+      page.minute();
+      assert.deepStrictEqual([page.reloads.length, page.stalls()], [2, '2']);
+      // The third document in a row is given up.  Its transport, there
+      // since before the script that stalls, keeps a frame for the end
+      // of the parse: that frame goes, and no later one is handed out,
+      // a frame of the daemon's or word of the connection (a main.js
+      // that ran before the script that stalls would uncover the page
+      // at the `daemonStatus` of the next connection).
+      page.guard();
+      const seen = [];
+      page.window.addEventListener('message', ev => seen.push(ev.data.type));
+      page.window.eval(shimJs + '\n//# sourceURL=ws-shim.js');
+      page.sockets[0].fireOpen();
+      page.sockets[0].fireMessage({type: 'auth_ok'});
+      assert.deepStrictEqual([seen, page.abandoned.length], [[], 0]);
+      page.minute();
+      page.sockets[0].fireMessage({type: 'tabsState', tabs: []});
+      page.sockets[0].fireClose();
+      assert.deepStrictEqual(
+        [page.reloads.length, page.stalls(), page.abandoned.length, seen],
+        [2, '2', 1, []],
+      );
+      // It says so where the spinner was, in a node the transport does
+      // not write to, and reloads at the user's word.
+      const overlay = page.window.document.getElementById('kiss-server-loading');
+      assert.deepStrictEqual(
+        [...overlay.children].map(el => [el.tagName, el.className, el.id, el.textContent]),
+        [
+          ['DIV', 'kiss-server-loading-msg', '', 'The page did not finish loading.'],
+          ['BUTTON', 'auth-modal-btn auth-modal-ok', '', 'Reload'],
+        ],
+      );
+      overlay.querySelector('button').click();
+      assert.strictEqual(page.reloads.length, 3);
+      // It parses after all: both reloads are back, and an asset
+      // added later is not waited for.
+      page.guard();
+      await tick();
+      assert.deepStrictEqual([page.waits.size, page.stalls()], [0, null]);
+      const before = page.armed();
+      page.arrive();
+      assert.strictEqual(page.armed(), before);
+
+      // Without storage there is no loop guard, so no reload: the first
+      // document is given up, here one with no overlay to say it in.
+      // The end of the parse is no error either.
+      const bare = parsing({noModal: true});
+      const refuse = () => {
+        throw new Error('SecurityError');
+      };
+      bare.window.Storage.prototype.getItem = refuse;
+      bare.window.Storage.prototype.removeItem = refuse;
+      bare.guard();
+      bare.minute();
+      bare.arrive();
+      bare.minute();
+      await tick();
+      assert.deepStrictEqual(
+        [bare.reloads, bare.abandoned.length, bare.waits.size, bare.escaped],
+        [[], 1, 0, []],
+      );
+      ok(
+        'a page asset that never arrives reloads twice in a row at most, ' +
+          'then the document is given up',
+      );
+    } catch (err) {
+      fail('stalled asset recovery broken', err);
+    }
+    opened.forEach(window => window.close());
+  }
+
   // A bare spinner for a long outage leaves the user guessing whether
   // waiting helps.  After OVERLAY_ESCALATE_MS the overlay must say how
   // long it has been trying, hint at the fix and offer "Retry now",
@@ -2212,12 +1712,18 @@ async function run() {
     const overlay = doc.getElementById('kiss-server-loading');
     const app = doc.getElementById('app');
     const modal = doc.getElementById('auth-modal');
-    assert.ok(isVisible(app), 'app revealed while auth modal is open');
-    assert.ok(isVisible(modal), 'auth modal is open on auth_required');
-    ok('auth_required opens the modal over a revealed #app');
+    // The password view is the page while it is open: #app is on
+    // screen for it, and body.auth-view-open (main.css) lays nothing
+    // of the app out with it.
+    const asksAlone = () => doc.body.classList.contains('auth-view-open');
+    assert.ok(isVisible(app), '#app is on screen for the password view');
+    assert.ok(isVisible(modal), 'the password view is open on auth_required');
+    assert.ok(asksAlone(), 'the open password view is the page');
+    ok('auth_required shows the password view as the page, with no app under it');
     doc.getElementById('auth-modal-cancel').click();
     await tick();
     try {
+      assert.ok(!asksAlone(), 'a cancelled view no longer stands for the page');
       assert.ok(
         !isVisible(app),
         'BYPASS: #app must be re-hidden after the password prompt is ' +
@@ -2273,8 +1779,9 @@ async function run() {
       );
       assert.ok(
         isVisible(doc.getElementById('app')),
-        'the app is revealed under the dialog again',
+        '#app is on screen for the password view again',
       );
+      assert.ok(asksAlone(), 'the re-opened password view is the page again');
       assert.strictEqual(
         doc.getElementById('kiss-server-loading-action'),
         null,
@@ -2299,6 +1806,7 @@ async function run() {
         !isVisible(doc.getElementById('auth-modal')),
         'auth_ok closes a pending dialog',
       );
+      assert.ok(!asksAlone(), 'auth_ok gives the page to the app');
       sock3.fireClose();
       const sock4 = fireReconnect(pg);
       sock4.fireOpen();
@@ -2436,64 +1944,51 @@ async function run() {
     window.close();
   }
 
-  // SECURITY (R4-1): without the dialog markup the shim falls back to
-  // window.prompt(), which answers synchronously.  A wrong password
-  // there, the auth_failed that follows, the reconnect and the next
-  // auth_required must prompt AGAIN: the resolved fallback promise
-  // must not linger as "a prompt is pending", which made every later
-  // _promptForPassword a no-op and left the revealed app without any
-  // way to log in.
+  // SECURITY (R4-1): a page without the password view's markup has
+  // nowhere to ask.  It never asks through window.prompt() (the app
+  // opens no native dialog), and it never keeps the app that
+  // auth_required revealed: it is gated as after a Cancel, at every
+  // auth_required.  The answer that settled at once must not linger as
+  // "a prompt is pending" either: the page a later auth_ok admits
+  // (another tab stored the password) is revealed.
   {
     const pg = page({noModal: true});
     const {window, sockets} = pg;
-    const answers = ['wrong', 'right'];
     const prompts = [];
     window.prompt = function (label) {
       prompts.push(label);
-      return answers.shift();
+      return 'guess';
     };
     bootShim(window);
     const doc = window.document;
     const app = doc.getElementById('app');
+    const gated = {type: 'daemonStatus', connected: false, reconnecting: false};
     try {
       const s0 = sockets[0];
       s0.fireOpen();
+      const sentAtOpen = s0.sent.length;
       s0.fireMessage({type: 'auth_required'});
       await tick();
-      assert.strictEqual(prompts.length, 1, 'the native prompt asked once');
-      assert.deepStrictEqual(JSON.parse(s0.sent[s0.sent.length - 1]), {
-        type: 'auth',
-        password: 'wrong',
-        parts: true,
-      });
-      s0.fireMessage({
-        type: 'error',
-        code: 'auth_failed',
-        text: 'That password is not correct.',
-      });
-      assert.ok(!isVisible(app), 'auth_failed re-gates the app');
+      assert.deepStrictEqual(prompts, [], 'the native prompt is never asked');
+      assert.strictEqual(s0.sent.length, sentAtOpen, 'no guess is sent');
+      assert.ok(!isVisible(app), 'a page that cannot ask is gated');
+      assert.deepStrictEqual(plain(pg.statuses[pg.statuses.length - 1]), gated);
       s0.fireClose();
       const s1 = fireReconnect(pg);
       s1.fireOpen();
+      const sentAtReopen = s1.sent.length;
       s1.fireMessage({type: 'auth_required'});
-      assert.strictEqual(
-        prompts.length,
-        2,
-        'the next auth_required prompts again instead of being swallowed by a stale pending prompt',
-      );
       await tick();
-      assert.deepStrictEqual(JSON.parse(s1.sent[s1.sent.length - 1]), {
-        type: 'auth',
-        password: 'right',
-        parts: true,
-      });
+      assert.deepStrictEqual(prompts, [], 'nor at the next auth_required');
+      assert.strictEqual(s1.sent.length, sentAtReopen);
+      assert.ok(!isVisible(app), 'the page stays gated');
       s1.fireMessage({type: 'auth_ok'});
-      assert.ok(isVisible(app), 'the right password reveals the app');
+      assert.ok(isVisible(app), 'the page the server admits is revealed');
       ok(
-        'the native-prompt fallback re-prompts after a wrong password (no stale pending prompt)',
+        'a page without the password view is gated and never asks through window.prompt()',
       );
     } catch (err) {
-      fail('native-prompt fallback re-prompt broken', err);
+      fail('a page without the password view is not gated', err);
     }
     window.close();
   }
@@ -2997,17 +2492,23 @@ async function run() {
   {
     // The macOS standalone app's popup window (named by
     // media/appWindow.html) marks its connection so the daemon can
-    // tell whether the window is open; any other page connects bare.
+    // tell whether the window is open, and names its window's bounds,
+    // by which the daemon finds the window; any other page connects
+    // bare.
     const {window, sockets} = page({noOverlay: true});
     window.name = 'kiss-app-window';
+    const bounds = {screenX: 123, screenY: 77, outerWidth: 640, outerHeight: 480};
+    for (const [name, value] of Object.entries(bounds)) {
+      Object.defineProperty(window, name, {value, configurable: true});
+    }
     bootShim(window);
     try {
       assert.strictEqual(
         sockets[0].url,
-        'wss://example.test/ws?appWindow=1',
-        'the popup marks its connection',
+        'wss://example.test/ws?appWindow=1&bounds=123,77,640,480',
+        'the popup marks its connection and names its bounds',
       );
-      ok('the standalone app window connects as /ws?appWindow=1');
+      ok('the standalone app window connects as /ws?appWindow=1&bounds=...');
     } catch (err) {
       fail('standalone app window connection broken', err);
     }

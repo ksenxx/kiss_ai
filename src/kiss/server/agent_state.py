@@ -22,7 +22,7 @@ from __future__ import annotations
 import logging
 import queue
 import threading
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from kiss.core.locked import locked_call
 
@@ -57,11 +57,11 @@ def drain_queue(q: queue.Queue[str]) -> None:
     Args:
         q: The queue to empty.
     """
-    while not q.empty():
+    while True:
         try:
             q.get_nowait()
-        except queue.Empty:  # pragma: no cover — race guard
-            break
+        except queue.Empty:
+            return
 
 
 def thread_alive(thread: threading.Thread | None) -> bool:
@@ -104,6 +104,7 @@ class AgentState:
         "tab_id",
         "parent_task_id",
         "server_owned",
+        "admitted_by",
         "stop_event",
         "task_thread",
         "user_answer_queue",
@@ -121,9 +122,13 @@ class AgentState:
         "interrupted_by_shutdown",
         "stop_acknowledged",
         "frontend_closed",
+        "closed_by_run",
+        "publication",
         "use_parallel",
         "last_user_prompt",
         "client_run_token",
+        "run_start_ms",
+        "sender",
     )
 
     def __init__(
@@ -145,6 +150,12 @@ class AgentState:
         self.tab_id: str = tab_id
         self.parent_task_id: str | None = parent_task_id
         self.server_owned: bool = server_owned
+        # The label of the agent server that admitted this run (its
+        # ``_admission``, not the server: this state outlives it), set
+        # where it does; ``None`` for a run no server admitted.  A
+        # server that stops sweeps its own runs and these, not another
+        # server's.
+        self.admitted_by: object | None = None
         self.stop_event: threading.Event | None = stop_event
         self.task_thread: threading.Thread | None = task_thread
         self.user_answer_queue: queue.Queue[str] | None = None
@@ -213,6 +224,16 @@ class AgentState:
         # alive.  Reset with the other per-run flags when the run ends.
         self.stop_acknowledged: bool = False
         self.frontend_closed: bool = False
+        # Whether the close that marked the state named its run (an API
+        # client's close of its own tab, ``_close_tab``): the next run
+        # started in the tab is another one's and does not inherit it.
+        self.closed_by_run: bool = False
+        # The registry generation the run published its tab with
+        # (``_cmd_run``): ``0`` when the tab was closed meanwhile, ``None``
+        # for a run whose tab is client-local (a sub-agent's).  What the
+        # run's script changes of the tab is published only while the tab
+        # is still at it.
+        self.publication: int | None = None
         self.use_parallel: bool = True
         self.last_user_prompt: str = ""
         # The client-minted per-submission ``taskId`` of the ``run``
@@ -223,6 +244,20 @@ class AgentState:
         # kill a NEWER run that reused the same synthetic ``api-…``
         # tab after the original run finished.
         self.client_run_token: str = ""
+        # When the run this state executes began (ms since the epoch),
+        # from its admission to its end; 0 for a state that no ``run``
+        # command made (a sub-agent's).  The ``startTs`` of every status
+        # that shows the run, by which a page's Stop names the run it
+        # was pressed for (``_cmd_stop``).
+        self.run_start_ms: int = 0
+        # The stamps of the ``run`` command this state's task works for
+        # that say who sent it (``user``, ``isOwner``, ``userEpoch``, see
+        # ``ServerApi._stamp_sender``), from the registration of the
+        # run on: whose run it is can be asked before its worker has an
+        # agent (``TaskRunner._removed_user_refusal``).  A state that no
+        # ``run`` command made (a helper of a task) has those of the
+        # task it helps, from its registration on.
+        self.sender: dict[str, Any] = {}
 
     @property
     def is_subagent(self) -> bool:

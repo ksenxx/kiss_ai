@@ -69,7 +69,7 @@ from kiss.tests.webapp.test_mobile_swipe_screens import (
 from kiss.tests.webapp.test_sidebar_menus import _show_panel
 from kiss.tests.webapp.test_workspace_sections import (
     _open_page,
-    _show_section,
+    _show_view,
     browser,  # noqa: F401  (module fixture used by param name)
 )
 
@@ -78,7 +78,8 @@ _ORDER = [
     "font-step -1", "font-step 1",
 ]
 _INFO_ORDER = [
-    "settings-btn", "terminal-btn", "browser-btn", "autocommit-btn", "create-pr-btn",
+    "settings-btn", "terminal-btn", "browser-btn", "office-btn", "autocommit-btn",
+    "create-pr-btn",
 ]
 
 # The boxes [left, top, right, bottom] of the Chats panel, the strip,
@@ -337,7 +338,7 @@ def test_font_buttons_resize_the_page_the_editors_and_the_terminal(browser, harn
 
         # A diff and a file opened now start one step above Monaco's
         # default; open, they follow the next step.
-        _show_section(page, "meta-scm")
+        _show_view(page, "scm")
         commit = page.locator(f"#scm-graph .scm-commit[data-scm-sha='{harness.shas['second']}']")
         commit.click()
         commit.locator("xpath=..").locator(".scm-commit-files .scm-row").nth(1).click()

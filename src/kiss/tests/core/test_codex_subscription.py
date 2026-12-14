@@ -17,12 +17,14 @@ Unreachable without test doubles, documented rather than mocked: the
 :func:`codex_device_login` (a binary that exists but cannot be executed).
 """
 
+import functools
 import json
 import os
 import subprocess
 import sys
 import threading
 import time
+import tracemalloc
 from pathlib import Path
 from types import FrameType
 from typing import Any
@@ -45,22 +47,27 @@ from kiss.core.models.codex_model import (
     codex_cli_env,
     codex_device_login,
 )
-from kiss.core.user_config import DEFAULTS, apply_config_to_env
+from kiss.core.user_config import API_KEY_ENV_VARS, DEFAULTS, apply_config_to_env, save_api_key
 from kiss.server.commands import _CommandsMixin
 from kiss.tests.conftest import install_cli_script, posix_only
+from kiss.tests.server.pause import Pause, any_call
 
 pytestmark = posix_only("the fake codex is a POSIX script")
 
 FINAL_TEXT = "SUBSCRIPTION-OK"
 
 # The fake ``codex``: ``login status`` prints $cfg[status] on stderr and
-# exits per $cfg[status_exit]; ``login --device-auth`` prints the
+# exits per $cfg[status_exit]; ``login --device-auth`` waits
+# $cfg[login_wait] seconds, prints the
 # device-code banner (ANSI colored like the real CLI), then sleeps
 # $cfg[login_sleep] and exits per $cfg[login_exit], after writing
-# $cfg[stderr_noise_lines] log lines to stderr; ``exec`` records argv
-# + the credential variables it sees, waits for the file $cfg[turn_gate]
-# to exist when one is named, prints the events and exits per
-# $cfg[turn_exit].
+# $cfg[stderr_noise_lines] log lines to stderr; after the banner it
+# writes to each pipe a run without a newline and $cfg[late_noise_lines]
+# lines, then creates the file $cfg[login_gate] + ".reached" and stays
+# until the file $cfg[login_gate] exists (a minute at most) when one is
+# named; ``exec`` records argv + the credential variables it sees, waits
+# for the file $cfg[turn_gate] to exist when one is named, prints the
+# events and exits per $cfg[turn_exit].
 _FAKE_CODEX = """#!/usr/bin/env python3
 import json, os, sys, pathlib, time
 cfg = json.loads(pathlib.Path({cfg_path!r}).read_text())
@@ -75,6 +82,7 @@ if sys.argv[1:3] == ["login", "--device-auth"]:
     for i in range(cfg.get("stderr_noise_lines", 0)):
         sys.stderr.write("2026-10-26T20:45:33Z DEBUG codex_core::auth: polling %d\\n" % i)
     sys.stderr.flush()
+    time.sleep(cfg.get("login_wait", 0))
     if cfg.get("login_banner", True):
         print("\\nWelcome to Codex [v\\x1b[90m0.163.0\\x1b[0m]\\n")
         print("1. Open this link in your browser and sign in to your account")
@@ -83,6 +91,19 @@ if sys.argv[1:3] == ["login", "--device-auth"]:
         print("   \\x1b[1m2YCJ-GJHWN\\x1b[0m\\n", flush=True)
     else:
         sys.stderr.write("device code login is not available\\n")
+    late = cfg.get("late_noise_lines", 0)
+    for pipe in (sys.stdout, sys.stderr):
+        pipe.write("." * (64 * late))
+    for i in range(late):
+        print("still waiting for the code to be entered %d" % i)
+        sys.stderr.write("2026-10-26T20:45:34Z DEBUG codex_core::auth: late polling %d\\n" % i)
+    sys.stdout.flush()
+    gate = cfg.get("login_gate")
+    if gate:
+        pathlib.Path(gate + ".reached").touch()
+        patience = time.monotonic() + 60
+        while not os.path.exists(gate) and time.monotonic() < patience:
+            time.sleep(0.01)
     time.sleep(cfg.get("login_sleep", 0))
     sys.exit(cfg.get("login_exit", 0))
 prompt = sys.stdin.read()
@@ -409,6 +430,51 @@ def test_auth_status_when_the_cli_hangs(
     assert "timed out" in status["error"]
 
 
+@pytest.mark.parametrize("setting", ["codex_use_subscription", "CODEX_ACCESS_TOKEN"])
+def test_auth_status_names_the_settings_it_probed_with(
+    fake_codex: _FakeCodex, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, setting: str
+) -> None:
+    """A settings save while the CLI is being located does not split the answer.
+
+    The switch and the token were read for the answer first and again,
+    once the CLI was found, for the environment of the probe: a save in
+    between made the panel show one setting beside the login state of
+    the other, and the advice that goes with the wrong one (audit C4-5).
+    The token is saved as the panel saves it (:func:`save_api_key`, into
+    a store of the test's own), which puts it in ``os.environ``: a probe
+    whose environment was copied after the save had the token the answer
+    said was not there (review C4-R1).
+    """
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("KISS_HOME", str(tmp_path / ".kiss"))
+    # What the save changes is put back with the test: its variable, and
+    # the settings it re-reads from the environment.
+    monkeypatch.setenv("CODEX_ACCESS_TOKEN", "")
+    monkeypatch.delenv("CODEX_ACCESS_TOKEN")
+    for key in API_KEY_ENV_VARS:
+        monkeypatch.setattr(
+            config_module.DEFAULT_CONFIG, key, getattr(config_module.DEFAULT_CONFIG, key)
+        )
+
+    def save_while_locating(frame: FrameType, event: str, arg: Any) -> None:
+        if event == "call" and frame.f_code is codex_model.find_codex_executable.__code__:
+            sys.setprofile(None)
+            if setting == "CODEX_ACCESS_TOKEN":
+                save_api_key("CODEX_ACCESS_TOKEN", "codex-token-panel")
+            else:
+                monkeypatch.setattr(config_module.DEFAULT_CONFIG, setting, False)
+
+    sys.setprofile(save_while_locating)
+    try:
+        status = codex_auth_status()
+    finally:
+        sys.setprofile(None)
+    assert getattr(config_module.DEFAULT_CONFIG, setting) in (False, "codex-token-panel")
+    probed = fake_codex.env_seen_by(fake_codex.status_path)
+    assert status["useSubscription"] is (probed["CODEX_API_KEY"] is None)
+    assert status["hasToken"] is (probed["CODEX_ACCESS_TOKEN"] is not None)
+
+
 def test_device_login_returns_the_url_and_code_and_leaves_the_cli_polling(
     fake_codex: _FakeCodex,
 ) -> None:
@@ -443,6 +509,26 @@ def test_device_login_survives_a_cli_that_floods_stderr_first(fake_codex: _FakeC
     assert len(reaper) == 1
     reaper[0].join(10)
     assert not reaper[0].is_alive()
+
+
+def _login_cli() -> "subprocess.Popen[str]":
+    """The CLI of the device login in flight."""
+    login = codex_model._device_login
+    assert login is not None
+    return login[1]
+
+
+def _wait_for(path: Path) -> None:
+    """Wait until the fake CLI has created *path*."""
+    patience = time.monotonic() + 30
+    while not path.exists():
+        assert time.monotonic() < patience, f"the fake codex never created {path.name}"
+        time.sleep(0.01)
+
+
+def _login_into(answers: list[dict[str, Any]], timeout: float) -> None:
+    """Thread target: run one device login and store its answer in *answers*."""
+    answers.append(codex_device_login(timeout=timeout))
 
 
 def _end_device_login() -> None:
@@ -515,6 +601,176 @@ def test_device_login_that_prints_nothing_times_out(fake_codex: _FakeCodex) -> N
     result = codex_device_login(timeout=0.5)
     assert "printed no login code" in result["error"]
     assert "(no output)" in result["error"]
+
+
+def test_device_login_whose_code_ran_out_starts_a_new_one(
+    fake_codex: _FakeCodex, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A code is handed out while it is good, and its CLI is ended once it has run out.
+
+    A CLI that hung after it printed its code stayed the login in flight
+    for as long as it lived: every later click was answered with the
+    dead code and no new login could start (audit C4-2).
+    """
+    monkeypatch.setattr(codex_model, "_DEVICE_CODE_SECONDS", 2.0)
+    monkeypatch.setattr(codex_model, "_DEVICE_LOGIN_EXIT_GRACE_SECONDS", 0.5)
+    fake_codex.configure(login_sleep=30)
+    try:
+        prompt = codex_device_login()
+        hung = _login_cli()
+        fake_codex.login_path.unlink()
+        assert codex_device_login() == prompt
+        assert not fake_codex.login_path.exists(), "a code still good was not shared"
+        time.sleep(2.0)
+        assert codex_device_login() == prompt  # the fake prints the same code every time
+        assert fake_codex.login_path.exists(), "the code that ran out was handed out again"
+        fresh = _login_cli()
+        hung.wait(10)  # ended by its finisher, which leaves the new login alone
+        assert _login_cli() is fresh
+    finally:
+        _end_device_login()
+
+
+def test_device_login_asked_for_during_another_keeps_its_own_deadline(
+    fake_codex: _FakeCodex, tmp_path: Path
+) -> None:
+    """A login asked for while another is starting ends at its own timeout.
+
+    It waited for the other to end, however long that took, and then
+    started a CLI with a whole timeout of its own: of two clicks on a
+    silent CLI the second was answered after twice the timeout, later
+    than a machine link waits for the answer (audit C4-3).
+    """
+    gate = tmp_path / "login-gate"
+    fake_codex.configure(login_banner=False, login_gate=str(gate), login_exit=1)
+    first: list[dict[str, Any]] = []
+    starter = threading.Thread(target=_login_into, args=(first, 8.0), daemon=True)
+    starter.start()
+    try:
+        _wait_for(Path(f"{gate}.reached"))  # the first CLI runs, silent
+        fake_codex.login_path.unlink()
+        second = codex_device_login(timeout=0.3)
+        assert starter.is_alive(), "the second login waited for the first to give up"
+        assert "printed no login code within 0.3s" in second["error"]
+        assert not fake_codex.login_path.exists(), "a second CLI was started"
+    finally:
+        gate.touch()
+        starter.join(20)
+    assert "device code login is not available" in first[0]["error"]
+
+
+def test_device_login_with_no_time_left_starts_no_cli(fake_codex: _FakeCodex) -> None:
+    """A login asked for with no time left starts no CLI; a code that is out is still given.
+
+    The time left was looked at only once a CLI and its two readers were
+    started: with none left the CLI was killed before it could print its
+    code, and the call waited up to five seconds more for its stderr
+    (review C4-R2).
+    """
+    fake_codex.configure(login_sleep=30)
+    try:
+        late = codex_device_login(timeout=0)
+        assert late["error"].endswith("within 0s: no time was left to start it")
+        assert not fake_codex.login_path.exists(), "a CLI was started with no time to answer"
+        prompt = codex_device_login()
+        assert "code" in prompt and codex_device_login(timeout=0) == prompt
+    finally:
+        _end_device_login()
+
+
+def test_device_login_whose_time_went_into_the_environment_starts_no_cli(
+    fake_codex: _FakeCodex,
+) -> None:
+    """The CLI's environment is made before the last look at the time left (review C4-RR1).
+
+    It was made after it, as the CLI was started: a call whose time ran
+    out meanwhile started a CLI and killed it at once.
+    """
+    late: list[dict[str, Any]] = []
+    caller = threading.Thread(target=_login_into, args=(late, 0.3), daemon=True)
+    with Pause(codex_model.codex_cli_env.__code__, any_call) as preparing:
+        caller.start()
+        assert preparing.paused.wait(10)
+        time.sleep(0.4)
+        preparing.release()
+        caller.join(20)
+    assert late[0]["error"].endswith("within 0.3s: no time was left to start it")
+    assert not fake_codex.login_path.exists(), "a CLI was started with no time to answer"
+
+
+def _waits_for_the_code(caller: threading.Thread, frame_locals: dict[str, Any]) -> bool:
+    """Match the one wait of *caller* that has a timeout: a login's, for its reader's signal."""
+    return threading.current_thread() is caller and frame_locals.get("timeout") is not None
+
+
+@pytest.mark.parametrize(("timeout", "banner_after"), [(3.0, 0.0), (0.3, 1.0)])
+def test_device_login_code_is_in_time_by_when_the_cli_printed_it(
+    fake_codex: _FakeCodex, tmp_path: Path, timeout: float, banner_after: float
+) -> None:
+    """A code counts by when it was read, not by when the call got to look (review C4-RR2).
+
+    A call kept from running until its reader had the code took a code
+    printed after its time was up: the wait for an event that is set
+    succeeds whatever time is left.  A code printed in time is still
+    taken by a call that wakes late.
+    """
+    gate = tmp_path / "login-gate"
+    fake_codex.configure(login_wait=banner_after, login_gate=str(gate), login_sleep=30)
+    answers: list[dict[str, Any]] = []
+    caller = threading.Thread(target=_login_into, args=(answers, timeout), daemon=True)
+    waits = functools.partial(_waits_for_the_code, caller)
+    try:
+        with Pause(threading.Event.wait.__code__, waits) as waiting:
+            started = time.monotonic()
+            caller.start()
+            assert waiting.paused.wait(10)
+            _wait_for(Path(f"{gate}.reached"))  # the code is printed
+            # Its reader has it by now, and the call's time is up.
+            time.sleep(max(0.5, started + timeout + 0.1 - time.monotonic()))
+            waiting.release()
+            caller.join(20)
+        if banner_after < timeout:
+            assert answers[0]["code"] == "2YCJ-GJHWN"
+        else:
+            assert f"printed no login code within {timeout:g}s" in answers[0]["error"]
+    finally:
+        gate.touch()
+        _end_device_login()
+
+
+def test_device_login_reads_what_a_polling_cli_prints_without_keeping_it(
+    fake_codex: _FakeCodex, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """What the CLI prints after its code is read, so it cannot block, and not kept.
+
+    Every line of both pipes was stored for as long as the CLI lived,
+    the stdout ones in a queue nobody took from any more, and a run
+    without a newline is one line however long (audit C4-4).
+    """
+    gate = tmp_path / "login-gate"
+    lines = 50_000  # with the run before them over 5 MiB a pipe, 80 times what one holds
+    fake_codex.configure(late_noise_lines=lines, login_gate=str(gate), login_exit=1)
+    tracemalloc.start()
+    try:
+        with caplog.at_level("WARNING", logger="kiss.core.models.codex_model"):
+            assert codex_device_login() == {
+                "url": "https://auth.openai.com/codex/device",
+                "code": "2YCJ-GJHWN",
+            }
+            _wait_for(Path(f"{gate}.reached"))  # written out: both pipes were read
+            peak = tracemalloc.get_traced_memory()[1]
+            cli = _login_cli()  # while the gate holds it: its finisher forgets one that exited
+            gate.touch()
+            cli.wait(10)
+            _end_device_login()
+    finally:
+        tracemalloc.stop()
+        gate.touch()
+        _end_device_login()
+    assert peak < 2 << 20, f"{peak} bytes held for output nobody reads"
+    (failure,) = [r.getMessage() for r in caplog.records if "--device-auth exited" in r.msg]
+    assert failure.endswith(f"late polling {lines - 1}"), "the last lines say why a CLI failed"
+    assert len(failure) < 4096
 
 
 def test_apply_config_to_env_mirrors_the_switch(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -5,17 +5,18 @@
 """What the history says about the sub-agents of a task: the facts a timeline draws.
 
 :func:`read_run` turns a task's history row, its events and the rows
-of its children into a :class:`Run`: when each sub-agent ran, when a
-side query started, what the user typed into the running task, and
-where the task sat in one tool call while no sub-agent ran.  Every
-time is in minutes after the task started; an event that holds no
-time is left out.
+of its children into a :class:`Run`: the text of the task, when each
+sub-agent ran, when a side query started, what the user typed into
+the running task, and where the task sat in one tool call while no
+sub-agent ran.  Every time is in minutes after the task started; an
+event that holds no time is left out.
 """
 
 from __future__ import annotations
 
 import re
 import time
+from collections import Counter
 from dataclasses import dataclass
 from typing import Any
 
@@ -84,6 +85,8 @@ class Run:
     """The facts of one task's run that the timeline shows."""
 
     task_id: str
+    prompt: str
+    """The text of the task, whole."""
     minutes: float
     """How long the run is, up to now for a task that has not ended; at least one."""
     agents: list[Agent]
@@ -92,7 +95,7 @@ class Run:
     """When each side query (a task update, an ``/ask`` question) started."""
     waits: list[Wait]
     inputs: list[tuple[float, str]]
-    """What the user sent to the running task, and when."""
+    """What the user sent to the running task, and when; a message reads as it was last edited."""
 
 
 def mask(text: str) -> str:
@@ -191,6 +194,77 @@ def _waits(events: list[dict[str, Any]], agents: list[Agent], start_ms: int) -> 
     return waits
 
 
+def _named(waiting: dict[int, list[str]], names: list[str]) -> list[int]:
+    """Return which of the *waiting* messages an event that lists the ids *names* is about.
+
+    The daemon edits, or settles, every message that waits under an
+    id it is given, and its event lists all the ids of each of those
+    messages.  So the event is about a message when it lists one of
+    the message's ids once for each message that waits under that id;
+    an id it lists less often is shared with a message it is not
+    about.
+
+    Args:
+        waiting: The ids each waiting message was sent under, by its place in the inputs.
+        names: The ``promptIds`` of the event.
+
+    Returns:
+        The places of those messages.
+    """
+    listed = Counter(names)
+    held = Counter(name for ids in waiting.values() for name in ids)
+    return [
+        message
+        for message, ids in waiting.items()
+        if any(listed[name] == held[name] for name in ids)
+    ]
+
+
+def _inputs(events: list[dict[str, Any]], start_ms: int) -> list[tuple[float, str]]:
+    """Return what the user sent to the running task whose *events* these are, and when.
+
+    A message is a ``prompt`` event flagged ``steer``; one whose event
+    holds no time is left out.  While a message waits in the agent's
+    queue the user can edit it: a ``steer_edited`` event gives the
+    messages it is about (:func:`_named`) a new text, and a
+    ``steer_settled`` event is about the ones that wait no longer.  A
+    message reads as its last edit left it, and stays the input it
+    was sent as, when it was sent.
+
+    An ``/ask`` question is the side query it started, not an input.
+    It never waits in the queue, so a message that reads as one is
+    an input when a ``steer_settled`` event names it: it was typed
+    before the task had a row, or edited then to read so, and its
+    event was recorded with the text the agent read.
+    """
+    queued = {
+        name
+        for event in events
+        if event.get("type") == "steer_settled"
+        for name in event.get("promptIds") or ()
+    }
+    inputs: list[tuple[float, str]] = []
+    # The ids each input that waits for the agent was sent under, by its place in the inputs.
+    waiting: dict[int, list[str]] = {}
+    for event in events:
+        kind, text = event.get("type"), str(event.get("text") or "")
+        names: list[str] = list(event.get("promptIds") or ())
+        if kind == "steer_settled":
+            for index in _named(waiting, names):
+                del waiting[index]
+        elif kind == "steer_edited":
+            for index in _named(waiting, names):
+                inputs[index] = (inputs[index][0], text)
+        elif kind == "prompt" and event.get("steer"):
+            at = _minute(event, start_ms)
+            command = _split_slash_command(text)
+            asked = command is not None and command[0] == "ask" and command[1]
+            if at is not None and (not asked or queued.intersection(names)):
+                waiting[len(inputs)] = names
+                inputs.append((at, text))
+    return inputs
+
+
 def read_run(task: dict[str, Any]) -> Run:
     """Return the :class:`Run` of *task*, a history row with its ``events`` (:func:`find_task`).
 
@@ -199,7 +273,7 @@ def read_run(task: dict[str, Any]) -> Run:
     dispatched sub-agent.  A child with no recorded end (it still
     runs, or its process was killed) ends with the run.  An ``/ask``
     question the user sent is the side query it started, not an input
-    to the task; nor is a message whose event holds no time.
+    to the task (:func:`_inputs`).
     """
     start_ms = _start_ms(task)
     children = sorted(child_tasks(str(task["id"])), key=_start_ms)
@@ -226,15 +300,12 @@ def read_run(task: dict[str, Any]) -> Run:
             )
         )
     events = task["events"]
-    inputs = []
-    for event in events:
-        if event.get("type") != "prompt" or not event.get("steer"):
-            continue
-        at = _minute(event, start_ms)
-        text = str(event.get("text") or "")
-        command = _split_slash_command(text)
-        if at is not None and (command is None or command[0] != "ask" or not command[1]):
-            inputs.append((at, text))
     return Run(
-        str(task["id"]), minutes, agents, queries, _waits(events, agents, start_ms), inputs
+        str(task["id"]),
+        str(task.get("task") or ""),
+        minutes,
+        agents,
+        queries,
+        _waits(events, agents, start_ms),
+        _inputs(events, start_ms),
     )

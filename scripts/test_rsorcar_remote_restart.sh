@@ -1,5 +1,6 @@
 #!/bin/bash
-# End-to-end test of the remote half of ./rsorcar: the restart decision.
+# End-to-end test of the remote half of ./rsorcar: the restart decision and
+# the uv that builds the Python environment.
 # Run: bash scripts/test_rsorcar_remote_restart.sh
 #
 # Runs the script rsorcar feeds the remote's ``bash -s`` (steps 5-7, the
@@ -17,7 +18,11 @@
 #   * FORCE_RESTART=1, a web app that is not running, or LIVE_TASK_WINDOW=0
 #     restart it even with a task running;
 #   * a database the probe cannot read is not read as "nothing is running":
-#     kiss-web is left as it is, with a warning.
+#     kiss-web is left as it is, with a warning;
+#   * an old uv first on PATH that cannot build the environment does not end
+#     the deploy: ~/.cargo/bin/uv builds it;
+#   * with no uv on PATH, ~/.cargo/bin/uv builds it and none is downloaded;
+#     when that uv fails, it is not run a second time.
 set -e
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -169,6 +174,69 @@ echo "$OUT" | grep -q "WARNING: could not tell whether a task is running on this
     || fail "no warning about the unreadable database:
 $OUT"
 pass "an unreadable database leaves kiss-web as it is, with a warning"
+
+# --- Test 7: an old uv first on PATH does not end the deploy -------------------
+# The first uv on PATH answers as uv 0.5.0 does in this project: it finds the
+# Python, and ``sync`` ends with "Failed to parse `uv.lock`" (a newer uv wrote
+# the lock file).  As the only uv, its error ends the deploy; with a uv in
+# ~/.cargo/bin, which is not on PATH, that one builds the environment.
+make_remote "$WORK/olduv" ""
+cat > "$WORK/olduv/bin/uv" <<EOF
+#!/bin/bash
+echo "old uv \$*" >> "$WORK/olduv/uv.log"
+[ "\$1" = sync ] || exit 0
+echo 'error: Failed to parse \`uv.lock\`' >&2
+exit 2
+EOF
+OUT=$(run_remote "$WORK/olduv") && fail "the remote script succeeded with a uv that cannot sync:
+$OUT"
+echo "$OUT" | grep -q 'Failed to parse `uv.lock`' || fail "the only uv's error was not shown:
+$OUT"
+mkdir -p "$WORK/olduv/home/.cargo/bin"
+printf '#!/bin/bash\necho "new uv $*" >> "%s/uv.log"\n' "$WORK/olduv" \
+    > "$WORK/olduv/home/.cargo/bin/uv"
+chmod +x "$WORK/olduv/home/.cargo/bin/uv"
+: > "$WORK/olduv/uv.log"
+OUT=$(run_remote "$WORK/olduv") || fail "the remote script failed with an old uv first on PATH:
+$OUT"
+[ "$(paste -sd, "$WORK/olduv/uv.log")" = "old uv sync,new uv sync" ] \
+    || fail "~/.cargo/bin/uv did not build it after the old uv: $(cat "$WORK/olduv/uv.log")"
+pass "after an old uv first on PATH has failed, ~/.cargo/bin/uv builds the environment"
+
+# --- Test 8: the only uv is ~/.cargo/bin/uv, which is not on PATH --------------
+# PATH is this test's without the directories that hold a uv, and a download
+# would end the deploy: curl is a stub that fails as curl does offline.
+make_remote "$WORK/cargo" ""
+rm "$WORK/cargo/bin/uv"
+mkdir -p "$WORK/cargo/home/.cargo/bin"
+printf '#!/bin/bash\necho "cargo uv $*" >> "%s/uv.log"\n' "$WORK/cargo" \
+    > "$WORK/cargo/home/.cargo/bin/uv"
+printf '#!/bin/bash\necho "curl $*" >> "%s/curl.log"\nexit 6\n' "$WORK/cargo" \
+    > "$WORK/cargo/bin/curl"
+chmod +x "$WORK/cargo/home/.cargo/bin/uv" "$WORK/cargo/bin/curl"
+NO_UV_PATH="$WORK/cargo/bin"
+IFS=: read -ra PATH_DIRS <<< "$PATH"
+for dir in "${PATH_DIRS[@]}"; do
+    [ -x "$dir/uv" ] || NO_UV_PATH="$NO_UV_PATH:$dir"
+done
+OUT=$(run_remote "$WORK/cargo" PATH="$NO_UV_PATH") \
+    || fail "the remote script failed with ~/.cargo/bin/uv as the only uv:
+$OUT"
+[ "$(cat "$WORK/cargo/uv.log" 2>/dev/null)" = "cargo uv sync" ] \
+    || fail "~/.cargo/bin/uv did not build the environment: $(cat "$WORK/cargo/uv.log" 2>&1)"
+[ ! -e "$WORK/cargo/curl.log" ] \
+    || fail "a uv was downloaded although ~/.cargo/bin has one: $(cat "$WORK/cargo/curl.log")"
+pass "with no uv on PATH, ~/.cargo/bin/uv builds the environment and none is downloaded"
+# When that uv fails, the deploy ends: the uv to try instead would be the same one.
+printf '#!/bin/bash\necho "cargo uv $*" >> "%s/uv.log"\nexit 2\n' "$WORK/cargo" \
+    > "$WORK/cargo/home/.cargo/bin/uv"
+: > "$WORK/cargo/uv.log"
+OUT=$(run_remote "$WORK/cargo" PATH="$NO_UV_PATH") \
+    && fail "the remote script succeeded although its only uv failed:
+$OUT"
+[ "$(paste -sd, "$WORK/cargo/uv.log")" = "cargo uv sync" ] \
+    || fail "the uv that had failed was run again: $(paste -sd, "$WORK/cargo/uv.log")"
+pass "a ~/.cargo/bin/uv that has failed as the uv on PATH is not run a second time"
 
 echo
 echo "ALL TESTS PASSED"

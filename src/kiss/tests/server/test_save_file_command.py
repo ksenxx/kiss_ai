@@ -17,6 +17,7 @@ tests drive a REAL :class:`RemoteAccessServer` over real ``wss://``
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import json
 import os
 import stat
@@ -24,6 +25,7 @@ from collections.abc import Coroutine
 from types import CodeType
 from typing import Any
 
+import pytest
 from websockets.asyncio.client import connect
 
 from kiss.server import web_server
@@ -499,6 +501,75 @@ class TestSaveFile:
         other.write_text("a\n")
         assert _save(harness, {"path": str(other), "content": "b\n"})["ok"] is True
 
+    @pytest.mark.parametrize("writer", ["rename", "share"])
+    def test_another_writer_of_the_file_waits_for_a_save_in_flight(
+        self, harness, writer: str,
+    ) -> None:
+        """A save that passed its version check and another writer of the
+        same name (an Explorer rename onto it, a chat page shared under
+        it) are one step each: the other replaces the saved file.  Run
+        in between, it reported success, the save then replaced what it
+        had put there, and the only copy of the renamed file's text (the
+        shared page) was gone without a conflict."""
+        target = harness.work_dir / "reports" / f"chat-{writer}.html"
+        replacement = target.with_name("replacement.html")
+        target.parent.mkdir(exist_ok=True)
+        target.write_bytes(b"original\n")  # the bytes of the version the save names
+        replacement.write_text("<p>replacement</p>\n")
+        save = {
+            "type": "saveFile",
+            "path": str(target),
+            "content": "edited\n",
+            "version": _file_version(b"original\n"),
+        }
+        other, reply_type = (
+            {
+                "type": "fsAction",
+                "action": "rename",
+                "tabId": "t",
+                "token": "r",
+                "workDir": str(harness.work_dir),
+                "path": str(replacement),
+                "dest": str(target),
+                "overwrite": True,
+            },
+            "fsResult",
+        )
+        if writer == "share":
+            other, reply_type = (
+                {
+                    "type": "shareChat",
+                    "chatId": writer,
+                    "html": "<p>replacement</p>",
+                    "workDir": str(harness.work_dir),
+                },
+                "share_done",
+            )
+        with Pause(
+            web_server.atomic_write_text.__code__,
+            lambda frame_locals: frame_locals["target"] == target,
+        ) as pause:
+            saving = asyncio.run_coroutine_threadsafe(
+                _first_reply(harness, save, "fileSaved"),
+                harness.loop,
+            )
+            assert pause.paused.wait(10)
+            writing = asyncio.run_coroutine_threadsafe(
+                _first_reply(harness, other, reply_type),
+                harness.loop,
+            )
+            done, _ = concurrent.futures.wait([writing], timeout=0.5)
+            assert not done, f"the {writer} ran inside the save"
+            pause.release()
+            assert saving.result(10)["ok"] is True
+            assert writing.result(10).get("ok") is True
+        assert "<p>replacement</p>" in target.read_text()
+        assert replacement.exists() == (writer == "share")
+        # The other order: the old text saved after the other writer is a conflict.
+        stale = _save(harness, save)
+        assert stale["ok"] is False and stale["conflict"] is True, stale
+        assert "<p>replacement</p>" in target.read_text()
+
 
 def _new_prompt_file(harness: _ServerHarness, folder: object, name: str, token: str) -> dict:
     """Send the dialog's ``fsAction`` ``newFile`` for *name* in *folder*; return its reply."""
@@ -514,13 +585,44 @@ class TestSavePromptCommands:
 
     The dialog has the daemon create the file (``fsAction`` ``newFile``,
     which refuses a name that is taken) and then write the prompt into
-    it (``saveFile`` with ``force``), both under the dialog's token.
+    it (``saveFile`` with the ``version`` of the empty file that was
+    created; with ``force`` only for a file the user has replaced),
+    both under the dialog's token.
     The folder is the one the dialog lists, anywhere on the machine: it
     is the command's ``workDir``, not the daemon's.  (Resolved here, as
     ``fileSaved`` reports the path it resolved.)
     """
 
-    def test_new_file_then_forced_save_writes_the_prompt_as_typed(
+    # The version ``media/main.js`` names in the write that follows the
+    # creation (its EMPTY_FILE_VERSION): the stamp of a file that holds
+    # nothing.
+    EMPTY_FILE_VERSION = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+    def test_a_file_written_since_it_was_created_is_not_overwritten(
+        self, harness, tmp_path,
+    ) -> None:
+        """Audit 2026-12-13 (W4-3): the dialog's first write was forced.
+
+        The file is empty between its creation and that write, a round
+        trip of the page later: what another writer saved in it by then
+        was lost.  The write names the empty file's version instead, so
+        it is a conflict, and only Replace's forced write goes over it.
+        """
+        assert _file_version(b"") == self.EMPTY_FILE_VERSION
+        target = tmp_path.resolve() / "prompt.md"
+        created = _new_prompt_file(harness, target.parent, "prompt.md", "prompt:1")
+        assert created["path"] == str(target), created
+        theirs = _save(harness, {"path": str(target), "content": "theirs\n", "tabId": "chat-2"})
+        assert theirs["ok"] is True, theirs
+        write = {"path": str(target), "content": "mine", "tabId": "chat-1"}
+        first = _save(harness, {**write, "version": self.EMPTY_FILE_VERSION, "token": "prompt:1"})
+        assert (first["ok"], first.get("conflict"), first["token"]) == (False, True, "prompt:1")
+        assert target.read_bytes() == b"theirs\n"
+        replaced = _save(harness, {**write, "force": True, "token": "prompt:2"})
+        assert replaced["ok"] is True, replaced
+        assert target.read_bytes() == b"mine"
+
+    def test_new_file_then_save_writes_the_prompt_as_typed(
         self, harness, tmp_path,
     ) -> None:
         folder = tmp_path.resolve()
@@ -533,7 +635,10 @@ class TestSavePromptCommands:
         }
         assert target.read_bytes() == b""
         write = {"content": prompt, "force": True, "tabId": "chat-1"}
-        saved = _save(harness, {"path": created["path"], "token": "prompt:1", **write})
+        saved = _save(harness, {
+            "path": created["path"], "token": "prompt:1", "content": prompt, "tabId": "chat-1",
+            "version": self.EMPTY_FILE_VERSION,
+        })
         assert saved["ok"] is True and "error" not in saved, saved
         assert (saved["path"], saved["token"]) == (str(target), "prompt:1")
         assert target.read_bytes() == prompt.encode()

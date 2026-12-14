@@ -2,7 +2,7 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""Audit 2026-10-20, slice B6 (mcp_servers / mcp_oauth / machines).
+"""Audit 2026-10-20, slice B6 (mcp_servers / mcp_oauth).
 
 F1: a connection whose handshake lands in the instant its connect
 deadline passes was orphaned under a live lease (the session closed
@@ -11,29 +11,23 @@ F2: ``FileTokenStorage.clear`` unlinked outside the inter-process lock
 ``put`` holds, so a concurrent refresh re-created the stale file.
 F3: ``MCPLoginSession.start`` ignored the cooperative tool interrupt
 while waiting for the authorization URL.
-F4: ``_cached_tunnel`` closed the superseded ssh tunnel while holding
-``_tunnels_lock``, stalling every other machine's tunnel lookup for
-as long as the old forward's login took.
 
-Real manager, real FastMCP stdio child, real file locks, real sockets
-and a fake ``ssh`` on PATH; no mocks of the code under test.
+Real manager, real FastMCP stdio child, real file locks and real
+sockets; no mocks of the code under test.
 """
 
 from __future__ import annotations
 
 import asyncio
-import os
 import socket
-import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from datetime import timedelta
 from pathlib import Path
 
 import pytest
 
-from kiss.agents.sorcar import machines as mach
 from kiss.agents.sorcar import mcp_servers
 from kiss.agents.sorcar.mcp_oauth import MCPLoginSession
 from kiss.agents.sorcar.mcp_servers import FileTokenStorage, MCPManager, MCPServerConfig
@@ -43,7 +37,6 @@ from kiss.core.processes import pid_alive
 from kiss.tests.agents.sorcar.test_audit1015_sorcar_tools_mcp_oauth_wait_sliced import (
     _run_interrupted,
 )
-from kiss.tests.agents.sorcar.test_machines import fake_ssh_only
 from kiss.tests.agents.sorcar.test_mcp_connection_lifecycle import (
     _config,
     _wait_for_pid_file,
@@ -193,118 +186,3 @@ def test_start_url_wait_stops_within_a_slice(
             session.wait(5.0)
         MCPLoginSession._active = previous
         mute.close()
-
-
-_SLOW_FAKE_SSH = '''#!__PYTHON__
-"""Stand-in for ssh: ``-N -L`` logs in once $KISS_TEST_SSH_RELEASE exists, then binds the port
-and runs the ``LocalCommand``, as ssh does."""
-import os
-import socket
-import subprocess
-import sys
-import time
-
-args = sys.argv[1:]
-_host, local, _rhost, _remote = args[args.index("-L") + 1].split(":")
-while not os.path.exists(os.environ["KISS_TEST_SSH_RELEASE"]):
-    time.sleep(0.02)
-server = socket.socket()
-server.bind(("127.0.0.1", int(local)))
-server.listen()
-subprocess.run(next(a[13:] for a in args if a.startswith("LocalCommand=")), shell=True)
-while True:
-    time.sleep(1)
-'''
-
-
-def _wait_for(condition: Callable[[], bool], what: str) -> None:
-    """Poll *condition* for up to 10 s; fail with *what* when it never holds."""
-    deadline = time.monotonic() + 10.0
-    while not condition():
-        assert time.monotonic() < deadline, what
-        time.sleep(0.02)
-
-
-@fake_ssh_only
-def test_superseded_tunnel_is_closed_outside_the_tunnels_lock(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """F4: closing a superseded tunnel mid-login must not hold ``_tunnels_lock`` for the login."""
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    script = bin_dir / "ssh"
-    script.write_text(_SLOW_FAKE_SSH.replace("__PYTHON__", sys.executable), encoding="utf-8")
-    script.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
-    monkeypatch.setenv(mach.SSH_CONFIG_ENV, str(tmp_path / "no-such-config"))
-    # The fake ssh's login lasts until this file exists: the old
-    # forward is mid-login for exactly as long as the test wants.
-    release = tmp_path / "ssh-login-done"
-    monkeypatch.setenv("KISS_TEST_SSH_RELEASE", str(release))
-    login = "ksen@far.example.org"
-    outcomes: dict[int, object] = {}
-
-    def opener(remote_port: int) -> None:
-        try:
-            outcomes[remote_port] = mach.tunnel_port(login, remote_port)
-        except BaseException as exc:  # noqa: BLE001
-            outcomes[remote_port] = exc
-
-    def first_ssh_started() -> bool:
-        tunnel = mach._tunnels.get((login, 8787))
-        return tunnel is not None and tunnel.process is not None
-
-    def old_forward_retired() -> bool:
-        return (login, 8787) not in mach._tunnels
-
-    def new_forward_cached() -> bool:
-        return (login, 9797) in mach._tunnels
-
-    mach.close_tunnels()
-    # tunnel_port opens forwards for registered logins only.
-    mach.save_machines([mach.Machine("far", "https://far.example.org:8787", ssh=login)])
-    first = threading.Thread(target=opener, args=(8787,), name="opener-8787")
-    second = threading.Thread(target=opener, args=(9797,), name="opener-9797")
-    moving = threading.Thread(
-        target=mach.save_machines, name="re-register",
-        args=([mach.Machine("far", "https://far.example.org:9797", ssh=login)],),
-    )
-    closer = threading.Thread(
-        target=mach.close_tunnels, kwargs={"keep": {(login, 9797)}}, name="close-tunnels",
-    )
-    threads = (first, second, moving, closer)
-    first.start()
-    try:
-        _wait_for(first_ssh_started, "the first forward never started its ssh")
-        stale = mach._tunnels[login, 8787]
-        # The daemon moved: the machine is registered again at its new
-        # port, which retires the forward to the old one while the first
-        # opener is still inside its login (which holds the stale
-        # tunnel's own lock, so that close must wait).
-        moving.start()
-        _wait_for(old_forward_retired, "the forward to the old port was not retired")
-        second.start()
-        _wait_for(new_forward_cached, "the forward to the new port was not cached")
-        # Another registry write: it must not queue behind that close.
-        # With the close under ``_tunnels_lock`` this returns only once
-        # the login ends, which it never does before the release below.
-        closer.start()
-        closer.join(10.0)
-        assert not closer.is_alive(), "the tunnel cache was held for the old login"
-        release.touch()
-        for thread in threads:
-            thread.join(30.0)
-        assert not any(thread.is_alive() for thread in threads)
-        assert isinstance(outcomes[8787], mach.MachineError)
-        assert "the machine registry changed, try again" in str(outcomes[8787])
-        assert isinstance(outcomes[9797], int)
-        assert stale.process is None and not stale.alive()
-        current = mach._tunnels[login, 9797]
-        assert mach._tunnels == {(login, 9797): current} and current.alive()
-    finally:
-        release.touch()
-        for thread in threads:
-            if thread.ident is not None:  # started
-                thread.join(30.0)
-        mach.save_machines([])

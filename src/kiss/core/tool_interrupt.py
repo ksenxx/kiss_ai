@@ -617,6 +617,7 @@ def interrupt_tool_call(
     thread_ident: int,
     tool_name: str = "",
     call_id: int | None = None,
+    thread: threading.Thread | None = None,
 ) -> bool:
     """Interrupt the tool call thread *thread_ident* is running.
 
@@ -642,6 +643,10 @@ def interrupt_tool_call(
             call, even one of the same name.  The id also finds a call
             running on another thread than *thread_ident* (a tool
             served to Codex over the MCP bridge).
+        thread: When given, the thread *thread_ident* was read from:
+            the interrupt only applies to a call that thread runs.  It
+            may have ended since, and its ident names the next thread
+            the process starts.
 
     Returns:
         ``True`` when a matching tool call was (or already is)
@@ -650,6 +655,8 @@ def interrupt_tool_call(
     """
     token = _running_call(thread_ident, call_id)
     if token is None or token.closing:
+        return False
+    if thread is not None and token.thread is not thread:
         return False
     if tool_name and token.name != tool_name:
         return False

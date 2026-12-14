@@ -78,11 +78,12 @@ or ``NOT NULL`` without a default) is refused.
 Task ids are unique and a finished task's row is never modified, so the
 sync never has to compare row contents: a task travels exactly when
 TARGET does not have its id, and a ``task_history`` row that exists on
-both sides is always left as TARGET recorded it.  A task that is still
-running is the one row that will change -- the web app writes it when
-the task starts and rewrites it when the task ends -- and the caller
-holds such rows back with ``--edit-delta`` (``scripts/sync-task-db.sh``
-does, both ways) until they are final.
+both sides is always left as TARGET recorded it (only ``has_events``,
+the web app's mark of a task with events, is set on a row whose events
+arrive).  A task that is still running is the one row that will change
+-- the web app writes it when the task starts and rewrites it when the
+task ends -- and the caller holds such rows back with ``--edit-delta``
+(``scripts/sync-task-db.sh`` does, both ways) until they are final.
 
 A copied task row also says where it ran: the extract stamps the
 source's own rows (an empty ``machine``) with the source's short host
@@ -157,7 +158,8 @@ Options:
                     order).  The delta holds the tables ``task_history``
                     and ``events`` with SOURCE's columns and only the
                     rows about to travel (and ``deleted_tasks``, the
-                    deletions about to travel), so a
+                    deletions about to travel, and ``event_tasks``,
+                    when each task whose events travel began), so a
                     command can rewrite or drop rows cheaply -- re-point
                     recorded work directories, hold back a task that is
                     still running -- without a copy of either database.
@@ -191,6 +193,7 @@ import time
 import types
 import zlib
 from collections.abc import Callable, Collection, Iterator
+from pathlib import Path
 from typing import Any, BinaryIO
 
 TASK_TABLE = "task_history"
@@ -212,6 +215,10 @@ DELETED_DDL = {
     ),
 }
 DELETED_KEY = {DELETED_TABLE: "id", DELETED_CHATS_TABLE: "chat_id"}
+# In the delta only: the ``id`` and ``timestamp`` of every SOURCE task whose
+# events travel.  The task's row stays behind when TARGET holds the id, and
+# under a reused id that may be another task (see ``_merge_events``).
+EVENT_TASKS_TABLE = "event_tasks"
 # The result the web app writes into a task's row when the task starts and
 # replaces when it ends (``persistence._add_task``): a row still carrying it
 # belongs to a task that is running, which no deletion may remove -- nor may
@@ -340,6 +347,19 @@ def quote_name(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
+def existing_db_uri(path: str) -> str:
+    """Return the SQLite URI that opens the database file at *path* and never creates it.
+
+    A plain file name is opened create-if-missing: a database moved away
+    after the sync found it in place came back as an empty file, the
+    source it only reads included.
+
+    Args:
+        path: Absolute filesystem path of the database.
+    """
+    return f"{Path(path).as_uri()}?mode=rw"
+
+
 def open_db(path: str) -> sqlite3.Connection:
     """Open a SQLite database in autocommit mode.
 
@@ -355,7 +375,7 @@ def open_db(path: str) -> sqlite3.Connection:
     path = os.path.abspath(os.path.expanduser(path))
     if not os.path.isfile(path):
         raise SyncError(f"database not found: {path}")
-    return sqlite3.connect(path, isolation_level=None, timeout=60.0)
+    return sqlite3.connect(existing_db_uri(path), uri=True, isolation_level=None, timeout=60.0)
 
 
 def table_columns(conn: sqlite3.Connection, schema: str, table: str) -> list[str]:
@@ -714,11 +734,11 @@ def phase_extract(path: str, args: list[str], inp: BinaryIO, out: BinaryIO) -> N
         raise SyncError(f"database not found: {source}")
     delta_path = temp_path(".db")
     try:
-        conn = sqlite3.connect(delta_path, isolation_level=None, timeout=60.0)
+        conn = sqlite3.connect(delta_path, uri=True, isolation_level=None, timeout=60.0)
         try:
             conn.execute("PRAGMA main.journal_mode=OFF")
             conn.execute("PRAGMA main.synchronous=OFF")
-            conn.execute("ATTACH DATABASE ? AS src", (source,))
+            conn.execute("ATTACH DATABASE ? AS src", (existing_db_uri(source),))
             conn.execute("BEGIN")  # first: schema and rows are copied from one snapshot
             _create_delta_tables(conn)
             _load_target_tasks(conn, manifest.get("tasks") or {})
@@ -757,6 +777,7 @@ def _create_delta_tables(conn: sqlite3.Connection) -> None:
         conn.execute(row[0])
     for ddl in DELETED_DDL.values():
         conn.execute(ddl.format(schema="main"))
+    conn.execute(f'CREATE TABLE main.{quote_name(EVENT_TASKS_TABLE)} ("id" TEXT, "timestamp" REAL)')
 
 
 def _load_target_deletions(conn: sqlite3.Connection, deleted: dict[str, Any]) -> None:
@@ -902,11 +923,14 @@ def _extract_events(conn: sqlite3.Connection) -> None:
     Events are append-only with increasing ``seq``, so the target lacks
     exactly the events above the highest ``seq`` it reported for a task,
     and every event of a task it reported no events for -- unless it
-    deleted the task, whose events must not come back.  Both are found
+    deleted the task and holds it no more: those events must not come
+    back (whether a task it still holds is the one the events are of is
+    the merge's question, :func:`_merge_events`).  Both are found
     by seeking the source's ``(task_id, seq)`` index once per task; no
     event the target already has is ever read, nor is the events table
     scanned.  Events whose ``task_id`` has no ``task_history`` row are
-    never looked at: the column references that table.
+    never looked at: the column references that table.  When each task
+    whose events were copied began goes into :data:`EVENT_TASKS_TABLE`.
 
     Args:
         conn: Connection to the delta database with the source attached
@@ -917,6 +941,8 @@ def _extract_events(conn: sqlite3.Connection) -> None:
     rowid_alias = rowid_alias_column(conn, "src", EVENT_TABLE)
     copied = [c for c in columns if c != rowid_alias]
     table = quote_name(EVENT_TABLE)
+    tasks = quote_name(TASK_TABLE)
+    task_columns = table_columns(conn, "src", TASK_TABLE)
     insert = (
         f"INSERT INTO main.{table} ({', '.join(quote_name(c) for c in copied)})"
         f" SELECT {', '.join('s.' + quote_name(c) for c in copied)}"
@@ -924,17 +950,23 @@ def _extract_events(conn: sqlite3.Connection) -> None:
     # CROSS JOIN pins the loop order: tasks on the outside, one index seek
     # into the events on the inside.
     conn.execute(
-        f"{insert} FROM src.{quote_name(TASK_TABLE)} t"
+        f"{insert} FROM src.{tasks} t"
         ' LEFT JOIN temp."_sync_have" w ON w.task_id = t."id"'
-        + _target_deletion_join("t", table_columns(conn, "src", TASK_TABLE))
+        + _target_deletion_join("t", task_columns)
         + f' CROSS JOIN src.{table} s ON s."task_id" = t."id"'
-        ' WHERE w.high_seq IS NULL AND x.task_id IS NULL AND s."seq" IS NOT NULL'
+        " WHERE w.high_seq IS NULL AND (w.task_id IS NOT NULL OR x.task_id IS NULL)"
+        ' AND s."seq" IS NOT NULL'
     )
     conn.execute(
         f'{insert} FROM temp."_sync_have" w'
         f' CROSS JOIN src.{table} s ON s."task_id" = w.task_id AND s."seq" > w.high_seq'
         " WHERE w.high_seq IS NOT NULL AND EXISTS"
-        f' (SELECT 1 FROM src.{quote_name(TASK_TABLE)} t WHERE t."id" = w.task_id)'
+        f' (SELECT 1 FROM src.{tasks} t WHERE t."id" = w.task_id)'
+    )
+    conn.execute(
+        f'INSERT INTO main.{quote_name(EVENT_TASKS_TABLE)} ("id", "timestamp")'
+        f' SELECT t."id", {_started("t", task_columns)} FROM src.{tasks} t'
+        f' WHERE t."id" IN (SELECT "task_id" FROM main.{table})'
     )
     _warn_on_duplicate_event_keys(conn)
 
@@ -1263,6 +1295,11 @@ def _merge_events(conn: sqlite3.Connection) -> int:
     and a genuine constraint violation still aborts the transaction
     instead of quietly dropping rows.
 
+    A task that takes events is marked ``has_events``, as the web app
+    marks it with its first event and offers its replay by: the row may
+    have been here before its events, or come from a source without the
+    column.
+
     Args:
         conn: Target connection with the delta attached as ``delta``.
 
@@ -1276,6 +1313,23 @@ def _merge_events(conn: sqlite3.Connection) -> int:
     rowid_alias = rowid_alias_column(conn, "main", EVENT_TABLE)
     copied = [c for c in columns if c != rowid_alias]
     table = quote_name(EVENT_TABLE)
+    tasks = quote_name(TASK_TABLE)
+    task_columns = set(table_columns(conn, "main", TASK_TABLE))
+    event_tasks = f"delta.{quote_name(EVENT_TASKS_TABLE)}"
+    # Under a reused id the target may hold another task than the one the
+    # events are of.  Two rows that began at different moments are two
+    # tasks (a row keeps its ``timestamp`` wherever it is copied); where one
+    # of them cannot say when it began, a deletion that applies to one row
+    # only tells them apart.  The last recorded deletion alone does not: an
+    # id deleted twice has two tasks older than it.
+    theirs, ours = 's."timestamp"', _started("t", task_columns)
+    theirs_deleted = _deleted_task_filter("s", {"timestamp"})
+    ours_deleted = _deleted_task_filter("t", task_columns)
+    another_task = (
+        f'SELECT s."id" FROM {event_tasks} s JOIN main.{tasks} t ON t."id" = s."id"'
+        f" WHERE CASE WHEN {theirs} > 0 AND {ours} > 0 THEN {theirs} != {ours}"
+        f" ELSE {theirs_deleted} != {ours_deleted} END"
+    )
     # The events of a task the target deleted and does not hold stay out
     # (their row was left out by _merge_tasks); a task the target still
     # holds takes its new events, whatever becomes of it next.
@@ -1284,9 +1338,9 @@ def _merge_events(conn: sqlite3.Connection) -> int:
         f" ({', '.join(quote_name(c) for c in copied)})"
         f" SELECT {', '.join('d.' + quote_name(c) for c in copied)}"
         f" FROM delta.{table} d"
-        f' WHERE (EXISTS (SELECT 1 FROM main.{quote_name(TASK_TABLE)} t WHERE t."id" = d."task_id")'
+        f' WHERE (EXISTS (SELECT 1 FROM main.{tasks} t WHERE t."id" = d."task_id")'
         f' OR NOT EXISTS (SELECT 1 FROM main.{quote_name(DELETED_TABLE)} x'
-        ' WHERE x."id" = d."task_id"))'
+        f' WHERE x."id" = d."task_id")) AND d."task_id" NOT IN ({another_task})'
     )
     if _has_unique_event_key(conn):
         sql += ' ON CONFLICT("task_id", "seq") DO NOTHING'
@@ -1295,7 +1349,14 @@ def _merge_events(conn: sqlite3.Connection) -> int:
             f" AND NOT EXISTS (SELECT 1 FROM main.{table} t"
             ' WHERE t."task_id" = d."task_id" AND t."seq" = d."seq")'
         )
-    return conn.execute(sql).rowcount
+    inserted = conn.execute(sql).rowcount
+    if "has_events" in task_columns:
+        conn.execute(
+            f'UPDATE main.{tasks} SET "has_events" = 1 WHERE COALESCE("has_events", 0) = 0'
+            f' AND "id" IN (SELECT "id" FROM {event_tasks}) AND EXISTS'
+            f' (SELECT 1 FROM main.{table} e WHERE e."task_id" = main.{tasks}."id")'
+        )
+    return inserted
 
 
 def _merge_chats(conn: sqlite3.Connection, emptied_chats: list[str]) -> int:

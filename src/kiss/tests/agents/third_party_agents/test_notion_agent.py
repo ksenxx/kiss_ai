@@ -447,10 +447,12 @@ def test_notion_search_invalid_filter_type(backend) -> None:
 
 
 def test_notion_search_output_truncated(backend) -> None:
-    """A list-heavy search response is truncated to 8000 characters."""
+    """A list-heavy search response is shortened to valid JSON of at most 8000 characters."""
     b, _ = backend
     out = b.notion_search("many", page_size=100)
-    assert len(out) == 8000
+    assert len(out) <= 8000
+    result = json.loads(out)  # cut at 8000 characters, it ended inside a token
+    assert result["ok"] is True and result["truncated"] is True
 
 
 def test_notion_get_page_condenses_properties(backend) -> None:

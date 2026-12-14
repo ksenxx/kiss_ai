@@ -16,9 +16,11 @@ definitions are found with one regex, tests with a path heuristic.
 from __future__ import annotations
 
 import difflib
+import itertools
 import posixpath
 import re
 import shlex
+from collections import Counter
 from collections.abc import Callable
 
 #: Start of a named definition in the common languages (Python, JS/TS, Go,
@@ -46,6 +48,16 @@ EXCLUDED_DIRS = (".git", "node_modules", ".tox", ".venv", "venv", "build", "dist
 
 #: Most test files listed in one note.
 MAX_TESTS = 8
+
+#: Most work an edit's diff may cost: the lines its searches visit plus the
+#: pairs of equal lines they weigh.  :class:`difflib.SequenceMatcher` looks
+#: for the longest common run, then again on either side of it.  One search
+#: weighs every pair of equal lines in its range (two files of 2,000 blank
+#: lines are 4,000,000 pairs, a third of a second), and a file whose common
+#: runs are all short costs a search per run, each over what is left (a
+#: 2,000-line file rewritten around its blank lines took half a minute).
+#: The note is optional: past this, there is none.
+MAX_DIFF_WORK = 4_000_000
 
 #: Names too generic to grep for (they match everywhere).
 GENERIC_NAMES = {"main", "init", "__init__", "setup", "test", "run", "new", "self", "cls", "index",
@@ -75,50 +87,94 @@ def changed_definitions(old: str, new: str) -> list[str]:
         new: File content after the edit.
 
     Returns:
-        Definition names, or an empty list when nothing enclosing was found.
+        Definition names, or an empty list when nothing enclosing was found
+        or the diff costs too much (:data:`MAX_DIFF_WORK`).
     """
     old_lines, new_lines = old.splitlines(), new.splitlines()
-    changed: list[int] = []
-    matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
-    for tag, _i1, _i2, j1, j2 in matcher.get_opcodes():
-        if tag in ("replace", "insert"):
-            changed.extend(range(j1, j2))
-        elif tag == "delete":
-            changed.append(min(j1, len(new_lines) - 1))
     names: list[str] = []
-    for index in changed:
+    parents = _parents(new_lines)
+    for index in _changed_lines(old_lines, new_lines) or []:
         if index < 0 or index >= len(new_lines):
             continue
-        indent = _indent(new_lines[index])
-        for name in _enclosing_definitions(new_lines, index, indent):
+        for name in _enclosing_definitions(new_lines, parents, index):
             if name not in names and name not in GENERIC_NAMES:
                 names.append(name)
     return names
+
+
+def _changed_lines(old_lines: list[str], new_lines: list[str]) -> list[int] | None:
+    """Indexes in *new_lines* of the lines an edit of *old_lines* changed; ``None`` past the budget.
+
+    A replaced or inserted line is itself, a deletion the line now in its
+    place (the last line, or -1 in an empty file, when it was the end).
+    The common runs are those of
+    :meth:`difflib.SequenceMatcher.get_matching_blocks`, found by the same
+    searches, which are made here so that their work is counted
+    (:data:`MAX_DIFF_WORK`).
+    """
+    equal = Counter(new_lines)
+    # work[i]: the lines a search of old_lines[:i] visits plus the equal pairs it weighs
+    work = list(itertools.accumulate((1 + equal[line] for line in old_lines), initial=0))
+    matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+    spent = 0
+    runs: list[tuple[int, int, int]] = []
+    ranges = [(0, len(old_lines), 0, len(new_lines))]
+    while ranges:
+        alo, ahi, blo, bhi = ranges.pop()
+        spent += work[ahi] - work[alo]
+        if spent > MAX_DIFF_WORK:
+            return None
+        i, j, size = matcher.find_longest_match(alo, ahi, blo, bhi)
+        if size:
+            runs.append((i, j, size))
+            if alo < i and blo < j:
+                ranges.append((alo, i, blo, j))
+            if i + size < ahi and j + size < bhi:
+                ranges.append((i + size, ahi, j + size, bhi))
+    changed: list[int] = []
+    i = j = 0
+    for at_old, at_new, size in [*sorted(runs), (len(old_lines), len(new_lines), 0)]:
+        if j < at_new:  # lines replaced or inserted
+            changed.extend(range(j, at_new))
+        elif i < at_old:  # lines deleted
+            changed.append(min(j, len(new_lines) - 1))
+        i, j = at_old + size, at_new + size
+    return changed
 
 
 def _indent(line: str) -> int:
     return len(line) - len(line.lstrip(" \t"))
 
 
-def _enclosing_definitions(lines: list[str], index: int, indent: int) -> list[str]:
-    """Definitions at or above *index* indented less than *indent* (or equally, if a definition)."""
+def _parents(lines: list[str]) -> list[int]:
+    """For each line, the index of the nearest non-blank line above it indented less (-1: none).
+
+    One pass over the file with the stack of the lines still open, so the
+    walk up from a changed line (:func:`_enclosing_definitions`) follows
+    links instead of scanning every line above it.
+    """
+    parents: list[int] = []
+    open_lines: list[tuple[int, int]] = []  # (indent, index), outermost first
+    for index, line in enumerate(lines):
+        indent = _indent(line)
+        if line.strip():
+            while open_lines and open_lines[-1][0] >= indent:
+                open_lines.pop()
+            parents.append(open_lines[-1][1] if open_lines else -1)
+            open_lines.append((indent, index))
+        else:  # a blank line opens nothing: its parent is looked up, the stack kept
+            parents.append(next((at for level, at in reversed(open_lines) if level < indent), -1))
+    return parents
+
+
+def _enclosing_definitions(lines: list[str], parents: list[int], index: int) -> list[str]:
+    """Definitions enclosing line *index*: itself if a definition, then up its :func:`_parents`."""
     names: list[str] = []
-    limit = indent
-    match = DEFINITION_RE.match(lines[index])
-    if match:  # the changed line is itself a definition header
-        names.append(match.group("name"))
-    for line in reversed(lines[:index]):
-        if not line.strip():
-            continue
-        line_indent = _indent(line)
-        if line_indent >= limit:
-            continue
-        match = DEFINITION_RE.match(line)
+    while index >= 0:
+        match = DEFINITION_RE.match(lines[index])
         if match:
             names.append(match.group("name"))
-        limit = line_indent
-        if limit == 0:
-            break
+        index = parents[index]
     return names
 
 

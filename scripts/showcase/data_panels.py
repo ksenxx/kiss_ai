@@ -53,8 +53,9 @@ def _job(
 def _jobs() -> list[dict[str, Any]]:
     """Return the scheduled jobs in the report's order: enabled first, soonest next run first.
 
-    Every time agrees with its schedule (cron expressions are Pacific
-    time) and with ``world.NOW``, a Tuesday at 10:24.
+    Every time agrees with its schedule (cron expressions are the
+    machine's local time, Pacific in this world) and with ``world.NOW``,
+    a Tuesday at 10:24.
     """
     return [
         _job(
@@ -512,8 +513,9 @@ def _spend() -> dict[str, Any]:
 
 # ---- Recommendations ----
 
-# What the 6-hourly /recommendations run stored at 6:00: twenty tasks that follow
-# from Maya's recent work, each one sentence of at most 160 characters.
+# What is still on show of the fifty tasks the 6-hourly /recommendations run stored
+# at 6:00: twenty that follow from Maya's recent work, each one sentence of at most
+# 160 characters.
 RECOMMENDATIONS = (
     "Search the storefront for other date checks that read the server's clock, like the "
     f"coupon bug fixed in pull request #{world.CHECKOUT_PR}.",

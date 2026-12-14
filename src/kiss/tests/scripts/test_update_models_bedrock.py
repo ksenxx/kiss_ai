@@ -103,10 +103,10 @@ def _catalog_with_opus() -> dict[str, dict]:
 
 
 def _catalog_with_astra() -> dict[str, dict]:
-    """A catalog holding GPT-6 Astra at $10/$50 with its ``-low`` … ``-xhigh`` aliases."""
+    """A catalog holding GPT-6 Astra at $10/$50 with its ``-low`` … ``-max`` aliases."""
     astra = {"context_length": 500000, "use_responses_api": True}
     current = {"gpt-6-astra": _claude_entry(10.0, 50.0, "high", **astra)}
-    for level in ("low", "medium", "high", "xhigh"):
+    for level in ("low", "medium", "high", "xhigh", "max"):
         current[f"gpt-6-astra-{level}"] = _claude_entry(
             10.0, 50.0, level, alias_of="gpt-6-astra", **astra
         )
@@ -199,7 +199,8 @@ def test_gpt_ids_mirror_their_gpt_twin_on_the_openai_ladder(tmp_path: Path, monk
     """A GPT profile copies its ``gpt-*`` twin: premium prices, ``-low`` … ``-xhigh`` aliases.
 
     The twin's ``use_responses_api`` flag stays behind: the Bedrock
-    adapter has the one transport, whatever the entry says.
+    adapter has the one transport, whatever the entry says.  So does the
+    twin's ``max``: the Bedrock ladder of a GPT id stops at ``xhigh``.
     """
     current = _catalog_with_astra()
     updates, new_models = _changes(current, _listing(_US_ASTRA, _GLOBAL_ASTRA))
@@ -574,9 +575,9 @@ def test_existing_entry_follows_the_twin_level(tmp_path: Path, monkeypatch) -> N
     on_disk[_US_OPUS].pop("use_responses_api")
     target.write_text(json.dumps(on_disk), encoding="utf-8")
     monkeypatch.setattr(update_models, "MODEL_INFO_PATH", target)
-    apply_updates_to_file(
-        [{"name": _US_OPUS, "changes": {"thinking": "max"}, "source": "bedrock"}], [], [], current
-    )
+    update = {"name": _US_OPUS, "changes": {"thinking": "max"}, "source": "bedrock"}
+    # The snapshot is the file's: one with another level reads as a concurrent republish.
+    apply_updates_to_file([update], [], [], update_models.get_current_model_info())
     data = json.loads(target.read_text(encoding="utf-8"))
     assert data[_US_OPUS]["thinking"] == "high"
     assert {data[f"{_US_OPUS}-{lvl}"]["thinking"] for lvl in ("low", "medium", "high", "max")} == {

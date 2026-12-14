@@ -80,12 +80,13 @@ from kiss.agents.sorcar.shell_scan import (
     walks,
 )
 from kiss.core import guest, tool_interrupt, user_context
-from kiss.core.config import DEFAULT_CONFIG, machine_home, run_overlay_env
+from kiss.core.config import DEFAULT_CONFIG, machine_home
 from kiss.core.kiss_tmp import kiss_tmp_dir
 from kiss.core.locked import locked_call
 from kiss.core.models.model import (
     READ_TOOL_BINARY_MIME_TYPES,
     encode_binary_attachment,
+    environ_without,
 )
 from kiss.core.processes import (
     _other_group_members,
@@ -968,9 +969,7 @@ class _Capture:
             return
         shown, path = spill
         try:
-            self._file = open(
-                path, "w", encoding="utf-8", errors="replace", newline="", opener=_own_opener,
-            )
+            self._file = _open_own(path, "w", encoding="utf-8", errors="replace", newline="")
         except OSError:
             return
         self.spilled_to = shown
@@ -1129,7 +1128,7 @@ def _read_end_bytes(path: Path, max_bytes: int, lead: int = 0) -> tuple[bytes, b
     Raises:
         OSError: When the file cannot be read.
     """
-    with open(path, "rb", opener=_own_opener) as f:
+    with _open_own(path, "rb") as f:
         size = f.seek(0, os.SEEK_END)
         start = max(0, size - max_bytes)
         first = max(0, start - 1 - lead)
@@ -1235,12 +1234,16 @@ def _start_log_matcher(
     # guest's and the log lies where the guest's programs write, so an
     # unconfined search of a link put in the log's place would tell, match by
     # match, what a file of the owner holds.  The worker imports this module
-    # from where the daemon does.
+    # from where the daemon does, and neither interpreter takes a module from
+    # the working directory (-P; ``python -c`` looks there first): the owner's
+    # matcher runs unconfined, in a folder that the owner may share with a
+    # user of the machine.
+    python_path = os.environ.get("PYTHONPATH")
     argv, env = _sandboxed(
-        [sys.executable, "-c", _SUPERVISE_LOG_MATCHER]
-        + [sys.executable, "-c", search, str(log_path), until.pattern],
+        [sys.executable, "-P", "-c", _SUPERVISE_LOG_MATCHER]
+        + [sys.executable, "-P", "-c", search, str(log_path), until.pattern],
         "",
-        extra_env={k: v for k, v in os.environ.items() if k == "PYTHONPATH"},
+        extra_env={} if python_path is None else {"PYTHONPATH": python_path},
     )
     return popen_process_group(
         argv,
@@ -1413,13 +1416,16 @@ def _until_pattern(until: str) -> re.Pattern[str] | str:
     it holds a NUL, or a character the file-system encoding has no
     bytes for (a lone surrogate).  ``Popen`` raised on those before the
     fork, so nothing was searched and the call ran to its deadline.
+    A repeat count past what the compiler holds (``OverflowError``) and
+    nesting past what its parser recurses into (``RecursionError``) do
+    not compile either: both raised out of the tool.
     """
     try:
         encoded = until.encode("utf-8")
         if b"\0" in encoded:
             raise ValueError("embedded null byte")
         return re.compile(until)
-    except (re.error, UnicodeEncodeError, ValueError) as e:
+    except (re.error, ValueError, OverflowError, RecursionError) as e:
         return f"Error: until is not a valid regular expression: {e}"
 
 
@@ -1880,6 +1886,24 @@ def _own_opener(path: str, flags: int) -> int:
     return fd
 
 
+def _open_own(path: str | Path, mode: str, **text: Any) -> IO[Any]:
+    """``open(path, mode, **text)`` of a file of the tools' own (:func:`_own_opener`).
+
+    The opener is Python code of the calling thread: a Stop injected
+    after its ``os.open`` and before ``open`` took the descriptor over
+    left it open for the life of the daemon.  The Stop is held back for
+    the length of the open, which waits for nothing, and raised once a
+    file object owns the descriptor: dropped unbound, the object closes it.
+
+    Raises:
+        OSError: As :func:`_own_opener`.
+    """
+    file: IO[Any] = tool_interrupt.call_without_injection(
+        functools.partial(open, path, mode, opener=_own_opener, **text),
+    )
+    return file
+
+
 def _sandboxed(
     argv: list[str], work_dir: str, scratch_dir: str = "",
     extra_env: dict[str, str] | None = None,
@@ -1907,9 +1931,7 @@ def _new_spool() -> tuple[Path, IO[str]]:
         )
         return Path(spool.name), spool
     path = kiss_tmp_dir() / f"search-{uuid.uuid4().hex}.txt"
-    return path, open(
-        path, "x", encoding="utf-8", errors="surrogatepass", opener=_own_opener,
-    )
+    return path, _open_own(path, "x", encoding="utf-8", errors="surrogatepass")
 
 
 def _output_budget(max_output_chars: int) -> int:
@@ -1918,7 +1940,11 @@ def _output_budget(max_output_chars: int) -> int:
 
 
 def _clean_env(work_dir: str | None = None, private_dir: str | None = None) -> dict[str, str]:
-    """Return a fresh copy of ``os.environ`` without ``VIRTUAL_ENV``.
+    """Return the environment of a command of the calling run, without ``VIRTUAL_ENV``.
+
+    It is the daemon's as a child gets it, with the API keys of the
+    run's project in place of the daemon's
+    (:func:`~kiss.core.models.model.environ_without`).
 
     When the agent process runs inside a virtual-env (e.g. the
     installed daemon's own ``.venv``), the ``VIRTUAL_ENV`` variable leaks into
@@ -1948,10 +1974,7 @@ def _clean_env(work_dir: str | None = None, private_dir: str | None = None) -> d
             and the folder was gone each of them started with "could
             not find /tmp" and had no temp directory.
     """
-    env = os.environ.copy()
-    # The API keys of the run's project replace the daemon's.
-    env.update(run_overlay_env())
-    env.pop("VIRTUAL_ENV", None)
+    env = environ_without(("VIRTUAL_ENV",))
     if work_dir:
         env["KISS_WORKDIR"] = work_dir
     if private_dir:
@@ -2320,23 +2343,46 @@ CommandRunner = Callable[[str, threading.Event], tuple[int | None, str, float]]
 NOT_STARTED = "Not started: the task was stopped."
 
 
+class _Cancel(threading.Event):
+    """The cancel event of a fan-out: set as soon as one of the events of a stop is.
+
+    The workers of :func:`run_commands_pool` cannot name the tool
+    panel's Stop (it is the submitting thread's), and that thread
+    looked at the stops once per slice of its wait: a worker that took
+    a queued command within the slice started it after the stop.
+    """
+
+    def __init__(self, stops: list[threading.Event]) -> None:
+        """Watch *stops*: the task's stop event and the tool panel's, those there are."""
+        super().__init__()
+        self._stops = stops
+
+    def is_set(self) -> bool:
+        """Whether the fan-out is cancelled; sets the event when a stop was asked for."""
+        if not super().is_set() and any(stop.is_set() for stop in self._stops):
+            self.set()
+        return super().is_set()
+
+
 def _run_in_context(
     context: contextvars.Context, run_one: CommandRunner, command: str, cancel: threading.Event,
 ) -> tuple[int | None, str, float]:
-    """Return ``run_one(command, cancel)``, run in *context* (what a pool worker is given)."""
+    """Return ``run_one(command, cancel)``, run in *context* (what a pool worker is given).
+
+    A command a worker takes once the fan-out is cancelled is not started.
+    """
+    if cancel.is_set():
+        return -1, NOT_STARTED, 0.0
     return context.run(run_one, command, cancel)
 
 
-def _commands_ended(
-    futures: list[Future[Any]], cancel: threading.Event, stop_event: threading.Event | None,
-) -> bool:
+def _commands_ended(futures: list[Future[Any]], cancel: threading.Event) -> bool:
     """Wait up to 0.2 s for the commands of :func:`run_commands_pool`; whether all have ended.
 
-    A stop asked for by now sets *cancel*, which ends the running
-    commands, and cancels those no worker has taken yet.
+    A stop asked for by now sets *cancel* (:class:`_Cancel`), which ends
+    the running commands, and cancels those no worker has taken yet.
     """
-    if _stop_requested(stop_event):
-        cancel.set()
+    if cancel.is_set():
         for future in futures:
             future.cancel()
     return not wait(futures, timeout=0.2).not_done
@@ -2353,11 +2399,12 @@ def run_commands_pool(
     """Validate the ``run_commands_parallel`` arguments, run them via *run_one*, render the report.
 
     The one engine behind the ``run_commands_parallel`` tools (host
-    shell, Docker container, exec bridge).  The workers watch ONE cancel event,
-    set here when the task's *stop_event* or the tool panel's Stop
+    shell, Docker container, exec bridge).  The workers watch ONE cancel event
+    (:class:`_Cancel`), set when the task's *stop_event* or the tool panel's Stop
     (:func:`kiss.core.tool_interrupt.current_tool_interrupt_event`,
     thread-local and therefore invisible to workers) fires; queued
-    commands are cancelled at the same time so a stop never starts
+    commands are cancelled at the same time and a worker starts none
+    it takes after that, so a stop never starts
     work.  An exception injected into the waiting thread (a task Stop's
     ``KeyboardInterrupt``, a forced ``ToolCallInterrupted``) also
     cancels everything before propagating.
@@ -2394,14 +2441,10 @@ def run_commands_pool(
         return f"Error: {e.args[0]}"
     if max_workers < 0:
         return f"Error: max_workers must be 0 or a positive integer, got {max_workers}."
-    cancel = threading.Event()
+    interrupt = tool_interrupt.current_tool_interrupt_event()
+    cancel = _Cancel([stop for stop in (stop_event, interrupt) if stop is not None])
     pool = ThreadPoolExecutor(max_workers=max_workers or len(command_list))
     try:
-        if _stop_requested(stop_event):
-            # Stopped before the pool: the workers see the cancel at once
-            # (``_run_one_command`` starts no shell) instead of after the
-            # first slice of the wait below, when they would already run.
-            cancel.set()
         # Each worker runs in a copy of this thread's context, as the
         # one command of a ``Bash`` call does (``_spawn_owned``).  A
         # Stop raised as the pool or a future takes one of its locks
@@ -2416,9 +2459,7 @@ def run_commands_pool(
         ]
         # Short slices keep this loop in Python, where an injected
         # KeyboardInterrupt / ToolCallInterrupted lands.
-        while not tool_interrupt.call_without_injection(
-            _commands_ended, futures, cancel, stop_event,
-        ):
+        while not tool_interrupt.call_without_injection(_commands_ended, futures, cancel):
             pass
     except BaseException:
         cancel.set()
@@ -2508,7 +2549,7 @@ def spill_report(scratch_dir: str | None, kind: str, text: str) -> str | None:
     """
     try:
         path = _tools_dir(scratch_dir, SPILL_DIR) / f"{uuid.uuid4().hex[:6]}-{kind}.txt"
-        with open(path, "w", encoding="utf-8", opener=_own_opener) as file:
+        with _open_own(path, "w", encoding="utf-8") as file:
             file.write(text)
     except OSError:
         return None
@@ -2692,6 +2733,8 @@ def _watch_job(
     interrupt: threading.Event | None,
     kill: threading.Event,
     released: threading.Event,
+    log_path: Path,
+    call: tool_interrupt.ToolCallToken | None = None,
 ) -> None:
     """Own the background job *process*: kill its group on a Stop or on *kill*.
 
@@ -2704,7 +2747,9 @@ def _watch_job(
     *registered* is set (the launch bound and registered the job),
     so a Stop or a failure that unwound the launch between the fork
     and the registration leaves no shell running with no watcher and
-    no job id anyone could kill it by.  The kill mirrors what a task
+    no job id anyone could kill it by, and no log at *log_path*: a
+    launch unwound while its shell was being started could not delete
+    the log that was not there yet.  The kill mirrors what a task
     Stop does to a foreground command; *kill* is how
     ``bash_job(action="kill")`` asks for it.  The watch goes on after
     the shell exited while its group still has members
@@ -2718,8 +2763,15 @@ def _watch_job(
 
     *interrupt* is the launching tool call's interrupt event: the tool
     panel's Stop can unwind the launch right before it sets *settled*,
-    the job registered under an id no result names.  A job whose launch
-    settled no longer watches it: it outlives its tool call.
+    the job registered under an id no result names.  *call* is that
+    tool call when its Stop is the job's for as long as the call runs
+    (every launch but an ``on_timeout="background"`` wait's): a Stop
+    that unwound the call after the launch settled (before the result
+    with the id was returned, between the launch and the wait of a
+    foreground command's grace) left the job running with nobody to
+    name it.  A Stop is accepted for a call only while it runs, so the
+    look that follows the call's end is the last: the job outlives its
+    tool call.
     """
     while not settled.wait(timeout=0.2):
         if any(event is not None and event.is_set() for event in (stop_event, interrupt)):
@@ -2727,6 +2779,8 @@ def _watch_job(
             return
     if not registered.is_set():
         kill_process_tree(process)
+        with suppress(OSError):  # Windows: a holder that never lets go
+            unlink_waiting_for_holders(log_path)
         return
     pause, scan_at = 0.2, 0.0
     while True:
@@ -2734,6 +2788,11 @@ def _watch_job(
         asked = kill.wait(timeout=0.2)
         if released.is_set():
             return
+        if call is not None:
+            ended = call.closing  # read first: no Stop is accepted once it is set
+            asked = asked or call.event.is_set()
+            if ended:
+                call = None
         if asked or (stop_event is not None and stop_event.is_set()):
             kill_process_tree(process)
             return
@@ -2862,9 +2921,9 @@ def _spawn_job(
     command was killed half done.
     """
     try:
-        with open(log_path, "wb", opener=_own_opener) as log_file:
+        with _open_own(log_path, "wb") as log_file:
             if followed is not None:
-                followed.append(open(log_path, "rb", opener=_own_opener))
+                followed.append(_open_own(log_path, "rb"))
             return popen_process_group(
                 **_for_whoever(popen_kwargs, cwd, private_dir),
                 stdout=log_file,
@@ -2908,13 +2967,14 @@ def _open_regular(resolved: Path, flags: int, work_dir: str = "") -> int | None:
     a FIFO is seen by ``fstat`` instead of waited for (one opened for
     writing with no reader fails at once), and closed again, as is a
     descriptor ``fstat`` fails on.  The caller owns the descriptor
-    returned and runs where no Stop can part the two (:func:`_unstopped`).
+    returned and runs where no Stop can part the two (:func:`_unstopped`,
+    :func:`_open_own`).
 
     Args:
         resolved: The path to open.
         flags: ``os.O_RDONLY``, or ``os.O_WRONLY | os.O_CREAT`` with
-            ``os.O_TRUNC`` or ``os.O_APPEND``; a file created gets the
-            mode ``open`` gives.
+            ``os.O_TRUNC``, ``os.O_APPEND`` or ``os.O_EXCL``; a file
+            created gets the mode ``open`` gives.
         work_dir: The work folder of the run, for a guest; without one
             a guest's file is in the guest's home.
 
@@ -2923,7 +2983,9 @@ def _open_regular(resolved: Path, flags: int, work_dir: str = "") -> int | None:
             when it does not exist and *flags* do not create it,
             ``PermissionError`` for a file a guest may not open).
     """
-    flags |= getattr(os, "O_NONBLOCK", 0)
+    # O_BINARY: on Windows a descriptor is opened in the C runtime's text mode, where
+    # ``os.read`` drops the ``\r`` of a ``\r\n`` and ends the file at its first ``\x1a``.
+    flags |= getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     if guest.active():
         try:
             fd = guest.open_file(resolved, flags, work_dir)
@@ -3015,6 +3077,47 @@ def _read_regular(resolved: Path, work_dir: str = "") -> str | None:
         return f.read()
 
 
+class _Start(io.RawIOBase):
+    """The bytes a file held when it was opened: its first ones, as many as its size then.
+
+    A file read to its end is read for as long as a writer appends to
+    it faster than its lines are counted (a job's log): the ``Read``
+    did not return while the job wrote, and no Stop reached it, held
+    back for the length of the read (:func:`_unstopped`).  What the
+    kernel generates (``/proc``) has no size and is read to its end: a
+    file of size 0 on a filesystem that holds no data blocks.  On any
+    other filesystem a size of 0 is an empty file (a log its job has
+    not written to yet), whatever is written to it after the open.
+    """
+
+    def __init__(self, fd: int) -> None:
+        """Read the file open at *fd*, a descriptor this object owns and closes."""
+        self._fd = fd
+        self._left: int | None = os.fstat(fd).st_size
+        if not self._left and hasattr(os, "fstatvfs") and not os.fstatvfs(fd).f_blocks:
+            self._left = None  # generated: read to its end
+
+    def readable(self) -> bool:
+        """Return True: the file is one to read."""
+        return True
+
+    def readinto(self, buffer: Any) -> int:
+        """Read the next bytes into *buffer*; their number, 0 once the size at the open is read."""
+        if self._left is None:
+            data = os.read(self._fd, len(buffer))
+        else:
+            data = os.read(self._fd, min(len(buffer), self._left))
+            self._left -= len(data)
+        buffer[: len(data)] = data
+        return len(data)
+
+    def close(self) -> None:
+        """Close the descriptor."""
+        if not self.closed:
+            os.close(self._fd)
+        super().close()
+
+
 def _pieces(f: IO[str]) -> Iterator[str]:
     """Yield the text of *f* in pieces: each the end of a line, or a part of a longer one.
 
@@ -3061,7 +3164,8 @@ def _scan_text(
 ) -> tuple[list[str], int, str | None] | None:
     """Read the regular file *resolved* for ``Read``; ``None`` when it is not a regular file.
 
-    The file is read once (:func:`_pieces`).  A line is kept only when
+    The file is read once (:func:`_pieces`), as far as its size when it
+    was opened (:class:`_Start`).  A line is kept only when
     the window has it or an outline may list it, and then cut
     (:func:`_cut_line`) to *budget* characters plus the
     :data:`_READ_CHARS` a clip after its secrets are replaced is made
@@ -3098,7 +3202,7 @@ def _scan_text(
     window: list[str] = []
     entries: list[str] = []
     total = kept = chars = found = 0  # lines; characters of the window, of the file; entries
-    with open(fd, encoding="utf-8", newline="\n") as f:
+    with io.TextIOWrapper(io.BufferedReader(_Start(fd)), encoding="utf-8", newline="\n") as f:
         pieces = _pieces(f)
         for piece in pieces:
             total += 1
@@ -3182,7 +3286,8 @@ def _write_regular(resolved: Path, content: str, flags: int, work_dir: str = "")
 
     The file is created when missing; *flags* say where the text goes
     (``os.O_TRUNC`` replaces the file's text, ``os.O_APPEND`` follows
-    it).  The text is encoded before the file is opened: the open is
+    it, ``os.O_EXCL`` takes a new file only: ``FileExistsError`` for one
+    that exists).  The text is encoded before the file is opened: the open is
     what empties the file, and a text UTF-8 cannot encode (a lone
     surrogate) left it empty behind the error.
 
@@ -3271,8 +3376,16 @@ def _copy_xattrs(source: Path, target: Path) -> None:
             os.removexattr(target, name)
 
 
-def _write_file(resolved: Path, content: str, work_dir: str = "") -> None:
+def _write_file(resolved: Path, content: str, work_dir: str = "", create: bool = False) -> None:
     """Replace the content of *resolved* with *content*, as UTF-8 with its line endings as given.
+
+    With *create* the file is one the caller found absent and may not
+    replace (its model has not read it): it is made, and one another
+    writer made since, of this process or of another, is left as it is
+    (``FileExistsError``).  The text then gets its name with
+    ``os.link``, which replaces nothing, where the rename below
+    replaced a file nobody had read; a write in place opens the file
+    with ``os.O_EXCL``.
 
     A guest's file (:mod:`kiss.core.guest`) is written in place, opened
     as :func:`_open_regular` opens it for a guest: the temporary file
@@ -3304,15 +3417,16 @@ def _write_file(resolved: Path, content: str, work_dir: str = "") -> None:
     a name near the file system's limit leaves no room for a longer
     sibling.
     """
+    flags = os.O_EXCL if create else os.O_TRUNC  # of a write in place
     if guest.active():
-        _write_regular(resolved, content, os.O_TRUNC, work_dir)
+        _write_regular(resolved, content, flags, work_dir)
         return
     try:
         st: os.stat_result | None = resolved.stat()
     except FileNotFoundError:
         st = None
-    if st is not None and (st.st_nlink > 1 or not os.access(resolved, os.W_OK)):
-        _write_regular(resolved, content, os.O_TRUNC)
+    if st is not None and (create or st.st_nlink > 1 or not os.access(resolved, os.W_OK)):
+        _write_regular(resolved, content, flags)
         return
     tmp = resolved.with_name(f".{uuid.uuid4().hex}.tmp")
     # ``os.open`` itself is the opener: no frame of this thread holds the bare descriptor.
@@ -3326,20 +3440,30 @@ def _write_file(resolved: Path, content: str, work_dir: str = "") -> None:
                 os.chown(tmp, st.st_uid, st.st_gid)
             _copy_xattrs(resolved, tmp)
             os.chmod(tmp, stat.S_IMODE(st.st_mode))
-        os.replace(tmp, resolved)
+        if create:
+            os.link(tmp, resolved)
+        else:
+            os.replace(tmp, resolved)
     except OSError as error:
         in_place = isinstance(error, PermissionError) or error.errno in (errno.EBUSY, errno.ENOTSUP)
         if not in_place:
             raise
-        _write_regular(resolved, content, os.O_TRUNC)
+        _write_regular(resolved, content, flags)
     finally:
         tmp.unlink(missing_ok=True)
 
 
 def _write_or_append(
     resolved: Path, content: str, pending: tuple[Path, str, str] | None, work_dir: str = "",
+    create: bool = False,
 ) -> None:
-    """The critical section of :meth:`UsefulTools.Write`: overwrite *resolved*, or append to it."""
+    """The critical section of :meth:`UsefulTools.Write`: overwrite *resolved*, or append to it.
+
+    Raises:
+        FileExistsError: With *create*, when a text to write whole finds
+            the file there (:func:`_write_file`); an append keeps what
+            the file holds, so it is made either way.
+    """
     if pending is not None and (resolved, content) == (pending[0], pending[1] + pending[2]):
         # The Write stands for an append (``_pending_append``): the body
         # goes after what the file holds as the Write lands, the file
@@ -3348,7 +3472,7 @@ def _write_or_append(
         # call, or appends now, is kept.
         _write_regular(resolved, pending[2], os.O_APPEND, work_dir)
     else:
-        _write_file(resolved, content, work_dir)
+        _write_file(resolved, content, work_dir, create)
 
 
 def _edit_locked(
@@ -3662,7 +3786,8 @@ class UsefulTools:
 
     def _start_background_job(
         self, command: str, cwd: str | None, machine: str = "",
-        followed: list[IO[bytes]] | None = None,
+        followed: list[IO[bytes]] | None = None, outlives_stop: bool = False,
+        launched: list[BackgroundJob] | None = None,
     ) -> tuple[BackgroundJob | None, str]:
         """Start *command* detached and register it as a background job.
 
@@ -3691,6 +3816,14 @@ class UsefulTools:
                 output (:meth:`_run_then_detach`): it receives the log
                 of a job that started, open for reading since before the
                 shell ran (:func:`_spawn_job`), for the caller to close.
+            outlives_stop: Whether the tool panel's Stop of this call
+                leaves a job running whose launch settled (the wait of
+                ``on_timeout="background"``); otherwise the job is the
+                call's until the call ends (:func:`_watch_job`).
+            launched: The empty list of the caller, which receives the
+                job before it is registered: a Stop raised as this
+                returns reaches the caller before the result does, and
+                the caller then drops the job (:meth:`_drop_launched`).
 
         Returns:
             The registered job and the model-facing text giving its id,
@@ -3724,45 +3857,90 @@ class UsefulTools:
         # (:func:`_watch_job`) instead of running on with no watcher and
         # no job id anyone could kill it by.
         settled, registered, kill, released = (threading.Event() for _ in range(4))
+        log_path = process = None
         try:
             try:
-                log_path = _tools_dir(self.scratch_dir, JOB_LOG_DIR) / f"{job_id}.log"
-                process, ended = _spawn_owned(
-                    functools.partial(
-                        _spawn_job, popen_kwargs, log_path, cwd, self.private_dir, followed,
-                    ),
-                    functools.partial(
-                        _watch_job, self.stop_event, settled=settled, registered=registered,
-                        interrupt=tool_interrupt.current_tool_interrupt_event(),
-                        kill=kill, released=released,
-                    ),
+                try:
+                    log_path = _tools_dir(self.scratch_dir, JOB_LOG_DIR) / f"{job_id}.log"
+                    process, ended = _spawn_owned(
+                        functools.partial(
+                            _spawn_job, popen_kwargs, log_path, cwd, self.private_dir, followed,
+                        ),
+                        functools.partial(
+                            _watch_job, self.stop_event, settled=settled, registered=registered,
+                            interrupt=tool_interrupt.current_tool_interrupt_event(),
+                            kill=kill, released=released, log_path=log_path,
+                            call=None if outlives_stop else tool_interrupt.current_tool_call(),
+                        ),
+                    )
+                except (OSError, ValueError) as e:
+                    # ValueError: a command ``Popen`` cannot pass on (a NUL byte, a lone
+                    # surrogate).
+                    logger.debug("Exception caught", exc_info=True)
+                    return None, f"Error: could not start background job: {e}"
+                job = BackgroundJob(
+                    job_id,
+                    f"[{machine}] {command}" if machine else command,
+                    log_path,
+                    process,
+                    time.monotonic(),
+                    ended,
+                    kill,
+                    released,
                 )
-            except (OSError, ValueError) as e:
-                # ValueError: a command ``Popen`` cannot pass on (a NUL byte, a lone surrogate).
-                logger.debug("Exception caught", exc_info=True)
-                return None, f"Error: could not start background job: {e}"
-            job = BackgroundJob(
-                job_id,
-                f"[{machine}] {command}" if machine else command,
-                log_path,
-                process,
-                time.monotonic(),
-                ended,
-                kill,
-                released,
+                if launched is not None:
+                    launched.append(job)
+                self._jobs[job_id] = job
+                registered.set()
+            finally:
+                # The watcher waits on this event: a Stop raised as ``set`` takes
+                # its lock left the lock held and the watcher blocked on it for
+                # good, the job running whatever was stopped or asked to be killed.
+                tool_interrupt.call_without_injection(settled.set)
+            where = f" on {machine}" if machine else ""
+            return job, (
+                f"Started background job {job_id}{where} (pid {process.pid}).\n"
+                f"Log: {log_path.as_posix()}\n"
+                f'Follow it with bash_job({job_id!r}, action="tail") or block on it with '
+                f'bash_job({job_id!r}, action="wait", timeout_seconds=...); '
+                f'bash_job({job_id!r}, action="kill") stops it.'
             )
-            self._jobs[job_id] = job
-            registered.set()
-        finally:
-            settled.set()
-        where = f" on {machine}" if machine else ""
-        return job, (
-            f"Started background job {job_id}{where} (pid {process.pid}).\n"
-            f"Log: {log_path.as_posix()}\n"
-            f'Follow it with bash_job({job_id!r}, action="tail") or block on it with '
-            f'bash_job({job_id!r}, action="wait", timeout_seconds=...); '
-            f'bash_job({job_id!r}, action="kill") stops it.'
-        )
+        except BaseException:
+            # No result names the job of a launch that does not return: the watcher
+            # kills it, and it left its entry and its log behind when the Stop was
+            # raised after the launch had settled.  A registered job that outlives
+            # its call's Stop is left as a Stop during its wait leaves it.
+            if not (outlives_stop and registered.is_set()):
+                if followed:
+                    followed.pop().close()  # before the unlink: Windows deletes no file held open
+                self._drop_job(job_id, kill, process, log_path)
+            raise
+
+    def _drop_launched(self, launched: list[BackgroundJob]) -> None:
+        """Drop the job a launch gave its caller in *launched*, if any (:meth:`_drop_job`)."""
+        for job in launched:
+            self._drop_job(job.job_id, job.kill, job.process, job.log_path)
+
+    def _drop_job(
+        self, job_id: str, kill: threading.Event, process: subprocess.Popen | None,
+        log_path: Path | None,
+    ) -> None:
+        """Leave nothing of job *job_id*, which no result names: no shell, no entry, no log.
+
+        The watcher kills (*kill*); this thread only waits for the shell
+        to be gone, with no check of the Stop it is unwinding from.  A
+        second Stop is held back while the watcher is asked (see
+        :meth:`bash_job`).  On Windows a process of the killed tree may
+        still hold the log for a moment, which would replace the Stop by
+        ``PermissionError``.  *process* and *log_path* are ``None`` for a
+        launch that was unwound before it had them.
+        """
+        tool_interrupt.call_without_injection(kill.set)
+        if process is not None:
+            _exits_within(process, 5)
+        self._jobs.pop(job_id, None)
+        if log_path is not None:
+            unlink_waiting_for_holders(log_path)
 
     def _wait_for_job(
         self, job: BackgroundJob, timeout_seconds: float, until: re.Pattern[str] | None = None,
@@ -4025,16 +4203,19 @@ class UsefulTools:
                     f"Error: {file_path} exists and is not a regular file "
                     f"(directory/FIFO/device/socket); refusing to write to it."
                 )
-            if (
-                resolved.is_file()
-                and not self._is_read(resolved)
-                and not _is_scratch_path(resolved, self.work_dir)
-            ):
+            unread = not self._is_read(resolved) and not _is_scratch_path(resolved, self.work_dir)
+            if unread and resolved.is_file():
                 return self._unread_error(file_path, "overwriting")
             guest.make_dirs(resolved.parent, work_dir)
-            locked_call(
-                _FILE_WRITE_LOCK, _write_or_append, resolved, content, pending, work_dir,
-            )
+            try:
+                # The file was not there at the check above: the write makes it or fails,
+                # as another tool, or another program, may have made it since.
+                locked_call(
+                    _FILE_WRITE_LOCK, _write_or_append, resolved, content, pending, work_dir,
+                    unread,
+                )
+            except FileExistsError:
+                return self._unread_error(file_path, "overwriting")
             self._mark_read(resolved)
             self.written_files.add(resolved)
             return f"Successfully wrote {len(content)} characters to {file_path}"
@@ -4559,7 +4740,15 @@ class UsefulTools:
             if applied is not None:
                 return applied
         if background:
-            return self._start_background_job(command, cwd, machine)[1] + note
+            launched: list[BackgroundJob] = []
+            try:
+                return self._start_background_job(
+                    command, cwd, machine, launched=launched,
+                )[1] + note
+            except BaseException:
+                # A Stop raised as the launch returned: no result names the job.
+                self._drop_launched(launched)
+                raise
         refused, waited, command = self._wait_instead_of_sleep(command, timeout_seconds, cwd)
         if refused is not None:
             return refused
@@ -4771,57 +4960,63 @@ class UsefulTools:
             the foreground as before.
         """
         followed: list[IO[bytes]] = []
-        job, started = self._start_background_job(command, cwd, followed=followed)
-        if job is None:
-            return None if grace_seconds else started
+        launched: list[BackgroundJob] = []
         wait_seconds = grace_seconds or timeout_seconds
         capture = _Capture(max_output_chars, self._new_spill)
         try:
+            # The launch and the making of the result are in the region the
+            # cleanup below is for: a Stop raised as the launch returned or
+            # between it and the wait left the command running, and one
+            # raised while the result was made left the job with no id given.
+            job, started = self._start_background_job(
+                command, cwd, followed=followed, outlives_stop=not grace_seconds,
+                launched=launched,
+            )
+            if job is None:
+                return None if grace_seconds else started
             # Closed as the wait ends, before the log is deleted below: Windows
             # deletes no file that is held open.
             with followed[0] as log:
                 finished = self._follow_job(job, log, wait_seconds, capture)
+            capture.close()
+            output = capture.text()
+            # A job the wait left (deadline, stop) may have exited since its last
+            # read: it is reported as running, with its log, not as finished with
+            # the output that read missed.
+            returncode = job.returncode() if finished else None
+            if returncode is None:
+                remaining = timeout_seconds - grace_seconds if grace_seconds else timeout_seconds
+                return (
+                    f"Still running after {wait_seconds:g}s; left running as background job "
+                    f"{job.job_id} (pid {job.process.pid}). Log: {job.log_path.as_posix()}\n"
+                    f'Follow it with bash_job({job.job_id!r}, action="wait", until=<regex>, '
+                    f"timeout_seconds={remaining:g}).\nOutput so far:\n"
+                    + _truncate_output(
+                        output, max_output_chars, capture.spilled_to, capture.dropped,
+                    )
+                )
+            # Finished in time, this is a foreground result: the model never saw
+            # the job id, so neither the registry entry nor the log lingers, and
+            # what the command left running is watched no longer: a later Stop
+            # leaves it alone, as it does after a foreground shell.
+            self._jobs.pop(job.job_id, None)
+            job.released.set()
+            unlink_waiting_for_holders(job.log_path)
+            self._note_shell_view(command, returncode, output)
+            return _format_bash_result(
+                returncode, output, max_output_chars, capture.spilled_to, capture.dropped,
+            )
         except BaseException:
+            for log in followed:
+                log.close()  # still open when the Stop came before the wait
             if grace_seconds:
                 # The model asked for a foreground command: the tool panel's
                 # Stop kills it, as it kills a foreground shell, and the job
-                # the model never saw leaves neither an entry nor a log.  On
-                # Windows a process of the killed tree may still hold the log
-                # for a moment, which would replace the Stop by PermissionError.
-                # The watcher kills; this thread only waits for the shell to be
-                # gone, with no check of the Stop it is unwinding from.
-                job.kill.set()
-                _exits_within(job.process, 5)
-                self._jobs.pop(job.job_id, None)
-                unlink_waiting_for_holders(job.log_path)
+                # the model never saw leaves neither an entry nor a log.
+                self._drop_launched(launched)
             raise
         finally:
             capture.close()
-        output = capture.text()
-        # A job the wait left (deadline, stop) may have exited since its last
-        # read: it is reported as running, with its log, not as finished with
-        # the output that read missed.
-        returncode = job.returncode() if finished else None
-        if returncode is None:
-            remaining = timeout_seconds - grace_seconds if grace_seconds else timeout_seconds
-            return (
-                f"Still running after {wait_seconds:g}s; left running as background job "
-                f"{job.job_id} (pid {job.process.pid}). Log: {job.log_path.as_posix()}\n"
-                f'Follow it with bash_job({job.job_id!r}, action="wait", until=<regex>, '
-                f"timeout_seconds={remaining:g}).\nOutput so far:\n"
-                + _truncate_output(output, max_output_chars, capture.spilled_to, capture.dropped)
-            )
-        # Finished in time, this is a foreground result: the model never saw
-        # the job id, so neither the registry entry nor the log lingers, and
-        # what the command left running is watched no longer: a later Stop
-        # leaves it alone, as it does after a foreground shell.
-        self._jobs.pop(job.job_id, None)
-        job.released.set()
-        unlink_waiting_for_holders(job.log_path)
-        self._note_shell_view(command, returncode, output)
-        return _format_bash_result(
-            returncode, output, max_output_chars, capture.spilled_to, capture.dropped,
-        )
 
     def _follow_job(
         self, job: BackgroundJob, log: IO[bytes], seconds: float, capture: _Capture,
@@ -4935,8 +5130,10 @@ class UsefulTools:
                 note = f"\n[wait ended early: {ended}]"
         elif action == "kill":
             # The watcher signals the group, the only thread to; 5 s is its own
-            # wait for a killed shell to be gone (:func:`_own_child`).
-            job.kill.set()
+            # wait for a killed shell to be gone (:func:`_own_child`).  It waits
+            # on this event: a Stop raised as ``set`` takes its lock left the
+            # lock held, the watcher blocked on it and the job running for good.
+            tool_interrupt.call_without_injection(job.kill.set)
             with suppress(TimeoutError):
                 tool_interrupt.result_interruptible(job.ended, 5)
         elif action != "tail":
@@ -5218,7 +5415,7 @@ class UsefulTools:
                 still_running = not exited_unreaped(process)
                 timed_out = still_running and not stopped and not interrupted
                 if still_running:
-                    done.set()
+                    tool_interrupt.call_without_injection(done.set)
                 # The tool panel's Stop keeps this whole tail inside the
                 # interrupt's 1 s cooperative grace: a longer EOF wait
                 # would let the forced injection land in this loop
@@ -5250,7 +5447,9 @@ class UsefulTools:
             raise
         finally:
             # The owner kills a shell still running; it has exited when this returns.
-            done.set()
+            # It waits on ``done``: a Stop raised as ``set`` takes the event's lock
+            # left the lock held and the owner blocked on it, the shell never killed.
+            tool_interrupt.call_without_injection(done.set)
             if process is not None:
                 _exits_within(process, 5)
 

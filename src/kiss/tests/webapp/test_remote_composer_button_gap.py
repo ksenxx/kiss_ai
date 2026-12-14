@@ -6,11 +6,14 @@
 
 The composer row below the input textbox (``#input-footer`` in
 ``media/chat.html``) holds the left button group (``#footer-tools``:
-burger menu ``#menu-btn``, new chat ``#new-chat-btn``, the dictation
+the burger menu ``#menu-btn``, new chat ``#new-chat-btn``, the dictation
 mic ``#dictate-btn`` and the "..." overflow menu ``#more-btn``) and the
 right group (``#input-actions``: model button ``#model-btn``, then
 send/stop).  Inject promptlet, the voice trigger, share and attach live
-inside the "..." menu and are not part of the idle row.
+inside the "..." menu and are not part of the idle row.  The button
+that folds the composer away (``#input-drawer-btn``, in the same group)
+is a handle on the top edge of the composer box while the text box
+shows, and the row's first 36px button once the composer is folded.
 
 Historically ``remote-codex.css`` pulled the remote webapp's 36px
 circular controls together with ``margin-left/right: -8px``, so the
@@ -33,7 +36,10 @@ This test asserts the new layout:
   and the model button never collapses below its 72px floor,
 * ``#input-footer`` no longer draws a separator line (zero border-top),
 * the new-chat button draws a chat bubble with a "+" inside it, at
-  the bubble's top right.
+  the bubble's top right,
+* the fold button sits centred on the top edge of the composer box,
+  above the text, while the text box shows, and is the 36px button
+  of the row, where the row starts, once pressed.
 
 The test drives the production ``RemoteAccessServer`` + a real
 headless Chromium against the page it actually serves.  With the old
@@ -115,6 +121,26 @@ _GEOMETRY_JS = """
   out.footerBorderTop =
     getComputedStyle(footer).borderTopWidth;
   return out;
+}
+"""
+
+
+# The fold button's box beside the composer box, the text box and the
+# first button of the row.
+_FOLD_BUTTON_JS = """
+() => {
+  const box = (id) => {
+    const r = document.getElementById(id).getBoundingClientRect();
+    return {left: r.left, right: r.right, top: r.top, bottom: r.bottom,
+            width: r.width, height: r.height};
+  };
+  const input = document.getElementById('task-input');
+  return {
+    button: box('input-drawer-btn'), composer: box('input-container'),
+    menu: box('menu-btn'),
+    textTop: input.getBoundingClientRect().top
+      + parseFloat(getComputedStyle(input).paddingTop),
+  };
 }
 """
 
@@ -333,6 +359,13 @@ def test_remote_composer_buttons_spread_out(tmp_path: Path) -> None:
                 page.wait_for_timeout(300)
                 geometry = page.evaluate(_GEOMETRY_JS, _ALL_IDS)
                 new_chat_icon = page.evaluate(_NEW_CHAT_ICON_JS)
+                on_top = page.evaluate(_FOLD_BUTTON_JS)
+                page.click("#input-drawer-btn")
+                page.wait_for_selector("#input-area.drawer-folded")
+                folded = page.evaluate(_FOLD_BUTTON_JS)
+                page.click("#input-drawer-btn")
+                page.wait_for_selector("#input-area:not(.drawer-collapsed)")
+                reopened = page.evaluate(_FOLD_BUTTON_JS)
                 # Cramped production state: 320px phone while a task
                 # runs (spinner active, send AND stop visible).
                 page.set_viewport_size({"width": 320, "height": 800})
@@ -359,6 +392,20 @@ def test_remote_composer_buttons_spread_out(tmp_path: Path) -> None:
     for bid in _LEFT_GROUP_IDS:
         assert boxes[bid]["width"] == 36, boxes
         assert boxes[bid]["height"] == 36, boxes
+
+    # Expanded, the fold button straddles the composer's top edge at its
+    # centre and ends above the first line of text.
+    button, composer = on_top["button"], on_top["composer"]
+    centre = (button["left"] + button["right"]) / 2
+    assert centre == pytest.approx((composer["left"] + composer["right"]) / 2, abs=0.5)
+    assert button["top"] < composer["top"] < button["bottom"], on_top
+    assert button["bottom"] <= on_top["textTop"] + 0.5, on_top
+    assert button["bottom"] <= on_top["menu"]["top"], on_top
+    # Folded, it is the 36px button where the row starts; pressed again
+    # it goes back to the top edge.
+    assert folded["button"]["width"] == folded["button"]["height"] == 36, folded
+    assert folded["button"]["left"] == pytest.approx(on_top["menu"]["left"], abs=0.5)
+    assert reopened["button"] == on_top["button"], (reopened, on_top)
 
     _assert_no_overlap(running["boxes"])
     # The model button may truncate its label but must never collapse

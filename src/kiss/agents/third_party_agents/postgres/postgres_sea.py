@@ -43,10 +43,15 @@ Usage::
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import math
 import os
 import socket
+import threading
+import time
+from collections.abc import Iterator
 from typing import Any
 
 import psycopg
@@ -61,10 +66,15 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
 )
 from kiss.core import guard_proxy, guest
 from kiss.core.config import kiss_home
+from kiss.core.stop_signal import get_thread_stop_event
 
 logger = logging.getLogger(__name__)
 
 _CONNECT_TIMEOUT = 10
+# How often a running statement's watcher looks at the task's Stop.
+_STOP_POLL_SECONDS = 0.2
+# How long a stopped task's statement has to end once the server was asked to cancel it.
+_CANCEL_GRACE_SECONDS = 2.0
 _MAX_ROWS_CAP = 10000
 # Characters kept of one cell's text, so a wide column cannot swamp a result.
 _MAX_CELL_CHARS = 2000
@@ -169,11 +179,35 @@ def _parse_params(params_json: str) -> tuple[list[Any] | None, str | None]:
     return parsed, None
 
 
+def _json_safe(value: Any) -> Any:
+    """Return a JSON-native *value* with its non-finite floats as their SQL text.
+
+    ``float8`` holds ``NaN`` and the infinities, which JSON has no
+    number for; a strict parser refuses the bare words ``json.dumps``
+    writes for them.
+
+    Args:
+        value: A cell value, or a member of an array, record or object cell.
+
+    Returns:
+        *value*, with ``"NaN"``, ``"Infinity"`` or ``"-Infinity"`` in
+        place of each such float, nested ones included.
+    """
+    if isinstance(value, float) and not math.isfinite(value):
+        return "NaN" if math.isnan(value) else "Infinity" if value > 0 else "-Infinity"
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    return value
+
+
 def _cap_cells(row: tuple[Any, ...]) -> tuple[list[Any], bool]:
     """Render one result row for JSON, cutting any cell's text past ``_MAX_CELL_CHARS``.
 
     JSON-native values (``None``, booleans, numbers, arrays, records,
-    objects) pass through; anything else (text, bytes, decimals,
+    objects) pass through, a non-finite float as its SQL text
+    (:func:`_json_safe`); anything else (text, bytes, decimals,
     timestamps, UUIDs) is rendered with ``str`` as
     ``json.dumps(default=str)`` would, so the output shape of untouched
     cells does not change.
@@ -188,7 +222,7 @@ def _cap_cells(row: tuple[Any, ...]) -> tuple[list[Any], bool]:
     cut = False
     for value in row:
         if value is None or isinstance(value, (bool, int, float, list, tuple, dict)):
-            cells.append(value)
+            cells.append(_json_safe(value))
             continue
         text = value if isinstance(value, str) else str(value)
         if len(text) > _MAX_CELL_CHARS:
@@ -290,6 +324,157 @@ def _open(uri: str, **ours: Any) -> psycopg.Connection[Any]:
     return psycopg.connect(**_guest_parameters(uri, **ours))
 
 
+def _request_cancel(conn: psycopg.Connection[Any]) -> None:
+    """Ask the server to cancel what *conn* runs; a request that fails cancels nothing."""
+    with contextlib.suppress(Exception):
+        conn.cancel_safe(timeout=_CONNECT_TIMEOUT)
+
+
+def _hang_up(conn: psycopg.Connection[Any]) -> None:
+    """Shut the socket of *conn* down: what waits on it fails, whatever the server does."""
+    with contextlib.suppress(OSError, psycopg.Error):  # closed already, or no socket to reach
+        # A duplicate made by the socket module: on Windows the socket is no file descriptor.
+        with socket.fromfd(conn.fileno(), socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.shutdown(socket.SHUT_RDWR)
+
+
+def _refuse_if_stopped() -> None:
+    """Fail the statement that is about to be sent when the calling task was stopped already.
+
+    Raises:
+        psycopg.errors.QueryCanceled: The task was stopped; nothing was sent.
+    """
+    stop = get_thread_stop_event()
+    if stop is not None and stop.is_set():
+        raise psycopg.errors.QueryCanceled("The task was stopped: the statement was not sent")
+
+
+def _watch_stop(
+    conn: psycopg.Connection[Any], stop: threading.Event, done: threading.Event
+) -> None:
+    """End what *conn* runs once *stop* is set; return when *done* is.
+
+    The server is asked to cancel the statement, on a thread of its own:
+    the request is one more wait for the server.  A server that answers
+    ends the statement at once and the connection stays in order.  When
+    the work on the connection is not over ``_CANCEL_GRACE_SECONDS``
+    later (the server answers nothing, or another statement was begun),
+    the connection is hung up, which ends the client's wait by itself.
+    The request reads the connection only as it begins: either way it
+    has had that long to begin before the caller may close the
+    connection, and its wait for the server's answer may outlast that.
+    """
+    while not done.wait(_STOP_POLL_SECONDS):
+        if stop.is_set():
+            request = threading.Thread(target=_request_cancel, args=(conn,), daemon=True)
+            request.start()
+            if done.wait(_CANCEL_GRACE_SECONDS):
+                request.join(_CANCEL_GRACE_SECONDS)
+            else:
+                _hang_up(conn)
+            return
+
+
+@contextlib.contextmanager
+def _cancelled_on_stop(conn: psycopg.Connection[Any]) -> Iterator[None]:
+    """Cancel what *conn* runs in the ``with`` body when the calling task is stopped.
+
+    A statement waits inside libpq for the server (for a lock, a long
+    query, a peer that went silent), where the task's Stop does not
+    reach it.  A watcher thread then ends it (:func:`_watch_stop`), and
+    the statement fails like any other.  The watcher's own waits are
+    all limited, so leaving the ``with`` body is too.  Outside a
+    stoppable task no thread is started.  The watcher looks at Stop
+    only every ``_STOP_POLL_SECONDS``, by when a short statement is
+    over: for a task that was stopped already the body is not entered.
+
+    Args:
+        conn: The connection whose statement to cancel.
+
+    Yields:
+        None while the watcher runs.
+
+    Raises:
+        psycopg.errors.QueryCanceled: The task was stopped already.
+    """
+    _refuse_if_stopped()
+    stop = get_thread_stop_event()
+    if stop is None:
+        yield
+        return
+    done = threading.Event()
+    watcher = threading.Thread(target=_watch_stop, args=(conn, stop, done), daemon=True)
+    watcher.start()
+    try:
+        yield
+    finally:
+        done.set()
+        watcher.join()
+
+
+def _first_rows(
+    conn: psycopg.Connection[Any],
+    sql: str,
+    params: list[Any] | None,
+    count: int,
+    whole_within_ms: int | None,
+) -> tuple[list[str], list[Any]] | None:
+    """Fetch the first *count* rows of a query through a server-side cursor.
+
+    The server sends only the rows that are fetched, where a plain
+    ``execute`` receives the whole result before its first row can be
+    read.  On a read-only connection it computes no other row either:
+    there a statement has no effect that stopping early could cut
+    short.  On a read-write one a query may write (a function it
+    calls), so the server is told to run it to its end, which sends
+    nothing more.  The cursor's declaration travels as one prepared
+    statement, so a multi-statement string is refused before any of it
+    runs.
+
+    Args:
+        conn: An autocommit connection.
+        sql: The statement.
+        params: Its bind parameters, or ``None``.
+        count: How many rows to fetch at most.
+        whole_within_ms: ``None`` on a read-only connection.  Else the
+            connection's ``statement_timeout`` (0: none), which the
+            server applies to each command: the run to the query's end
+            gets what the fetch left of it.
+
+    Returns:
+        The column names and the rows, or ``None`` when the server
+        refuses *sql* as a cursor's query (it is no
+        ``SELECT``/``VALUES``, or no statement at all; the errors that
+        say so, a syntax error and an unsupported feature): the caller
+        executes it directly for its result or its error.
+
+    Raises:
+        psycopg.Error: Any other failure, of the declaration too (a
+            cancel, a lock that was not had in time, a lost connection,
+            a table that is not there): it is the statement's own, and
+            running the statement again would wait or fail again.  So is
+            every error once the cursor is declared, those two included:
+            the query raised it as its rows were computed.
+    """
+    declared = False
+    try:
+        with conn.transaction(), conn.cursor(name="kiss_pg_query") as cur:
+            started = time.monotonic()
+            cur.execute(sql, params)  # type: ignore[arg-type]
+            declared = True
+            result = [d.name for d in cur.description or ()], cur.fetchmany(count)
+            if whole_within_ms is not None:
+                spent = int((time.monotonic() - started) * 1000)
+                left = max(whole_within_ms - spent, 1) if whole_within_ms else 0
+                conn.execute(f"SET LOCAL statement_timeout = {left}")  # type: ignore[arg-type]
+                conn.execute('MOVE FORWARD ALL FROM "kiss_pg_query"')
+            return result
+    except (psycopg.errors.SyntaxError, psycopg.errors.FeatureNotSupported):
+        if declared:
+            raise
+        return None
+
+
 class PostgresChannelBackend(ToolMethodBackend):
     """Channel backend for PostgreSQL via psycopg 3.
 
@@ -303,6 +488,7 @@ class PostgresChannelBackend(ToolMethodBackend):
         self._read_only: bool = True
         self._connection_info: str = ""
         self._statement_timeout_ms: int = 60000
+        self._lock_timeout_ms: int = 60000
 
     def connect(self) -> bool:
         """Load the PostgreSQL config from disk.
@@ -340,7 +526,11 @@ class PostgresChannelBackend(ToolMethodBackend):
 
         When :attr:`_read_only` is set, the connection is opened with
         ``-c default_transaction_read_only=on`` so the server itself
-        rejects every write statement.
+        rejects every write statement.  Every connection waits at most
+        :attr:`_lock_timeout_ms` milliseconds for a lock, so a statement
+        that another session's open transaction blocks fails instead of
+        waiting for ever; the limit is on the wait for the lock, not on
+        the work, so long-running DDL keeps running.
 
         Args:
             statement_timeout: When True (the default), set a
@@ -352,15 +542,17 @@ class PostgresChannelBackend(ToolMethodBackend):
         Returns:
             An open :class:`psycopg.Connection`.
         """
-        options: list[str] = []
+        options = [f"-c lock_timeout={self._lock_timeout_ms}"]
         if self._read_only:
             options.append("-c default_transaction_read_only=on")
         if statement_timeout:
             options.append(f"-c statement_timeout={self._statement_timeout_ms}")
-        kwargs: dict[str, Any] = {"connect_timeout": _CONNECT_TIMEOUT, "autocommit": True}
-        if options:
-            kwargs["options"] = " ".join(options)
-        return _open(self._database_uri, **kwargs)
+        return _open(
+            self._database_uri,
+            connect_timeout=_CONNECT_TIMEOUT,
+            autocommit=True,
+            options=" ".join(options),
+        )
 
     def pg_query(self, sql: str, params_json: str = "", max_rows: int = 100) -> str:
         """Run a SQL query and return the resulting rows.
@@ -378,7 +570,14 @@ class PostgresChannelBackend(ToolMethodBackend):
         the server rejects multi-statement strings.  The result is
         always one complete JSON document: at most ``max_rows`` rows,
         each cell's text cut at 2,000 characters; ``truncated`` reports
-        either cut.
+        either cut.  The rows of a ``SELECT`` or ``VALUES`` come from a
+        server-side cursor, so the server sends ``max_rows + 1`` of
+        them at most: in read-only mode it computes no more than
+        those, in read-write mode it runs the statement to its end (it
+        may have effects) within the same time limit.  A statement that
+        cannot be a cursor's query (a write with ``RETURNING``, a
+        multi-statement string, ``EXPLAIN``, ``SHOW``) runs directly
+        and its result is received whole before it is cut.
 
         Returns:
             JSON string ``{"ok": true, "columns": [...], "rows": [...],
@@ -391,17 +590,22 @@ class PostgresChannelBackend(ToolMethodBackend):
             params, err = _parse_params(params_json)
             if err:
                 return err
-            with self._connect() as conn, conn.cursor() as cur:
-                # In read-only mode, prepare=True forces the extended
-                # query protocol: the server rejects multi-statement
-                # strings, so 'BEGIN READ WRITE; ...' cannot bypass the
-                # default_transaction_read_only GUC.
-                prepare = True if self._read_only else None
-                cur.execute(sql, params, prepare=prepare)  # type: ignore[arg-type]
-                if cur.description is None:
-                    return json.dumps({"ok": True, "row_count": cur.rowcount})
-                columns = [d.name for d in cur.description]
-                fetched = cur.fetchmany(max_rows + 1)
+            with self._connect() as conn, _cancelled_on_stop(conn):
+                whole_within_ms = None if self._read_only else self._statement_timeout_ms
+                result = _first_rows(conn, sql, params, max_rows + 1, whole_within_ms)
+                if result is None:
+                    _refuse_if_stopped()  # a Stop that came while the cursor was refused
+                    with conn.cursor() as cur:
+                        # In read-only mode, prepare=True forces the extended
+                        # query protocol: the server rejects multi-statement
+                        # strings, so 'BEGIN READ WRITE; ...' cannot bypass the
+                        # default_transaction_read_only GUC.
+                        prepare = True if self._read_only else None
+                        cur.execute(sql, params, prepare=prepare)  # type: ignore[arg-type]
+                        if cur.description is None:
+                            return json.dumps({"ok": True, "row_count": cur.rowcount})
+                        result = [d.name for d in cur.description], cur.fetchmany(max_rows + 1)
+                columns, fetched = result
                 truncated = len(fetched) > max_rows
                 rows = []
                 for row in fetched[:max_rows]:
@@ -417,6 +621,7 @@ class PostgresChannelBackend(ToolMethodBackend):
                         "truncated": truncated,
                     },
                     default=str,
+                    allow_nan=False,
                 )
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
@@ -427,7 +632,9 @@ class PostgresChannelBackend(ToolMethodBackend):
         Refused without even connecting when the agent is in read-only
         mode; use ``authenticate_postgres(..., read_only=False)`` to
         enable writes.  Runs without a statement timeout because
-        long-running DDL is legitimate.
+        long-running DDL is legitimate; the wait for a lock that another
+        session holds is still limited (60s by default), and a Stop of
+        the task cancels the statement.
 
         Args:
             sql: SQL statement to execute, with ``%s`` placeholders for
@@ -446,7 +653,11 @@ class PostgresChannelBackend(ToolMethodBackend):
             params, err = _parse_params(params_json)
             if err:
                 return err
-            with self._connect(statement_timeout=False) as conn, conn.cursor() as cur:
+            with (
+                self._connect(statement_timeout=False) as conn,
+                _cancelled_on_stop(conn),
+                conn.cursor() as cur,
+            ):
                 if params is None:
                     cur.execute(sql)  # type: ignore[arg-type]
                 else:
@@ -463,7 +674,7 @@ class PostgresChannelBackend(ToolMethodBackend):
             ``{"ok": false, "error": ...}``.
         """
         try:
-            with self._connect() as conn, conn.cursor() as cur:
+            with self._connect() as conn, _cancelled_on_stop(conn), conn.cursor() as cur:
                 cur.execute(
                     "SELECT schema_name FROM information_schema.schemata ORDER BY schema_name"
                 )
@@ -483,7 +694,7 @@ class PostgresChannelBackend(ToolMethodBackend):
             "type": ...}, ...]}`` or ``{"ok": false, "error": ...}``.
         """
         try:
-            with self._connect() as conn, conn.cursor() as cur:
+            with self._connect() as conn, _cancelled_on_stop(conn), conn.cursor() as cur:
                 cur.execute(
                     "SELECT table_name, table_type FROM information_schema.tables "
                     "WHERE table_schema = %s ORDER BY table_name",
@@ -509,7 +720,7 @@ class PostgresChannelBackend(ToolMethodBackend):
             ``{"ok": false, "error": ...}``.
         """
         try:
-            with self._connect() as conn, conn.cursor() as cur:
+            with self._connect() as conn, _cancelled_on_stop(conn), conn.cursor() as cur:
                 cur.execute(
                     "SELECT column_name, data_type, is_nullable, column_default "
                     "FROM information_schema.columns "
@@ -544,7 +755,7 @@ class PostgresChannelBackend(ToolMethodBackend):
             ``{"ok": false, "error": ...}``.
         """
         try:
-            with self._connect() as conn, conn.cursor() as cur:
+            with self._connect() as conn, _cancelled_on_stop(conn), conn.cursor() as cur:
                 cur.execute(
                     "SELECT indexname, indexdef FROM pg_indexes "
                     "WHERE schemaname = %s AND tablename = %s ORDER BY indexname",
@@ -582,7 +793,7 @@ class PostgresChannelBackend(ToolMethodBackend):
                     }
                 )
             prefix = "EXPLAIN (ANALYZE, FORMAT JSON) " if analyze else "EXPLAIN (FORMAT JSON) "
-            with self._connect() as conn, conn.cursor() as cur:
+            with self._connect() as conn, _cancelled_on_stop(conn), conn.cursor() as cur:
                 # prepare=True forces the extended query protocol in
                 # BOTH modes: the server rejects multi-statement input,
                 # so 'SELECT 1; CREATE TABLE ...' cannot execute the
@@ -672,9 +883,7 @@ class PostgresAgent(BaseChannelAgent):
             except Exception as e:
                 return json.dumps({"ok": False, "error": f"Connection failed: {e}"})
             try:
-                _config.save(
-                    {"database_uri": uri, "read_only": "true" if read_only else "false"}
-                )
+                _config.save({"database_uri": uri, "read_only": "true" if read_only else "false"})
                 agent._backend._database_uri = uri
                 agent._backend._read_only = read_only
             except Exception as e:

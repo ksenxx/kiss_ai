@@ -7,8 +7,9 @@
 // the Settings and Promptlets sheets close on Escape like every other
 // popup and hand focus back to the control that opened them (the "..."
 // button for Promptlets, whose own item is hidden with its menu); an inner
-// popup (promptlet editor, server-reset confirm) consumes Escape first;
-// the promptlet toggle exposes its state through aria-expanded.  Each
+// popup (promptlet editor, server-reset confirm) consumes Escape first,
+// and so does the composer's autocomplete, which the sheets no longer
+// cover; both toggles expose their state through aria-expanded.  Each
 // test fails on the old code.
 'use strict';
 
@@ -37,14 +38,27 @@ async function main() {
     // sidebarFooterStrip.test.js).
     assert.ok(isOpen(win, 'sidebar'), 'precondition: panel docked');
     const settingsBtn = h.byId(win, 'settings-btn');
+    assert.strictEqual(
+      settingsBtn.getAttribute('aria-controls'),
+      'settings-panel',
+    );
+    assert.strictEqual(settingsBtn.getAttribute('aria-expanded'), 'false');
     settingsBtn.focus();
     h.click(win, settingsBtn);
     assert.ok(isOpen(win, 'settings-panel'), 'precondition: sheet open');
+    assert.strictEqual(settingsBtn.getAttribute('aria-expanded'), 'true');
     h.byId(win, 'settings-panel-close').focus();
     escape(win);
     assert.ok(!isOpen(win, 'settings-panel'), 'Escape closes the sheet');
-    assert.ok(!isOpen(win, 'settings-overlay'), 'and its backdrop');
+    assert.strictEqual(settingsBtn.getAttribute('aria-expanded'), 'false');
     assert.strictEqual(win.document.activeElement, settingsBtn);
+    // Nothing covers the button while the settings are open: a second
+    // click closes them again.
+    h.click(win, settingsBtn);
+    assert.ok(isOpen(win, 'settings-panel'));
+    h.click(win, settingsBtn);
+    assert.ok(!isOpen(win, 'settings-panel'), 'the button toggles');
+    assert.strictEqual(settingsBtn.getAttribute('aria-expanded'), 'false');
     win.close();
   });
 
@@ -88,37 +102,173 @@ async function main() {
     win.close();
   });
 
-  await test('the server-reset confirm consumes Escape; settings stays open', () => {
+  await test("the composer's open autocomplete consumes Escape; the sheet stays", () => {
+    const {win} = h.makePage();
+    const tabId = win._testApi.getActiveTabId();
+    h.click(win, h.byId(win, 'settings-btn'));
+    // The settings block nothing: the composer beside them takes the
+    // typing, and its picker opens.
+    const inp = h.byId(win, 'task-input');
+    inp.focus();
+    inp.value = 'look at @sr';
+    inp.setSelectionRange(inp.value.length, inp.value.length);
+    inp.dispatchEvent(new win.Event('input', {bubbles: true}));
+    h.send(win, {
+      type: 'files',
+      files: [{type: 'file', text: './src/main.py'}],
+      prefix: 'sr',
+      tabId,
+    });
+    const picker = h.byId(win, 'autocomplete');
+    assert.strictEqual(picker.style.display, 'block', 'precondition: open');
+    escape(win);
+    assert.strictEqual(picker.style.display, 'none', 'Escape closes the picker');
+    assert.ok(isOpen(win, 'settings-panel'), 'the settings stay open');
+    escape(win);
+    assert.ok(!isOpen(win, 'settings-panel'), 'the next Escape closes them');
+    win.close();
+  });
+
+  await test('the server-reset question consumes Escape; settings stays open', () => {
     const {win, posted} = h.makePage();
     const tabId = win._testApi.getActiveTabId();
     h.send(win, {type: 'status', running: true, tabId, startTs: Date.now()});
     h.click(win, h.byId(win, 'settings-btn'));
     h.click(win, h.byId(win, 'cfg-server-reset-btn'));
-    const modal = 'server-reset-confirm-modal';
-    assert.ok(isOpen(win, modal), 'precondition: confirm open');
+    const question = h.byId(win, 'server-reset-confirm-modal');
+    assert.ok(!question.hidden, 'precondition: question open');
     escape(win);
-    assert.ok(!isOpen(win, modal), 'Escape closed the confirm');
-    assert.ok(isOpen(win, 'settings-panel'), 'the sheet under it stays open');
+    assert.ok(question.hidden, 'Escape took the question back');
+    assert.ok(isOpen(win, 'settings-panel'), 'the sheet it sits in stays open');
+    assert.strictEqual(h.ofType(posted, 'serverReset').length, 0);
+    // With the focus elsewhere in the sheet the question still goes
+    // first, and only the next Escape closes the sheet.
+    h.click(win, h.byId(win, 'cfg-server-reset-btn'));
+    h.byId(win, 'settings-panel-close').focus();
+    escape(win);
+    assert.ok(question.hidden, 'Escape beside the question takes it back');
+    assert.ok(isOpen(win, 'settings-panel'), 'and the sheet stays open');
+    escape(win);
+    assert.ok(!isOpen(win, 'settings-panel'), 'the next Escape closes it');
     assert.strictEqual(h.ofType(posted, 'serverReset').length, 0);
     win.close();
   });
 
-  await test('the Tips dialog consumes Escape; settings under it stays open', () => {
+  await test('with both sheets open Escape goes to the one it is pressed in: one Escape closes one thing', () => {
+    const {win, posted} = h.makePage();
+    const tabId = win._testApi.getActiveTabId();
+    const open = () => [isOpen(win, 'settings-panel'), isOpen(win, 'tricks-panel')];
+    h.send(win, {type: 'status', running: true, tabId, startTs: Date.now()});
+    h.click(win, h.byId(win, 'settings-btn'));
+    h.click(win, h.byId(win, 'cfg-server-reset-btn'));
+    const question = h.byId(win, 'server-reset-confirm-modal');
+    // The promptlets open last; the keyboard is in the settings' question.
+    h.click(win, h.byId(win, 'tricks-btn'));
+    assert.deepStrictEqual([question.hidden, ...open()], [false, true, true]);
+    h.byId(win, 'server-reset-confirm-cancel').focus();
+    escape(win);
+    assert.deepStrictEqual(
+      [question.hidden, ...open()],
+      [true, true, true],
+      'the question alone, not the promptlets with it',
+    );
+    escape(win);
+    assert.deepStrictEqual(open(), [false, true], 'then the settings it is pressed in');
+    // Pressed in the promptlets, the settings that opened after them stay.
+    h.click(win, h.byId(win, 'settings-btn'));
+    h.byId(win, 'tricks-search').focus();
+    escape(win);
+    assert.deepStrictEqual(open(), [true, false]);
+    // Pressed in neither, it closes the sheet that opened last.
+    h.click(win, h.byId(win, 'tricks-btn'));
+    win.document.activeElement.blur();
+    escape(win);
+    assert.deepStrictEqual(open(), [true, false]);
+    assert.strictEqual(h.ofType(posted, 'serverReset').length, 0);
+    win.close();
+  });
+
+  await test('the "?" of a settings box unfolds its help in place; Escape folds it first', () => {
+    const {win} = h.makePage();
+    h.click(win, h.byId(win, 'settings-btn'));
+    const help = h.byId(win, 'cfg-chrome-bridge-help');
+    const btn = win.document.querySelector('.config-help-btn');
+    const close = help.querySelector('button');
+    assert.strictEqual(btn.getAttribute('aria-controls'), help.id);
+    assert.strictEqual(btn.getAttribute('aria-expanded'), 'false');
+    assert.ok(help.hidden, 'folded until asked for');
+    assert.ok(!help.hasAttribute('popover'), 'not a popover over the page');
+    assert.strictEqual(help.getAttribute('role'), 'group');
+    assert.strictEqual(
+      h.byId(win, help.getAttribute('aria-labelledby')).textContent,
+      'Drive my Chrome',
+    );
+    assert.ok(h.byId(win, 'settings-panel').contains(help), 'in the sheet');
+    btn.focus();
+    h.click(win, btn);
+    assert.ok(!help.hidden, 'the "?" unfolds the help');
+    assert.strictEqual(btn.getAttribute('aria-expanded'), 'true');
+    assert.strictEqual(win.document.activeElement, btn, 'focus stays put');
+    // Escape on the "?" folds the help, not the sheet.
+    escape(win);
+    assert.ok(help.hidden, 'Escape folds the help');
+    assert.strictEqual(btn.getAttribute('aria-expanded'), 'false');
+    assert.ok(isOpen(win, 'settings-panel'), 'the sheet stays open');
+    // Its Close button folds it and hands the focus back to the "?".
+    h.click(win, btn);
+    close.focus();
+    h.click(win, close);
+    assert.ok(help.hidden, 'Close folds the help');
+    assert.strictEqual(win.document.activeElement, btn);
+    // Escape inside the help is its Close.
+    h.click(win, btn);
+    close.focus();
+    escape(win);
+    assert.ok(help.hidden, 'Escape inside the help folds it');
+    assert.ok(isOpen(win, 'settings-panel'), 'the sheet stays open');
+    assert.strictEqual(win.document.activeElement, btn);
+    // A second click on the "?" folds it again.
+    h.click(win, btn);
+    h.click(win, btn);
+    assert.ok(help.hidden, 'the "?" toggles');
+    // A help left open is folded when the sheet closes.
+    h.click(win, btn);
+    h.click(win, h.byId(win, 'settings-panel-close'));
+    assert.ok(help.hidden, 'closing the sheet folds the help');
+    assert.strictEqual(btn.getAttribute('aria-expanded'), 'false');
+    win.close();
+  });
+
+  await test('the tips consume Escape pressed inside them; the settings they unfold in stay open', () => {
     const {win} = h.makePage();
     win.__TIPS__ = {tips: ['One', 'Two'], show: false};
     win.eval(fs.readFileSync(TIPS_JS, 'utf8'));
     h.click(win, h.byId(win, 'settings-btn'));
     assert.ok(isOpen(win, 'settings-panel'), 'precondition: sheet open');
-    h.click(win, h.byId(win, 'tips-btn'));
+    const tipsBtn = h.byId(win, 'tips-btn');
+    h.click(win, tipsBtn);
     const host = win.document.querySelector('kiss-tips-panel');
     assert.ok(host, 'precondition: tips open');
-    // Escape pressed with focus inside the dialog, as a keyboard event
+    // The tips are a region of the sheet, under the row of their
+    // button, and no dialog over it.
+    assert.strictEqual(
+      host.previousElementSibling,
+      tipsBtn.closest('.config-update-row'),
+    );
+    assert.strictEqual(
+      host.shadowRoot.querySelector('[role="dialog"], [aria-modal]'),
+      null,
+    );
+    assert.strictEqual(tipsBtn.getAttribute('aria-expanded'), 'true');
+    // Escape pressed with focus inside the tips, as a keyboard event
     // crosses the shadow boundary.
     const close = host.shadowRoot.querySelector('.tips-close');
     close.focus();
     h.key(win, close, 'Escape', {composed: true});
     assert.ok(!win.document.querySelector('kiss-tips-panel'), 'tips closed');
-    assert.ok(isOpen(win, 'settings-panel'), 'the sheet under it stays open');
+    assert.ok(isOpen(win, 'settings-panel'), 'the sheet around them stays');
+    assert.strictEqual(tipsBtn.getAttribute('aria-expanded'), 'false');
+    assert.strictEqual(win.document.activeElement, tipsBtn);
     escape(win);
     assert.ok(
       !isOpen(win, 'settings-panel'),

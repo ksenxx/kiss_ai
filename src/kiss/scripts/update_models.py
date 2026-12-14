@@ -478,10 +478,49 @@ def openrouter_prompt_tiers(pricing: dict[str, Any]) -> dict[str, list[dict[str,
     return {"prompt_tiers": tiers} if tiers else {}
 
 
-def fetch_openrouter(verbose: bool = False) -> dict[str, dict]:
+class OpenRouterModels(dict[str, dict]):
+    """OpenRouter's live models by catalog name, as :func:`fetch_openrouter` returns them.
+
+    Attributes:
+        listed: Which of the two listings named any model, expired ones
+            included: ``False`` stands for the text listing, ``True`` for
+            the decisions one.  A listing that named none says nothing
+            about its models, so :func:`find_deprecated_models` retires
+            none of its kind.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.listed: set[bool] = set()
+
+
+def _openrouter_rows(document: Any) -> list[dict]:
+    """Return the model rows of an OpenRouter listing *document*: none unless it is one.
+
+    A document that reports an ``error`` is no listing, whatever rows come
+    with it: they are the part that could be read, and a model missing
+    among them is not gone.  Neither is a document with a row that names
+    no model (not a mapping, or without a non-blank string ``id``): which
+    models it lists cannot be told from what it garbled.
+    """
+    if not isinstance(document, dict) or document.get("error"):
+        return []
+    rows = document.get("data")
+    if not isinstance(rows, list):
+        return []
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"].strip():
+            return []
+    return rows
+
+
+def fetch_openrouter(verbose: bool = False) -> OpenRouterModels:
     """Fetch all models from OpenRouter (public API, no auth).
 
-    Models with an expiration_date in the past are filtered out.
+    Models with an expiration_date in the past are filtered out.  A
+    listing answered with an error object, without rows or with a row
+    that names no model contributes nothing and stays out of the result's
+    ``listed``.
 
     Two listings are merged.  The unfiltered ``/api/v1/models`` contains
     only models whose output modality includes ``text`` (everything
@@ -504,20 +543,25 @@ def fetch_openrouter(verbose: bool = False) -> dict[str, dict]:
     ``alias_target`` (an alias lists no endpoints, and the listing reports
     no Hugging Face id for one whatever its target is).
     :func:`prefer_standard_endpoint_prices` reads it.
+
+    A model whose listing names the effort levels it takes
+    (``reasoning.supported_efforts``, e.g. ``["max", "xhigh", "high",
+    "medium", "low"]`` for ``openai/gpt-6.3-astra``) carries them as
+    ``"efforts"``; :func:`_sync_openrouter_openai_thinking` reads it.
     """
     if verbose:  # pragma: no branch
         print("  Fetching OpenRouter models...")
     today = datetime.date.today().isoformat()
-    models: dict[str, dict] = {}
+    models = OpenRouterModels()
     skipped_deprecated = 0
     closed_weight: set[str] = set()
     alias_targets: dict[str, str] = {}
     for url, decisions in ((OPENROUTER_MODELS_URL, False), (OPENROUTER_DECISIONS_MODELS_URL, True)):
-        data = api_get(url)
-        for m in data.get("data", []):  # pragma: no branch
-            model_id = m.get("id", "")
-            if not model_id:  # pragma: no branch
-                continue
+        rows = _openrouter_rows(api_get(url))
+        if rows:
+            models.listed.add(decisions)
+        for m in rows:  # pragma: no branch
+            model_id = m["id"]
             target = m.get("alias_target")
             if isinstance(target, dict) and isinstance(target.get("slug"), str):
                 alias_targets[model_id] = target["slug"]
@@ -537,6 +581,9 @@ def fetch_openrouter(verbose: bool = False) -> dict[str, dict]:
                 "decisions": decisions,
                 **_openrouter_price_fields(m.get("pricing", {})),
             }
+            efforts = (m.get("reasoning") or {}).get("supported_efforts")
+            if isinstance(efforts, list):
+                models[name]["efforts"] = efforts
     for name, record in models.items():
         model_id = name.removeprefix("openrouter/")
         priced_by = alias_targets.get(model_id, model_id)
@@ -802,10 +849,6 @@ def fetch_anthropic(verbose: bool = False) -> dict[str, dict]:
     if verbose:  # pragma: no branch
         print("  Fetching Anthropic models...")
     headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
-    workspace_id = os.getenv("ANTHROPIC_WORKSPACE_ID", "").strip()
-    if workspace_id:  # pragma: no branch
-        # Required when the key is identity-linked; harmless otherwise.
-        headers["anthropic-workspace-id"] = workspace_id
     models: dict[str, dict] = {}
     # Paged like Gemini's listing: ``has_more`` + ``last_id`` lead to the
     # next page through ``after_id``; a page that cannot be fetched raises
@@ -1289,10 +1332,22 @@ def test_decisions(model_name: str) -> bool | None:
 
 
 _THINKING_LEVELS: tuple[str, ...] = ("low", "medium", "high", "xhigh")
-"""The OpenAI-family ``reasoning_effort`` scale, in ascending order of effort.
+"""The default ``reasoning_effort`` scale, in ascending order of effort.
 
-This is the default scale for every vendor without an entry in
-:func:`_thinking_scale_for`."""
+Every vendor without an entry in :func:`_thinking_scale_for` uses it;
+OpenAI's own models add ``max`` (:data:`_OPENAI_THINKING_LEVELS`)."""
+
+_OPENAI_THINKING_LEVELS: tuple[str, ...] = (*_THINKING_LEVELS, "max")
+"""The ``reasoning.effort`` scale of OpenAI's own models, in ascending order.
+
+GPT-5.6 and the GPT-6 family take ``max`` above ``xhigh``; ``gpt-5.5``
+and older answer HTTP 400 ("Supported values are: 'none', 'low',
+'medium', 'high', and 'xhigh'").  OpenAI takes ``max`` over
+``/v1/responses`` only: ``/v1/chat/completions`` refuses it for every
+model ("Supported values are: 'low', 'medium', 'high', and 'xhigh'" for
+``gpt-6.3-astra``), so an entry carries it only beside
+``use_responses_api`` (:func:`_write_entry_with_thinking_split`).  Source:
+https://developers.openai.com/api/docs/guides/reasoning."""
 
 _MOONSHOT_THINKING_LEVELS: tuple[str, ...] = ("low", "high", "max")
 """The Moonshot/Kimi ``reasoning_effort`` scale, in ascending order.
@@ -1536,11 +1591,16 @@ def _thinking_scale_for(model_name: str) -> tuple[str, ...]:
       use the ladder of the Claude model behind them (OpenRouter forwards
       ``reasoning.effort`` to Anthropic unchanged; the Claude Code CLI
       takes the level as ``--effort``).
-    * Every other model uses the OpenAI ladder :data:`_THINKING_LEVELS`
+    * OpenAI's own models (``gpt-*``, ``o3``, …) and their OpenRouter
+      slugs (``openrouter/openai/``, ``openrouter/~openai/``) use
+      :data:`_OPENAI_THINKING_LEVELS`
+      (``low``/``medium``/``high``/``xhigh``/``max``); the open-weight
+      ``openrouter/openai/gpt-oss-*`` entries among them naturally top
+      at ``high``.
+    * Every other model uses the default ladder :data:`_THINKING_LEVELS`
       (``low``/``medium``/``high``/``xhigh``) — including an OpenAI GPT
-      id on Bedrock (``bedrock/us.openai.gpt-6-astra``) and OpenRouter's
-      open-weight ``openai/gpt-oss-*`` entries, which naturally top at
-      ``high``.
+      id on Bedrock (``bedrock/us.openai.gpt-6-astra``), where ``max``
+      is unverified, and a ``codex/`` key, which carries no level.
 
     Every scale is required to contain ``"high"`` — the level stored on
     base entries when the detected maximum is higher (see
@@ -1574,7 +1634,20 @@ def _thinking_scale_for(model_name: str) -> tuple[str, ...]:
         return _anthropic_effort_scale(_openrouter_claude_slug(model_name))
     if model_name.startswith(_CLAUDE_CODE_PREFIX):
         return _anthropic_effort_scale(model_name.removeprefix(_CLAUDE_CODE_PREFIX))
+    if model_name.startswith(_OPENROUTER_OPENAI_PREFIXES) or _is_direct_openai(model_name):
+        return _OPENAI_THINKING_LEVELS
     return _THINKING_LEVELS
+
+
+def _is_direct_openai(model_name: str) -> bool:
+    """Return whether ``model_name`` is a model of OpenAI's own API.
+
+    True for the ``gpt-*`` / ``o3`` / … keys, false for a ``codex/`` key
+    (the Codex CLI's route) and for every key with a routing prefix.
+    """
+    from kiss.core.models.model_info import _OPENAI_PREFIXES
+
+    return model_name.startswith(_OPENAI_PREFIXES) and not model_name.startswith("codex/")
 
 
 def _base_thinking_level(scale: tuple[str, ...], max_level: str) -> str:
@@ -1612,15 +1685,23 @@ def detect_thinking_level(
     probed level; :func:`test_model_capabilities` pins the transport with it.
 
     Probes each level of the model's vendor scale (see
-    :func:`_thinking_scale_for`) in descending order — ``xhigh``,
-    ``high``, ``medium``, ``low`` for the OpenAI family; ``max``,
+    :func:`_thinking_scale_for`) in descending order — ``max``, ``xhigh``,
+    ``high``, ``medium``, ``low`` for OpenAI's own models; ``max``,
     ``high``, ``low`` for Moonshot/Kimi — by issuing a minimal generate
     call with ``model_config={"reasoning_effort": <level>}`` explicitly so
-    that the vendor's Chat Completions API itself decides the verdict,
-    regardless of whether the model is already flagged in ``MODEL_INFO``.
+    that the vendor's API itself decides the verdict, regardless of
+    whether the model is already flagged in ``MODEL_INFO``
+    (:func:`_probe_level_config` words the request per vendor).
     Returns the first (highest) level that succeeds, or ``None`` if none
     did. Levels below the returned one are assumed supported too — the
     probed vendors accept every level of their scale once they accept any.
+
+    The verdict is for the route the probe runs on: the one ``model_config``
+    pins, else the catalog's.  One of OpenAI's own models is asked for
+    ``max`` over ``/v1/responses`` only: its Chat Completions route has no
+    such level (HTTP 400 for every model), so there the probe starts at
+    ``xhigh``, and :func:`_probe_capabilities` asks again once the model is
+    known to work over ``/v1/responses``.
 
     Returns ``None`` (without making any API call) for backends that don't
     accept ``reasoning_effort`` at all:
@@ -1674,11 +1755,19 @@ def detect_thinking_level(
       refuses at that level), so the level of an
       ``openrouter/google/gemini-*`` slug is mirrored from its direct
       twin by :func:`_sync_openrouter_gemini_thinking`.
+    * ``openrouter/openai/*`` and ``openrouter/~openai/*`` — OpenRouter
+      answers 200 at every level for every OpenAI model too (see
+      :data:`_OPENROUTER_OPENAI_PREFIXES`); the ladder is read off the
+      listing by :func:`_sync_openrouter_openai_thinking`.
     * Every other vendor not yet verified to support the parameter (only
-      the OpenAI family — direct and via OpenRouter — Kimi K3, the xAI
-      Grok effort family, and z-ai GLM-5.2 are probed).
+      OpenAI's own models, Kimi K3, the xAI Grok effort family, and z-ai
+      GLM-5.2 are probed).
     """
-    from kiss.core.models.model_info import _OPENAI_PREFIXES
+    from kiss.core.models.model_info import (
+        _OPENAI_PREFIXES,
+        _lookup_model_info,
+        _wants_responses_api,
+    )
 
     if model_name.startswith(("codex/", "cc/")):
         return None
@@ -1690,7 +1779,6 @@ def detect_thinking_level(
         "text-embedding"
     )
     is_anthropic = model_name.startswith("claude-")
-    is_openrouter_openai = model_name.startswith(("openrouter/openai/", "openrouter/~openai/"))
     is_moonshot_k3 = model_name.startswith(_MOONSHOT_MODEL_PREFIXES) and _is_kimi_k3_family(
         model_name
     )
@@ -1702,7 +1790,6 @@ def detect_thinking_level(
         model_name.startswith("gemini-")
         or is_openai
         or is_anthropic
-        or is_openrouter_openai
         or is_moonshot_k3
         or is_grok_effort
         or is_glm_5_2
@@ -1711,7 +1798,10 @@ def detect_thinking_level(
 
     from kiss.core.models.model_info import model as create_model
 
-    for level in reversed(_thinking_scale_for(model_name)):
+    scale = _thinking_scale_for(model_name)
+    if is_openai and not _wants_responses_api(_lookup_model_info(model_name), model_config):
+        scale = _THINKING_LEVELS  # Chat Completions: no ``max``
+    for level in reversed(scale):
         try:
             m = create_model(
                 model_name,
@@ -1994,16 +2084,47 @@ def _probe_capabilities(model_name: str, decisions: bool) -> dict[str, Any]:
             # call them; an untested ``fc`` leaves the transport unverified too.
             results["use_responses_api"] = None
         else:
-            # An OpenRouter Claude or Gemini slug's level is its direct twin's,
-            # whatever its own (gated) ladder probe says: its stored level is
-            # asked for, and the sync that gives it another settles the flag
-            # again (_set_mirror_thinking).
+            # An OpenRouter Claude, Gemini or OpenAI slug's level is its direct
+            # twin's or the listing's, whatever its own (gated) ladder probe
+            # says: its stored level is asked for, and the sync that gives it
+            # another settles the flag again (_set_mirror_thinking).
             mirrored = model_name.startswith(
-                (_OPENROUTER_CLAUDE_PREFIX, _OPENROUTER_GEMINI_PREFIX)
+                (_OPENROUTER_CLAUDE_PREFIX, _OPENROUTER_GEMINI_PREFIX, *_OPENROUTER_OPENAI_PREFIXES)
             )
-            results["use_responses_api"] = test_responses_api(
-                model_name, results["fc"], UNVERIFIED if mirrored else results["thinking"]
+            level = UNVERIFIED if mirrored else results["thinking"]
+            # Without a v2 entry (a new model has none) an OpenAI-compatible
+            # model had its tools probed on Chat Completions, where OpenAI
+            # refuses those of its reasoning models ("Function tools with
+            # reasoning_effort are not supported for gpt-6.3-astra in
+            # /v1/chat/completions. To use function tools, use
+            # /v1/responses"); a native-adapter model has no v2 route and
+            # keeps its verdict.  Not a mirrored slug: the sync may withdraw
+            # its flag at the level it brings, and the entry would call tools
+            # on the route that refused them.
+            refused_off_v2 = (
+                results["fc"] is False
+                and not mirrored
+                and not _wants_responses_api(_lookup_model_info(model_name), None)
             )
+            if refused_off_v2 and test_responses_api(model_name, True, level):
+                # The tool round-trip passed on the route the entry is
+                # written with: that is the verdict.
+                results["fc"] = results["use_responses_api"] = True
+            else:
+                results["use_responses_api"] = test_responses_api(
+                    model_name, results["fc"], level
+                )
+            if (
+                results["use_responses_api"]
+                and results["thinking"] == "xhigh"
+                and _is_direct_openai(model_name)
+                and not _wants_responses_api(_lookup_model_info(model_name), None)
+            ):
+                # Measured on Chat Completions, where OpenAI has no ``max``;
+                # the entry is written for /v1/responses, where it may.
+                top = detect_thinking_level(model_name, {"use_responses_api": True})
+                if top in _OPENAI_THINKING_LEVELS:
+                    results["thinking"] = top
         time.sleep(0.5)
     elif results["gen"] is None:
         # Endpoint outage or missing key: nothing about the model was
@@ -2045,7 +2166,10 @@ def find_deprecated_models(
       direct ``claude-*`` entries. The short aliases (``cc/haiku``,
       ``cc/opus``, ``cc/sonnet``) are always kept.
     - It's an openrouter/ model not present in the fetched OpenRouter list
-      (which already filters out expired models).
+      (which already filters out expired models).  The list is two
+      listings, text and decisions models (:func:`fetch_openrouter`): one
+      that named no model (:class:`OpenRouterModels`) retires nothing of
+      its kind.
     - It's a claude- model not returned by the Anthropic models API and not an
       alias (aliases don't have date suffixes and resolve to snapshot versions).
     - It's a gemini- model not returned by the Gemini models API.
@@ -2055,6 +2179,10 @@ def find_deprecated_models(
     from kiss.core.models.model_info import _OPENAI_PREFIXES, _XHIGH_SUFFIX
 
     deprecated: list[dict] = []
+    # The listings that named a model: a live one (among *openrouter*, all a
+    # hand-built mapping has to say) or one the fetch dropped as expired.
+    openrouter_listings = {bool(fetched.get("decisions")) for fetched in openrouter.values()}
+    openrouter_listings |= getattr(openrouter, "listed", set())
 
     for name in current:  # pragma: no branch
         if _is_excluded_model(name):  # pragma: no branch
@@ -2085,7 +2213,9 @@ def find_deprecated_models(
                     deprecated.append({"name": name, "reason": reason})
             continue
         if name.startswith("openrouter/"):  # pragma: no branch
-            if openrouter and name not in openrouter:  # pragma: no branch
+            if (  # pragma: no branch
+                name not in openrouter and bool(current[name].get("dec")) in openrouter_listings
+            ):
                 base_name = name.split("/")[-1]
                 if ":" in base_name:  # pragma: no branch
                     continue
@@ -2392,8 +2522,24 @@ def _openrouter_claude_slug(name: str) -> str:
 _CLAUDE_CODE_PREFIX = "cc/"
 """Catalog-key prefix of the models routed through the Claude Code CLI."""
 
-_MIRRORED_PREFIXES = (_OPENROUTER_CLAUDE_PREFIX, _OPENROUTER_GEMINI_PREFIX, _CLAUDE_CODE_PREFIX)
-"""Catalog-key prefixes whose thinking level mirrors a direct twin's, never their own probe."""
+_OPENROUTER_OPENAI_PREFIXES = ("openrouter/openai/", "openrouter/~openai/")
+"""Catalog-key prefixes of the OpenAI models routed through OpenRouter.
+
+OpenRouter answers 200 at every effort level for every one of them and
+runs the highest the model takes (asked for ``max``, ``gpt-5.5`` runs
+``xhigh``, ``gpt-5.1`` ``high`` and ``gpt-4.1`` none), so their ladder is
+not probed: :func:`_sync_openrouter_openai_thinking` reads it off the
+listing.
+"""
+
+_MIRRORED_PREFIXES = (
+    _OPENROUTER_CLAUDE_PREFIX,
+    _OPENROUTER_GEMINI_PREFIX,
+    *_OPENROUTER_OPENAI_PREFIXES,
+    _CLAUDE_CODE_PREFIX,
+)
+"""Catalog-key prefixes whose thinking level a sync sets (from a direct twin, or
+from the listing for the OpenAI slugs), never their own probe."""
 
 
 def _claude_code_twin_key(name: str, names: Iterable[str]) -> str | None:
@@ -2739,6 +2885,53 @@ def _sync_openrouter_gemini_thinking(
     )
 
 
+def _sync_openrouter_openai_thinking(
+    openrouter: dict[str, dict],
+    current: dict[str, dict],
+    updates: list[dict],
+    new_models: list[dict],
+) -> None:
+    """Set the ladder top of every OpenRouter OpenAI slug from the listing's ``supported_efforts``.
+
+    The ladder of an ``openrouter/openai/`` or ``openrouter/~openai/`` slug
+    is not probed (:data:`_OPENROUTER_OPENAI_PREFIXES`); the listing names
+    it (``efforts`` of :func:`fetch_openrouter`).  A slug new this run and
+    a slug with a ladder get the highest level of their scale the listing
+    names, hence the ``-max`` alias exactly where OpenRouter lists
+    ``max``.  Where the listing names no efforts a new slug gets no ladder
+    and an existing one keeps its level, ``max`` excepted: nothing says it
+    has that rung, so it stops at ``xhigh``.  An existing slug without a
+    ladder is given none (a ladder brings a default effort the entry has
+    not had), and one missing from the listing is left as it is.  Called
+    like the mirror syncs, from :func:`compute_changes` and again from
+    ``main`` after the probes and retests, and through the same
+    :func:`_set_mirror_thinking`, so the ``use_responses_api`` flag follows
+    the entry's default effort as theirs does.
+
+    Args:
+        openrouter: :func:`fetch_openrouter`'s result.
+        current: The current catalog.
+        updates: This run's update records; extended in place.
+        new_models: This run's candidates (probed); mutated in place.
+    """
+    new_by_name = {nm["name"]: nm for nm in new_models}
+    update_by_name = {upd["name"]: upd for upd in updates}
+    for name in _mirror_bases(_OPENROUTER_OPENAI_PREFIXES, current, new_models):
+        new = name in new_by_name
+        level = None if new else _run_thinking_level(name, current, update_by_name)
+        if name not in openrouter or not (new or level):
+            continue
+        efforts = openrouter[name].get("efforts")
+        if efforts is None:
+            top = _level_on_scale(level, _THINKING_LEVELS)
+        else:
+            listed = [lv for lv in _thinking_scale_for(name) if lv in efforts]
+            top = listed[-1] if listed else None
+        _set_mirror_thinking(
+            name, top, "openrouter-efforts", current, updates, new_by_name, update_by_name
+        )
+
+
 def _openrouter_gemini_twin_key(name: str, names: Iterable[str]) -> str | None:
     """Return the direct ``gemini-*`` key in ``names`` serving an OpenRouter Gemini id.
 
@@ -2760,7 +2953,9 @@ def _bedrock_id_twin_key(name: str, names: Iterable[str]) -> str | None:
     return _bedrock_twin_key(bedrock_claude_name(name) or bedrock_openai_name(name) or "", names)
 
 
-def _mirror_bases(prefix: str, current: dict[str, dict], new_models: list[dict]) -> list[str]:
+def _mirror_bases(
+    prefix: str | tuple[str, ...], current: dict[str, dict], new_models: list[dict]
+) -> list[str]:
     """Return the keys under ``prefix`` in the catalog or new this run, generated aliases apart."""
     return [
         name
@@ -2782,6 +2977,9 @@ def _mirror_twin_thinking(
     The one resolution the mirror syncs share: a twin new this run
     hands over its probed level, a retested twin its new level, any other
     twin the maximum recorded on disk; an entry without a twin gets None.
+    A level the mirror's own scale lacks becomes the highest one below it
+    (:func:`_level_on_scale`): a Bedrock GPT id, whose ladder stops at
+    ``xhigh``, keeps ``xhigh`` beside a ``gpt-*`` twin at ``max``.
 
     Args:
         names: The mirror keys to sync, in the order of their updates.
@@ -2801,7 +2999,20 @@ def _mirror_twin_thinking(
             level = _run_thinking_level(key, current, update_by_name)
         else:
             level = None
+        level = _level_on_scale(level, _thinking_scale_for(name))
         _set_mirror_thinking(name, level, source, current, updates, new_by_name, update_by_name)
+
+
+def _level_on_scale(level: str | None, scale: tuple[str, ...]) -> str | None:
+    """Return ``level`` when ``scale`` has it, else the highest level of ``scale`` below it.
+
+    Levels are ordered as in :data:`_ALL_THINKING_LEVELS`.  None stays
+    None, and a level with nothing of ``scale`` below it becomes None.
+    """
+    if level is None or level in scale:
+        return level
+    rank = _ALL_THINKING_LEVELS.index(level)
+    return next((lv for lv in reversed(scale) if _ALL_THINKING_LEVELS.index(lv) < rank), None)
 
 
 def _run_thinking_level(
@@ -3281,6 +3492,7 @@ def compute_changes(
 
     _sync_openrouter_claude_thinking(current, updates, new_models)
     _sync_openrouter_gemini_thinking(current, updates, new_models)
+    _sync_openrouter_openai_thinking(openrouter, current, updates, new_models)
     _sync_claude_code_thinking(current, updates, new_models)
 
     from kiss.core.models.model_info import _OPENAI_PREFIXES
@@ -3491,6 +3703,9 @@ def _write_entry_with_thinking_split(
     **plus one generated sibling per supported level** — every level from
     ``low`` up to the detected maximum:
 
+    * OpenAI family, ``thinking="max"`` → base (downgraded to
+      ``thinking="high"``) and ``-low`` / ``-medium`` / ``-high`` /
+      ``-xhigh`` / ``-max`` siblings;
     * OpenAI family, ``thinking="xhigh"`` → base (downgraded to
       ``thinking="high"``) and ``-low`` / ``-medium`` / ``-high`` /
       ``-xhigh`` siblings;
@@ -3511,10 +3726,15 @@ def _write_entry_with_thinking_split(
     pre-existing generated aliases at unsupported levels are removed so the
     catalog stays consistent with the latest probe results. Set it false
     for routine updates that did not re-test ``thinking``: those are not
-    evidence that a level was lost, so an existing generated top-level
-    sibling (``-xhigh`` on the OpenAI scale, ``-max`` on the Moonshot
-    scale) is trusted as proof of top-level support and the full alias
-    set is regenerated (and synchronized) from it.
+    evidence that a level was lost, so the highest existing generated
+    sibling above the base's level (``-xhigh`` or ``-max`` on the OpenAI
+    scale, ``-max`` on the Moonshot scale) is trusted as proof of that
+    level and the full alias set is regenerated (and synchronized) from it.
+
+    One of OpenAI's own models without ``use_responses_api`` is written
+    with ``xhigh`` at most, whatever probe, sibling or update says
+    ``max``: the entry runs on Chat Completions, which has no such level,
+    and this is where a flag withdrawn by any pass meets the ladder.
 
     The helper short-circuits with a plain write when ``name`` itself is a
     generated alias (marker on the incoming or on-disk entry, or the legacy
@@ -3542,6 +3762,10 @@ def _write_entry_with_thinking_split(
     max_level = stored_level
     if not remove_stale_siblings:
         max_level = _recorded_max_level(data, name, scale, stored_level)
+    if max_level == "max" and _is_direct_openai(name) and not entry.get("use_responses_api"):
+        # Without the flag the entry runs on Chat Completions, where OpenAI
+        # answers HTTP 400 to ``max`` (see _OPENAI_THINKING_LEVELS).
+        max_level = "xhigh"
     base = dict(entry)
     base["thinking"] = _base_thinking_level(scale, max_level)
     data[name] = base
@@ -3565,9 +3789,10 @@ def _stored_max_thinking_level(
     """Return the max reasoning level recorded on disk for base entry ``name``.
 
     The base entry stores at most ``"high"`` (see
-    :func:`_write_entry_with_thinking_split`), so a generated top-level
-    sibling — ``-xhigh`` on the OpenAI scale, ``-max`` on the Moonshot
-    scale — promotes the stored maximum to that top level.
+    :func:`_write_entry_with_thinking_split`), so the highest generated
+    sibling above it — ``-xhigh`` or ``-max`` on the OpenAI scale,
+    ``-max`` on the Moonshot scale — promotes the stored maximum to its
+    level (:func:`_recorded_max_level`).
     """
     scale = _thinking_scale_for(name)
     level = entry.get("thinking")
@@ -3636,12 +3861,13 @@ def _normalize_thinking_splits(data: dict[str, dict]) -> None:
 
 
 def _has_thinking_normalization_changes(data: dict[str, dict]) -> bool:
-    """Return True when ``data`` needs generated thinking-alias normalization.
+    """Return True when a write would normalize ``data``'s thinking aliases or fallbacks.
 
     A regenerated alias copies its base's ``openrouter_fallback``, which the
     write then points at the alias's own OpenRouter twin
     (:func:`_normalize_openrouter_fallbacks`), so the comparison is made
-    after that step too.
+    after that step too.  It therefore also reports a catalog whose only
+    stale field is an ``openrouter_fallback``.
     """
     normalized = {name: dict(entry) for name, entry in data.items()}
     _normalize_thinking_splits(normalized)
@@ -3796,13 +4022,6 @@ def _normalize_openrouter_fallbacks(data: dict[str, dict]) -> None:
             entry.pop("fallback", None)
 
 
-def _has_openrouter_fallback_changes(data: dict[str, dict]) -> bool:
-    """Return True when an entry's ``openrouter_fallback`` is not what a write publishes."""
-    normalized = {name: dict(entry) for name, entry in data.items()}
-    _normalize_openrouter_fallbacks(normalized)
-    return normalized != data
-
-
 def _write_model_info_json(path: Path, data: dict[str, dict]) -> None:
     """Write ``data`` to ``path`` as sorted, pretty-printed JSON.
 
@@ -3831,6 +4050,29 @@ def _write_model_info_json(path: Path, data: dict[str, dict]) -> None:
     sorted_data = dict(sorted(data.items()))
     path.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_text(path, json.dumps(sorted_data, indent=2) + "\n")
+
+
+# What the live probes decide (test_model_capabilities); the rest of an entry
+# is the vendor listings'.
+_CAPABILITY_FIELDS = ("gen", "emb", "fc", "dec", "thinking", "use_responses_api")
+
+
+def _capabilities(data: dict[str, dict], name: str) -> tuple[Any, ...]:
+    """Return the :data:`_CAPABILITY_FIELDS` of *data*'s model *name*, an absent one as loaded.
+
+    ``thinking`` is the highest level recorded for the model: a base row
+    stores at most ``high``, and its generated aliases the levels above
+    (:func:`_stored_max_thinking_level`).
+    """
+    entry = data[name]
+    return (
+        entry.get("gen", True),
+        entry.get("emb", False),
+        entry.get("fc", True),
+        bool(entry.get("dec")),
+        _stored_max_thinking_level(data, name, entry) or entry.get("thinking"),
+        bool(entry.get("use_responses_api")),
+    )
 
 
 def apply_updates_to_file(
@@ -3877,14 +4119,19 @@ def apply_updates_to_file(
             It seeds the entry of an update while the catalog file does
             not exist yet.  An update whose entry an existing catalog no
             longer holds is skipped: another updater retired the model
-            meanwhile, and a stale update must not bring it back.
+            meanwhile, and a stale update must not bring it back.  Where
+            another updater published other capabilities
+            (:data:`_CAPABILITY_FIELDS`) for the model meanwhile, the
+            update's own capability changes are skipped: its verdicts are
+            on the row that was probed (a Responses flag verified without
+            tools must not reach the row that now calls them).
         dry_run: When True, print what would change and return without
             touching disk.
     """
     with nullcontext() if dry_run else catalog_lock(MODEL_INFO_PATH):
         seeding = not MODEL_INFO_PATH.exists()
         data = _read_model_info_json(MODEL_INFO_PATH)
-        published = set(data)
+        published = {name: _capabilities(data, name) for name in data}
         _normalize_thinking_splits(data)
 
         deprecated_names = {d["name"] for d in deprecated}
@@ -3912,6 +4159,13 @@ def apply_updates_to_file(
                 dec=cur.get("dec", False),
             )
             changes = upd["changes"]
+            if (
+                name in current
+                and name in published
+                and published[name] != _capabilities(current, name)
+            ):
+                print(f"    {name}: capabilities changed since they were probed, verdicts skipped")
+                changes = {f: v for f, v in changes.items() if f not in _CAPABILITY_FIELDS}
             for field, value in changes.items():  # pragma: no branch
                 if field == "thinking" and value is None:  # pragma: no branch
                     entry.pop("thinking", None)
@@ -4430,7 +4684,6 @@ def main() -> None:
     on_disk = _read_model_info_json(MODEL_INFO_PATH)
     needs_thinking_normalization = _has_thinking_normalization_changes(on_disk)
     needs_context_cap = _has_context_cap_changes(on_disk)
-    needs_fallbacks = _has_openrouter_fallback_changes(on_disk)
     if (  # pragma: no branch
         not updates
         and not new_models
@@ -4438,7 +4691,6 @@ def main() -> None:
         and not args.test_existing
         and not needs_thinking_normalization
         and not needs_context_cap
-        and not needs_fallbacks
     ):
         print("\nEverything is up to date!")
         return
@@ -4548,6 +4800,7 @@ def main() -> None:
         _sync_bedrock_thinking(bedrock_models, current, updates, new_models)
     _sync_openrouter_claude_thinking(current, updates, new_models)
     _sync_openrouter_gemini_thinking(current, updates, new_models)
+    _sync_openrouter_openai_thinking(openrouter_models, current, updates, new_models)
     _sync_claude_code_thinking(current, updates, new_models)
 
     print("\n[6/6] Applying changes...")

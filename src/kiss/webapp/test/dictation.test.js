@@ -421,7 +421,8 @@ async function main() {
 
   await test(
     'a mic turned off before it listens holds nothing: neither a ' +
-      'microphone granted late nor an audio context that starts late',
+      'microphone granted late nor an audio context that starts late, ' +
+      'and asks for no microphone in place of a chosen one that is gone',
     async () => {
       // Off while the browser still asks for the microphone.
       const asking = makePage();
@@ -470,6 +471,33 @@ async function main() {
       assert.strictEqual(suspended.state.processors.length, 0);
       assert.strictEqual(classes(btn), 'toggle-btn');
       assert.strictEqual(errorToast(suspended.win), null);
+
+      // Off while the browser looks for the microphone chosen in
+      // Settings, which is gone: the default one is not asked for.  A
+      // mic that is still on gets it.  (What a real Chromium was asked
+      // for, and its own refusal, are in
+      // src/kiss/tests/webapp/test_dictation.py.)
+      const gone = makePage({
+        extraScripts: ['audioPrefs.js'],
+        beforeScripts: win =>
+          win.localStorage.setItem('kissAudioMic', 'mic-gone'),
+      });
+      const goneBtn = dictateBtn(gone.win);
+      goneBtn.click();
+      await settle();
+      goneBtn.click();
+      lastMicCall(gone).refuse('no such device', 'NotFoundError');
+      await settle();
+      assert.strictEqual(gone.mic.calls.length, 1, 'asked once');
+      assert.strictEqual(errorToast(gone.win), null);
+      goneBtn.click();
+      await settle();
+      lastMicCall(gone).refuse('no such device', 'NotFoundError');
+      await settle();
+      assert.strictEqual(gone.mic.calls.length, 3, 'the default one');
+      lastMicCall(gone).grant();
+      await settle();
+      assert.strictEqual(classes(goneBtn), 'active toggle-btn');
     },
   );
 
@@ -607,6 +635,27 @@ async function main() {
       transcript(page, round, 'dictated words');
       assert.strictEqual(taskInput(win).value, 'dictated words');
       assert.strictEqual(submits(page.posted).length, 0);
+
+      // Another recorder of the page (the red button of Baby TV) takes
+      // the microphone from the trigger the same way, and gives it back.
+      const hold = on =>
+        win.dispatchEvent(new win.CustomEvent('kiss-voice-hold', {detail: on}));
+      hold(true);
+      assert.ok(micBtn(win).classList.contains('voice-off'), 'trigger paused');
+      assert.strictEqual(win.localStorage.getItem('kissVoiceEnabled'), '1');
+      // A click on the trigger meanwhile is the user's word for when
+      // that recorder is done (on: shown as starting; off again): the
+      // trigger asks for no microphone while the other one has it.
+      micBtn(win).click();
+      assert.ok(micBtn(win).classList.contains('voice-loading'), 'wanted on');
+      micBtn(win).click();
+      assert.ok(micBtn(win).classList.contains('voice-off'), 'wanted off');
+      micBtn(win).click();
+      assert.strictEqual(page.mic.calls.length, 3, 'no microphone asked for');
+      hold(false);
+      assert.ok(micBtn(win).classList.contains('voice-loading'), 'trigger back');
+      await startMic(page);
+      assert.strictEqual(page.mic.calls.length, 4);
     },
   );
 

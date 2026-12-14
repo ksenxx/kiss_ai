@@ -14,7 +14,8 @@ then kill that innocent newer run (gpt-5.6-sol review finding).  The
 guard: a ``stop`` carrying a ``taskId`` only applies when the resolved
 owner state was created by the ``run`` command that minted the same
 token (``AgentState.client_run_token``); UI stops send no ``taskId``
-and keep the tab-only behavior.
+and keep the tab-only behavior.  The ``closeTab`` the client sends once
+its run is over is guarded the same way (audit S3-6).
 """
 
 from __future__ import annotations
@@ -94,3 +95,26 @@ class TestStopRunTokenGuard:
             assert state.stop_event.is_set()
         finally:
             agent_state.unregister(state.task_id, state)
+
+    def test_a_close_that_names_a_run_closes_no_newer_runs_tab(self) -> None:
+        """An API client's late close of its tab leaves the tab of a newer run alone.
+
+        Run A is over, and run B was started in the same synthetic tab
+        before A's client sent its final ``closeTab``.  That close named
+        no run and closed B's tab: B ran on, hidden from every surface.
+        It names A's run now and closes nothing; a close that names B's
+        run, and a page's, which names none, close the tab.
+        """
+        tab = "api-guard-4"
+        for close, closes in (
+            ({"taskId": "tok-a"}, False), ({"taskId": "tok-b"}, True), ({}, True),
+        ):
+            state_b = self._register("run-b", tab, "tok-b")
+            self.server.tab_registry.open_tab(tab)
+            try:
+                self.server._cmd_close_tab({"tabId": tab, **close})
+                published = self.server.tab_registry.has_tab(tab)
+                assert (state_b.frontend_closed, published) == (closes, not closes), close
+            finally:
+                agent_state.unregister(state_b.task_id, state_b)
+                self.server.tab_registry.close_tab(tab)

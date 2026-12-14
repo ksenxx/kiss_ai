@@ -101,7 +101,7 @@ from kiss.agents.sorcar.decide_tool import (
 )
 from kiss.core.config import kiss_home
 from kiss.core.file_lock import exclusive_file_lock
-from kiss.core.kiss_agent import KISSAgent
+from kiss.core.kiss_agent import KISSAgent, _with_model_call
 from kiss.core.locked import locked_call
 from kiss.core.models.decisions_model import choice
 
@@ -214,6 +214,10 @@ CLASSIFIER_CACHE_MAX_ENTRIES = 2000
 # unlucky first reading from sticking forever while still sparing
 # every near-term repeat (retries, templates, follow-ups) the call.
 CLASSIFIER_CACHE_TTL_SECONDS = 7 * 24 * 3600.0
+# A memo's write time may be this far ahead of the reader's clock (a
+# clock that was set back since the write).  A time further ahead was
+# given by no clock, and its memo would never expire.
+CLASSIFIER_CACHE_CLOCK_SKEW_SECONDS = 60.0
 # The most seconds a memo waits for the cache file's cross-process lock
 # (a read-merge-write of the file takes milliseconds): a holder that
 # wedged costs the memo this much, then the memo stays in-process only.
@@ -568,7 +572,10 @@ def _read_cache_file(path: Path) -> dict[str, dict[str, Any]]:
 
     Returns:
         Valid, unexpired entries (the ``is_simple`` boolean plus the
-        ``ts`` write time) in file order.  A missing,
+        ``ts`` write time) in file order.  A write time is valid when it
+        is a time of the last :data:`CLASSIFIER_CACHE_TTL_SECONDS`, at
+        most :data:`CLASSIFIER_CACHE_CLOCK_SKEW_SECONDS` ahead of now: an
+        infinite one, a NaN and one of the far future are none.  A missing,
         unreadable or malformed file (JSON nested past the parser's
         stack included) yields an empty mapping.
     """
@@ -578,7 +585,9 @@ def _read_cache_file(path: Path) -> dict[str, dict[str, Any]]:
         return {}
     if not isinstance(raw, dict):
         return {}
-    oldest_valid = time.time() - CLASSIFIER_CACHE_TTL_SECONDS
+    now = time.time()
+    oldest_valid = now - CLASSIFIER_CACHE_TTL_SECONDS
+    newest_valid = now + CLASSIFIER_CACHE_CLOCK_SKEW_SECONDS
     entries: dict[str, dict[str, Any]] = {}
     for key, value in raw.items():
         if not (isinstance(key, str) and isinstance(value, dict)):
@@ -587,7 +596,7 @@ def _read_cache_file(path: Path) -> dict[str, dict[str, Any]]:
         ts = value.get("ts")
         if not isinstance(is_simple, bool):
             continue
-        if not isinstance(ts, (int, float)) or ts < oldest_valid:
+        if not isinstance(ts, (int, float)) or not oldest_valid <= ts <= newest_valid:
             continue
         entries[key] = {"is_simple": is_simple, "ts": ts}
     return entries
@@ -730,7 +739,7 @@ def _write_cache_file(path: Path, cache: dict[str, dict[str, Any]]) -> None:
 
 def _attempt_classification(
     task: str, model_name: str, model_config: dict[str, Any]
-) -> tuple[TaskClassification | None, float, int, int]:
+) -> tuple[TaskClassification | None, float, int, int, tuple[tuple[str, float, int], ...]]:
     """Run one non-agentic classification generation.
 
     Args:
@@ -739,8 +748,11 @@ def _attempt_classification(
         model_config: The full model configuration for this attempt.
 
     Returns:
-        Tuple of the parsed verdict (or ``None``), and the attempt's
-        spend in USD, tokens, and steps.
+        Tuple of the parsed verdict (or ``None``), the attempt's spend
+        in USD, tokens, and steps, and that spend split by the model
+        that made it as ``(model, usd, tokens)``: a generation
+        *model_name* refuses on content policy is made once more on the
+        refusal fallback model of the settings.
     """
     agent = KISSAgent("Task Classifier")
     result = ""
@@ -762,7 +774,13 @@ def _attempt_classification(
             "Task classifier returned an unparseable verdict: %.200s",
             result,
         )
-    return classification, agent.budget_used, agent.total_tokens_used, agent.step_count
+    return (
+        classification,
+        agent.budget_used,
+        agent.total_tokens_used,
+        agent.step_count,
+        agent.spend_by_model(model_name),
+    )
 
 
 def _verdict_from_decision(answers: Any) -> TaskClassification | None:
@@ -983,13 +1001,16 @@ def _classify_with_llm(
     budget_used = 0.0
     tokens_used = 0
     steps = 0
+    charges: tuple[tuple[str, float, int], ...] = ()
     for attempt_config in attempts:
-        classification, budget, tokens, attempt_steps = (
+        classification, budget, tokens, attempt_steps, parts = (
             _attempt_classification(task, model_name, attempt_config)
         )
         budget_used += budget
         tokens_used += tokens
         steps += attempt_steps
+        for model, spent, used in parts:
+            charges = _with_model_call(charges, model, spent, used)
         if classification is not None:
             break
     if classification is not None:
@@ -999,7 +1020,7 @@ def _classify_with_llm(
         budget_used=budget_used,
         tokens_used=tokens_used,
         steps=steps,
-        charges=_charges(model_name, budget_used, tokens_used),
+        charges=charges,
     )
 
 

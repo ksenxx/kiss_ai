@@ -27,6 +27,10 @@
 // working directory" beside it is the same widget: the one list moves
 // under the button pressed and its search box says what it lists (the
 // folders it lists and their pick: settingsWorkDirField.test.js).
+// "Fallback model on a content-policy refusal" under them is that
+// widget too: its list is the models without the routers, and its
+// pick, the model a task continues on when its own refuses a request,
+// is saved with the sheet and changes no chat's model.
 
 'use strict';
 
@@ -654,7 +658,123 @@ test('"Default model" of the Settings sheet opens the picker\u2019s own list und
   assert.strictEqual(pill(win), 'base');
 });
 
-test('until the daemon names its models the "Default model" button is empty, as the pill is; its reply fills both', () => {
+test('"Fallback model on a content-policy refusal" of the Settings sheet shows the daemon\u2019s, lists the models without the routers under itself and saves its pick alone; a machine\u2019s sheet shows and saves that machine\u2019s', () => {
+  const {win, posted} = openPage();
+  // A SEA the daemon offers as a model picks a model for each task; it
+  // was picked a moment ago, as a model is.
+  const router = {
+    name: 'orbestrouter',
+    inp: 0,
+    out: 0,
+    uses: 2,
+    last: NOW - 30,
+    vendor: 'Router',
+  };
+  /** This daemon's settings with `model` as their fallback model. */
+  const sendFallback = model =>
+    send(win, {
+      type: 'configData',
+      config: {refusal_fallback_model: model},
+      apiKeys: {},
+    });
+  send(win, {type: 'models', models: MODELS.concat([router]), selected: 'base'});
+  sendFallback('steady');
+
+  openSettings(win);
+  const field = byId(win, 'cfg-refusal-fallback-model');
+  const list = byId(win, 'model-dropdown');
+  const search = byId(win, 'model-search');
+  assert.strictEqual(field.textContent, 'steady');
+  // "Default model" offers the router.  The list under the fallback's
+  // button does not, whatever is searched: a refused request needs a
+  // model.  It marks the fallback model, not the default one.
+  click(win, byId(win, 'cfg-default-model'));
+  assert.deepStrictEqual(rows(win).map(rowName), [
+    'orbestrouter',
+    'base',
+    'steady',
+    'other',
+    'fresh',
+  ]);
+  click(win, field);
+  assert.ok(listOpen(win));
+  assert.strictEqual(list.parentNode, field.parentNode, 'under the button');
+  assert.deepStrictEqual(searches(win), ['Search models...', 'Search models']);
+  const offered = ['base', 'steady', 'other', 'fresh'];
+  assert.deepStrictEqual(rows(win).map(rowName), offered);
+  assert.strictEqual(markedRow(win), 'steady');
+  typeInto(win, search, 'rout');
+  assert.deepStrictEqual(rows(win), []);
+  typeInto(win, search, '');
+  assert.deepStrictEqual(rows(win).map(rowName), offered);
+
+  // A pick shows in the button and is the user's: the daemon's
+  // settings arriving meanwhile do not undo it.  It is saved alone
+  // when the sheet closes, and no chat changes its model.
+  pressRow(win, 'other');
+  assert.ok(!listOpen(win));
+  assert.strictEqual(field.textContent, 'other');
+  assert.strictEqual(win.document.activeElement, field);
+  sendFallback('steady');
+  assert.strictEqual(field.textContent, 'other');
+  closeSettings(win);
+  const saves = ofType(posted, 'saveConfig');
+  assert.strictEqual(saves.length, 1);
+  assertJsonEqual(saves[0].config, {refusal_fallback_model: 'other'});
+  assert.strictEqual(saves[0].machine, undefined);
+  assert.deepStrictEqual(ofType(posted, 'selectModel'), []);
+  assert.strictEqual(pill(win), 'base');
+  // The daemon stored it.  One older than the setting names none: the
+  // button is empty.
+  sendFallback('other');
+  assert.strictEqual(field.textContent, 'other');
+  send(win, {type: 'configData', config: {}, apiKeys: {}});
+  assert.strictEqual(field.textContent, '');
+  sendFallback('other');
+
+  // The sheet turns to another machine: this machine's fallback model
+  // is off the screen until that machine answers with its own, and
+  // the list holds that machine's models.  A pick there is saved there.
+  send(win, {type: 'machines', machines: MACHINES});
+  openSettings(win);
+  pickMachine(win, 'gpu-box');
+  assert.strictEqual(field.textContent, '');
+  send(win, {
+    type: 'models',
+    forwarded: true,
+    machine: 'gpu-box',
+    models: GPU_MODELS.concat([router]),
+    selected: 'gpu-a',
+  });
+  /** gpu-box's settings with `model` as their fallback model. */
+  const sendGpuFallback = model =>
+    send(win, {
+      type: 'configData',
+      forwarded: true,
+      machine: 'gpu-box',
+      config: {refusal_fallback_model: model},
+      apiKeys: {},
+    });
+  sendGpuFallback('gpu-a');
+  assert.strictEqual(field.textContent, 'gpu-a');
+  click(win, field);
+  assert.deepStrictEqual(rows(win).map(rowName), ['gpu-a', 'gpu-b']);
+  assert.strictEqual(markedRow(win), 'gpu-a');
+  pressRow(win, 'gpu-b');
+  closeSettings(win);
+  const save = lastMsg(posted, 'saveConfig');
+  assert.strictEqual(save.machine, 'gpu-box');
+  assertJsonEqual(save.config, {refusal_fallback_model: 'gpu-b'});
+  // Closed, the sheet is this machine's again: gpu-box's answer to the
+  // save paints nothing in it, this daemon's settings do.
+  assert.strictEqual(field.textContent, '');
+  sendGpuFallback('gpu-b');
+  assert.strictEqual(field.textContent, '');
+  sendFallback('other');
+  assert.strictEqual(field.textContent, 'other');
+});
+
+test('until the daemon names its models the "Default model" button is empty, as the pill is; its reply fills both; the fallback model\u2019s button opens its list before the settings that name the model come', () => {
   const page = makePage({
     bodyClass: 'remote-chat',
     modelName: '',
@@ -663,8 +783,15 @@ test('until the daemon names its models the "Default model" button is empty, as 
   });
   windows.push(page.win);
   const {win} = page;
-  send(win, {type: 'configData', config: {}, apiKeys: {}});
   openSettings(win);
+  const fallback = byId(win, 'cfg-refusal-fallback-model');
+  assert.strictEqual(fallback.textContent, '');
+  click(win, fallback);
+  assert.ok(listOpen(win));
+  assert.strictEqual(byId(win, 'model-dropdown').parentNode, fallback.parentNode);
+  click(win, fallback);
+  assert.ok(!listOpen(win));
+  send(win, {type: 'configData', config: {}, apiKeys: {}});
   const field = byId(win, 'cfg-default-model');
   assert.strictEqual(field.textContent, '');
   assert.strictEqual(pill(win), '');

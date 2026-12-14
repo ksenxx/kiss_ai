@@ -18,7 +18,6 @@ from __future__ import annotations
 import json
 import sys
 import threading
-import time
 from typing import Any
 
 import requests
@@ -29,11 +28,15 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     ChannelConfig,
     ToolMethodBackend,
     channel_main,
+    clear_enrollment,
+    config_file_lock,
+    dump_bounded,
 )
 from kiss.core.brand import HOME_DIR
 from kiss.core.config import kiss_home
 
 _BB_DIR = kiss_home() / "third_party_agents" / "bluebubbles"
+_MAX_PAGE = 1000  # the longest page a BlueBubbles message query serves; a longer one is refused
 
 _PLATFORM_ERROR = json.dumps(
     {
@@ -59,7 +62,7 @@ class BluebubblesSea(ChannelSea):
             "Reads and sends iMessages through a BlueBubbles server running on a local Mac "
             "(macOS only; server URL and password in "
             f"~/{HOME_DIR}/third_party_agents/bluebubbles/config.json); use it with "
-            "`run_agent(agent=\"bluebubbles\", task=...)` or the `kiss-bluebubbles -t \"<task>\"` "
+            '`run_agent(agent="bluebubbles", task=...)` or the `kiss-bluebubbles -t "<task>"` '
             "CLI "
             "(`kiss-bluebubbles --channel <chat guid>` polls a chat and answers new messages)."
         )
@@ -75,26 +78,25 @@ class BluebubblesSea(ChannelSea):
         return tools + BlueBubblesAgent()._get_tools()
 
 
-def _scrub_config_password() -> None:
-    """Remove a vault-migrated ``password`` from config.json.
+def _data(resp: Any) -> Any:
+    """Return the ``data`` of a BlueBubbles reply.
 
-    Finishes the Muse migration automatically: the non-secret
-    ``server_url`` metadata is kept and the file is deleted when
-    nothing but the password was stored.
+    BlueBubbles wraps every response in a numeric ``status`` envelope; a
+    decodable body alone (an HTTP 401 with ``{"status": 401, "message":
+    "bad password"}``) is a failure, not an empty result.
+
+    Raises:
+        RuntimeError: When the HTTP status or the envelope's is not 200.
     """
-    try:
-        cfg = json.loads(_config.path.read_text())
-    except (OSError, ValueError):
-        return
-    if not isinstance(cfg, dict) or "password" not in cfg:
-        return
-    kept = {k: str(v) for k, v in cfg.items() if k != "password" and v}
-    if kept:
-        from kiss.agents.third_party_agents._channel_agent_utils import save_json_config
+    body = resp.json()
+    if resp.status_code != 200 or body.get("status") != 200:
+        raise RuntimeError(f"HTTP {resp.status_code}: {str(body)[:500]}")
+    return body.get("data")
 
-        save_json_config(_config.path, kept)
-    else:
-        _config.clear()
+
+def _created(msg: dict[str, Any]) -> int:
+    """Return the millisecond ``dateCreated`` of a BlueBubbles message (0 when absent)."""
+    return int(msg.get("dateCreated", 0) or 0)
 
 
 class BlueBubblesChannelBackend(ToolMethodBackend):
@@ -108,7 +110,9 @@ class BlueBubblesChannelBackend(ToolMethodBackend):
         self._lazy_muse: bool = False
         self._wire_lock = threading.Lock()
         self._surrogate: str = ""
-        self._last_ts: float = 0.0
+        # Set by :func:`_make_backend`, which loads the identity itself:
+        # the connect that follows validates it without loading it again.
+        self._prepared: bool = False
         self._connection_info: str = ""
 
     def _wire_deferred(self) -> None:
@@ -175,7 +179,10 @@ class BlueBubblesChannelBackend(ToolMethodBackend):
         configured server origin (flagged as a consent-scoped insecure
         host when the URL is plain ``http`` to a non-loopback host), and
         scrubbed from ``config.json`` only after the vault holds it.
-        No network round trip happens here.
+        The config lock is held from the read to the scrub, so a sign-in
+        or save in another backend or process lands whole before the
+        read or whole after the scrub: the password stored and scrubbed
+        is the one the file holds.  No network round trip happens here.
 
         Returns:
             True when the backend holds a surrogate and boundary session.
@@ -191,34 +198,35 @@ class BlueBubblesChannelBackend(ToolMethodBackend):
             store_credentials,
         )
 
-        cfg = _config.load_metadata() or {}
-        server_url = str(cfg.get("server_url") or "").rstrip("/")
-        if not server_url:
-            self._connection_info = "No BlueBubbles config found."
-            return False
-        # Validate before any credential state changes: a malformed
-        # legacy URL must not auto-migrate the password into a host
-        # scope Sentinel can never match, nor scrub the plaintext copy.
-        if not valid_http_url(server_url):
-            self._connection_info = (
-                f"BlueBubbles server URL {server_url!r} is not a valid http(s):// URL; "
-                "fix config.json and reconnect."
-            )
-            return False
-        password = str(cfg.get("password") or "")
-        if password:
-            store_credentials(
-                "bluebubbles",
-                {"kind": "query", "param": "password", "token": password},
-                [],
-                hosts=origin_hosts(server_url),
-                insecure_hosts=insecure_origin_hosts(server_url),
-            )
-        handle = mint_surrogate("bluebubbles")
-        if handle is None:
-            self._connection_info = "No BlueBubbles credential in the Muse vault or config."
-            return False
-        _scrub_config_password()
+        with config_file_lock(_config.path):
+            cfg = _config.load_metadata() or {}
+            server_url = str(cfg.get("server_url") or "").rstrip("/")
+            if not server_url:
+                self._connection_info = "No BlueBubbles config found."
+                return False
+            # Validate before any credential state changes: a malformed
+            # legacy URL must not auto-migrate the password into a host
+            # scope Sentinel can never match, nor scrub the plaintext copy.
+            if not valid_http_url(server_url):
+                self._connection_info = (
+                    f"BlueBubbles server URL {server_url!r} is not a valid http(s):// URL; "
+                    "fix config.json and reconnect."
+                )
+                return False
+            password = str(cfg.get("password") or "")
+            if password:
+                store_credentials(
+                    "bluebubbles",
+                    {"kind": "query", "param": "password", "token": password},
+                    [],
+                    hosts=origin_hosts(server_url),
+                    insecure_hosts=insecure_origin_hosts(server_url),
+                )
+            handle = mint_surrogate("bluebubbles")
+            if handle is None:
+                self._connection_info = "No BlueBubbles credential in the Muse vault or config."
+                return False
+            _config.scrub_secrets_locked(("password",))
         self._server_url = server_url
         self._surrogate = handle.token
         self._http = MuseBoundarySession("bluebubbles")
@@ -232,7 +240,9 @@ class BlueBubblesChannelBackend(ToolMethodBackend):
             return False
         from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
 
-        if muse_auth_enabled():
+        if self._prepared:
+            self._prepared = False
+        elif muse_auth_enabled():
             # Vault-first surrogate wiring; validation below runs the
             # /server/info read through the daemon boundary (audited).
             if not self._wire_muse():
@@ -254,13 +264,42 @@ class BlueBubblesChannelBackend(ToolMethodBackend):
             data = resp.json()
             if data.get("status") == 200:  # pragma: no branch
                 self._connection_info = f"Connected to BlueBubbles at {self._server_url}"
-                self._last_ts = time.time() * 1000
                 return True
             self._connection_info = f"BlueBubbles auth failed: {data}"
             return False
         except Exception as e:
             self._connection_info = f"BlueBubbles connection failed: {e}"
             return False
+
+    def _message_page(
+        self, channel_id: str, cursor: int, limit: int, offset: int = 0
+    ) -> list[dict[str, Any]]:
+        """Return a page of a chat's messages: the oldest after *cursor*, or the newest without one.
+
+        The page starts *offset* messages into that listing.
+
+        Raises:
+            RuntimeError: When the server refuses the query.
+        """
+        body: dict[str, Any] = {
+            "limit": limit,
+            "with": ["chat"],
+            "sort": "ASC" if cursor else "DESC",
+        }
+        if channel_id:  # pragma: no branch
+            body["chatGuid"] = channel_id
+        if cursor:
+            body["after"] = cursor
+        if offset:
+            body["offset"] = offset
+        resp = self._http.post(
+            self._url("/api/v1/message/query"),
+            params=self._params(),
+            headers=self._headers(),
+            json=body,
+            timeout=10,
+        )
+        return _data(resp) or []
 
     def poll_messages(
         self, channel_id: str, oldest: str, limit: int = 10
@@ -269,31 +308,37 @@ class BlueBubblesChannelBackend(ToolMethodBackend):
 
         ``oldest`` is a millisecond ``dateCreated`` cursor; ``""``/``"0"``
         means fetch the most recent messages without an after-filter.
-        Returns the messages (oldest first) filtered to ``channel_id`` and
-        the max ``dateCreated`` seen as the new cursor.
+        After a cursor the oldest messages that follow it are fetched, so
+        a burst longer than ``limit`` arrives over several polls and none
+        of it is skipped.  The cursor cannot point inside a group of
+        messages created in the same millisecond, so such a group is
+        returned whole, by one poll, however much longer than ``limit``
+        it is.  Returns the messages (oldest first) filtered to
+        ``channel_id`` and the max ``dateCreated`` returned as the new
+        cursor; a refused request returns nothing and keeps the cursor.
         """
         try:
             cursor = int(float(oldest)) if oldest not in ("", "0") else 0
-            body: dict[str, Any] = {"limit": limit, "with": ["chat"], "sort": "DESC"}
-            if channel_id:  # pragma: no branch
-                body["chatGuid"] = channel_id
-            if cursor:
-                body["after"] = cursor
-            resp = self._http.post(
-                self._url("/api/v1/message/query"),
-                params=self._params(),
-                headers=self._headers(),
-                json=body,
-                timeout=10,
-            )
-            data = resp.json()
+            rows = page = self._message_page(channel_id, cursor, limit)
+            while cursor and len(page) == limit and _created(rows[0]) == _created(rows[-1]):
+                # One millisecond fills every page so far: the page after
+                # them, as long as all of them, shows where that group ends.
+                limit = min(len(rows), _MAX_PAGE)
+                page = self._message_page(channel_id, cursor, limit, len(rows))
+                rows = rows + page
+            if not cursor:
+                rows.reverse()
+            elif len(page) == limit:
+                # A full page may end inside a group of messages created in
+                # the same millisecond: the whole group is left to the next
+                # poll, which asks for what follows the cursor returned here.
+                last = _created(rows[-1])
+                rows = [row for row in rows if _created(row) < last]
             new_cursor = cursor
             messages: list[dict[str, Any]] = []
-            for msg in data.get("data", []):  # pragma: no branch
-                ts = int(msg.get("dateCreated", 0) or 0)
+            for msg in rows:  # pragma: no branch
+                ts = _created(msg)
                 new_cursor = max(new_cursor, ts)
-                if ts > self._last_ts:  # pragma: no branch
-                    self._last_ts = ts
                 chats = msg.get("chats") or []
                 chat_guid = chats[0].get("guid", "") if chats else channel_id
                 messages.append(
@@ -306,7 +351,6 @@ class BlueBubblesChannelBackend(ToolMethodBackend):
                         "is_from_me": bool(msg.get("isFromMe")),
                     }
                 )
-            messages.reverse()
             return messages, str(new_cursor) if new_cursor else oldest
         except Exception:
             return [], oldest
@@ -331,7 +375,7 @@ class BlueBubblesChannelBackend(ToolMethodBackend):
         resp = self._http.post(
             self._url("/api/v1/message/text"),
             params=self._params(),
-                headers=self._headers(),
+            headers=self._headers(),
             json={"chatGuid": channel_id, "message": text, "method": "private-api"},
             timeout=30,
         )
@@ -358,16 +402,15 @@ class BlueBubblesChannelBackend(ToolMethodBackend):
                 headers=self._headers(),
                 timeout=10,
             )
-            data = resp.json()
             chats = [
                 {
                     "guid": c.get("guid", ""),
                     "display_name": c.get("displayName", ""),
                     "participants": [p.get("address", "") for p in c.get("participants", [])],
                 }
-                for c in data.get("data", [])
+                for c in _data(resp) or []
             ]
-            return json.dumps({"ok": True, "chats": chats}, indent=2)[:8000]
+            return dump_bounded({"ok": True, "chats": chats})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -384,10 +427,12 @@ class BlueBubblesChannelBackend(ToolMethodBackend):
             return _PLATFORM_ERROR
         try:
             resp = self._http.get(
-                self._url(f"/api/v1/chat/{chat_guid}"), params=self._params(),
-                headers=self._headers(), timeout=10
+                self._url(f"/api/v1/chat/{chat_guid}"),
+                params=self._params(),
+                headers=self._headers(),
+                timeout=10,
             )
-            return json.dumps({"ok": True, "chat": resp.json().get("data", {})}, indent=2)[:8000]
+            return dump_bounded({"ok": True, "chat": _data(resp) or {}})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -417,7 +462,7 @@ class BlueBubblesChannelBackend(ToolMethodBackend):
                 self._url(f"/api/v1/chat/{chat_guid}/message"),
                 params=params,
                 headers=self._headers(),
-                timeout=10
+                timeout=10,
             )
             messages = [
                 {
@@ -427,9 +472,9 @@ class BlueBubblesChannelBackend(ToolMethodBackend):
                     "date_created": m.get("dateCreated", 0),
                     "is_from_me": m.get("isFromMe", False),
                 }
-                for m in resp.json().get("data", [])
+                for m in _data(resp) or []
             ]
-            return json.dumps({"ok": True, "messages": messages}, indent=2)[:8000]
+            return dump_bounded({"ok": True, "messages": messages})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -475,15 +520,7 @@ class BlueBubblesChannelBackend(ToolMethodBackend):
                 headers=self._headers(),
                 timeout=10,
             )
-            data = resp.json()
-            # BlueBubbles wraps every response in a numeric ``status``
-            # envelope; a decodable body alone (e.g. an HTTP 401 with
-            # {"status": 401, "message": "bad password"}) is a failure.
-            if resp.status_code == 200 and data.get("status") == 200:
-                return json.dumps({"ok": True, "info": data.get("data", {})}, indent=2)[:8000]
-            return json.dumps(
-                {"ok": False, "error": f"HTTP {resp.status_code}: {str(data)[:500]}"}
-            )
+            return dump_bounded({"ok": True, "info": _data(resp) or {}})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -500,8 +537,10 @@ class BlueBubblesChannelBackend(ToolMethodBackend):
             return _PLATFORM_ERROR
         try:
             resp = self._http.post(
-                self._url(f"/api/v1/chat/{chat_guid}/read"), params=self._params(),
-                headers=self._headers(), timeout=10
+                self._url(f"/api/v1/chat/{chat_guid}/read"),
+                params=self._params(),
+                headers=self._headers(),
+                timeout=10,
             )
             return json.dumps({"ok": resp.json().get("status") == 200})
         except Exception as e:
@@ -551,15 +590,19 @@ def _muse_authenticate(backend: BlueBubblesChannelBackend, server_url: str, pass
     if not isinstance(info, dict) or info.get("status") != 200:
         return json.dumps({"ok": False, "error": "Could not connect to BlueBubbles server."})
     try:
-        enroll_credential(
-            _config.path,
-            {"server_url": server_url},
-            "bluebubbles",
-            {"kind": "query", "param": "password", "token": password},
-            hosts=origin_hosts(server_url),
-            insecure_hosts=insecure_origin_hosts(server_url),
-        )
-        if backend._wire_muse():  # pragma: no branch - credential was just stored
+        # Stored and wired as one step of this backend: a clear of the same
+        # agent (it takes ``_wire_lock`` too) runs whole before or whole after.
+        with backend._wire_lock:
+            enroll_credential(
+                _config.path,
+                {"server_url": server_url},
+                "bluebubbles",
+                {"kind": "query", "param": "password", "token": password},
+                hosts=origin_hosts(server_url),
+                insecure_hosts=insecure_origin_hosts(server_url),
+            )
+            wired = backend._wire_muse()
+        if wired:  # pragma: no branch - credential was just stored
             return json.dumps({"ok": True, "message": "BlueBubbles configured (Muse-auth)."})
         return json.dumps(  # pragma: no cover - defense in depth
             {"ok": False, "error": backend._connection_info}
@@ -655,13 +698,24 @@ class BlueBubblesAgent(BaseChannelAgent):
                 return _muse_authenticate(
                     agent._backend, server_url.strip().rstrip("/"), password.strip()
                 )
-            agent._backend._server_url = server_url.strip().rstrip("/")
-            agent._backend._password = password.strip()
-            result = json.loads(agent._backend.get_server_info())
-            if result.get("ok"):  # pragma: no branch
+            # The candidate is checked on a backend of its own and saved
+            # before the agent's backend takes it: a rejected sign-in or a
+            # failed save leaves the previous one in use.  The save and the
+            # backend's change are one step under ``_wire_lock``, which a
+            # clear takes too: a clear that follows the save is not undone
+            # by the assignment after it.
+            candidate = BlueBubblesChannelBackend()
+            candidate._server_url = server_url.strip().rstrip("/")
+            candidate._password = password.strip()
+            if not json.loads(candidate.get_server_info()).get("ok"):  # pragma: no branch
+                return json.dumps(
+                    {"ok": False, "error": "Could not connect to BlueBubbles server."}
+                )
+            with agent._backend._wire_lock:
                 _config.save({"server_url": server_url.strip(), "password": password.strip()})
-                return json.dumps({"ok": True, "message": "BlueBubbles configured."})
-            return json.dumps({"ok": False, "error": "Could not connect to BlueBubbles server."})
+                agent._backend._server_url = candidate._server_url
+                agent._backend._password = candidate._password
+            return json.dumps({"ok": True, "message": "BlueBubbles configured."})
 
         def clear_bluebubbles_auth() -> str:
             """Clear the stored BlueBubbles configuration.
@@ -669,18 +723,13 @@ class BlueBubblesAgent(BaseChannelAgent):
             Returns:
                 Status message.
             """
-            _config.clear()
-            agent._backend._server_url = ""
-            agent._backend._password = ""
-            agent._backend._surrogate = ""
-            agent._backend._http = requests
-            agent._backend._muse = False
-            from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
-
-            if muse_auth_enabled():
-                from kiss.agents.third_party_agents.muse_auth.client import clear_credentials
-
-                clear_credentials("bluebubbles")
+            with agent._backend._wire_lock:
+                agent._backend._server_url = ""
+                agent._backend._password = ""
+                agent._backend._surrogate = ""
+                agent._backend._http = requests
+                agent._backend._muse = False
+                clear_enrollment(_config.path, "bluebubbles")
             return "BlueBubbles configuration cleared."
 
         return [check_bluebubbles_auth, authenticate_bluebubbles, clear_bluebubbles_auth]
@@ -692,16 +741,17 @@ def _make_backend() -> BlueBubblesChannelBackend:
     from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
 
     if muse_auth_enabled():
-        if backend._wire_muse():
-            return backend
-        print("Not configured. Run: kiss-bluebubbles -t 'authenticate'")
-        sys.exit(1)
-    cfg = _config.load()
-    if not cfg:  # pragma: no branch
-        print("Not configured. Run: kiss-bluebubbles -t 'authenticate'")
-        sys.exit(1)
-    backend._server_url = cfg["server_url"].rstrip("/")
-    backend._password = cfg["password"]
+        if not backend._wire_muse():
+            print("Not configured. Run: kiss-bluebubbles -t 'authenticate'")
+            sys.exit(1)
+    else:
+        cfg = _config.load()
+        if not cfg:  # pragma: no branch
+            print("Not configured. Run: kiss-bluebubbles -t 'authenticate'")
+            sys.exit(1)
+        backend._server_url = cfg["server_url"].rstrip("/")
+        backend._password = cfg["password"]
+    backend._prepared = True
     return backend
 
 

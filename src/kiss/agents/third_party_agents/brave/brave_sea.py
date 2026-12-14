@@ -22,7 +22,6 @@ Usage::
 from __future__ import annotations
 
 import json
-import logging
 import threading
 from typing import Any
 
@@ -34,11 +33,13 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     ChannelConfig,
     ToolMethodBackend,
     channel_main,
+    clear_enrollment,
+    config_file_lock,
+    dump_bounded,
+    enroll_credential,
 )
 from kiss.core.browser_handoff import portal_handoff
 from kiss.core.config import kiss_home
-
-logger = logging.getLogger(__name__)
 
 _TIMEOUT = 30
 _DEFAULT_BASE_URL = "https://api.search.brave.com/res/v1"
@@ -135,7 +136,9 @@ class BraveSearchChannelBackend(ToolMethodBackend):
         (auto-enrolled from the legacy config on first connect); this
         process only holds a surrogate, sent as a bearer to the daemon,
         which swaps it into the real ``X-Subscription-Token`` header at
-        the network boundary.
+        the network boundary.  The config lock is held from the mint to
+        the scrub of the legacy key, so an enrollment in another backend
+        or process lands whole before or whole after this migration.
 
         Returns:
             True if a valid config with ``api_key`` was loaded.
@@ -145,32 +148,34 @@ class BraveSearchChannelBackend(ToolMethodBackend):
         if muse_auth_enabled():
             from kiss.agents.third_party_agents.muse_auth.client import (
                 MuseBoundarySession,
+                bearer_surrogate,
                 mint_surrogate,
             )
 
-            handle = mint_surrogate("brave_search")
-            if handle is None:
-                # Vault-first: the legacy config key is only read when
-                # the vault has no enrollment yet (one-time migration).
-                from kiss.agents.third_party_agents.muse_auth.client import bearer_surrogate
-
-                cfg = _config.load()
-                surrogate = bearer_surrogate(
-                    "brave_search",
-                    (cfg or {}).get("api_key", ""),
-                    header="X-Subscription-Token",
-                )
-            else:
-                surrogate = handle.token
-            if not surrogate:
-                self._connection_info = "No Brave Search credential in the Muse vault or config."
-                return False
+            with config_file_lock(_config.path):
+                handle = mint_surrogate("brave_search")
+                if handle is None:
+                    # Vault-first: the legacy config key is only read when
+                    # the vault has no enrollment yet (one-time migration).
+                    cfg = _config.load()
+                    surrogate = bearer_surrogate(
+                        "brave_search",
+                        (cfg or {}).get("api_key", ""),
+                        header="X-Subscription-Token",
+                    )
+                else:
+                    surrogate = handle.token
+                if not surrogate:
+                    self._connection_info = (
+                        "No Brave Search credential in the Muse vault or config."
+                    )
+                    return False
+                # The credential lives in the vault now; scrub any plaintext
+                # copy left in the legacy config.
+                _config.scrub_secrets_locked(("api_key",))
             self._api_key = surrogate
             self._http = MuseBoundarySession("brave_search")
             self._muse = True
-            # The credential lives in the vault now; scrub any plaintext
-            # copy left in the legacy config.
-            _config.scrub_secrets(("api_key",))
             self._connection_info = "Brave Search API key configured (Muse-auth)."
             return True
         cfg = _config.load()
@@ -285,7 +290,7 @@ class BraveSearchChannelBackend(ToolMethodBackend):
             ]
             if faq:
                 out["faq"] = faq
-            return json.dumps(out)[:_MAX_OUTPUT_CHARS]
+            return dump_bounded(out, _MAX_OUTPUT_CHARS, None)
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -321,7 +326,7 @@ class BraveSearchChannelBackend(ToolMethodBackend):
                 }
                 for r in data.get("results", [])
             ]
-            return json.dumps({"ok": True, "results": results})[:_MAX_OUTPUT_CHARS]
+            return dump_bounded({"ok": True, "results": results}, _MAX_OUTPUT_CHARS, None)
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -352,7 +357,7 @@ class BraveSearchChannelBackend(ToolMethodBackend):
                 }
                 for r in data.get("results", [])
             ]
-            return json.dumps({"ok": True, "results": results})[:_MAX_OUTPUT_CHARS]
+            return dump_bounded({"ok": True, "results": results}, _MAX_OUTPUT_CHARS, None)
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -384,7 +389,7 @@ class BraveSearchChannelBackend(ToolMethodBackend):
                 }
                 for r in data.get("results", [])
             ]
-            return json.dumps({"ok": True, "results": results})[:_MAX_OUTPUT_CHARS]
+            return dump_bounded({"ok": True, "results": results}, _MAX_OUTPUT_CHARS, None)
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -467,19 +472,25 @@ class BraveSearchAgent(BaseChannelAgent):
             from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
 
             try:
-                _config.save({"api_key": api_key.strip()})
                 if muse_auth_enabled():
-                    # Re-enroll straight into the Muse vault: clear any
-                    # existing entry first so a rotated key replaces
-                    # the old one (connect() is vault-first and would
-                    # otherwise keep minting the stale credential).
-                    from kiss.agents.third_party_agents.muse_auth.client import (
-                        clear_credentials,
+                    # The key replaces the vault entry in one step and never
+                    # touches config.json: a backend that connects meanwhile
+                    # finds the old or the new credential, never neither,
+                    # and a store the vault refuses leaves the old one.
+                    enroll_credential(
+                        _config.path,
+                        None,
+                        "brave_search",
+                        {
+                            "kind": "header",
+                            "header": "X-Subscription-Token",
+                            "token": api_key.strip(),
+                        },
                     )
-
-                    clear_credentials("brave_search")
-                    agent._backend.connect()
+                    if not agent._backend.connect():
+                        return json.dumps({"ok": False, "error": agent._backend._connection_info})
                 else:
+                    _config.save({"api_key": api_key.strip()})
                     agent._backend._api_key = api_key.strip()
             except Exception as e:
                 return json.dumps({"ok": False, "error": f"could not save config: {e}"})
@@ -491,14 +502,8 @@ class BraveSearchAgent(BaseChannelAgent):
             Returns:
                 Status message.
             """
-            _config.clear()
             agent._backend._api_key = ""
-            from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
-
-            if muse_auth_enabled():
-                from kiss.agents.third_party_agents.muse_auth.client import clear_credentials
-
-                clear_credentials("brave_search")
+            clear_enrollment(_config.path, "brave_search")
             return "Brave Search configuration cleared."
 
         return [check_brave_search_auth, authenticate_brave_search, clear_brave_search_auth]

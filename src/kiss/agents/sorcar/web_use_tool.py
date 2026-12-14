@@ -39,17 +39,17 @@ import random
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-import urllib.request
 import weakref
 from collections import Counter, deque
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -70,6 +70,7 @@ from kiss.core.kiss_tmp import kiss_tmp_dir
 from kiss.core.processes import (
     IS_WINDOWS,
     SIGKILL,
+    child_environ,
     end_pinned_descendants,
     exited_unreaped,
     kill_process_tree,
@@ -815,6 +816,36 @@ def _kill_driver(
     _kill_driver_process(playwright, act)
 
 
+def _driver_spawned(starting: Any) -> bool:
+    """Whether the start that *starting* stands for has kept the driver it spawned."""
+    try:
+        return starting._impl_obj._connection._transport._proc is not None
+    except AttributeError:  # not yet, or another Playwright layout
+        return False
+
+
+def _kill_starting_driver(starting: Any, deadline_secs: float, act: Callable[..., Any]) -> None:
+    """Watchdog timer body of a start: kill the driver that has not answered, once there is one.
+
+    The start keeps the process it spawns only when the spawn has
+    returned, which a machine short of memory or processes holds back
+    past the deadline: a driver kept after it, and silent, would be
+    waited for with no watchdog left.  So the kill waits for the driver
+    for as long as the start goes on.
+
+    Args:
+        starting: Stands for the Playwright object the start has not
+            returned (:func:`_end_start`).
+        deadline_secs: The deadline that expired, for the log.
+        act: The watchdog's :meth:`_Watchdog.act`, which answers None
+            once the start has ended.
+    """
+    while (spawned := act(_driver_spawned, starting)) is False:
+        time.sleep(0.05)
+    if spawned:
+        _kill_driver(starting, deadline_secs, "Starting the Playwright driver", act)
+
+
 def _stop_playwright(playwright: Any) -> None:
     """Stop a sync *playwright*; kill and reap its Node driver when ``stop()`` cannot run.
 
@@ -861,6 +892,32 @@ def _end_driver(playwright: Any) -> None:
             return
         time.sleep(0.05)
     logger.warning("Killed Playwright driver (pid %d) did not exit", pid)
+
+
+def end_driver_and_browser(playwright: Any, browser: tuple[int, str | None] | None) -> None:
+    """Kill the Node driver behind *playwright* and see to it that the browser it launched is gone.
+
+    For a driver whose ``stop()`` is overdue (the daemon's Browser tab
+    service, ``kiss.server.browser_tab``, whose loop reaps the driver).
+    The browser exits when the pipe to its driver closes; one that
+    does not within two seconds answers nothing either and is killed
+    by its pid, after the identity check of
+    :func:`_terminate_pid_escalating`.  Blocks for six seconds at most.
+
+    Args:
+        playwright: The Playwright whose driver to kill.
+        browser: The pid of the browser's main process and its
+            ``process_identity`` when the pid was read, or ``None``
+            when they are not known: the browser is then left to exit
+            with its driver.
+    """
+    _kill_driver_process(playwright)
+    if browser is None:
+        return
+    pid, identity = browser
+    if _killable_live_pid(pid) and not _wait_pid_exit(pid, 2.0):
+        logger.warning("Chromium (pid %d) outlived its killed driver", pid)
+        _terminate_pid_escalating(pid, identity)
 
 
 def _keep_spawned_driver(transport: Any, loop: asyncio.AbstractEventLoop) -> None:
@@ -1138,6 +1195,19 @@ def _cdp_call(sync_obj: Any, coro: Any, timeout_secs: float = _CDP_CALL_TIMEOUT_
             coro.close()
 
 
+def _round_trip_secs(deadline: float) -> float:
+    """The seconds a CDP round trip may take when its caller must be done at *deadline*.
+
+    Args:
+        deadline: A ``time.monotonic()`` instant.
+
+    Returns:
+        :data:`_CDP_CALL_TIMEOUT_SECS`, or what is left until *deadline*
+        when that is less (0 once it has passed).
+    """
+    return max(0.0, min(_CDP_CALL_TIMEOUT_SECS, deadline - time.monotonic()))
+
+
 def _page_read(sync_obj: Any, coro: Any, timeout_ms: float) -> Any:
     """Run a page read's ``_impl`` coroutine under its driver-side *timeout_ms*, bounded here too.
 
@@ -1297,14 +1367,28 @@ def _devtools_endpoint(cdp_url: str) -> str:
     *cdp_url* is what ``attach_to_chrome`` was given: that address
     itself, or the HTTP address of the browser's debugging port, which
     names it under ``/json/version`` (asked directly: no proxy stands
-    between this machine and a debugging port).
+    between this machine and a debugging port).  The port has
+    :data:`_DEVTOOLS_TAB_TIMEOUT_SECS` for its whole answer, the first
+    64 KiB of which are read.
     """
     if cdp_url.startswith(("ws://", "wss://")):
         return cdp_url
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     version_url = cdp_url.rstrip("/") + "/json/version"
-    with opener.open(version_url, timeout=_DEVTOOLS_TAB_TIMEOUT_SECS) as reply:
-        return str(json.loads(reply.read())["webSocketDebuggerUrl"])
+    answer = web_stealth.read_url(version_url, _DEVTOOLS_TAB_TIMEOUT_SECS, 65536, direct=True)
+    return str(json.loads(answer)["webSocketDebuggerUrl"])
+
+
+def _cut_connection(sock: socket.socket, act: Callable[..., Any]) -> None:
+    """Watchdog timer body: shut *sock* down, which fails the read or the write blocked on it.
+
+    Args:
+        sock: The socket of a browser that takes too long over an answer
+            or does not read what it is sent.
+        act: The watchdog's :meth:`_Watchdog.act`: a connection whose
+            operation has ended is left alone.
+    """
+    with suppress(OSError):  # the connection dropped in this instant
+        act(sock.shutdown, socket.SHUT_RDWR)
 
 
 class _DevToolsLink:
@@ -1335,6 +1419,7 @@ class _DevToolsLink:
         self._lock = threading.Lock()
         self._answers: dict[int, Future[dict[str, Any]]] = {}
         self._last_id = 0
+        self._attach_id = 0  # the id of the command whose answer names the session
         self._session_id = ""
         self._closed = False
         self._over = ""  # why the session is over, once it is
@@ -1348,16 +1433,24 @@ class _DevToolsLink:
         except Exception as exc:  # noqa: BLE001 - whatever keeps the browser out of reach
             raise MirrorError(f"The browser at {cdp_url} cannot be reached: {exc}") from exc
         self._reader = threading.Thread(target=self._read, name="kiss-devtools-tab", daemon=True)
-        self._reader.start()
         try:
+            self._reader.start()
             tabs = self._ask("Target.getTargets", {})["targetInfos"]
             if all(tab["targetId"] != target_id for tab in tabs):
                 raise TabGoneError("The tab was closed.")
-            attached = self._ask("Target.attachToTarget", {"targetId": target_id, "flatten": True})
-        except MirrorError:
+            # The reader names the session from the answer, before it reads
+            # on: what the browser sends right behind it is the tab's already.
+            self._attach_id = self._last_id + 1
+            self._ask("Target.attachToTarget", {"targetId": target_id, "flatten": True})
+            if not self._session_id:
+                raise KeyError("sessionId")
+        except (KeyError, TypeError) as exc:
+            self.close()
+            wrong = f"The browser at {cdp_url} answers as no DevTools do: {exc!r}"
+            raise MirrorError(wrong) from exc
+        except BaseException:
             self.close()
             raise
-        self._session_id = attached["sessionId"]
 
     def send(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         """Run one DevTools command on the tab.
@@ -1379,27 +1472,39 @@ class _DevToolsLink:
         """End the session and the connection; *on_detached* is not told."""
         self._closed = True
         self._socket.close()
-        self._reader.join(_DEVTOOLS_TAB_TIMEOUT_SECS)
+        if self._reader.is_alive():  # not one that could not be started
+            self._reader.join(_DEVTOOLS_TAB_TIMEOUT_SECS)
 
     def _ask(self, method: str, params: dict[str, Any], session_id: str = "") -> dict[str, Any]:
-        """Send a command to the browser, or to its session *session_id*, and await the answer."""
+        """Send a command to the browser, or to its session *session_id*, and await the answer.
+
+        The command has :data:`_DEVTOOLS_TAB_TIMEOUT_SECS` in all.  A
+        browser that does not read it blocks the write, which no lock
+        of the link is held for: the watchdog then cuts the connection,
+        and the reader, which sees it drop, ends the session.
+        """
         answer: Future[dict[str, Any]] = Future()
         with self._lock:
             if self._over:
                 raise MirrorError(self._over)
             self._last_id += 1
-            self._answers[self._last_id] = answer
-            message = {"id": self._last_id, "method": method, "params": params}
-            if session_id:
-                message["sessionId"] = session_id
+            request_id = self._last_id
+            self._answers[request_id] = answer
+        message = {"id": request_id, "method": method, "params": params}
+        if session_id:
+            message["sessionId"] = session_id
+        deadline = time.monotonic() + _DEVTOOLS_TAB_TIMEOUT_SECS
+        unread = _Watchdog(_DEVTOOLS_TAB_TIMEOUT_SECS, _cut_connection, args=(self._socket.socket,))
+        try:
             # A connection that has just dropped takes nothing: the
             # reader, which sees it drop, then answers for the browser.
             with suppress(ConnectionClosed):
-                self._socket.send(json.dumps(message))
-        try:
-            reply = answer.result(_DEVTOOLS_TAB_TIMEOUT_SECS)
+                _under_timer(unread, partial(self._socket.send, json.dumps(message)))
+            reply = answer.result(max(0.0, deadline - time.monotonic()))
         except TimeoutError:
             raise MirrorError(f"The browser did not answer {method}.") from None
+        finally:
+            self._answers.pop(request_id, None)
         if "error" in reply:
             raise MirrorError(str(reply["error"]["message"]))
         result: dict[str, Any] = reply.get("result", {})
@@ -1418,7 +1523,14 @@ class _DevToolsLink:
                 for text in self._socket:
                     message = json.loads(text)
                     if "id" in message:
-                        self._answers.pop(message["id"]).set_result(message)
+                        if message["id"] == self._attach_id:
+                            # Anything but a name leaves the attach without a session.
+                            result = message.get("result")
+                            named = result.get("sessionId") if isinstance(result, dict) else None
+                            self._session_id = named if isinstance(named, str) else ""
+                        answer = self._answers.pop(message["id"], None)
+                        if answer is not None:  # else its caller gave up on it
+                            answer.set_result(message)
                     elif message.get("sessionId") == self._session_id:
                         self._on_event(message["method"], message.get("params", {}))
                     elif (
@@ -1559,7 +1671,11 @@ def _install_chromium(
         subprocess.TimeoutExpired: When it outlives *timeout*.
     """
     if command is None:
-        command = [sys.executable, "-m", web_stealth.playwright_package(), "install", "chromium"]
+        # -P: not the ``playwright`` of the working directory, which a user the
+        # owner shares the folder with may have put there.
+        command = [
+            sys.executable, "-P", "-m", web_stealth.playwright_package(), "install", "chromium",
+        ]
     installer: subprocess.Popen[Any] = object.__new__(subprocess.Popen)
     try:
         start_process_group(
@@ -1711,7 +1827,8 @@ def _inner_reference(nodes: list[tuple[str, ...]], position: int) -> str:
     """
     indent = len(nodes[position][0])
     passed_over: int | None = None  # indentation of the node whose descendants do not count
-    for spaces, _quote, role, _name, attrs, _colon in nodes[position + 1 :]:
+    for index in range(position + 1, len(nodes)):
+        spaces, _quote, role, _name, attrs, _colon = nodes[index]
         if len(spaces) <= indent:
             break
         if passed_over is not None and len(spaces) > passed_over:
@@ -1931,6 +2048,8 @@ class WebUseTool:
         self._elements: list[str] = []
         # Pages whose renderer-crash handler is armed (:meth:`_adopt_page`).
         self._crash_wired: weakref.WeakSet[Any] = weakref.WeakSet()
+        # The pages whose renderer crashed: none is made the tool's page (again).
+        self._crashed: weakref.WeakSet[Any] = weakref.WeakSet()
         self._browser_pid: int | None = None
         self._browser_identity: str | None = None
         # Chromium's ``--headless`` switch for the current launch: False
@@ -2052,28 +2171,52 @@ class WebUseTool:
         still be identifiable to be closed (:meth:`_discard_dead_driver`).
         A tab of a Chrome the tool is attached to is shown in a Browser
         tab (:meth:`_mirror_page`).  Adopting the current page again
-        changes nothing.
+        changes nothing.  The crash handler is armed before the browser
+        is asked anything, and the page becomes the tool's in one step
+        at the end (:meth:`_make_current`): a Stop landing on the way
+        leaves the page before as it was, and adopting this one again
+        does what is still missing.
+
+        Raises:
+            RuntimeError: The renderer of *page* has crashed, on the way
+                or as a background tab before: the tool stays on the
+                page it was on, with everything it knows about it.
         """
         if page is self._page:
             return
-        self._page = page
-        self._elements = []
-        self._mouse_xy = None
-        self._live_tab = None
-        self._live_target = None
-        # A page re-adopted after a tab switch already carries the handler;
-        # registering it again would stack one listener per adoption.
-        if page not in self._crash_wired:
-            self._crash_wired.add(page)
-            page.on("crash", self._on_page_crash)
+        call_without_injection(self._watch_for_crash, page)
+        live_target = None
         if self._live:
             try:
-                self._live_target = self._target_id(page)
+                live_target = self._target_id(page)
             except Exception:  # noqa: BLE001 - the page closed under us
                 logger.debug("Exception caught", exc_info=True)
         self._observe_page(page)
         if self._attached_url is not None:
             self._mirror_page(page, self._attached_url)
+        call_without_injection(self._make_current, page, live_target)
+
+    def _watch_for_crash(self, page: Any) -> None:
+        """Arm the renderer-crash handler of *page*: in memory, so no Stop lands inside."""
+        # A page re-adopted after a tab switch already carries the handler;
+        # registering it again would stack one listener per adoption.
+        if page not in self._crash_wired:
+            page.on("crash", self._on_page_crash)
+            self._crash_wired.add(page)
+
+    def _make_current(self, page: Any, live_target: str | None) -> None:
+        """Point the tool at *page*: in memory, so no Stop lands inside.
+
+        Raises:
+            RuntimeError: The renderer of *page* crashed; nothing is changed.
+        """
+        if page in self._crashed:
+            raise RuntimeError("The tab crashed.")
+        self._page = page
+        self._elements = []
+        self._mouse_xy = None
+        self._live_tab = None
+        self._live_target = live_target
 
     def _mirror_page(self, page: Any, cdp_url: str) -> None:
         """Show *page*, a tab of the Chrome attached at *cdp_url*, as a Browser tab.
@@ -2136,13 +2279,17 @@ class WebUseTool:
         """
         record = self._record(page)
         if not record.observed:
-            record.observed = True
-            page.on("request", partial(self._on_request, record))
-            page.on("response", partial(self._on_response, record))
-            page.on("requestfinished", partial(self._on_request_finished, record))
-            page.on("requestfailed", partial(self._on_request_failed, record))
+            call_without_injection(self._listen_to_network, page, record)
         if self._live:
             self._capture_console(page)
+
+    def _listen_to_network(self, page: Any, record: _PageRecord) -> None:
+        """Put the four network listeners on *page*: all of them, whenever a Stop lands."""
+        page.on("request", partial(self._on_request, record))
+        page.on("response", partial(self._on_response, record))
+        page.on("requestfinished", partial(self._on_request_finished, record))
+        page.on("requestfailed", partial(self._on_request_failed, record))
+        record.observed = True
 
     def _record(self, page: Any) -> _PageRecord:
         """Return what the tool keeps for *page*, creating it on first use.
@@ -2156,7 +2303,7 @@ class WebUseTool:
             record = self._page_records[page] = _PageRecord()
         return record
 
-    def _page_session(self, page: Any) -> Any:
+    def _page_session(self, page: Any, timeout_secs: float = _CDP_CALL_TIMEOUT_SECS) -> Any:
         """Return *page*'s CDP session, attaching it on first use.
 
         One bare session per page serves every raw CDP need: the target
@@ -2171,14 +2318,17 @@ class WebUseTool:
         :func:`_cdp_call`; a failed attach stores nothing and the next
         caller tries again.
 
+        Args:
+            page: The page whose session is wanted.
+            timeout_secs: How long an attach may take.
+
         Raises:
-            TimeoutError: The browser did not answer within
-                :data:`_CDP_CALL_TIMEOUT_SECS`.
+            TimeoutError: The browser did not answer within *timeout_secs*.
         """
         record = self._record(page)
         if record.session is None:
             context = page.context
-            session = _cdp_call(context, context._impl_obj.new_cdp_session(page))
+            session = _cdp_call(context, context._impl_obj.new_cdp_session(page), timeout_secs)
             session.on("Runtime.consoleAPICalled", partial(self._on_console_api, record))
             session.on("Runtime.exceptionThrown", partial(self._on_exception_thrown, record))
             record.session = session
@@ -2317,13 +2467,17 @@ class WebUseTool:
 
         Crash handlers stay armed on every page ever adopted (they are
         never removed), so this also fires when a BACKGROUND tab
-        crashes; only a crash of the CURRENT page may clear the active
-        page state — guard by identity, otherwise a background-tab
-        crash would trigger a full teardown + relaunch of a healthy
-        session.
+        crashes, or one that is being adopted; only a crash of the
+        CURRENT page may clear the active page state — guard by
+        identity, otherwise a background-tab crash would trigger a full
+        teardown + relaunch of a healthy session.  The page is
+        remembered as crashed: it is never made the tool's page
+        (:meth:`_make_current`).
         """
-        if _page is not None and _page is not self._page:
-            return
+        if _page is not None:
+            self._crashed.add(_page)
+            if _page is not self._page:
+                return
         self._page = None
         self._elements = []
 
@@ -2511,7 +2665,7 @@ class WebUseTool:
             and bool(self._browser.is_connected())
         )
 
-    def _target_id(self, page: Any) -> str:
+    def _target_id(self, page: Any, deadline: float = float("inf")) -> str:
         """Chromium's target id of *page* (what the daemon's service knows it by).
 
         Read over the page's CDP session (:meth:`_page_session`), which
@@ -2520,11 +2674,18 @@ class WebUseTool:
         timeout of its own, and the driver never fails it when the
         browser stops answering or exits under it.
 
+        Args:
+            page: The page to name.
+            deadline: The ``time.monotonic()`` instant a caller with a
+                budget of its own must be done by: neither the attach
+                nor the read goes on past it (:func:`_round_trip_secs`).
+
         Raises:
             TimeoutError: The browser did not answer within
-                :data:`_CDP_CALL_TIMEOUT_SECS`.
+                :data:`_CDP_CALL_TIMEOUT_SECS`, or by *deadline*.
         """
-        info = _cdp_call(page, self._page_session(page).send("Target.getTargetInfo"))
+        session = self._page_session(page, _round_trip_secs(deadline))
+        info = _cdp_call(page, session.send("Target.getTargetInfo"), _round_trip_secs(deadline))
         return str(info["targetInfo"]["targetId"])
 
     def _find_live_page(self, target_id: str) -> Any:
@@ -2532,21 +2693,32 @@ class WebUseTool:
 
         The page was created by the daemon's client, so this client learns
         about it through a ``page`` event; the scan repeats until it
-        arrives.  Pages that close mid-scan are skipped.
+        arrives.  Pages that close mid-scan are skipped.  A browser
+        that answers for none of its pages is waited for once, not once
+        for each page: the deadline is looked at before every page, and
+        no page is asked, nor the next one waited for, past it.  The
+        crash handler of a page is armed before the browser is asked
+        about it: the browser still names a page whose renderer crashed
+        on the way, and adopting that one fails (:meth:`_make_current`).
         """
         deadline = time.monotonic() + _LIVE_PAGE_TIMEOUT
         while True:
             for page in list(self._context.pages):
+                if time.monotonic() > deadline:
+                    break
+                call_without_injection(self._watch_for_crash, page)
                 try:
-                    found = self._target_id(page) == target_id
+                    found = self._target_id(page, deadline) == target_id
                 except Exception:  # noqa: BLE001 - the page closed under us
                     continue
                 if found:
                     return page
-            if time.monotonic() > deadline:
+            left_ms = 1000 * (deadline - time.monotonic())
+            if left_ms <= 0:
                 raise RuntimeError("The Browser tab's page did not show up in this client.")
             try:
-                self._context.wait_for_event("page", timeout=200)
+                # Never 0, which waits without limit.
+                self._context.wait_for_event("page", timeout=max(1.0, min(200.0, left_ms)))
             except Exception:  # noqa: BLE001 - timed out: rescan
                 logger.debug("Exception caught", exc_info=True)
 
@@ -2649,24 +2821,26 @@ class WebUseTool:
             # died is discarded whole like in the launched case: a death
             # while idle is first noticed by the disconnect itself, which
             # fails (a second call into it would never return), so the
-            # check is repeated after it.
-            browser, self._browser = self._browser, None
-            self._attached_url = None
+            # check is repeated after it.  The browser stays marked as
+            # the user's until its page and context are dropped: a Stop
+            # landing in the disconnect leaves the tool attached, never
+            # on the user's context as if the tool had launched it.
+            browser = self._browser
+            why = ""
             if browser is not None and not _driver_is_dead(self._playwright):
                 try:
                     _cdp_call(browser, browser._impl_obj.close())
                 except TimeoutError:
-                    self._discard_dead_driver(
-                        close_live_tab=False,
-                        why="did not answer the disconnect from the attached Chrome",
-                    )
-                    return
+                    why = "did not answer the disconnect from the attached Chrome"
                 except Exception:  # noqa: BLE001 - the browser may already be gone
                     logger.debug("Could not disconnect from the attached Chrome", exc_info=True)
-            if _driver_is_dead(self._playwright):
+            if why:
+                self._discard_dead_driver(close_live_tab=False, why=why)
+            elif _driver_is_dead(self._playwright):
                 self._discard_dead_driver(close_live_tab=False)
-                return
-            self._on_browser_lost()
+            else:
+                self._on_browser_lost()
+            self._attached_url = None
             return
         if self._handoff:
             # No agent can take the tab again, so nobody would close it
@@ -2887,7 +3061,9 @@ class WebUseTool:
             return
         if self._page is not None and self._context is not None:
             try:
-                pages = [p for p in self._context.pages if not p.is_closed()]
+                pages = [
+                    p for p in self._context.pages if not p.is_closed() and p not in self._crashed
+                ]
             except Exception:  # pragma: no cover — context already dead
                 logger.debug("Exception caught", exc_info=True)
                 pages = []
@@ -2977,7 +3153,7 @@ class WebUseTool:
                 # folder is too deep in the store for Chromium's sockets.
                 kwargs["env"] = {**self._helper_env(), **env}
             elif env:
-                kwargs["env"] = {**os.environ, **env}
+                kwargs["env"] = {**child_environ(), **env}
             # Real headless mode reports ``HeadlessChrome``; the headed
             # string of this build, once known, is set with Chrome's own
             # switch (``_launch_browser`` learns it on the first launch).
@@ -3037,7 +3213,7 @@ class WebUseTool:
             except OSError:  # pragma: no cover — race with another launch
                 logger.debug("Exception caught", exc_info=True)
 
-    def _resolve_user_data_dir(self) -> str | None:
+    def _resolve_user_data_dir(self, held: ExitStack) -> str | None:
         """Return a profile directory not locked by another Chromium process.
 
         If ``self.user_data_dir`` is ``None``, returns ``None`` (non-persistent).
@@ -3051,6 +3227,19 @@ class WebUseTool:
         touched.  An ephemeral profile is private to this process and
         is used as is.
 
+        A numbered variant can be the profile of another tool as well
+        (one given ``<dir>_1`` itself, or the directory that a link named
+        ``<dir>_1`` leads to), whose launches hold the lock named for it
+        (:meth:`_profile_lock`), not this tool's.  A variant is therefore
+        looked at, deleted and chosen under that lock only, taken
+        without waiting: one whose lock is held is the profile of a
+        launch under way and is passed over, and so is one whose lock
+        cannot be made.
+
+        Args:
+            held: Receives the lock of a variant that is chosen, to be
+                kept until the browser has the profile open.
+
         Returns:
             An available profile directory path, or ``None`` to fall back to
             a non-persistent (temporary) context.
@@ -3062,11 +3251,22 @@ class WebUseTool:
         chosen = None if _profile_lock_state(self.user_data_dir)[1] else self.user_data_dir
         for i in range(1, 100):
             candidate = f"{self.user_data_dir}_{i}"
-            pid, in_use = _profile_lock_state(candidate)
-            if pid is not None and not in_use:
-                _rmtree_logged(candidate)
-            if chosen is None and not in_use:
-                chosen = candidate
+            if chosen is not None and not os.path.lexists(candidate):
+                continue  # nothing to delete: no lock file for a variant that is not there
+            lock = exclusive_file_lock(Path(f"{os.path.realpath(candidate)}.lock"), blocking=False)
+            with ExitStack() as mine:
+                try:
+                    if not mine.enter_context(lock):
+                        continue
+                except OSError:  # it leads where no lock file can be made
+                    logger.debug("Cannot lock the profile variant %s", candidate, exc_info=True)
+                    continue
+                pid, in_use = _profile_lock_state(candidate)
+                if pid is not None and not in_use:
+                    _rmtree_logged(candidate)
+                if chosen is None and not in_use:
+                    chosen = candidate
+                    held.enter_context(mine.pop_all())
         return chosen
 
     @contextmanager
@@ -3085,7 +3285,9 @@ class WebUseTool:
         file description.
 
         One lock file sits beside the base profile and therefore covers
-        every escalation variant derived from it.  It is named for the
+        every escalation variant derived from it (a variant that is the
+        profile of another tool too has that tool's lock as well,
+        :meth:`_resolve_user_data_dir`).  It is named for the
         directory the profile path resolves to: named for the path as
         given, a profile and a symlink to it were guarded by two locks,
         and a launch through the link opened the profile another launch
@@ -3133,8 +3335,8 @@ class WebUseTool:
             # its temp folder, :meth:`_start_playwright`).
             self._ephemeral_dir = tempfile.mkdtemp(prefix="kiss_web_profile_", dir=self._tmp_dir)
             self.user_data_dir = self._ephemeral_dir
-        with self._profile_lock():
-            effective_dir = self._resolve_user_data_dir()
+        with self._profile_lock(), ExitStack() as held:
+            effective_dir = self._resolve_user_data_dir(held)
             if effective_dir:
                 Path(effective_dir).mkdir(parents=True, exist_ok=True)
                 self._clean_singleton_locks(effective_dir)
@@ -3492,8 +3694,8 @@ class WebUseTool:
 
         ``start()`` returns once the driver it spawned has answered the
         handshake.  One that has not within :data:`_DRIVER_START_SECS` is
-        killed (:func:`_kill_driver`), which fails the start instead of
-        waiting for good.  A Stop injected meanwhile is raised once the
+        killed (:func:`_kill_starting_driver`), which fails the start
+        instead of waiting for good.  A Stop injected meanwhile is raised once the
         start has ended
         (:func:`~kiss.core.tool_interrupt.call_without_injection`).
         Raised inside the start, which runs asyncio's and Playwright's
@@ -3525,9 +3727,7 @@ class WebUseTool:
         # process hangs off the manager, where ``_kill_driver`` finds it.
         starting = SimpleNamespace(_impl_obj=manager, stop=manager.__exit__)
         timer = _Watchdog(
-            _DRIVER_START_SECS,
-            _kill_driver,
-            args=(starting, _DRIVER_START_SECS, "Starting the Playwright driver"),
+            _DRIVER_START_SECS, _kill_starting_driver, args=(starting, _DRIVER_START_SECS)
         )
         start = partial(call_without_injection, manager.start)
         if self._tmp_dir is not None:
@@ -3701,11 +3901,15 @@ class WebUseTool:
         actionability checks (visible, stable, enabled, receives events)
         still apply; when the chosen point is not hittable within 5 s
         (e.g. the gap between two lines of a wrapped link) the plain
-        centre click is used, exactly as before.  Only a ``trial`` click
-        (the checks without the press) is bounded that way: a click's
-        own timeout also covers the navigation it starts, and a slow
-        form submission must not be submitted again at the centre.  The
-        real click is issued once.  An element without a rendered box is
+        centre click is used, exactly as before.  Only a hover onto the
+        point is bounded that way: a click's own timeout also covers the
+        navigation it starts, and a slow form submission must not be
+        submitted again at the centre.  A hover, not a ``trial`` click:
+        the driver carries a trial's press out for real and keeps it
+        from the page with a listener, which a trial ended by its
+        timeout in the middle of the press withdrew ahead of the rest of
+        it, a click the page took and this method then issued again.
+        The click is issued once.  An element without a rendered box is
         clicked the plain way straight away.  Every one of these requests,
         the click and the hover themselves included, ends on this side
         when the driver stalls (:meth:`_driver_call`).
@@ -3730,16 +3934,11 @@ class WebUseTool:
             position = None
         if position is not None:
             try:
-                if hover_only:
-                    self._driver_call(
-                        partial(locator.hover, position=position, timeout=5000), 5000, "Hover"
-                    )
-                    return
                 self._driver_call(
-                    partial(locator.click, position=position, trial=True, timeout=5000),
-                    5000,
-                    "Click",
+                    partial(locator.hover, position=position, timeout=5000), 5000, "Hover"
                 )
+                if hover_only:
+                    return
             except api.TimeoutError:
                 logger.debug("point not hittable; falling back to centre click", exc_info=True)
                 position = None
@@ -5300,8 +5499,12 @@ class WebUseTool:
         kept: dict[str, Any] = {}
         if cdp_url == self._attached_url:
             kept, self._mirrored = self._mirrored, kept
-        self._close_browser_only()
-        self._mirrored = kept
+        try:
+            self._close_browser_only()
+        finally:
+            # Also when a Stop ends the detach: the Browser tabs stay the
+            # tool's to close.
+            self._mirrored.update(kept)
         try:
             playwright = self._ensure_playwright()
             browser = self._driver_call(
@@ -5330,13 +5533,15 @@ class WebUseTool:
                 logger.debug("Exception caught", exc_info=True)
             self._unmirror_tabs()
             return f"Error attaching to Chrome at {cdp_url}: {e}"
+        # Marked as the user's before the tool holds anything of it: no
+        # Stop leaves its context to be closed as that of a launched browser.
+        self._attached_url = cdp_url
         browser.on("disconnected", self._on_browser_lost)
         self._browser = browser
         # The newest regular tab wins; its own context becomes this
         # tool's context (tab listing, popup detection) so a browser
         # with several contexts still behaves.
         self._context = pages[-1].context
-        self._attached_url = cdp_url
         # The user's Chrome took over: a session stranded by a failed
         # show_browser(), or kept for the end of a hand-off, is not
         # brought back after it.
@@ -5471,29 +5676,48 @@ class WebUseTool:
                 self._resume_stranded_session()
             session = self._capture_session() if alive else self._stranded_session
             self._stranded_session = None
-        self._close_browser_only()
-        self._live = visible and self._live_browser is not None
-        self._handoff = None
-        self._headless = not visible or self._live
-        err = self._try_ensure_browser(f"making the browser {state}")
+        try:
+            self._close_browser_only()
+            self._live = visible and self._live_browser is not None
+            self._handoff = None
+            self._headless = not visible or self._live
+            err = self._try_ensure_browser(f"making the browser {state}")
+            if err is None and not handoff:
+                self._restore_session(session)
+                if session is not None and session.url:
+                    return self._open_url(session.url)
+        except BaseException:
+            # A Stop before the other browser has the session and its
+            # page, whose only copy is this call's from the close of the
+            # first on: it waits as that of a failed switch does.  With
+            # none to keep, the next call opens what this one was asked for.
+            if session is not None:
+                self._strand(session, handoff)
+            raise
         if err is not None:
-            if self._live:
-                self._detach_live(close_tab=True)
+            self._strand(session, handoff)
             # Browsing goes on headless: a window that cannot open (no X
-            # server) would fail every later tool call the same way.  The
-            # browser the session was captured from is closed: the session
-            # waits for the headless one the next tool call launches.
-            self._live, self._headless = False, True
-            if not handoff:
-                self._stranded_session = session
+            # server) would fail every later tool call the same way.
+            self._headless = True
             return err
-        if not handoff:
-            self._restore_session(session)
-        if session is not None and session.url:
-            return self._open_url(session.url)
         if self._live:
             return "Browser is now visible in the Browser tab."
         return f"Browser is now {state}."
+
+    def _strand(self, session: _Session | None, handoff: Any) -> None:
+        """Keep *session* for the tool's own browser after a switch that did not get there.
+
+        The browser the session was captured from is closed: the session
+        waits for the one the next tool call launches, or finds launched
+        (:meth:`_resume_stranded_session`).  A Browser tab the switch was
+        to move into is left, for headless browsing.  What a hand-off's
+        tab held (*handoff*) is part of no carry and is not kept.
+        """
+        if self._live:
+            self._detach_live(close_tab=True)
+            self._live, self._headless = False, True
+        if not handoff:
+            self._stranded_session = session
 
     def _resume_stranded_session(self) -> None:
         """Move the session of a failed ``show_browser()`` into the browser just launched.
@@ -5502,9 +5726,11 @@ class WebUseTool:
         the other one failed to open; without this the headless browser
         that takes over starts on a blank page, logged out.  A page that
         cannot be reopened is logged: the tool call that launched the
-        browser goes on with the cookies restored.
+        browser goes on with the cookies restored.  A Stop on the way
+        leaves the session kept, and the next call brings it back, again
+        in full.
         """
-        session, self._stranded_session = self._stranded_session, None
+        session = self._stranded_session
         if session is None:
             return
         self._restore_session(session)
@@ -5513,6 +5739,7 @@ class WebUseTool:
                 self._goto(session.url)
             except Exception:  # noqa: BLE001 - unreachable right now
                 logger.debug("Could not reopen the page of a failed switch", exc_info=True)
+        self._stranded_session = None
 
     def _resume_parked_session(self) -> None:
         """Bring this tool's own session back into its browser, launched again after a hand-off.

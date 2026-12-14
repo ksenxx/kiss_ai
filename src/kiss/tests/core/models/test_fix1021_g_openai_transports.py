@@ -74,9 +74,19 @@ def _echo(text: str, count: float = 1) -> str:
 
 
 def _function_call_responder(request: Request) -> Reply:
-    """Answer every /responses request with one function call."""
+    """Answer every /responses request with one function call.
+
+    Its ids are new after each answered call (``call-2`` follows
+    ``call-1``): a ``call_id`` names one call of a conversation, and a
+    reply that repeats an answered one is refused.
+    """
     assert request.path.endswith("/responses"), request.path
-    return Reply(json_body=_FUNCTION_CALL_BODY)
+    answered = sum(
+        isinstance(item, dict) and item.get("type") == "function_call_output"
+        for item in request.body["input"]
+    )
+    body = json.dumps(_FUNCTION_CALL_BODY).replace('-1"', f'-{answered + 1}"')
+    return Reply(json_body=json.loads(body))
 
 
 class TestEmbeddingsRequestIsBounded:

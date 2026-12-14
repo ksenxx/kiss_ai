@@ -157,7 +157,10 @@ class StreamAbortWatchdog:
         a transport that wedges during teardown delays the caller instead
         of stalling it forever.
         """
-        locked_call(self._lock, self._done.set)
+        # ``Event.set`` takes the event's lock in Python: a Stop raised
+        # there leaves it held, and the watchdog's wait blocks on it for
+        # good.  It is raised once the event is set instead.
+        locked_call(self._lock, call_without_injection, self._done.set)
         try:
             self._thread.join(timeout=self._STOP_JOIN_SECONDS)
         except RuntimeError:
@@ -388,11 +391,12 @@ class RequestAbortWatchdog:
     read timeout holds the calling thread for good.  Used as a context
     manager around the SDK call, this shuts the client's pool sockets
     down (:func:`shutdown_pool_sockets`, which wakes the parked read and
-    fails the request at once) when the calling thread's stop event is
-    set or *deadline* seconds have passed, and again at every poll until
-    the block is left: a request whose connection is still being set up
-    has no socket in the pool yet, and is cut the moment it has one (at
-    the abort itself, in a pool with an :class:`AbortableNetworkBackend`).
+    fails the request at once) when the calling thread's stop event or
+    the caller's *cancel* event is set or *deadline* seconds have
+    passed, and again at every poll until the block is left: a request
+    whose connection is still being set up has no socket in the pool
+    yet, and is cut the moment it has one (at the abort itself, in a
+    pool with an :class:`AbortableNetworkBackend`).
     The idle connections that go down with the request's are discarded
     by httpx's pool as expired, so the client stays usable.  Nothing
     else may be sending through the client meanwhile: the abort reaches
@@ -419,7 +423,11 @@ class RequestAbortWatchdog:
     _last_armed = threading.local()
 
     def __init__(
-        self, http_client: Any, deadline: float, name: str = "model-request-abort-watchdog"
+        self,
+        http_client: Any,
+        deadline: float,
+        name: str = "model-request-abort-watchdog",
+        cancel: threading.Event | None = None,
     ) -> None:
         """Prepare to watch a request on *http_client*; entering the block starts the thread.
 
@@ -429,10 +437,14 @@ class RequestAbortWatchdog:
                 request is aborted whatever arrives.
             name: Thread name, so a stuck watchdog is identifiable in a
                 stack dump.
+            cancel: An event of the caller's that aborts the request as
+                the thread's stop event does: what the request was made
+                for was given up, the task itself goes on.
         """
         self._http_client = http_client
         self._deadline = time.monotonic() + deadline
         self._stop_event = stop_signal.get_thread_stop_event()
+        self._cancel = cancel
         self._owner = threading.current_thread()
         self._lock = threading.RLock()
         self._done = threading.Event()
@@ -464,14 +476,17 @@ class RequestAbortWatchdog:
         """End the watch; after an abort, let the pool connect again.  Called under the lock.
 
         ``_done`` is set last, so a disarm that a Stop cut short is not
-        taken for a finished one and is done again.
+        taken for a finished one and is done again.  A Stop injected
+        while it is set is raised once it is: raised inside
+        ``Event.set``, it leaves the event's lock held, and this
+        watchdog's wait and the next disarm block on it for good.
         """
         if self._aborted:
             for pool in _client_pools(self._http_client):
                 backend = getattr(pool, "_network_backend", None)
                 if isinstance(backend, AbortableNetworkBackend):
                     backend.rearm()
-        self._done.set()
+        call_without_injection(self._done.set)
 
     def _watch(self) -> None:
         """Poll until disarmed; abort at every poll once the stop or the deadline is due."""
@@ -482,7 +497,10 @@ class RequestAbortWatchdog:
                 if not self._owner.is_alive():
                     self._disarm()
                     return
-                stopped = self._stop_event is not None and self._stop_event.is_set()
+                stopped = any(
+                    event is not None and event.is_set()
+                    for event in (self._stop_event, self._cancel)
+                )
                 if stopped or time.monotonic() >= self._deadline:
                     self._aborted = True
                     shutdown_pool_sockets(self._http_client)
@@ -1066,6 +1084,13 @@ def stop_aware_events(
         # which nobody else does once this generator has ended.
         try:
             watchdog.stop()
+        except BaseException:
+            # Nor the disarm itself, when it landed on its entry: the
+            # watchdog would stay armed over a connection that is back
+            # in the pool, and poll for good on a stream that never got
+            # a response.  Disarmed again (idempotent), the Stop goes on.
+            watchdog.stop()
+            raise
         finally:
             _close_stream(stream)
     # Classify after disarming: stop() waits out an abort already

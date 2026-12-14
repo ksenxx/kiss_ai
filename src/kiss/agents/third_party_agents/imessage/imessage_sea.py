@@ -71,12 +71,14 @@ class ImessageSea(ChannelSea):
         return tools + IMessageAgent()._get_tools()
 
 
-def _run_osascript(script: str) -> tuple[str, str]:
-    """Run an AppleScript and return (stdout, stderr).
+def _run_osascript(script: str) -> str:
+    """Run an AppleScript and return what it printed.
 
     Raises:
         kiss.core.guest.Refused: For a guest of the machine: the script
             would drive the Messages app of the OS account.
+        RuntimeError: When ``osascript`` exits with a nonzero status,
+            with what it wrote to stderr (else the status).
     """
     if guest.active():
         raise guest.Refused(chat_db.GUEST_REFUSAL)
@@ -87,7 +89,11 @@ def _run_osascript(script: str) -> tuple[str, str]:
         encoding="utf-8",
         timeout=30,
     )
-    return result.stdout.strip(), result.stderr.strip()
+    if result.returncode:
+        raise RuntimeError(
+            result.stderr.strip() or f"osascript exited with status {result.returncode}"
+        )
+    return result.stdout.strip()
 
 
 def _escape_applescript(value: str) -> str:
@@ -158,39 +164,11 @@ class IMessageChannelBackend(ToolMethodBackend):
 
     def __init__(self) -> None:
         self._enabled: bool = False
-        self._connection_info: str = ""
         self._chat_db = chat_db.CHAT_DB
 
     def get_tool_methods(self) -> list:
         """Return the backend's tools; a guest's only answer that iMessage is the owner's."""
         return tools_for_current_user(super().get_tool_methods(), chat_db.GUEST_REFUSAL)
-
-    def connect(self) -> bool:
-        """Check macOS and Messages.app availability; a guest is never connected."""
-        if guest.active():
-            self._connection_info = chat_db.GUEST_REFUSAL
-            return False
-        if sys.platform != "darwin":  # pragma: no branch
-            self._connection_info = "iMessage requires macOS."
-            return False
-        try:
-            _run_osascript('tell application "Messages" to get name')
-            self._enabled = True
-            self._connection_info = "iMessage available via Messages.app"
-            return True
-        except Exception as e:
-            self._connection_info = f"iMessage unavailable: {e}"
-            return False
-
-    def poll_messages(
-        self, channel_id: str, oldest: str, limit: int = 10
-    ) -> tuple[list[dict[str, Any]], str]:
-        """Poll iMessage via AppleScript (basic implementation)."""
-        return [], oldest
-
-    def send_message(self, channel_id: str, text: str, thread_ts: str = "") -> None:
-        """Send an iMessage."""
-        _run_osascript(_build_send_message_script(channel_id, text))
 
     def send_imessage(self, recipient: str, text: str, service: str = "iMessage") -> str:
         """Send an iMessage or SMS to a recipient.
@@ -206,10 +184,7 @@ class IMessageChannelBackend(ToolMethodBackend):
         if sys.platform != "darwin":  # pragma: no branch
             return _PLATFORM_ERROR
         try:
-            script = _build_send_message_script(recipient, text, service)
-            _, stderr = _run_osascript(script)
-            if stderr:  # pragma: no branch
-                return json.dumps({"ok": False, "error": stderr})
+            _run_osascript(_build_send_message_script(recipient, text, service))
             return json.dumps({"ok": True})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
@@ -228,10 +203,7 @@ class IMessageChannelBackend(ToolMethodBackend):
         if sys.platform != "darwin":  # pragma: no branch
             return _PLATFORM_ERROR
         try:
-            script = _build_send_attachment_script(recipient, file_path, service)
-            _, stderr = _run_osascript(script)
-            if stderr:  # pragma: no branch
-                return json.dumps({"ok": False, "error": stderr})
+            _run_osascript(_build_send_attachment_script(recipient, file_path, service))
             return json.dumps({"ok": True})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
@@ -285,6 +257,11 @@ class IMessageChannelBackend(ToolMethodBackend):
 class IMessageAgent(BaseChannelAgent):
     """Channel agent with iMessage tools (macOS only)."""
 
+    one_account = (
+        "iMessage works with the Messages of this Mac's user, so it has one account "
+        "on this machine."
+    )
+
     def __init__(self) -> None:
         super().__init__("iMessage Agent")
         self._backend = IMessageChannelBackend()
@@ -314,8 +291,8 @@ class IMessageAgent(BaseChannelAgent):
                     "Requires macOS with Messages.app."
                 )
             try:
-                stdout, _ = _run_osascript('tell application "Messages" to get name')
-                return json.dumps({"ok": True, "app": stdout})
+                app = _run_osascript('tell application "Messages" to get name')
+                return json.dumps({"ok": True, "app": app})
             except Exception as e:
                 return json.dumps({"ok": False, "error": str(e)})
 
@@ -328,10 +305,10 @@ class IMessageAgent(BaseChannelAgent):
             if sys.platform != "darwin":  # pragma: no branch
                 return _PLATFORM_ERROR
             try:
-                stdout, _ = _run_osascript('tell application "Messages" to get name')
+                app = _run_osascript('tell application "Messages" to get name')
                 _config.save({"enabled": "true"})
                 agent._backend._enabled = True
-                return json.dumps({"ok": True, "message": f"iMessage enabled via {stdout}."})
+                return json.dumps({"ok": True, "message": f"iMessage enabled via {app}."})
             except Exception as e:
                 return json.dumps({"ok": False, "error": str(e)})
 

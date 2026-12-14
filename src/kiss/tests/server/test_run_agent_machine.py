@@ -57,6 +57,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
+from kiss.agents.sorcar import machine_channel
 from kiss.agents.sorcar import machines as mach
 from kiss.agents.sorcar.local_endpoint import LOCAL_ENDPOINT_ENV
 from kiss.core import user_config as vc
@@ -66,6 +67,7 @@ from kiss.tests.conftest import find_free_port
 from kiss.tests.local_ws import _generate_self_signed_cert, open_local_connection
 from kiss.tests.remote_daemon import start_remote_daemon
 from kiss.tests.server.parallel_agent_harness import restore_env
+from kiss.tests.server.pause import Pause
 from kiss.tests.server.remote_tabs_probe import machine_of
 
 CHILD_SUMMARY = "<p>Hello from the box sub-agent</p>"
@@ -172,6 +174,12 @@ def _restore_config(saved: str | None) -> None:
         vc._config_path().write_text(saved)
 
 
+def _entry(name: str, url: str = "", ssh: str = "") -> mach.Machine:
+    """The registry entry of a machine *name* that was added: it holds a key (no daemon's)."""
+    key = machine_channel.encoded(f"the key of {name}".encode())
+    return mach.Machine(name=name, url=url, ssh=ssh, key=key)
+
+
 def _machine_state() -> tuple[list[mach.Machine], dict[str, tuple[str, str]], str | None]:
     """The registry, the host names learnt of its machines and the text of their file."""
     hosts_file = kiss_home() / mach.HOSTS_FILE
@@ -214,6 +222,16 @@ def _remote_results(home: Path, task_id: str) -> list[dict[str, Any]]:
             )
         ]
     return [event for event in events if event.get("type") == "result"]
+
+
+def _moves_a_dispatch_record(frame_locals: dict[str, Any]) -> bool:
+    """Match the move of the records of one dispatch, not that of all a renamed machine has."""
+    return frame_locals.get("task_ids") is not None
+
+
+def _sent_to_the_box(frame_locals: dict[str, Any]) -> bool:
+    """Match the send of a run to the machine ``box``."""
+    return bool(frame_locals.get("machine") == "box")
 
 
 class TwoDaemonsCase(IsolatedAsyncioTestCase):
@@ -480,11 +498,133 @@ class TestRunAgentOnMachine(TwoDaemonsCase):
         finishing after the sub-agent does: its walk stops at the
         caller, which has no row there.
         """
+        tab = "tab-late-spend"
+        seen, _child = await self._delegate(tab)
+        await self._late_spend_reaches_the_caller(seen, tab, "box")
+
+    async def test_a_machine_renamed_while_its_sub_agent_runs_is_asked_its_late_spend(self) -> None:
+        """The fold is recorded under the name the machine has once the sub-agent returns.
+
+        The dispatch kept the name it was sent with.  Renamed while the
+        sub-agent ran, the machine was followed (the records under its
+        old name moved to the new one) before this record existed: it
+        was filed under a name that is no machine's, and the spend the
+        box added to the row later was never asked of it.
+        """
+        await self._renamed_around_the_return("tab-renamed-mid-run", ["box", "lab"])
+
+    async def test_a_machine_renamed_again_as_its_record_is_moved_is_asked_its_late_spend(
+        self,
+    ) -> None:
+        """The record follows a rename that lands between the name read and the record's move.
+
+        The name was read once.  Renamed again before the record was
+        moved to the name read, the machine was followed while the
+        record was under its first name still, and the record ended
+        under the second, which is no machine's.
+        """
+        await self._renamed_around_the_return("tab-renamed-twice", ["box", "lab", "desk"])
+
+    async def test_a_name_given_to_another_machine_since_it_was_read_runs_no_sub_agent(
+        self,
+    ) -> None:
+        """A sub-agent is not run on a machine that got the name after the dispatch read it.
+
+        The bind looked the name up again: with the machine renamed and
+        its name given to another in between, the sub-agent ran on that
+        one, and its record then followed the first machine's rename.
+        """
+        from kiss.agents.sorcar import daemon_client
+        from kiss.agents.sorcar import persistence as th
+
+        self.addCleanup(_restore_machine_state, *_machine_state())
+        count = "SELECT COUNT(*) FROM remote_subtasks"
+        before = th._get_db().execute(count).fetchone()[0]
+        tab = "tab-name-reused"
+        with Pause(daemon_client.run.__code__, _sent_to_the_box) as sending:
+            await self._send({
+                "type": "submit", "prompt": "Delegate to box", "tabId": tab,
+                "model": self.model, "workDir": self.tmpdir,
+            })
+            self.assertTrue(await asyncio.to_thread(sending.paused.wait, 60))
+            box = next(m for m in mach.load_machines() if m.name == "box")
+            mach.save_machines([
+                mach.Machine(name="lab", url=box.url, ssh=box.ssh, key=box.key),
+                mach.Machine(name="box", url=box.url, ssh=box.ssh, key=_entry("spare").key),
+            ])
+            sending.release()
+            seen: list[dict[str, Any]] = []
+            for _ in range(2000):
+                seen.append(await self._next())
+                msg = seen[-1]
+                if msg.get("type") == "status" and msg.get("tabId") == tab and not msg["running"]:
+                    break
+            else:
+                self.fail("the calling task never went idle")
+        self.assertIn("box names another machine than when the task was sent", str(seen))
+        self.assertEqual(th._get_db().execute(count).fetchone()[0], before)
+
+    async def _renamed_around_the_return(self, tab: str, names: list[str]) -> None:
+        """Rename the box along *names* around the return of the sub-agent the task of *tab* runs.
+
+        Once while the sub-agent runs, and once more, when *names* has
+        a third, while the dispatch is held where it moves its record
+        to the second.  The record and the late spend are then checked
+        under the last.
+        """
+        from kiss.agents.sorcar import persistence as th
+
+        _DelegatingModel.attached.clear()  # the sub-agent's answer waits for the rename
+        self.addCleanup(_DelegatingModel.attached.set)
+        seen: list[dict[str, Any]] = []
+        renames = [
+            {"type": "machineAction", "action": "rename", "name": name, "newName": new_name}
+            for name, new_name in zip(names, names[1:])
+        ]
+        with Pause(th._file_remote_subtasks.__code__, _moves_a_dispatch_record) as move:
+            await self._send({
+                "type": "submit", "prompt": "Delegate to box", "tabId": tab,
+                "model": self.model, "workDir": self.tmpdir,
+            })
+            sent = 0  # the renames asked for: the answer to the last names names[sent - 1]
+            for _ in range(2000):
+                msg = await self._next()
+                kind = msg.get("type")
+                if kind == "new_tab" and not sent:
+                    # The sub-agent runs on the box by now.
+                    await self._send(renames[0])
+                    sent = 1
+                elif (
+                    kind == "machines" and msg.get("action")
+                    and sent and msg.get("name") == names[sent - 1]
+                ):
+                    self.assertEqual(msg["error"], "")
+                    _DelegatingModel.attached.set()
+                    if sent < len(renames):
+                        self.assertTrue(await asyncio.to_thread(move.paused.wait, 60))
+                        await self._send(renames[sent])
+                        sent += 1
+                    else:
+                        move.release()
+                seen.append(msg)
+                if kind == "status" and msg.get("tabId") == tab and not msg["running"]:
+                    break
+            else:
+                self.fail("the calling task never went idle")
+        await self._late_spend_reaches_the_caller(seen, tab, names[-1])
+
+    async def _late_spend_reaches_the_caller(
+        self, seen: list[dict[str, Any]], tab: str, machine: str,
+    ) -> None:
+        """Check the record of the sub-agent the task of *tab* ran, then its late spend.
+
+        *seen* holds the frames of the run; *machine* is the name the
+        registry has for the box by now, which the record is filed
+        under and the late spend is asked of.
+        """
         from kiss.agents.sorcar import persistence as th
         from kiss.server import task_update
 
-        tab = "tab-late-spend"
-        seen, _child = await self._delegate(tab)
         caller = next(
             m for m in seen if m["type"] == "task_settings" and m.get("tabId") == tab
         )
@@ -509,7 +649,7 @@ class TestRunAgentOnMachine(TwoDaemonsCase):
             "SELECT task_id, machine, model, cost FROM remote_subtasks WHERE parent_task_id = ?",
             (parent_id,),
         ).fetchone()
-        self.assertEqual(tuple(record), (child_id, "box", self.model, pytest.approx(child_cost)))
+        self.assertEqual(tuple(record), (child_id, machine, self.model, pytest.approx(child_cost)))
         env = dict(os.environ, KISS_HOME=str(self.remote.home))
         env["PYTHONPATH"] = os.pathsep.join(
             os.path.abspath(p) for p in env.get("PYTHONPATH", "").split(os.pathsep) if p
@@ -866,7 +1006,7 @@ def test_a_two_daemons_test_leaves_the_machine_state_as_found() -> None:
             })
 
     found = _machine_state()
-    earlier = mach.Machine(name="earlier", url="https://127.0.0.1:1", password="x")
+    earlier = _entry("earlier", url="https://127.0.0.1:1")
     mach.save_machines([earlier])
     mach.note_host(earlier, "earlier-host")
     before = _machine_state()
@@ -948,10 +1088,10 @@ def _with_registry(machines: list[mach.Machine]) -> list[mach.Machine]:
 
 def test_find_machine_by_name_or_host() -> None:
     saved = _with_registry([
-        mach.Machine(name="box", url="https://203.0.113.7:8787", password="x"),
-        mach.Machine(name="six", url="https://[fe80::1]:8787", password="x"),
-        mach.Machine(name="lab", ssh="alice@lab.example.org:2222"),
-        mach.Machine(name="203.0.113.7", ssh="bob@other.example.org"),
+        _entry("box", url="https://203.0.113.7:8787"),
+        _entry("six", url="https://[fe80::1]:8787"),
+        _entry("lab", ssh="alice@lab.example.org:2222"),
+        _entry("203.0.113.7", ssh="bob@other.example.org"),
     ])
     try:
         found = {
@@ -1010,7 +1150,7 @@ def test_remote_sea_names_the_machines_copy(tmp_path: Path) -> None:
 def test_plan_run_agent_on_a_machine(tmp_path: Path) -> None:
     from kiss.agents.sorcar.agent_dispatch import plan_run_agent
 
-    saved = _with_registry([mach.Machine(name="box", url="https://203.0.113.7:8787", password="x")])
+    saved = _with_registry([_entry("box", url="https://203.0.113.7:8787")])
     try:
         error = plan_run_agent(str(tmp_path), "do it", machine="elsewhere")
         assert error == (

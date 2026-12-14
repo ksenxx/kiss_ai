@@ -134,23 +134,21 @@ def test_strip_thinking_alias_strips_xhigh_unless_registered_under_that_name(
 ) -> None:
     """-xhigh strips for an unknown or bundled-alias name, but a ``MY_MODELS.json``
     model registered under a ``-xhigh`` name itself (a router that reads the
-    effort off the name) keeps it on the wire, with or without a restart; an
-    entry carrying ``alias_of`` is an alias and strips as before, and so does a
-    settings-panel override of a bundled alias, which is written without the
-    marker (the loader restores it from the catalog)."""
+    effort off the name) keeps it on the wire, with or without a restart, until
+    it is deleted; an entry carrying ``alias_of`` is an alias and strips as
+    before, and so does a settings-panel override of a bundled alias, which is
+    written without the marker (the loader restores it from the catalog)."""
     monkeypatch.setattr(mi, "USER_MY_MODELS_PATH", tmp_path / "MY_MODELS.json")
     assert _strip_thinking_alias("anything-at-all-xhigh") == "anything-at-all"
     assert _provider_model_name("gpt-5.6-sol-xhigh") == "gpt-5.6-sol"
     fields = {"context_length": 262144, "input_price_per_1M": 0.07, "output_price_per_1M": 0.15}
-    (tmp_path / "MY_MODELS.json").write_text(
-        json.dumps(
-            {
-                "s10s-scout-xhigh": {**fields, "thinking": "xhigh", "endpoint": "http://r/v1"},
-                "acme/alias-xhigh": {**fields, "alias_of": "acme/alias"},
-                "gpt-5.6-sol-xhigh": {**fields, "endpoint": "http://a/v1"},
-            }
-        )
-    )
+    rows = {
+        "s10s-scout-xhigh": {**fields, "thinking": "xhigh", "endpoint": "http://r/v1"},
+        "acme/alias-xhigh": {**fields, "alias_of": "acme/alias"},
+        "acme/alias-high": {**fields, "alias_of": "acme/alias"},
+        "gpt-5.6-sol-xhigh": {**fields, "endpoint": "http://a/v1"},
+    }
+    (tmp_path / "MY_MODELS.json").write_text(json.dumps(rows))
     # Hot-added (registered after the catalog was loaded): read live from the file.
     assert "s10s-scout-xhigh" not in MODEL_INFO
     assert _strip_thinking_alias("s10s-scout-xhigh") == "s10s-scout-xhigh"
@@ -160,11 +158,20 @@ def test_strip_thinking_alias_strips_xhigh_unless_registered_under_that_name(
     assert _provider_model_name("gpt-5.6-sol-xhigh") == "gpt-5.6-sol"
     # Loaded with the catalog (what a restart does): the same answers.
     loaded = mi._load_catalog_file(mi.PACKAGE_MODEL_INFO_PATH)
-    for name in ("s10s-scout-xhigh", "acme/alias-xhigh", "gpt-5.6-sol-xhigh"):
+    for name in rows:
         monkeypatch.setitem(MODEL_INFO, name, loaded[name])
-    (tmp_path / "MY_MODELS.json").write_text("{}")
     assert _provider_model_name("s10s-scout-xhigh") == "s10s-scout-xhigh"
     assert _model_thinking_level("s10s-scout-xhigh") == "xhigh"
+    assert _strip_thinking_alias("acme/alias-high") == "acme/alias"
+    # Edited since (a new price): an alias while the registry marks it as one.
+    rows["acme/alias-high"]["input_price_per_1M"] = 1
+    (tmp_path / "MY_MODELS.json").write_text(json.dumps(rows))
+    assert _strip_thinking_alias("acme/alias-high") == "acme/alias"
+    # Deleted since: the entry loaded for a custom model no longer answers for its name.
+    (tmp_path / "MY_MODELS.json").write_text("{}")
+    assert _provider_model_name("s10s-scout-xhigh") == "s10s-scout"
+    assert _model_thinking_level("s10s-scout-xhigh") is None
+    assert _strip_thinking_alias("acme/alias-high") == "acme/alias-high"
     assert _strip_thinking_alias("acme/alias-xhigh") == "acme/alias"
     assert loaded["gpt-5.6-sol-xhigh"].alias_of == "gpt-5.6-sol"
     assert loaded["gpt-5.6-sol-xhigh"].context_length == 262144  # the override's own fields
@@ -205,6 +212,8 @@ def test_provider_model_name_maps_alias_to_base_wire_id() -> None:
     assert (
         _provider_model_name("openrouter/openai/gpt-5.6-sol-medium") == "openai/gpt-5.6-sol"
     )
+    assert _provider_model_name("gpt-5.6-sol-max") == "gpt-5.6-sol"
+    assert _provider_model_name("openrouter/openai/gpt-5.6-sol-max") == "openai/gpt-5.6-sol"
     assert (
         _provider_model_name("openrouter/openai/o3-mini-high") == "openai/o3-mini-high"
     )
@@ -212,8 +221,9 @@ def test_provider_model_name_maps_alias_to_base_wire_id() -> None:
 
 def test_model_thinking_level_reflects_alias_level() -> None:
     """Each alias must request its own reasoning_effort level."""
-    for level in ALL_LEVELS:
+    for level in (*ALL_LEVELS, "max"):
         assert _model_thinking_level(f"gpt-5.6-sol-{level}") == level
+        assert _model_thinking_level(f"openrouter/openai/gpt-5.6-sol-{level}") == level
     assert _model_thinking_level("gpt-5.6-sol") == "high"
 
 

@@ -313,6 +313,85 @@ class TestSystemPromptTaskSettings(_DBRedirect):
         own.symlink_to(sys.executable)
         assert project_interpreter(str(worktree)) == named.replace(str(python), str(own))
 
+    @pytest.mark.skipif(IS_WINDOWS, reason="shell scripts stand in for the interpreter")
+    def test_interpreter_probe_with_undecodable_output_falls_back(self) -> None:
+        """An environment's Python that fails printing bytes that are no text is passed over
+        for PATH's (audit S10-10: the probe decoded the stderr it never read, and raised)."""
+        project = Path(self.tmpdir).resolve()
+        python = project / ".venv" / "bin" / "python"
+        python.parent.mkdir(parents=True)
+        python.write_text("#!/bin/sh\nprintf '\\377' >&2\nexit 1\n")
+        python.chmod(0o755)
+        on_path = shutil.which("python3") or shutil.which("python")
+        assert project_interpreter(str(project)).startswith(f"{on_path} (Python ")
+        # Nor is an answer that is no text a version.
+        python.write_text("#!/bin/sh\nprintf '\\377\\n'\n")
+        assert project_interpreter(str(project)).startswith(f"{on_path} (Python ")
+
+    @pytest.mark.skipif(IS_WINDOWS, reason="shell scripts stand in for the interpreter")
+    def test_interpreter_replaced_with_equal_mtime_is_probed_again(self) -> None:
+        """An environment rebuilt on another Python is asked again though its binary kept its
+        modification time (audit S10-11: the old version was named for good)."""
+        project = Path(self.tmpdir).resolve()
+        python = project / ".venv" / "bin" / "python"
+        python.parent.mkdir(parents=True)
+        python.write_text("#!/bin/sh\necho 3.13.1\n")
+        python.chmod(0o755)
+        assert project_interpreter(str(project)) == f"{python} (Python 3.13.1)"
+        rebuilt = python.with_name("python.new")
+        rebuilt.write_text("#!/bin/sh\necho 3.14.2\n")
+        rebuilt.chmod(0o755)
+        stat = python.stat()
+        os.utime(rebuilt, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        os.replace(rebuilt, python)
+        assert python.stat().st_mtime_ns == stat.st_mtime_ns
+        assert project_interpreter(str(project)) == f"{python} (Python 3.14.2)"
+        # An answer is not kept when the binary was replaced while it was asked: it may be
+        # the replacement's.  The link's first target hands over to a second one here ...
+        first, second = python.with_name("a.sh"), python.with_name("b.sh")
+        first.write_text(
+            '#!/bin/sh\n[ -e "$0.ran" ] && echo 1.0.0 && exit\n'
+            ': > "$0.ran"\nln -sf b.sh "$0"\nexec "$0" "$@"\n'
+        )
+        second.write_text("#!/bin/sh\necho 2.0.0\n")
+        for script in (first, second):
+            script.chmod(0o755)
+        python.unlink()
+        python.symlink_to("a.sh")
+        assert project_interpreter(str(project)) == f"{python} (Python 2.0.0)"
+        # ... and is asked itself once the link is back on it.
+        python.unlink()
+        python.symlink_to("a.sh")
+        assert project_interpreter(str(project)) == f"{python} (Python 1.0.0)"
+
+    @pytest.mark.skipif(IS_WINDOWS, reason="executable scripts on PATH need POSIX")
+    def test_commands_missing_from_path_are_named(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The habitual commands PATH lacks are named, so no step is spent on exit 127
+        (248 tasks of 2026-12-06..13 called ``rg`` on a host without it)."""
+        bin_dir = Path(self.tmpdir) / "bin"
+        bin_dir.mkdir()
+        fd = bin_dir / "fd"
+        fd.write_text("#!/bin/sh\n")
+        fd.chmod(0o755)
+        monkeypatch.setenv("PATH", str(bin_dir))
+        agent = ChatSorcarAgent("reviewer")
+        settings: dict[str, Any] = {"model_name": "m1", "max_sub_sessions": None,
+                                    "max_steps": None, "max_budget": 2.0,
+                                    "work_dir": self.tmpdir}
+        agent._reset(**settings, docker_image=None)
+        assert "- Commands not on PATH: rg, python\n" in agent._task_settings_section()
+        # Every one installed: no line.
+        for name in ("rg", "python"):
+            (bin_dir / name).symlink_to(fd)
+        agent._reset(**settings, docker_image=None)
+        assert "- Commands not on PATH:" not in agent._task_settings_section()
+        # In a container the host's PATH says nothing about the shell's.
+        (bin_dir / "rg").unlink()
+        agent._reset(**settings, docker_image="python:3.13")
+        assert "- Commands not on PATH:" not in agent._task_settings_section()
+
     def test_subagent_hook_reports_parentage(self) -> None:
         """A sub-agent's settings name its parent task id."""
         agent = ChatSorcarAgent("sub")
@@ -582,11 +661,16 @@ class TestWithTaskSettingsSynthesis(_DBRedirect):
         assert s["chat_id"] == chat_id
 
     def test_settings_only_events_still_get_prompt_and_result(self) -> None:
-        """The persisted task_settings event must not suppress the
+        """The persisted task_settings event, and the record of the
+        files the task was sent with, must not suppress the
         prompt/result recovery stream for a run that failed early."""
         task_id, _ = _add_task("crashed early", extra={"model": "m6"})
         _append_chat_event(
             {"type": "task_settings", "settings": {"model": "m6"}},
+            task_id=task_id,
+        )
+        _append_chat_event(
+            {"type": "attachments", "files": [{"name": "spec.pdf", "mime": "application/pdf"}]},
             task_id=task_id,
         )
         agent = ChatSorcarAgent("recover")
@@ -601,9 +685,9 @@ class TestWithTaskSettingsSynthesis(_DBRedirect):
         session = _load_chat_events_by_task_id(task_id)
         assert session is not None
         types = [e.get("type") for e in _events(session)]
-        assert types == ["task_settings", "prompt", "result"]
+        assert types == ["task_settings", "attachments", "prompt", "result"]
         # The recovered prompt names the user the run was for, as a recorded one does.
-        assert [e.get("user") for e in _events(session)] == [None, "ann@example.org", None]
+        assert [e.get("user") for e in _events(session)] == [None, None, "ann@example.org", None]
         # A second call must not duplicate the recovery events.
         agent._persist_replay_events_if_missing(
             task_id=task_id,
@@ -614,7 +698,7 @@ class TestWithTaskSettingsSynthesis(_DBRedirect):
         )
         session = _load_chat_events_by_task_id(task_id)
         assert session is not None
-        assert len(_events(session)) == 3
+        assert len(_events(session)) == 4
 
     def test_degenerate_sessions_return_events_unchanged(self) -> None:
         events: list[dict[str, object]] = [{"type": "prompt", "text": "x"}]

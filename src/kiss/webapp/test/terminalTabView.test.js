@@ -78,6 +78,7 @@ async function openView(page) {
   const sent = [];
   const view = page.win.TerminalTabView.create('tab-1', {
     send: msg => sent.push(msg),
+    sendLive: msg => sent.push(msg) > 0,
     workDir: '/work',
   });
   page.win.document.body.appendChild(view.el);
@@ -168,9 +169,17 @@ async function testExitRestartAndReconnectNote() {
   assert.strictEqual(sent.length, 2);
   assert.strictEqual(sent[1].type, 'terminalOpen');
   assert.strictEqual(view.exited, false);
+  // Typed before the daemon confirmed the new shell: it waits for it.
+  term.dataCb('y');
+  assert.strictEqual(sent.length, 2, 'input waits for the new shell');
   const before = term.written;
   view.opened({attached: false});
   assert.strictEqual(term.written, before, 'a restart is not a lost shell');
+  assert.deepStrictEqual(plain(sent.pop()), {
+    type: 'terminalInput',
+    tab_id: 'tab-1',
+    data: 'y',
+  });
 
   // A reconnect re-sends the open; the shell that answers with
   // attached:false replaced one that ended meanwhile.
@@ -356,7 +365,9 @@ function makeTransportPage() {
   const sockets = [];
   installFakeWebSocket(win, sockets);
   const {terminals} = installXtermStub(win);
-  win.eval(readShimJs());
+  // The pragma names the shim for its coverage gate
+  // (remotePasswordBypass.coverage.js).
+  win.eval(readShimJs() + '\n//# sourceURL=ws-shim.js');
   loadPageScripts(win);
   win.eval(fs.readFileSync(path.join(MEDIA, 'terminalTab.js'), 'utf8'));
   handshake(sockets[0]);
@@ -388,7 +399,12 @@ async function testInputTypedWhileDisconnectedWaitsForTheReattach() {
   assert.deepStrictEqual(inputs(sockets[0]), ['echo live\r']);
 
   // The socket dies; the user keeps typing into the still-open terminal.
+  // A dying socket is CLOSING before its `onclose` runs: what is typed
+  // in that gap stays with the view as well (in the transport's queue
+  // it went out ahead of the reconnect's terminalOpen and was dropped).
   // The `online` event makes the shim reconnect at once, backoff or not.
+  sockets[0].readyState = win.WebSocket.CLOSING;
+  term.dataCb('echo closing\r');
   sockets[0].fireClose();
   term.dataCb('printf OFFLINE\r');
   win.dispatchEvent(new win.Event('online'));
@@ -410,15 +426,21 @@ async function testInputTypedWhileDisconnectedWaitsForTheReattach() {
     after.indexOf('terminalOpen') < after.indexOf('terminalInput'),
     'the held input follows the terminalOpen: ' + JSON.stringify(after),
   );
-  assert.deepStrictEqual(inputs(sock), ['printf OFFLINE\r', 'echo after\r']);
-  assert.strictEqual(
-    sockets.flatMap(inputs).filter(d => d === 'printf OFFLINE\r').length,
-    1,
-    'the offline input is sent exactly once',
+  assert.deepStrictEqual(inputs(sock), [
+    'echo closing\r',
+    'printf OFFLINE\r',
+    'echo after\r',
+  ]);
+  assert.deepStrictEqual(
+    sockets.flatMap(inputs),
+    ['echo live\r', 'echo closing\r', 'printf OFFLINE\r', 'echo after\r'],
+    'every input is sent exactly once',
   );
 
   // A second outage, after which the daemon reports the shell gone: what
   // was typed for it is not run in the fresh shell.
+  sock.readyState = win.WebSocket.CLOSING;
+  term.dataCb('rm -rf closing\r');
   sock.fireClose();
   term.dataCb('rm -rf stale\r');
   win.dispatchEvent(new win.Event('online'));
@@ -438,8 +460,13 @@ async function testInputTypedWhileDisconnectedWaitsForTheReattach() {
 // AGAIN on the next one (at-least-once).  Keystrokes typed before the
 // daemon confirmed the shell must not join that batch: a shell command
 // run twice is not a settings save applied twice.  They wait in the
-// view until terminalOpened, then go out once.
-async function testTerminalOpenedDuringAnOutageHoldsInputUntilTheReattach() {
+// view until terminalOpened, then go out once, on the connection that
+// terminalOpened came from: parked behind the unconfirmed batch they
+// went out on the NEXT connection, into whatever shell that one got
+// (*reattached* false: a new one, the old shell having ended).
+async function testTerminalOpenedDuringAnOutageHoldsInputUntilTheReattach(
+  reattached,
+) {
   const {win, sockets, terminals} = makeTransportPage();
   sockets[0].fireClose();
   win.document.getElementById('terminal-btn').click();
@@ -459,22 +486,43 @@ async function testTerminalOpenedDuringAnOutageHoldsInputUntilTheReattach() {
     [],
     'nothing typed before the daemon confirmed the shell joins the batch',
   );
-  sock.fireMessage({
+  const opened = attached => ({
     type: 'terminalOpened',
     tab_id: open.tab_id,
-    attached: false,
+    attached,
   });
+  sock.fireMessage(opened(false));
+  term.dataCb('echo for-A\r');
+  assert.deepStrictEqual(
+    inputs(sock),
+    ['echo example\r', 'echo for-A\r'],
+    'the shell is attached to this connection: its input goes out on it',
+  );
   // The connection dies before the pong: the next one re-sends the
-  // batch; the input, posted after terminalOpened, goes out once.
+  // batch, and the daemon answers its terminalOpen before the pong.
   sock.fireClose();
+  term.dataCb('echo offline\r');
   win.dispatchEvent(new win.Event('online'));
   assert.strictEqual(sockets.length, 3);
-  handshake(sockets[2]);
+  const next = sockets[2];
+  next.onopen();
+  next.fireMessage({type: 'auth_ok'});
   await settle();
+  next.fireMessage(opened(reattached));
+  next.fireMessage({type: 'pong'});
   assert.deepStrictEqual(
-    sockets.flatMap(inputs),
-    ['echo example\r'],
-    'the command typed during the outage runs exactly once',
+    inputs(next),
+    reattached ? ['echo offline\r'] : [],
+    'only input for the shell this connection holds goes out on it',
+  );
+  assert.strictEqual(
+    term.written.includes('while this page was disconnected'),
+    !reattached,
+  );
+  assert.deepStrictEqual(
+    sockets.flatMap(inputs).slice(0, 2),
+    ['echo example\r', 'echo for-A\r'],
+    'the commands typed for the first shell run exactly once',
   );
   win.close();
 }
@@ -520,7 +568,8 @@ async function testOpenTerminalsCarryDistinctTitles() {
   await testDispose();
   await testOutputBeforeXterm();
   await testInputTypedWhileDisconnectedWaitsForTheReattach();
-  await testTerminalOpenedDuringAnOutageHoldsInputUntilTheReattach();
+  await testTerminalOpenedDuringAnOutageHoldsInputUntilTheReattach(true);
+  await testTerminalOpenedDuringAnOutageHoldsInputUntilTheReattach(false);
   console.log('terminalTabView.test.js passed');
 })().catch(err => {
   console.error(err);

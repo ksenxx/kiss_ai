@@ -53,9 +53,9 @@ from kiss.agents.sorcar.decide_tool import decisions_tool_available
 from kiss.agents.sorcar.docker_tools import DockerTools
 from kiss.benchmarks.terminal_bench.exec_bridge_server import SERVER_THREAD_NAME, ExecBridgeServer
 from kiss.core import config as config_module
-from kiss.core import stop_signal
+from kiss.core import stop_signal, tool_interrupt
 from kiss.core.event_sink import bind_printer
-from kiss.core.kiss_error import KISSError
+from kiss.core.kiss_error import BudgetExceededError, KISSError
 from kiss.core.models import model_families
 from kiss.core.models.model_families import other_family_model
 from kiss.core.models.model_info import MODEL_INFO, get_fast_model
@@ -70,7 +70,13 @@ from kiss.tests.agents.sorcar.local_model_server import (
     text_body,
     tool_call_body,
 )
-from kiss.tests.conftest import posix_only, wait_for
+from kiss.tests.conftest import (
+    nproc_limit_lowered_to_one,
+    posix_only,
+    thread_start_can_be_starved,
+    wait_for,
+)
+from kiss.tests.server.pause import Pause, Pauses, noted, on_thread
 
 #: The tests that run commands on :class:`LocalEnvironment` (``sh`` on this host).
 local_shell = posix_only("the bridged local environment runs sh commands")
@@ -159,8 +165,8 @@ class _StallingHandler(ScriptedHandler):
     The held request is answered by nothing: the handler returns once
     :attr:`release` is set (the test's cleanup), after the client gave up
     (or after ten seconds: its daemon thread outlives ``server_close``).
-    A subclass's :attr:`stop` is set once the request is recorded, not at
-    its headers: the body is still on its way then, and a client that
+    A subclass's :attr:`stop` is set once the held request is recorded, not
+    at its headers: the body is still on its way then, and a client that
     gives the request up on the stop would leave nothing to record.
     """
 
@@ -172,9 +178,9 @@ class _StallingHandler(ScriptedHandler):
         with cls.lock:
             cls.requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
             body = cls.script[min(len(cls.requests), len(cls.script)) - 1]
-        if cls.stop is not None:
-            cls.stop.set()
         if body == STALL:
+            if cls.stop is not None:
+                cls.stop.set()
             cls.release.wait(10)
             return
         self.send_response(200)
@@ -240,8 +246,74 @@ def test_gate_runs_the_agents_own_verifier_in_the_container(tmp_path: Path) -> N
         assert "Delivered after" not in hedged["summary_in_html"]
         assert passing.last_verifier_run[1] == 0 and passing.gate_rounds == 0
         assert passing.checkpoints == ["verified"]
-        archive = f"{coding_sea.CHECKPOINT_DIR}/verified.tar"
+        archive = coding_sea.checkpoint_archive("verified", passing.checkpoint_digests["verified"])
         assert live.exec_run(["test", "-f", archive]).exit_code == 0
+    finally:
+        live.remove(force=True)
+
+
+def test_the_runner_goes_by_the_last_checkpoint_event_and_its_own_checks(tmp_path: Path) -> None:
+    """A checkpoint is the runner's with its event, and is checked by the scripts it recorded.
+
+    A save that ends before its event (here the log cannot be appended to; a
+    stop between the archive and the event does the same) leaves the earlier
+    checkpoint's archive to restore, and the next event removes the archives
+    it replaces.  A host copy with another text than the event recorded (an
+    earlier checkpoint's, where neither the new copy nor its removal could
+    be written) is not run in the check's place.
+
+    The save without an event leaves the earlier checkpoint's checks too:
+    its verifier (another script, and one with CRLF line ends, which the
+    runner hashes as the bytes they are) is the one the runner runs, and a
+    tree that still passes it is kept, the later work in it.  A record of
+    before the digests (no ``checks``, the archive under the label alone)
+    is still restored.
+    """
+    live = _live_container("python:3.11-slim", "mkdir -p /app && printf hello > /app/out.txt")
+    if live is None:
+        pytest.skip("Docker is not available")
+    try:
+        harness = _harness(tmp_path, container=live.id, verifier_timeout=10)
+        harness.on_llm_call([])
+        _write_in(live, VERIFIER, "test \"$(cat /app/out.txt)\" = hello  # ok\r\n")
+        done = {"success": True, "summary_in_html": "<p>Done: out.txt written and checked.</p>"}
+        assert harness.on_tool_call("finish", done) == ALLOW
+        first = _events(tmp_path, "checkpoint")[-1]["sha256"]
+        assert live.exec_run(["sh", "-c", "echo more > /app/extra.txt"]).exit_code == 0
+        _write_in(live, VERIFIER, "test -f /app/extra.txt")
+        trajectory = tmp_path / "trajectory.jsonl"
+        aside = trajectory.rename(tmp_path / "aside")
+        trajectory.mkdir()
+        assert harness.on_tool_call("finish", done) == ALLOW
+        trajectory.rmdir()
+        aside.rename(trajectory)
+        assert _events(tmp_path, "checkpoint")[-1]["sha256"] == first
+        assert harness.checkpoint_digests["verified"] != first
+        config = next(tmp_path.glob("config-*.json"))
+        assert coding_sea.submit_best_checkpoint(config) == "kept"
+        assert live.exec_run(["sh", "-c", "printf broken > /app/out.txt"]).exit_code == 0
+        assert coding_sea.submit_best_checkpoint(config) == "restored"
+        assert live.exec_run(["sh", "-c", "cat /app/out.txt; ls /app"]).output == b"helloout.txt\n"
+        _write_in(live, VERIFIER, "test \"$(cat /app/out.txt)\" = hello")
+        assert harness.on_tool_call("finish", done) == ALLOW
+        digest = _events(tmp_path, "checkpoint")[-1]["sha256"]
+        archives = live.exec_run(["ls", coding_sea.CHECKPOINT_DIR]).output.decode().split()
+        assert archives == [f"verified.{digest}.tar"]
+        saved = harness.saved_check_path("verified", VERIFIER)
+        saved.write_text("exit 0")
+        assert live.exec_run(["sh", "-c", "printf broken > /app/out.txt"]).exit_code == 0
+        assert coding_sea.submit_best_checkpoint(config) == "restored"
+        assert _events(tmp_path, "submit")[-1]["failed_check"] == str(saved)
+        assert live.exec_run(["cat", "/app/out.txt"]).output == b"hello"
+        with trajectory.open("a") as log:
+            log.write(json.dumps({"event": "checkpoint", "name": "verified", "verified": True,
+                                  "exit_code": 0, "sha256": digest}) + "\n")
+        archive = f"{coding_sea.CHECKPOINT_DIR}/verified"
+        assert live.exec_run(["mv", f"{archive}.{digest}.tar", f"{archive}.tar"]).exit_code == 0
+        saved.write_text("test \"$(cat /app/out.txt)\" = hello")
+        assert live.exec_run(["sh", "-c", "printf broken > /app/out.txt"]).exit_code == 0
+        assert coding_sea.submit_best_checkpoint(config) == "restored"
+        assert live.exec_run(["cat", "/app/out.txt"]).output == b"hello"
     finally:
         live.remove(force=True)
 
@@ -305,9 +377,9 @@ def test_checkpoints_and_the_best_snapshot_submitted(
         assert live.exec_run(["cat", "/app/out.txt"]).output == b"hello"
         # the archive itself lives in the container: one replaced with a broken tree
         # (or deleted) fails the digest recorded at the save and restores nothing
-        archive = f"{coding_sea.CHECKPOINT_DIR}/verified.tar"
         digest = _events(tmp_path, "checkpoint")[-1]["sha256"]
         assert len(digest) == 64 and harness.checkpoint_digests["verified"] == digest
+        archive = coding_sea.checkpoint_archive("verified", digest)
         forge = (f"printf broken > /app/out.txt && tar -C /app -cf {archive} . && "
                  f"printf broken2 > /app/out.txt")
         assert live.exec_run(["sh", "-c", forge]).exit_code == 0
@@ -334,6 +406,18 @@ def test_checkpoints_and_the_best_snapshot_submitted(
         assert renewed["verified"] and harness.checkpoint_digests["verified"] == renewed["sha256"]
         assert live.exec_run(["sh", "-c", "printf broken > /app/out.txt"]).exit_code == 0
         assert coding_sea.submit_best_checkpoint(config) == "restored"
+        assert live.exec_run(["cat", "/app/out.txt"]).output == b"hello"
+        # nor can the verifier's copy be written at the next checkpoint: the runner
+        # does not take a check it has no copy of for one the broken tree passes
+        # (it skipped the missing copy and kept the tree), and restores
+        saved_verifier.unlink()
+        saved_verifier.mkdir()
+        assert harness.on_tool_call("finish", plain) == ALLOW
+        saved_verifier.rmdir()
+        assert _events(tmp_path, "checkpoint")[-1]["verified"] and blocked_copy.read_text() == ""
+        assert live.exec_run(["sh", "-c", "printf broken > /app/out.txt"]).exit_code == 0
+        assert coding_sea.submit_best_checkpoint(config) == "restored"
+        assert _events(tmp_path, "submit")[-1]["failed_check"] == str(saved_verifier)
         assert live.exec_run(["cat", "/app/out.txt"]).output == b"hello"
         # a background job still writing into the tree is killed before the restore
         jobs = ContainerJobs(partial(_exec_in, live))
@@ -608,7 +692,7 @@ def test_gate_reviews_the_work_once_and_holds_the_findings(tmp_path: Path) -> No
         assert coding_sea.review_usage(tmp_path / "trajectory.jsonl") == (
             logged[0]["cost_usd"], logged[0]["tokens"])
         # the reviewer saw the changed file, the ledger and the evidence with its exit code
-        report = harness.changed_files_report()
+        report = harness.changed_files_report(harness.file_snapshot())
         assert "/app/out.txt (modified)" in report and "goodbye" in report
         assert f"{VERIFIER}" not in report  # outside the workdir
         assert harness.evidence_report(done) == "- `test -s /app/out.txt` (exit 0)"
@@ -777,6 +861,14 @@ def test_the_gate_runs_its_checks_with_the_trials_original_shell(tmp_path: Path)
         assert harness.host_digest("/tmp/empty") is None  # no regular file in it
         assert harness.host_digest("/tmp/empty", save=tmp_path / "partial") is None
         assert not (tmp_path / "partial").exists()  # a failed copy leaves no host file
+        # a host directory that cannot be made (a file is in its way) fails the copy
+        # before `docker cp` and its deadline timer are started: nothing is left running.
+        # (A timer that cannot start after the spawn needs the thread limit to drop
+        # between the two, which no test can arrange without a test double; the
+        # `finally` of `host_digest` kills and reaps the copy on that path too.)
+        timers = {t for t in threading.enumerate() if isinstance(t, threading.Timer)}
+        assert harness.host_digest(harness.shell_path, save=shell / "sub" / "copy") is None
+        assert {t for t in threading.enumerate() if isinstance(t, threading.Timer)} == timers
         # a copy still running at its deadline is killed, not waited for: the daemon
         # would stream a sparse terabyte for tens of minutes.  Not asked of Docker Desktop:
         # its daemon streams on to the end for a copy that was killed, hours here, and holds
@@ -997,6 +1089,22 @@ def test_the_agents_own_passing_verifier_run_is_reused(tmp_path: Path) -> None:
             True, False, False, False, False, True]
         assert harness.last_verdict is not None and harness.last_verdict[0] == "1"
         assert harness.last_verdict[3:] == ("agent", "FAIL")
+        # A pass is the pass of the script that ran.  One replaced afterwards by no tool
+        # call of the agent's (a job started earlier rewrites it) is run by the gate.
+        agent_runs(f"bash {VERIFIER}")
+        assert harness.verifier_passed_at == harness.changes
+        _write_in(live, VERIFIER, "exit 7")
+        assert not call("finish", dict(done)).allowed
+        assert harness.last_verifier_run == ("exit 7", 7, "")
+        # ...and of the files it ran on: an edit that lands between the run and its
+        # result is not what the script checked, so that run stands for nothing.
+        _write_in(live, VERIFIER, script)
+        assert harness.on_tool_call("Bash", {"command": f"bash {VERIFIER}"}) == ALLOW
+        assert live.exec_run(["bash", VERIFIER]).exit_code == 0
+        _write_in(live, "/app/out.txt", "bye")
+        harness.on_llm_call([{"role": "tool", "content": ""}])
+        assert harness.verifier_passed_at is None
+        assert not call("finish", dict(done)).allowed and harness.last_verifier_run[1] == 1
     finally:
         live.remove(force=True)
 
@@ -1105,6 +1213,52 @@ def test_the_verifier_cap_delivers_with_the_caveat(tmp_path: Path) -> None:
         assert stages == [("verifier", "fail")] * 3 + [("verifier", "skipped")]
         # a later finish is delivered the same way; the delivery is not a refused round
         assert harness.on_tool_call("finish", dict(done)) == ALLOW and harness.gate_rounds == 3
+    finally:
+        live.remove(force=True)
+
+
+def _once_refusals_reach(
+    harness: coding_sea.ContainerHarness, count: int, _locals: dict[str, Any]
+) -> bool:
+    """Hold the entering stage until *count* refusals are counted (a ``Pause`` never pausing)."""
+    deadline = time.monotonic() + 30
+    while harness.verifier_refusals < count and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return False
+
+
+def test_both_checks_of_a_round_get_one_decision_about_the_refusal_cap(tmp_path: Path) -> None:
+    """The round that spends the refusal cap runs both checks, whichever counts first.
+
+    Both checks fail.  The first finish counts two refusals; at the second
+    the independent check is held at its start until the verifier has
+    counted the third.  It then read the count as the cap reached, did not
+    run and gave no verdict, where the same finish with the checks started
+    together was refused by both.  The cap is decided once, before the
+    checks start: both run now, and from the next finish on neither does.
+    The count that the caveat and the trajectory report stops at the cap,
+    though both checks of that round refused.
+    """
+    live = _live_container("python:3.11-slim", "mkdir -p /app && printf hello > /app/out.txt")
+    if live is None:
+        pytest.skip("Docker is not available")
+    try:
+        harness = _harness(tmp_path, container=live.id, verifier_timeout=10)
+        harness.on_llm_call([])
+        _write_in(live, VERIFIER, "exit 7")
+        harness.blind_verifier, harness.blind_written, harness.blind_script = "m", True, "exit 9"
+        done: dict[str, Any] = {"success": True, "summary_in_html": "<p>Done.</p>"}
+        assert not harness.on_tool_call("finish", dict(done)).allowed
+        assert harness.verifier_refusals == 2
+        with Pause(coding_sea.ContainerHarness.blind_verdict.__code__,
+                   partial(_once_refusals_reach, harness, 3)):
+            second = harness.on_tool_call("finish", dict(done))
+        assert "exited 7" in second.text and "exited 9" in second.text
+        assert harness.verifier_refusals == coding_sea.MAX_VERIFIER_REFUSALS == 3
+        assert harness.on_tool_call("finish", dict(done)) == ALLOW
+        stages = [(s["stage"], s["outcome"]) for s in _events(tmp_path, "gate_stage")]
+        assert stages == [("verifier", "fail"), ("blind", "fail")] * 2 + [
+            ("verifier", "skipped"), ("blind", "skipped")]
     finally:
         live.remove(force=True)
 
@@ -1459,6 +1613,17 @@ def test_an_author_out_of_steps_or_budget_is_retried_on_another_family(tmp_path:
         assert failed.blind_script_ready() == "" and not failed.blind_retried
         written = _events(tmp_path, "blind_verifier_written", "failed.jsonl")
         assert len(written) == 1 and written[0]["error"] and not written[0]["exhausted"]
+        # one command of the author gets the gate's verifier timeout at most, whatever the
+        # model asks for: the sleep is cut after a second, not waited out
+        hung = tool_call_body("Bash", {"command": "sleep 600", "timeout_seconds": 86400}, 100)
+        with serve([hung, delivering]) as (url, requests):
+            capped = _harness(tmp_path, container=live.id, blind_verifier=SCRIPTED_MODEL,
+                              model_config={"base_url": url, "api_key": "local"},
+                              verifier_timeout=1, trajectory=str(tmp_path / "capped.jsonl"))
+            started = time.monotonic()
+            capped.on_llm_call([])
+            assert capped.blind_script_ready() == "exit 0"
+            assert time.monotonic() - started < 300 and len(requests) == 2
     finally:
         live.remove(force=True)
 
@@ -1615,7 +1780,9 @@ def test_gate_stage_records_carry_the_stages_model_and_cost(tmp_path: Path) -> N
             assert harness.reviews == 1 and not harness.review_possible()
             assert harness.review_snapshot is not None and not harness.open_findings
             assert live.exec_run(["sh", "-c", "printf x > /app/new.txt"]).exit_code == 0
-            assert harness.changed_since(harness.review_snapshot) and not harness.review_wanted()
+            assert coding_sea.changed_paths(
+                harness.review_snapshot, harness.file_snapshot() or {}) == ["/app/new.txt"]
+            assert not harness.review_wanted()
             assert harness.on_tool_call("finish", dict(done)) == ALLOW
             assert harness.reviews == 1 and len(requests) == 2
         assert [r["round"] for r in _events(tmp_path, "review")] == [1]
@@ -2003,7 +2170,120 @@ def test_the_stalling_handler_sets_its_stop_once_the_request_is_recorded() -> No
         _StallingHandler.release.set()
 
 
-def test_a_stop_during_the_review_propagates_and_logs_its_spend(tmp_path: Path) -> None:
+def _run_in(live: Any, command: str, _locals: dict[str, Any]) -> bool:
+    """Run *command* in the container on the entering thread (a ``Pause`` that never pauses)."""
+    assert live.exec_run(["sh", "-c", command]).exit_code == 0
+    return False
+
+
+def _once_asked(requests: list[Any], count: int, _locals: dict[str, Any]) -> bool:
+    """Hold the entering stage until the model was asked *count* times; a ``Pause`` never pauses."""
+    deadline = time.monotonic() + 30
+    while len(requests) < count and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return False
+
+
+def test_a_file_changed_while_the_reviewer_read_is_reviewed_again(tmp_path: Path) -> None:
+    """A review stands for the files listed before its prompt was built, not after its answer.
+
+    The reviewer is shown ``out.txt`` as ``first draft`` and answers OK; the
+    file is rewritten once the answer is in, before the gate records the
+    review (the checks and the agent's jobs run beside the reviewer).  The
+    files used to be listed after the answer, so the rewrite counted as
+    reviewed: the next finish wanted no review and reused the pass.  Now it
+    is a change since the review, and a second review is shown the new text.
+
+    The verifier is replaced before the second finish too, and its run of
+    that finish starts once the reviewer has been asked: the reviewer is
+    shown the new script as not run yet, where it got the exit code and
+    the output of the script it replaced.
+    """
+    live = _live_container("python:3.11-slim", "mkdir -p /app && printf hello > /app/out.txt")
+    if live is None:
+        pytest.skip("Docker is not available")
+    try:
+        with serve([text_body("VERDICT: OK")] * 2) as (url, requests):
+            harness = _harness(tmp_path, container=live.id, verifier_timeout=10,
+                               reviewer=SCRIPTED_MODEL, max_reviews=3,
+                               model_config={"base_url": url, "api_key": "local"})
+            harness.on_llm_call([])
+            _write_in(live, VERIFIER, "echo passed-by-A")
+            _write_in(live, "/app/out.txt", "first draft")
+            done: dict[str, Any] = {"success": True, "summary_in_html": "<p>Done.</p>"}
+            with Pause(coding_sea.review_findings.__code__,
+                       partial(_run_in, live, "printf 'second draft, unseen' > /app/out.txt")):
+                assert harness.on_tool_call("finish", dict(done)) == ALLOW
+            assert len(requests) == 1 and "first draft" in json.dumps(requests[0])
+            assert harness.review_wanted() and harness.last_verifier_run[2] == "passed-by-A\n"
+            _write_in(live, VERIFIER, "echo ran-B")
+            with Pause(coding_sea.ContainerHarness.verifier_verdict.__code__,
+                       partial(_once_asked, requests, 2)):
+                assert harness.on_tool_call("finish", dict(done)) == ALLOW
+            second = json.dumps(requests[1])
+            assert len(requests) == 2 and "second draft, unseen" in second
+            assert "echo ran-B" in second and f"({VERIFIER}), exit code None" in second
+            assert "passed-by-A" not in second
+            # A third review is possible and nothing changed since the second: none is
+            # wanted.  Files that cannot be listed (the workdir is away) are not files
+            # known unchanged: the finish that lost the listing got no review either.
+            assert not harness.review_wanted()
+            assert live.exec_run(["mv", "/app", "/app.away"]).exit_code == 0
+            assert harness.file_snapshot() is None and harness.review_wanted()
+            assert live.exec_run(["mv", "/app.away", "/app"]).exit_code == 0
+            assert not harness.review_wanted()
+        reviews = [s for s in _events(tmp_path, "gate_stage") if s["stage"] == "review"]
+        assert [(s["outcome"], s.get("reused")) for s in reviews] == [("pass", None)] * 2
+    finally:
+        live.remove(force=True)
+
+
+def test_a_review_is_shown_the_listing_its_verdict_is_kept_for(tmp_path: Path) -> None:
+    """The reviewer's file report is built from the listing its verdict is remembered for.
+
+    The report took a listing of its own: when that one failed (the workdir
+    is away here for that moment) the reviewer was shown no file, and its OK
+    was kept for the files of the first listing, so the next finish asked
+    for no review of files that nobody had seen.  A review with no baseline
+    to compare with (the trial's first listing failed) is shown no file
+    either: its verdict is kept for no tree, and the next finish is reviewed.
+    """
+    live = _live_container("python:3.11-slim", "mkdir -p /app && printf hello > /app/out.txt")
+    if live is None:
+        pytest.skip("Docker is not available")
+    back = "mv /app.away /app 2>/dev/null; true"
+    report = coding_sea.ContainerHarness.changed_files_report.__code__
+    try:
+        with serve([text_body("VERDICT: OK")] * 2) as (url, requests):
+            settings: dict[str, Any] = {
+                "container": live.id, "verifier_timeout": 10, "reviewer": SCRIPTED_MODEL,
+                "max_reviews": 3, "model_config": {"base_url": url, "api_key": "local"}}
+            harness = _harness(tmp_path, **settings)
+            harness.on_llm_call([])
+            _write_in(live, VERIFIER, "exit 0")
+            _write_in(live, "/app/out.txt", "first draft")
+            done: dict[str, Any] = {"success": True, "summary_in_html": "<p>Done.</p>"}
+            with Pauses(Pause(report, partial(_run_in, live, "mv /app /app.away")),
+                        Pause(coding_sea.changed_paths.__code__, partial(_run_in, live, back))):
+                assert harness.on_tool_call("finish", dict(done)) == ALLOW
+            _run_in(live, back, {})
+            assert "first draft" in json.dumps(requests[0]) and not harness.review_wanted()
+            unlisted = _harness(tmp_path, **settings)
+            _run_in(live, "mv /app /app.away", {})
+            unlisted.on_llm_call([])
+            _run_in(live, back, {})
+            assert unlisted.file_baseline is None
+            assert unlisted.on_tool_call("finish", dict(done)) == ALLOW
+            assert "(no file tracking)" in json.dumps(requests[1])
+            assert unlisted.review_snapshot is None and unlisted.review_wanted()
+    finally:
+        live.remove(force=True)
+
+
+@pytest.mark.parametrize("billed", [False, True])
+def test_a_stop_during_the_review_propagates_and_logs_its_spend(
+    tmp_path: Path, billed: bool
+) -> None:
     """The run's Stop ends a review in flight; what the call cost is still the trial's.
 
     The scripted server sets the run's stop event once the review request
@@ -2016,7 +2296,13 @@ def test_a_stop_during_the_review_propagates_and_logs_its_spend(tmp_path: Path) 
     before any reply was billed, so the logged spend is zero; a reply
     billed before the stop landed would be the event's cost.  The thread's
     stop event is the run's again afterwards.
+
+    With *billed* the stop lands on the retry of an attempt that answered
+    nothing and was billed (600 tokens): the one record carries that
+    attempt's spend too, which was the reviewer's local until the retry
+    returned and so lost.
     """
+    script = [text_body(""), STALL] if billed else [STALL]
     live = _live_container("python:3.11-slim", "mkdir -p /app && printf hello > /app/out.txt")
     if live is None:
         pytest.skip("Docker is not available")
@@ -2029,7 +2315,7 @@ def test_a_stop_during_the_review_propagates_and_logs_its_spend(tmp_path: Path) 
     stop_signal.set_thread_stop_event(run_stop)
     _StallingHandler.release.clear()
     try:
-        with serve([STALL], handler_base=Stopping) as (url, requests):
+        with serve(script, handler_base=Stopping) as (url, requests):
             harness = _harness(tmp_path, container=live.id, verifier_timeout=10,
                                reviewer=SCRIPTED_MODEL,
                                model_config={"base_url": url, "api_key": "local"})
@@ -2037,7 +2323,7 @@ def test_a_stop_during_the_review_propagates_and_logs_its_spend(tmp_path: Path) 
             _write_in(live, VERIFIER, "exit 0")
             with pytest.raises(KeyboardInterrupt):
                 harness.review_verdict({"success": True, "summary_in_html": "<p>Done.</p>"})
-            assert run_stop.is_set() and len(requests) == 1
+            assert run_stop.is_set() and len(requests) == len(script)
         assert stop_signal.get_thread_stop_event() is run_stop
     finally:
         _StallingHandler.release.set()
@@ -2045,9 +2331,357 @@ def test_a_stop_during_the_review_propagates_and_logs_its_spend(tmp_path: Path) 
         live.remove(force=True)
     assert (harness.reviews, harness.failed_reviews) == (0, 0)
     reviews = _events(tmp_path, "review")
-    assert [(r["failed"], r["error"], r["model"], r["cost_usd"], r["tokens"]) for r in reviews] == [
-        (True, "stopped", SCRIPTED_MODEL, 0.0, 0)]
-    assert coding_sea.review_usage(tmp_path / "trajectory.jsonl") == (0.0, 0)
+    assert [(r["failed"], r["error"], r["model"]) for r in reviews] == [
+        (True, "stopped", SCRIPTED_MODEL)]
+    cost, tokens = coding_sea.review_usage(tmp_path / "trajectory.jsonl")
+    assert (cost, tokens) == (reviews[0]["cost_usd"], reviews[0]["tokens"])
+    assert (cost > 0, tokens) == ((True, 600) if billed else (False, 0))
+
+
+def _stop_once_present(live: Any, marker: str, stop: threading.Event) -> None:
+    """Set *stop* once the file *marker* exists in the container (a thread's body)."""
+    end = time.monotonic() + 30
+    while live.exec_run(["test", "-e", marker]).exit_code != 0 and time.monotonic() < end:
+        time.sleep(0.1)
+    stop.set()
+
+
+def test_a_stop_ends_the_scripts_of_either_gate(tmp_path: Path) -> None:
+    """The run's Stop reaches a give-up's checks as a success claim's, and the scripts they run.
+
+    The verifier a give-up started is killed in the container when the
+    stop is set (its process tree; the private shell it ran with is
+    removed) instead of running on for its 20 s, and the stop propagates
+    out of the gate: no verdict, no ``giveup_check``.  A gate entered
+    after the stop starts no script.
+    """
+    live = _live_container("python:3.11-slim", "mkdir -p /app && printf hello > /app/out.txt")
+    if live is None:
+        pytest.skip("Docker is not available")
+    run_stop = threading.Event()
+    outer = stop_signal.get_thread_stop_event()
+    stop_signal.set_thread_stop_event(run_stop)
+    try:
+        harness = _harness(tmp_path, container=live.id, verifier_timeout=60)
+        harness.on_llm_call([])
+        _write_in(live, VERIFIER, "touch /app/started; sleep 21; touch /app/late")
+        threading.Thread(target=_stop_once_present, args=(live, "/app/started", run_stop),
+                         daemon=True).start()
+        started = time.monotonic()
+        with pytest.raises(KeyboardInterrupt):
+            harness.on_tool_call("finish", {"success": False, "summary_in_html": "<p>No.</p>"})
+        assert time.monotonic() - started < 15
+        assert not [cmd for _ppid, cmd in (harness.process_snapshot() or {}).values()
+                    if cmd.startswith("sleep 21")]
+        _write_in(live, VERIFIER, "touch /app/ran")
+        with pytest.raises(KeyboardInterrupt):
+            harness.on_tool_call("finish", {"success": True, "summary_in_html": "<p>Done.</p>"})
+        left = live.exec_run(["sh", "-c", "ls -d /.kiss-shell-* /app/ran /app/late 2>/dev/null"])
+        assert left.output == b""
+    finally:
+        stop_signal.set_thread_stop_event(outer)
+        live.remove(force=True)
+    assert _events(tmp_path, "giveup_check") == [] and harness.checkpoints == []
+
+
+def test_a_stop_ends_the_independent_checks_author_and_logs_its_spend(tmp_path: Path) -> None:
+    """The author of the independent check has the run's stop event: a Stop ends its model call.
+
+    The scripted server sets the run's stop once the author's request is
+    recorded and holds it for ten seconds: the author's thread, started
+    from a thread that has the stop event, gives the request up and ends,
+    and what the author spent is logged (``blind_verifier_written``) for
+    the trial's cost; no second author is tried.
+    """
+    run_stop = threading.Event()
+
+    class Stopping(_StallingHandler):
+        stop = run_stop
+
+    outer = stop_signal.get_thread_stop_event()
+    stop_signal.set_thread_stop_event(run_stop)
+    _StallingHandler.release.clear()
+    try:
+        with serve([STALL], handler_base=Stopping) as (url, requests):
+            harness = _harness(tmp_path, container="no-such-container",
+                               blind_verifier=SCRIPTED_MODEL,
+                               model_config={"base_url": url, "api_key": "local"})
+            harness.start_blind_author()
+            assert harness.blind_thread is not None and run_stop.wait(30)
+            harness.blind_thread.join(5)
+            assert not harness.blind_thread.is_alive() and len(requests) == 1
+    finally:
+        _StallingHandler.release.set()
+        stop_signal.set_thread_stop_event(outer)
+    written = _events(tmp_path, "blind_verifier_written")
+    assert [(w["error"], w["script"], w["cost_usd"]) for w in written] == [("stopped", "", 0.0)]
+    assert harness.blind_script == "" and not harness.blind_retried
+
+
+def test_the_independent_checks_author_ends_at_its_deadline(tmp_path: Path) -> None:
+    """An author whose model call never ends is stopped at its deadline, and the gate goes on.
+
+    Steps and budget bound no single call: the scripted server holds the
+    author's request, nothing stops the run, and a finish that asks for
+    the check (``blind_script_ready``) waited for as long as the call
+    took.  The author's spend is logged as a stopped one's.  The deadline
+    is the trial's (config ``blind_author_deadline``), one second here: an
+    author that a loaded host kept from sending its request in that time
+    ends the same way, with none sent.
+    """
+    _StallingHandler.release.clear()
+    try:
+        with serve([STALL], handler_base=_StallingHandler) as (url, requests):
+            harness = _harness(tmp_path, container="no-such-container",
+                               blind_verifier=SCRIPTED_MODEL, blind_author_deadline=1,
+                               model_config={"base_url": url, "api_key": "local"})
+            assert harness.blind_script_ready() == "" and len(requests) <= 1
+    finally:
+        _StallingHandler.release.set()
+    written = _events(tmp_path, "blind_verifier_written")
+    assert [(w["error"], w["script"]) for w in written] == [("stopped", "")]
+    assert not harness.blind_retried
+
+
+def _starve_from(name: str, limit: contextlib.ExitStack, frame_locals: dict[str, Any]) -> bool:
+    """Lower the process limit as the thread called *name* is started; hold nobody."""
+    if frame_locals["self"].name == name:
+        limit.enter_context(nproc_limit_lowered_to_one())
+    return False
+
+
+def test_a_stage_whose_thread_cannot_start_is_a_failed_stage(tmp_path: Path) -> None:
+    """A gate stage that cannot be started fails like one that raised; the others still run.
+
+    The process runs out of threads as the second stage is started: the
+    error left the first stage running unwaited and reached the tool-call
+    hook, which let the finish through unchecked.
+    """
+    if not thread_start_can_be_starved():
+        pytest.skip("RLIMIT_NPROC does not starve Thread.start here")
+    harness = _harness(tmp_path, container="no-such-container")
+    results: dict[str, Any] = {}
+    with contextlib.ExitStack() as limit, Pause(
+        threading.Thread.start.__code__, partial(_starve_from, "gate-second", limit)
+    ):
+        seconds = harness.run_at_once("gate", results, {
+            "first": (partial(str, "ran"), coding_sea.failed_stage),
+            "second": (partial(str, "never"), coding_sea.failed_stage)})
+    assert results["first"] == "ran" and seconds["second"] == 0.0
+    assert results["second"].startswith(
+        "Not finished: a check of the gate could not run (RuntimeError(")
+    errors = _events(tmp_path, "hook_error")
+    assert [e["hook"] for e in errors] == ["gate:second"]
+
+
+def _until_stopped(running: threading.Event, ended: threading.Event) -> str:
+    """A gate stage that runs until its thread's stop event is set."""
+    stop = stop_signal.get_thread_stop_event()
+    running.set()
+    if stop is not None and stop.wait(60):
+        ended.set()
+    return "stopped"
+
+
+def _interrupt_once(running: threading.Event, thread: int) -> None:
+    """Throw a tool-call interrupt into *thread* once *running* is set (a thread's body)."""
+    if running.wait(60):
+        tool_interrupt.inject_async_exception(thread, tool_interrupt.ToolCallInterrupted)
+
+
+def test_an_unwound_gate_wait_stops_its_stages_and_waits_for_them(tmp_path: Path) -> None:
+    """An exception thrown into the gate's wait ends the stages before it propagates.
+
+    Nothing has set the run's stop event here: the stage, left running,
+    would have gone on working in the container while the run ended.
+    """
+    harness = _harness(tmp_path, container="no-such-container")
+    running, ended = threading.Event(), threading.Event()
+    interrupter = threading.Thread(
+        target=_interrupt_once, args=(running, threading.get_ident()), daemon=True)
+    interrupter.start()
+    with pytest.raises(tool_interrupt.ToolCallInterrupted):
+        harness.run_at_once("gate", {}, {
+            "held": (partial(_until_stopped, running, ended), coding_sea.failed_stage)})
+    assert ended.is_set()
+    interrupter.join(10)
+
+
+def _stop_seen(seen: list[bool]) -> str:
+    """A gate stage that notes whether its thread's stop event is set as it starts."""
+    stop = stop_signal.get_thread_stop_event()
+    seen.append(stop is not None and stop.is_set())
+    return "ran"
+
+
+def _once_noted(name: str, seen: list[bool], frame_locals: dict[str, Any]) -> bool:
+    """Hold the start of the thread called *name* until a stage has noted its stop."""
+    if frame_locals["self"].name == name:
+        wait_for(partial(bool, seen), 30)
+    return False
+
+
+def test_a_gate_entered_after_the_stop_shows_it_to_every_stage_from_its_start(
+    tmp_path: Path,
+) -> None:
+    """A run stopped before its gate starts no stage that takes the run for a live one.
+
+    The stages have a stop event of the gate's, which got the run's Stop
+    only once the gate waited for them: the first stage, started while the
+    second was still to start (held here until the first has looked), saw
+    no Stop and could run its script.
+    """
+    run_stop = threading.Event()
+    run_stop.set()
+    outer = stop_signal.get_thread_stop_event()
+    stop_signal.set_thread_stop_event(run_stop)
+    seen: list[bool] = []
+    try:
+        harness = _harness(tmp_path, container="no-such-container")
+        with Pause(threading.Thread.start.__code__, partial(_once_noted, "gate-second", seen)), \
+                pytest.raises(KeyboardInterrupt):
+            harness.run_at_once("gate", {}, {
+                "first": (partial(_stop_seen, seen), coding_sea.failed_stage),
+                "second": (partial(_stop_seen, seen), coding_sea.failed_stage)})
+    finally:
+        stop_signal.set_thread_stop_event(outer)
+    assert seen == [True, True]
+
+
+@pytest.mark.parametrize("ending", ["implicit", "pause", "restart", "gone"])
+def test_a_run_the_harness_ends_stops_the_independent_checks_author(
+    tmp_path: Path, ending: str
+) -> None:
+    """The author of the independent check does not outlive a run the harness itself ends.
+
+    A second text-only finish, a pause or a context restart that the restart
+    budget denies, and a container that is gone end the run from a hook.  The
+    author, held here in its model call, worked on with its shell in the
+    container for up to its deadline, and logged its spend after the runner
+    had added up the trial's.  Each of these ends now stops it and waits for
+    its record; the first text-only finish (vetoed: the run goes on) does not.
+
+    The trial that is gone is a bridged one whose bridge cannot answer: that
+    a container is gone only a reachable Docker daemon can say (one that is
+    down is taken for a hiccup and the trial goes on), and the Windows test
+    machine has none.  The bridge is at port 0, which every system refuses at
+    once: a closed port costs Windows two seconds a request, six before this
+    end, of the ten the author's model call is held here.
+    """
+    container = "exec:http://127.0.0.1:0" if ending == "gone" else "no-such-container"
+    asked = threading.Event()
+
+    class Asked(_StallingHandler):
+        stop = asked
+
+    _StallingHandler.release.clear()
+    try:
+        with serve([STALL], handler_base=Asked) as (url, requests):
+            harness = _harness(tmp_path, container=container, restart_budget=1,
+                               blind_verifier=SCRIPTED_MODEL,
+                               model_config={"base_url": url, "api_key": "local"})
+            harness.start_blind_author()
+            author = harness.blind_thread
+            assert author is not None and asked.wait(30)
+            if ending == "implicit":
+                assert not harness.on_tool_call("finish", {}).allowed and author.is_alive()
+                assert harness.on_tool_call("finish", {}) == ALLOW
+            elif ending == "pause":
+                pause = {"success": False, "is_continue": True, "summary_in_html": ""}
+                assert harness.on_tool_call("finish", pause) == ALLOW and not pause["is_continue"]
+            elif ending == "restart":
+                harness.turns = 1  # the next model call is a later session's first
+                start = {"role": "user", "content": "task\n\n# Task Progress (Continuation 1)\n"}
+                with pytest.raises(coding_sea.RestartBudgetError):
+                    harness.on_llm_call([start])
+            else:
+                with pytest.raises(BudgetExceededError):
+                    harness.on_llm_call([])
+            assert not author.is_alive() and len(requests) == 1
+    finally:
+        _StallingHandler.release.set()
+    written = _events(tmp_path, "blind_verifier_written")
+    assert [(w["error"], w["script"]) for w in written] == [("stopped", "")]
+    assert not harness.blind_retried
+
+
+def test_an_interrupted_gate_ends_the_stages_that_wait_for_the_author(tmp_path: Path) -> None:
+    """An interrupt thrown into a real gate ends the stages that wait for the check's author.
+
+    The author was started at the first model call, with the run's stop
+    event (none is set here), and the independent check's stage waited for
+    its thread without looking at its own: the interrupted gate waited out
+    its drain time for a stage that nothing was going to end, and the stage
+    went on to write the script once the author had ended.  Now the stage
+    gives the wait up on the gate's stop.  The author works on: an
+    interrupted tool call does not end its task, whose next finish needs
+    the check; where the harness ends the run it stops the author.
+    """
+    asked, waiting = threading.Event(), threading.Event()
+
+    class Asked(_StallingHandler):
+        stop = asked
+
+    interrupter = threading.Thread(
+        target=_interrupt_once, args=(waiting, threading.get_ident()), daemon=True)
+    _StallingHandler.release.clear()
+    try:
+        with serve([STALL], handler_base=Asked) as (url, requests):
+            harness = _harness(tmp_path, container="no-such-container",
+                               blind_verifier=SCRIPTED_MODEL,
+                               model_config={"base_url": url, "api_key": "local"})
+            harness.start_blind_author()
+            author = harness.blind_thread
+            assert author is not None and asked.wait(30)
+            interrupter.start()
+            with Pause(coding_sea.ContainerHarness.blind_script_ready.__code__,
+                       partial(noted, waiting)), pytest.raises(tool_interrupt.ToolCallInterrupted):
+                harness.on_tool_call("finish", {"success": True, "summary_in_html": "<p>Done.</p>"})
+            assert not [t for t in threading.enumerate() if t.name.startswith("gate-")]
+            assert author.is_alive()
+            harness.stop_blind_author()
+            assert not author.is_alive() and len(requests) == 1
+    finally:
+        _StallingHandler.release.set()
+        interrupter.join(10)
+    written = _events(tmp_path, "blind_verifier_written")
+    assert [(w["error"], w["script"]) for w in written] == [("stopped", "")]
+
+
+def _take_blind_script(harness: coding_sea.ContainerHarness, scripts: list[str]) -> None:
+    """Append the independent check a gate stage gets (a thread's body)."""
+    scripts.append(harness.blind_script_ready())
+
+
+def test_two_stages_asking_for_an_unwritten_independent_check_get_the_one_author(
+    tmp_path: Path,
+) -> None:
+    """A finish before any model call: the review and the check both start the author, once.
+
+    The first stage is held while it builds the author's thread, the launch
+    decided and no thread published yet.  The second took that for an author
+    that had delivered nothing and went on with no script (the gate then
+    passed an independent check it never ran); now it waits for the launch
+    and then for the author, and both get the script the one author wrote.
+    """
+    scripts: list[str] = []
+    with serve([tool_call_body("finish", {"script": "exit 3"}, 100)]) as (url, requests):
+        harness = _harness(tmp_path, container="no-such-container", blind_verifier=SCRIPTED_MODEL,
+                           model_config={"base_url": url, "api_key": "local"})
+        first, second = (threading.Thread(target=_take_blind_script, args=(harness, scripts),
+                                          daemon=True) for _ in range(2))
+        with Pause(coding_sea.thread_context.__code__, partial(on_thread, first)) as launching:
+            first.start()
+            assert launching.paused.wait(30), "the first stage never built the author's thread"
+            second.start()
+            second.join(1)  # the old code's second stage has returned by now
+            launching.release()
+            first.join(60)
+            second.join(60)
+        assert not first.is_alive() and not second.is_alive() and len(requests) == 1
+    assert scripts == ["exit 3", "exit 3"]
+    stages = [s for s in _events(tmp_path, "gate_stage") if s["stage"] == "blind_author"]
+    assert [s["outcome"] for s in stages] == ["pass"]
 
 
 def test_inventory_is_appended_at_a_context_restart(tmp_path: Path) -> None:
@@ -2093,12 +2727,12 @@ def test_inventory_is_appended_at_a_context_restart(tmp_path: Path) -> None:
             {"role": "tool", "content": "REFUSED: " + coding_sea.VERIFIER_MISSING_VERDICT},
         ]
         harness.on_llm_call(results)
-        assert harness.commands_run == [("ls /app", "0"), ("false", "1"),
-                                        ("python3 train.py", "timeout"), ("make", "background")]
+        assert harness.exit_codes == {"ls /app": "0", "false": "1",
+                                      "python3 train.py": "timeout", "make": "background"}
         # a turn whose results do not pair up with its calls records nothing
         assert harness.on_tool_call("Bash", {"command": "true"}) == ALLOW
         harness.on_llm_call([{"role": "tool", "content": "a"}, {"role": "tool", "content": "b"}])
-        assert len(harness.commands_run) == 4
+        assert len(harness.exit_codes) == 4
         # a plain turn is not a restart
         plain = [{"role": "user", "content": [{"type": "tool_result", "content": "x"}]}]
         harness.on_llm_call(plain)
@@ -2204,13 +2838,23 @@ def test_review_usage_counts_only_the_records_after_the_offset(tmp_path: Path) -
         fh.write(json.dumps({"event": "verifier", "exit_code": 0}) + "\n")
     assert coding_sea.review_usage(log) == (0.75, 75)
     assert coding_sea.review_usage(log, offset) == (0.5, 50)
+    # A record ends at its LF only: the Unicode line separators a model may write
+    # are text inside the JSON string, and a lone surrogate (a provider's broken
+    # escape) is logged as its escape instead of ending the trial with an encode error.
+    harness = _harness(tmp_path, container="no-such-container")
+    offset = log.stat().st_size
+    for answer in ("A\u2028B", "A\u2029B", "A\u0085B", "A\udc80B"):
+        harness._log({"event": "review", "answer": answer, "cost_usd": 1.25, "tokens": 5})
+    logged = coding_sea.trajectory_events(log, offset)
+    assert [e["answer"] for e in logged] == ["A\u2028B", "A\u2029B", "A\u0085B", "A\udc80B"]
+    assert coding_sea.review_usage(log, offset) == (5.0, 20)
 
 
 def test_changed_files_report_without_tracking(tmp_path: Path) -> None:
     harness = _harness(tmp_path, container="no-such-container")
-    assert harness.changed_files_report() == "(no file tracking)"
+    assert harness.changed_files_report({}) == "(no file tracking)"
     harness.file_baseline = {}
-    assert harness.changed_files_report() == "(no file tracking)"
+    assert harness.changed_files_report(harness.file_snapshot()) == "(no file tracking)"
 
 
 @dataclass
@@ -2481,21 +3125,22 @@ def _touch(path: Path) -> str:
 
 
 def _late_toucher(late: Path, pidfile: Path) -> str:
-    """A command whose background subshell's pid is recorded, then touches *late* after 6 s.
+    """A command whose background subshell's pid is recorded, then touches *late* after 600 s.
 
-    Killing the tree is proven without waiting the 6 s out: once the
-    recorded subshell is dead (:func:`_dead`) and *late* is absent, the
-    touch can never land; a surviving subshell would have touched *late*
-    before dying on its own, within the wait's 10 s.  The 6 s
-    leave the bridge's tagged-tree sweep (a ``/proc`` scan in its own
-    subprocess, after the 1 s command timeout) 5 s on a loaded CI box;
-    at 2 s the touch landed first under a parallel full-suite run.  The
-    pid lands in *pidfile* atomically, so the file's existence means
-    the pid is readable.
+    Killing the tree is proven without a race against the touch: the
+    subshell outlives every wait of a test unless it is killed, so once
+    it is dead (:func:`_dead`) and *late* is absent, the touch can never
+    land; a subshell that lost only its ``sleep`` would have touched
+    *late* before ending.  How long the bridge's tagged-tree sweep takes
+    (a ``/proc`` scan in its own subprocess: a quarter of a second on an
+    idle 80-core box, 12 s with 40 busy loops on its core) only bounds
+    the wait: a touch after 6 s landed first under a parallel full-suite
+    run.  The pid lands in *pidfile* atomically, so the file's existence
+    means the pid is readable.
     """
     pid = shlex.quote(str(pidfile))
     record = f"echo $! > {pid}.tmp && mv {pid}.tmp {pid}"
-    return f"(sleep 6; {_touch(late)}) & {record}; wait"
+    return f"(sleep 600; {_touch(late)}) & {record}; wait"
 
 
 def _bridged_workdir(tmp_path: Path) -> tuple[Path, _Loop, ExecBridgeServer]:
@@ -2514,11 +3159,12 @@ def _close(server: ExecBridgeServer, loop: _Loop) -> None:
     is closed only once the reapers are gone: a sweep handed to a closed
     loop would raise on the reaper thread instead.  A reaper that does
     not end fails the test, but the server and the loop are closed all
-    the same, so the failure does not hold the process open.
+    the same, so the failure does not hold the process open.  A reaper
+    ends with the sweep it is in, which a loaded box takes its time for.
     """
     server.environment.kill_all()
     try:
-        assert wait_for(_no_reaper_thread, 10)
+        assert wait_for(_no_reaper_thread, 120)
     finally:
         server.close()
         loop.close()
@@ -2628,7 +3274,7 @@ def test_exec_bridge_runs_the_file_tools_and_the_harness(
         assert {Path(p).name for p in snapshot} == {"data.txt", "new.py"}
         harness.on_llm_call([])
         (workdir / "data.txt").write_text("v2\n")
-        assert "(modified)" in harness.changed_files_report()
+        assert "(modified)" in harness.changed_files_report(harness.file_snapshot())
         done = {"success": True, "summary_in_html": "done"}
         verifier_path = tmp_path / "kiss-verify.sh"
         assert not harness.on_tool_call("finish", done).allowed
@@ -2637,9 +3283,10 @@ def test_exec_bridge_runs_the_file_tools_and_the_harness(
         # no daemon to read through: the checks run with the environment's
         # own bash, and the checkpoint's digest comes from its sha256sum
         assert harness.host_shell is None
-        archive = tmp_path / "kiss-checkpoints" / "verified.tar"
+        (archive,) = (tmp_path / "kiss-checkpoints").iterdir()
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
         assert harness.checkpoint_digests["verified"] == digest
+        assert str(archive) == coding_sea.checkpoint_archive("verified", digest)
         # a rollback brings the tree back as it was checkpointed
         (workdir / "data.txt").write_text("v3\n")
         assert harness.rollback("verified") == f"Restored {workdir} from checkpoint 'verified'."
@@ -2652,9 +3299,14 @@ def test_exec_bridge_runs_the_file_tools_and_the_harness(
         verifier_path.write_text("sleep 10\n")
         slow_verdict = harness.on_tool_call("finish", done)
         assert not slow_verdict.allowed and "did not finish" in slow_verdict.text
-        # the process snapshot and the test-context grep go through the bridge too
-        # (the environment is this host, so the snapshot lists this very process)
-        assert os.getpid() in {pid for pid, _start in harness.process_snapshot()}
+        # the process snapshot and the test-context grep go through the bridge too.  The
+        # environment is this host, so a snapshot lists this very process; the listing
+        # forks for every process of the host (2 s on an idle 80-core box, 215 s with 40
+        # busy loops on its core), and one that is not over at the exec's 60 s is no
+        # snapshot.  ``test_a_bridged_harness_lists_its_environments_processes`` takes
+        # one where the processes are few.
+        processes = harness.process_snapshot()
+        assert processes is None or os.getpid() in {pid for pid, _start in processes}
         from kiss.agents.seas.coding import coding_test_context
 
         (workdir / "test_data.py").write_text("def test_x():\n    helper\n")
@@ -2668,6 +3320,32 @@ def test_exec_bridge_runs_the_file_tools_and_the_harness(
     assert harness.container_run(["true"]) is None
 
 
+def _bridged_census_scenario(cwd: str) -> None:
+    """What :func:`test_a_bridged_harness_lists_its_environments_processes` runs as pid 1."""
+    workdir, loop, server = _bridged_workdir(Path(cwd))
+    try:
+        config = Path(cwd) / "config.json"
+        config.write_text(json.dumps({
+            "container": f"exec:{server.url}", "workdir": str(workdir), "prompt": "p",
+            "model": "m", "trajectory": str(Path(cwd) / "trajectory.jsonl"),
+        }))
+        snapshot = coding_sea.ContainerHarness(str(config)).process_snapshot()
+        assert snapshot is not None and os.getpid() in {pid for pid, _start in snapshot}
+        assert not [cmd for _ppid, cmd in snapshot.values() if "KISS_PS=1" in cmd]
+    finally:
+        _close(server, loop)
+
+
+def test_a_bridged_harness_lists_its_environments_processes(tmp_path: Path) -> None:
+    """The process snapshot of a bridged trial lists the environment's processes, not its own.
+
+    In a PID namespace of its own the environment has a handful of
+    processes, however many the host runs: the listing, which forks for
+    each, is over long before the exec's deadline on a loaded box too.
+    """
+    _run_as_pid_1(_bridged_census_scenario, tmp_path)
+
+
 @linux_only
 def test_exec_bridge_kills_the_command_tree(tmp_path: Path) -> None:
     """A timed-out or stopped command's whole process tree is killed on the environment."""
@@ -2676,7 +3354,7 @@ def test_exec_bridge_kills_the_command_tree(tmp_path: Path) -> None:
     late, pidfile = tmp_path / "late", tmp_path / "pid"
     try:
         assert exec_bridge.bridge_exec(server.url, _late_toucher(late, pidfile), 1) == (None, "")
-        assert wait_for(partial(_dead, pidfile), 10) and not late.exists()
+        assert wait_for(partial(_dead, pidfile), 120) and not late.exists()
         # a Stop while a command runs ends the wait at once and kills the command
         pidfile.unlink()
         stop = _stop_when(pidfile.exists)
@@ -2684,7 +3362,7 @@ def test_exec_bridge_kills_the_command_tree(tmp_path: Path) -> None:
         stopped = exec_bridge.bridge_exec(server.url, _late_toucher(late, pidfile), 30, stop)
         assert stopped == (-1, "Killed: the task was stopped.")
         assert time.monotonic() - started < 5
-        assert wait_for(partial(_dead, pidfile), 10) and not late.exists()
+        assert wait_for(partial(_dead, pidfile), 120) and not late.exists()
     finally:
         _close(server, loop)
 
@@ -2736,24 +3414,25 @@ def test_bridge_kill_covers_a_launch_the_provider_delays(tmp_path: Path) -> None
         # ``/exec`` is read, which is the reordered case pinned at the end)
         stop = _stop_when(partial(_launch_pending, server))
         stopped = exec_bridge.bridge_exec(
-            server.url, f"sleep 20; {_touch(late)} # DELAY-ME", 30, stop)
+            server.url, f"sleep 600; {_touch(late)} # DELAY-ME", 900, stop)
         assert stopped == (-1, "Killed: the task was stopped.")
         assert not late.exists() and server.pending  # the launch is still pending
         environment.gate.set()  # the provider launches the command now: the reaper gets it
-        # the exec ends (the launch leaves ``pending``) only once its tree is dead: had the
-        # reaper missed it, the shell would have touched ``late`` before ending on its own,
-        # within the wait's 30 s.  The 20 s cover two of the reaper's sweeps and the pause
+        # the exec ends (the launch leaves ``pending``) within the wait only once the reaper
+        # has killed its tree: a command it missed sleeps on for ten minutes, under a
+        # deadline of fifteen.  The wait covers two of the reaper's sweeps and the pause
         # between them: a sweep that is under way when the command starts does not see it
         # (it lists ``/proc`` once, as it starts).  A sweep is a host-wide ``/proc`` scan in
-        # its own subprocess: 0.3 s on an idle 80-core box, 3.3 s with 240 busy loops on
-        # it, where a 6 s touch landed first in 11 runs of 12 (and once under a parallel
-        # full-suite run, 2026-11-12), as a 2 s one had with 100 (2026-10-29).
-        assert wait_for(partial(_exec_cleaned_up, server), 30)
+        # its own subprocess: 0.3 s on an idle 80-core box, 12 s with 40 busy loops on its
+        # core.  A command that touched ``late`` after 20 s did so before the reaper got
+        # to it under a parallel full-suite run, as 6 s and 2 s ones had before it.
+        assert wait_for(partial(_exec_cleaned_up, server), 120)
         assert not late.exists()
-        # /kill before /exec (request threads reordered): the command never runs
-        assert exec_bridge._request(server.url, "/kill", {"token": "t1"}, 10) == {"ok": True}
+        # /kill before /exec (request threads reordered): the command never runs (the
+        # bridge sweeps before it answers a /kill, hence the request's two minutes)
+        assert exec_bridge._request(server.url, "/kill", {"token": "t1"}, 120) == {"ok": True}
         reply = exec_bridge._request(
-            server.url, "/exec", {"command": _touch(late), "timeout": 5, "token": "t1"}, 10)
+            server.url, "/exec", {"command": _touch(late), "timeout": 5, "token": "t1"}, 120)
         assert reply == {"exit_code": -1, "output": ""} and not late.exists()
         assert not server.cancelled
     finally:

@@ -42,7 +42,7 @@ from websockets.asyncio.server import ServerConnection
 
 import kiss.agents.sorcar.persistence as th
 import kiss.core.config
-from kiss.agents.sorcar import local_endpoint
+from kiss.agents.sorcar import daemon_client, local_endpoint
 from kiss.server import agent_state
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.local_ws import _generate_self_signed_cert, fake_daemon
@@ -67,13 +67,18 @@ def _restore_persistence(saved: tuple[Path, Path]) -> None:
 
 
 def _run_helper(
-    endpoint_file: Path, timeout: float = 5.0, strict: bool = False
+    endpoint_file: Path, timeout: float = 5.0, strict: bool = False, handover: bool = False,
+    hold: str = "",
 ) -> subprocess.CompletedProcess[str]:
     """Run the helper script with ``KISS_SORCAR_LOCAL`` overridden."""
     env = os.environ.copy()
     env["KISS_SORCAR_LOCAL"] = str(endpoint_file)
     if strict:
         env["KISS_ACTIVE_TASKS_STRICT"] = "1"
+    if handover:
+        env["KISS_ACTIVE_TASKS_HANDOVER"] = "1"
+    if hold:
+        env["KISS_ACTIVE_TASKS_HOLD"] = hold
     # Windows reports a refused loopback connect only after ~2 s.
     env["KISS_ACTIVE_TASKS_TIMEOUT"] = "5.0" if sys.platform == "win32" else "2.0"
     return subprocess.run(
@@ -189,7 +194,40 @@ class TestCheckActiveTasksScript(IsolatedAsyncioTestCase):
             f"stderr={result.stderr}\nstdout={result.stdout}",
         )
         self.assertIn("idle (count=0)", result.stderr)
-        self.assertEqual(result.stdout, "")
+        # An idle daemon names its record file too: install.sh leaves it
+        # an update that the daemon would not survive.
+        self.assertEqual(
+            result.stdout, str(Path(self.tmpdir) / ".kiss-web.restart-pending") + "\n",
+        )
+
+    async def test_idle_answer_with_a_hold_admits_no_task_for_the_restart(self) -> None:
+        """A task submitted after an idle answer that carries a hold is refused.
+
+        The installer stops or restarts the daemon right after an idle answer, and
+        a task the daemon admitted in between was ended by that (audit V12-1).  A
+        busy daemon holds nothing back, nor does a probe that asks for no hold:
+        shown on the daemon's own word, as a run it admits would be a real task.
+        """
+        agents = self.server._agent_server
+        active = agent_state.AgentState(
+            "77", tab_id="busy-tab", server_owned=True, is_task_active=True,
+        )
+        for hold, busy, code in (("soon", False, 0), ("20", True, 1)):
+            if busy:
+                agent_state.register(active)
+            try:
+                result = await asyncio.to_thread(_run_helper, self.endpoint_file, hold=hold)
+            finally:
+                agent_state.unregister("77", active)
+            self.assertEqual((result.returncode, agents._restart_hold_until), (code, 0.0))
+        result = await asyncio.to_thread(_run_helper, self.endpoint_file, hold="20")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with self.assertRaises(daemon_client.RunRefusedError) as refused:
+            await asyncio.to_thread(
+                daemon_client.run, "after the idle answer",
+                endpoint_file=self.endpoint_file, timeout=10,
+            )
+        self.assertIn("wait for the daemon to restart", str(refused.exception))
 
     async def test_active_task_exits_one(self) -> None:
         """Helper exits 1 when an active task is present.
@@ -242,6 +280,67 @@ class TestCheckActiveTasksScript(IsolatedAsyncioTestCase):
             self.assertEqual(result.stdout, "")
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
+
+    async def test_a_daemon_that_names_no_record_file_cannot_take_an_update_over(self) -> None:
+        """With ``KISS_ACTIVE_TASKS_HANDOVER`` an idle daemon without a record file exits 1.
+
+        Without it the same daemon is idle (0); a daemon that names its
+        file is fit to take an update over (0, the file on stdout).  An
+        endpoint file that cannot be read counts as no daemon (0) only
+        without it: the daemon that wrote the file may run.
+        """
+        scratch = Path(tempfile.mkdtemp())
+        handler = _one_shot_handler([b'{"type":"activeTasksResponse","count":0,"tabs":[]}\n'])
+        try:
+            async with fake_daemon(scratch, handler) as endpoint_file:
+                plain = await asyncio.to_thread(_run_helper, endpoint_file, 5.0, True)
+                asked = await asyncio.to_thread(_run_helper, endpoint_file, 5.0, True, True)
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+        self.assertEqual((plain.returncode, plain.stdout), (0, ""), plain.stderr)
+        self.assertEqual((asked.returncode, asked.stdout), (1, ""), asked.stderr)
+        self.assertIn("names no file to leave an update in", asked.stderr)
+        fit = await asyncio.to_thread(_run_helper, self.endpoint_file, 5.0, True, True)
+        self.assertEqual(
+            (fit.returncode, fit.stdout),
+            (0, str(Path(self.tmpdir) / ".kiss-web.restart-pending") + "\n"),
+            fit.stderr,
+        )
+        broken = Path(self.tmpdir) / "broken.json"
+        broken.write_text("{")
+        absent = await asyncio.to_thread(_run_helper, broken, 5.0, True)
+        unknown = await asyncio.to_thread(_run_helper, broken, 5.0, True, True)
+        self.assertEqual((absent.returncode, absent.stdout), (0, ""), absent.stderr)
+        self.assertEqual((unknown.returncode, unknown.stdout), (1, ""), unknown.stderr)
+        self.assertIn(f"kiss-web endpoint file {broken} cannot be read", unknown.stderr)
+
+    @unittest.skipIf(
+        os.name != "posix" or os.geteuid() == 0, "needs a directory its owner cannot search",
+    )
+    def test_an_endpoint_file_that_cannot_be_looked_for_may_have_a_daemon(self) -> None:
+        """A caller with an update to leave takes a file it may not look for as a daemon's.
+
+        The file lies in a directory that cannot be searched, so reading
+        it and asking whether it exists both fail.  A path that a plain
+        file is in the way of holds no endpoint file: no daemon.
+        """
+        locked = Path(self.tmpdir) / "locked"
+        locked.mkdir()
+        hidden = locked / "sorcar-local.json"
+        hidden.write_text(self.endpoint_file.read_text())
+        locked.chmod(0)
+        try:
+            plain = _run_helper(hidden, 5.0, True)
+            unknown = _run_helper(hidden, 5.0, True, True)
+        finally:
+            locked.chmod(0o700)
+        self.assertEqual((plain.returncode, plain.stdout), (0, ""), plain.stderr)
+        self.assertEqual((unknown.returncode, unknown.stdout), (1, ""), unknown.stderr)
+        self.assertIn(f"kiss-web endpoint file {hidden} cannot be read", unknown.stderr)
+        beyond = self.endpoint_file / "sorcar-local.json"
+        absent = _run_helper(beyond, 5.0, True, True)
+        self.assertEqual((absent.returncode, absent.stdout), (0, ""), absent.stderr)
+        self.assertIn("not present", absent.stderr)
 
     def test_missing_endpoint_file_exits_zero(self) -> None:
         """Helper exits 0 when the endpoint file is absent (daemon dead)."""

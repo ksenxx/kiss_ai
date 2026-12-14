@@ -24,6 +24,7 @@ import socket
 import time
 from pathlib import Path
 
+from kiss.agents.sorcar import machine_channel
 from kiss.agents.sorcar import machines as mach
 from kiss.tests.server.two_client_harness import TwoClientHarness
 
@@ -37,7 +38,12 @@ class HistoryAnsweredInBackgroundTest(TwoClientHarness):
         self.hole.bind(("127.0.0.1", 0))
         self.hole.listen(5)
         self.addCleanup(self.hole.close)
-        machine = mach.Machine("hole", f"https://127.0.0.1:{self.hole.getsockname()[1]}")
+        # The entry of a machine that was added holds its key (this one is no
+        # daemon's): one without a key is an older version's, enrolled first.
+        machine = mach.Machine(
+            "hole", f"https://127.0.0.1:{self.hole.getsockname()[1]}",
+            key=machine_channel.encoded(b"the key of no daemon"),
+        )
         pin = machine.cert_file()
         pin.parent.mkdir(parents=True, exist_ok=True)
         # Any pin lets the link dial; the handshake then hangs on the hole.

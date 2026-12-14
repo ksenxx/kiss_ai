@@ -288,8 +288,17 @@ def _is_currency_code(value: Any) -> TypeGuard[str]:
 
 
 def _is_number(value: Any) -> TypeGuard[float]:
-    """Whether *value* is a finite JSON number (``true`` and ``false`` are not)."""
-    return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
+    """Whether *value* is a finite JSON number (``true`` and ``false`` are not).
+
+    Nor is an integer past the largest float: no share or amount is one,
+    and the arithmetic on the rows is that of floats.
+    """
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _epoch_seconds(iso: Any) -> int | None:

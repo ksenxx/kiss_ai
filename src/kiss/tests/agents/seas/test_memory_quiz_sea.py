@@ -276,6 +276,7 @@ def test_write_stores_the_facts_not_stored_in_one_new_page_per_task(
         "tries it again.",
     ]
     assert tail == (
+        "Tasks waiting for another run: 1.\n"  # the one that could not be questioned
         f"Log: {log_path(memory_root)}\n"
         f"Model calls: 7, $0.00; written by {MODEL}, checked by {JUDGE}."
     )
@@ -406,12 +407,42 @@ def test_a_task_whose_questions_cannot_be_written_or_judged_is_asked_again(
             f"- Task `{task_id[:12]}`: its questions could not be written or judged; another "
             "run tries it again."
         ) in report
+        assert "\nTasks waiting for another run: 1.\n" in report  # it waits like one not tried
         assert len(judged) == len(judge) and not log_path(memory_root).exists()
     with judge_model([stated(1), text_body(SUPPORTED % "pg-ports")]):
         report, _ = run_memory_job(sea, f"--judge {JUDGE}", [questions(Q_PORT)], tmp_path)
     assert "questions: 1; hits: 1;" in report
     assert [r["outcome"] for r in log_records(memory_root)] == ["hit"]
     assert MemoryDir(memory_root).page_names() == ["pg-ports"]
+
+
+def test_a_task_whose_log_lines_were_cut_short_is_asked_again(
+    memory_root: Path, tmp_path: Path
+) -> None:
+    """A run killed inside the lines of one task leaves the task for another run."""
+    persist_task("Move staging postgres", (), REPORT, success=True)
+    MemoryTools(memory_root).memory_write("pg-ports", "The replica listens on port 6433.")
+    sea = MemoryQuizSea()
+    log = log_path(memory_root)
+    for cut in (7, 0):
+        with judge_model([stated(1, 2), *[text_body(SUPPORTED % "pg-ports")] * 2]):
+            report, _ = run_memory_job(
+                sea, f"--judge {JUDGE}", [questions(Q_PORT, Q_BACKUPS)], tmp_path
+            )
+        assert "Memory self-quiz: tasks: 1; questions: 2;" in report
+        # The first run's second line loses its end, as a kill inside the write leaves it.
+        log.write_bytes(log.read_bytes()[: -cut or None])
+    assert len(log.read_text(encoding="utf-8").splitlines()) == 4  # one whole, one cut, two whole
+    report, requests = run_memory_job(sea, "", [], tmp_path)
+    assert report.startswith("Memory self-quiz: tasks: 0; questions: 0;")
+    assert prompts(requests) == []
+    # A line of before the lines were counted is a whole task.
+    older = persist_task("Rotate the keys", (), REPORT, success=True)
+    with log.open("a", encoding="utf-8") as file:
+        file.write(json.dumps({"task": older, "outcome": "hit"}) + "\n")
+    report, requests = run_memory_job(sea, "", [], tmp_path)
+    assert report.startswith("Memory self-quiz: tasks: 0; questions: 0;")
+    assert prompts(requests) == []
 
 
 def test_a_scheduled_run_takes_its_options_from_the_jobs_own_prompt(

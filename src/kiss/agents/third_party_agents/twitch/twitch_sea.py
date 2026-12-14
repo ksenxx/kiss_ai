@@ -35,8 +35,10 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     ChannelConfig,
     ToolMethodBackend,
     channel_main,
+    clear_enrollment,
+    config_file_lock,
+    dump_bounded,
     enroll_credential,
-    save_json_config,
 )
 from kiss.agents.third_party_agents._device_auth import (
     FOLLOW_ITS_INSTRUCTIONS,
@@ -117,30 +119,68 @@ _config = ChannelConfig(
 )
 
 
-def _scrub_config_secrets() -> None:
-    """Remove vault-migrated secrets from config.json.
+def _migrate_legacy_token() -> dict[str, str]:
+    """Return config.json's settings, after moving a legacy ``access_token`` into the vault.
 
-    Finishes the Muse migration automatically: the ``access_token``
-    lives in the vault and the unused ``client_secret`` must not linger
-    in plaintext either; the non-secret ``client_id``/``channel_name``
-    metadata is kept and the file is deleted when nothing else was
-    stored.
+    A token still in the legacy config is the newest user intent
+    (initial migration, or a rotation done while Muse was off): it is
+    stored as a bearer credential replacing any vault entry, and only
+    then scrubbed from the file, together with the unused
+    ``client_secret``, which must not linger in plaintext either.  The
+    non-secret ``client_id``/``channel_name`` metadata is kept, and the
+    file is deleted when nothing else was stored.
+
+    The read, the store and the scrub are one step for every other
+    writer of the config (:func:`config_file_lock`): a save, an
+    enrollment or a clear lands whole before the read (and is what gets
+    migrated) or whole after the scrub (and survives it).
+
+    Returns:
+        The settings as read (the token included when there was one);
+        empty when there is no readable config.
     """
-    try:
-        cfg = json.loads(_config.path.read_text())
-    except (OSError, ValueError):
-        return
-    if not isinstance(cfg, dict) or not ("access_token" in cfg or "client_secret" in cfg):
-        return
-    kept = {k: str(v) for k, v in cfg.items() if k not in ("access_token", "client_secret") and v}
-    if kept:
-        save_json_config(_config.path, kept)
-    else:
-        _config.clear()
+    from kiss.agents.third_party_agents.muse_auth.client import store_credentials
+
+    # Nothing is made for an account without a config, not its lock file either.
+    if not _config.path.exists():
+        return {}
+    with config_file_lock(_config.path):
+        cfg = _config.load_metadata() or {}
+        if cfg.get("access_token"):
+            store_credentials("twitch", {"kind": "bearer", "token": cfg["access_token"]}, [])
+        _config.scrub_secrets_locked(("access_token", "client_secret"))
+    return cfg
+
+
+def _account_row(result: Any) -> dict[str, Any] | None:
+    """Return the account a ``GET /users`` answer names; ``{}`` for an app token, which has none.
+
+    Args:
+        result: The decoded answer, with ``"ok": False`` when Helix refused the read.
+
+    Returns:
+        The first row, or ``None`` when the read failed, is not a list of
+        rows, or names no account: the row's ``id`` is the sender of its
+        chat messages, a non-empty string, and its ``login`` a string.
+    """
+    users = result.get("data") if isinstance(result, dict) else None
+    if not isinstance(users, list) or result.get("ok") is False:
+        return None
+    if not users:
+        return {}
+    user = users[0]
+    if not isinstance(user, dict) or not isinstance(user.get("login", ""), str):
+        return None
+    return user if isinstance(user.get("id"), str) and user["id"] else None
 
 
 class TwitchChannelBackend(ToolMethodBackend):
-    """Channel backend for Twitch Helix API."""
+    """Channel backend for Twitch Helix API.
+
+    ``_wire_lock`` orders what changes the sign-in of one backend: the
+    deferred wiring, a sign-in (stored, then taken over) and a clear
+    (removed, then dropped) each run whole under it.
+    """
 
     def __init__(self, helix_base: str = _HELIX_BASE) -> None:
         self._helix_base: str = helix_base
@@ -165,12 +205,11 @@ class TwitchChannelBackend(ToolMethodBackend):
     def _wire_muse(self) -> bool:
         """Acquire a Twitch surrogate and wire the boundary session.
 
-        An ``access_token`` still in the legacy config is the newest
-        user intent (initial migration, or a rotation done while Muse
-        was off): it is enrolled as a bearer credential replacing any
-        vault entry, and scrubbed from ``config.json`` (together with
-        the unused ``client_secret``) only after the vault holds it.
-        No network round trip happens here.
+        An ``access_token`` still in the legacy config is moved into
+        the vault first (:func:`_migrate_legacy_token`).  The credential
+        may be another account's than the one wired before, so the
+        cached sender id is dropped.  No network round trip happens
+        here.
 
         Returns:
             True when the backend holds a surrogate and boundary session.
@@ -178,20 +217,16 @@ class TwitchChannelBackend(ToolMethodBackend):
         from kiss.agents.third_party_agents.muse_auth.client import (
             MuseBoundarySession,
             mint_surrogate,
-            store_credentials,
         )
 
-        cfg = _config.load_metadata() or {}
-        token = cfg.get("access_token", "")
-        if token:
-            store_credentials("twitch", {"kind": "bearer", "token": token}, [])
+        cfg = _migrate_legacy_token()
         handle = mint_surrogate("twitch")
         if handle is None:
             self._connection_info = "No Twitch credential in the Muse vault or config."
             return False
-        _scrub_config_secrets()
         self._client_id = cfg.get("client_id", "")
         self._access_token = handle.token
+        self._user_id = ""
         self._http = MuseBoundarySession("twitch")
         self._muse = True
         return True
@@ -227,18 +262,66 @@ class TwitchChannelBackend(ToolMethodBackend):
         result: dict[str, Any] = resp.json() if resp.content else {}
         if resp.status_code >= 400:  # pragma: no branch
             result["ok"] = False
+            result.setdefault("status", resp.status_code)
         return result
 
-    def _post(self, path: str, json_body: dict | None = None) -> dict[str, Any]:  # type: ignore[type-arg]
+    def _rows(self, path: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        """Return the ``data`` rows of a Helix read.
+
+        Raises:
+            RuntimeError: If the read failed: an outage or a rejected
+                token is not "no rows" (offline, not found, no clips).
+        """
+        result = self._get(path, params)
+        if result.get("ok") is False:
+            raise RuntimeError(f"Twitch request failed: {result}")
+        rows: list[dict[str, Any]] = result.get("data", [])
+        return rows
+
+    def _post(
+        self,
+        path: str,
+        json_body: dict | None = None,  # type: ignore[type-arg]
+        sign_in: tuple[Any, dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        """POST to Helix through *sign_in* (a session and its headers), else the current one."""
         if (unwired := self._wire_deferred()) is not None:
             return unwired
-        resp = self._http.post(
-            f"{self._helix_base}{path}", headers=self._headers(), json=json_body, timeout=30
-        )
+        http, headers = sign_in or (self._http, self._headers())
+        resp = http.post(f"{self._helix_base}{path}", headers=headers, json=json_body, timeout=30)
         result: dict[str, Any] = resp.json() if resp.content else {"ok": True}
         if resp.status_code >= 400:  # pragma: no branch
             result["ok"] = False
+            result.setdefault("status", resp.status_code)
         return result
+
+    def _send_chat(
+        self,
+        broadcaster_id: str,
+        sender_id: str,
+        message: str,
+        sign_in: tuple[Any, dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        """Post one chat message; the answer is ``"ok": False`` unless Twitch sent it.
+
+        Helix answers 200 for a message it dropped (held by AutoMod, a
+        banned or timed-out sender): the receipt then has ``is_sent``
+        false and a ``drop_reason``.  Only ``is_sent`` true is a sent
+        message.  *sign_in* is the session and the headers the message
+        is posted with (:meth:`_post`).
+        """
+        result = self._post(
+            "/chat/messages",
+            {"broadcaster_id": broadcaster_id, "sender_id": sender_id, "message": message},
+            sign_in,
+        )
+        if result.get("ok") is False:
+            return result
+        receipt: dict[str, Any] = next(iter(result.get("data") or []), {})
+        if receipt.get("is_sent") is True:
+            return result
+        reason = (receipt.get("drop_reason") or {}).get("message") or "no receipt of a sent message"
+        return {**result, "ok": False, "error": f"Twitch did not send the message: {reason}"}
 
     def connect(self) -> bool:
         """Authenticate with Twitch using stored config."""
@@ -258,11 +341,10 @@ class TwitchChannelBackend(ToolMethodBackend):
             self._access_token = cfg["access_token"]
         try:
             result = self._get("/users")
-            if "data" in result:  # pragma: no branch
-                users = result["data"]
-                name = users[0].get("login", "") if users else ""
-                self._user_id = users[0].get("id", "") if users else ""
-                self._connection_info = f"Authenticated as {name}"
+            user = _account_row(result)
+            if user is not None:  # pragma: no branch
+                self._user_id = user.get("id", "")
+                self._connection_info = f"Authenticated as {user.get('login', '')}"
                 return True
             self._connection_info = f"Twitch auth failed: {result}"
             return False
@@ -277,14 +359,28 @@ class TwitchChannelBackend(ToolMethodBackend):
         return [], oldest
 
     def send_message(self, channel_id: str, text: str, thread_ts: str = "") -> None:
-        """Send a Twitch chat message."""
-        if not self._user_id:
-            users = self._get("/users").get("data", [])
-            self._user_id = users[0].get("id", "") if users else ""
-        result = self._post(
-            "/chat/messages",
-            {"broadcaster_id": channel_id, "sender_id": self._user_id, "message": text},
-        )
+        """Send a Twitch chat message.
+
+        Raises:
+            RuntimeError: If the sender lookup failed, the sign-in changed
+                during it, or Twitch did not send the message.
+        """
+        self._wire_deferred()
+        with self._wire_lock:  # the sender, and the session and headers of its sign-in, as one
+            user_id, sign_in = self._user_id, (self._http, self._headers())
+        if not user_id:
+            users = self._rows("/users")
+            user_id = users[0].get("id", "") if users else ""
+            with self._wire_lock:
+                # The answer names the sender of the sign-in the lookup began
+                # with; a sign-in or a clear that came meanwhile has its own.
+                if sign_in != (self._http, self._headers()):
+                    raise RuntimeError(
+                        "Twitch send_message failed: the sign-in changed during the send"
+                    )
+                self._user_id = user_id
+        # Posted with the sign-in the sender is of, whatever has taken the backend over since.
+        result = self._send_chat(channel_id, user_id, text, sign_in)
         if result.get("ok") is False:  # pragma: no branch
             raise RuntimeError(f"Twitch send_message failed: {result}")
 
@@ -298,8 +394,7 @@ class TwitchChannelBackend(ToolMethodBackend):
             JSON string with stream info (game, title, viewer count, etc).
         """
         try:
-            result = self._get("/streams", params={"user_login": broadcaster_login})
-            streams = result.get("data", [])
+            streams = self._rows("/streams", {"user_login": broadcaster_login})
             if not streams:  # pragma: no branch
                 return json.dumps({"ok": True, "live": False, "channel": broadcaster_login})
             stream = streams[0]
@@ -327,11 +422,10 @@ class TwitchChannelBackend(ToolMethodBackend):
             JSON string with channel info.
         """
         try:
-            result = self._get("/channels", params={"broadcaster_id": broadcaster_id})
-            channels = result.get("data", [])
+            channels = self._rows("/channels", {"broadcaster_id": broadcaster_id})
             if not channels:  # pragma: no branch
                 return json.dumps({"ok": False, "error": "Channel not found"})
-            return json.dumps({"ok": True, "channel": channels[0]}, indent=2)[:8000]
+            return dump_bounded({"ok": True, "channel": channels[0]})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -345,11 +439,8 @@ class TwitchChannelBackend(ToolMethodBackend):
             JSON string with user info.
         """
         try:
-            if login_or_id.isdigit():  # pragma: no branch
-                result = self._get("/users", params={"id": login_or_id})
-            else:
-                result = self._get("/users", params={"login": login_or_id})
-            users = result.get("data", [])
+            key = "id" if login_or_id.isdigit() else "login"
+            users = self._rows("/users", {key: login_or_id})
             if not users:  # pragma: no branch
                 return json.dumps({"ok": False, "error": "User not found"})
             return json.dumps({"ok": True, "user": users[0]}, indent=2)
@@ -373,7 +464,7 @@ class TwitchChannelBackend(ToolMethodBackend):
             else:
                 params["moderator_id"] = broadcaster_id
             result = self._get("/chat/chatters", params=params)
-            return json.dumps({"ok": True, **result}, indent=2)[:8000]
+            return dump_bounded({"ok": True, **result})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -389,15 +480,7 @@ class TwitchChannelBackend(ToolMethodBackend):
             JSON string with ok status.
         """
         try:
-            result = self._post(
-                "/chat/messages",
-                {
-                    "broadcaster_id": broadcaster_id,
-                    "sender_id": sender_id,
-                    "message": message,
-                },
-            )
-            return json.dumps({"ok": True, **result})
+            return json.dumps({"ok": True, **self._send_chat(broadcaster_id, sender_id, message)})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -446,10 +529,8 @@ class TwitchChannelBackend(ToolMethodBackend):
             JSON string with matching channels.
         """
         try:
-            params = {"query": query, "first": limit}
-            result = self._get("/search/channels", params=params)
-            data = {"ok": True, "channels": result.get("data", [])}
-            return json.dumps(data, indent=2)[:8000]
+            channels = self._rows("/search/channels", {"query": query, "first": limit})
+            return dump_bounded({"ok": True, "channels": channels})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -464,8 +545,8 @@ class TwitchChannelBackend(ToolMethodBackend):
             JSON string with clip list.
         """
         try:
-            result = self._get("/clips", params={"broadcaster_id": broadcaster_id, "first": limit})
-            return json.dumps({"ok": True, "clips": result.get("data", [])}, indent=2)[:8000]
+            clips = self._rows("/clips", {"broadcaster_id": broadcaster_id, "first": limit})
+            return dump_bounded({"ok": True, "clips": clips})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -527,8 +608,10 @@ def _muse_authenticate(
     """
     meta = {k: v for k, v in (("client_id", client_id), ("channel_name", channel_name)) if v}
     try:
-        enroll_credential(_config.path, meta, "twitch", credential)
-        if not backend._wire_muse():  # pragma: no cover - credential was just stored
+        with backend._wire_lock:
+            enroll_credential(_config.path, meta, "twitch", credential)
+            wired = backend._wire_muse()
+        if not wired:  # pragma: no cover - credential was just stored
             return json.dumps({"ok": False, "error": backend._connection_info})
     except Exception as e:
         return json.dumps({"ok": False, "error": str(e)})
@@ -573,10 +656,10 @@ def _probe_token(helix_base: str, client_id: str, access_token: str) -> tuple[st
         data = resp.json()
     except ValueError:
         return None, "non-JSON answer from /users"
-    users = data.get("data") if isinstance(data, dict) else None
-    if not isinstance(users, list):
+    user = _account_row(data)
+    if user is None:
         return None, "unexpected /users answer"
-    return (str(users[0].get("login", "")) if users else ""), ""
+    return str(user.get("login", "")), ""
 
 
 def _legacy_authenticate(
@@ -592,6 +675,11 @@ def _legacy_authenticate(
     as plain access tokens here (no refresh); they last about four
     hours, after which ``authenticate_twitch`` must be run again.
 
+    The token is checked on a backend of its own: *backend* takes it
+    over only once Twitch accepted it and named its account, as the
+    config is saved, so a rejected token leaves the working sign-in in
+    use.
+
     Args:
         backend: The agent's Twitch backend to configure.
         client_id: Twitch app client ID.
@@ -602,11 +690,15 @@ def _legacy_authenticate(
     Returns:
         JSON string with the validation result.
     """
-    backend._client_id = client_id
-    backend._access_token = access_token
+    candidate = TwitchChannelBackend(backend._helix_base)
+    candidate._client_id = client_id
+    candidate._access_token = access_token
     try:
-        result = backend._get("/users")
-        if "data" in result:  # pragma: no branch
+        result = candidate._get("/users")
+        user = _account_row(result)
+        if user is None:
+            return json.dumps({"ok": False, "error": str(result)})
+        with backend._wire_lock:
             _config.save(
                 {
                     "client_id": client_id,
@@ -615,16 +707,14 @@ def _legacy_authenticate(
                     "channel_name": channel_name,
                 }
             )
-            return json.dumps(
-                {
-                    "ok": True,
-                    "message": "Twitch credentials saved.",
-                    "login": result["data"][0].get("login", "") if result["data"] else "",
-                }
-            )
-        return json.dumps({"ok": False, "error": str(result)})
+            backend._client_id = client_id
+            backend._access_token = access_token
+            backend._user_id = user.get("id", "")
     except Exception as e:
         return json.dumps({"ok": False, "error": str(e)})
+    return json.dumps(
+        {"ok": True, "message": "Twitch credentials saved.", "login": user.get("login", "")}
+    )
 
 
 class TwitchAgent(BaseChannelAgent):
@@ -704,14 +794,9 @@ class TwitchAgent(BaseChannelAgent):
                 )
             try:
                 result = agent._backend._get("/users")
-                if "data" in result:  # pragma: no branch
-                    users = result["data"]
-                    return json.dumps(
-                        {
-                            "ok": True,
-                            "login": users[0].get("login", "") if users else "",
-                        }
-                    )
+                user = _account_row(result)
+                if user is not None:  # pragma: no branch
+                    return json.dumps({"ok": True, "login": user.get("login", "")})
                 return json.dumps({"ok": False, "error": str(result)})
             except Exception as e:
                 return json.dumps({"ok": False, "error": str(e)})
@@ -846,17 +931,14 @@ class TwitchAgent(BaseChannelAgent):
                 Status message.
             """
             ConsentSession.cancel_active("twitch")
-            _config.clear()
-            agent._backend._client_id = ""
-            agent._backend._access_token = ""
-            agent._backend._http = requests
-            agent._backend._muse = False
-            from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
-
-            if muse_auth_enabled():
-                from kiss.agents.third_party_agents.muse_auth.client import clear_credentials
-
-                clear_credentials("twitch")
+            backend = agent._backend
+            with backend._wire_lock:
+                clear_enrollment(_config.path, "twitch")
+                backend._client_id = ""
+                backend._access_token = ""
+                backend._user_id = ""
+                backend._http = requests
+                backend._muse = False
             return "Twitch authentication cleared."
 
         return [check_twitch_auth, authenticate_twitch, finish_twitch_auth, clear_twitch_auth]

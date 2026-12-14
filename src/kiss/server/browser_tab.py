@@ -91,7 +91,7 @@ import os
 import re
 import threading
 import time
-from collections.abc import AsyncIterator, Callable, Coroutine
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -105,10 +105,12 @@ from kiss.agents.sorcar.web_stealth import (
     headed_user_agent,
     virtual_display,
 )
+from kiss.agents.sorcar.web_use_tool import end_driver_and_browser
 from kiss.core.browser_handoff import is_headless_environment
 from kiss.core.config import machine_home
 from kiss.core.default_browser import ResolvedBrowser, resolve_browser
 from kiss.core.locked import locked_call
+from kiss.core.processes import child_environ, process_identity
 from kiss.core.tool_interrupt import call_without_injection
 from kiss.server.browser_mirror import MirroredTab
 from kiss.server.cdp_relay import CdpRelay
@@ -186,6 +188,10 @@ _CLOSE_TIMEOUT = 2.0
 # under a second; one that does not exit on ``Browser.close`` must not
 # keep the lifecycle lock, or every later open would queue behind it.
 _TEARDOWN_TIMEOUT = 5.0
+# The longest side of a page's viewport, in CSS pixels: no screen has
+# one that long (an 8K screen is 7680 wide), and Chrome takes none
+# above 10,000,000, which a viewer that reports nonsense may name.
+_MAX_VIEWPORT_SIDE = 16384
 # Longest line kept from a browser's own stderr in a launch-failure summary.
 _FAILURE_LINE_LIMIT = 300
 
@@ -354,6 +360,9 @@ class _PageRecord:
     # (_watch_cast): None once one came, and while the page is not cast.
     frameless: bool = False
     frame_watch: asyncio.TimerHandle | None = None
+    # The timer that tries again the change of the screencast Chrome
+    # refused last (_sync_cast): None unless one is to be tried again.
+    cast_retry: asyncio.TimerHandle | None = None
     # Held while the page's size or zoom changes (_fit) and while an
     # agent's screenshot of it is taken (_take_screenshot).
     drawing: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -548,6 +557,78 @@ def _start(request: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
     return asyncio.Task(request, loop=asyncio.get_running_loop(), eager_start=True)
 
 
+async def _within[T](call: Awaitable[T], seconds: float | None) -> T:
+    """Return what *call* returns, unless it takes more than *seconds* (``None``: however long).
+
+    It is then cancelled and waited for no longer, where
+    ``asyncio.wait_for`` waits for the call it cancelled to end: a
+    Playwright call that is cancelled ends when the driver has answered
+    that it is aborted, and a driver that answers no more (it is
+    stopped, or hangs) would keep the caller, and the lock it holds,
+    for as long as it kept the call.  A caller that is cancelled itself
+    does not wait for the call either, whatever *seconds* are.
+
+    Raises:
+        TimeoutError: *call* had not ended after *seconds*.
+    """
+    task = asyncio.ensure_future(call)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=seconds)
+        if not done:
+            raise TimeoutError
+        return task.result()
+    finally:
+        if not task.done():
+            task.cancel()
+            task.add_done_callback(_log_future_error)
+
+
+async def _browser_pid(context: BrowserContext) -> int | None:
+    """Ask the browser of *context* for the pid of its main process; ``None`` if it names none.
+
+    Round trips through the driver to the browser process and to no
+    page: a caller that bounds the wait learns of a browser, or of a
+    driver, that answers no more, whatever a page of its does.
+    """
+    browser = context.browser
+    if browser is None:
+        return None
+    session = await browser.new_browser_cdp_session()
+    info = await session.send("SystemInfo.getProcessInfo")
+    await session.detach()
+    for process in info.get("processInfo", []):
+        if process.get("type") == "browser":
+            return int(process["id"])
+    return None
+
+
+async def _stop_driver(
+    playwright: Playwright,
+    process: tuple[int, str | None] | None,
+    grace: float = _TEARDOWN_TIMEOUT,
+) -> None:
+    """Stop the driver behind *playwright*; kill it, and the browser it leaves, when it is overdue.
+
+    Stopping closes the driver's stdin, on which it closes its browser
+    and exits.  One that has not after *grace* seconds is stopped
+    itself or hangs, or waits for a browser that answers no more.  Left
+    alone, a driver that never exits kept its browser, and the browser
+    the profile: every later launch failed.  It is killed, its browser
+    exits as the pipe between them closes, and a browser that does not
+    (*process*: its pid and identity, when known) is killed as well
+    (``end_driver_and_browser``).  The stop then ends, and with it every
+    call the driver was left with.  It is one call, waited for twice: a
+    stop that is cancelled leaves Playwright unable to be stopped again.
+    """
+    stop = asyncio.ensure_future(playwright.stop())
+    stop.add_done_callback(_log_future_error)
+    done, _ = await asyncio.wait({stop}, timeout=grace)
+    if not done:
+        logger.warning("browser tab: the driver did not stop; killing it and its browser")
+        await asyncio.to_thread(end_driver_and_browser, playwright, process)
+        await asyncio.wait({stop}, timeout=_TEARDOWN_TIMEOUT)
+
+
 def _dispatch(
     act: Callable[..., Any] | None, request: Coroutine[Any, Any, Any]
 ) -> asyncio.Task[Any] | None:
@@ -647,6 +728,9 @@ class BrowserTabService:
         self._playwright: Playwright | None = None
         self._context: BrowserContext | None = None
         self._browser: ResolvedBrowser | None = None
+        # The running browser's main process, its pid and identity, for
+        # a teardown its driver can no longer do (_stop_driver).
+        self._process: tuple[int, str | None] | None = None
         # Whether nobody can look at the running browser's own window
         # (headless, or headed on a virtual display), and the DevTools
         # endpoint of such a browser for agents: its pages may be drawn
@@ -1190,9 +1274,17 @@ class BrowserTabService:
             if self._unattended:
                 # Before any page can be drawn enlarged (_fit): an agent
                 # attached past the relay would click beside its mark.
-                self._relay = CdpRelay(
-                    self._cdp_url, self._zoom_of, self._screenshot, asyncio.get_running_loop()
-                )
+                try:
+                    self._relay = CdpRelay(
+                        self._cdp_url, self._zoom_of, self._screenshot, asyncio.get_running_loop()
+                    )
+                except (OSError, RuntimeError):
+                    # No port to listen on, or no thread to serve it.  The
+                    # browser is not kept: the next open would use it as it
+                    # is, with no tab to close it and no relay to draw a
+                    # page enlarged.
+                    await self._teardown_locked(announce=False)
+                    raise
         return self._context
 
     async def _launch_new(self) -> BrowserContext:
@@ -1204,12 +1296,11 @@ class BrowserTabService:
         playwright = await async_playwright().start()
         self._playwright = playwright
         try:
-            context = await self._launch_resolved(playwright)
-            # Still inside the try: the mask's own awaits are the last
-            # points where an abandoned open's cancellation can land, and
-            # the launched browser would then hold the profile with no
-            # ``_context`` to tear it down.
-            await self._mask_headless_user_agent(context)
+            # An abandoned open's cancellation ends the wait at once
+            # (:func:`_within`), a driver that answers no more included:
+            # the wait kept ``_launch_lock`` for as long as that driver
+            # kept its call, which no open and no close got past.
+            context = await _within(self._launch_masked(playwright), None)
         except (Exception, asyncio.CancelledError):
             # The driver (a node process) must not outlive the failed
             # (or, past ``_OPEN_TIMEOUT``, abandoned) launch: stopping it
@@ -1220,10 +1311,8 @@ class BrowserTabService:
             # exit would otherwise hold ``_launch_lock`` for good.
             if self._playwright is playwright:
                 self._playwright = None
-                try:
-                    await asyncio.wait_for(playwright.stop(), _TEARDOWN_TIMEOUT)
-                except Exception as exc:  # noqa: BLE001 — the driver exits on its own
-                    logger.warning("browser tab: driver stop after failed launch: %r", exc)
+                process, self._process = self._process, None
+                await _stop_driver(playwright, process)
             raise
         logger.info(
             "browser tab: launched %s (%s) with profile %s",
@@ -1231,6 +1320,18 @@ class BrowserTabService:
         )
         context.on("page", self._on_page)
         context.on("close", self._on_context_close)
+        return context
+
+    async def _launch_masked(self, playwright: Playwright) -> BrowserContext:
+        """Launch the browser, mask its user agent and record its process: one step for the caller.
+
+        The mask's own awaits are the last points where an abandoned
+        open's cancellation can land: the caller stops the driver, and
+        with it the launched browser, whichever of them it lands in.
+        """
+        context = await self._launch_resolved(playwright)
+        await self._mask_headless_user_agent(context)
+        await self._note_process(context)
         return context
 
     async def _launch_resolved(self, playwright: Playwright) -> BrowserContext:
@@ -1256,6 +1357,16 @@ class BrowserTabService:
             note = f"{self._browser.name} could not be started: {reason}"
             self._browser = ResolvedBrowser("Chromium (bundled)", None, False, note)
             return await self._launch_browser(playwright)
+
+    async def _note_process(self, context: BrowserContext) -> None:
+        """Record the main process of *context*'s browser, just launched (see ``_process``)."""
+        try:
+            pid = await _browser_pid(context)
+        except Exception as exc:  # noqa: BLE001 — the browser runs; only its pid is not known
+            logger.debug("browser tab: the browser's pid could not be read: %s", exc)
+            return
+        if pid is not None:
+            self._process = (pid, await asyncio.to_thread(process_identity, pid))
 
     async def _launch_browser(self, playwright: Playwright) -> BrowserContext:
         """Launch headed on the desktop (or a shared Xvfb), else headless."""
@@ -1310,7 +1421,7 @@ class BrowserTabService:
             executable_path=self._browser.executable,
             headless=headless,
             viewport={"width": width, "height": height},
-            env={**os.environ, **env} if env else None,
+            env={**child_environ(), **env} if env else None,
             args=[
                 # Clears navigator.webdriver (dropping --enable-automation
                 # is not enough) and WebAuthn with its native
@@ -1384,9 +1495,19 @@ class BrowserTabService:
             rec = self._pages[tab_id] if tab_id is not None else None
         if rec is None:
             raise RuntimeError("No tab has this page")
-        # Taken to its end even when the agent that asked has gone: the
-        # browser does so too, see _take_screenshot.
-        return await asyncio.shield(self._take_screenshot(rec, params))
+        # The agent that asked waits for the page's turn itself: the
+        # screenshots of one that has gone leave the queue here, and no
+        # new size of a viewer waits for them.
+        await rec.drawing.acquire()
+        # Begun, it is taken to its end even when the agent that asked
+        # has gone: the browser does so too, see _take_screenshot.  A
+        # page that gives no answer keeps it, and its viewers' pointer
+        # events and new sizes behind it, for as long as it would keep
+        # them itself, which answers neither; a tab that closes ends it,
+        # with nobody left to tell.
+        capture = asyncio.ensure_future(self._take_screenshot(rec, params))
+        capture.add_done_callback(_log_future_error)
+        return await asyncio.shield(capture)
 
     async def _take_screenshot(self, rec: _PageRecord, params: dict[str, Any]) -> dict[str, Any]:
         """Take the screenshot of *rec*'s page for *params*, at the size they give in CSS pixels.
@@ -1396,15 +1517,16 @@ class BrowserTabService:
         ends a screenshot by putting back the device metrics the page
         had for the session when it began, which would undo a change
         made meanwhile, and which for another session's screenshot are
-        none, the page at its plain size.
+        none, the page at its plain size.  The caller has taken that
+        turn (``rec.drawing``); it is given back here.
 
         A ``clip`` has a scale of its own, here divided by the zoom.  A
         screenshot without one is the page's picture as drawn, the zoom
         times its CSS size, like that of a page on a HiDPI screen.
         """
-        assert rec.cdp is not None
         async with contextlib.AsyncExitStack() as turn:
-            await turn.enter_async_context(rec.drawing)
+            turn.callback(rec.drawing.release)
+            assert rec.cdp is not None
             if rec.zoom != 1:
                 # Chrome draws an enlarged page at another scale for the
                 # time of a screenshot.
@@ -1512,7 +1634,13 @@ class BrowserTabService:
                 raise RuntimeError("The browser service is shut down.")
             context = await self._launch()
             creation = asyncio.ensure_future(self._create_page(context))
+            creation.add_done_callback(_log_future_error)
             try:
+                done, _ = await asyncio.wait({creation}, timeout=_TEARDOWN_TIMEOUT)
+                if not done and await self._withdraw_if_silent():
+                    # Not for the open's whole ``_OPEN_TIMEOUT`` with the
+                    # lock held, which is longer than a shutdown waits.
+                    raise RuntimeError("The browser stopped answering and was closed.")
                 page = await asyncio.shield(creation)
             except asyncio.CancelledError:
                 # The open timed out (``_OPEN_TIMEOUT``) while the browser
@@ -1538,10 +1666,18 @@ class BrowserTabService:
         return rec
 
     async def _create_page(self, context: BrowserContext) -> Page:
-        """``context.new_page()``, counted in ``_creating`` until it returns (see _on_page)."""
+        """``context.new_page()``, counted in ``_creating`` until it returns (see _on_page).
+
+        A browser that could not create the page is not kept without a
+        tab (:meth:`_close_tabless`): the page closed while it was
+        created, and the browser was launched for it.
+        """
         self._creating += 1
         try:
             return await context.new_page()
+        except Exception:
+            self._schedule(self._close_tabless(context))
+            raise
         finally:
             self._creating -= 1
 
@@ -1573,16 +1709,28 @@ class BrowserTabService:
                 await self._close_page(rec)
                 return
         try:
-            await asyncio.wait_for(page.close(), _CLOSE_TIMEOUT)
+            await _within(page.close(), _CLOSE_TIMEOUT)
         except Exception as exc:  # noqa: BLE001 — the page may be gone already
             logger.debug("browser tab: unwanted page not closed: %s", exc)
-        # No listener closes the browser with this page, as one does with
-        # the last tab (_on_page_closed): the page of a first open that
-        # failed, or a popup the last tab left behind, would leave a
-        # browser no surface shows and nothing closes.  Decided under the
-        # lock, as there: an open made meanwhile has reserved its page.
+        await self._close_tabless(page.context)
+
+    async def _close_tabless(self, context: BrowserContext) -> None:
+        """Close the browser of *context* if it is left without a tab.
+
+        No listener closes the browser with a page that was never
+        announced, as one does with the last tab (_on_page_closed): the
+        page of a first open that failed or could not be created, or a
+        popup the last tab left behind, would leave a browser no surface
+        shows and nothing closes.  Decided once the pages being attached
+        have settled (one that fails to is forgotten), and under the
+        lock, as there: an open made meanwhile has reserved its page.
+        """
+        with self._lock:
+            records = list(self._pages.values())
+        for rec in records:
+            await rec.attached.wait()
         async with self._launch_lock:
-            if not self._pages and page.context is self._context:
+            if not self._pages and context is self._context:
                 await self._teardown_locked(announce=False)
 
     async def _register(self, page: Page, popup: bool) -> _PageRecord | None:
@@ -1669,7 +1817,7 @@ class BrowserTabService:
             rec = _PageRecord(tab_id=tab_id, page=page, url=page.url)
             rec.flow = FrameFlow(
                 send=lambda conn_id, frame: self._emit(dict(frame), conn_id),
-                schedule=self._call_later,
+                schedule=asyncio.get_running_loop().call_later,
             )
             self._pages[tab_id] = rec
             self._by_page[id(page)] = rec
@@ -1708,9 +1856,11 @@ class BrowserTabService:
         page the user asked for is not announced as a focus-stealing
         popup, whichever registration runs first), but for a popup that
         arrives while an open creates its page: :meth:`_register` knows
-        that one by its opener.
+        that one by its opener.  A page of a browser that was withdrawn
+        meanwhile is none of this service's any more.
         """
-        self._schedule(self._register(page, popup=self._creating == 0))
+        if page.context is self._context:
+            self._schedule(self._register(page, popup=self._creating == 0))
 
     def _on_context_close(self, context: BrowserContext) -> None:
         """The browser exited (headed window closed, crash): drop every tab.
@@ -1758,8 +1908,12 @@ class BrowserTabService:
             if context is None or context is self._context:
                 await self._teardown_locked(announce)
 
-    async def _teardown_locked(self, announce: bool) -> None:
+    async def _teardown_locked(self, announce: bool, answers: bool = True) -> None:
         """Close the browser and forget every page (caller holds ``_launch_lock``).
+
+        A browser that has just left a question unanswered (*answers*
+        false, :meth:`_withdraw_if_silent`) is not asked to close, nor
+        its driver given the time to: both are ended at once.
 
         Both awaits are bounded by ``_TEARDOWN_TIMEOUT``: a browser that
         does not exit on ``Browser.close`` (wedged, stopped, waiting on a
@@ -1767,8 +1921,10 @@ class BrowserTabService:
         kill the feature until the daemon restarts.  Stopping the driver
         closes its stdin: the driver then SIGKILLs a browser whose close
         is still pending and exits, which frees the profile for the next
-        launch.  A driver that does not even manage that is abandoned (it
-        is a child process; it force-exits by itself within 30 s).
+        launch.  A driver that does not even manage that is killed, and
+        its browser with it (:func:`_stop_driver`).  One that answers no
+        more does not keep the close of the browser either
+        (:func:`_within`), behind which its own stop would wait.
         """
         with self._lock:
             records = list(self._pages.values())
@@ -1776,8 +1932,9 @@ class BrowserTabService:
             self._by_page.clear()
             context, playwright = self._context, self._playwright
             self._context, self._playwright = None, None
+            process, self._process = self._process, None
             relay, self._relay = self._relay, None
-        if context is not None:
+        if context is not None and answers:
             logger.info(
                 "browser tab: closing the browser (%s)",
                 "it exited or the daemon stops" if announce else "its last tab closed",
@@ -1790,9 +1947,9 @@ class BrowserTabService:
             rec.flow.close()
             if announce:
                 self._emit({"type": "closeBrowserTab", "tab_id": rec.tab_id})
-        if context is not None:
+        if context is not None and answers:
             try:
-                await asyncio.wait_for(context.close(), _TEARDOWN_TIMEOUT)
+                await _within(context.close(), _TEARDOWN_TIMEOUT)
             except TimeoutError:
                 logger.warning("browser tab: the browser did not exit; stopping the driver")
             except Exception as exc:  # noqa: BLE001 — browser may already be gone
@@ -1802,10 +1959,35 @@ class BrowserTabService:
             # connections: nothing is left to wait for.
             await relay.close()
         if playwright is not None:
-            try:
-                await asyncio.wait_for(playwright.stop(), _TEARDOWN_TIMEOUT)
-            except Exception as exc:  # noqa: BLE001 — the driver exits on its own
-                logger.warning("browser tab: driver stop: %r", exc)
+            await _stop_driver(playwright, process, _TEARDOWN_TIMEOUT if answers else 0.0)
+
+    async def _withdraw_if_silent(self) -> bool:
+        """End the browser, with every tab, if it answers no more (``_launch_lock`` held).
+
+        Asked once a call to a page of its is overdue.  A page can
+        hang, and is then left to the user; a browser or a driver that
+        answers a question needing no page (:func:`_browser_pid`) no
+        more than the page's would keep every later open waiting for
+        it with the lock held, the open's whole ``_OPEN_TIMEOUT`` each.
+        It is withdrawn instead (every surface is told that its tabs
+        are closed) and ended (:func:`_stop_driver`), so that the next
+        open launches another.
+
+        Returns:
+            Whether the browser was withdrawn.
+        """
+        context = self._context
+        if context is None:
+            return False
+        try:
+            await _within(_browser_pid(context), _TEARDOWN_TIMEOUT)
+        except TimeoutError:
+            logger.warning("browser tab: the browser answers no more; ending it with every tab")
+            await self._teardown_locked(announce=True, answers=False)
+            return True
+        except Exception as exc:  # noqa: BLE001 — it answered; if it exited, its own event says so
+            logger.debug("browser tab: the browser, asked for its pid: %s", exc)
+        return False
 
     # ------------------------------------------------------------------
     # Mirrored tabs (private loop)
@@ -1924,10 +2106,13 @@ class BrowserTabService:
         alive.  The DevTools ``Page.close`` command still closes such a
         page, so it is sent when the close is overdue.
 
-        Every step is bounded: a browser that stops answering (and may
-        exit meanwhile, which leaves Playwright's request pending for
-        good) must not keep the lock, or its own close events and every
-        later open would queue behind this close forever.
+        Every step is bounded, and waited for no longer than that
+        (:func:`_within`): a browser that stops answering (and may exit
+        meanwhile, which leaves Playwright's request pending for good),
+        or a driver that does, must not keep the lock, or its own close
+        events and every later open would queue behind this close
+        forever.  Nor may it stay the service's browser: the next open
+        would wait for it in turn (:meth:`_withdraw_if_silent`).
         """
         if act is None:
             rec.closing = True  # at once: a load that fails while this waits is no error
@@ -1938,14 +2123,19 @@ class BrowserTabService:
                 return
             rec.closing = True
             try:
-                await asyncio.wait_for(close, _CLOSE_TIMEOUT)
+                await _within(close, _CLOSE_TIMEOUT)
                 return
             except TimeoutError:
                 logger.info("browser tab: %s: close swallowed; closing via DevTools", rec.tab_id)
             try:
                 if rec.cdp is not None:
-                    await asyncio.wait_for(rec.cdp.send("Page.close"), _CLOSE_TIMEOUT)
-                await asyncio.wait_for(rec.page.close(), _CLOSE_TIMEOUT)
+                    await _within(rec.cdp.send("Page.close"), _CLOSE_TIMEOUT)
+                await _within(rec.page.close(), _CLOSE_TIMEOUT)
+            except TimeoutError:
+                # The tab stays for the user to close again, unless it is
+                # its browser that answers nothing.
+                logger.warning("browser tab: %s did not close", rec.tab_id)
+                await self._withdraw_if_silent()
             except Exception as exc:  # noqa: BLE001 — the tab stays; the user can close it again
                 logger.warning("browser tab: %s did not close: %s", rec.tab_id, exc)
 
@@ -1961,8 +2151,8 @@ class BrowserTabService:
             # would otherwise keep the recovery (and the agent's blocked
             # input call behind it) waiting on the terminate request
             # for good, the bounded close below never reached.
-            await asyncio.wait_for(terminate, _INTERRUPT_PROBE_TIMEOUT)
-            await asyncio.wait_for(rec.page.evaluate("1"), _INTERRUPT_PROBE_TIMEOUT)
+            await _within(terminate, _INTERRUPT_PROBE_TIMEOUT)
+            await _within(rec.page.evaluate("1"), _INTERRUPT_PROBE_TIMEOUT)
         except Exception as exc:  # noqa: BLE001 — still wedged: the tab is lost
             logger.warning("browser tab: %s does not answer, closing it: %s", tab_id, exc)
             await self._close_page(rec, act)
@@ -2017,19 +2207,29 @@ class BrowserTabService:
         self._schedule(self._emit_state(rec))
 
     async def _emit_state(self, rec: _PageRecord) -> None:
+        """Tell every surface the address, the title and the history *rec*'s page has now.
+
+        The title and the history are asked for one after the other, and
+        the page may move on meanwhile.  What was read is then dropped:
+        it would tell the title of the page left with the address of the
+        new one, whose own state the move has asked for (_on_navigated).
+        """
         if rec.cdp is None or rec.page.is_closed():
             return
+        url = rec.page.url
         try:
-            rec.title = await rec.page.title()
+            title = await rec.page.title()
             history = await rec.cdp.send("Page.getNavigationHistory")
         except Exception:  # noqa: BLE001 — page navigated away mid-query
+            return
+        if rec.page.url != url:
             return
         index = int(history.get("currentIndex", 0))
         entries = history.get("entries", [])
         # A page created through CDP starts on an about:blank entry that
         # a real new tab would not show; going "back" to it is pointless.
         real_before = [e for e in entries[:index] if e.get("url") != "about:blank"]
-        rec.url = rec.page.url
+        rec.url, rec.title = url, title
         rec.can_go_back = bool(real_before)
         rec.can_go_forward = index < len(entries) - 1
         self._emit(
@@ -2050,6 +2250,8 @@ class BrowserTabService:
     async def _viewport(
         self, tab_id: str, conn_id: str, width: int, height: int, visible: bool, scale: float
     ) -> None:
+        # A viewer larger than any screen is shown the largest page there is.
+        width, height = min(width, _MAX_VIEWPORT_SIDE), min(height, _MAX_VIEWPORT_SIDE)
         mirror = self._mirror_of(tab_id)
         if mirror is not None:
             # A mirrored page keeps its size: the viewer's only bounds its picture.
@@ -2081,21 +2283,28 @@ class BrowserTabService:
             rec.flow.acked(conn_id)
 
     async def _viewer_gone(self, conn_id: str) -> None:
+        """Forget the viewer *conn_id* of every page and mirror it showed.
+
+        Each on its own: a page whose browser does not answer (its
+        screencast cannot be stopped) keeps neither the other pages nor
+        the mirrors waiting for it.
+        """
         with self._lock:
             records = list(self._pages.values())
             mirrors = list(self._mirrors.values())
         for rec in records:
             rec.flow.forget(conn_id)
             if rec.viewers.pop(conn_id, None) is not None:
-                await self._sync_cast(rec)
+                self._schedule(self._sync_cast(rec))
         for mirror in mirrors:
-            await mirror.hide(conn_id)
+            self._schedule(mirror.hide(conn_id))
 
     async def _sync_cast(
         self,
         rec: _PageRecord,
         retry_in: float = _CAST_RETRY_MIN,
         frame_in: float = _FIRST_FRAME_TIMEOUT,
+        retry: asyncio.TimerHandle | None = None,
     ) -> None:
         """Start or stop the screencast to match whether anyone is watching.
 
@@ -2119,10 +2328,22 @@ class BrowserTabService:
         before the start was back here (``frameless``): Chrome's answer
         to the start and the frame can be read in one go, and the frame
         is then handled first.
+
+        One refused change of a page is to be tried again at a time
+        (``cast_retry``): a change made since does all that the one
+        refused before it would, so that one is not tried again, and a
+        try (*retry* is its timer) that a change overtook does nothing.
+        Every refused change used to be tried again for itself, as often
+        each as the page was shown or resized while Chrome refused.
         """
         if rec.cdp is None:
             return
         async with rec.cast_lock:
+            if retry is not None and retry is not rec.cast_retry:
+                return
+            if rec.cast_retry is not None:
+                rec.cast_retry.cancel()
+                rec.cast_retry = None
             try:
                 if rec.casting and not rec.page.is_closed():
                     # Also ahead of a start: a new or resized viewer
@@ -2140,10 +2361,13 @@ class BrowserTabService:
                 return
             except Exception as exc:  # noqa: BLE001 — the page is navigating, or closing
                 logger.debug("browser tab: screencast toggle: %s", exc)
-        again_in = min(2 * retry_in, _CAST_RETRY_MAX)
-        self._call_later(
-            retry_in, lambda: self._schedule(self._sync_cast(rec, again_in, frame_in))
-        )
+            rec.cast_retry = asyncio.get_running_loop().call_later(
+                retry_in, self._retry_cast, rec, min(2 * retry_in, _CAST_RETRY_MAX), frame_in
+            )
+
+    def _retry_cast(self, rec: _PageRecord, retry_in: float, frame_in: float) -> None:
+        """Try the change of *rec*'s screencast that Chrome refused again: its timer has run."""
+        self._schedule(self._sync_cast(rec, retry_in, frame_in, rec.cast_retry))
 
     def _watch_cast(self, rec: _PageRecord, frame_in: float) -> None:
         """Start *rec*'s screencast over unless Chrome casts a frame of it in *frame_in* seconds.
@@ -2536,11 +2760,6 @@ class BrowserTabService:
                 },
                 conn_id,
             )
-
-    @staticmethod
-    def _call_later(delay: float, callback: Callable[[], None]) -> None:
-        """Run *callback* on the private loop after *delay* seconds (called on the loop)."""
-        asyncio.get_running_loop().call_later(delay, callback)
 
     def _schedule(self, coro: Any) -> None:
         """Run *coro* from a Playwright callback (already on the private loop)."""

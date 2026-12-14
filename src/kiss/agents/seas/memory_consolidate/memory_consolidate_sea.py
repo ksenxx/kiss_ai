@@ -251,10 +251,17 @@ def list_merges(indexes: dict[str, VectorIndex]) -> str:
     return "\n".join(lines) or "No merges are recorded."
 
 
-def restore_merge(indexes: dict[str, VectorIndex], merge: str) -> str:
-    """Undo the merge named *merge* (as :func:`list_merges` names it) and say what came back."""
+def restore_merge(indexes: dict[str, VectorIndex], merge: str, only: str = "") -> str:
+    """Undo the merge named *merge* (as :func:`list_merges` names it) and say what came back.
+
+    With *only* (the ``--memory`` option) the merge is one of that memory: an id
+    without a memory is looked up there, and a merge of another memory is refused.
+    """
     memory, _, merge_id = merge.rpartition("/")
-    index = indexes.get(memory or GENERAL)
+    memory = memory or only or GENERAL
+    if only and memory != only:
+        return f"Error: merge `{merge}` is not of the memory {only!r}."
+    index = indexes.get(memory)
     if index is None:
         return f"Error: no memory {memory!r}."
     try:
@@ -395,7 +402,7 @@ def consolidate_memory() -> str:
         if only and only not in indexes:
             raise ValueError(f"no memory {only!r}; memories: {', '.join(indexes)}")
         if "--restore" in calls.words:
-            return restore_merge(indexes, option(calls.words, "--restore"))
+            return restore_merge(indexes, option(calls.words, "--restore"), only)
         limit = count_option(calls.words, "--limit", DEFAULT_LIMIT)
     except ValueError as error:
         return f"Error: {error}"

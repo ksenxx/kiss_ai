@@ -30,6 +30,7 @@ child processes.  No mocks, patches or doubles.
 
 from __future__ import annotations
 
+import itertools
 import multiprocessing
 import os
 import shlex
@@ -48,6 +49,7 @@ from kiss.agents.sorcar.git_worktree import (
     GitWorktree,
     GitWorktreeOps,
     MergeResult,
+    _file_id,
     _git,
     _git_common_dir,
     _race_delay,
@@ -143,6 +145,33 @@ APPLYING = frozenset({"merge", "cherry-pick"})
 """The :class:`SaveBeforeGitWrites` commands that write a merge into the tree."""
 
 
+class SaveAsGitCreates:
+    """A :class:`Pause` matcher on ``_git``: *path* is saved as git is asked to create files.
+
+    Once, with the bytes *text*, on the entry of the first
+    ``checkout-index`` in the checkout of *path*; with *stop* the
+    runner's Stop lands on the entering thread too, before git runs.
+    """
+
+    def __init__(self, path: Path, text: str, *, stop: bool) -> None:
+        self.path = path
+        self.text = text
+        self.stop = stop
+        self.saved = False
+
+    def __call__(self, frame_locals: dict[str, Any]) -> bool:
+        if (
+            not self.saved
+            and "checkout-index" in frame_locals.get("args", ())
+            and self.path.is_relative_to(Path(frame_locals["cwd"]))
+        ):
+            self.saved = True
+            self.path.write_text(self.text)
+            if self.stop:
+                inject(threading.current_thread())
+        return False
+
+
 def _stage_a_child(frame_locals: dict[str, Any]) -> bool:
     """Stage a descendant after preparation, then remove its only working copy."""
     repo = Path(frame_locals["repo"])
@@ -174,6 +203,97 @@ def _commit_as_git_applies(frame_locals: dict[str, Any]) -> bool:
         if (repo / "u.txt").read_text() != "committed since\n":
             (repo / "u.txt").write_text("committed since\n")
             _run("commit", "-am", "the user's", cwd=repo)
+    return False
+
+
+def _commit_as_git_commits(frame_locals: dict[str, Any]) -> bool:
+    """A :class:`Pause` matcher on ``_git``: the user commits a file as git is asked to commit."""
+    if frame_locals.get("args", ())[:1] == ("commit",):
+        repo = Path(frame_locals["cwd"])
+        (repo / "u.txt").write_text("committed since\n")
+        _run("commit", "-m", "the user's", "--", "u.txt", cwd=repo)
+    return False
+
+
+def _switch_as_git_names_the_merge(frame_locals: dict[str, Any]) -> bool:
+    """A :class:`Pause` matcher on ``_git``: the user switches to a branch on the same commit."""
+    if frame_locals.get("args", ())[:2] == ("update-ref", "AUTO_MERGE"):
+        _run("switch", "other", cwd=Path(frame_locals["cwd"]))
+    return False
+
+
+def _switch_as_the_merge_is_applied(frame_locals: dict[str, Any]) -> bool:
+    """A :class:`Pause` matcher on ``_apply_branch``: the user switches to ``other`` first."""
+    _run("switch", "other", cwd=frame_locals["repo"])
+    return False
+
+
+def _rewind_as_the_merge_is_applied(frame_locals: dict[str, Any]) -> bool:
+    """A :class:`Pause` matcher on ``_apply_branch``: the user takes the last commit off first."""
+    _run("reset", "--hard", "HEAD~1", cwd=frame_locals["repo"])
+    return False
+
+
+class StopOnceTheChangedFilesAreWritten:
+    """A :class:`Pause` matcher on ``_git``: the runner's Stop before git notes the new files.
+
+    Once: that ``read-tree -m`` of two trees, without ``-u``, follows
+    the one that wrote the changed files.
+    """
+
+    def __init__(self) -> None:
+        self.stopped = False
+
+    def __call__(self, frame_locals: dict[str, Any]) -> bool:
+        if not self.stopped and frame_locals.get("args", ())[-4:-2] == ("read-tree", "-m"):
+            self.stopped = True
+            inject(threading.current_thread())
+        return False
+
+
+class SwitchAsAbortReads:
+    """A :class:`Pause` matcher on ``_tree_with_files``: the user's ``git switch other``.
+
+    Run as the abort of a conflicted merge reads the files it takes
+    back; ``switched`` is how that git ended.
+    """
+
+    def __init__(self) -> None:
+        self.switched: subprocess.CompletedProcess[str] | None = None
+
+    def __call__(self, frame_locals: dict[str, Any]) -> bool:
+        self.switched = subprocess.run(
+            ["git", "-C", str(frame_locals["repo"]), "switch", "other"],
+            capture_output=True, text=True,
+        )
+        return False
+
+
+class ReplaceAsGitCreates:
+    """A :class:`Pause` matcher on ``_git``: a save through a temporary file, as git creates.
+
+    On the entry of the ``checkout-index`` of *blocked*, the file git
+    made at *made* is replaced by another one with the same bytes, and
+    *blocked* is occupied.
+    """
+
+    def __init__(self, made: Path, blocked: Path) -> None:
+        self.made = made
+        self.blocked = blocked
+
+    def __call__(self, frame_locals: dict[str, Any]) -> bool:
+        args = frame_locals.get("args", ())
+        if "checkout-index" in args and args[-1] == self.blocked.name and self.made.exists():
+            copy = self.made.with_name("saved-copy")
+            copy.write_bytes(self.made.read_bytes())
+            os.replace(copy, self.made)
+            self.blocked.write_text("the user's\n")
+        return False
+
+
+def _delete_as_its_inode_is_read(frame_locals: dict[str, Any]) -> bool:
+    """A :class:`Pause` matcher on ``_file_id``: the user deletes the file git just made."""
+    frame_locals["path"].unlink(missing_ok=True)
     return False
 
 
@@ -322,6 +442,32 @@ class RemoveTakesRepoLockTest(unittest.TestCase):
         (self.wt_dir / ".git").mkdir()
         GitWorktreeOps.remove(self.repo, self.wt_dir)
         self.assertFalse(self.wt_dir.exists())
+
+    def test_remove_spares_a_project_begun_where_a_worktree_was_moved_from(self) -> None:
+        """A worktree moved aside by hand stays listed at its old path: what is there now is not it.
+
+        Git refuses to remove the project begun there, and the direct
+        deletion took the listing for leave to delete it.
+        """
+        self.assertTrue(GitWorktreeOps._is_linked_worktree(self.repo, self.wt_dir))
+        self.wt_dir.rename(self.tmp / "moved")
+
+        for git_dir in (None, self.tmp / "apart.git"):
+            with self.subTest(git_dir=git_dir):
+                apart = [f"--separate-git-dir={git_dir}"] if git_dir else []
+                subprocess.run(
+                    ["git", "init", "-q", "-b", "main", *apart, str(self.wt_dir)],
+                    capture_output=True, text=True, check=True,
+                )
+                (self.wt_dir / "save.txt").write_text("another project's\n")
+
+                GitWorktreeOps.remove(self.repo, self.wt_dir)
+
+                self.assertEqual((self.wt_dir / "save.txt").read_text(), "another project's\n")
+                self.assertEqual(
+                    _run("symbolic-ref", "HEAD", cwd=self.wt_dir).stdout, "refs/heads/main\n",
+                )
+            shutil.rmtree(self.wt_dir)
 
 
 class AppendInfoLineCrossProcessTest(unittest.TestCase):
@@ -1544,6 +1690,267 @@ class FailedCherryPickCleanupTest(unittest.TestCase):
                 )
                 self.assertEqual(GitWorktreeOps.status_porcelain(self.repo), staged)
 
+    def test_the_merge_is_committed_onto_the_commit_and_branch_it_was_computed_for(self) -> None:
+        """A commit or a switch of the user's that lands before git commits refuses the merge.
+
+        ``git commit`` takes whatever ``HEAD`` names as it starts: the
+        merge's tree, computed before the user's commit, undid that
+        commit, and after a ``git switch`` to a branch on the same
+        commit the task's work went there.  Either way nothing of the
+        merge stays, and asked for again it holds both.
+        """
+        (self.repo / "u.txt").write_text("u\n")
+        _run("add", "u.txt", cwd=self.repo)
+        _run("commit", "-m", "a file no branch touches", cwd=self.repo)
+        _run("checkout", "-b", "kiss/wt-a", cwd=self.repo)
+        (self.repo / "g.txt").write_text("g-baseline\n")
+        _run("commit", "-am", "baseline", cwd=self.repo)
+        baseline = _run("rev-parse", "HEAD", cwd=self.repo).stdout.strip()
+        (self.repo / "f.txt").write_text("a-agent\n")
+        _run("commit", "-am", "agent", cwd=self.repo)
+        _run("checkout", "main", cwd=self.repo)
+        head = _run("rev-parse", "HEAD", cwd=self.repo).stdout.strip()
+        _run("branch", "other", cwd=self.repo)
+
+        for mode in (baseline, None):
+            with self.subTest(race="commit", baseline=mode):
+                with Pause(_git.__code__, _commit_as_git_commits):
+                    result = GitWorktreeOps.squash_merge(self.repo, "kiss/wt-a", mode)
+
+                self.assertEqual(result, MergeResult.MERGE_FAILED)
+                self.assertEqual(GitWorktreeOps.status_porcelain(self.repo), "")
+                self.assertEqual(
+                    _run("log", "--format=%s", f"{head}..HEAD", cwd=self.repo).stdout,
+                    "the user's\n",
+                )
+                self.assertEqual(
+                    GitWorktreeOps.squash_merge(self.repo, "kiss/wt-a", mode), MergeResult.SUCCESS,
+                )
+                self.assertEqual(
+                    _run("show", "HEAD:u.txt", "HEAD:f.txt", cwd=self.repo).stdout,
+                    "committed since\na-agent\n",
+                )
+            _run("reset", "--hard", head, cwd=self.repo)
+
+            with self.subTest(race="switch", baseline=mode):
+                with Pause(_git.__code__, _switch_as_git_names_the_merge):
+                    result = GitWorktreeOps.squash_merge(self.repo, "kiss/wt-a", mode)
+
+                self.assertEqual(result, MergeResult.MERGE_FAILED)
+                self.assertEqual(GitWorktreeOps.status_porcelain(self.repo), "")
+                self.assertEqual(
+                    _run("rev-parse", "main", "other", cwd=self.repo).stdout, f"{head}\n{head}\n",
+                )
+            _run("switch", "main", cwd=self.repo)
+
+    @posix_only("the hook is a sh script")
+    def test_a_checkout_that_ends_on_another_branch_is_not_merged_into(self) -> None:
+        """A ``post-checkout`` hook that switches again leaves the merge nowhere to land.
+
+        ``git switch main`` reports success with ``HEAD`` on ``other``,
+        on the same commit: the task's work was committed there and
+        reported as merged into ``main``, and its branch deleted.
+        """
+        baseline = self._make_branch()
+        head = _run("rev-parse", "HEAD", cwd=self.repo).stdout.strip()
+        _run("checkout", "-b", "other", cwd=self.repo)
+        hook = self.repo / ".git" / "hooks" / "post-checkout"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text(f"#!/bin/sh\nexec git -c core.hooksPath={os.devnull} switch -q other\n")
+        hook.chmod(0o755)
+
+        for mode in (baseline, None):
+            with self.subTest(baseline=mode):
+                wt = GitWorktree(self.repo, "kiss/wt-a", "main", self.tmp / "removed", mode)
+
+                result, *_ = SorcarAgent("merge")._do_merge(wt)
+
+                self.assertEqual(result, MergeResult.CHECKOUT_FAILED)
+                self.assertEqual(
+                    _run("rev-parse", "main", "other", cwd=self.repo).stdout, f"{head}\n{head}\n",
+                )
+                self.assertEqual(GitWorktreeOps.status_porcelain(self.repo), "")
+                self.assertTrue(GitWorktreeOps.branch_exists(self.repo, "kiss/wt-a"))
+
+    @posix_only("the hook is a sh script")
+    def test_a_commit_another_branch_held_before_is_not_taken_for_the_merge(self) -> None:
+        """Where the merge was committed is asked of its branch, not of where ``HEAD`` is since.
+
+        A ``post-commit`` hook switches to ``copy``, whose own commit
+        has the tree and the parent of the merge's: taken for the
+        merge's, committed on the wrong branch, it was taken off
+        ``copy``, and the merge in place on ``main`` reported as failed.
+        """
+        baseline = self._make_branch()
+        head = _run("rev-parse", "HEAD", cwd=self.repo).stdout.strip()
+        hook = self.repo / ".git" / "hooks" / "post-commit"
+        hook.parent.mkdir(exist_ok=True)
+
+        for mode in (baseline, None):
+            with self.subTest(baseline=mode):
+                self.assertEqual(
+                    GitWorktreeOps.squash_merge(self.repo, "kiss/wt-a", mode), MergeResult.SUCCESS,
+                )
+                tree = _run("rev-parse", "HEAD^{tree}", cwd=self.repo).stdout.strip()
+                _run("reset", "--hard", head, cwd=self.repo)
+                copy = _run(
+                    "commit-tree", tree, "-p", head, "-m", "copy's own", cwd=self.repo,
+                ).stdout.strip()
+                _run("update-ref", "refs/heads/copy", copy, cwd=self.repo)
+                hook.write_text("#!/bin/sh\nexec git switch -q copy\n")
+                hook.chmod(0o755)
+
+                result = GitWorktreeOps.squash_merge(self.repo, "kiss/wt-a", mode)
+
+                self.assertEqual(result, MergeResult.SUCCESS)
+                self.assertEqual(
+                    _run("rev-parse", "copy", "main^", "main^{tree}", cwd=self.repo).stdout,
+                    f"{copy}\n{head}\n{tree}\n",
+                )
+            hook.unlink(missing_ok=True)
+            _run("switch", "main", cwd=self.repo)
+            _run("reset", "--hard", head, cwd=self.repo)
+
+    def test_a_switch_as_the_merge_is_applied_is_no_merge_with_nothing_to_do(self) -> None:
+        """The merge is computed onto the commit that was read with the branch it is for.
+
+        ``other`` holds the task's work already.  A ``git switch`` to it
+        after the look at the branch had the merge computed onto its
+        tip, where it changes nothing: reported as merged into ``main``,
+        which has none of it, and the task branch deleted.
+        """
+        baseline = self._make_branch()
+        head = _run("rev-parse", "HEAD", cwd=self.repo).stdout.strip()
+        _run("branch", "other", "kiss/wt-a", cwd=self.repo)
+
+        for mode in (baseline, None):
+            with self.subTest(baseline=mode):
+                with Pause(GitWorktreeOps._apply_branch.__code__, _switch_as_the_merge_is_applied):
+                    result = GitWorktreeOps.squash_merge(self.repo, "kiss/wt-a", mode, onto="main")
+
+                self.assertEqual(result, MergeResult.CHECKOUT_FAILED)
+                self.assertEqual(_run("rev-parse", "main", cwd=self.repo).stdout.strip(), head)
+                self.assertEqual(GitWorktreeOps.status_porcelain(self.repo), "")
+            _run("switch", "main", cwd=self.repo)
+
+    def test_nothing_to_merge_holds_for_the_commit_it_was_found_for_alone(self) -> None:
+        """A merge that changes nothing is no success once the branch names another commit.
+
+        ``main`` holds the task's work until the user takes its last
+        commit off, after the look at ``HEAD``: "nothing to merge" was
+        found for the commit read, and reported for a ``main`` that
+        lacks the work would have the task branch deleted.
+        """
+        baseline = self._make_branch()
+        _run("merge", "--ff-only", "kiss/wt-a", cwd=self.repo)
+        rewound = _run("rev-parse", "HEAD~1", cwd=self.repo).stdout.strip()
+
+        for mode in (baseline, None):
+            with self.subTest(baseline=mode):
+                with Pause(GitWorktreeOps._apply_branch.__code__, _rewind_as_the_merge_is_applied):
+                    result = GitWorktreeOps.squash_merge(self.repo, "kiss/wt-a", mode)
+
+                self.assertEqual(result, MergeResult.CHECKOUT_FAILED)
+                self.assertEqual(_run("rev-parse", "main", cwd=self.repo).stdout.strip(), rewound)
+                self.assertEqual(GitWorktreeOps.status_porcelain(self.repo), "")
+            _run("reset", "--hard", "kiss/wt-a", cwd=self.repo)
+
+    def test_a_conflict_is_not_resolved_into_a_branch_the_user_switched_to(self) -> None:
+        """The retry of a conflicted merge goes to the branch the merge is for, or nowhere.
+
+        After the merge into ``main`` conflicted the user switches to
+        ``other``, where the same merge applies cleanly: it was
+        committed there and reported as merged, and the task branch
+        deleted with ``main`` holding none of it.
+        """
+        baseline = self._make_branch()
+        _run("branch", "other", cwd=self.repo)
+        (self.repo / "f.txt").write_text("main-version\n")
+        _run("commit", "-am", "main's own", cwd=self.repo)
+        heads = _run("rev-parse", "main", "other", cwd=self.repo).stdout
+        _run("switch", "other", cwd=self.repo)
+
+        for mode in (baseline, None):
+            with self.subTest(baseline=mode):
+                wt = GitWorktree(self.repo, "kiss/wt-a", "main", self.tmp / "removed", mode)
+
+                result = resolve_merge_conflict(
+                    SorcarAgent("merge"), wt, None, None, run_agent=_launched_resolver,
+                )
+
+                self.assertEqual(result, MergeResult.CONFLICT)
+                self.assertEqual(_run("rev-parse", "main", "other", cwd=self.repo).stdout, heads)
+                self.assertEqual(GitWorktreeOps.status_porcelain(self.repo), "")
+                self.assertFalse((self.repo / ".git" / "resolver-launched").exists())
+
+    @posix_only("the hook is a sh script")
+    def test_commits_a_hook_makes_on_top_of_the_merge_are_not_taken_for_it(self) -> None:
+        """However many commits a ``post-commit`` hook adds, the merge below them is in place.
+
+        With two of them the merge's commit was looked for among the
+        last two and not found: the hook's last commit, which has the
+        merge's tree, was taken off ``main`` as a misplaced merge, and
+        the merge reported as failed.  Nor is a hook's commit taken off
+        a merge that is misplaced (the user committed first): it holds
+        the merge's tree, not what the merge asked git to commit.
+        """
+        (self.repo / "u.txt").write_text("u\n")
+        _run("add", "u.txt", cwd=self.repo)
+        _run("commit", "-m", "a file no branch touches", cwd=self.repo)
+        baseline = self._make_branch()
+        head = _run("rev-parse", "HEAD", cwd=self.repo).stdout.strip()
+        hook = self.repo / ".git" / "hooks" / "post-commit"
+        hook.parent.mkdir(exist_ok=True)
+        commit = f"git -c core.hooksPath={os.devnull} commit -q --allow-empty -m"
+        hook.write_text(f"#!/bin/sh\n{commit} hook-one && exec {commit} hook-two\n")
+        hook.chmod(0o755)
+
+        for mode in (baseline, None):
+            with self.subTest(baseline=mode):
+                result = GitWorktreeOps.squash_merge(self.repo, "kiss/wt-a", mode)
+
+                self.assertEqual(result, MergeResult.SUCCESS)
+                made = _run("log", "--format=%s", f"{head}..main", cwd=self.repo).stdout
+                self.assertEqual(made.splitlines()[:2], ["hook-two", "hook-one"])
+                self.assertEqual(len(made.splitlines()), 3)
+            _run("reset", "--hard", head, cwd=self.repo)
+
+        with Pause(_git.__code__, _commit_as_git_commits):
+            result = GitWorktreeOps.squash_merge(self.repo, "kiss/wt-a", baseline)
+
+        self.assertNotEqual(result, MergeResult.SUCCESS)
+        self.assertEqual(
+            _run("log", "--format=%s", "-2", "main", cwd=self.repo).stdout, "hook-two\nhook-one\n",
+        )
+
+    def test_no_switch_lands_as_an_abort_reads_the_files_it_takes_back(self) -> None:
+        """The abort of a conflicted merge holds the index lock from its look at the branch.
+
+        A ``git switch`` to a branch on the same commit landed after
+        that look: what the user then saved over the resolved file
+        there was read as the resolver's and put back to ``main``'s.
+        """
+        baseline = self._make_branch()
+        (self.repo / "f.txt").write_text("main-version\n")
+        _run("commit", "-am", "main's own", cwd=self.repo)
+        _run("branch", "other", cwd=self.repo)
+        before = GitWorktreeOps.status_porcelain(self.repo)
+        head = _run("rev-parse", "HEAD", cwd=self.repo).stdout.strip()
+        self.assertEqual(
+            GitWorktreeOps.begin_conflicted_merge(self.repo, "kiss/wt-a", baseline), ["f.txt"],
+        )
+        _settling_resolver(None, "", self.repo)
+        user = SwitchAsAbortReads()
+
+        with Pause(GitWorktreeOps._tree_with_files.__code__, user):
+            taken_back = GitWorktreeOps.abort_conflicted_merge(self.repo, before, head)
+
+        assert user.switched is not None
+        self.assertIn("index.lock", user.switched.stderr)
+        self.assertTrue(taken_back)
+        self.assertEqual(GitWorktreeOps.current_branch(self.repo), "main")
+        self.assertEqual(GitWorktreeOps.status_porcelain(self.repo), "")
+
     @posix_only("the git shim is a sh script")
     def test_a_merge_git_cannot_write_apart(self) -> None:
         """A rejected commit is taken back; old Git prepares the same merge apart.
@@ -1602,17 +2009,148 @@ class FailedCherryPickCleanupTest(unittest.TestCase):
         _run("add", "-f", "a.txt", "z.local", cwd=self.repo)
         _run("commit", "-m", "two additions", cwd=self.repo)
         _run("checkout", "main", cwd=self.repo)
-        _run("config", "filter.late.smudge", "sh -c 'cat; echo USER > z.local'", cwd=self.repo)
         (self.repo / ".git" / "info" / "attributes").write_text("a.txt filter=late\n")
+
+        # "task z": the very bytes of the task's file, which git did not write either.
+        for saved, mode in itertools.product(("USER", "task z"), (baseline, None)):
+            smudge = f"sh -c 'cat; echo {saved} > z.local'"
+            _run("config", "filter.late.smudge", smudge, cwd=self.repo)
+            with self.subTest(saved=saved, baseline=mode):
+                result = GitWorktreeOps.squash_merge(self.repo, "kiss/wt-a", mode)
+
+                self.assertEqual((self.repo / "z.local").read_text(), f"{saved}\n")
+                self.assertEqual(result, MergeResult.CONFLICT)
+                self.assertEqual(GitWorktreeOps.status_porcelain(self.repo), "")
+            (self.repo / "z.local").unlink(missing_ok=True)
+
+    @posix_only("a file name with a newline in it")
+    def test_only_a_file_git_is_known_to_have_created_is_taken_back(self) -> None:
+        """A file saved where the merge adds one stays, though it holds the task's very bytes.
+
+        A Stop that lands before git runs leaves no refusal to read,
+        and git's refusal of a name with a newline names it over two
+        lines: either way the save was taken for git's copy and removed.
+        """
+        baseline = self._make_branch()
+        name = "new\nfile.txt"
+        _run("checkout", "kiss/wt-a", cwd=self.repo)
+        (self.repo / "a-new.txt").write_text("task a\n")
+        (self.repo / name).write_text("task\n")
+        _run("add", "-A", cwd=self.repo)
+        _run("commit", "-m", "two additions", cwd=self.repo)
+        _run("checkout", "main", cwd=self.repo)
+
+        for stop, mode in itertools.product((True, False), (baseline, None)):
+            with self.subTest(stop=stop, baseline=mode):
+                save = SaveAsGitCreates(self.repo / name, "task\n", stop=stop)
+                with Pause(_git.__code__, save):
+                    if stop:
+                        with self.assertRaises(KeyboardInterrupt):
+                            GitWorktreeOps.squash_merge(self.repo, "kiss/wt-a", mode)
+                    else:
+                        self.assertEqual(
+                            GitWorktreeOps.squash_merge(self.repo, "kiss/wt-a", mode),
+                            MergeResult.CONFLICT,
+                        )
+
+                self.assertEqual((self.repo / name).read_text(), "task\n")
+                self.assertFalse((self.repo / "a-new.txt").exists())
+                self.assertEqual(_run("status", "--porcelain", "-uno", cwd=self.repo).stdout, "")
+            (self.repo / name).unlink(missing_ok=True)
+
+    def _make_additions(self, *names: str) -> str:
+        """Create ``kiss/wt-n``, which adds the files *names* and changes nothing else.
+
+        Returns:
+            The baseline commit SHA.
+        """
+        _run("checkout", "-b", "kiss/wt-n", cwd=self.repo)
+        _run("commit", "--allow-empty", "-m", "baseline", cwd=self.repo)
+        baseline = _run("rev-parse", "HEAD", cwd=self.repo).stdout.strip()
+        for name in names:
+            (self.repo / name).write_text("task\n")
+        _run("add", *names, cwd=self.repo)
+        _run("commit", "-m", "additions", cwd=self.repo)
+        _run("checkout", "main", cwd=self.repo)
+        return baseline
+
+    def test_a_stop_before_git_creates_the_only_new_file_leaves_a_save_there(self) -> None:
+        """A file saved where the merge adds its only one stays when a Stop cuts the creation.
+
+        The creation took nothing back, git having made nothing; the
+        merge then took back its whole tree as written, the save with
+        the task's very bytes included.
+        """
+        baseline = self._make_additions("new.txt")
 
         for mode in (baseline, None):
             with self.subTest(baseline=mode):
-                result = GitWorktreeOps.squash_merge(self.repo, "kiss/wt-a", mode)
+                save = SaveAsGitCreates(self.repo / "new.txt", "task\n", stop=True)
+                with Pause(_git.__code__, save), self.assertRaises(KeyboardInterrupt):
+                    GitWorktreeOps.squash_merge(self.repo, "kiss/wt-n", mode)
 
-                self.assertEqual((self.repo / "z.local").read_text(), "USER\n")
-                self.assertEqual(result, MergeResult.CONFLICT)
+                self.assertEqual((self.repo / "new.txt").read_text(), "task\n")
+                self.assertEqual(_run("status", "--porcelain", "-uno", cwd=self.repo).stdout, "")
+            (self.repo / "new.txt").unlink(missing_ok=True)
+
+    def test_a_stop_before_git_creates_any_new_file_takes_the_changed_ones_back(self) -> None:
+        """The files a merge changed go back when a Stop lands before it adds its new ones.
+
+        The merge takes nothing back before all its files are written,
+        so the writing itself does: the changed files stayed in the
+        tree, unstaged, with the task stopped.
+        """
+        baseline = self._make_branch()
+        _run("checkout", "kiss/wt-a", cwd=self.repo)
+        (self.repo / "new.txt").write_text("task\n")
+        _run("add", "new.txt", cwd=self.repo)
+        _run("commit", "-m", "agent 3", cwd=self.repo)
+        _run("checkout", "main", cwd=self.repo)
+
+        for mode in (baseline, None):
+            with self.subTest(baseline=mode):
+                stop = StopOnceTheChangedFilesAreWritten()
+                with Pause(_git.__code__, stop), self.assertRaises(KeyboardInterrupt):
+                    GitWorktreeOps.squash_merge(self.repo, "kiss/wt-a", mode)
+
+                self.assertTrue(stop.stopped)
                 self.assertEqual(GitWorktreeOps.status_porcelain(self.repo), "")
-            (self.repo / "z.local").unlink()
+                self.assertEqual((self.repo / "f.txt").read_text(), "a\n")
+
+    def test_a_file_put_in_place_of_one_git_created_is_not_taken_back(self) -> None:
+        """A save through a temporary file replaces what git made: the same bytes, another file.
+
+        Git then refuses the next addition, and the rollback took the
+        save for git's copy by its bytes and removed it.  So it did
+        where git's stat data holds no inode (``core.checkStat=minimal``;
+        Git for Windows has none to hold): a file of the same size, put
+        in place within the second git made its copy in, is git's own
+        to ``diff-files``.
+        """
+        baseline = self._make_additions("new.txt", "z.txt")
+
+        for check_stat, mode in itertools.product(("default", "minimal"), (baseline, None)):
+            with self.subTest(check_stat=check_stat, baseline=mode):
+                _run("config", "core.checkStat", check_stat, cwd=self.repo)
+                save = ReplaceAsGitCreates(self.repo / "new.txt", self.repo / "z.txt")
+                with Pause(_git.__code__, save):
+                    result = GitWorktreeOps.squash_merge(self.repo, "kiss/wt-n", mode)
+
+                self.assertEqual(result, MergeResult.CONFLICT)
+                self.assertEqual((self.repo / "new.txt").read_text(), "task\n")
+                self.assertEqual((self.repo / "z.txt").read_text(), "the user's\n")
+            for name in ("new.txt", "z.txt"):
+                (self.repo / name).unlink(missing_ok=True)
+
+    def test_a_file_deleted_as_git_made_it_does_not_stop_the_merge(self) -> None:
+        """A file that is gone before its inode is read has none: the merge commits without it."""
+        baseline = self._make_additions("new.txt")
+
+        with Pause(_file_id.__code__, _delete_as_its_inode_is_read):
+            result = GitWorktreeOps.squash_merge(self.repo, "kiss/wt-n", baseline)
+
+        self.assertEqual(result, MergeResult.SUCCESS)
+        self.assertEqual(_run("status", "--porcelain", cwd=self.repo).stdout, " D new.txt\n")
 
     @posix_only("the smudge filter and rejecting hook are sh commands")
     def test_a_save_during_restoration_never_loses_its_directory(self) -> None:
@@ -1722,6 +2260,21 @@ class FailedCherryPickCleanupTest(unittest.TestCase):
                     f"refs/heads/{name}",
                 )
                 self.assertEqual(GitWorktreeOps.current_branch(self.repo), name)
+
+    def test_checkout_takes_no_file_or_tag_for_a_deleted_branch(self) -> None:
+        """A tracked file or a tag named like a branch that is gone is not checked out."""
+        (self.repo / "as-file").write_text("x\n")
+        _run("add", "as-file", cwd=self.repo)
+        _run("commit", "-m", "a file", cwd=self.repo)
+        _run("tag", "as-tag", "HEAD^", cwd=self.repo)
+        head = _run("rev-parse", "HEAD", cwd=self.repo).stdout
+        for name in ("as-file", "as-tag"):
+            with self.subTest(name=name):
+                ok, err = GitWorktreeOps.checkout(self.repo, name)
+                self.assertFalse(ok)
+                self.assertTrue(err)
+                self.assertEqual(GitWorktreeOps.current_branch(self.repo), "main")
+                self.assertEqual(_run("rev-parse", "HEAD", cwd=self.repo).stdout, head)
 
     def test_successful_baseline_merge_still_works(self) -> None:
         """The happy path is unaffected by the new cleanup."""

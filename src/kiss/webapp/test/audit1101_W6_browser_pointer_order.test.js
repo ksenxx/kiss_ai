@@ -139,10 +139,12 @@ async function main() {
       view.dispose();
       runFrames();
       pointer(win, screen, 'pointerdown', 5, 5, 1);
+      pointer(win, screen, 'pointerup', 5, 5, 0);
       assert.deepStrictEqual(
-        mouseTrace(sent).filter(t => t.startsWith('mouseMoved')),
+        mouseTrace(sent),
         ['mouseMoved@3:0'],
-        'a move queued when the view was disposed is dropped',
+        'a move queued when the view was disposed is dropped, and what ' +
+          'its screen still hears is not the remote page\'s any more',
       );
     },
   );
@@ -367,6 +369,219 @@ async function main() {
       'mouseMoved@295:0',
     ]);
   });
+
+  // A button pressed elsewhere on the page (the address bar, the tab
+  // strip) and dragged onto the screen is no press of the remote page.
+  // Sent as one, with the release that followed on the screen, it
+  // clicked what lay under the pointer there.  Its pointer is ignored
+  // until it lets go, a second button pressed on the way included; the
+  // hover and the click after it are the remote page's as ever.
+  await test(
+    'a press that began outside the screen is none on the remote page',
+    async () => {
+      const {win, sent, screen, runFrames} = makeView();
+      pointer(win, screen, 'pointermove', 400, 60, 1); // dragged in
+      pointer(win, screen, 'pointermove', 402, 60, 3, 2); // right pressed too
+      pointer(win, screen, 'pointermove', 402, 67, 1, 2); // and released
+      pointer(win, screen, 'pointerup', 402, 67, 0);
+      runFrames();
+      assert.deepStrictEqual(mouseTrace(sent), []);
+      pointer(win, screen, 'pointermove', 410, 67, 0);
+      pointer(win, screen, 'pointerdown', 410, 67, 1);
+      pointer(win, screen, 'pointerup', 410, 67, 0);
+      assert.deepStrictEqual(mouseTrace(sent), [
+        'mouseMoved@410:0',
+        'mousePressed@410:1',
+        'mouseReleased@410:0',
+      ]);
+    },
+  );
+
+  // The remote page has one mouse, and a press on it is one pointer's.
+  // A pen that hovered over the screen while a mouse button was down
+  // there (another pointerId, no buttons) was taken for the release of
+  // that button, a click where the press began; its own press was a
+  // chord of the mouse's, and its cancel ended the mouse's press.  What
+  // another pointer does during a press is now ignored.  A press left
+  // down when the screen lost focus is in doubt (its button may have
+  // been let go in another window): the hover or the press of another
+  // pointer ends it then, without a click, as the pointer's own does.
+  await test('another pointer neither releases nor chords a press', async () => {
+    const {win, sent, screen, runFrames} = makeView();
+    const pen = (type, x, buttons) =>
+      screen.dispatchEvent(
+        new win.PointerEvent(type, {
+          clientX: x,
+          clientY: 10,
+          buttons,
+          pointerId: 2,
+          pointerType: 'pen',
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    const out = () => {
+      runFrames();
+      return mouseTrace(sent.splice(0));
+    };
+    pointer(win, screen, 'pointerdown', 10, 10, 1); // the mouse
+    pen('pointermove', 12, 0); // the pen hovers,
+    pen('pointerdown', 12, 1); // touches down,
+    pen('pointermove', 14, 3); // presses its barrel button too,
+    pen('pointerup', 14, 0); // lifts
+    pen('pointercancel', 14, 0); // and is taken by the OS
+    assert.deepStrictEqual(out(), ['mousePressed@10:1']);
+    pointer(win, screen, 'pointermove', 30, 10, 1); // the drag goes on
+    pointer(win, screen, 'pointerup', 30, 10, 0);
+    // With no press held, the pen is the remote page's pointer too.
+    pen('pointermove', 40, 0);
+    pen('pointerdown', 40, 1);
+    pen('pointerup', 40, 0);
+    assert.deepStrictEqual(out(), [
+      'mouseMoved@30:1',
+      'mouseReleased@30:0',
+      'mouseMoved@40:0',
+      'mousePressed@40:1',
+      'mouseReleased@40:0',
+    ]);
+    // The screen loses focus with the mouse button down.  A button the
+    // pen drags in says nothing of that press; its hover ends it.
+    pointer(win, screen, 'pointerdown', 50, 10, 1);
+    screen.blur();
+    pen('pointermove', 52, 1);
+    pen('pointerup', 52, 0);
+    assert.deepStrictEqual(out(), ['mousePressed@50:1']);
+    pen('pointermove', 54, 0);
+    assert.deepStrictEqual(out(), ['mouseMoved@50:0', 'mouseMoved@54:0']);
+    // So does its press, which is the remote page's from then on: the
+    // mouse, back with its button up, is the other pointer now.
+    pointer(win, screen, 'pointerdown', 70, 10, 1);
+    screen.blur();
+    pen('pointerdown', 80, 1);
+    pointer(win, screen, 'pointermove', 90, 10, 0);
+    pen('pointerup', 80, 0);
+    assert.deepStrictEqual(out(), [
+      'mousePressed@70:1',
+      'mouseMoved@70:0',
+      'mousePressed@80:1',
+      'mouseReleased@80:0',
+    ]);
+  });
+
+  // A finger drives the remote page's one mouse too: its tap is a
+  // click, its drag scrolls.  During a mouse press, a tap sent a second
+  // press and a release with no buttons down (a click that also let
+  // the held button go) and a drag moved the held button to the finger;
+  // a finger already down when the press began did the same.  A finger
+  // now does nothing during a press, whichever came first, and ends a
+  // press in doubt as another pointer does.
+  await test('a finger neither taps nor drags during a press', async () => {
+    const {win, sent, screen, runFrames} = makeView();
+    const finger = (type, x, y) => {
+      const e = new win.Event(type, {bubbles: true, cancelable: true});
+      const at = [{clientX: x, clientY: y || 10}];
+      e.touches = type === 'touchend' ? [] : at;
+      e.changedTouches = at;
+      screen.dispatchEvent(e);
+    };
+    const out = () => {
+      runFrames();
+      return mouseTrace(sent.splice(0));
+    };
+    // The finger comes during the press: a tap, then a drag.
+    pointer(win, screen, 'pointerdown', 10, 10, 1);
+    finger('touchstart', 20);
+    finger('touchend', 20);
+    finger('touchstart', 20);
+    finger('touchmove', 20, 60);
+    finger('touchend', 20, 60);
+    assert.deepStrictEqual(out(), ['mousePressed@10:1']);
+    pointer(win, screen, 'pointerup', 10, 10, 0);
+    // The press comes while the finger is down.
+    finger('touchstart', 30);
+    pointer(win, screen, 'pointerdown', 40, 10, 1);
+    finger('touchmove', 30, 60);
+    finger('touchend', 30, 60);
+    assert.deepStrictEqual(out(), ['mouseReleased@10:0', 'mousePressed@40:1']);
+    pointer(win, screen, 'pointerup', 40, 10, 0);
+    // With no press held, the finger taps.
+    finger('touchstart', 50);
+    finger('touchend', 50);
+    assert.deepStrictEqual(out(), [
+      'mouseReleased@40:0',
+      'mousePressed@50:1',
+      'mouseReleased@50:0',
+    ]);
+    // A press in doubt ends at a finger, without a click; the finger taps.
+    pointer(win, screen, 'pointerdown', 60, 10, 1);
+    screen.blur();
+    finger('touchstart', 70);
+    finger('touchend', 70);
+    assert.deepStrictEqual(out(), [
+      'mousePressed@60:1',
+      'mouseMoved@60:0',
+      'mousePressed@70:1',
+      'mouseReleased@70:0',
+    ]);
+  });
+
+  // A button let go in another window is noticed at the next pointer
+  // event.  When that is a new press (a pointerdown: no button was down
+  // before it), the old press ends as a cancelled one does, by a move
+  // with no buttons down.  It was ended by a release, a click on the
+  // control under the old press, and a new press of the same button
+  // was not sent at all.  Nor is a cancelled press the first click of
+  // a double click.
+  await test(
+    'a new press after one whose release was missed ends that one ' +
+      'without a click, and counts from one',
+    async () => {
+      const {win, sent, screen} = makeView();
+      // What went out since the last look: action:button:buttons:clickCount.
+      const out = () =>
+        sent
+          .splice(0)
+          .map(m => m.event)
+          .map(e => [e.action, e.button, e.buttons, e.clickCount].join(':'));
+      pointer(win, screen, 'pointerdown', 10, 10, 1);
+      screen.blur(); // to another window, where the button is let go
+      pointer(win, screen, 'pointerdown', 10, 10, 2, 2);
+      assert.deepStrictEqual(out(), [
+        'mousePressed:left:1:1',
+        'mouseMoved:none:0:0',
+        'mousePressed:right:2:1',
+      ]);
+      pointer(win, screen, 'pointerup', 10, 10, 0, 2);
+      pointer(win, screen, 'pointerdown', 50, 10, 1);
+      screen.blur();
+      pointer(win, screen, 'pointerdown', 50, 10, 1);
+      assert.deepStrictEqual(out().slice(1), [
+        'mousePressed:left:1:1',
+        'mouseMoved:none:0:0',
+        'mousePressed:left:1:1',
+      ]);
+      pointer(win, screen, 'pointerup', 50, 10, 0);
+      pointer(win, screen, 'pointerdown', 90, 10, 1);
+      screen.dispatchEvent(
+        new win.PointerEvent('pointercancel', {
+          button: -1,
+          buttons: 0,
+          pointerType: 'mouse',
+          bubbles: true,
+        }),
+      );
+      pointer(win, screen, 'pointerdown', 90, 10, 1);
+      pointer(win, screen, 'pointerup', 90, 10, 0);
+      pointer(win, screen, 'pointerdown', 90, 10, 1);
+      assert.deepStrictEqual(out().slice(1), [
+        'mousePressed:left:1:1',
+        'mouseMoved:none:0:0',
+        'mousePressed:left:1:1',
+        'mouseReleased:left:0:1',
+        'mousePressed:left:1:2',
+      ]);
+    },
+  );
 
   report('audit1101_W6_browser_pointer_order');
 }

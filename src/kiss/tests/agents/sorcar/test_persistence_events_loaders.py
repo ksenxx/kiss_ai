@@ -62,11 +62,12 @@ class TestChatEventsLoaderParity:
         assert by_task is not None
         assert set(by_chat) == {"task", "task_id", "events", "chat_id", "extra"}
         assert set(by_task) == set(by_chat)
-        assert by_chat == by_task
+        # The chat lookup names the task; its events are read by its id.
+        assert by_chat == {**by_task, "events": []}
         assert by_chat["task"] == "parent task"
         assert by_chat["task_id"] == task_id
         assert by_chat["chat_id"] == chat_id
-        assert _event_types(by_chat) == ["text", "result"]
+        assert _event_types(by_task) == ["text", "result"]
 
     def test_chat_id_loader_skips_subagent_rows(self):
         parent_id, chat_id = th._add_task("parent task")

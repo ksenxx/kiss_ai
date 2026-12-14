@@ -6,7 +6,8 @@
 // End-to-end (jsdom) tests of the Chats panel's Filter and group menu
 // (media/chat.html, media/main.js "The Filter and group menu"): the
 // button beside the search box replaces the flat-list switch and the
-// Filters panel; its menu has one row per filter and a Group by row;
+// Filters panel; its menu has one row per filter and a Group by row
+// (the rows themselves are in historyFilterMenuRows.test.js);
 // a row shows its setting's value and a submenu offers the options,
 // the chosen ones ticked; an option sets the hf-* control that holds
 // the state, which filters the list; the button says how many filters
@@ -16,9 +17,8 @@
 // Escape are tested in real Chromium
 // (src/kiss/tests/webapp/test_history_filter_menu.py).  The filters
 // with daemon-side parts have suites of their own (historyTagFilter,
-// historyMachineFilter, historyWorkDirFilter, historySharingFilter,
-// historySeaFilter, historyCronChip) and Group by is in
-// historyLegacyViewToggle.
+// historyMachineFilter, historyWorkDirFilter, historySeaFilter,
+// historyCronChip) and Group by is in historyLegacyViewToggle.
 
 'use strict';
 
@@ -34,23 +34,9 @@ const {
   filterOptions,
   tickedFilterOptions,
   pressFilterOption,
-  filterRow,
   filterRowValue,
   freezeClock,
 } = require('./history_helpers');
-
-const KEYS = [
-  'status',
-  'favorites',
-  'cron',
-  'date',
-  'sea',
-  'tag',
-  'machine',
-  'workdir',
-  'sharing',
-  'group',
-];
 
 /** The Filter and group button. */
 function button(win) {
@@ -80,58 +66,6 @@ function dayText(iso, withYear) {
   if (withYear) opts.year = 'numeric';
   return new Date(iso + 'T00:00:00').toLocaleDateString(undefined, opts);
 }
-
-test('the menu has a row and a submenu per filter, then Group by; the Filters panel is gone', () => {
-  const {win} = makePage();
-  const doc = win.document;
-  const menu = doc.getElementById('history-filter-menu');
-  assert.strictEqual(button(win).getAttribute('popovertarget'), menu.id);
-  assert.strictEqual(menu.getAttribute('popover'), 'auto');
-  const rows = Array.from(menu.querySelectorAll(':scope > .fg-row'));
-  assert.deepStrictEqual(
-    rows.map(r => [r.dataset.fg, r.querySelector('.fg-row-name').textContent]),
-    [
-      ['status', 'Status'],
-      ['favorites', 'Favorites'],
-      ['cron', 'Cron tasks'],
-      ['date', 'Date'],
-      ['sea', 'SEA'],
-      ['tag', 'Tag'],
-      ['machine', 'Machine'],
-      ['workdir', 'Work dir'],
-      ['sharing', 'Sharing'],
-      ['group', 'Group by'],
-    ],
-  );
-  for (const row of rows) {
-    const sub = filterSubmenu(win, row.dataset.fg);
-    assert.strictEqual(row.nextElementSibling, sub, row.dataset.fg);
-    assert.strictEqual(row.getAttribute('popovertarget'), sub.id);
-    assert.strictEqual(row.getAttribute('popovertargetaction'), 'show');
-    assert.strictEqual(sub.getAttribute('popover'), 'auto');
-    assert.strictEqual(row.getAttribute('aria-expanded'), 'false');
-  }
-  // A hairline parts Group by from the filters.
-  assert.ok(filterRow(win, 'group').previousElementSibling.classList.contains('fg-sep'));
-  assert.deepStrictEqual(
-    KEYS.map(key => filterRowValue(win, key)),
-    ['All', 'All', 'Hidden', 'All', 'All', 'All', 'All', 'All', 'All', 'Project'],
-  );
-  assert.deepStrictEqual(filterOptions(win, 'sharing'), ['All', 'Owner', 'Shared by others']);
-  assert.deepStrictEqual(filterOptions(win, 'group'), ['Project', 'Chat', 'None']);
-  assert.strictEqual(button(win).getAttribute('aria-label'), 'Filter and group');
-  assert.strictEqual(button(win).dataset.tooltip, 'Filter and group');
-  assert.ok(!button(win).classList.contains('is-filtered'));
-  for (const gone of [
-    '#history-view-toggle',
-    '#history-filters-panel',
-    '#history-filters-toggle',
-    '.hf-chip',
-  ]) {
-    assert.strictEqual(doc.querySelector(gone), null, gone);
-  }
-  win.close();
-});
 
 test('Status options are ticked one by one; Favorites offers All or Only favorites', () => {
   const {win} = makePage();

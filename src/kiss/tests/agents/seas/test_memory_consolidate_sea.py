@@ -231,7 +231,10 @@ def test_apply_merges_what_passes_and_records_what_it_leaves(
     assert re.fullmatch(r"[0-9a-f]{32}", page.frontmatter["task"])
     assert proj_id.startswith("proj/") and "/" not in general_id
     archived = memory_root / ".archive" / general_id
-    assert sorted(path.name for path in archived.iterdir()) == ["merge.json", "pg-a.md", "pg-b.md"]
+    names = sorted(path.name for path in archived.iterdir())
+    assert names == ["merge.json", "pg-a.md", "pg-b.md", "removed"]
+    # The page the merge deleted was moved into the folder: the receipt of its deletion.
+    assert [path.name for path in (archived / "removed").iterdir()] == ["pg-a.md"]
     assert (archived / "pg-a.md").read_text(encoding="utf-8") == original
     assert "pg-a" not in MemoryTools(memory_root).memory_search("staging postgres replica port")
 
@@ -267,6 +270,14 @@ def test_a_merge_is_listed_and_can_be_undone(
         f"- `{proj_id}`: ci-a, ci-b into ci-b (in place)"
     )
 
+    # `--memory` narrows a restore too: the merge of another memory stays in place.
+    wrong, _ = run_memory_job(sea, f"--memory proj --restore {general_id}", [], tmp_path)
+    assert wrong.startswith(f"Error: no merge '{general_id}' in "), wrong
+    assert run_memory_job(sea, f"--memory general --restore {proj_id}", [], tmp_path)[0] == (
+        f"Error: merge `{proj_id}` is not of the memory 'general'."
+    )
+    assert page_names(memory_root) == ["pg-b", "proj/ci-b"]
+
     restored, _ = run_memory_job(sea, f"--restore {proj_id}", [], tmp_path)
     assert restored == f"Merge `{proj_id}`: restored ci-a, ci-b."
     assert page_names(memory_root) == ["pg-b", "proj/ci-a", "proj/ci-b"]
@@ -287,6 +298,12 @@ def test_a_merge_is_listed_and_can_be_undone(
     untouched = "a page of this name exists that the merge did not write"
     assert run_memory_job(sea, f"--restore {proj_id}", [], tmp_path)[0] == (
         f"Merge `{proj_id}`: restored no page.\n"
+        f"- `ci-a` not restored: {untouched}\n- `ci-b` not restored: {untouched}"
+    )
+    # With `--memory` the id alone names a merge of that memory.
+    bare = proj_id.partition("/")[2]
+    assert run_memory_job(sea, f"--memory proj --restore {bare}", [], tmp_path)[0] == (
+        f"Merge `{bare}`: restored no page.\n"
         f"- `ci-a` not restored: {untouched}\n- `ci-b` not restored: {untouched}"
     )
     again, _ = run_memory_job(sea, f"--apply --judge {MODEL}", [], tmp_path)

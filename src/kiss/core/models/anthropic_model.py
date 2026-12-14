@@ -27,7 +27,6 @@ from anthropic.resources.messages import Messages
 from pydantic import TypeAdapter
 
 from kiss.core import stop_signal, user_config
-from kiss.core.brand import HOME_DIR
 from kiss.core.kiss_error import KISSError, ModelRefusalError, OutputCapError
 from kiss.core.locked import locked_call
 from kiss.core.models.model import (
@@ -60,6 +59,7 @@ from kiss.core.models.stream_abort import (
     stop_error,
     stop_or_stall_error,
 )
+from kiss.core.prompt_cache_keepalive import ping_cancelled, ping_stop_event
 
 if TYPE_CHECKING:
     from kiss.core.models.model_info import ModelInfo
@@ -74,29 +74,6 @@ _RETRY_BACKOFF_SECONDS = 8.0
 The header deadline leaves room for every retry and its backoff, so a
 silent peer is still reported by the SDK's own timeout after them.
 """
-
-_WORKSPACE_ID_REQUIRED_MARKER = "anthropic-workspace-id is required"
-"""The API's own words for the missing-workspace-id 400.
-
-Matching this full phrase (not just the header name) keeps other errors
-that merely mention the header — e.g. a malformed id — un-rewritten.
-"""
-
-_WORKSPACE_ID_HINT = (
-    "Anthropic rejected the request: {error}\n"
-    "The configured ANTHROPIC_API_KEY is an identity-linked API key, and the "
-    "Anthropic API requires every request made with such a key to carry the "
-    "id of the workspace it acts in. Find the workspace id (wrkspc_...) in "
-    "the Anthropic Console under Settings > Workspaces, then set it as "
-    "ANTHROPIC_WORKSPACE_ID: either in the settings panel of this install "
-    "(API Keys section — applies from the next task on, no restart needed) "
-    "or as a line\n"
-    "    export ANTHROPIC_WORKSPACE_ID=wrkspc_...\n"
-    f"in $KISS_HOME/api_keys.env (default ~/{HOME_DIR}/api_keys.env), followed by "
-    "a daemon restart. To fix a remote install from the deploying machine "
-    "instead, set it there and re-run ./rsorcar so the key store is shipped "
-    "to the remote again."
-)
 
 # The request parameters an Anthropic message call accepts, taken from the
 # SDK's own signature (keyword-only, no **kwargs), so an unsupported
@@ -493,6 +470,8 @@ def _transcript(att: Attachment) -> str:
     The :data:`_TRANSCRIPT_CACHE_SIZE` clips used most recently are
     remembered; a failure is not, so the next request tries again; two
     threads converting the same new clip at once may both transcribe it.
+    On a keep-alive's ping thread the transcription is cut, and none is
+    started, once the tool call has ended: the ping is not sent then.
     """
     key = (hashlib.sha256(att.data).digest(), att.mime_type)
     with _TRANSCRIPTS_LOCK:
@@ -500,7 +479,7 @@ def _transcript(att: Attachment) -> str:
         if text is not None:
             _TRANSCRIPTS.move_to_end(key)
             return text
-    text = transcribe_audio(att.data, att.mime_type)
+    text = transcribe_audio(att.data, att.mime_type, cancel=ping_stop_event())
     with _TRANSCRIPTS_LOCK:
         _TRANSCRIPTS[key] = text
         if len(_TRANSCRIPTS) > _TRANSCRIPT_CACHE_SIZE:
@@ -1010,17 +989,6 @@ def is_unbilled_refusal(stop_reason: Any, stop_details: Any, has_output: bool) -
     )
 
 
-def _workspace_id() -> str:
-    """Return the ``ANTHROPIC_WORKSPACE_ID`` an identity-linked key must send (``""`` if unset).
-
-    Read from ``DEFAULT_CONFIG`` like the key it belongs to (the settings
-    panel's key store, or the environment variable at startup).
-    """
-    from kiss.core.config import DEFAULT_CONFIG
-
-    return DEFAULT_CONFIG.ANTHROPIC_WORKSPACE_ID.strip()
-
-
 def _bedrock_credentials() -> tuple[str, str, str, str]:
     """Return the configured ``(access key, secret key, session token, region)``.
 
@@ -1210,15 +1178,18 @@ class AnthropicModel(Model):
             return {"type": "enabled", "budget_tokens": budget}, max_tokens
         return None, max_tokens
 
-    def _context_edits(self) -> list[dict[str, Any]]:
-        """Return the server-side context edits the requests carry (:func:`context_edits`).
+    def _context_edits(self, thinking: dict[str, Any] | None) -> list[dict[str, Any]]:
+        """Return the server-side context edits of a request (:func:`context_edits`).
 
         The thinking edit only when the request's thinking is on (the API
         rejects it otherwise); nothing on Bedrock, which rejects the field.
+
+        Args:
+            thinking: The request's ``thinking`` parameter
+                (:meth:`_thinking_and_max_tokens`).
         """
         if self.bedrock:
             return []
-        thinking, _max_tokens = self._thinking_and_max_tokens()
         return context_edits((thinking or {}).get("type") in ("enabled", "adaptive"))
 
     def keeps_reasoning_turns(self) -> bool:
@@ -1229,7 +1200,7 @@ class AnthropicModel(Model):
         the request's thinking on.  The agent then starts a new turn every
         ``Config.reasoning_turn_steps`` steps.
         """
-        return bool(self._context_edits())
+        return bool(self._context_edits(self._thinking_and_max_tokens()[0]))
 
     def clears_tool_uses_in_bulk(self) -> bool:
         """Return whether the agent clears this model's old tool calls rarely and in bulk.
@@ -1316,8 +1287,8 @@ class AnthropicModel(Model):
         TCP or TLS handshake unanswered.
 
         Args:
-            inputs: The API key, then the workspace id, or on Bedrock the
-                AWS credentials and region (:func:`_bedrock_credentials`).
+            inputs: The API key, then on Bedrock the AWS credentials and
+                region (:func:`_bedrock_credentials`).
         """
         timeout = httpx2.Timeout(self._stream_stall_timeout, connect=CONNECT_TIMEOUT)
         api_key, *settings = inputs
@@ -1325,14 +1296,19 @@ class AnthropicModel(Model):
         if self.bedrock:
             client = _bedrock_client(api_key, settings, timeout)
         else:
-            client = Anthropic(
-                api_key=api_key,
-                timeout=timeout,
-                max_retries=_MAX_RETRIES,
-                default_headers={"anthropic-workspace-id": settings[0]} if settings[0] else None,
-            )
+            client = Anthropic(api_key=api_key, timeout=timeout, max_retries=_MAX_RETRIES)
         make_pool_abortable(client._client)
         return client
+
+    def _no_retry_client(self) -> Anthropic | AnthropicBedrock:
+        """Return a copy of the client that sends a request once, through the client's pool.
+
+        The copy is handed the pool the request watchdogs abort: the
+        SDK's Bedrock client gives a copy one of its own otherwise, out
+        of reach of a Stop and of the deadline on the request.
+        """
+        client: Anthropic | AnthropicBedrock = self.client  # ``Model.client`` is ``Any``
+        return client.with_options(max_retries=0, http_client=client._client)
 
     def initialize(self, prompt: str, attachments: list[Attachment] | None = None) -> None:
         """Initializes the conversation with an initial user prompt.
@@ -1345,14 +1321,6 @@ class AnthropicModel(Model):
                 is available; otherwise they are skipped with a warning.  Video
                 attachments are always skipped.
         """
-        # An identity-linked Anthropic API key is only valid together with
-        # the id of the workspace the request acts in; the API rejects a
-        # request without it (400: "anthropic-workspace-id is required when
-        # authenticating with an identity-linked API key").  The id is the
-        # ANTHROPIC_WORKSPACE_ID setting, which load_api_keys() imports
-        # from ~/.kiss/api_keys.env (or the environment variable) at
-        # daemon startup and ./rsorcar ships to remote installs.
-        #
         # The client is built once and reused across runs; see
         # Model._reuse_client.  The settings are read once, and the client
         # built from that very reading: read again by the builder, a save
@@ -1361,7 +1329,7 @@ class AnthropicModel(Model):
         inputs = (
             (self.api_key, *locked_call(user_config._config_lock, _bedrock_credentials))
             if self.bedrock
-            else (self.api_key, _workspace_id())
+            else (self.api_key,)
         )
         if self.bedrock:
             # The prices follow the region of that reading too: an
@@ -1587,7 +1555,7 @@ class AnthropicModel(Model):
             _add_beta(kwargs, "interleaved-thinking-2025-05-14")
         # The keep-K reasoning policy, applied by the server.  Bedrock
         # rejects the field.
-        edits = self._context_edits()
+        edits = self._context_edits(thinking)
         if edits:
             _add_beta(kwargs, CONTEXT_MANAGEMENT_BETA)
             body: dict[str, Any] = dict(kwargs.get("extra_body") or {})
@@ -1709,7 +1677,7 @@ class AnthropicModel(Model):
             self._stream_stall_timeout * (_MAX_RETRIES + 1) + _RETRY_BACKOFF_SECONDS
         )
         # Sent once (Model.send_once): without the SDK's silent second attempt.
-        client = self.client.with_options(max_retries=0) if self.send_once else self.client
+        client = self._no_retry_client() if self.send_once else self.client
         stream = None
         final: Any = None
         try:
@@ -1816,15 +1784,6 @@ class AnthropicModel(Model):
                 raise stop_or_stall_error(
                     self._stream_stall_timeout, f"Anthropic model {self.model_name}"
                 ) from exc
-            if _WORKSPACE_ID_REQUIRED_MARKER in str(exc):
-                # The API's own message names the missing header but not
-                # where KISS reads it from; replace it with an actionable
-                # error.  Raising KISSError makes the agentic loop
-                # (KISSAgent._run_agentic_loop's ``except KISSError``
-                # branch) re-raise immediately, so the run fails with the
-                # hint instead of retrying a request that can never
-                # succeed.
-                raise KISSError(_WORKSPACE_ID_HINT.format(error=exc)) from exc
             raise
 
     def _raise_on_refusal(self, response: Any) -> None:
@@ -1961,7 +1920,8 @@ class AnthropicModel(Model):
             disabled for this model (``model_config["enable_cache"]``
             false) or the request as it goes on the wire carries no
             cache breakpoint (an ``extra_body`` override replaced the
-            field that held it).
+            field that held it).  ``None`` too when the keep-alive was
+            stopped while the request was built: it is not sent then.
         """
         if not self.model_config.get("enable_cache", True):
             return None
@@ -1999,6 +1959,11 @@ class AnthropicModel(Model):
         # into ``kwargs``): passed as a second keyword it would raise
         # TypeError on every ping and the cache would silently go cold.
         kwargs["timeout"] = KEEP_ALIVE_TIMEOUT_SECONDS
+        # The tool call may have ended while the request was built: audio
+        # still to be transcribed then is missing from it (_transcript),
+        # and the agent's next request is about to go through the client.
+        if ping_cancelled():
+            return None
         # No SDK retries: a failed ping is just a cold cache, and the agent
         # thread waits for this request when the tool call ends.  The SDK
         # timeout only bounds the silence between bytes, so the watchdog
@@ -2006,12 +1971,9 @@ class AnthropicModel(Model):
         # when the task is stopped (the keep-alive thread carries the
         # task's stop event).  Nothing else sends through the client while
         # a ping is in flight: the agent thread is inside the tool call.
-        # The copy is handed the pool the watchdog aborts: the SDK's
-        # Bedrock client gives a copy one of its own otherwise.
-        pool = self.client._client
-        create = self.client.with_options(max_retries=0, http_client=pool).messages.create
+        create = self._no_retry_client().messages.create
         with RequestAbortWatchdog(
-            pool, KEEP_ALIVE_TIMEOUT_SECONDS, "anthropic-keepalive-abort-watchdog"
+            self.client._client, KEEP_ALIVE_TIMEOUT_SECONDS, "anthropic-keepalive-abort-watchdog"
         ):
             try:
                 return create(**kwargs)

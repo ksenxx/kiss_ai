@@ -77,7 +77,7 @@ Tool rules:
 - When the `Steps:` footer of a tool result ends in 9, make your next call
   `summary`; otherwise the 10th, 20th, ... call is refused.
 
-## Lessons from recent runs (rsi7d)
+## Lessons from recent runs
 - The budget is small (5 USD): a merge of 8 files with 29 blocks was
   fully resolved and staged but exceeded it at step 65, so the run counted as failed.
   Resolve the small files first (one `Edit` per file), `git add` each file in the same

@@ -48,7 +48,7 @@ from kiss.core.models.model_info import get_available_models
 from kiss.core.secret_redaction import redact_secrets
 from kiss.core.user_config import API_KEY_ENV_VARS, get_current_api_keys, load_config, save_config
 from kiss.core.utils import finish
-from kiss.server import access, agent_state
+from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
 from kiss.server.commands import _PROJECTS_PUBLISH_LOCK
 from kiss.server.json_printer import JsonPrinter
@@ -180,8 +180,8 @@ def test_a_project_is_saved_listed_pinned_and_deleted() -> None:
     assert [project["settings"] for project in listed["projects"]] == [{}]
 
 
-def test_a_project_stays_its_creators_and_what_is_shared_of_it_goes_with_it() -> None:
-    """``projects.user`` is written once; a deleted project is shared with nobody any more."""
+def test_a_project_stays_its_creators_whoever_saves_it() -> None:
+    """``projects.user`` is written once; a deleted project is nobody's any more."""
     ann, bob = "ann@example.org", "bob@example.org"
     thesis = th._save_project("", "Thesis", "", {}, user=ann)
     old = th._save_project("", "From before creators", "", {})
@@ -195,16 +195,7 @@ def test_a_project_stays_its_creators_and_what_is_shared_of_it_goes_with_it() ->
     th._set_chat_project(other_chat, old)
     assert th._chat_projects(chat_ids=[chat_id, "no-such-chat"]) == {chat_id: thesis}
     assert th._chat_projects(chat_ids=[]) == {}
-
-    th._add_task("a chat that happens to have the project's id", thesis, {"user": ann})
-    # Each is shared by whose it is: a project from before creators is the machine owner's.
-    anns, owners = access.Viewer(ann, False), access.Viewer("", True)
-    for sharer, kind, shared in ((anns, "project", thesis), (owners, "project", old),
-                                 (anns, "chat", thesis)):
-        assert access.set_share(sharer, kind, shared, bob, "read", [bob]) == ""
     assert th._delete_project(thesis)
-    assert th._shares_of("project", [thesis, old]) == {old: {bob: "read"}}
-    assert th._shares_of("chat", [thesis]) == {thesis: {bob: "read"}}
     assert th._project_owners([thesis]) == {}
 
 
@@ -238,7 +229,7 @@ def test_only_what_differs_from_the_products_settings_is_stored(tmp_path: Path) 
     # Values of the wrong type, unknown keys and empty texts are dropped.
     assert _stored(server, events, {
         "max_budget": "12", "use_memory": "yes", "compaction": 1, "default_work_dir": 7,
-        "unknown": True, "victory_sound": "loud",
+        "unknown": True, "victory_sound": "loud", "send_sound": 1, "finish_sound": "off",
         "api_keys": {"NOT_A_KEY": "x" * 20, "ANTHROPIC_API_KEY": 5, "GEMINI_API_KEY": "   "},
     }) == {}
     junk_forms: tuple[object, ...] = (
@@ -247,23 +238,37 @@ def test_only_what_differs_from_the_products_settings_is_stored(tmp_path: Path) 
     for junk in junk_forms:
         assert _stored(server, events, junk) == {}
     assert _stored(server, events, {
-        "max_budget": int(config["max_budget"]) + 1, "victory_sound": False,
+        "max_budget": int(config["max_budget"]) + 1, "finish_sound": False,
         "default_work_dir": "  /srv/x  ", "chrome_bridge": not config["chrome_bridge"],
         "api_keys": {"GEMINI_API_KEY": "  gm-project-key-000001  "},
     }) == {
-        "max_budget": float(int(config["max_budget"]) + 1), "victory_sound": False,
+        "max_budget": float(int(config["max_budget"]) + 1), "finish_sound": False,
         "default_work_dir": "/srv/x", "chrome_bridge": not config["chrome_bridge"],
         "api_keys": {"GEMINI_API_KEY": "gm-project-key-000001"},
     }
-    # A project's default folder and model stand against the product's
-    # default working directory (the one in use) and default model: the
-    # same is not stored.
+    # The chat sounds are the page's to read, each kept as sent: one
+    # sound alone, both, and the one box there was for both (which a
+    # page not reloaded since still sends), beside a sound's own or not.
+    sound_forms: tuple[dict[str, bool], ...] = (
+        {"send_sound": True}, {"send_sound": False, "finish_sound": True},
+        {"victory_sound": False}, {"victory_sound": True, "finish_sound": False})
+    for sounds in sound_forms:
+        assert _stored(server, events, sounds) == sounds
+    # A project's default folder and models stand against the product's
+    # default working directory (the one in use), default model and
+    # refusal fallback model: the same is not stored, however the
+    # settings file spaces the product's (a hand-edited one may).
     _send(server, events, {"type": "setWorkDir", "workDir": str(tmp_path)})
-    save_config({"default_model": "model-usual"})
+    save_config({"default_model": "model-usual", "refusal_fallback_model": " model-fallback "})
     assert _stored(server, events, {
-        "default_work_dir": str(tmp_path), "default_model": "model-usual"}) == {}
-    own = {"default_work_dir": "/srv/paper", "default_model": "model-paper"}
+        "default_work_dir": str(tmp_path), "default_model": "model-usual",
+        "refusal_fallback_model": "model-fallback"}) == {}
+    own = {"default_work_dir": "/srv/paper", "default_model": "model-paper",
+           "refusal_fallback_model": "model-paper-fallback"}
     assert _stored(server, events, own) == own
+    # A run of the project reads the fallback model from its ``Config`` overlay.
+    assert projects.overlay_fields(own | {"summaries": "no"}) == {
+        "refusal_fallback_model": "model-paper-fallback"}
     # Over the configuration, they are where a chat of the project starts
     # and the model it runs on.
     defaults = projects.config_with(load_config(), own)
@@ -321,7 +326,10 @@ def _projects_shown(frames: list[dict[str, Any]]) -> tuple[list[dict[str, Any]],
 
 def _marked(project: dict[str, Any]) -> dict[str, Any]:
     """*project* as a ``projects`` event shows it to the machine's owner, who made it."""
-    return {**project, "owner": "", "access": "owner", "sharedBy": "", "sharedWith": 0}
+    return {
+        **project, "owner": "", "access": "owner", "sharedBy": "", "sharedWith": 0,
+        "sharedAll": False, "sharedGroups": [],
+    }
 
 
 def _listed() -> list[dict[str, Any]]:
@@ -452,6 +460,36 @@ def test_a_project_deleted_under_a_save_is_refused() -> None:
     assert th._list_projects() == []
 
 
+def _deletes_project(deleted: list[str], entered: dict[str, Any]) -> bool:
+    """Delete the project whose creator is asked for, on the asking thread; never hold it."""
+    (project_id,) = entered["project_ids"]
+    assert th._delete_project(project_id)
+    deleted.append(project_id)
+    return False
+
+
+def test_a_project_deleted_while_a_run_reads_it_overrides_nothing() -> None:
+    """A run's settings are its project's as stored, or none once the project is gone.
+
+    Audit S10-4: the creator was read after the settings, and a project deleted between
+    the two had no creator, which reads as the owner of the machine: somebody else's
+    project then gave the owner's task its API keys and the owner's Chrome.
+    """
+    ann = "ann@example.org"
+    keys = {"ANTHROPIC_API_KEY": _PAPER_KEY}
+    own = {"use_memory": False, "chrome_bridge": True, "api_keys": keys}
+    project_id = th._save_project("", "Thesis", "", own, user=ann)
+    _, chat_id = th._add_task("chapter one", extra={"user": ann})
+    th._set_chat_project(chat_id, project_id)
+    # The owner's task in Ann's project: her folder, model and switches, never her keys.
+    assert projects.run_settings(chat_id) == {"use_memory": False}
+    deleted: list[str] = []
+    with Pause(th._project_owners.__code__, partial(_deletes_project, deleted)):
+        assert projects.run_settings(chat_id) == {}
+    assert deleted == [project_id]
+    assert projects.run_settings(chat_id) == {}
+
+
 def test_a_save_the_database_fails_is_answered_with_the_failure() -> None:
     """A create or an update the database fails is refused: its panel awaits an answer.
 
@@ -498,11 +536,14 @@ def test_chats_are_put_in_projects_and_a_project_page_lists_only_its_chats() -> 
         {"type": "chatProject", "chatId": chat, "projectId": paper}]
     # No task of this chat has finished, so it has no row yet: the project makes it.
     _send(server, events, {"type": "setChatProject", "chatId": rowless, "projectId": other})
-    # A project that is gone is an error to the sender, and nothing is written.
+    # A project that is gone is an error to the sender, which names the chat (the page
+    # that moved it lists it where it is again), and nothing is written.
     assert _send(server, events, {"type": "setChatProject", "chatId": rowless,
                                   "projectId": "gone", "connId": "c9"}) == [
         {"type": "error", "text": "This project no longer exists.",
+         "code": "chat_project_refused", "chatId": rowless,
          "command": "setChatProject", "connId": "c9"}]
+    assert th._chat_project(rowless) == other
     for malformed in ({"chatId": "", "projectId": paper}, {"chatId": chat, "projectId": None}):
         assert _send(server, events, {"type": "setChatProject", **malformed}) == []
     assert _send(server, events, {"type": "getProjects", "connId": "c1"}) == [{
@@ -591,6 +632,7 @@ class _RecordingAgent(ChatSorcarAgent):
             "key": DEFAULT_CONFIG.ANTHROPIC_API_KEY,
             "compaction": DEFAULT_CONFIG.tool_output_compaction,
             "codex_subscription": DEFAULT_CONFIG.codex_use_subscription,
+            "refusal_fallback": DEFAULT_CONFIG.refusal_fallback_model,
             "cli_env": environ_without(("PATH",)).get("ANTHROPIC_API_KEY", ""),
             "shell": tools.Bash(_KEY_PROBE, "Part of the key in the command's environment"),
             "parallel": tools.run_commands_parallel(json.dumps([_KEY_PROBE])),
@@ -701,12 +743,14 @@ def test_two_tasks_of_two_projects_run_at_once_each_with_its_own_settings(
     daemon_key = DEFAULT_CONFIG.ANTHROPIC_API_KEY
     daemon_compaction = DEFAULT_CONFIG.tool_output_compaction
     daemon_codex = DEFAULT_CONFIG.codex_use_subscription
+    daemon_fallback = DEFAULT_CONFIG.refusal_fallback_model
     daemon_environment = {name: os.environ.get(name) for name in API_KEY_ENV_VARS}
     daemon_key_store = dict(get_current_api_keys())
     paper = _new_project(server, "Paper", {
         "max_budget": config["max_budget"] + 5, "use_web_browser": not config["use_web_browser"],
         "use_memory": not config["use_memory"], "compaction": not config["compaction"],
         "codex_use_subscription": not config["codex_use_subscription"],
+        "refusal_fallback_model": "  model-paper-fallback ",
         "api_keys": {"ANTHROPIC_API_KEY": _PAPER_KEY},
     })
     thesis = _new_project(server, "Thesis", {
@@ -726,7 +770,9 @@ def test_two_tasks_of_two_projects_run_at_once_each_with_its_own_settings(
         "budget": config["max_budget"] + 5, "web": not config["use_web_browser"],
         "memory": not config["use_memory"], "key": _PAPER_KEY,
         "compaction": not config["compaction"],
-        "codex_subscription": not config["codex_use_subscription"], "cli_env": _PAPER_KEY,
+        "codex_subscription": not config["codex_use_subscription"],
+        # The model the project names for a request its task's model refuses.
+        "refusal_fallback": "model-paper-fallback", "cli_env": _PAPER_KEY,
     }
     # The commands of the task find the project's key in their environment.
     assert all("paper" in output for output in shell_output.values()), shell_output
@@ -735,7 +781,7 @@ def test_two_tasks_of_two_projects_run_at_once_each_with_its_own_settings(
     assert thesis_run == {
         "budget": config["max_budget"] + 9, "web": config["use_web_browser"], "memory": None,
         "key": _THESIS_KEY, "compaction": daemon_compaction, "codex_subscription": daemon_codex,
-        "cli_env": _THESIS_KEY,
+        "refusal_fallback": daemon_fallback, "cli_env": _THESIS_KEY,
     }
     assert all("thesi" in output for output in shell_output.values()), shell_output
     # Each run put its new chat in the project its command named.
@@ -746,6 +792,7 @@ def test_two_tasks_of_two_projects_run_at_once_each_with_its_own_settings(
     # Nothing of either run is left on the daemon's own settings.
     assert config_module.current_run_overlay() is None
     assert DEFAULT_CONFIG.ANTHROPIC_API_KEY == daemon_key
+    assert DEFAULT_CONFIG.refusal_fallback_model == daemon_fallback
     assert {name: os.environ.get(name) for name in API_KEY_ENV_VARS} == daemon_environment
     assert get_current_api_keys() == daemon_key_store
     assert environ_without(()).get("ANTHROPIC_API_KEY") == daemon_environment[
@@ -1016,7 +1063,7 @@ def _no_teller_left() -> bool:
     return all(thread.name != "kiss-chat-move" for thread in threading.enumerate())
 
 
-class TestARunsProjectOnTheWire(TwoClientHarness):
+class RunsProjectCase(TwoClientHarness):
     """Pages connected to one daemon, and a run that names the project of its chat.
 
     The run is a command's help, which the daemon answers itself (no
@@ -1028,13 +1075,40 @@ class TestARunsProjectOnTheWire(TwoClientHarness):
         assert sea_commands.get_command("sh") is not None, "the run would be a task for a model"
         self.paper = th._save_project("", "Paper", "", {})
 
-    def _run_in_paper(self, page: Client) -> None:
-        """Start a run from *page* whose command names the project."""
+    def _run_in_paper(self, page: Client, chat: str = "") -> None:
+        """Start a run from *page* whose command names the project, in *chat* (``""``: a new)."""
         page.send({
             "type": "run", "tabId": page.tab_id, "prompt": "/sh help", "projectId": self.paper,
             "workDir": self.repo, "useWorktree": False, "autoCommit": False,
-            "classifyTasks": False,
+            "classifyTasks": False, "chatId": chat,
         })
+
+    def _stop_as_the_move_is_stored(self, chat: str) -> Client:
+        """Stop a run in *chat* as its chat's move is stored; return its page, told of the move.
+
+        The move waits for the history database with no Stop held back,
+        so the interrupt can be raised once the row is written and
+        before its ``chatProject`` is handed over.
+        """
+        page = self.open_client("page")
+        with Pause(th._RWLock._teardown.__code__, _ends_a_chat_move) as stored:
+            self._run_in_paper(page, chat)
+            assert stored.paused.wait(_WAIT_S), "the chat's move was never stored"
+            page.send({"type": "stop", "tabId": page.tab_id})
+            self.wait_event(page, "stop_ack", tabId=page.tab_id, accepted=True)
+            # The interrupt of the Stop's watchdog, now rather than after its grace.
+            state = agent_state.find_by_tab(page.tab_id)
+            assert state is not None and state.task_thread is not None
+            assert state.task_thread.ident is not None
+            assert inject_keyboard_interrupt(state.task_thread.ident) == 1
+        self.wait_event(page, "status", tabId=page.tab_id, running=False)
+        self.wait_event(page, "chatProject", projectId=self.paper)
+        self.wait_for(_no_teller_left, what="the thread that told of the move ended")
+        return page
+
+
+class TestARunsProjectOnTheWire(RunsProjectCase):
+    """What the pages are told of the move of a run's chat, whatever happens meanwhile."""
 
     def test_a_project_list_read_before_a_runs_chat_move_is_not_sent_after_it(self) -> None:
         """A run naming a project moves its chat as a ``setChatProject`` does: after a list held.
@@ -1147,19 +1221,9 @@ class TestARunsProjectOnTheWire(TwoClientHarness):
         before its ``chatProject`` is handed over: a thread no Stop
         reaches sends it then, once.
         """
-        page = self.open_client("page")
-        with Pause(th._RWLock._teardown.__code__, _ends_a_chat_move) as stored:
-            self._run_in_paper(page)
-            assert stored.paused.wait(_WAIT_S), "the chat's move was never stored"
-            page.send({"type": "stop", "tabId": page.tab_id})
-            self.wait_event(page, "stop_ack", tabId=page.tab_id, accepted=True)
-            # The interrupt of the Stop's watchdog, now rather than after its grace.
-            state = agent_state.find_by_tab(page.tab_id)
-            assert state is not None and state.task_thread is not None
-            assert state.task_thread.ident is not None
-            assert inject_keyboard_interrupt(state.task_thread.ident) == 1
-        self.wait_event(page, "status", tabId=page.tab_id, running=False)
-        self.wait_event(page, "chatProject", projectId=self.paper)
-        self.wait_for(_no_teller_left, what="the thread that told of the move ended")
+        garden = th._save_project("", "Garden", "", {})
+        _, chat = th._add_task("mend the gate")
+        th._set_chat_project(chat, garden)
+        page = self._stop_as_the_move_is_stored(chat)
         assert list(th._chat_projects().values()) == [self.paper]
         assert len(page.of_type("chatProject")) == 1

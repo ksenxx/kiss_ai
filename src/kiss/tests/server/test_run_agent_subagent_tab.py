@@ -63,7 +63,13 @@ class DaemonLocalHarness(unittest.TestCase):
     :class:`RemoteAccessServer` to local clients only
     (:meth:`start_private_async`), and exposes helpers to open a viewer
     connection, send it commands and stub the LLM boundary.
+
+    Attributes:
+        SERVER: The class of the daemon; a suite of a daemon with more
+            features names its subclass.
     """
+
+    SERVER: type[RemoteAccessServer] = RemoteAccessServer
 
     def setUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp(prefix="run_agent_subtab_")
@@ -93,7 +99,7 @@ class DaemonLocalHarness(unittest.TestCase):
         )
         self.loop_thread.start()
         certfile, keyfile, _ca = make_test_tls(Path(self.tmpdir))
-        self.server = RemoteAccessServer(
+        self.server = self.SERVER(
             local_endpoint_file=self.endpoint_file,
             certfile=str(certfile), keyfile=str(keyfile),
             work_dir=self.repo,

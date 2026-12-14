@@ -35,7 +35,6 @@ Covered:
 import os
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
@@ -45,6 +44,7 @@ from pathlib import Path
 
 import pytest
 
+from kiss.tests.conftest import find_free_port
 from kiss.tests.scripts.test_install_brand_homes_vscode_notice import (
     STUB_CODE,
     STUB_UV,
@@ -150,9 +150,11 @@ class BrandAppliedTest(unittest.TestCase):
         # found on PATH outside the project's venv would make the probe
         # refuse and the installer defer the daemon's restart.
         python = sys.executable
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            self.port = probe.getsockname()[1]
+        # Not the kernel's pick (a bind to port 0): the kernel hands the ports of
+        # that range to every other process too, and in a full run one of them
+        # held this port when the stub daemon went to bind it ("Address already
+        # in use"), so the daemon never came up.
+        self.port = find_free_port()
         # No DISPLAY and no systemctl: a remote Linux box whose daemon is
         # a detached process; the stub daemon listens on a free port.
         # The start budget is generous: on a loaded machine the stub (a

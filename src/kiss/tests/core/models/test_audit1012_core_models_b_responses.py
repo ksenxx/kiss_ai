@@ -18,10 +18,14 @@ Covered behaviours:
 * ``_consume_pending_call_id`` lost its unreachable trailing-run
   fallback; the remaining paths (pending queue, restored conversation,
   the error cases) are exercised through real tool turns.
+* A reply's function calls are checked before they are returned: one
+  without a ``call_id``, or repeating one, is refused; a streamed call
+  the terminal event does not list is kept whatever its item id.
 """
 
 from __future__ import annotations
 
+import functools
 import threading
 from typing import Any
 
@@ -35,6 +39,7 @@ from kiss.tests.core.models.openai_sse_harness import (
     Reply,
     Request,
     ScriptedOpenAIServer,
+    responses_event,
 )
 
 _MODEL = "gpt-audit1012"
@@ -85,6 +90,28 @@ def _message(text: str) -> dict[str, Any]:
     }
 
 
+def _response(index: int, output: list[dict[str, Any]]) -> dict[str, Any]:
+    """Return the completed response number *index*, whose items are *output*."""
+    return {
+        "id": f"resp_{index}",
+        "object": "response",
+        "created_at": 0,
+        "model": _MODEL,
+        "status": "completed",
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+        "output": output,
+        "usage": {
+            "input_tokens": 1,
+            "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens": 1,
+            "output_tokens_details": {"reasoning_tokens": 0},
+            "total_tokens": 2,
+        },
+    }
+
+
 class _Script:
     """Answers each ``/v1/responses`` call with the next scripted turn.
 
@@ -101,26 +128,40 @@ class _Script:
             turn = self.turns.pop(0) if self.turns else []
             index = len(request.body.get("input", []))
         output = [_function_call(cid, name) for cid, name in turn] or [_message("ok")]
-        return Reply(
-            json_body={
-                "id": f"resp_{index}",
-                "object": "response",
-                "created_at": 0,
-                "model": _MODEL,
-                "status": "completed",
-                "parallel_tool_calls": True,
-                "tool_choice": "auto",
-                "tools": [],
-                "output": output,
-                "usage": {
-                    "input_tokens": 1,
-                    "input_tokens_details": {"cached_tokens": 0},
-                    "output_tokens": 1,
-                    "output_tokens_details": {"reasoning_tokens": 0},
-                    "total_tokens": 2,
-                },
-            }
+        return Reply(json_body=_response(index, output))
+
+
+def _streamed_calls(calls: list[dict[str, Any]], request: Request) -> Reply:
+    """Stream *calls* as the first turn, its terminal event listing the first of them only.
+
+    Each call arrives in a ``response.output_item.done`` of its own; once
+    the calls are answered, the reply is a plain assistant message.
+    """
+    answered = any(item.get("type") == "function_call_output" for item in request.body["input"])
+    turn = [] if answered else calls
+    events = [
+        responses_event(
+            "response.output_item.done", {"sequence_number": i, "output_index": i, "item": call}
         )
+        for i, call in enumerate(turn)
+    ]
+    completed = {
+        "sequence_number": len(turn),
+        "response": _response(0, turn[:1] or [_message("ok")]),
+    }
+    return Reply(sse_chunks=[*events, responses_event("response.completed", completed)])
+
+
+def _listed_calls(streamed: int, calls: list[dict[str, Any]], request: Request) -> Reply:
+    """Stream the first *streamed* of *calls*; the terminal event lists all of them."""
+    events = [
+        responses_event(
+            "response.output_item.done", {"sequence_number": i, "output_index": i, "item": call}
+        )
+        for i, call in enumerate(calls[:streamed])
+    ]
+    completed = {"sequence_number": streamed, "response": _response(0, calls)}
+    return Reply(sse_chunks=[*events, responses_event("response.completed", completed)])
 
 
 def _v2(
@@ -397,6 +438,92 @@ def test_function_call_without_call_id_is_rejected_at_the_transport() -> None:
         with pytest.raises(KISSError, match="function_call without call_id"):
             _tool_turn(model)
         assert len(server.requests) == 1
+
+
+@pytest.mark.parametrize(
+    "turns",
+    [[[("c1", "f"), ("c1", "g")]], [[("c1", "f")], [("c2", "g"), ("c1", "f")]]],
+    ids=["twice-in-one-reply", "again-after-an-answered-turn"],
+)
+def test_function_call_repeating_a_call_id_is_rejected_at_the_transport(
+    turns: list[list[tuple[str, str]]],
+) -> None:
+    """A ``call_id`` names one call of the conversation.
+
+    A reply that repeats one, its own or an answered turn's, is refused
+    before its calls are returned: they used to run, and only the request
+    after them was rejected (``Duplicate function_call call_id``).  The
+    reply is billed, so it stays within reach of the partial-usage drain.
+    """
+    with ScriptedOpenAIServer(_Script(turns)) as server:
+        model = _v2(server.base_url)
+        for _answered in turns[:-1]:
+            _tool_turn(model)
+            model.add_function_results_to_conversation_and_return([("f", {"result": "F"})])
+        before = list(model.conversation)
+        with pytest.raises(KISSError, match="function_call with a duplicate call_id"):
+            _tool_turn(model)
+        assert model.conversation == before
+        assert model._pending_function_calls == []
+        assert model.take_partial_usage_response() is not None
+        assert len(server.requests) == len(turns)
+
+
+@pytest.mark.parametrize("streamed", [0, 1], ids=["completed-only", "first-one-streamed"])
+def test_terminal_event_repeating_a_call_id_is_rejected_at_the_transport(streamed: int) -> None:
+    """Two calls the terminal event lists under one ``call_id`` are refused as well.
+
+    Whether the stream delivered the first of them or neither: the second
+    used to be folded into the slot of the first, so the caller got one
+    call, ``g``, and both history items were patched from it.
+    """
+    calls = [_function_call("c1", "f"), {**_function_call("c1", "g"), "id": "fc_g"}]
+    tokens: list[str] = []
+    with ScriptedOpenAIServer(functools.partial(_listed_calls, streamed, calls)) as server:
+        model = OpenAICompatibleModel2(
+            _MODEL, base_url=server.base_url, api_key="k", token_callback=tokens.append
+        )
+        model.initialize("hi")
+        before = list(model.conversation)
+        with pytest.raises(KISSError, match="function_call with a duplicate call_id"):
+            _tool_turn(model)
+        assert model.conversation == before
+        assert model._pending_function_calls == []
+        assert model.take_partial_usage_response() is not None
+        assert len(server.requests) == 1
+
+
+@pytest.mark.parametrize("item_ids", ["real", "blank", "omitted"])
+def test_streamed_calls_the_terminal_event_does_not_list_are_kept(item_ids: str) -> None:
+    """A call the stream delivered and ``response.completed`` does not list stays in the history.
+
+    Whatever its item id: a blank one is no id, so two calls sharing it
+    are two calls.  The second used to be dropped, and its result then
+    had the next request rejected (``no prior function_call``).
+    """
+    calls = [_function_call("c1", "f"), _function_call("c2", "g")]
+    for call in calls:
+        if item_ids == "blank":
+            call["id"] = ""
+        elif item_ids == "omitted":
+            del call["id"]
+    tokens: list[str] = []
+    with ScriptedOpenAIServer(functools.partial(_streamed_calls, calls)) as server:
+        model = OpenAICompatibleModel2(
+            _MODEL, base_url=server.base_url, api_key="k", token_callback=tokens.append
+        )
+        model.initialize("hi")
+        assert [call["id"] for call in _tool_turn(model)] == ["c1", "c2"]
+        model.add_function_results_to_conversation_and_return(
+            [("f", {"result": "F"}), ("g", {"result": "G"})]
+        )
+        model.generate()
+        assert _calls_and_outputs(_sent_input(server)) == [
+            ("call", "c1", "f"),
+            ("call", "c2", "g"),
+            ("output", "c1", "F"),
+            ("output", "c2", "G"),
+        ]
 
 
 # --------------------------------------------------------------------------

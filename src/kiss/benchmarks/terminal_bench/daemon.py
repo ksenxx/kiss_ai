@@ -7,7 +7,9 @@
 
 The daemon gets its own ``KISS_HOME`` (default ``~/.kiss-tb``) so benchmark
 tasks never share chats, ledgers or settings with the user's interactive
-daemon.  The API keys and the model catalog are copied from ``~/.kiss``;
+daemon.  The API keys and the model catalog are copied from ``~/.kiss``
+(the keys out of its sealed store, :mod:`kiss.core.key_store`, for the
+private daemon to seal with keys of its own);
 the persisted settings switch off everything an unattended benchmark agent
 must not have: the browser and web-search tools, persistent memory, task
 classification, git worktrees and auto-commit.
@@ -28,6 +30,9 @@ import os
 import shutil
 from pathlib import Path
 from typing import Any
+
+from kiss.core import key_store
+from kiss.core.machine_keys import write_durably
 
 DEFAULT_HOME = Path("~/.kiss-tb").expanduser()
 DEFAULT_PORT = 8797
@@ -50,17 +55,29 @@ DAEMON_CONFIG = {
 def prepare_home(home: Path) -> Path:
     """Create the private KISS home and return the scratch work directory.
 
+    A home without API keys gets those of ``~/.kiss``, as the plain
+    ``api_keys.env`` (its owner's alone) that the daemon of the private
+    home seals when it starts: what ``~/.kiss`` has sealed opens with
+    the keys of that home only.
+
     Args:
         home: The private ``KISS_HOME`` directory.
 
     Returns:
         A git-initialised scratch directory used as the daemon's work dir.
+
+    Raises:
+        OSError: The key store of ``~/.kiss`` cannot be opened.
     """
     home.mkdir(parents=True, exist_ok=True)
     source = Path.home() / ".kiss"
-    for name in ("api_keys.env", "MY_MODELS.json", "MODEL_INFO.json"):
+    for name in ("MY_MODELS.json", "MODEL_INFO.json"):
         if (source / name).is_file() and not (home / name).exists():
             shutil.copy(source / name, home / name)
+    if not any((home / name).exists() for name in (key_store.PLAIN_FILE, key_store.SEALED_FILE)):
+        keys = key_store.read(source).encode("utf-8", errors="surrogateescape")
+        if keys:
+            write_durably(home / key_store.PLAIN_FILE, [keys])
     work_dir = home / "scratch"
     work_dir.mkdir(exist_ok=True)
     if not (work_dir / ".git").exists():

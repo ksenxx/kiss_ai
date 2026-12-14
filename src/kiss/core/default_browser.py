@@ -190,7 +190,12 @@ def browser_commands_from_env() -> list[list[str]]:
     each tried in turn by a hand-off (see
     :func:`kiss.core.browser_handoff.open_in_default_browser`); the
     browser tab's probe takes the first one that is installed.  A
-    malformed entry (unbalanced quote) is dropped.
+    malformed entry (unbalanced quote) is dropped.  An executable
+    given as a path is named as the probe finds it (:func:`_which`):
+    with its ``~`` expanded and, on Windows, with the extension of the
+    file found (``~/ff`` is ``ff.cmd``).  ``Popen`` expands no ``~``
+    and adds no ``.cmd``, so a hand-off could not start the browser
+    that the probe had found.
 
     Returns:
         The split command lines; empty when ``$BROWSER`` is unset or
@@ -202,28 +207,39 @@ def browser_commands_from_env() -> list[list[str]]:
         # keeps the quotes around a quoted path, hence the strip.
         words = [word.strip('"') for word in _split_words(entry, posix=os.name != "nt")]
         if words:
+            index = _executable_index(words)
+            if index is not None:
+                path = os.path.expanduser(words[index])
+                # A bare name stays for ``Popen`` to look up, as the probe does.
+                words[index] = (_which(path) or path) if os.path.dirname(path) else path
             commands.append(words)
     return commands
 
 
-def _executable_of(command: list[str]) -> str | None:
-    """Resolve the executable a command line runs; ``None`` when it is not installed.
+def _executable_index(command: list[str]) -> int | None:
+    """Return where in *command* the executable it runs is named; ``None`` when it names none.
 
     An ``env`` wrapper is skipped with its assignments and options
     (``env FOO=bar``, ``/usr/bin/env -u NAME``), as are ``%U``-style
     placeholders.
     """
-    words = iter(command)
+    words = iter(enumerate(command))
     in_env = False
-    for word in words:
+    for index, word in words:
         if os.path.basename(word) == "env":
             in_env = True
         elif in_env and word.startswith("-"):
             if word in _ENV_OPERAND_OPTIONS:
                 next(words, None)
         elif "=" not in word and not word.startswith("%"):
-            return _which(word)
+            return index
     return None
+
+
+def _executable_of(command: list[str]) -> str | None:
+    """Resolve the executable a command line runs; ``None`` when it is not installed."""
+    index = _executable_index(command)
+    return None if index is None else _which(command[index])
 
 
 def _split_words(command_line: str, *, posix: bool = True) -> list[str]:

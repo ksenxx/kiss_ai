@@ -40,12 +40,14 @@ then verifies that ``_stop_active_agent_tasks`` (a) joins the worker and
 
 from __future__ import annotations
 
+import gc
 import os
 import queue
 import signal
 import tempfile
 import threading
 import time
+import weakref
 from typing import Any
 from unittest import TestCase
 
@@ -75,6 +77,15 @@ def _make_remote_server() -> Any:
         url_file=os.path.join(tmp, "url.json"),
         local_endpoint_file=os.path.join(tmp, "sorcar-local.json"),
     )
+
+
+def _run_until_stopped(daemon: Any, tab_id: str, admitted: queue.Queue[AgentState]) -> None:
+    """Admit a run of *tab_id* on this thread, as ``_run_task`` does, and wait for its stop."""
+    with daemon._state_lock:
+        state = daemon._resolve_run_state_locked({"tabId": tab_id}, "")
+    admitted.put(state)
+    assert state.stop_event is not None
+    state.stop_event.wait(30)
 
 
 class TestShutdownStopsActiveTask(TestCase):
@@ -262,6 +273,78 @@ class TestShutdownStopsActiveTask(TestCase):
         sweep.join(timeout=30)
         worker.join(timeout=5)
         assert not sweep.is_alive() and not worker.is_alive()
+
+    def test_a_stopping_server_leaves_the_runs_of_another_server(self) -> None:
+        """The sweep stops the runs its own server admitted, not those of another one.
+
+        The servers of one process share the registry of the runs.  One
+        that stopped (an embedder's ``stop_async``) flagged and
+        interrupted the runs another had admitted and still served, the
+        sub-agents of those runs included.
+        """
+        stopping, serving = _make_remote_server(), _make_remote_server()
+        self.addCleanup(agent_state.agent_states.clear)
+        admitted: queue.Queue[AgentState] = queue.Queue()
+        runs = []
+        for remote, tab_id in ((stopping, "tab-stopping"), (serving, "tab-serving")):
+            worker = threading.Thread(
+                target=_run_until_stopped,
+                args=(remote._agent_server, tab_id, admitted),
+                daemon=True,
+            )
+            worker.start()
+            runs.append((admitted.get(timeout=10), worker))
+        (ours, our_worker), (theirs, their_worker) = runs
+        # A sub-agent of the other server's run, as its printer registers
+        # it: the run of no command, known by its parent.
+        child_stop = threading.Event()
+        child = AgentState("child-of-serving", parent_task_id=theirs.task_id, stop_event=child_stop)
+        child_worker = threading.Thread(target=child_stop.wait, args=(30,), daemon=True)
+        child.task_thread = child_worker
+        agent_state.register(child)
+        child_worker.start()
+
+        stopping._stop_active_agent_tasks(timeout=5.0)
+        our_worker.join(timeout=5)
+        self.assertFalse(our_worker.is_alive())
+        self.assertTrue(ours.interrupted_by_shutdown)
+        for state in (theirs, child):
+            assert state.stop_event is not None
+            self.assertFalse(
+                state.interrupted_by_shutdown or state.stop_event.is_set(),
+                state.task_id,
+            )
+        self.assertFalse(serving._agent_server._shutdown_stopping)
+
+        serving._stop_active_agent_tasks(timeout=5.0)
+        their_worker.join(timeout=5)
+        child_worker.join(timeout=5)
+        self.assertFalse(their_worker.is_alive() or child_worker.is_alive())
+
+    def test_a_finished_run_does_not_keep_its_server(self) -> None:
+        """A tab's state, which outlives its run, does not keep the server that admitted the run.
+
+        The registry of the runs is the process's.  A state named the
+        admitting server itself, so a server that an embedder had
+        stopped stayed in memory, its printer and its remote server
+        with it, for as long as one of its tabs stayed open.
+        """
+        remote = _make_remote_server()
+        self.addCleanup(agent_state.agent_states.clear)
+        admitted: queue.Queue[AgentState] = queue.Queue()
+        worker = threading.Thread(
+            target=_run_until_stopped, args=(remote._agent_server, "tab-finished", admitted),
+        )
+        worker.start()
+        state = admitted.get(timeout=10)
+        assert state.stop_event is not None
+        state.stop_event.set()  # the run ends; its tab stays open
+        worker.join(timeout=10)
+        server = weakref.ref(remote)
+        del remote
+        gc.collect()
+        self.assertIs(agent_state.agent_states.get(state.task_id), state)
+        self.assertIsNone(server(), "the state of a finished run kept its server")
 
     def test_stop_active_agent_tasks_is_noop_without_active_tasks(self) -> None:
         """With no active worker the shutdown helper must be a safe no-op."""

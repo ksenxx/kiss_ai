@@ -15,25 +15,39 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
+import shutil
+import socket
 import stat
 import sys
 import time
 import uuid
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
 import pytest
 import requests
 
+from kiss.agents.sorcar.channel_workspace import use_workspace
+from kiss.agents.third_party_agents._channel_agent_utils import (
+    config_file_lock,
+    write_private_file,
+)
+from kiss.agents.third_party_agents.webhook import webhook_sea
 from kiss.agents.third_party_agents.webhook.webhook_sea import (
     _RATE_LIMIT_WINDOW_SECONDS,
     WebhookAgent,
     WebhookChannelBackend,
     _config,
+    _make_backend,
 )
-from kiss.tests.agents.third_party_agents.muse_test_utils import tools_by_name
-from kiss.tests.agents.third_party_agents.recording_http import raw_post_status
+from kiss.tests.agents.third_party_agents.muse_test_utils import tools_by_name, wait_until
+from kiss.tests.agents.third_party_agents.recording_http import (
+    half_closed_post_status,
+    raw_post_status,
+)
+from kiss.tests.server.pause import Pause, any_call
 
 _SECRET = "test-secret-123"
 
@@ -77,6 +91,12 @@ def _start_backend(**route_kwargs) -> tuple[WebhookChannelBackend, str]:
     assert added["ok"], added
     assert backend.connect(), backend.connection_info
     return backend, f"http://127.0.0.1:{backend._bound_port}"
+
+
+def _post_github(base: str, route: str, body: bytes, delivery: str = "") -> int:
+    """POST a GitHub-signed *body* to *route* and return the HTTP status."""
+    headers = _github_headers(body, delivery=delivery)
+    return requests.post(f"{base}/hook/{route}", data=body, headers=headers, timeout=60).status_code
 
 
 def test_auth_trio_roundtrip_and_persistence() -> None:
@@ -359,11 +379,13 @@ def _write_delivery_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sour
 
 
 _CONTROLLABLE_DELIVERY_MODULE = """\
+import time
 from pathlib import Path
 
 _HERE = Path(__file__)
 OUT = _HERE.with_suffix(".out")
 FAIL_FLAG = _HERE.with_suffix(".fail")
+HOLD = _HERE.with_suffix(".hold")
 LOG = _HERE.with_suffix(".log")
 
 
@@ -374,6 +396,9 @@ class _Backend:
         return True
 
     def send_message(self, channel_id, text, thread_ts=""):
+        deadline = time.monotonic() + 20
+        while HOLD.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
         if FAIL_FLAG.exists():
             raise RuntimeError("delivery target down")
         with OUT.open("a") as f:
@@ -635,3 +660,235 @@ def test_concurrent_same_delivery_id_delivers_exactly_once(
         assert statuses.count(200) == 7
     finally:
         backend.disconnect()
+
+
+def test_event_acknowledged_after_the_last_poll_reaches_the_next_backend() -> None:
+    """A 200 means the event is in the account's inbox file: the next tick's backend polls it.
+
+    A gateway tick polls once and then works for minutes with the
+    listener still up; what the listener accepted meanwhile used to sit
+    in a queue of the backend object and went with it.
+    """
+    backend, base = _start_backend(name="late", secret=_SECRET, kind="github")
+    inbox = _config.account_path("inbox.json")
+    try:
+        assert backend.poll_messages("late", "0", limit=50)[0] == []  # the tick's only poll
+        for n in range(3):
+            assert _post_github(base, "late", json.dumps({"n": n}).encode()) == 200
+        backend.disconnect()
+
+        fresh = _make_backend()
+        polled = fresh.poll_messages("late", "0", limit=2)[0]
+        polled += fresh.poll_messages("late", "0", limit=2)[0]  # beyond the limit: the next poll
+        assert [json.loads(m["text"])["n"] for m in polled] == [0, 1, 2]
+        assert fresh.poll_messages("late", "0")[0] == [] and not inbox.exists()
+
+        # Another agent clears the configuration while the listener runs: the
+        # inbox goes with it, and nothing more is acknowledged into it.
+        assert backend.connect()
+        base = f"http://127.0.0.1:{backend._bound_port}"
+        assert _post_github(base, "late", b'{"n": 3}') == 200
+        assert inbox.exists()
+        tools_by_name(WebhookAgent())["clear_webhook_auth"]()
+        assert not inbox.exists()
+        assert _post_github(base, "late", b'{"n": 4}', delivery="again") == 503
+        assert not inbox.exists()
+    finally:
+        backend.disconnect()
+
+
+def test_event_accepted_for_a_cleared_configuration_is_not_kept_for_the_next() -> None:
+    """An event is kept for the configuration whose route accepted it.
+
+    The event is held once its signature is checked, while the
+    configuration is cleared and made anew with a route of the same
+    name: it was acknowledged, and polled as the new configuration's.
+    The listener of the cleared configuration keeps nothing more either.
+    """
+    backend, base = _start_backend(name="late", secret=_SECRET, kind="github")
+    tools = tools_by_name(WebhookAgent())
+    held = Pause(webhook_sea._keep_event.__code__, any_call)
+    try:
+        with ThreadPoolExecutor(1) as pool, held:
+            post = pool.submit(_post_github, base, "late", b'{"n": 0}')
+            assert held.paused.wait(10.0)  # accepted by the first configuration, not kept yet
+            tools["clear_webhook_auth"]()
+            assert json.loads(tools["authenticate_webhook"](port="0"))["ok"]
+            other = WebhookAgent()._backend.add_webhook_route(
+                name="late", secret=_SECRET, kind="github"
+            )
+            assert json.loads(other)["ok"]
+            held.release()
+            assert post.result(10) == 503
+        assert _post_github(base, "late", b'{"n": 1}', delivery="next") == 503
+        assert _make_backend().poll_messages("", "0")[0] == []
+    finally:
+        backend.disconnect()
+
+
+def test_event_for_a_deleted_account_is_not_acknowledged() -> None:
+    """A listener whose named account was deleted answers 503 and does not remake its folder."""
+    with use_workspace("gone"):
+        backend, base = _start_backend(name="late", secret=_SECRET, kind="github")
+        folder = _config.path.parent
+    try:
+        shutil.rmtree(folder)
+        assert _post_github(base, "late", b"{}") == 503
+        assert not folder.exists()
+    finally:
+        backend.disconnect()
+
+
+def test_agents_editing_one_config_keep_each_others_changes() -> None:
+    """Each edit changes one route (or the port) of the stored config, not a private copy of it."""
+    assert json.loads(tools_by_name(WebhookAgent())["authenticate_webhook"](port="0"))["ok"]
+    _config.save({**(_config.load() or {}), "channel_model_name": "some-model"})
+    first, second = WebhookAgent()._backend, WebhookAgent()
+    assert json.loads(first.add_webhook_route("one", _SECRET))["ok"]
+    assert json.loads(second._backend.add_webhook_route("two", _SECRET))["ok"]
+    assert sorted(WebhookAgent()._backend._routes) == ["one", "two"]
+
+    # ``first`` never saw "two": its listing, a check and the removal look at the stored routes.
+    assert [r["name"] for r in json.loads(first.list_webhook_routes())["routes"]] == ["one", "two"]
+    assert json.loads(tools_by_name(second)["check_webhook_auth"]())["routes"] == ["one", "two"]
+    assert json.loads(first.remove_webhook_route("two"))["ok"]
+    assert [r["name"] for r in json.loads(second._backend.list_webhook_routes())["routes"]] == [
+        "one"
+    ]
+    assert json.loads(first.remove_webhook_route("two")) == {
+        "ok": False,
+        "error": "No route named 'two'.",
+    }
+    # ``second`` still remembers "two": its next edits do not bring it back.
+    assert json.loads(second._backend.add_webhook_route("three", _SECRET))["ok"]
+    assert json.loads(tools_by_name(second)["authenticate_webhook"](port="1234"))["ok"]
+    assert sorted(second._backend._routes) == ["one", "three"]
+    stored = _config.load()
+    assert stored is not None
+    assert stored["port"] == "1234" and stored["channel_model_name"] == "some-model"
+    assert sorted(json.loads(stored["routes"])) == ["one", "three"]
+
+
+def test_retry_of_a_failing_in_flight_delivery_is_not_acknowledged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A retry that arrives while the first attempt still delivers gets that attempt's outcome.
+
+    The listener logs a retry it has taken for a duplicate of the
+    attempt in flight before it waits for that attempt: the test holds
+    the attempt until that line is there, so the retry is one.
+    """
+    caplog.set_level(logging.INFO, logger=webhook_sea.__name__)
+    module_name = _write_delivery_module(tmp_path, monkeypatch, _CONTROLLABLE_DELIVERY_MODULE)
+    backend, base = _start_backend(
+        name="dup", secret=_SECRET, kind="github", deliver_module=module_name, deliver_channel="ops"
+    )
+    hold, fail_flag, log_file, out_file = (
+        tmp_path / f"{module_name}{suffix}" for suffix in (".hold", ".fail", ".log", ".out")
+    )
+    body = b'{"v": 1}'
+    try:
+        hold.touch()
+        fail_flag.touch()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            try:
+                original = pool.submit(_post_github, base, "dup", body, "retry-1")
+                assert wait_until(log_file.exists)  # the original attempt is delivering
+                retry = pool.submit(_post_github, base, "dup", body, "retry-1")
+                assert wait_until(lambda: "duplicate of in-flight delivery retry-1" in caplog.text)
+                assert not retry.done()  # it waits for the original's outcome
+            finally:
+                hold.unlink()  # the original attempt goes on, whatever failed above
+            assert (original.result(), retry.result()) == (502, 503)
+        assert not out_file.exists()
+
+        fail_flag.unlink()
+        assert _post_github(base, "dup", body, "retry-1") == 202
+        assert _post_github(base, "dup", body, "retry-1") == 200
+        assert out_file.read_text() == 'ops|{"v":1}\n'
+    finally:
+        backend.disconnect()
+
+
+def test_reply_a_delivery_target_did_not_take_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """send_message fails when the route's delivery target fails, so the reply stays pending."""
+    module_name = _write_delivery_module(tmp_path, monkeypatch, _CONTROLLABLE_DELIVERY_MODULE)
+    backend, _ = _start_backend(
+        name="dl", secret=_SECRET, kind="github", deliver_module=module_name, deliver_channel="ops"
+    )
+    try:
+        fail_flag = tmp_path / f"{module_name}.fail"
+        fail_flag.touch()
+        with pytest.raises(RuntimeError, match="was not delivered"):
+            backend.send_message("dl", "reply")
+        fail_flag.unlink()
+        backend.send_message("dl", "reply")
+        assert (tmp_path / f"{module_name}.out").read_text() == "ops|reply\n"
+        backend.send_message("no-such-route", "dropped")  # no delivery target: logged, dropped
+    finally:
+        backend.disconnect()
+
+
+def test_stalled_upload_gives_its_handler_thread_back() -> None:
+    """A sender that stops mid-body is disconnected after the listener's read timeout."""
+    backend, _ = _start_backend(name="slow", secret=_SECRET, kind="github")
+    try:
+        assert backend._server is not None
+        backend._server.connection_timeout = 0.2
+        with socket.create_connection(("127.0.0.1", backend._bound_port), timeout=10) as peer:
+            peer.sendall(b"POST /hook/slow HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc")
+            assert peer.recv(1024) == b""  # closed without a status: nothing was accepted
+        assert backend.poll_messages("slow", "0")[0] == []
+    finally:
+        backend.disconnect()
+
+
+def test_upload_the_sender_ended_early_is_not_an_event() -> None:
+    """A signed body whose upload ended before the announced length gets 400; nothing is kept."""
+    backend, _ = _start_backend(name="cut", secret=_SECRET, kind="github")
+    try:
+        body = b'{"v": 1}'
+        headers = "".join(f"{k}: {v}\r\n" for k, v in _github_headers(body).items())
+        assert half_closed_post_status(backend._bound_port, headers, body, "/hook/cut") == 400
+        assert backend.poll_messages("cut", "0")[0] == []
+    finally:
+        backend.disconnect()
+
+
+def test_clear_is_one_step_for_this_agents_edits_and_for_a_new_sign_in() -> None:
+    """A clear waits for an edit of its agent, and removes config and inbox as one step.
+
+    First the test has the backend's lock, as an edit of a route or
+    the port has: the clear removes nothing meanwhile.  Then the clear
+    is held where it removes the inbox (the test has that file's lock,
+    as a listener that keeps an event has): the sign-in of another
+    agent is not saved meanwhile, so nothing is kept for it that the
+    clear would then remove.
+    """
+    agent = WebhookAgent()
+    tools = tools_by_name(agent)
+    assert json.loads(tools["authenticate_webhook"](port="0"))["ok"]
+    inbox = _config.account_path("inbox.json")
+    kept_early = False
+    with ThreadPoolExecutor(2) as pool:
+        with agent._backend._state_lock:
+            clear = pool.submit(tools["clear_webhook_auth"])
+            assert not wait_until(lambda: not _config.path.exists(), timeout=1)
+        clear.result(10)
+        assert not _config.path.exists()
+
+        assert json.loads(tools["authenticate_webhook"](port="0"))["ok"]
+        with config_file_lock(inbox):
+            clear = pool.submit(tools["clear_webhook_auth"])
+            assert wait_until(lambda: not _config.path.exists())
+            sign_in = pool.submit(tools_by_name(WebhookAgent())["authenticate_webhook"], port="0")
+            wait([sign_in], timeout=1)
+            if _config.path.exists():  # what the listener does with an event under this lock
+                kept_early = True
+                write_private_file(inbox, json.dumps([{"user": "r", "text": "early"}]))
+        clear.result(10)
+        assert json.loads(sign_in.result(10))["ok"]
+    polled = WebhookChannelBackend().poll_messages("", "0")[0]
+    assert [m["text"] for m in polled] == (["early"] if kept_early else [])

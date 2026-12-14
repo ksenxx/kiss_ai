@@ -10,8 +10,10 @@
 // terminalInput.  This module builds the view for one such tab:
 //
 //   const view = TerminalTabView.create(tabId, {
-//     send: msg => api[msg.type](msg),   // terminalOpen / terminalInput /
-//                                        // terminalResize / terminalClose
+//     send: msg => api[msg.type](msg),   // terminalOpen / terminalResize /
+//                                        // terminalClose
+//     sendLive: msg => bool,   // terminalInput: sent on the connection
+//                              // that is up now (true), or not at all
 //     workDir: '/path/the/shell/starts/in',   // '' = the daemon's work dir
 //     machine: 'box',       // a registered machine the shell runs on,
 //                           // '' (default) = the daemon's own machine
@@ -158,6 +160,7 @@
 
   function create(tabId, opts) {
     const send = opts.send;
+    const sendLive = opts.sendLive;
     const el = document.createElement('div');
     el.className = 'terminal-view';
     const surface = document.createElement('div');
@@ -185,16 +188,30 @@
     // fresh shell's terminalOpened is not reported as a lost session.
     let restarting = false;
     // Set until terminalOpened says the daemon attached the shell to
-    // the current connection, and again while the WebSocket is down:
-    // keystrokes typed meanwhile wait in heldInput.  Sent before that
-    // they would reach the daemon ahead of the terminalOpen, from a
-    // connection that does not own the shell yet, and be dropped; or,
-    // posted while the socket is down, join the transport's offline
-    // batch, which a reconnect re-sends until a pong confirms it (a
-    // shell command run twice is not a settings save applied twice).
+    // the current connection, and again once that connection is gone
+    // or a new shell was asked for: keystrokes typed meanwhile wait in
+    // heldInput.  They never wait in the transport's queues: from
+    // there they would reach the daemon ahead of the terminalOpen,
+    // from a connection that does not own the shell yet, and be
+    // dropped; join the offline batch, which a reconnect re-sends
+    // until a pong confirms it (a shell command run twice is not a
+    // settings save applied twice); or go out on a later connection,
+    // into the shell that replaced the one they were typed for.
     let detached = true;
     let heldInput = [];
     let lastSize = {cols: 0, rows: 0};
+
+    // Keystrokes go to the shell over the connection it is attached
+    // to, now, or wait for the re-attach: sendLive refuses when that
+    // connection is not up any more (a socket is CLOSING before its
+    // onclose has disconnected() called).
+    function input(data) {
+      const msg = {type: 'terminalInput', tab_id: tabId, data: data};
+      if (detached || !sendLive(msg)) {
+        detached = true;
+        heldInput.push(data);
+      }
+    }
 
     function note(text, colour) {
       const line = '\r\n' + (colour || DIM) + text + RESET + '\r\n';
@@ -222,7 +239,9 @@
       view.exited = false;
       restarting = true;
       // Typed for the ended shell while the socket was down: not for
-      // the one asked for now.  What is typed from here on is.
+      // the one asked for now.  What is typed from here on is, once
+      // the daemon has started it.
+      detached = true;
       heldInput = [];
       if (term) term.write('\r\n');
       openShell();
@@ -279,9 +298,7 @@
           term.attachCustomKeyEventHandler(keyHandler);
           fit.fit();
           term.onData(data => {
-            if (view.exited) return;
-            if (detached) heldInput.push(data);
-            else send({type: 'terminalInput', tab_id: tabId, data: data});
+            if (!view.exited) input(data);
           });
           term.onResize(size => {
             if (size.cols === lastSize.cols && size.rows === lastSize.rows)
@@ -363,10 +380,7 @@
       detached = false;
       const held = heldInput;
       heldInput = [];
-      if (lost) return;
-      held.forEach(data =>
-        send({type: 'terminalInput', tab_id: tabId, data: data}),
-      );
+      if (!lost) held.forEach(input);
     };
 
     view.exit = function (code) {

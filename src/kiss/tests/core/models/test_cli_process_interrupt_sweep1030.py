@@ -27,6 +27,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import os
+import queue
 import signal
 import subprocess
 import sys
@@ -40,7 +41,7 @@ from typing import Any
 
 import pytest
 
-from kiss.core import processes, stop_signal
+from kiss.core import processes, stop_signal, tool_interrupt
 from kiss.core.models import model as model_module
 from kiss.core.models.model import _CLIProcess
 from kiss.tests.conftest import posix_only
@@ -734,3 +735,127 @@ def test_a_stop_as_a_wait_of_the_start_takes_its_lock_strands_nothing(
     assert not worker.is_alive(), "the abort blocked on the lock the Stop left held"
     assert [type(exc) for exc in outcome] == [KeyboardInterrupt]
     assert stranded_threads(before) == []
+
+
+# A child that reads its whole prompt and answers with the prompt's length.
+_ANSWERING_CHILD = [sys.executable, "-c", "import sys; print(len(sys.stdin.read()), flush=True)"]
+
+
+@pytest.mark.parametrize("cancelled_in", ["close", "send_prompt"])
+def test_a_stop_as_the_prompt_writer_is_cancelled_does_not_wedge_the_turn(
+    cancelled_in: str,
+) -> None:
+    """A Stop landing where cancelling the prompt writer has taken its event's lock ends the turn.
+
+    ``close()`` and the failing ``send_prompt()`` set the writer's cancel
+    event, and ``Event.set`` enters a ``threading.Condition`` (gh-74174):
+    the Stop raised there left that lock held.  After a turn that had
+    completed, the ``close()`` ``_cli_turn`` retries blocked on it for
+    good; after a prompt the child never read, the ``with`` block's own
+    ``close()`` did, the child already dead.
+    """
+    from kiss.core.models.claude_code_model import ClaudeCodeModel
+
+    cli_model = ClaudeCodeModel("cc/opus")
+    cli_model.model_config = {"timeout": 60}
+    unread = cancelled_in == "send_prompt"
+    supervisors: list[_CLIProcess] = []
+    outcome: list[BaseException | None] = []
+
+    def turn() -> None:
+        stop = threading.Event()
+        stop_signal.set_thread_stop_event(stop)
+        cancelling = getattr(_CLIProcess, cancelled_in)
+        try:
+            with cli_model._cli_turn(_CHILD if unread else _ANSWERING_CHILD, "probe") as proc:
+                supervisors.append(proc)
+                sys.setprofile(stop_as_it_takes_its_lock(threading.Event.set, cancelling))
+                if unread:
+                    stop.set()  # the cooperative Stop: send_prompt cancels its writer
+                    proc.send_prompt("x" * 260_000)
+                proc.send_prompt("hi")
+                assert list(proc.lines()) == ["2\n"]
+            outcome.append(None)
+        except BaseException as exc:
+            outcome.append(exc)
+        finally:
+            sys.setprofile(None)
+
+    worker = threading.Thread(target=turn, daemon=True, name="stopped-turn")
+    worker.start()
+    worker.join(timeout=20)
+    (proc,) = supervisors
+    child = proc._proc
+    assert child.stdin is not None and child.stdout is not None and child.stderr is not None
+    try:
+        assert not worker.is_alive(), "the turn blocked on the lock the Stop left held"
+        assert [type(exc) for exc in outcome] == [KeyboardInterrupt]
+        assert child.returncode is not None, "the child was not reaped"
+        assert proc._writer is not None and not proc._writer.is_alive()
+        assert [pipe.closed for pipe in (child.stdin, child.stdout, child.stderr)] == [True] * 3
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=30)
+        for pipe in (child.stdin, child.stdout, child.stderr):
+            pipe.close()
+
+
+# A child that keeps its stdout reader busy handing lines over.
+_TALKING_CHILD = [
+    sys.executable,
+    "-c",
+    "import time\nfor i in range(6000):\n    print(i, flush=True)\n    time.sleep(0.01)",
+]
+
+
+def test_a_stop_as_the_reply_queue_is_asked_for_a_line_strands_no_reader() -> None:
+    """A Stop landing where ``lines()`` asks whether a line is waiting leaves the queue usable.
+
+    ``Queue.empty()`` takes the queue's mutex with a plain ``with``
+    (gh-74174): the Stop raised as it was taken left the mutex held, the
+    stdout reader blocked on it handing over its next line, and
+    ``close()`` gave that reader up after its grace, its thread and its
+    pipe kept for as long as the process lives.
+    """
+    from kiss.core.models.claude_code_model import ClaudeCodeModel
+
+    cli_model = ClaudeCodeModel("cc/opus")
+    cli_model.model_config = {"timeout": 60}
+    supervisors: list[_CLIProcess] = []
+
+    def stop_as_the_mutex_is_taken(frame: FrameType, event: str, arg: Any) -> None:
+        """Deliver the Stop as ``Queue.empty`` returns from taking the queue's mutex."""
+        if event == "c_return" and frame.f_code is queue.Queue.empty.__code__:
+            sys.setprofile(None)
+            tool_interrupt.inject_async_exception(threading.get_ident(), KeyboardInterrupt)
+
+    interrupted = False
+    try:
+        with cli_model._cli_turn(_TALKING_CHILD, "probe") as proc:
+            supervisors.append(proc)
+            lines = proc.lines()
+            assert next(lines) == "0\n"
+            sys.setprofile(stop_as_the_mutex_is_taken)
+            next(lines)
+    except KeyboardInterrupt:
+        interrupted = True
+    finally:
+        sys.setprofile(None)
+    (proc,) = supervisors
+    child = proc._proc
+    assert child.stdin is not None and child.stdout is not None and child.stderr is not None
+    try:
+        assert interrupted
+        assert child.returncode is not None, "the child was not reaped"
+        assert [reader.is_alive() for reader in proc._readers] == [False, False]
+        assert [pipe.closed for pipe in (child.stdin, child.stdout, child.stderr)] == [True] * 3
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=30)
+        proc._stdout_lines.mutex.acquire(blocking=False)
+        proc._stdout_lines.mutex.release()  # lets a reader the Stop stranded end
+        proc._readers[0].join(timeout=30)
+        for pipe in (child.stdin, child.stdout, child.stderr):
+            pipe.close()

@@ -335,6 +335,66 @@ def test_a_file_that_is_not_a_database_is_left_alone(tmp_path: Path) -> None:
     assert run_script(tmp_path).stdout.strip() == "history.db"
 
 
+@posix_only("a named pipe is made with mkfifo")
+def test_a_named_pipe_under_either_name_is_no_database_and_is_not_waited_on(
+    tmp_path: Path,
+) -> None:
+    """Audit K1-11: a pipe was opened like a database, for a writer that never came.
+
+    Under the rename lock, which the web app then waited for in turn; once a writer
+    did come, the pipe was renamed to ``history.db``.
+    """
+    os.mkfifo(tmp_path / "sorcar.db")
+    assert run_script(tmp_path).stdout.strip() == "history.db"
+    assert run_script(tmp_path, "adopt").stdout == ""
+    assert [p.name for p in tmp_path.iterdir()] == ["sorcar.db"]  # no lock taken, nothing renamed
+    os.replace(tmp_path / "sorcar.db", tmp_path / "history.db")
+    write_db(tmp_path / "sorcar.db", "TEXT")
+    assert legacy_task_db.is_pre_2026_04_db(tmp_path / "history.db") is False
+    assert run_script(tmp_path).stdout.strip() == "history.db"
+    assert run_script(tmp_path, "adopt").stdout == ""
+    assert (tmp_path / "history.db").is_fifo() and not (tmp_path / "sorcar.db").is_symlink()
+
+
+def test_a_name_that_is_taken_is_neither_staged_over_nor_set_aside_over(tmp_path: Path) -> None:
+    """Audit K1-12: the rename removed whatever was called ``<name>.link`` to stage its links
+    there, and set the leftover aside over the backup an adoption of the same second had made."""
+    write_db(tmp_path / "history.db", "INTEGER")
+    (tmp_path / "history.db-wal").write_bytes(b"old wal")
+    write_db(tmp_path / "sorcar.db", "TEXT")
+    (tmp_path / "sorcar.db-shm").write_bytes(b"shm")
+    names = ("history.db.link", "history.db-shm.link", "sorcar.db.link")
+    taken = [tmp_path / name for name in names]
+    now = time.time()
+    for ahead in range(60):  # every second the rename can run in; only the WAL's name is taken
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now + ahead))
+        taken.append(tmp_path / f"history.db.stale-{stamp}-wal")
+    for path in taken:
+        path.write_text("somebody's")
+    out = run_script(tmp_path, "adopt").stdout.splitlines()
+    assert out[1:] == ["sorcar.db renamed to history.db"], out
+    kept = tmp_path / out[0].rsplit(" ", 1)[1]
+    assert kept.name.endswith("Z+") and legacy_task_db.is_pre_2026_04_db(kept)
+    assert kept.with_name(kept.name + "-wal").read_bytes() == b"old wal"
+    assert [path.read_text() for path in taken] == ["somebody's"] * len(taken)
+    assert not legacy_task_db.is_pre_2026_04_db(tmp_path / "history.db")
+    assert (tmp_path / "history.db-shm").read_bytes() == b"shm"
+    assert not list(tmp_path.glob("*.link+"))  # the links it staged beside them are in place
+
+
+@posix_only("links are staged only where the old name becomes one")
+def test_the_links_an_attempt_that_died_left_staged_are_taken_up_again(tmp_path: Path) -> None:
+    """They are this rename's own, so they do not stay behind as a third name of the database."""
+    write_db(tmp_path / "sorcar.db", "TEXT")
+    os.link(tmp_path / "sorcar.db", tmp_path / "history.db.link")
+    os.symlink("history.db", tmp_path / "sorcar.db.link")
+    assert run_script(tmp_path, "adopt").stdout == "sorcar.db renamed to history.db\n"
+    assert os.readlink(tmp_path / "sorcar.db") == "history.db"
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "history.db", "history.db.rename.lock", "sorcar.db",
+    ]
+
+
 @pytest.mark.parametrize("args", [(), ("a", "b", "c"), ("x", "drop")])
 def test_usage_errors(tmp_path: Path, args: tuple[str, ...]) -> None:
     result = subprocess.run(

@@ -197,7 +197,10 @@ class TestSessionDictShapes(_PersistenceTestCase):
         self.assertEqual(row["task_id"], sub_id)
         self.assertEqual(row["task"], "sub")
         self.assertEqual(row["chat_id"], chat)
-        events = row["events"]
+        self.assertEqual(row["events"], [])  # a sub-agent's are read by its id
+        loaded = th._load_chat_events_by_task_id(sub_id)
+        assert loaded is not None
+        events = loaded["events"]
         assert isinstance(events, list)
         self.assertEqual(events[0]["type"], "hello")
         self.assertIn("parent_task_id", str(row["extra"]))

@@ -82,7 +82,7 @@ class Box:
             },
         )
         mach.save_machines([])
-        mach.add_machine("box", self.daemon.url, "pw-box")
+        mach.add_and_introduce("box", self.daemon.url, "pw-box")
 
     def work_dir(self) -> str:
         """The working directory box's daemon persisted."""
@@ -245,9 +245,10 @@ def test_phone_layout_keeps_machine_and_workdir_at_the_top(
             " return [r.x, r.y, r.width, r.height]; })"
         )
         header, machine, workdir = rects
-        assert header[1] == 0 and header[2] == 390 and header[3] > 0
+        # The header heads the window, 12px clear of its top edge.
+        assert header[1] == 12 and header[2] == 390 and header[3] > 0
         for x, y, w, h in (machine, workdir):
-            assert w > 0 and h > 0 and y >= 0 and y + h <= header[3]
+            assert w > 0 and h > 0 and y >= header[1] and y + h <= header[1] + header[3]
             assert x >= 0 and x + w <= 390
         # The machine select is as wide as its widest option (the local
         # machine's name among them): the directory shares its row when

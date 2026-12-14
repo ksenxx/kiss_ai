@@ -6,21 +6,26 @@
 (:mod:`kiss.server.task_update` and the ``getTaskUpdate`` command).
 
 * :class:`TaskUpdateRunner` is driven through ``poll`` with a scripted
-  agent runner whose completion the test controls, so the one-minute
-  wait after the task's start, the lazy 10-minute schedule, the
-  refresh path, the single-run-in-flight rule, the failure path and
-  pruning are all observed from the outside.
+  agent runner whose completion the test controls, so the first update
+  that a task's first poll runs, the lazy five-minute schedule, the
+  refresh path, the single-run-in-flight rule, the instant each run
+  is asked at, the failure path and pruning are all observed from the
+  outside.
 * :func:`run_task_update_sea` runs a real :class:`ChatSorcarAgent`
   child against the scripted local chat-completions server, proving
-  the child is the ``/ask`` agent (its system prompt, playbook and
+  the child is the ``/eta`` agent (its system prompt, prompt and
   ``task_context`` tool), lands in the parent's chat as its sub-agent
   and has its spend charged to the parent.
 * The time-left estimate is followed through that real child, from the
   answer it passes to ``finish`` to the panel's payload: the sentence
   cut out of the answer however it is written, the three finish times
-  and the sooner refresh they bring.
+  (the ones the SEA made of the child's numbers, as the history
+  records them, counted from the instant the run was asked at) and
+  the sooner refresh they bring.
 * ``getTaskUpdate`` is exercised over a live WSS connection and over
-  the local channel of a real :class:`RemoteAccessServer`.
+  the local channel of a real :class:`RemoteAccessServer`: from the
+  start of a task, before its history row is allocated, and never for
+  a side channel.
 """
 
 from __future__ import annotations
@@ -41,18 +46,21 @@ from unittest import IsolatedAsyncioTestCase
 import pytest
 from websockets.asyncio.client import connect
 
-from kiss.agents.seas.ask import ask_sea
 from kiss.agents.seas.task_update import task_update_sea
+from kiss.agents.sorcar import eta_observations
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
+from kiss.agents.sorcar.eta_observations import instant, target_text
 from kiss.agents.sorcar.persistence import (
     _add_task,
     _get_db,
     _rw_lock,
 )
+from kiss.agents.sorcar.sea_commands import load_sea
 from kiss.agents.sorcar.sorcar_agent import _agent_usage
 from kiss.core.base import SYSTEM_PROMPT, SYSTEM_PROMPT_LITE
 from kiss.core.user_config import CONFIG_PATH, save_config
 from kiss.server import agent_state, task_update
+from kiss.server.task_runner import _save_subtask_extra
 from kiss.server.task_update import (
     TaskUpdateRunner,
     mark_legacy_updates_as_side_channels,
@@ -79,17 +87,21 @@ from kiss.tests.server.parallel_agent_harness import (
 class _ScriptedSea:
     """A stand-in for :func:`run_task_update_sea` the test releases by hand.
 
-    Each call records ``(parent_agent, task_id)``, blocks until
-    :meth:`release` (at most 10 s), then returns the queued outcome or
-    raises it.
+    Each call records the instant it is asked at and ``(parent_agent,
+    task_id)``, blocks until :meth:`release` (at most 10 s), then
+    returns the queued outcome or raises it.
     """
 
     def __init__(self) -> None:
         self.calls: list[tuple[Any, str]] = []
+        self.asked: list[float] = []
         self.outcomes: list[tuple[str, float] | BaseException] = []
         self._gate = threading.Event()
 
-    def __call__(self, parent_agent: Any, task_id: str) -> tuple[str, float]:
+    def __call__(
+        self, parent_agent: Any, task_id: str, asked_at: float, stop_event: threading.Event,
+    ) -> tuple[str, float]:
+        self.asked.append(asked_at)  # first: a test waits for the call, then reads its instant
         self.calls.append((parent_agent, task_id))
         self._gate.wait(10)
         self._gate.clear()
@@ -102,19 +114,6 @@ class _ScriptedSea:
         """Let the blocked call finish with *outcome*."""
         self.outcomes.append(outcome)
         self._gate.set()
-
-
-def _started_task(age_s: float, **extra: Any) -> str:
-    """Persist a task row that started *age_s* seconds ago; return its id.
-
-    The task runner allocates every run's row with its own ``startTs``;
-    the runner's first-update delay counts from it.
-    """
-    task_id, _chat_id = _add_task(
-        f"task started {age_s}s ago", chat_id="",
-        extra={"startTs": int((time.time() - age_s) * 1000), **extra},
-    )
-    return task_id
 
 
 def _wait_until(predicate: Any, timeout: float = 10.0) -> None:
@@ -137,59 +136,24 @@ class TestTaskUpdateRunner(unittest.TestCase):
     provoke without a test double.
     """
 
-    def test_first_run_waits_a_minute_after_the_task_started(self) -> None:
-        """A young task is not asked about yet; the panel learns when it will be."""
+    def _running(self, *task_ids: str) -> None:
+        """Register each of *task_ids* as a running task: a poll starts runs for no other."""
+        for task_id in task_ids:
+            state = agent_state.AgentState(task_id, is_task_active=True)
+            agent_state.register(state)
+            self.addCleanup(agent_state.unregister, task_id, state)
+
+    def test_first_poll_runs_the_first_update_and_fresh_reports_wait(self) -> None:
+        """A task is asked about from its start: its first poll runs its first update."""
         sea = _ScriptedSea()
         runner = TaskUpdateRunner(run_sea=sea)
         parent = object()
-        task_young = _started_task(10.0)
+        task_a = "task-that-just-started"
+        # Not while the task is not running: nothing is asked about it.
+        self.assertFalse(runner.poll(task_a, parent, force=True).running)
+        self._running(task_a)
 
-        young = runner.poll(task_young, parent)
-        self.assertFalse(young.running)
-        self.assertEqual(young.text, "")
-        self.assertAlmostEqual(young.started_at, time.time() - 10.0, places=0)
-        self.assertAlmostEqual(
-            young.due_at, young.started_at + task_update.FIRST_UPDATE_DELAY_S,
-        )
-        payload = young.payload()
-        self.assertIs(payload["exists"], True)
-        self.assertEqual(payload["updatedAt"], 0)
-        self.assertEqual(payload["dueAt"], int(young.due_at * 1000))
-        self.assertEqual(payload["sig"], "0.000:0")
-        time.sleep(0.05)
-        self.assertFalse(runner.poll(task_young, parent).running)
-        self.assertEqual(sea.calls, [])
-
-        # The refresh button does not wait.
-        forced = runner.poll(task_young, parent, force=True)
-        self.assertTrue(forced.running)
-        _wait_until(lambda: len(sea.calls) == 1)
-        sea.release(("early", 0.01))
-        _wait_until(lambda: not runner.poll(task_young, parent).running)
-        done = runner.poll(task_young, parent)
-        self.assertEqual(done.text, "early")
-        # Once a run has ended the regular interval takes over.
-        self.assertAlmostEqual(
-            done.due_at, done.finished_at + task_update.UPDATE_INTERVAL_S,
-        )
-
-        # A legacy row without ``start_ts`` is dated by its insertion
-        # time; a task without a row counts from its first poll.
-        legacy = _started_task(0.0, startTs=0)
         before = time.time()
-        for tid in (legacy, "task-without-a-row"):
-            upd = runner.poll(tid, parent)
-            self.assertFalse(upd.running)
-            self.assertGreaterEqual(upd.started_at, before - 1.0)
-            self.assertLessEqual(upd.started_at, time.time())
-        self.assertEqual(len(sea.calls), 1)
-
-    def test_first_poll_runs_once_and_fresh_reports_wait(self) -> None:
-        sea = _ScriptedSea()
-        runner = TaskUpdateRunner(run_sea=sea)
-        parent = object()
-        task_a = _started_task(120.0)
-
         first = runner.poll(task_a, parent)
         self.assertTrue(first.running)
         self.assertEqual(first.text, "")
@@ -200,7 +164,8 @@ class TestTaskUpdateRunner(unittest.TestCase):
             {
                 "exists": True, "content": "", "error": "", "running": True,
                 "cost": 0.0, "updatedAt": 0,
-                "dueAt": int(first.due_at * 1000),
+                # Nothing holds the first run back.
+                "dueAt": 0,
                 # No answer yet, so no estimate of the time left.
                 "etaAt": 0, "etaLowAt": 0, "etaHighAt": 0,
                 "sig": "0.000:1",
@@ -208,6 +173,12 @@ class TestTaskUpdateRunner(unittest.TestCase):
         )
         _wait_until(lambda: len(sea.calls) == 1)
         self.assertEqual(sea.calls[0], (parent, task_a))
+        # The run is asked at an instant of its own: the first whole
+        # millisecond that is not before its start.
+        (asked_at,) = sea.asked
+        self.assertEqual(asked_at, instant(asked_at))
+        self.assertLessEqual(instant(before), asked_at)
+        self.assertLessEqual(asked_at, instant(time.time()))
 
         # A poll while the run is in flight — even a forced one — never
         # doubles the run.
@@ -224,14 +195,18 @@ class TestTaskUpdateRunner(unittest.TestCase):
         self.assertGreater(done.finished_at, 0.0)
         self.assertEqual(done.sig, f"{done.finished_at:.3f}:0")
         self.assertEqual(done.payload()["updatedAt"], int(done.finished_at * 1000))
-        # A fresh report is served from the cache: no new run.
+        # A fresh report is served from the cache: no new run before
+        # five minutes have passed since this one ended.
         self.assertEqual(len(sea.calls), 1)
+        self.assertEqual(done.due_at, done.finished_at + 300.0)
+        self.assertEqual(done.payload()["dueAt"], int(done.due_at * 1000))
 
     def test_refresh_reruns_and_a_failure_keeps_the_previous_report(self) -> None:
         sea = _ScriptedSea()
         runner = TaskUpdateRunner(run_sea=sea)
         parent = object()
-        task_b = _started_task(120.0)
+        task_b = "task-b"
+        self._running(task_b)
         runner.poll(task_b, parent)
         sea.release(("first report", 0.1))
         _wait_until(lambda: not runner.poll(task_b, parent).running)
@@ -263,8 +238,9 @@ class TestTaskUpdateRunner(unittest.TestCase):
         sea = _ScriptedSea()
         runner = TaskUpdateRunner(run_sea=sea)
         parent = object()
-        task_c = _started_task(120.0)
-        task_other = _started_task(120.0)
+        task_c = "task-c"
+        task_other = "task-other"
+        self._running(task_c, task_other)
         runner.poll(task_c, parent)
         sea.release(("r1", 0.0))
         _wait_until(lambda: not runner.poll(task_c, parent).running)
@@ -302,14 +278,13 @@ class TestTaskUpdateRunner(unittest.TestCase):
         ))
 
         # An update whose OWN poll is the one that prunes it (the panel
-        # comes back to the tab after an hour) is recreated dated from
-        # the task's row, not from this poll: the overdue run starts now.
+        # comes back to the tab after an hour) is made anew: that poll
+        # runs it as a first update.
         with runner._lock:
             runner._updates[task_c].polled_at -= task_update._PRUNE_AFTER_S
         back = runner.poll(task_c, parent)
         self.assertEqual(back.text, "")
         self.assertTrue(back.running)
-        self.assertAlmostEqual(back.started_at, time.time() - 120.0, places=0)
         sea.release(("c-back", 0.0))
         _wait_until(lambda: runner.poll(task_c, parent).text == "c-back")
 
@@ -318,7 +293,8 @@ class TestTaskUpdateRunner(unittest.TestCase):
         sea = _ScriptedSea()
         runner = TaskUpdateRunner(run_sea=sea)
         parent = object()
-        task_id = _started_task(120.0)
+        task_id = "task-of-many-surfaces"
+        self._running(task_id)
         results: list[task_update.TaskUpdate] = []
         go = threading.Barrier(8)
 
@@ -340,6 +316,29 @@ class TestTaskUpdateRunner(unittest.TestCase):
         _wait_until(lambda: runner.poll(task_id, parent).text == "one")
         self.assertEqual(len(sea.calls), 1)
 
+    def test_finish_times_are_the_asked_instant_plus_the_stated_time(self) -> None:
+        """Whatever instant a run is asked at, its estimate reaches the wire to the millisecond.
+
+        Forty runs, each asked at an instant of its own, state 0.01 min (0.6 s) left.
+        """
+        sea = _ScriptedSea()
+        runner = TaskUpdateRunner(run_sea=sea)
+        parent = object()
+        task_id = "task-asked-forty-times"
+        self._running(task_id)
+        for run in range(40):
+            runner.poll(task_id, parent, force=True)
+            sea.release(("<p>A. Time left: 0.01-0.01 min, most likely 0.01 min.</p>", 0.0))
+            _wait_until(lambda: not runner.poll(task_id, parent).running)
+            payload = runner.poll(task_id, parent).payload()
+            asked_ms = round(sea.asked[run] * 1000)
+            # Finding (tests2_sea.jsonl): ``payload`` cuts each float off, and the float of
+            # an instant plus 0.6 s lies just under its millisecond for 4 instants in 10.
+            self.assertEqual(
+                [payload[key] - asked_ms for key in ("etaLowAt", "etaAt", "etaHighAt")],
+                [600, 600, 600],
+            )
+
 
 def _chat_rows(chat_id: str) -> list[dict[str, Any]]:
     """Return ``(id, task, parent_task_id, cost, is_side_channel)`` of every row in *chat_id*."""
@@ -354,7 +353,7 @@ def _chat_rows(chat_id: str) -> list[dict[str, Any]]:
 
 
 def test_run_task_update_sea_runs_as_a_subagent_in_the_parents_chat(tmp_path: Path) -> None:
-    """The child is the /ask agent asked about the parent; it nests under it and bills it.
+    """The child is the /eta agent asked about the parent; it nests under it and bills it.
 
     The parent is built the way the task runner leaves it mid-run: a
     persisted task row in a chat, exposed through ``last_task_id``, and
@@ -379,7 +378,9 @@ def test_run_task_update_sea_runs_as_a_subagent_in_the_parents_chat(tmp_path: Pa
     with serve(script) as (url, requests):
         parent.model_name = MODEL
         parent.model_config = {"base_url": url, "api_key": "local"}
+        before = time.time()
         text, cost = run_task_update_sea(parent, task_id)
+        after = time.time()
 
     assert text == report
     assert cost > 0.0
@@ -387,12 +388,18 @@ def test_run_task_update_sea_runs_as_a_subagent_in_the_parents_chat(tmp_path: Pa
 
     rows = _chat_rows(chat_id)
     assert len(rows) == 2 and rows[0]["task"] == "Parent task prompt"
-    # The child's row holds the prompt the update run actually used: the
-    # ``/ask`` question with the ask SEA's ``prompt(task)`` suffix and
-    # ``{task_id}`` filled in.
+    # The child's row holds the prompt the update run actually used: what
+    # the SEA's ``prompt(task)`` makes of the parent task and the instant
+    # the question is asked at.
+    sea = load_sea(eta_observations.PREDICTOR_SCRIPT)
     prompt = str(rows[1]["task"])
-    assert prompt.startswith(task_update.UPDATE_QUESTION)
-    assert prompt.endswith(ask_sea.ADD_TO_PROMPT.replace("{task_id}", task_id))
+    target = eta_observations.TARGET.search(prompt)
+    assert target is not None and target[1] == task_id
+    # Asked without an instant: the first whole millisecond of the call.
+    asked_at = float(target[2])
+    assert instant(before) <= asked_at <= instant(after)
+    assert target[0] == target_text(task_id, asked_at)
+    assert prompt == sea.prompt(target[0])
     assert "{task_id}" not in prompt
     assert rows[1]["parent_task_id"] == task_id
     assert rows[1]["cost"] == pytest.approx(cost)
@@ -407,11 +414,13 @@ def test_run_task_update_sea_runs_as_a_subagent_in_the_parents_chat(tmp_path: Pa
     agentic = [r for r in requests if r.get("tools")]
     assert len(agentic) == 2, [list(r) for r in requests]
     names = {t["function"]["name"] for t in agentic[0]["tools"]}
-    assert names == {"finish", "task_context"}
+    # No built-in tool but ``finish``: only the SEA's own are added to it.
+    assert names == {"finish"} | {tool.__name__ for tool in sea.tools([])}
+    assert "task_context" in names
     system = next(m for m in agentic[0]["messages"] if m["role"] == "system")
-    # The ask SEA's ``system_prompt`` replaces the assembled prompt: the
+    # The SEA's ``system_prompt`` replaces the assembled prompt: the
     # default base prompt the run would otherwise start from is gone.
-    assert str(system["content"]).startswith(ask_sea.AskSea().system_prompt("ASSEMBLED"))
+    assert str(system["content"]).startswith(sea.system_prompt("ASSEMBLED"))
     assert SYSTEM_PROMPT not in str(system["content"])
     assert SYSTEM_PROMPT_LITE not in str(system["content"])
     user = next(m for m in agentic[0]["messages"] if m["role"] == "user")
@@ -444,7 +453,7 @@ def _update_parent(tmp_path: Path) -> tuple[ChatSorcarAgent, str]:
 
 
 def _child_replies(task_id: str, answers: list[str]) -> list[bytes]:
-    """Return the model's replies to the ``/ask`` children of one update run per answer.
+    """Return the model's replies to the ``/eta`` children of one update run per answer.
 
     Each child reads the task (``task_context``), then passes its answer
     to ``finish``: two replies a run.
@@ -458,18 +467,29 @@ def _child_replies(task_id: str, answers: list[str]) -> list[bytes]:
 
 def _run_update(
     runner: TaskUpdateRunner, task_id: str, parent: ChatSorcarAgent,
+    stop_event: threading.Event | None = None,
 ) -> tuple[float, float, task_update.TaskUpdate]:
     """Force one update run of *task_id* through the real child and wait for its end.
+
+    The task is registered as running for the run, under *stop_event*.
 
     Returns:
         ``(before, after, update)``: the run asked its question between
         the ``time.time()`` values ``before`` and ``after``; ``update``
         is the task's update once the run has ended.
     """
-    before = time.time()
-    runner.poll(task_id, parent, force=True)
-    _wait_until(lambda: not runner.poll(task_id, parent).running, timeout=60.0)
-    return before, time.time(), runner.poll(task_id, parent)
+    state = agent_state.AgentState(
+        task_id, agent=parent, tab_id="tab-update-eta", server_owned=True,
+        stop_event=stop_event, is_task_active=True,
+    )
+    agent_state.register(state)
+    try:
+        before = time.time()
+        runner.poll(task_id, parent, force=True)
+        _wait_until(lambda: not runner.poll(task_id, parent).running, timeout=60.0)
+        return before, time.time(), runner.poll(task_id, parent)
+    finally:
+        agent_state.unregister(task_id, state)
 
 
 _SAID = "Time left: 5-10 min, most likely 7 min."
@@ -506,7 +526,8 @@ _ESTIMATE_CASES: list[tuple[str, str, tuple[float, float, float] | None]] = [
         "<p>A. Time left: 1 hour to 2 days, most likely 1.5 days.</p>",
         "<p>A.</p>", (60, 2160, 2880),
     ),
-    # Finishing right now is an estimate too: three equal, positive times.
+    # Finishing right now is an estimate too: positive times, the SEA's own
+    # range of "now".
     ("<p>A. Time left: 0-0 min, most likely 0 min.</p>", "<p>A.</p>", (0, 0, 0)),
     # Plain text (``finish`` renders it as a paragraph), another case, neither
     # comma nor full stop; the long s, which Python reads as an "s" when it
@@ -749,19 +770,18 @@ def _assert_published(
     tmp_path: Path, subtests: pytest.Subtests,
     cases: list[tuple[str, str, tuple[float, float, float] | None]],
 ) -> list[dict[str, Any]]:
-    """Run one update per case through the real ``/ask`` child and check what it publishes.
+    """Run one update per case through the real ``/eta`` child and check what it publishes.
 
     The question asks for the time left, the child answers through
     ``finish``, and the panel's payload carries the case's content and
     three finish times: they count from the moment the question was
-    asked, the stated range widened by
-    :data:`task_update.ETA_RANGE_WIDENING`.
+    asked, and they are the estimate the SEA made of the child's
+    numbers, which the history records next to those numbers.
 
     Returns:
         The requests the model server received.
     """
     parent, task_id = _update_parent(tmp_path)
-    widening = task_update.ETA_RANGE_WIDENING
     answers = [answer for answer, _content, _minutes in cases]
     with serve(_child_replies(task_id, answers)) as (url, requests):
         parent.model_config = {"base_url": url, "api_key": "local"}
@@ -776,21 +796,30 @@ def _assert_published(
                 if minutes is None:
                     assert times == (0, 0, 0)
                     continue
-                low, best, high = (60.0 * m for m in minutes)
-                asked_at = upd.eta_at - best
-                assert before - 0.001 <= asked_at <= after + 0.001
-                assert upd.eta_low_at == pytest.approx(asked_at + low / widening, abs=0.001)
-                assert upd.eta_high_at == pytest.approx(asked_at + high * widening, abs=0.001)
-                # On the wire: whole milliseconds, positive and in order.
-                assert times == (
-                    int(upd.eta_low_at * 1000), int(upd.eta_at * 1000),
-                    int(upd.eta_high_at * 1000),
+                # What the run left in the history: the child's own numbers,
+                # and the estimate that was made of them and published.
+                made = eta_observations.predictions()[-1]
+                assert made["task_id"] == task_id
+                assert (made["low_s"], made["best_s"], made["high_s"]) == pytest.approx(
+                    tuple(60.0 * m for m in minutes)
                 )
+                # One clock: the run asked at a whole millisecond, the instant the
+                # child's prompt named and the history dates the estimate by, and
+                # the published times count from it.
+                asked_at = made["asked_at"]
+                assert instant(before) <= asked_at <= instant(after)
+                shown = [made[key] for key in ("shown_low_s", "shown_best_s", "shown_high_s")]
+                assert (upd.eta_low_at, upd.eta_at, upd.eta_high_at) == tuple(
+                    asked_at + seconds for seconds in shown
+                )
+                # On the wire: that instant plus the shown seconds in whole
+                # milliseconds, positive and in order.  (Finding tests2_sea.jsonl:
+                # 0.01 and 0.56 min are a millisecond early for 4 instants in 10.)
+                asked_ms = round(asked_at * 1000)
+                assert times == tuple(asked_ms + round(seconds * 1000) for seconds in shown)
                 assert 0 < times[0] <= times[1] <= times[2]
-                if low:
-                    # The published range is wider than the one the child stated.
-                    assert upd.eta_low_at < asked_at + low
-                    assert upd.eta_high_at > asked_at + high
+                # The answer came after the question: no more is left than it states.
+                assert times[1] - payload["updatedAt"] <= round(shown[1] * 1000)
     assert len(requests) == 2 * len(cases)
     return requests
 
@@ -802,7 +831,7 @@ def test_runner_publishes_the_estimate_of_the_real_child(
     cases = _ESTIMATE_CASES + [(answer, answer, None) for answer in _PROSE_CASES]
     requests = _assert_published(tmp_path, subtests, cases)
     # The model was asked for the sentence, in the two forms the parser reads.
-    asked = next(str(m["content"]) for m in requests[0]["messages"] if m["role"] == "user")
+    asked = "\n".join(str(m["content"]) for m in requests[0]["messages"])
     assert '"Time left: <low>-<high> min, most likely <best> min."' in asked
     assert '"Time left: unknown."' in asked
 
@@ -828,16 +857,22 @@ def _due_in(upd: task_update.TaskUpdate) -> float:
     return upd.due_at - upd.finished_at
 
 
+@pytest.mark.usefixtures("empty_history")
 def test_real_update_with_an_estimate_is_due_after_half_of_the_time_left(tmp_path: Path) -> None:
-    """Near the task's end the update is refreshed sooner than every 10 minutes.
+    """Near the task's end the update is refreshed sooner than every five minutes.
 
     One task's updates, each run through the real child; ``due_at`` is
     the time before which no unforced poll starts the next run.
+
+    The SEA corrects the child's numbers with the scored estimates of
+    the history, which is that of every test of the process: after one
+    that leaves scored estimates there, the eight minutes of the third
+    answer became eighteen, too far away for a sooner run.
     """
     parent, task_id = _update_parent(tmp_path)
     runner = TaskUpdateRunner()
-    interval = pytest.approx(task_update.UPDATE_INTERVAL_S, abs=0.001)
-    first_delay = pytest.approx(task_update.FIRST_UPDATE_DELAY_S, abs=0.001)
+    interval = pytest.approx(300.0, abs=0.001)
+    shortest = pytest.approx(task_update.MIN_UPDATE_INTERVAL_S, abs=0.001)
     script = _child_replies(task_id, [
         "<p>A.</p>",
         "<p>A. Time left: 60-120 min, most likely 90 min.</p>",
@@ -853,14 +888,15 @@ def test_real_update_with_an_estimate_is_due_after_half_of_the_time_left(tmp_pat
         assert (plain.text, plain.error, plain.eta_at) == ("<p>A.</p>", "", 0.0)
         assert _due_in(plain) == interval
         far = _run_update(runner, task_id, parent)[2]
-        assert far.eta_at > far.finished_at + 89 * 60.0
+        assert far.eta_at > far.finished_at + 2 * task_update.UPDATE_INTERVAL_S
         assert _due_in(far) == interval
 
-        # Eight minutes left when the question was asked: the next run is
+        # A few minutes left when the question was asked (the SEA makes
+        # its own estimate of the eight the child stated): the next run is
         # due after half of what is left of them when the answer is in.
         near = _run_update(runner, task_id, parent)[2]
         assert _due_in(near) == pytest.approx((near.eta_at - near.finished_at) / 2, abs=0.001)
-        assert 180.0 < _due_in(near) < 240.0
+        assert task_update.MIN_UPDATE_INTERVAL_S < _due_in(near) < task_update.UPDATE_INTERVAL_S
         assert near.payload()["dueAt"] == int(near.due_at * 1000)
         # The fingerprint changed with the estimate.
         assert near.eta_at != far.eta_at
@@ -871,15 +907,7 @@ def test_real_update_with_an_estimate_is_due_after_half_of_the_time_left(tmp_pat
         # retried before the whole interval.
         stop_event = threading.Event()
         stop_event.set()
-        state = agent_state.AgentState(
-            task_id, agent=parent, tab_id="tab-update-eta", server_owned=True,
-            stop_event=stop_event, is_task_active=True,
-        )
-        agent_state.register(state)
-        try:
-            failed = _run_update(runner, task_id, parent)[2]
-        finally:
-            agent_state.unregister(task_id, state)
+        failed = _run_update(runner, task_id, parent, stop_event)[2]
         assert failed.error == "The task was stopped before this update finished."
         assert failed.text == "<p>B.</p>"
         assert (failed.eta_low_at, failed.eta_at, failed.eta_high_at) == (
@@ -888,16 +916,19 @@ def test_real_update_with_an_estimate_is_due_after_half_of_the_time_left(tmp_pat
         assert _due_in(failed) == interval
         assert failed.sig != near.sig
 
-        # About to finish: no sooner than the first update's delay.
+        # About to finish (the SEA's range of "now" ends 0.01 min later, the
+        # least its sentence states): no sooner than the shortest wait
+        # between runs.
         ending = _run_update(runner, task_id, parent)[2]
         assert (ending.text, ending.error) == ("<p>C.</p>", "")
-        assert 0.0 < ending.eta_low_at == ending.eta_at == ending.eta_high_at
-        assert _due_in(ending) == first_delay
+        assert 0.0 < ending.eta_low_at == ending.eta_at
+        assert ending.eta_high_at - ending.eta_at == pytest.approx(0.6, abs=1e-6)
+        assert _due_in(ending) == shortest
         # An answer that is nothing but the sentence keeps the text and
         # brings its estimate ...
         bare = _run_update(runner, task_id, parent)[2]
         assert bare.text == "<p>C.</p>"
-        assert bare.eta_at > ending.eta_at + 29 * 60.0
+        assert bare.eta_at > ending.eta_at + 2 * task_update.UPDATE_INTERVAL_S
         assert _due_in(bare) == interval
         # ... and an empty answer keeps the text too, but drops the
         # estimate: it is always the last answer's.
@@ -983,16 +1014,16 @@ def test_mark_legacy_updates_as_side_channels_stamps_only_update_children() -> N
     parent_id, chat_id = _add_task("Parent task prompt", chat_id="")
     child: dict[str, Any] = {"subagent": {"parent_task_id": parent_id}}
     legacy_update, _ = _add_task(
-        task_update_sea.build_prompt(parent_id), chat_id=chat_id, extra=child,
+        task_update_sea.PROMPT_TEMPLATE.format(task_id=parent_id), chat_id=chat_id, extra=child,
     )
     other_child, _ = _add_task("Review the diff", chat_id=chat_id, extra=child)
     already_stamped, _ = _add_task(
-        task_update_sea.build_prompt(parent_id), chat_id=chat_id,
+        task_update_sea.PROMPT_TEMPLATE.format(task_id=parent_id), chat_id=chat_id,
         extra={"subagent": {"parent_task_id": parent_id, "side_channel": True}},
     )
     # An update prompt naming ANOTHER task is not this parent's update.
     foreign_update, _ = _add_task(
-        task_update_sea.build_prompt("0" * 32), chat_id=chat_id, extra=child,
+        task_update_sea.PROMPT_TEMPLATE.format(task_id="0" * 32), chat_id=chat_id, extra=child,
     )
 
     assert mark_legacy_updates_as_side_channels() == 1
@@ -1072,20 +1103,15 @@ class TestGetTaskUpdateOverWss(IsolatedAsyncioTestCase):
 
     def _register_task(
         self, tab_id: str, *, active: bool = True, state_key: str = "",
-        age_s: float = 120.0,
     ) -> str:
         """Register a running agent state for *tab_id*; return its task id.
 
         *state_key* is the registry key (the persisted task id once the
         run allocated its row; ``""`` uses the task id).  The task's row
-        started *age_s* seconds ago; two minutes by default, past the
-        runner's first-update delay.
+        is written now: the task has just started.
         """
         agent = ChatSorcarAgent(f"task-update-wss {tab_id}")
-        task_id, chat_id = _add_task(
-            f"prompt for {tab_id}",
-            extra={"startTs": int((time.time() - age_s) * 1000)},
-        )
+        task_id, chat_id = _add_task(f"prompt for {tab_id}")
         agent.resume_chat_by_id(chat_id)
         with agent._task_id_lock:
             agent._last_task_id = task_id
@@ -1117,14 +1143,35 @@ class TestGetTaskUpdateOverWss(IsolatedAsyncioTestCase):
 
     async def test_tab_without_a_running_task_replies_nothing(self) -> None:
         idle_task = self._register_task("t-idle", active=False)
+        # A run that ended before it had a row (its set-up failed, or a Stop
+        # came first): it is over, its follow-up queue closed, while its worker
+        # still holds the tab, with the active flag still up and then lowered.
+        self._register_task("t-ended", state_key="ended-without-a-row")
+        ended_state = agent_state.find_by_tab("t-ended")
+        assert ended_state is not None
+        ended_state.task_thread = threading.Thread()
+        ended_state.followup_queue_closed = True
+        # A run that is over and whose task was never asked for an update:
+        # none is run for it any more.
+        self._register_task("t-over")
+        over_state = agent_state.find_by_tab("t-over")
+        assert over_state is not None
+        over_state.followup_queue_closed = True
         ws = await self._connect()
         try:
             unknown = await self._poll(ws, {"tabId": "t-unknown", "token": "1"})
             idle = await self._poll(ws, {"tabId": "t-idle", "token": "2"})
             no_tab = await self._poll(ws, {"token": "3"})
+            ended = await self._poll(ws, {"tabId": "t-ended", "token": "4"})
+            ended_state.is_task_active = False
+            winding_down = await self._poll(ws, {"tabId": "t-ended", "token": "5"})
+            over = await self._poll(ws, {"tabId": "t-over", "token": "6", "refresh": True})
         finally:
+            ended_state.task_thread = None
             await ws.close()
-        for reply in (unknown, idle, no_tab):
+            self.sea.release(("<p>Unasked.</p>", 0.0))
+        self.assertEqual(self.sea.calls, [])
+        for reply in (unknown, idle, no_tab, ended, winding_down, over):
             self.assertIs(reply["exists"], False)
             self.assertEqual(reply["content"], "")
             self.assertEqual(reply["sig"], "")
@@ -1140,57 +1187,134 @@ class TestGetTaskUpdateOverWss(IsolatedAsyncioTestCase):
         self.assertEqual(self.sea.calls, [])
         self.assertIsNotNone(idle_task)
 
-    async def test_previous_task_id_before_row_allocation_replies_nothing(self) -> None:
-        """A reused tab's agent still names the PREVIOUS task before its row exists.
+    async def test_task_without_its_row_yet_is_told_its_first_update_is_prepared(self) -> None:
+        """The panel shows a task's progress from the start, before the task has an id.
 
-        The task runner marks the state active before the run allocates
-        its history row (which re-keys the state to the new id), so a
-        state keyed otherwise than the agent's ``last_task_id`` is a run
-        in that window: nothing is shown and no agent is started.
+        A run's worker is installed at its submit and marks the state
+        active once it has set the run up, before the run allocates
+        its history row (which re-keys the state to the new id); a
+        reused tab's agent still names the PREVIOUS task then.  A poll
+        before the row is told what it is told while the first update
+        runs, and starts no agent, not even on a refresh.  The first
+        poll after the allocation runs the first update, under the same
+        fingerprint: the panel has nothing to repaint.  A poll between
+        two ``<task>`` blocks of one prompt is in the same window: the
+        first block's row is finished, the next block has none yet.
         """
-        self._register_task("t-reused", state_key="pre-allocation-key")
+        previous = self._register_task("t-reused", active=False, state_key="pre-allocation-key")
+        agent = self._agents[previous]
+        state = agent_state.find_by_tab("t-reused")
+        assert state is not None
+        state.task_thread = threading.Thread()
         ws = await self._connect()
         try:
-            reply = await self._poll(ws, {"tabId": "t-reused", "token": "4"})
-        finally:
-            await ws.close()
-        self.assertIs(reply["exists"], False)
-        self.assertEqual(reply["taskId"], "")
-        self.assertEqual(reply["token"], "4")
-        self.assertEqual(self.sea.calls, [])
+            early = await self._poll(ws, {"tabId": "t-reused", "token": "4", "refresh": True})
+            self.assertEqual(
+                {key: early[key] for key in (
+                    "exists", "running", "taskId", "content", "updatedAt", "dueAt", "sig",
+                    "token",
+                )},
+                {"exists": True, "running": True, "taskId": "", "content": "",
+                 "updatedAt": 0, "dueAt": 0, "sig": "0.000:1", "token": "4"},
+            )
+            # The worker has set the run up: the task runner marks the state active.
+            state.is_task_active = True
+            same = await self._poll(
+                ws, {"tabId": "t-reused", "knownSig": early["sig"], "token": "4"},
+            )
+            self.assertIs(same["unchanged"], True)
+            self.assertEqual(self.sea.calls, [])
 
-    async def test_young_task_replies_when_its_first_update_is_due(self) -> None:
-        """A task under a minute old gets no run yet, only the time of the first one."""
-        before = time.time()
-        task_id = self._register_task("t-young", age_s=5.0)
-        after = time.time()
+            # The run allocates its row: the agent names the new task and
+            # the state is re-keyed to it (the registry call of the
+            # printer's ``agent_task_allocated``, which run on this thread
+            # would also make it the task's, for a Stop to interrupt).
+            task_id, _chat_id = _add_task("the next task of t-reused")
+            with agent._task_id_lock:
+                agent._last_task_id = task_id
+            agent_state.rekey(state, task_id)
+            self.addCleanup(agent_state.unregister, task_id, state)
+            first = await self._poll(
+                ws, {"tabId": "t-reused", "knownSig": early["sig"], "token": "4"},
+            )
+            self.assertIs(first["unchanged"], True)
+            self.assertEqual((first["taskId"], first["running"]), (task_id, True))
+            await asyncio.to_thread(_wait_until, lambda: len(self.sea.calls) == 1)
+            self.assertIs(self.sea.calls[0][0], agent)
+            self.assertEqual(self.sea.calls[0][1], task_id)
+
+            # The task was the first ``<task>`` block of its prompt and
+            # ends: the task runner finishes its row, which the state and
+            # the agent go on naming until the next block has allocated
+            # its own.  A poll in between is told what `early` was told:
+            # it is neither shown the finished block's update nor does
+            # its refresh run one.
+            self.sea.release(("<p>Started.</p>", 0.0))
+            await asyncio.to_thread(
+                _wait_until,
+                lambda: not self.server._task_updates.poll(task_id, agent).running,
+            )
+            now_ms = int(time.time() * 1000)
+            _save_subtask_extra(state, task_id, MODEL, "", now_ms - 1000, now_ms)
+            between = await self._poll(ws, {"tabId": "t-reused", "token": "4", "refresh": True})
+            self.assertEqual(between, early)
+            self.assertEqual(len(self.sea.calls), 1)
+            # Had it been the prompt's last block (the task runner closes
+            # the follow-up queue after that one), the panel would be told
+            # the update the task has; a refresh runs nothing more for a
+            # run that is over.
+            state.followup_queue_closed = True
+            last = await self._poll(ws, {"tabId": "t-reused", "token": "4", "refresh": True})
+            self.assertEqual(
+                (last["taskId"], last["content"], last["running"]),
+                (task_id, "<p>Started.</p>", False),
+            )
+            self.assertEqual(len(self.sea.calls), 1)
+        finally:
+            state.task_thread = None
+            await ws.close()
+            self.sea.release(("<p>Started.</p>", 0.0))
+
+    async def test_side_channel_has_no_update_of_its_own(self) -> None:
+        """Looking at a task update's own nested tab runs no update of that update.
+
+        A first update waits for nothing, so the poll of a side
+        channel's tab (an update's run, an ``/ask`` answerer) would have
+        the update agent report on it at once.  A worker sub-agent is a
+        task like any other: its tab's poll runs its first update.
+        """
+        side_id = self._register_task("t-side")
+        worker_id = self._register_task("t-worker")
+        for task_id, side_channel in ((side_id, True), (worker_id, False)):
+            self._agents[task_id]._subagent_info = {
+                "parent_task_id": "the-parent-task", "parent_tab_id": "t-parent",
+                "reviewer": False, "side_channel": side_channel,
+            }
         ws = await self._connect()
         try:
-            reply = await self._poll(ws, {"tabId": "t-young", "token": "5"})
+            polled = await self._poll(ws, {"tabId": "t-side", "token": "5"})
+            forced = await self._poll(ws, {"tabId": "t-side", "token": "6", "refresh": True})
+            worker = await self._poll(ws, {"tabId": "t-worker", "token": "7"})
         finally:
             await ws.close()
-        self.assertIs(reply["exists"], True)
-        self.assertIs(reply["running"], False)
-        self.assertEqual(reply["content"], "")
-        self.assertEqual(reply["taskId"], task_id)
-        self.assertEqual(reply["updatedAt"], 0)
-        self.assertEqual(reply["sig"], "0.000:0")
-        # dueAt is the row's start (5 s before registration, truncated to
-        # the millisecond) plus the first-update delay; recover that start
-        # and bound it by the registration window so a slow connect or
-        # poll under load cannot skew the check.
-        started = reply["dueAt"] / 1000.0 - task_update.FIRST_UPDATE_DELAY_S + 5.0
-        self.assertGreaterEqual(started, before - 0.001)
-        self.assertLessEqual(started, after)
-        self.assertEqual(self.sea.calls, [])
+            self.sea.release(("<p>Working.</p>", 0.0))
+        for reply in (polled, forced):
+            self.assertIs(reply["exists"], False)
+            self.assertEqual((reply["taskId"], reply["sig"], reply["content"]), ("", "", ""))
+        self.assertEqual((worker["exists"], worker["running"]), (True, True))
+        self.assertEqual(worker["taskId"], worker_id)
+        await asyncio.to_thread(_wait_until, lambda: len(self.sea.calls) == 1)
+        self.assertEqual(self.sea.calls[0][1], worker_id)
 
     async def test_running_task_is_reported_polled_and_refreshed(self) -> None:
         task_id = self._register_task("t-run")
         ws = await self._connect()
         try:
+            # The task has just started: its first poll runs its first update.
             first = await self._poll(ws, {"tabId": "t-run", "token": "7"})
             self.assertIs(first["exists"], True)
             self.assertIs(first["running"], True)
+            self.assertEqual((first["updatedAt"], first["dueAt"]), (0, 0))
             self.assertEqual(first["taskId"], task_id)
             self.assertEqual(first["content"], "")
             self.assertEqual(first["token"], "7")
@@ -1228,11 +1352,15 @@ class TestGetTaskUpdateOverWss(IsolatedAsyncioTestCase):
             self.assertEqual(done["cost"], 0.07)
             self.assertGreater(done["updatedAt"], 0)
             self.assertNotEqual(done["sig"], first["sig"])
-            # The answer's time-left sentence arrives as three finish times,
-            # about 8 minutes ahead, and brings the next run forward to half
-            # of that.
-            self.assertLess(done["etaLowAt"], done["etaAt"])
-            self.assertLess(done["etaAt"], done["etaHighAt"])
+            # The answer's time-left sentence arrives as three finish times:
+            # the instant the run was asked at plus its 4, 8 and 12 minutes,
+            # to the millisecond.  That is about 8 minutes ahead, and brings
+            # the next run forward to half of that.
+            asked_ms = round(self.sea.asked[0] * 1000)
+            self.assertEqual(
+                (done["etaLowAt"], done["etaAt"], done["etaHighAt"]),
+                (asked_ms + 4 * 60_000, asked_ms + 8 * 60_000, asked_ms + 12 * 60_000),
+            )
             left_ms = done["etaAt"] - done["updatedAt"]
             self.assertGreater(left_ms, 7 * 60_000)
             self.assertLessEqual(left_ms, 8 * 60_000)

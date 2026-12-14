@@ -1,7 +1,8 @@
 {
-  "pythonVersion": "3.13",
+  "pythonVersion": "3.15",
   "exclude": [
-    "src/kiss/agents/claude_skills/"
+    "src/kiss/agents/claude_skills/",
+    "singularity/office/"
   ],
   "reportMissingModuleSource": "none",
   "reportMissingImports": "error",

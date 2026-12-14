@@ -221,15 +221,6 @@ def backend(docs_server, google):
 pytestmark = pytest.mark.usefixtures("isolated_kiss_home")
 
 
-def test_poll_messages_returns_empty(backend) -> None:
-    """poll_messages returns no messages: the Docs REST API has no inbound stream."""
-    b, server = backend
-    messages, cursor = b.poll_messages("anything", "42", limit=5)
-    assert messages == []
-    assert cursor == "42"
-    assert server.requests == []
-
-
 def test_create_document(backend) -> None:
     """gdocs_create_document POSTs the title and returns the new document id."""
     b, server = backend

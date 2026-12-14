@@ -42,6 +42,13 @@ for desktop apps), which would disconnect the other five services and
 the user's other machines.  The user removes the grant itself at
 https://myaccount.google.com/permissions.
 
+A service can hold several Google accounts
+(:mod:`.channel_accounts`): each has its own ``oauth.json`` (the
+account ``work``'s is ``<service>/accounts/work/oauth.json``) and its
+own vault entry (``<service>-work``), and every function here works on
+the account the calling code is bound to.  The OAuth client is one for
+all of them.
+
 ``GOOGLE_OAUTH_BASE`` moves the authorization and token endpoints, and
 ``GOOGLE_API_BASE`` every API host, to a stand-in server.
 """
@@ -50,6 +57,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -57,8 +65,9 @@ from urllib.parse import urlsplit
 
 import requests
 
-from kiss.agents.third_party_agents import _oauth_apps
+from kiss.agents.third_party_agents import _oauth_apps, channel_accounts
 from kiss.agents.third_party_agents._channel_agent_utils import (
+    GATEWAY_FILE_PREFIX,
     config_file_lock,
     enroll_credential,
     write_private_file,
@@ -135,8 +144,8 @@ def service_dir(service: str) -> Path:
 
 
 def _record_path(service: str) -> Path:
-    """Return the file that records *service*'s sign-in."""
-    return service_dir(service) / "oauth.json"
+    """Return the file that records the sign-in of *service*'s bound account."""
+    return channel_accounts.path(service_dir(service), "oauth.json")
 
 
 def _client_path() -> Path:
@@ -148,7 +157,7 @@ def _read_json(path: Path) -> dict[str, Any]:
     """Read a JSON object file, returning ``{}`` when missing or invalid."""
     try:
         data = json.loads(path.read_text())
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):  # unreadable, not JSON, nested too deep
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -169,7 +178,15 @@ def google_client() -> tuple[str, str]:
 
 
 def _save_client(client_id: str, client_secret: str) -> None:
-    """Save the OAuth client all six Google services sign in with (0600)."""
+    """Save the OAuth client all six Google services sign in with (0600).
+
+    The caller holds the lock of the client's file
+    (:func:`~kiss.agents.third_party_agents._channel_agent_utils.config_file_lock`).
+    It orders the client a user passes and the adoption of an earlier
+    version's, which looks for a client and saves one under it
+    (:func:`_adopt_earlier_client`), so the adopted client never
+    replaces one that was passed meanwhile.
+    """
     write_private_file(
         _client_path(), json.dumps({"client_id": client_id, "client_secret": client_secret})
     )
@@ -188,13 +205,14 @@ def _adopt_earlier_client(service: str) -> None:
     Args:
         service: KISS service name; its own directory is looked at first.
     """
-    if all(google_client()):
-        return
-    for folder in (service, "google", *SCOPES):
-        client = _read_json(service_dir(folder) / "credentials.json").get("installed")
-        if isinstance(client, dict) and client.get("client_id") and client.get("client_secret"):
-            _save_client(str(client["client_id"]), str(client["client_secret"]))
+    with config_file_lock(_client_path()):
+        if all(google_client()):
             return
+        for folder in (service, "google", *SCOPES):
+            client = _read_json(service_dir(folder) / "credentials.json").get("installed")
+            if isinstance(client, dict) and client.get("client_id") and client.get("client_secret"):
+                _save_client(str(client["client_id"]), str(client["client_secret"]))
+                return
 
 
 def _provider() -> PkceProvider:
@@ -267,9 +285,13 @@ def start_connect(
                 "error": "Pass client_id and client_secret together: Google's token "
                 "endpoint refuses a 'Desktop app' client without its secret.",
             }
-        _save_client(client_id, client_secret)
-    _adopt_earlier_client(service)
-    client_id, client_secret = google_client()
+        # This sign-in uses the pair it was passed, not the one it would read
+        # back: another start may have saved its own by then.
+        with config_file_lock(_client_path()):
+            _save_client(client_id, client_secret)
+    else:
+        _adopt_earlier_client(service)
+        client_id, client_secret = google_client()
     if not (client_id and client_secret):
         return _client_required(service)
     try:
@@ -501,35 +523,65 @@ def connection_status(service: str) -> str:
 def clear_connection(service: str) -> None:
     """Forget *service*'s Google sign-in on this machine.
 
-    Cancels a pending sign-in, removes the vault entry (also when this
-    process runs with Muse-auth off: the entry and the surrogates minted
-    for it would otherwise outlive the clear) and deletes every file in
-    the service's directory but the lock file, and every file in the
+    Removes the vault entry (also when this process runs with Muse-auth
+    off: the entry and the surrogates minted for it would otherwise
+    outlive the clear), deletes every file in the bound account's
+    directory of the service but the lock file and what a gateway of
+    the account keeps there (:func:`_delete_files`), and then cancels
+    a pending sign-in.  The sign-in is cancelled last: a clear that is
+    refused or fails (a link on the way to the record of a named
+    account or in the place of the record's lock file,
+    :func:`.channel_accounts.path`; a lock file that cannot be opened;
+    a file that cannot be deleted, one of the shared directory
+    included) ends no sign-in that is under way.
+    Clearing the account ``default`` also deletes every file in the
     shared ``google`` directory but the saved OAuth client: what an
     earlier KISS version left there (a broker's API key and connection
     record, a token of a retired flow) goes with it, after the OAuth
-    client among it was saved (:func:`_adopt_earlier_client`).  The
-    record's lock is held, so neither a refresh nor a move into the
-    vault in flight can write a token back.  Nothing is revoked at
-    Google (see the module docstring).
+    client among it was saved (:func:`_adopt_earlier_client`).  None of
+    that was ever a named account's: its clear neither saves a client
+    nor touches the shared directory.  The record's lock is held, so
+    neither a refresh nor a move into the vault in flight can write a
+    token back.  Nothing is revoked at Google (see the module docstring).
 
     Args:
         service: KISS service name.
     """
-    ConsentSession.cancel_active(service)
-    _adopt_earlier_client(service)
     path = _record_path(service)
+    earlier = path.parent == service_dir(service)  # the account ``default``: see above
+    if earlier:
+        _adopt_earlier_client(service)
     with config_file_lock(path):
         if vault_has_credentials(service):
             clear_credentials(service)
-        _delete_files(path.parent, keep=path.name + ".lock")
-    _delete_files(_client_path().parent, keep=_client_path().name)
+        _delete_files(path.parent, path.name + ".lock")
+        if earlier:
+            client = _client_path()
+            _delete_files(client.parent, client.name, client.name + ".lock")
+        ConsentSession.cancel_active(service)
 
 
-def _delete_files(directory: Path, keep: str) -> None:
-    """Delete every file in *directory* except the one named *keep*."""
+# The name of a file that is being written, until it is renamed to its own:
+# ``.<name>-<32 hex digits>`` (:func:`kiss.core.utils.atomic_write_text`).
+_STAGED = re.compile(r"\.(.+)-[0-9a-f]{32}")
+
+
+def _delete_files(directory: Path, *keep: str) -> None:
+    """Delete every file in *directory* except those named *keep* and those of a gateway.
+
+    The state of a named account's gateway and its lock file are in
+    the account's directory and are not the connection's: a tick that
+    is under way saves there, and the deletion of the account removes
+    them
+    (:func:`~kiss.agents.third_party_agents._channel_agent_utils.delete_named_account`).
+    What is being written to a file that stays (``_STAGED``) stays with
+    it: without it the write that is under way fails.
+    """
     for entry in directory.glob("*"):
-        if entry.name != keep and entry.is_file():
+        staged = _STAGED.fullmatch(entry.name)
+        name = staged.group(1) if staged else entry.name
+        kept = name in keep or name.startswith(GATEWAY_FILE_PREFIX)
+        if not kept and entry.is_file():
             entry.unlink(missing_ok=True)
 
 

@@ -21,6 +21,7 @@ import socket
 import sys
 import threading
 import time
+import weakref
 from typing import Any
 
 from kiss.agents.seas.base.base_sea import ChannelSea
@@ -77,24 +78,120 @@ def _use_tls_enabled(cfg: dict[str, str]) -> bool:
     return cfg.get("use_tls", "").strip().lower() in ("true", "1", "yes")
 
 
+def _hang_up(sock: socket.socket) -> None:
+    """Close *sock* so that a reader waiting on it returns at once."""
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    sock.close()
+
+
 class IRCChannelBackend(ToolMethodBackend):
     """Channel backend for IRC via raw socket."""
 
     def __init__(self) -> None:
+        # One connection: its socket, its reader and the nick it registered.
+        # The queue holds what the server ``_origin`` (host and port) sent and
+        # no poll took yet: a connection to that server again goes on filling
+        # it, one to another server starts an empty queue.  ``_lock`` guards
+        # replacing them and ``_attempt``, which every connect, sign-in and
+        # disconnect raises: only the latest may publish, and a sign-in stores
+        # its configuration under it.  It is reentrant because the
+        # agent's finalizer disconnects on whichever thread collects the agent.
         self._sock: socket.socket | None = None
-        self._nick: str = ""
         self._message_queue: queue.Queue[dict[str, Any]] = queue.Queue()
-        self._connection_info: str = ""
+        self._origin: tuple[str, str] | None = None
         self._reader_thread: threading.Thread | None = None
+        self._nick: str = ""
+        self._attempt = 0
+        self._lock = threading.RLock()
+        self._connection_info: str = ""
 
     def connect(self) -> bool:
-        """Connect to IRC server."""
-        cfg = _config.load()
+        """Connect to the IRC server of the stored configuration.
+
+        The connection in place belongs to the configuration it was made
+        with and is closed first, so a failed dial never leaves it to
+        carry the traffic of the new one.  The new one is dialled and
+        registered on a socket of its own and published with its running
+        reader, unless a later :meth:`connect`, sign-in or
+        :meth:`disconnect` overtook it; the nick follows the
+        configuration this call read and is empty when there is none.
+        Messages no poll took yet are kept when the configuration names
+        the server that sent them, and dropped when it names another
+        server or there is none.
+
+        Returns:
+            True when the connection is in place and the server kept it
+            open for the second it gets to refuse the registration.
+        """
+        with self._lock:
+            cfg = _config.load()
+            claim = self._claim(cfg)
+        return not self._dial(cfg, *claim)
+
+    def _sign_in(self, cfg: dict[str, str] | None) -> str:
+        """Make *cfg* the stored configuration (``None``: none) and connect with it.
+
+        Storing it and overtaking the attempts so far are one step: of
+        two sign-ins that overlap, the later one's configuration is the
+        stored one and its connection the one kept, and the earlier one
+        fails without touching either.
+
+        Returns:
+            ``""`` when connected as :meth:`connect` is, else why not.
+        """
+        with self._lock:
+            if cfg is None:
+                _config.clear()
+            else:
+                _config.save(cfg)
+                if any(not cfg.get(key) for key in _config.required_keys):
+                    cfg = None  # what the stored file loads as
+            claim = self._claim(cfg)
+        return self._dial(cfg, *claim)
+
+    def _claim(
+        self, cfg: dict[str, str] | None
+    ) -> tuple[int, queue.Queue[dict[str, Any]], socket.socket | None, threading.Thread | None]:
+        """Begin the attempt at a connection made with *cfg*; the caller holds ``_lock``.
+
+        The nick and the queue become those of *cfg* with the claim: they
+        are never those of an attempt that was overtaken.
+
+        Returns:
+            The number of the attempt, the queue of its messages, and
+            the socket and the reader that were in place.
+        """
+        sock, reader = self._detach()
+        self._nick = cfg["nick"] if cfg else ""
+        origin = (cfg["server"], cfg.get("port", "6667")) if cfg else None
+        if origin != self._origin:
+            self._origin, self._message_queue = origin, queue.Queue()
+        return self._attempt, self._message_queue, sock, reader
+
+    def _dial(
+        self,
+        cfg: dict[str, str] | None,
+        attempt: int,
+        inbox: queue.Queue[dict[str, Any]],
+        old_sock: socket.socket | None,
+        old_reader: threading.Thread | None,
+    ) -> str:
+        """Close the connection that was in place and make the one of *attempt* with *cfg*.
+
+        Returns:
+            ``""`` when the connection is in place with its reader
+            running after the second the server gets to refuse the
+            registration; else why not, which is the status as well
+            unless a later attempt overtook this one.
+        """
+        self._retire(old_sock, old_reader)
         if not cfg:  # pragma: no branch
-            self._connection_info = "No IRC config found."
-            return False
+            return self._failed(attempt, "No IRC config found.")
+        sock: socket.socket | None = None
         try:
-            self._nick = cfg["nick"]
             port = int(cfg.get("port", "6667"))
             # The reader thread only reads this socket; the one connection is
             # made here, and a guest's server is a public address.
@@ -105,23 +202,80 @@ class IRCChannelBackend(ToolMethodBackend):
 
                 context = ssl.create_default_context()
                 sock = context.wrap_socket(sock, server_hostname=cfg["server"])
-            self.disconnect()
-            self._sock = sock
-            self._sock.settimeout(1.0)
+            sock.settimeout(1.0)
+            # Registered on its own socket, which is published once that is done.
+            lines = [
+                f"NICK {cfg['nick']}",
+                f"USER {cfg['nick']} 0 * :{cfg.get('realname') or cfg['nick']}",
+            ]
             if cfg.get("password"):  # pragma: no branch
-                self._send_raw(f"PASS {cfg['password']}")
-            self._send_raw(f"NICK {cfg['nick']}")
-            self._send_raw(f"USER {cfg['nick']} 0 * :{cfg['nick']}")
-            self._connection_info = f"Connected to {cfg['server']} as {cfg['nick']}"
-            self._reader_thread = threading.Thread(
-                target=self._read_loop, args=(sock,), daemon=True
-            )
-            self._reader_thread.start()
-            time.sleep(1.0)
-            return True
+                lines.insert(0, f"PASS {cfg['password']}")
+            for line in lines:
+                sock.sendall(f"{line}\r\n".encode("utf-8", errors="replace"))
         except Exception as e:
-            self._connection_info = f"IRC connection failed: {e}"
-            return False
+            if sock is not None:
+                sock.close()
+            return self._failed(attempt, f"IRC connection failed: {e}")
+        reader = threading.Thread(target=self._read_loop, args=(sock, inbox), daemon=True)
+        reader.start()
+        with self._lock:
+            current = attempt == self._attempt
+            if current:
+                self._sock, self._reader_thread = sock, reader
+        if not current:
+            _hang_up(sock)
+        reader.join(timeout=1.0)
+        with self._lock:
+            # Still in place: neither the server nor a disconnect or later attempt closed it.
+            connected = self._sock is sock and reader.is_alive()
+            if connected:
+                self._connection_info = f"Connected to {cfg['server']} as {cfg['nick']}"
+        if connected:
+            return ""
+        self._drop(sock)  # a reader that ended before the publication left it in place
+        return self._failed(
+            attempt,
+            f"IRC connection failed: the connection to {cfg['server']} was closed "
+            "while it was being set up",
+        )
+
+    def _failed(self, attempt: int, error: str) -> str:
+        """Make *error* the status unless a later attempt overtook *attempt*; return it."""
+        with self._lock:
+            if attempt == self._attempt:
+                self._connection_info = error
+        return error
+
+    def _detach(self) -> tuple[socket.socket | None, threading.Thread | None]:
+        """Overtake every attempt so far and take the connection out of place.
+
+        The caller holds ``_lock``.
+
+        Returns:
+            The socket and the reader that were in place, for :meth:`_retire`.
+        """
+        self._attempt += 1
+        sock, self._sock = self._sock, None
+        reader, self._reader_thread = self._reader_thread, None
+        return sock, reader
+
+    def _retire(self, sock: socket.socket | None, reader: threading.Thread | None) -> None:
+        """Hang up a connection taken out of place and wait for its reader.
+
+        Called without the lock, which the reader takes as it ends; the
+        reader never joins itself (the finalizer may run on its thread).
+        """
+        if sock is not None:
+            _hang_up(sock)
+        if reader is not None and reader is not threading.current_thread():
+            reader.join(timeout=5.0)
+
+    def _drop(self, sock: socket.socket) -> None:
+        """Close *sock*, whose reader ended; as the connection in place it is given up."""
+        with self._lock:
+            if self._sock is sock:
+                self._sock = None
+        sock.close()
 
     def _send_raw(self, line: str) -> None:
         """Send a raw IRC line, connecting on demand.
@@ -145,20 +299,21 @@ class IRCChannelBackend(ToolMethodBackend):
             raise RuntimeError("IRC connection lost")
         sock.sendall(f"{line}\r\n".encode("utf-8", errors="replace"))
 
-    def _read_loop(self, sock: socket.socket) -> None:
-        """Background thread reading IRC data from *sock*.
+    def _read_loop(self, sock: socket.socket, inbox: queue.Queue[dict[str, Any]]) -> None:
+        """Background thread reading IRC data from *sock* into *inbox*.
 
-        Reads only the socket it was started with and exits as soon as
-        ``self._sock`` no longer refers to it (a reconnect installed a
-        new socket), so an outliving reader never adopts the next
-        connection's socket and splits its protocol lines with the new
-        reader.
+        Reads only its own socket and fills only the queue of its own
+        server, until the server hangs up or the socket is closed
+        (:meth:`_retire`): the next connection has a reader and a socket
+        of its own, and to another server a queue of its own, so neither
+        the protocol lines nor the messages of two servers are ever mixed.
 
         Args:
             sock: The connected socket this reader owns.
+            inbox: The queue of the messages received on *sock*.
         """
         buf = ""
-        while self._sock is sock:
+        while True:
             try:
                 data = sock.recv(4096)
                 if not data:  # pragma: no branch
@@ -166,13 +321,17 @@ class IRCChannelBackend(ToolMethodBackend):
                 buf += data.decode("utf-8", errors="replace")
                 while "\r\n" in buf:  # pragma: no branch
                     line, buf = buf.split("\r\n", 1)
-                    self._handle_line(line, sock)
+                    self._handle_line(line, sock, inbox)
             except TimeoutError:
                 continue
             except OSError:
                 break
+        # The server hung up or the read failed: the next send connects again.
+        self._drop(sock)
 
-    def _handle_line(self, line: str, sock: socket.socket) -> None:
+    def _handle_line(
+        self, line: str, sock: socket.socket, inbox: queue.Queue[dict[str, Any]]
+    ) -> None:
         """Handle a received IRC line.
 
         PING is answered directly on *sock* — never via
@@ -183,6 +342,7 @@ class IRCChannelBackend(ToolMethodBackend):
         Args:
             line: The raw IRC protocol line (without CRLF).
             sock: The socket the line arrived on.
+            inbox: The queue of the messages received on *sock*.
         """
         if line.startswith("PING"):  # pragma: no branch
             sock.sendall(f"PONG {line[5:]}\r\n".encode("utf-8", errors="replace"))
@@ -193,7 +353,7 @@ class IRCChannelBackend(ToolMethodBackend):
                 nick = prefix.split("!")[0]
                 target = parts[2]
                 text = parts[3].removeprefix(":")
-                self._message_queue.put(
+                inbox.put(
                     {
                         "ts": str(time.time()),
                         "user": nick,
@@ -210,10 +370,11 @@ class IRCChannelBackend(ToolMethodBackend):
     def poll_messages(
         self, channel_id: str, oldest: str, limit: int = 10
     ) -> tuple[list[dict[str, Any]], str]:
-        """Return buffered IRC messages."""
+        """Return buffered messages of the server last connected to."""
         messages: list[dict[str, Any]] = []
-        while not self._message_queue.empty() and len(messages) < limit:  # pragma: no branch
-            msg = self._message_queue.get_nowait()
+        inbox = self._message_queue
+        while not inbox.empty() and len(messages) < limit:  # pragma: no branch
+            msg = inbox.get_nowait()
             if not channel_id or msg.get("target") == channel_id:  # pragma: no branch
                 messages.append(msg)
         return messages, oldest
@@ -230,23 +391,12 @@ class IRCChannelBackend(ToolMethodBackend):
     def disconnect(self) -> None:
         """Close the IRC socket and join the reader thread.
 
-        Joining is skipped when called from the reader thread itself
-        (``threading.Thread.join`` raises ``RuntimeError`` for the
-        current thread); the reader exits on its own once it observes
-        ``self._sock`` has changed.
+        A connection that :meth:`connect` is making meanwhile is closed
+        as soon as it is made instead of being published.
         """
-        sock = self._sock
-        self._sock = None
-        if sock is not None:  # pragma: no branch
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            sock.close()
-        reader = self._reader_thread
-        if reader is not None and reader is not threading.current_thread():
-            reader.join(timeout=5.0)
-            self._reader_thread = None
+        with self._lock:
+            detached = self._detach()
+        self._retire(*detached)
 
     def is_from_bot(self, msg: dict[str, Any]) -> bool:
         """Check if message is from the bot."""
@@ -282,19 +432,19 @@ class IRCChannelBackend(ToolMethodBackend):
             JSON string with ok status.
         """
         try:
-            _config.save(
+            error = self._sign_in(
                 {
                     "server": server.strip(),
                     "nick": nick.strip(),
+                    "realname": realname.strip(),
                     "port": str(port),
                     "password": password,
                     "use_tls": "true" if use_tls else "false",
                 }
             )
-            success = self.connect()
-            if success:  # pragma: no branch
+            if not error:  # pragma: no branch
                 return json.dumps({"ok": True, "message": f"Connected to {server} as {nick}"})
-            return json.dumps({"ok": False, "error": self._connection_info})
+            return json.dumps({"ok": False, "error": error})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -446,6 +596,11 @@ class IRCAgent(BaseChannelAgent):
     def __init__(self) -> None:
         super().__init__("IRC Agent")
         self._backend = IRCChannelBackend()
+        # The reader thread keeps a connected backend alive, so the connection
+        # ends with the agent that owns the tools: a task that drops them
+        # leaves no socket or reader behind in the daemon.
+        # typeshed gives ``finalize`` empty ``__slots__``; ``atexit`` is a settable property.
+        weakref.finalize(self, self._backend.disconnect).atexit = False  # type: ignore[misc]
         cfg = _config.load()
         if cfg:  # pragma: no branch
             self._backend._nick = cfg.get("nick", "")
@@ -501,7 +656,7 @@ class IRCAgent(BaseChannelAgent):
             for val, name in [(server, "server"), (nick, "nick")]:  # pragma: no branch
                 if not val.strip():  # pragma: no branch
                     return f"{name} cannot be empty."
-            _config.save(
+            error = agent._backend._sign_in(
                 {
                     "server": server.strip(),
                     "nick": nick.strip(),
@@ -510,11 +665,9 @@ class IRCAgent(BaseChannelAgent):
                     "use_tls": "true" if use_tls else "false",
                 }
             )
-            agent._backend._nick = nick.strip()
-            success = agent._backend.connect()
-            if success:  # pragma: no branch
+            if not error:  # pragma: no branch
                 return json.dumps({"ok": True, "message": f"Connected to {server} as {nick}"})
-            return json.dumps({"ok": False, "error": agent._backend._connection_info})
+            return json.dumps({"ok": False, "error": error})
 
         def clear_irc_auth() -> str:
             """Clear the stored IRC configuration.
@@ -522,14 +675,9 @@ class IRCAgent(BaseChannelAgent):
             Returns:
                 Status message.
             """
-            _config.clear()
-            agent._backend._nick = ""
-            if agent._backend._sock:  # pragma: no branch
-                try:
-                    agent._backend._sock.close()
-                except Exception:
-                    pass
-            agent._backend._sock = None
+            # Hangs up and forgets the nick with the configuration, as one step
+            # that a sign-in made meanwhile comes before or after.
+            agent._backend._sign_in(None)
             return "IRC configuration cleared."
 
         return [check_irc_auth, authenticate_irc, clear_irc_auth]

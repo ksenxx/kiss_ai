@@ -9,7 +9,7 @@ Audit 2026-11-01 (V2 F1): the editor's version stamp was
 milliseconds), so a save that kept the file's size and landed in the
 same tick as the state the file was opened in left the stamp unchanged.
 Two clients saving different equal-length texts with the same opening
-stamp therefore both passed the check under ``_SAVE_FILE_LOCK``: the
+stamp therefore both passed the check under the save's lock: the
 second silently overwrote the first and both got ``ok: true``, against
 the handler's one-winner guarantee.  The stamp is now a digest of the
 file's content, so it names the bytes the editor showed, whatever the

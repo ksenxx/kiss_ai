@@ -163,9 +163,7 @@ class TestTaskEndEventPersistence(unittest.TestCase):
 
         entries = th._load_history(limit=1)
         assert entries
-        chat_id = entries[0]["chat_id"]
-        assert isinstance(chat_id, str) and chat_id
-        result = th._load_latest_chat_events_by_chat_id(chat_id)
+        result = th._load_chat_events_by_task_id(str(entries[0]["id"]))
         assert result is not None
         events = result["events"]
         assert isinstance(events, list)
@@ -234,9 +232,7 @@ class TestPeriodicEventFlush(unittest.TestCase):
                 )
                 if flush_entry is None:
                     continue
-                flush_chat_id = flush_entry["chat_id"]
-                assert isinstance(flush_chat_id, str) and flush_chat_id
-                result = th._load_latest_chat_events_by_chat_id(flush_chat_id)
+                result = th._load_chat_events_by_task_id(str(flush_entry["id"]))
                 assert result is not None
                 flush_events = result["events"]
                 assert isinstance(flush_events, list)

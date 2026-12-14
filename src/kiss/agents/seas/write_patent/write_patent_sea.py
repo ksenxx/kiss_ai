@@ -28,7 +28,9 @@ legal advice.
 from __future__ import annotations
 
 import re
+import uuid
 import zipfile
+from bisect import bisect_left, bisect_right
 from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape
@@ -36,13 +38,17 @@ from xml.sax.saxutils import escape
 from kiss.agents.seas.base.base_sea import BaseSea
 from kiss.agents.seas.write_paper.write_paper_sea import (
     _GATES,
+    _build_lock,
+    _busy,
     _duplicated_sentences,
+    _failed_gates,
     _find_tex_binary,
     _hits,
     _run,
     _section,
     _summarize_log,
 )
+from kiss.core.utils import atomic_write_text, replace_waiting_for_readers
 
 TITLE_LIMIT = 500
 """Characters a title may have (37 CFR 1.72(a))."""
@@ -217,12 +223,32 @@ _CLAIM_REFERENCE = re.compile(
     re.IGNORECASE,
 )
 """``claim 1``, ``claim 1 or claim 2``, ``any one of claims 1 to 3 or 5``, ``claims 1, 2, or 3``."""
+_CLAIM_ITEM = re.compile(r"(\d+)(?:\s*(?:to|through|-)\s*(?:claims?\s+)?(\d+))?|\b(or|and)\b")
+"""One item of a claim reference: a number, a range (``1 to 3``, ``1-3``) or a joining word."""
 
 _FIGURE = re.compile(
     r"\b(?:FIGS?\.?|Figures?|Figs?\.?)\s*"
-    r"(\d+[A-Za-z]?\b(?:\s*(?:,|and|or|to|through|-)\s*\d+[A-Za-z]?\b)*)"
+    r"(\d+[A-Za-z]?\b(?:\s*,?\s*(?:,|and|or|to|through|-)\s*\d+[A-Za-z]?\b)*)"
 )
-"""``FIG. 1``, ``FIG. 1A``, ``FIGS. 1 and 2``, ``FIGS. 2-4``: the identifier list after the word."""
+"""``FIG. 1``, ``FIG. 1A``, ``FIGS. 1, 2, and 3``, ``FIGS. 2-4``: the identifiers after the word."""
+_FIGURE_ITEM = re.compile(r"(\d+)([A-Za-z]?)\b(?:\s*(?:to|through|-)\s*(\d+)([A-Za-z]?)\b)?")
+"""One item of a figure list: an identifier (``2``, ``1A``) or a range (``2-4``, ``1A to 1C``)."""
+
+_MAX_DIGITS = 9
+"""Digits a claim or figure number may have (:func:`_number`)."""
+_TOO_LONG = 10**_MAX_DIGITS
+"""What a longer run of digits reads as: more than any claim or figure number."""
+_MAX_RANGE = 1000
+"""Figures the numeric ranges of one text are expanded to (:func:`_figure_ids`)."""
+_MAX_LINKS = 20_000
+"""Dependencies of a claim on an earlier claim that the claim gates follow in one draft.
+
+200 claims that each name every earlier one have 19,900.  The fee count at most triples
+with every three dependencies, so under this limit it has fewer digits (3,200) than Python
+prints (4,300).
+"""
+_MAX_ANTECEDENT_WORK = 2_000_000
+"""Characters the antecedent gate reads in one draft (:func:`_claim_gates`)."""
 _FIGURE_WORDING = r"(?-i:\b(?:Figure|Figs?\.)\s*\d|\bFIG\s+\d|\bfig\.?\s*\d)"
 """Figure references not written ``FIG. N`` (the ``(?-i:...)`` keeps the gate case-sensitive)."""
 _REFERENCE_NUMERAL = re.compile(r"\b([a-z][a-z-]{2,})\s+(\d{2,4}[a-z]?)\b")
@@ -296,7 +322,8 @@ _PHRASE_STOP = _STOP_WORDS - frozenset(
 )
 """Words that end the noun phrase after ``a``/``the`` (ordinals and quantifiers stay in it)."""
 _TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9'-]*|[,;:.()]")
-_ABBREVIATIONS = r"(?:FIGS?|Figs?|No|Nos|U\.S|e\.g|i\.e|etc|vs|Dr|St|Inc|Ltd|approx|al)\."
+_ABBREVIATIONS = r"\b(?:FIGS?|Figs?|No|Nos|U\.S|e\.g|i\.e|etc|vs|Dr|St|Inc|Ltd|approx|et al)\."
+"""Abbreviations whose period ends no sentence (whole words: not the ``al.`` of ``signal.``)."""
 
 
 class Draft:
@@ -304,25 +331,33 @@ class Draft:
 
     ``sections`` maps a canonical section name (``"CLAIMS"``) to ``(line, text)``;
     ``claims`` holds ``(number, line, text)`` with the claim's lines joined by
-    newlines; ``figures`` holds ``(line, caption, path)`` for every Markdown image.
+    newlines; ``figures`` holds ``(line, caption, path)`` for every Markdown image;
+    ``lines`` holds ``(owner, text)`` for every source line: the section whose body
+    the line is in, ``"TITLE"`` for the title (*text* is the title itself), and
+    ``""`` for a section heading, an image or a line before the first section.
     """
 
     def __init__(self, source: str) -> None:
         """Parse *source*; unknown headings are kept as text of the enclosing section."""
         self.title = ""
-        self.title_line = 0
         self.sections: dict[str, tuple[int, str]] = {}
         self.order: list[tuple[str, int]] = []
         self.figures: list[tuple[int, str, str]] = []
+        self.lines: list[tuple[str, str]] = []
         current = ""
         body: list[str] = []
         for number, line in enumerate(source.splitlines(), 1):
+            self.lines.append(("", line))
             image = re.match(r"\s*!\[([^\]]*)\]\(([^)]+)\)", line)
             if image:
                 self.figures.append((number, image.group(1), image.group(2)))
+                if current == "CLAIMS":
+                    body.append("")  # the claims after it stay on their lines of the section
                 continue
             name = section_name(line)
-            if name:
+            # Under its heading the claims preamble (``WHAT IS CLAIMED IS:`` in capitals)
+            # is text of the section, not a second CLAIMS heading.
+            if name and not (name == current == "CLAIMS" and _CLAIMS_PREAMBLE.search(line)):
                 if current:
                     self.sections[current] = (self.sections[current][0], "\n".join(body))
                 current, body = name, []
@@ -331,9 +366,11 @@ class Draft:
                 continue
             heading = re.match(r"\s*#+\s+(.+?)\s*#*\s*$", line)
             if heading and not self.title and not current:
-                self.title, self.title_line = heading.group(1).strip(), number
+                self.title = heading.group(1).strip()
+                self.lines[-1] = ("TITLE", self.title)
                 continue
             body.append(line)
+            self.lines[-1] = (current, line)
         if current:
             self.sections[current] = (self.sections[current][0], "\n".join(body))
         self.claims = parse_claims(*self.sections.get("CLAIMS", (0, "")))
@@ -342,11 +379,20 @@ class Draft:
         """Return the body of section *name* (``""`` when absent)."""
         return self.sections.get(name, (0, ""))[1]
 
+    def aligned(self, *owners: str) -> str:
+        """Return the source with every line blank but the ones *owners* own.
+
+        An owner is a section name (its body lines) or ``"TITLE"``.  The result has
+        the line numbers of the draft, so a gate that scans it reports where a hit is.
+        """
+        return "\n".join(text if owner in owners else "" for owner, text in self.lines)
+
     def description(self) -> str:
-        """Return every section but CLAIMS and ABSTRACT, joined: the written description."""
-        return "\n".join(
-            text for name, (_, text) in self.sections.items() if name not in ("CLAIMS", "ABSTRACT")
-        )
+        """Return the written description: every section but CLAIMS and ABSTRACT.
+
+        The text is :meth:`aligned`, each line on its line of the draft.
+        """
+        return self.aligned(*(n for n in self.sections if n not in ("CLAIMS", "ABSTRACT")))
 
 
 def section_name(line: str) -> str | None:
@@ -377,7 +423,7 @@ def parse_claims(first_line: int, text: str) -> list[tuple[int, int, str]]:
         if start:
             if claims:
                 claims[-1] = (claims[-1][0], claims[-1][1], "\n".join(lines).strip())
-            claims.append((int(start.group(1)), first_line + offset, ""))
+            claims.append((_number(start.group(1)), first_line + offset, ""))
             lines = [start.group(2)]
         elif claims and line.strip():
             lines.append(line.strip())
@@ -386,59 +432,118 @@ def parse_claims(first_line: int, text: str) -> list[tuple[int, int, str]]:
     return claims
 
 
-def claim_parents(text: str) -> tuple[list[int], bool]:
+def _number(digits: str) -> int:
+    """Return the claim or figure number written as *digits*.
+
+    A run of more than ``_MAX_DIGITS`` digits is a typo, not a number to convert (Python
+    refuses beyond 4300 digits) or to count up to: it reads as ``_TOO_LONG``, which no
+    claim or figure has, so the gate that meets it fails.
+    """
+    return int(digits) if len(digits) <= _MAX_DIGITS else _TOO_LONG
+
+
+def _shown(number: int) -> str:
+    """Return *number* as a gate message names it: ``_TOO_LONG`` stands for digits not read."""
+    return str(number) if number < _TOO_LONG else f"<more than {_MAX_DIGITS} digits>"
+
+
+def _listed(numbers: list[int]) -> str:
+    """Return *numbers* as a gate message lists them: ``[1, 2, <more than 9 digits>]``."""
+    return f"[{', '.join(map(_shown, numbers))}]"
+
+
+def _digits(digits: str) -> str:
+    """Return *digits* as a figure identifier keeps them, not echoing a run too long to read.
+
+    Such a run is named as :func:`_shown` names ``_TOO_LONG``, and :func:`_number` reads
+    that name as ``_TOO_LONG`` again: it is longer than a number.
+    """
+    return digits if len(digits) <= _MAX_DIGITS else _shown(_TOO_LONG)
+
+
+def _merged(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Return the ``(low, high)`` *ranges* sorted, overlapping and adjacent ones joined."""
+    merged: list[tuple[int, int]] = []
+    for low, high in sorted(ranges):
+        if merged and low <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(high, merged[-1][1]))
+        else:
+            merged.append((low, high))
+    return merged
+
+
+def claim_parents(text: str) -> tuple[list[tuple[int, int]], bool]:
     """Return the claims *text* depends from and whether it names them in the alternative.
 
-    An independent claim returns ``([], True)``.  ``claims 1 to 3`` and ``claims 1-3``
-    expand to every claim in the range (a reversed range is read the same way, so the
-    dependency is never lost); a list counts as alternative only when it is joined by
-    ``or`` or follows ``any (one) of``/``either``; ``claims 1 and 2`` and the bare list
-    ``claims 1, 2`` are not alternative (37 CFR 1.75(c), MPEP 608.01(n)).
+    The claims are ``(low, high)`` ranges, a single claim ``(n, n)``: sorted, joined where
+    they overlap or touch, and never expanded, so ``claims 1 to 100000000`` is one pair
+    (:func:`_resolve` finds the claims of the draft in it).  An independent claim returns
+    ``([], True)``.  ``claims 1 to 3`` and ``claims 1-3`` are the range (a reversed range
+    is read the same way, so the dependency is never lost), and the item after a range is
+    its own (``claims 1-2, 5`` is 1 to 2 and 5); a list counts as alternative only when
+    it is joined by ``or`` or follows ``any (one) of``/``either``; ``claims 1 and 2`` and
+    the bare list ``claims 1, 2`` are not alternative (37 CFR 1.75(c), MPEP 608.01(n)).
     """
     m = _CLAIM_REFERENCE.search(text)
     if not m:
         return [], True
-    tokens = re.findall(r"\d+|\b(?:or|and|to|through)\b|-", m.group(2).lower())
-    numbers: list[int] = []
-    joiners: list[str] = []
-    for token in tokens:
-        if not token.isdigit():
-            joiners.append(token)
-        elif joiners and joiners[-1] in ("to", "through", "-") and numbers:
-            low, high = sorted((numbers.pop(), int(token)))
-            numbers += list(range(low, high + 1))
+    ranges: list[tuple[int, int]] = []
+    joiners: set[str] = set()
+    for first, last, joiner in _CLAIM_ITEM.findall(m.group(2).lower()):
+        if joiner:
+            joiners.add(joiner)
         else:
-            numbers.append(int(token))
-    joiners = [j for j in joiners if j not in ("to", "through", "-")]
-    alternative = len(numbers) < 2 or bool(m.group(1)) or ("or" in joiners and "and" not in joiners)
-    return numbers, alternative
+            low, high = sorted((_number(first), _number(last or first)))
+            ranges.append((low, high))
+    ranges = _merged(ranges)
+    alternative = _named(ranges) < 2 or bool(m.group(1)) or joiners == {"or"}
+    return ranges, alternative
 
 
-def _ancestors(n: int, parents: dict[int, tuple[list[int], bool]]) -> set[int]:
-    """Return every claim that claim *n* depends from, directly or indirectly.
+def _named(ranges: list[tuple[int, int]]) -> int:
+    """Return how many claims the merged *ranges* name."""
+    return sum(high - low + 1 for low, high in ranges)
 
-    Only earlier claims are followed (a forward or self reference is reported by
-    the dependency gate), so the walk always ends.
+
+def _resolve(
+    n: int, ranges: list[tuple[int, int]], defined: list[int]
+) -> tuple[list[int], list[str]]:
+    """Return the parents of claim *n* among *ranges*, and the rest of *ranges* as text.
+
+    The parents are the claims of *defined* (the sorted numbers of the draft's claims)
+    before *n*.  The rest is what a claim cannot depend from (a missing or later claim,
+    *n* itself): one ``claim 5`` or ``claims 5 to 9`` for each stretch of it.  A range is
+    cut out of *defined* by bisection, so one of a million claims costs what the claims
+    of the draft inside it cost.
     """
-    found: set[int] = set()
-    pending = [p for p in parents.get(n, ([], True))[0] if p < n]
-    while pending:
-        p = pending.pop()
-        if p not in found:
-            found.add(p)
-            pending += [q for q in parents.get(p, ([], True))[0] if q < p]
-    return found
+    parents: list[int] = []
+    rest: list[str] = []
+    for low, high in ranges:
+        found = defined[bisect_left(defined, low) : bisect_right(defined, min(high, n - 1))]
+        parents += found
+        start = low
+        for parent in [*found, high + 1]:
+            if start == parent - 1:
+                rest.append(f"claim {_shown(start)}")
+            elif start < parent:
+                rest.append(f"claims {start} to {_shown(parent - 1)}")
+            start = parent + 1
+    return parents, rest
 
 
-def _fee_weight(n: int, parents: dict[int, tuple[list[int], bool]]) -> int:
-    """Return how many claims claim *n* counts as for the USPTO fee (37 CFR 1.75(c)).
+def _fee_weights(parents: dict[int, list[int]]) -> dict[int, int]:
+    """Return how many claims each claim counts as for the USPTO fee (37 CFR 1.75(c)).
 
     A multiple dependent claim counts as the number of claims it refers to, and a
     claim depending from one counts as that number too, so the weight of a claim
-    is the sum of its parents' weights (one for an independent claim).
+    is the sum of its parents' weights (one for a claim without parents).  *parents*
+    holds earlier claims of the draft only (:func:`_resolve`), so one pass in claim
+    order has every parent's weight ready.
     """
-    earlier = [p for p in parents.get(n, ([], True))[0] if p < n]
-    return sum(_fee_weight(p, parents) for p in earlier) if earlier else 1
+    weights: dict[int, int] = {}
+    for n in sorted(parents):
+        weights[n] = sum(weights[p] for p in parents[n]) or 1
+    return weights
 
 
 def _singular(word: str) -> str:
@@ -543,16 +648,20 @@ def _claim_gates(draft: Draft, jurisdiction: str) -> list[str]:
     report += _section("claims preamble missing", preamble, 0, "MPEP 608.01(m)")
     numbers = [n for n, _, _ in claims]
     expected = list(range(1, len(numbers) + 1))
+    numbering = [
+        f"claim number of more than {_MAX_DIGITS} digits (L{line})"
+        for n, line, _ in claims
+        if n == _TOO_LONG
+    ]
+    if numbers != expected:
+        numbering.append(f"claims numbered {_listed(numbers)}, expected {expected}")
     report += _section(
-        "claim numbering",
-        [f"claims numbered {numbers}, expected {expected}"] if numbers != expected else [],
-        0,
-        "consecutive Arabic numerals from 1 (37 CFR 1.75(f))",
+        "claim numbering", numbering, 0, "consecutive Arabic numerals from 1 (37 CFR 1.75(f))"
     )
     sentences = [
-        f"claim {n} (L{line}): {_sentence_count(t)} sentences"
+        f"claim {n} (L{line}): {count} sentences"
         for n, line, t in claims
-        if _sentence_count(t) != 1
+        if (count := _sentence_count(t)) != 1
     ]
     periods = [
         f"claim {n} (L{line}): no terminal period"
@@ -560,19 +669,36 @@ def _claim_gates(draft: Draft, jurisdiction: str) -> list[str]:
         if not t.rstrip().endswith(".")
     ]
     report += _section("claims not one sentence", sentences + periods, 0, "MPEP 608.01(m)")
-    parents = {n: claim_parents(t) for n, _, t in claims}
-    multiple = {n for n, (p, _) in parents.items() if len(p) > 1}
+    references = {n: claim_parents(t) for n, _, t in claims}
+    defined = sorted(references)
+    multiple = {n for n, (ranges, _) in references.items() if _named(ranges) > 1}
+    parents: dict[int, list[int]] = {}
     bad_dependency, not_alternative, chained = [], [], []
-    for n, (p, alternative) in parents.items():
-        for parent in p:
-            if parent >= n or parent not in parents:
-                bad_dependency.append(f"claim {n} depends from claim {parent}")
+    links = 0
+    for n, (ranges, alternative) in references.items():
+        parents[n], rest = _resolve(n, ranges, defined)
+        bad_dependency += [f"claim {n} depends from {named}" for named in rest]
         if not alternative:
             not_alternative.append(
                 f"claim {n}: refer to the claims in the alternative ('claim 1 or 2')"
             )
-        if n in multiple and multiple & _ancestors(n, parents):
+        links += len(parents[n])
+        if links > _MAX_LINKS:
+            # Following more would cost time and memory out of proportion to the draft.
+            return report + _section(
+                "claim dependencies beyond what the gates follow",
+                [f"more than {_MAX_LINKS} by claim {n}: name fewer claims in each claim"],
+                0,
+                "the claim gates stop here",
+            )
+    # In claim order, so that a parent is settled before the claims that depend from it.
+    under_multiple: set[int] = set()
+    for n in defined:
+        inherited = any(p in under_multiple for p in parents[n])
+        if inherited and n in multiple:
             chained.append(f"claim {n} is a multiple dependent claim depending from one")
+        if inherited or n in multiple:
+            under_multiple.add(n)
     report += _section(
         "dependency on a later, missing or own claim", bad_dependency, 0, "37 CFR 1.75(c)"
     )
@@ -586,13 +712,13 @@ def _claim_gates(draft: Draft, jurisdiction: str) -> list[str]:
     report += _section(
         "multiple dependent claim depending from another", chained, strict, "37 CFR 1.75(c)"
     )
-    independent = [n for n, (p, _) in parents.items() if not p]
+    independent = [n for n, (ranges, _) in references.items() if not ranges]
     no_independent = (
         ["no claims" if not claims else "no independent claim"] if not independent else []
     )
     report += _section("independent claims missing", no_independent, 0, "35 U.S.C. 112(b)")
     max_independent, max_total = FEE_THRESHOLDS.get(jurisdiction, FEE_THRESHOLDS["US"])
-    counted = sum(_fee_weight(n, parents) for n in parents) if jurisdiction == "US" else len(claims)
+    counted = sum(_fee_weights(parents).values()) if jurisdiction == "US" else len(claims)
     fees = []
     if max_independent and len(independent) > max_independent:
         fees.append(f"{len(independent)} independent claims ({max_independent} in the basic fee)")
@@ -602,11 +728,22 @@ def _claim_gates(draft: Draft, jurisdiction: str) -> list[str]:
         fees.append(f"multiple dependent claims {sorted(multiple)}: 37 CFR 1.16(j) fee")
     report += _section("excess-claim fees", fees, -1, "37 CFR 1.16(h)-(j) or EPO Rule 45")
     known: dict[int, set[str]] = {}
-    antecedent = []
+    antecedent: list[str] = []
+    work = 0
     for n, line, t in claims:
         # Each parent of a multiple dependent claim is a separate alternative: a phrase
         # must have its antecedent in every one of them (37 CFR 1.75(c)).
-        alternatives = parents[n][0] or [0]
+        alternatives = parents[n] or [0]
+        # Each alternative reads the claim and copies the phrases its parent introduced.
+        work += sum(len(t) + len(known.get(p, ())) for p in alternatives)
+        if work > _MAX_ANTECEDENT_WORK:
+            # First of the hits: the report lists only the first ``_MAX_ITEMS`` of a gate.
+            antecedent.insert(
+                0,
+                f"claim {n} (L{line}) and the claims after it not checked: more than "
+                f"{_MAX_ANTECEDENT_WORK} characters of claims and their parents' phrases",
+            )
+            break
         results = {p: antecedent_problems(t, known.get(p, set())) for p in alternatives}
         known[n] = set.intersection(*(known_p for _, known_p in results.values()))
         for parent, (problems, _) in results.items():
@@ -635,7 +772,9 @@ def _claim_gates(draft: Draft, jurisdiction: str) -> list[str]:
         "independent claims without a transition", no_transition, -1, "comprising / consisting of"
     )
     no_narrowing = [
-        f"claim {n}" for n, (p, _) in parents.items() if p and not _NARROWING.search(texts[n])
+        f"claim {n}"
+        for n, (ranges, _) in references.items()
+        if ranges and not _NARROWING.search(texts[n])
     ]
     report += _section(
         "dependent claims without a further limitation", no_narrowing, -1, "35 U.S.C. 112(d)"
@@ -664,15 +803,44 @@ def _claim_hits(claims: list[tuple[int, int, str]], pattern: str) -> list[str]:
 def _figure_ids(text: str) -> set[str]:
     """Return the figure identifiers *text* refers to (``FIGS. 1A and 2`` -> ``{1A, 2}``).
 
-    A numeric range (``FIGS. 2-4``, ``FIGS. 2 to 4``) expands to every number in it.
+    A numeric range (``FIGS. 2-4``, ``FIGS. 2 to 4``) expands to every number in it and
+    a range of partial views of one figure (``FIGS. 1A-1C``) to every letter; of any
+    other range (``FIGS. 1A-2B``) the two ends are kept.  The ranges of *text* expand to
+    ``_MAX_RANGE`` identifiers between them (a number that numeric ranges share counts
+    once, as does a range of views written twice); a range that no longer fits is a typo
+    or a flood, and stays one identifier ``low-high`` that the figure gate reports.
+    Digits too many to be a number (:func:`_digits`) are named in the identifier, not
+    kept, and fail the gate's ``1..N`` check.
     """
     ids: set[str] = set()
+    ranges: list[tuple[int, int]] = []
+    views: set[tuple[str, str, str]] = set()
     for group in _FIGURE.findall(text):
-        for m in re.finditer(r"(\d+)([A-Za-z]?)\b(?:\s*(?:to|through|-)\s*(\d+))?", group):
-            if m.group(3):
-                ids |= {str(n) for n in range(int(m.group(1)), int(m.group(3)) + 1)}
+        for first, view, last, last_view in _FIGURE_ITEM.findall(group):
+            first, last = _digits(first), _digits(last)
+            view, last_view = view.upper(), last_view.upper()
+            if last and not view and not last_view:
+                low, high = sorted((_number(first), _number(last)))
+                ranges.append((low, high))
+            elif last == first and view and last_view:
+                low_view, high_view = sorted((view, last_view))
+                views.add((first, low_view, high_view))
             else:
-                ids.add(m.group(1) + m.group(2).upper())
+                ids |= {first + view} | ({last + last_view} if last else set())
+    room = _MAX_RANGE
+    for low, high in _merged(ranges):
+        if high - low < room:
+            ids |= {_shown(n) for n in range(low, high + 1)}
+            room -= high - low + 1
+        else:
+            ids.add(f"{low}-{_shown(high)}")
+    for figure, low_view, high_view in sorted(views):
+        letters = range(ord(low_view), ord(high_view) + 1)
+        if len(letters) <= room:
+            ids |= {figure + chr(c) for c in letters}
+            room -= len(letters)
+        else:
+            ids.add(f"{figure}{low_view}-{figure}{high_view}")
     return ids
 
 
@@ -694,20 +862,28 @@ def _figure_gates(draft: Draft) -> list[str]:
         for n in sorted(detailed - brief)
     ]
     described = brief | detailed
-    numbers = sorted({int(re.sub(r"[A-Z]", "", n)) for n in described})
+    problems += [
+        f"FIGS. {n}: a range not checked figure by figure (the ranges of a section name "
+        f"at most {_MAX_RANGE})"
+        for n in sorted(described)
+        if "-" in n
+    ]
+    numbers = sorted({_number(re.sub(r"[A-Z]", "", n)) for n in described if "-" not in n})
     if numbers and numbers != list(range(1, len(numbers) + 1)):
-        problems.append(f"figures numbered {numbers}, expected 1..{len(numbers)}")
-    captioned = [_figure_ids(caption) for _, caption, _ in draft.figures]
-    if described and captioned and all(captioned):
-        # Every image names its figure: match the identifiers, not just the counts.
-        images = set().union(*captioned)
+        problems.append(f"figures numbered {_listed(numbers)}, expected 1..{len(numbers)}")
+    captions = [caption for _, caption, _ in draft.figures]
+    if described and captions and all(_FIGURE.search(caption) for caption in captions):
+        # Every image names its figure: match the identifiers, not just the counts.  The
+        # captions are read as one text (a semicolon ends a list of figures), so their
+        # ranges share one ``_MAX_RANGE``.
+        images = _figure_ids("; ".join(captions))
         problems += [f"FIG. {n} is described but has no image" for n in sorted(described - images)]
         problems += [
             f"image captioned FIG. {n} is not described" for n in sorted(images - described)
         ]
-    elif described and captioned and len(captioned) != len(described):
+    elif described and captions and len(captions) != len(described):
         problems.append(
-            f"{len(captioned)} image(s) embedded for {len(described)} figure identifier(s)"
+            f"{len(captions)} image(s) embedded for {len(described)} figure identifier(s)"
         )
     report = _section("figure cross-references", problems, 0, "every FIG. N in both descriptions")
     report += _section(
@@ -792,7 +968,9 @@ def check_patent(draft_path: str, jurisdiction: str = "US") -> str:
         0,
         f"{len(draft.title)} characters (limit {TITLE_LIMIT}, 37 CFR 1.72(a))",
     )
-    report += _section("title wording", _hits(draft.title, _TITLE_WORDING), 0, "MPEP 606")
+    report += _section(
+        "title wording", _hits(draft.aligned("TITLE"), _TITLE_WORDING), 0, "MPEP 606"
+    )
     abstract = draft.text("ABSTRACT").strip()
     words = len(abstract.split())
     paragraphs = [p for p in re.split(r"\n\s*\n", abstract) if p.strip()]
@@ -811,7 +989,7 @@ def check_patent(draft_path: str, jurisdiction: str = "US") -> str:
     report += _section("abstract paragraphs", one_paragraph, 0, "exactly one paragraph")
     report += _section(
         "abstract wording",
-        _hits(abstract, _ABSTRACT_WORDING),
+        _hits(draft.aligned("ABSTRACT"), _ABSTRACT_WORDING),
         0,
         "MPEP 608.01(b): no 'said', 'means', merits",
     )
@@ -842,8 +1020,9 @@ def check_patent(draft_path: str, jurisdiction: str = "US") -> str:
         -1,
         "each one narrows the claims; keep only if truly indispensable",
     )
+    # Tables, fences and images are blanked, not dropped: the hits keep their line numbers.
     prose = "\n".join(
-        line for line in source.splitlines() if not line.lstrip().startswith(("|", "```", "!["))
+        "" if line.lstrip().startswith(("|", "```", "![")) else line for line in source.splitlines()
     )
     for name, pattern, limit, note in _PROSE_GATES:
         report += _section(name, _hits(prose, pattern), limit, note)
@@ -852,8 +1031,7 @@ def check_patent(draft_path: str, jurisdiction: str = "US") -> str:
         f"words: {len(description.split())} description, {words} abstract; "
         f"{len(draft.claims)} claims"
     )
-    failed = sum(1 for line in report if line.endswith(" FAIL") or " FAIL; " in line)
-    report.append(f"summary: {failed} gate(s) failed")
+    report.append(f"summary: {_failed_gates(report)} gate(s) failed")
     return "\n".join(report)
 
 
@@ -872,12 +1050,16 @@ def _table_cells(line: str) -> list[str]:
     """Split one pipe-table *line* into plain-text cells at its unescaped pipes.
 
     At most one outer pipe is removed at each end, so an empty first or last cell
-    (``||middle||``) keeps its column; ``\\|`` inside a cell becomes a literal pipe.
+    (``||middle||``) keeps its column; ``\\|`` inside a cell becomes a literal pipe
+    and a tab a space (``blocks`` joins the cells of a row with tabs).
     """
     line = line.removeprefix("|")
     if line.endswith("|") and not line.endswith("\\|"):
         line = line[:-1]
-    return [_plain(cell.strip()).replace("\\|", "|") for cell in _UNESCAPED_PIPE.split(line)]
+    return [
+        _plain(cell.replace("\t", " ").strip()).replace("\\|", "|")
+        for cell in _UNESCAPED_PIPE.split(line)
+    ]
 
 
 def table_rows(paragraph: str) -> list[list[str]]:
@@ -938,7 +1120,7 @@ def _docx_table(text: str) -> str:
     rows = []
     for i, line in enumerate(text.split("\n")):
         cells = "".join(
-            "<w:tc><w:p><w:pPr><w:spacing w:after=\"0\"/></w:pPr>"
+            '<w:tc><w:p><w:pPr><w:spacing w:after="0"/></w:pPr>'
             + _docx_run(escape(cell), bold=i == 0, size=20)
             + "</w:p></w:tc>"
             for cell in line.split("\t")
@@ -1004,7 +1186,9 @@ def write_docx(path: Path, parts: list[tuple[str, str]]) -> int:
 
     Letter paper, margins of 37 CFR 1.52(a) (top, right, bottom 2 cm; left 2.5 cm),
     1.5 line spacing, 12 pt Times; headings uppercase and centered; paragraphs
-    numbered ``[0001]`` in bold; CLAIMS and ABSTRACT start new pages.
+    numbered ``[0001]`` in bold; CLAIMS and ABSTRACT start new pages.  The archive is
+    completed under a temporary name beside *path* and renamed over it, so a reader,
+    or a build stopped half-way, never finds a partial ``.docx``.
     """
     body, count = [], 0
     for kind, text in parts:
@@ -1024,29 +1208,31 @@ def write_docx(path: Path, parts: list[tuple[str, str]]) -> int:
         '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
         f"<w:body>{''.join(body)}{_DOCX_SECTION}</w:body></w:document>"
     )
-    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("[Content_Types].xml", _DOCX_TYPES)
-        zf.writestr("_rels/.rels", _DOCX_RELS)
-        zf.writestr("word/document.xml", document)
+    staged = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with zipfile.ZipFile(staged, "x", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("[Content_Types].xml", _DOCX_TYPES)
+            zf.writestr("_rels/.rels", _DOCX_RELS)
+            zf.writestr("word/document.xml", document)
+        replace_waiting_for_readers(staged, path)
+    finally:
+        staged.unlink(missing_ok=True)
     return count
 
 
-_TEX_ESCAPES = {
-    "\\": r"\textbackslash{}",
-    "~": r"\textasciitilde{}",
-    "^": r"\textasciicircum{}",
-    **{char: "\\" + char for char in "&%$#_{}"},
-}
-
-
-def _tex_escape(match: re.Match[str]) -> str:
-    """Return the LaTeX escape of the special character *match* found."""
-    return _TEX_ESCAPES[match.group()]
+_TEX_ESCAPES = str.maketrans(
+    {
+        "\\": r"\textbackslash{}",
+        "~": r"\textasciitilde{}",
+        "^": r"\textasciicircum{}",
+        **{char: "\\" + char for char in "&%$#_{}"},
+    }
+)
 
 
 def _tex(text: str) -> str:
     """Escape *text* for LaTeX in one pass, so an escape's own braces are not re-escaped."""
-    return re.sub(r"[\\~^&%$#_{}]", _tex_escape, text)
+    return text.translate(_TEX_ESCAPES)
 
 
 _TEX_HEAD = (
@@ -1113,26 +1299,64 @@ def drawings_tex(figures: list[tuple[int, str, str]]) -> str:
 
 
 def _pdf(tex_path: Path, source: str, tex_bin: str) -> list[str]:
-    """Write *source* to *tex_path*, run pdflatex twice and report errors, pages and the PDF."""
-    tex_path.write_text(source, encoding="utf-8")
+    """Write *source* to *tex_path*, run pdflatex twice and report errors, pages and the PDF.
+
+    No file is opened for writing under the name it is published as, which may have become
+    a link to the draft since the build checked: the source is staged and renamed over
+    *tex_path*, and pdflatex writes under a job name of this build's own, whose ``.pdf``,
+    ``.aux`` and ``.log`` are then renamed into place.  The PDF reported is therefore the
+    one this build made, never the one an earlier build left.
+    """
+    atomic_write_text(tex_path, source, create_mode=0o666, follow_symlink=False)
     pdflatex = _find_tex_binary("pdflatex", tex_bin)
     if not Path(pdflatex).is_file():
         return [
             f"{tex_path.with_suffix('.pdf').name}: pdflatex not found "
             f"({pdflatex or 'PATH and TeX Live'}), LaTeX source written to {tex_path}"
         ]
-    command = [pdflatex, "-interaction=nonstopmode", "-file-line-error", tex_path.name]
-    _run(command, tex_path.parent)
-    code, log = _run(command, tex_path.parent)
+    # Short whatever the draft is called: a name of the stem's length plus these 37
+    # characters could be longer than a file name may be.
+    job = f"kiss-{uuid.uuid4().hex}"
+    command = [
+        pdflatex,
+        "-interaction=nonstopmode",
+        "-file-line-error",
+        f"-jobname={job}",
+        tex_path.name,
+    ]
+    staged = {suffix: tex_path.with_name(job + suffix) for suffix in (".pdf", ".aux", ".log")}
+    try:
+        _run(command, tex_path.parent)
+        code, log = _run(command, tex_path.parent)
+        made = [suffix for suffix, file in staged.items() if file.is_file()]
+        for suffix in made:
+            replace_waiting_for_readers(staged[suffix], tex_path.with_suffix(suffix))
+    finally:
+        for file in staged.values():
+            file.unlink(missing_ok=True)
     errors, _, _, pages = _summarize_log(log)
     report = _section(f"{tex_path.name} errors", errors, 0)
     pdf = tex_path.with_suffix(".pdf")
     report.append(
         f"pdf: {pdf} ({pages} pages)"
-        if pdf.is_file() and not code
+        if ".pdf" in made and not code
         else f"pdf: {pdf} not written FAIL"
     )
     return report
+
+
+def _outputs(path: Path) -> list[Path]:
+    """Return the files a build of draft *path* writes.
+
+    The ``.docx``, and for the specification and the drawings the LaTeX source and
+    what pdflatex makes of it.
+    """
+    drawings = path.with_name(f"{path.stem}_drawings.tex")
+    return [path.with_suffix(".docx")] + [
+        tex.with_suffix(suffix)
+        for tex in (path, drawings)
+        for suffix in (".tex", ".pdf", ".aux", ".log")
+    ]
 
 
 def build_patent(draft_path: str, tex_bin: str = "") -> str:
@@ -1148,28 +1372,52 @@ def build_patent(draft_path: str, tex_bin: str = "") -> str:
         pages), then the specification ``.pdf`` and the ``_drawings.pdf`` (one
         ``FIG. N`` per sheet) when ``pdflatex`` is installed, with LaTeX errors and
         page counts, and the counts of numbered paragraphs, claims and abstract words.
+        Nothing is written, and the one line returned says why, when a file of the
+        build is the draft itself (a ``.tex`` or ``.docx`` passed as the draft, a link
+        to it), when the draft repeats a section or when a claim number is too long
+        to be one.
     """
     path = Path(draft_path).expanduser().resolve()
     if not path.is_file():
         return f"no such file: {path}"
-    draft = Draft(path.read_text(encoding="utf-8", errors="replace"))
-    parts = blocks(draft)
-    docx = path.with_suffix(".docx")
-    numbered = write_docx(docx, parts)
-    report = [f"docx: {docx}"]
-    report += _pdf(path.with_suffix(".tex"), specification_tex(parts), tex_bin)
-    if draft.figures:
-        report += _pdf(
-            path.with_name(f"{path.stem}_drawings.tex"), drawings_tex(draft.figures), tex_bin
-        )
-    else:
-        report.append("drawings: none (no ![FIG. N](path) images in the draft)")
-    abstract_words = len(draft.text("ABSTRACT").split())
-    report.append(
-        f"paragraphs numbered: {numbered}; claims: {len(draft.claims)}; "
-        f"abstract words: {abstract_words}"
-    )
-    return "\n".join(report)
+    try:
+        with _build_lock(path.parent):
+            # Under the lock: a link made while this build waited for another one counts.
+            own = [out for out in _outputs(path) if out.exists() and out.samefile(path)]
+            if own:
+                return f"not built: the build writes {own[0]}, which is the draft itself"
+            draft = Draft(path.read_text(encoding="utf-8", errors="replace"))
+            names = [name for name, _ in draft.order]
+            repeated = [f"{name} L{line}" for name, line in draft.order if names.count(name) > 1]
+            if repeated:
+                return f"not built: sections repeated ({', '.join(repeated)}); keep one of each"
+            long = [f"L{line}" for n, line, _ in draft.claims if n == _TOO_LONG]
+            if long:
+                return (
+                    f"not built: claim number of more than {_MAX_DIGITS} digits "
+                    f"({', '.join(long)}); number the claims 1, 2, 3"
+                )
+            parts = blocks(draft)
+            docx = path.with_suffix(".docx")
+            numbered = write_docx(docx, parts)
+            report = [f"docx: {docx}"]
+            report += _pdf(path.with_suffix(".tex"), specification_tex(parts), tex_bin)
+            if draft.figures:
+                report += _pdf(
+                    path.with_name(f"{path.stem}_drawings.tex"),
+                    drawings_tex(draft.figures),
+                    tex_bin,
+                )
+            else:
+                report.append("drawings: none (no ![FIG. N](path) images in the draft)")
+            abstract_words = len(draft.text("ABSTRACT").split())
+            report.append(
+                f"paragraphs numbered: {numbered}; claims: {len(draft.claims)}; "
+                f"abstract words: {abstract_words}"
+            )
+            return "\n".join(report)
+    except TimeoutError:
+        return _busy(path.parent)
 
 
 class WritePatentSea(BaseSea):

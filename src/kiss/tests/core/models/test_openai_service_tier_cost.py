@@ -157,10 +157,10 @@ class TestServedTierScalesTheCatalogEstimate:
 class TestFastTierIsPricedPerModel:
     """Fast is 2x Standard on the GPT-5.x/GPT-6 line but not on older models
     (pricing page, Fast tab): gpt-5.5 $12.50/$75 on $5/$30, gpt-4.1
-    $3.50/$14 on $2/$8, gpt-4o $4.25/$17 on $2.50/$10, o3 $3.50/$14 on $2/$8,
-    gpt-5-mini $0.45/$3.60 on $0.25/$2, gpt-4o-mini $0.25/$1 on $0.15/$0.60.
-    gpt-4.1-nano and o4-mini left the catalog in the 2026-11-05 refresh
-    (OpenAI no longer lists them)."""
+    $3.50/$14 on $2/$8, gpt-4o $4.25/$17 on $2.50/$10, gpt-4o-mini $0.25/$1
+    on $0.15/$0.60.  gpt-4.1-nano and o4-mini left the catalog in the
+    2026-11-05 refresh (OpenAI no longer lists them), gpt-5, gpt-5-mini and
+    o3 in the 2026-12-11 one (OpenAI shut them down that day)."""
 
     @pytest.mark.parametrize(
         ("model", "fast_input", "fast_output"),
@@ -168,13 +168,10 @@ class TestFastTierIsPricedPerModel:
             ("gpt-5.5", 12.5, 75.0),
             ("gpt-5.4", 5.0, 30.0),
             ("gpt-5.2", 3.5, 28.0),
-            ("gpt-5", 2.5, 20.0),
-            ("gpt-5-mini", 0.45, 3.6),
             ("gpt-4.1", 3.5, 14.0),
             ("gpt-4.1-mini", 0.7, 2.8),
             ("gpt-4o", 4.25, 17.0),
             ("gpt-4o-mini", 0.25, 1.0),
-            ("o3", 3.5, 14.0),
         ],
     )
     def test_fast_matches_the_published_rates(

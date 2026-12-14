@@ -29,6 +29,7 @@ from websockets.http11 import Request
 
 import kiss.server.web_server as ws_mod
 from kiss.server import agent_state
+from kiss.server.helpers import media_bytes
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.server.conftest import environ, redirect_persistence, restore_persistence
 
@@ -71,7 +72,7 @@ class TestF5AndF10LiveServer(unittest.IsolatedAsyncioTestCase):
         resp = await self.server._process_request(cast(Any, _LOOPBACK_CONN), req)
         assert resp is not None
         self.assertEqual(resp.status_code, 200)
-        self.assertEqual(resp.body, (ws_mod.MEDIA_DIR / "main.js").read_bytes())
+        self.assertEqual(resp.body, media_bytes("main.js"))
 
         missing = Request("/media/../secrets.txt", Headers())
         resp = await self.server._process_request(cast(Any, _LOOPBACK_CONN), missing)

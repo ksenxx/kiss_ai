@@ -121,6 +121,16 @@ def test_check_patent_review_passes_the_good_review(tmp_path: Path) -> None:
     assert gate(report, "dimensions unscored").startswith("dimensions unscored: 0 (limit 0) PASS")
     assert gate(report, "non-ASCII lines").startswith("non-ASCII lines: 0 (list only) PASS")
     assert review_patent_sea.check_patent_review(str(path), word_limit=100).count("FAIL") == 1
+    # A line the report quotes may itself say FAIL: it is no failed gate.
+    path.write_text(_GOOD_REVIEW + "A na\u00efve rerun printed FAIL; twice.\n", encoding="utf-8")
+    report = review_patent_sea.check_patent_review(str(path))
+    assert "    L49: A na\u00efve rerun printed FAIL; twice." in report
+    assert report.endswith("summary: 0 gate(s) failed"), report
+    # Nor is the name of the review's file, which the report's first line prints.
+    named = tmp_path / "review FAIL"
+    named.write_text(_GOOD_REVIEW, encoding="utf-8")
+    report = review_patent_sea.check_patent_review(str(named))
+    assert report.endswith("summary: 0 gate(s) failed"), report
     # A bullet wrapped over two lines is one bullet; its identifier may sit on the second line.
     wrapped = _GOOD_REVIEW.replace(
         "- US 2015/0120567 A1 (2015-04-30)",

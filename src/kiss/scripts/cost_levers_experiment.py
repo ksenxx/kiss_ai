@@ -19,7 +19,8 @@ Usage::
         [--model claude-haiku-4-5] [--repeats 2] [--only E1,E3] [--out PATH]
 
 The results are written to ``PATH``, by default ``experiments/results.json``
-in the agents' temp directory (``<OS temp dir>/kiss-tmp``).
+in the agents' temp directory (``<OS temp dir>/kiss-tmp``), which two sessions
+share: the file is replaced whole, by one session's results or the other's.
 
 Experiments:
 
@@ -61,6 +62,7 @@ from kiss.core.base import SYSTEM_PROMPT
 from kiss.core.config import DEFAULT_CONFIG
 from kiss.core.kiss_tmp import kiss_tmp_dir
 from kiss.core.printer import Printer, parse_result_yaml
+from kiss.core.utils import atomic_write_text
 
 
 @contextlib.contextmanager
@@ -391,10 +393,8 @@ def main(argv: list[str] | None = None) -> int:
             f"{row['lever_avg']['first_context']:,.0f}"
         )
     out = Path(args.out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(
-        {"model": args.model, "runs": [asdict(r) for r in runs], "summary": rows}, indent=2,
-    ))
+    results = {"model": args.model, "runs": [asdict(r) for r in runs], "summary": rows}
+    atomic_write_text(out, json.dumps(results, indent=2), create_mode=0o666)
     print(f"\nwritten {out}")
     return 0
 

@@ -321,7 +321,11 @@ class _ResponseTrackingHttpxClient(httpx.Client):
       a bare generator, so :class:`~kiss.core.models.stream_abort.StreamAbortWatchdog`
       has nothing whose socket it can shut down.  Remembering the
       in-flight response here is what lets a Stop unblock a thread parked
-      in ``recv()``.
+      in ``recv()``.  Only a response that opened (HTTP 200) is
+      remembered.  Any other status is the error reply of an attempt,
+      which the SDK reads to its end and raises for: the watchdog aborts
+      once, and one that took such a reply for the stream had nothing
+      left for the retry.
 
     It also reads the served tier off a streamed body, which the SDK
     drops (see :class:`_ServiceTierTap`).
@@ -344,9 +348,10 @@ class _ResponseTrackingHttpxClient(httpx.Client):
         return super().build_request(*args, **kwargs)
 
     def send(self, request: httpx.Request, **kwargs: Any) -> httpx.Response:
-        """Send *request*, remembering the response for the abort watchdog."""
+        """Send *request*, remembering a response that opened for the abort watchdog."""
         response = super().send(request, **kwargs)
-        self.last_response = response
+        if response.status_code == 200:
+            self.last_response = response
         if (
             kwargs.get("stream")
             and isinstance(response.stream, httpx.SyncByteStream)
@@ -458,7 +463,7 @@ class _AbortableStream:
         fires late — after this stream is dead and a retry has begun on
         the SAME shared client — still shuts down THIS request's socket,
         never the live retry's (``last_response`` is overwritten by every
-        request on the shared client).
+        response that opens on the shared client).
         """
         with RequestAbortWatchdog(
             self._http_client, self._header_budget, "gemini-header-abort-watchdog"
@@ -466,8 +471,8 @@ class _AbortableStream:
             first = next(self._chunks, _END_OF_STREAM)
         if first is _END_OF_STREAM:
             return
-        # The chunk came from the client's latest response, whatever an
-        # earlier poll adopted (the error reply of an attempt since retried).
+        # The response the chunk came from, the one of this turn that
+        # opened, whether or not a poll of the watchdog saw it first.
         self._response = self._http_client.last_response
         yield first
         yield from self._chunks
@@ -479,8 +484,8 @@ class _AbortableStream:
         Cached on first read; after :meth:`close` only the cached value
         is ever returned, so a parked abort can no longer observe a later
         request through the shared client.  A response the SDK already
-        finished with (the error reply of an attempt being retried) is
-        not this stream's: the watchdog keeps polling for the live one.
+        finished with is not adopted: its connection may be back in the
+        pool, carrying another request.
         """
         if self._response is None and not self._closed:
             latest = self._http_client.last_response
@@ -1206,9 +1211,9 @@ class GeminiModel(Model):
                 first = next(chunks, _END_OF_STREAM)
                 break
             except Exception as error:
-                # The latest response of this turn (``_AbortableStream`` forgot older ones).
-                response = self._http_client.last_response
-                opened = response is not None and response.status_code == 200
+                # Set by a response of this turn that opened (``_AbortableStream``
+                # forgot older ones); a refusal is not kept.
+                opened = self._http_client.last_response is not None
                 retried = not opened and _retried_by_policy(error, options)
                 delay = next(delays, None) if retried else None
                 if delay is None:

@@ -19,9 +19,11 @@ forever) cannot run here: this box has no ``msvcrt``.
 from __future__ import annotations
 
 import os
+import signal
 import threading
 import time
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -56,6 +58,67 @@ def test_lock_exclusive_timeout_raises_without_the_path(tmp_path: Path) -> None:
         assert 0.2 <= time.monotonic() - started < 3.0
     finally:
         os.close(fd)
+        release.set()
+        holder.join(5)
+
+
+def test_a_wait_shorter_than_a_poll_ends_with_its_budget(tmp_path: Path) -> None:
+    """A waiter slept a whole poll interval (50 ms) whatever was left of its budget: one with
+    5 ms to wait gave up after 50, or took a lock that was released in between, long after
+    its deadline.  The last sleep ends with the budget, where the last probe is made; a
+    budget of zero is the one probe that every wait starts with."""
+    lock = tmp_path / "x.lock"
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        assert lock_exclusive(fd, timeout=0) is True
+        unlock(fd)
+        held, release = threading.Event(), threading.Event()
+        holder = _hold(lock, held, release)
+        try:
+            waits = []
+            for _ in range(5):  # the shortest counts: a busy machine wakes a sleeper late
+                started = time.monotonic()
+                with pytest.raises(TimeoutError, match="after 0.005s$"):
+                    lock_exclusive(fd, timeout=0.005)
+                waits.append(time.monotonic() - started)
+            assert 0.005 <= min(waits) < 0.05
+            with pytest.raises(TimeoutError, match="after 0s$"):
+                lock_exclusive(fd, timeout=0)
+        finally:
+            release.set()
+            holder.join(5)
+    finally:
+        os.close(fd)
+
+
+def _keep_the_waiter(
+    release: threading.Event, holder: threading.Thread, _signum: int, _frame: object
+) -> None:
+    """A signal handler: keep the waiting thread 0.1 s, then have *holder* let its lock go."""
+    time.sleep(0.1)
+    release.set()
+    holder.join(5)
+
+
+@pytest.mark.skipif(not hasattr(signal, "setitimer"), reason="needs an interval timer")
+def test_a_waiter_kept_past_its_timeout_takes_a_lock_that_is_free_by_then(tmp_path: Path) -> None:
+    """The contract of the wait: it ends with a look at the lock, not at the clock.  A waiter
+    that a signal handler kept from running until its 30 ms were long over, and the holder
+    had let go, takes the lock (as ``threading.Lock.acquire(timeout=...)`` does) instead of
+    reporting a lock that it did not look at as still locked."""
+    lock = tmp_path / "x.lock"
+    held, release = threading.Event(), threading.Event()
+    holder = _hold(lock, held, release)
+    previous = signal.signal(signal.SIGALRM, partial(_keep_the_waiter, release, holder))
+    try:
+        started = time.monotonic()
+        signal.setitimer(signal.ITIMER_REAL, 0.01)
+        with exclusive_file_lock(lock, timeout=0.03) as locked:
+            assert locked is True
+            assert time.monotonic() - started >= 0.1
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
         release.set()
         holder.join(5)
 

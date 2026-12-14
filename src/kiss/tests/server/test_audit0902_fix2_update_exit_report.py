@@ -226,6 +226,10 @@ class TestRunUpdateExitReport(IsolatedAsyncioTestCase):
         err = await self._drain_until(reader_a, _has_type("error"))
         self.assertIn(REFUSAL, str(err.get("text", "")))
         self.assertNotIn("connId", err)
+        # Both name the update they are about, the failure as its last
+        # word: the page shows them as this update's and nothing else's.
+        self.assertEqual((notice["command"], "done" in notice), ("runUpdate", False))
+        self.assertEqual((err["command"], err["done"]), ("runUpdate", True))
         # The installer's own output is still in the log.
         self.assertIn(REFUSAL, self.log_path.read_text())
         self.assertEqual(await self._banners_before_probe(reader_b, writer_b), [])
@@ -295,6 +299,7 @@ class TestRunUpdateExitReport(IsolatedAsyncioTestCase):
         await self._drain_until(reader_a, _has_type("notice"))
         err = await self._drain_until(reader_a, _has_type("error"))
         self.assertIn(f"Failed to start {PRODUCT_NAME} update", str(err.get("text", "")))
+        self.assertEqual((err["command"], err["done"]), ("runUpdate", True))
         # Commands on one connection are dispatched sequentially, so a
         # probe round-trip proves _handle_run_update has finished.
         self.assertEqual(await self._banners_before_probe(reader_a, writer_a), [])

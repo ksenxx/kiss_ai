@@ -51,6 +51,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from typing import IO, TYPE_CHECKING, Any
 
@@ -250,23 +251,27 @@ def codex_cli_env() -> dict[str, str]:
     """
     from kiss.core.config import DEFAULT_CONFIG
 
-    return _codex_cli_env_for(bool(DEFAULT_CONFIG.codex_use_subscription))
+    return _codex_cli_env_for(
+        bool(DEFAULT_CONFIG.codex_use_subscription), DEFAULT_CONFIG.CODEX_ACCESS_TOKEN
+    )
 
 
-def _codex_cli_env_for(use_subscription: bool) -> dict[str, str]:
-    """:func:`codex_cli_env` for one reading of the subscription switch.
+def _codex_cli_env_for(use_subscription: bool, access_token: str) -> dict[str, str]:
+    """:func:`codex_cli_env` for one reading of the subscription switch and the panel's token.
 
-    The caller reads the switch exactly once: a settings save on the
-    server thread can flip it at any time, and an environment built from
-    both states would keep the key variables and add the token (the CLI
-    then bills the key).
+    The caller reads each exactly once: a settings save on the server
+    thread can change them at any time, and an environment built from
+    both states of the switch would keep the key variables and add the
+    token (the CLI then bills the key).  A caller that also reports the
+    two (:func:`codex_auth_status`) reports the switch it passed here
+    and the token of the environment returned.
     """
     from kiss.core.config import DEFAULT_CONFIG
 
     env = environ_without(_API_KEY_ENV_VARS if use_subscription else ())
     if use_subscription:
-        if DEFAULT_CONFIG.CODEX_ACCESS_TOKEN:
-            env["CODEX_ACCESS_TOKEN"] = DEFAULT_CONFIG.CODEX_ACCESS_TOKEN
+        if access_token:
+            env["CODEX_ACCESS_TOKEN"] = access_token
     elif not env.get("CODEX_API_KEY"):
         api_key = env.get("OPENAI_API_KEY") or DEFAULT_CONFIG.OPENAI_API_KEY
         if api_key:
@@ -292,7 +297,7 @@ def _launch_billing() -> tuple[dict[str, str], bool, bool]:
     from kiss.core.config import DEFAULT_CONFIG
 
     use_subscription = bool(DEFAULT_CONFIG.codex_use_subscription)
-    env = _codex_cli_env_for(use_subscription)
+    env = _codex_cli_env_for(use_subscription, DEFAULT_CONFIG.CODEX_ACCESS_TOKEN)
     api_billed = bool(env.get("CODEX_API_KEY")) or (
         not env.get("CODEX_ACCESS_TOKEN") and codex_api_key_login()
     )
@@ -346,8 +351,13 @@ def codex_auth_status(timeout: float = 30.0) -> dict[str, Any]:
     (the CLI was found), ``useSubscription`` (the switch), ``hasToken``
     (a ``CODEX_ACCESS_TOKEN`` is configured), ``detail`` (the CLI's own
     line) and, when the CLI could not be run or answered something
-    unknown, ``error`` with the reason.  Never raises: the settings
-    panel shows whatever this returns.
+    unknown, ``error`` with the reason.  The switch is read once and
+    the environment of the probe is built first, before the CLI is
+    looked for, and the answer names what that environment holds: a
+    settings save while the CLI is found and run (it puts a token in
+    ``os.environ``, which the probe would inherit) cannot make the
+    answer name one setting beside the login state of the other.  Never
+    raises: the settings panel shows whatever this returns.
 
     Args:
         timeout: Seconds to wait for the CLI.
@@ -357,12 +367,14 @@ def codex_auth_status(timeout: float = 30.0) -> dict[str, Any]:
     """
     from kiss.core.config import DEFAULT_CONFIG
 
+    use_subscription = bool(DEFAULT_CONFIG.codex_use_subscription)
+    env = _codex_cli_env_for(use_subscription, DEFAULT_CONFIG.CODEX_ACCESS_TOKEN)
     status: dict[str, Any] = {
         "installed": False,
         "loggedIn": False,
         "authMethod": "none",
-        "useSubscription": bool(DEFAULT_CONFIG.codex_use_subscription),
-        "hasToken": bool(DEFAULT_CONFIG.CODEX_ACCESS_TOKEN),
+        "useSubscription": use_subscription,
+        "hasToken": bool(env.get("CODEX_ACCESS_TOKEN")),
     }
     path = find_codex_executable()
     if path is None:
@@ -370,7 +382,7 @@ def codex_auth_status(timeout: float = 30.0) -> dict[str, Any]:
         return status
     status["installed"] = True
     try:
-        proc = run_process_group([path, "login", "status"], timeout, env=codex_cli_env())
+        proc = run_process_group([path, "login", "status"], timeout, env=env)
     except subprocess.TimeoutExpired:
         status["error"] = f"`codex login status` timed out after {timeout:g}s"
         return status
@@ -392,12 +404,29 @@ def codex_auth_status(timeout: float = 30.0) -> dict[str, Any]:
 
 
 # The device login whose CLI is still alive (polling for the user to
-# enter its code): the prompt it printed and the process, or ``None``.
+# enter its code): the prompt it printed, the process and the time
+# (``time.monotonic()``) the code runs out, or ``None``.
 # ``_device_login_lock`` is held for the whole start of a login, so
 # calls serialise: the one made while another is waiting for its code
 # gets that code.
 _device_login_lock = threading.Lock()
-_device_login: "tuple[dict[str, Any], subprocess.Popen[str]] | None" = None
+_device_login: "tuple[dict[str, Any], subprocess.Popen[str], float] | None" = None
+
+#: How long a device-login code can be entered ("expires in 15 minutes"),
+#: which is how long the CLI polls for it and the settings panel for the
+#: login.
+_DEVICE_CODE_SECONDS = 15 * 60.0
+
+#: How long after that the CLI may take to exit before it is ended.
+_DEVICE_LOGIN_EXIT_GRACE_SECONDS = 60.0
+
+#: What is kept of the device-login CLI's stderr: its last lines, which
+#: say why it failed.
+_STDERR_KEPT_LINES = 20
+
+#: The most of the device-login CLI's output read at once: a longer line
+#: is read, and kept, in pieces of this size.
+_READ_CHARS = 4096
 
 
 def codex_device_login(timeout: float = 60.0) -> dict[str, Any]:
@@ -408,35 +437,68 @@ def codex_device_login(timeout: float = 60.0) -> dict[str, Any]:
     in a browser, at which point it stores the ChatGPT login in
     ``~/.codex/auth.json``.  This returns as soon as the URL and code
     appear — ``{"url": ..., "code": ...}`` — and leaves the CLI polling,
-    reaped by a daemon thread when it exits; the settings panel polls
+    reaped by a daemon thread when it exits (:func:`_finish_device_login`
+    ends one that outlives its code); the settings panel polls
     :func:`codex_auth_status` to learn that the login completed.  On
     failure it returns ``{"error": reason}`` instead.  Runs in
     :func:`codex_cli_env` so no API key is involved.
 
     One login at a time: while the CLI of an earlier call is still
-    alive, its code is the one the user can enter, so a call returns
-    that same prompt instead of starting a second CLI (another
-    surface's click, a retry); calls serialise, so one made while the
-    earlier CLI is still printing gets its code too.
+    alive and its code has not run out, that code is the one the user
+    can enter, so a call returns that same prompt instead of starting a
+    second CLI (another surface's click, a retry); calls serialise, so
+    one made while the earlier CLI is still printing gets its code too,
+    when it appears within the call's own *timeout*.
 
     Args:
-        timeout: Seconds to wait for the URL and code to appear.
+        timeout: Seconds to wait for the URL and code to appear, the
+            wait for an earlier call that is still starting included.
 
     Returns:
         ``{"url", "code"}`` or ``{"error"}``.
     """
     global _device_login
-    with _device_login_lock:
+    deadline = time.monotonic() + timeout
+    if not _device_login_lock.acquire(timeout=max(timeout, 0)):
+        return {
+            "error": f"`codex login --device-auth` printed no login code within {timeout:g}s: "
+            "an earlier login is still starting"
+        }
+    try:
         if _device_login is not None:
-            prompt, proc = _device_login
-            if proc.poll() is None:
+            prompt, proc, expires = _device_login
+            # The time first: past it the CLI is its finisher's alone to
+            # reap, so the pid the finisher ends is still the CLI's.
+            if time.monotonic() < expires and proc.poll() is None:
                 return dict(prompt)
             _device_login = None
         path = find_codex_executable()
         if path is None:
             return {"error": "Codex CLI ('codex') not found on PATH."}
+        env = codex_cli_env()
+        if time.monotonic() >= deadline:
+            # The wait for an earlier login, for the CLI to be found or
+            # for its environment took the time: a CLI started now
+            # would be killed before it could print its code.
+            return {
+                "error": f"`codex login --device-auth` printed no login code within {timeout:g}s: "
+                "no time was left to start it"
+            }
         try:
-            proc = _start_codex(path, "login", "--device-auth")
+            # The child leads its own process group: the npm ``codex``
+            # command is a Node wrapper around the native binary, so
+            # killing the wrapper alone would leave the binary (and the
+            # pipes) alive, see :func:`kill_process_tree`.
+            proc = popen_process_group(
+                [path, "login", "--device-auth"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+            )
         except OSError as e:
             return {"error": f"`codex login --device-auth` failed to start: {e}"}
         prompt = {}
@@ -447,48 +509,28 @@ def codex_device_login(timeout: float = 60.0) -> dict[str, Any]:
         # holder of its write end is gone, so a descendant that escaped
         # the timeout's group kill into its own session would hold this
         # thread (and the login lock) for as long as it lived; the wait
-        # below takes lines from a queue instead, with the deadline, and
-        # leaves the pipe to its reader.
+        # below is for the reader's signal instead, with the deadline,
+        # and leaves the pipe to its reader.  Both read on for as long
+        # as the CLI polls and keep the prompt and the end of stderr
+        # only.
         assert proc.stdout is not None and proc.stderr is not None
-        stderr_lines: list[str] = []
+        printed = threading.Event()
+        stderr_lines: deque[str] = deque(maxlen=_STDERR_KEPT_LINES)
         drain = threading.Thread(
-            target=_read_lines,
+            target=_keep_last_lines,
             args=(proc.stderr, stderr_lines),
             name="codex-device-login-stderr",
             daemon=True,
         )
         try:
             drain.start()
-            stdout_lines: queue.Queue[str | None] = queue.Queue()
             threading.Thread(
-                target=_queue_lines,
-                args=(proc.stdout, stdout_lines),
+                target=_read_device_prompt,
+                args=(proc.stdout, prompt, printed, deadline),
                 name="codex-device-login-stdout",
                 daemon=True,
             ).start()
-            deadline = time.monotonic() + timeout
-            expired = False
-            while "url" not in prompt or "code" not in prompt:
-                # The deadline is checked before every line, not only once
-                # the queue runs dry: a CLI chattier than the timeout allows
-                # reading would otherwise keep the login lock past it.
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    expired = True
-                    break
-                try:
-                    raw = stdout_lines.get(timeout=remaining)
-                except queue.Empty:
-                    expired = True
-                    break
-                if raw is None:
-                    break
-                line = _ANSI_ESCAPES.sub("", raw).strip()
-                url = _DEVICE_URL.search(line)
-                if url and "url" not in prompt:
-                    prompt["url"] = url.group(0)
-                elif _DEVICE_CODE.match(line):
-                    prompt["code"] = line
+            expired = not printed.wait(deadline - time.monotonic())
             if expired or "url" not in prompt or "code" not in prompt:
                 kill_process_tree(proc)
                 proc.wait()
@@ -498,7 +540,7 @@ def codex_device_login(timeout: float = 60.0) -> dict[str, Any]:
                     "error": f"`codex login --device-auth` printed no login code{within}: "
                     + ("".join(stderr_lines).strip()[:300] or "(no output)")
                 }
-            _device_login = (prompt, proc)
+            _device_login = (prompt, proc, time.monotonic() + _DEVICE_CODE_SECONDS)
             threading.Thread(
                 target=_finish_device_login,
                 args=(proc, drain, stderr_lines),
@@ -513,6 +555,8 @@ def codex_device_login(timeout: float = 60.0) -> dict[str, Any]:
             proc.wait()
             return {"error": f"`codex login --device-auth` could not be watched: {e}"}
         return dict(prompt)
+    finally:
+        _device_login_lock.release()
 
 
 #: How long the device-login threads wait for the stderr drain after the
@@ -520,44 +564,65 @@ def codex_device_login(timeout: float = 60.0) -> dict[str, Any]:
 _STDERR_DRAIN_GRACE_SECONDS = 5.0
 
 
-def _read_lines(stream: IO[str], lines: list[str]) -> None:
-    """Append every line of *stream* to *lines* until EOF."""
-    for line in stream:
-        lines.append(line)
+def _pieces(stream: IO[str]) -> Iterator[str]:
+    """The lines of *stream* until EOF, a line over ``_READ_CHARS`` in pieces of that size."""
+    return iter(functools.partial(stream.readline, _READ_CHARS), "")
 
 
-def _start_codex(path: str, *args: str) -> "subprocess.Popen[str]":
-    """Start ``codex *args`` in :func:`codex_cli_env` with piped output.
+def _keep_last_lines(stream: IO[str], lines: "deque[str]") -> None:
+    """Read *stream* to EOF into *lines*, a bounded deque that keeps the last ones."""
+    lines.extend(_pieces(stream))
 
-    The child leads its own process group: the npm ``codex`` command is a
-    Node wrapper around the native binary, so killing the wrapper alone
-    would leave the binary (and the pipes) alive — see :func:`kill_process_tree`.
+
+def _read_device_prompt(
+    stream: IO[str], prompt: dict[str, Any], printed: threading.Event, deadline: float
+) -> None:
+    """Read the device-login CLI's stdout to EOF, storing its URL and code in *prompt*.
+
+    *printed* is set once both are stored, when that is before
+    *deadline* (``time.monotonic()``), or at EOF without them: a prompt
+    that is complete only after the deadline is too late whenever the
+    call that waits for it gets to look, and one complete before it is
+    in time however late that call wakes.  What the CLI prints after
+    that is read too, so it cannot block on a full pipe while it polls
+    for the login, and dropped.
     """
-    return popen_process_group(
-        [path, *args],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=codex_cli_env(),
-    )
+    with stream:
+        lines = _pieces(stream)
+        for raw in lines:
+            line = _ANSI_ESCAPES.sub("", raw).strip()
+            url = _DEVICE_URL.search(line)
+            if url and "url" not in prompt:
+                prompt["url"] = url.group(0)
+            elif _DEVICE_CODE.match(line):
+                prompt["code"] = line
+            if "url" in prompt and "code" in prompt:
+                break
+        if not ("url" in prompt and "code" in prompt) or time.monotonic() < deadline:
+            printed.set()
+        for _ in lines:
+            pass
 
 
 def _finish_device_login(
-    proc: "subprocess.Popen[str]", drain: threading.Thread, stderr_lines: list[str]
+    proc: "subprocess.Popen[str]", drain: threading.Thread, stderr_lines: "deque[str]"
 ) -> None:
     """Wait for the device-login CLI to exit, log a failure and forget its prompt.
 
-    Its stdout is read to the end meanwhile by the thread
-    :func:`codex_device_login` started, so the CLI cannot block on a
-    full pipe while it polls for the login; *drain* collects its stderr
-    into *stderr_lines*.  A login started meanwhile (it saw this CLI
-    exited) has stored its own prompt, which is left alone.
+    A CLI still alive ``_DEVICE_LOGIN_EXIT_GRACE_SECONDS`` after its
+    code ran out hangs, and is ended here.  Its stdout is read to the
+    end meanwhile by the thread :func:`codex_device_login` started, so
+    the CLI cannot block on a full pipe while it polls for the login;
+    *drain* keeps the end of its stderr in *stderr_lines*.  A login
+    started meanwhile (it saw this CLI exited, or its code run out) has
+    stored its own prompt, which is left alone.
     """
     global _device_login
-    proc.wait()
+    try:
+        proc.wait(_DEVICE_CODE_SECONDS + _DEVICE_LOGIN_EXIT_GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        kill_process_tree(proc)
+        proc.wait()
     with _device_login_lock:
         if _device_login is not None and _device_login[1] is proc:
             _device_login = None

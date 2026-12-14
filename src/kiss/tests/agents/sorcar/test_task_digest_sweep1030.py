@@ -2,27 +2,22 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""End-to-end tests of two misleading task digests.
+"""End-to-end tests of a misleading task digest.
 
-* The rsi7d agent's ``run_overview`` told the model to page the transcript
-  with ``task_transcript(...)`` and ``task_step(...)``, tools the rsi7d
-  agent does not have (it has ``run_transcript`` and ``run_entry``).
-* The ``/ask`` context labelled whatever progress log was newest in the
-  task's work dir "written by the task", although work dirs are shared:
-  a log last modified before the task started or after it ended belongs
-  to another task.  The log shown is now the one the task's own ``Write``
-  / ``Edit`` calls wrote (``test_task_digest_progress_log_wave3.py``).
+The ``/ask`` context labelled whatever progress log was newest in the
+task's work dir "written by the task", although work dirs are shared:
+a log last modified before the task started or after it ended belongs
+to another task.  The log shown is now the one the task's own ``Write``
+/ ``Edit`` calls wrote (``test_task_digest_progress_log_wave3.py``).
 """
 
 from __future__ import annotations
 
 import os
-import re
 import time
 from pathlib import Path
 from typing import Any
 
-from kiss.agents.seas.rsi7d import rsi7d_sea
 from kiss.agents.sorcar import task_digest
 from kiss.agents.sorcar.persistence import _add_task, _append_chat_event, _flush_chat_events
 
@@ -49,20 +44,6 @@ def _wrote(path: Path, text: str) -> list[dict[str, Any]]:
         {"type": "tool_call", "name": "Write", "path": str(path), "content": text},
         {"type": "tool_result", "content": f"Successfully wrote {len(text)} characters"},
     ]
-
-
-def test_rsi7d_overview_names_only_tools_the_rsi7d_agent_has() -> None:
-    events: list[dict[str, Any]] = [{"type": "prompt", "text": "p"}]
-    for i in range(15):
-        events.append({"type": "tool_call", "name": "summary", "description": f"summary {i}"})
-    task_id = _persist(events, {"startTs": int(time.time() * 1000)})
-
-    text = rsi7d_sea.run_overview(task_id)
-
-    assert "... 3 earlier summaries omitted (see run_transcript) ..." in text
-    named = set(re.findall(r"(\w+)\(task_id\b", text)) | set(re.findall(r"\(see (\w+)\)", text))
-    assert named == {"run_transcript", "run_entry"}
-    assert named <= {tool.__name__ for tool in rsi7d_sea.Rsi7dSea().tools([])}
 
 
 def test_context_shows_only_a_progress_log_written_during_the_tasks_run(tmp_path: Path) -> None:

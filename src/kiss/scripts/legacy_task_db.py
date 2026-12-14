@@ -28,7 +28,8 @@ Usage:
         Rename ``sorcar.db`` to ``history.db`` when the first form would
         print ``sorcar.db``: a leftover ``history.db`` is first moved
         out of the way to ``history.db.stale-<UTC time>`` (kept, with
-        its ``-wal``/``-shm`` sidecars, never deleted), the sidecars of
+        its ``-wal``/``-shm`` sidecars, never deleted, and never put
+        over a file that has one of those names already), the sidecars of
         ``sorcar.db`` are given their new names before the file itself,
         and the old name is swapped for a symlink to the new one, so
         that a web app still running the previous version finds its
@@ -81,8 +82,12 @@ def is_pre_2026_04_db(path: Path) -> bool:
         True for the pre-rename schema (``task_history.id`` is an
         ``INTEGER``); False for the current schema, for a file without a
         ``task_history`` table, and for one SQLite cannot read (left as
-        it is: nothing is set aside on a guess).
+        it is: nothing is set aside on a guess).  What is no regular file
+        is not opened to find out: SQLite waits on a named pipe for a
+        writer that never comes.
     """
+    if not os.path.isfile(path):
+        return False
     try:
         conn = sqlite3.connect(f"{Path(os.path.abspath(path)).as_uri()}?mode=ro", uri=True)
     except sqlite3.Error:  # pragma: no cover — unreadable file
@@ -107,7 +112,8 @@ def live_db_name(kiss_dir: Path) -> str:
     2026-04-24 (:func:`is_pre_2026_04_db`), or is still a hard link of
     ``sorcar.db`` (an adoption that stopped before it left the symlink
     behind) -- and ``history.db`` otherwise, including when ``sorcar.db``
-    is the symlink an earlier adoption left behind.
+    is the symlink an earlier adoption left behind, or is no regular
+    file (a directory, a named pipe: no database, and nothing to rename).
 
     Decided under the rename lock, as the adoption is: a rename under way
     moves ``history.db`` aside before ``sorcar.db`` takes its name, and a
@@ -121,7 +127,7 @@ def live_db_name(kiss_dir: Path) -> str:
             be written to).
     """
     # No ``sorcar.db`` is a final answer, no adoption brings it back: no lock, no lock file.
-    if not (kiss_dir / LEGACY_NAME).exists():
+    if not (kiss_dir / LEGACY_NAME).is_file():
         return CURRENT_NAME
     with _rename_lock(kiss_dir):
         return _live_db_name_locked(kiss_dir)
@@ -132,7 +138,7 @@ def _live_db_name_locked(kiss_dir: Path) -> str:
     current = kiss_dir / CURRENT_NAME
     legacy = kiss_dir / LEGACY_NAME
     # Gone during the wait for the lock: a Windows adoption leaves nothing under the old name.
-    if not legacy.exists():
+    if not legacy.is_file():
         return CURRENT_NAME
     if not current.exists() or _hard_linked(current, legacy):
         return LEGACY_NAME
@@ -160,7 +166,7 @@ def adopt_legacy_db(kiss_dir: Path) -> list[str]:
         TimeoutError: The lock was not released in time (:func:`_rename_lock`);
             nothing has been renamed.
     """
-    if not (kiss_dir / LEGACY_NAME).exists():
+    if not (kiss_dir / LEGACY_NAME).is_file():
         return []
     with _rename_lock(kiss_dir):
         return _adopt_legacy_db_locked(kiss_dir)
@@ -254,11 +260,30 @@ def _wal_held_open(database: Path) -> sqlite3.Connection | None:
     return connection
 
 
+def _free_name(path: Path, suffixes: tuple[str, ...] = ("",)) -> Path:
+    """Return *path*, or the first of *path* + ``+``, ``++``, ... that names nothing yet.
+
+    Nothing with any of *suffixes* either, so that a database and its
+    sidecars get one name together.  Asked under the rename lock: no
+    other adoption takes the name before it is used.
+    """
+    while any(os.path.lexists(f"{path}{suffix}") for suffix in suffixes):
+        path = path.with_name(path.name + "+")
+    return path
+
+
 def _link_over(source: Path, target: Path) -> None:
-    """Make *target* a hard link of *source*, replacing whatever *target* was in one step."""
+    """Make *target* a hard link of *source*, replacing whatever *target* was in one step.
+
+    The link is staged as ``<target>.link``, or under the next name that
+    is free (:func:`_free_name`): what somebody keeps under that name
+    stays.  The link an attempt that died here left staged is taken up
+    again.
+    """
     staged = target.with_name(target.name + ".link")
-    staged.unlink(missing_ok=True)
-    os.link(source, staged)
+    if not _hard_linked(staged, source):
+        staged = _free_name(staged)
+        os.link(source, staged)
     os.replace(staged, target)
 
 
@@ -284,7 +309,8 @@ def _adopt_legacy_db_locked(kiss_dir: Path) -> list[str]:
     try:
         if current.exists() and not _hard_linked(current, legacy):
             stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-            set_aside = current.with_name(f"{CURRENT_NAME}.stale-{stamp}")
+            # Not over the leftover an adoption of the same second set aside.
+            set_aside = _free_name(current.with_name(f"{CURRENT_NAME}.stale-{stamp}"), SIDECARS)
             for suffix in SIDECARS:
                 if current.with_name(CURRENT_NAME + suffix).exists():
                     os.replace(
@@ -305,8 +331,10 @@ def _adopt_legacy_db_locked(kiss_dir: Path) -> list[str]:
                 _link_over(source, target)
         if os.name != "nt":
             link = legacy.with_name(LEGACY_NAME + ".link")
-            link.unlink(missing_ok=True)
-            os.symlink(CURRENT_NAME, link)
+            # Staged like the hard links (:func:`_link_over`): beside what has the name.
+            if not (link.is_symlink() and os.readlink(link) == CURRENT_NAME):
+                link = _free_name(link)
+                os.symlink(CURRENT_NAME, link)
             os.replace(link, legacy)
             for suffix in filter(None, SIDECARS):
                 legacy.with_name(LEGACY_NAME + suffix).unlink(missing_ok=True)

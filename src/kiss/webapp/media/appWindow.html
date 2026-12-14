@@ -27,6 +27,19 @@
   popup would be a duplicate window.  A daemon that does not answer
   the question is taken for one without a popup.
 
+  Pages that start together (kiss-app run twice at once) would each
+  be told that no popup is connected, and open one each.  So one page
+  at a time asks and opens (a lock of the origin, navigator.locks),
+  and the one that opens notes when it did (localStorage,
+  kissAppWindowOpening).  For as long as kiss-app gives a popup to
+  connect (APP_WINDOW_SETTLE_SECS, 12 s) a page that finds the note
+  opens nothing and asks the daemon again: until the popup is
+  connected (the page closes itself), or the note has run out or was
+  taken back by a popup that closed (appWindow.js), when the page
+  opens the next one.  A note dated after the present (the clock was
+  set back since) has run out, and one this page has waited out by its
+  own running time has too, wherever the clock was set since.
+
   Opened as the popup itself (window.name is kiss-app-window: the
   start page appStart.html, which waited for the daemon, opened it so)
   the page shows the webapp in place, at the saved bounds: opening a
@@ -50,6 +63,43 @@
       var url = params.get('url');
       document.title = params.get('title') || '';
       if (!url || new URL(url, location.href).origin !== location.origin) return;
+
+      var OPENING = 'kissAppWindowOpening';
+      var OPENING_MS = 12000;
+
+      // Whether a page of this browser opened the popup a moment ago.  A
+      // note from a time to come is none (nor is one that is no time):
+      // the clock was set back since it was written, and for as long as
+      // the clock stayed behind it no page would open a popup.  The time
+      // a note has left is taken from the clock once, when this page first
+      // sees the note, and runs on performance.now() from there: a clock
+      // set back while the page waits would give the same note more time,
+      // each time it is set back.
+      var seenNote = null;
+      var seenUntil = 0;
+
+      function opening() {
+        try {
+          var note = localStorage.getItem(OPENING);
+          var age = Date.now() - Number(note);
+          if (!(age >= 0 && age < OPENING_MS)) return false;
+          if (note !== seenNote) {
+            seenNote = note;
+            seenUntil = performance.now() + OPENING_MS - age;
+          }
+          return performance.now() < seenUntil;
+        } catch (e) {
+          return false;
+        }
+      }
+
+      function noteOpening() {
+        try {
+          localStorage.setItem(OPENING, String(Date.now()));
+        } catch (e) {
+          // No storage: pages that start meanwhile open a popup each.
+        }
+      }
 
       function savedBounds() {
         var bounds = null;
@@ -97,18 +147,34 @@
 
       // The deadline covers the body too: a daemon that answers and then
       // stalls is taken for one without a popup, like one that is silent.
-      fetch('/api/app-window', {cache: 'no-store', signal: AbortSignal.timeout(2000)})
-        .then(function (response) { return response.ok ? response.json() : null; })
-        .catch(function () { return null; })
-        .then(function (state) {
-          if (state && state.open) {
-            window.close();
-          } else if (window.name === 'kiss-app-window') {
-            showHere();
-          } else {
-            openPopup();
-          }
-        });
+      function start() {
+        return fetch('/api/app-window', {cache: 'no-store', signal: AbortSignal.timeout(2000)})
+          .then(function (response) { return response.ok ? response.json() : null; })
+          .catch(function () { return null; })
+          .then(function (state) {
+            if (state && state.open) {
+              window.close();
+            } else if (opening()) {
+              return new Promise(function (resolve) { setTimeout(resolve, 300); }).then(start);
+            } else {
+              noteOpening();
+              if (window.name === 'kiss-app-window') {
+                showHere();
+              } else {
+                openPopup();
+              }
+            }
+          });
+      }
+
+      // The lock is this page's until it has closed, opened the popup or
+      // gone on to the webapp.  Without locks (a page that is not served
+      // securely) pages that start at the same moment open a popup each.
+      if (navigator.locks) {
+        navigator.locks.request('kiss-app-window', start);
+      } else {
+        start();
+      }
     })();
   </script>
 </head>

@@ -27,9 +27,12 @@ Wire protocol, one JSON object per request and response::
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import functools
 import http.client
 import json
+import os
+import selectors
 import shlex
 import socket
 import sys
@@ -63,6 +66,7 @@ from kiss.agents.sorcar.docker_manager import (
     until_refusal,
 )
 from kiss.agents.sorcar.edit_guards import shadow_command
+from kiss.agents.sorcar.http_deadline import _block_with_timeouts, _cancel_wait
 from kiss.agents.sorcar.useful_tools import (
     _MAX_BINARY_READ_BYTES,
     _output_budget,
@@ -72,6 +76,7 @@ from kiss.agents.sorcar.useful_tools import (
 )
 from kiss.core import tool_interrupt
 from kiss.core.kiss_error import KISSError
+from kiss.core.stop_signal import get_thread_stop_event
 
 #: ``docker_image`` prefix that selects the bridge instead of a Docker container.
 BRIDGE_PREFIX = "exec:"
@@ -95,6 +100,10 @@ _PING_TIMEOUT_S = 10.0
 #: bounds the whole wait: a reply that trickles in without ever completing
 #: keeps the idle timeout from firing.
 _REPLY_MARGIN_S = 60.0
+
+#: Seconds between two looks, of a request that waits for its host's name or
+#: for its connect, at whether it has ended meanwhile (:class:`_Expiry`).
+_EXPIRY_POLL_S = 0.2
 
 #: The name lookups in progress, by ``(host, port)``: one thread each, shared
 #: by the requests that wait for it (:func:`_addresses`).
@@ -143,25 +152,15 @@ def _shared_lookup(host: str, port: int) -> Future[list[Any]]:
         return lookup
 
 
-def _dialled(sockaddr: Any) -> tuple[str, int]:
-    """Return the host and port of *sockaddr*, one of ``getaddrinfo``'s, as a connect takes them.
-
-    A link-local IPv6 address keeps the interface it is on
-    (``fe80::1%2``), the last item of its *sockaddr*: without it, it is
-    no address.
-    """
-    host, port, *scope = sockaddr
-    return (f"{host}%{scope[1]}" if scope and scope[1] else host), port
-
-
-def _addresses(host: str, port: int, deadline: float) -> list[tuple[str, int]]:
-    """Return the addresses *host* names, each with *port*, found before *deadline*.
+def _addresses(host: str, port: int, expiry: _Expiry) -> list[Any]:
+    """Return the addresses *host* names, each with *port*, as ``getaddrinfo`` lists them.
 
     An address is its own.  A name is looked up on a helper thread,
     since nothing bounds or cancels the resolver: the request waits for
-    it only the time it has left, and the requests for one name share
-    the lookup in progress, so a resolver that hangs holds one thread
-    rather than one for each request.  The wait is
+    it only until it ends (*expiry*: its deadline, or its caller giving
+    up on it), and the requests for one name share the lookup in
+    progress, so a resolver that hangs holds one thread rather than one
+    for each request.  The wait is
     :func:`~kiss.core.tool_interrupt.result_interruptible`'s, in slices
     a Stop is held for: one raised as a plain ``Future.result`` takes
     the lookup's condition left it held, and every later request for
@@ -170,114 +169,205 @@ def _addresses(host: str, port: int, deadline: float) -> list[tuple[str, int]]:
     Args:
         host: An IP address or a host name.
         port: The port to dial.
-        deadline: The ``time.monotonic()`` at which the request ends.
+        expiry: The early end of the request.
 
     Raises:
-        OSError: The name is unknown, or its lookup outlived *deadline*
-            (``TimeoutError``).
+        OSError: The name is unknown, or the request ended before its
+            lookup did (``TimeoutError``).
         RuntimeError: No thread could be started for the lookup.
         ToolCallInterrupted: The calling thread's tool call was
             interrupted during the wait.
     """
     try:
-        found = socket.getaddrinfo(
+        return socket.getaddrinfo(
             host, port, type=socket.SOCK_STREAM, flags=socket.AI_NUMERICHOST)
     except socket.gaierror:  # a name
         lookup = tool_interrupt.call_without_injection(_shared_lookup, host, port)
+    while True:
         try:
-            found = tool_interrupt.result_interruptible(
-                lookup, max(0.0, deadline - time.monotonic()))
+            return tool_interrupt.result_interruptible(lookup, _EXPIRY_POLL_S)
         except TimeoutError:
-            raise TimeoutError("timed out") from None
-    return [_dialled(info[4]) for info in found]
+            if expiry.expired.is_set():
+                raise TimeoutError("timed out") from None
+            # Done after all: just now, or with a ``TimeoutError`` of the resolver's own,
+            # which waiting on would raise again at once, slice after slice.
+            if tool_interrupt.call_without_injection(lookup.done):
+                return tool_interrupt.call_without_injection(lookup.result)
+
+
+def _dial(info: Any, expiry: _Expiry) -> socket.socket:
+    """Return a socket connected to the address *info*, one of ``getaddrinfo``'s.
+
+    The connect is started without blocking and its outcome awaited in
+    :data:`_EXPIRY_POLL_S` slices: a request that ends meanwhile
+    (*expiry*) ends the connect with it, where a blocking connect to a
+    peer that does not answer goes on for the timeout it was given.
+
+    Raises:
+        OSError: The connect failed, or the request ended first
+            (``TimeoutError``).
+    """
+    family, kind, protocol, _, sockaddr = info
+    sock = socket.socket(family, kind, protocol)
+    try:
+        sock.setblocking(False)
+        with contextlib.suppress(BlockingIOError, InterruptedError):  # in progress
+            sock.connect(sockaddr)
+        with selectors.DefaultSelector() as answered:
+            answered.register(sock, selectors.EVENT_WRITE)
+            while not answered.select(_EXPIRY_POLL_S):
+                if expiry.expired.is_set():
+                    raise TimeoutError("timed out")
+        failure = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+        if failure:  # raised as a blocking connect raises it
+            if sys.platform == "win32":
+                raise ctypes.WinError(failure)  # ``os.strerror`` knows no socket error there
+            raise OSError(failure, os.strerror(failure))
+    except BaseException:
+        sock.close()
+        raise
+    return sock
+
+
+class _Expiry:
+    """The early end of a request: at its deadline, or when its caller gives up on the reply.
+
+    Attributes:
+        expired: Set once the request must end.
+        sock: The request's socket, from its connect on.  ``getresponse``
+            sets the connection's own ``sock`` to ``None`` once it has
+            handed the socket to a reply that ends the connection (every
+            reply of the bridge: the request says ``Connection: close``),
+            so :meth:`shut_down` reads this one.
+        sent: Whether the request's thread decided to send it (:meth:`commit`).
+    """
+
+    def __init__(self) -> None:
+        """Start with a request that has not expired, has no socket yet and is not sent."""
+        self.expired = threading.Event()
+        self.sock: socket.socket | None = None
+        self.sent = False
+        self._decision = threading.Lock()
+
+    def commit(self) -> bool:
+        """Decide, on the request's thread, to send it; False once the request has ended.
+
+        One step with :meth:`revoke`: of the request's thread about to
+        send and a caller giving the request up, the first one wins.
+        """
+        with self._decision:
+            self.sent = not self.expired.is_set()
+            return self.sent
+
+    def revoke(self) -> bool:
+        """End a request not yet decided to be sent; return whether it was (it never is sent).
+
+        False leaves a request that was or may be sent as it is: its
+        caller kills the command, then ends it (:meth:`shut_down`).
+        """
+        with self._decision:
+            if not self.sent:
+                self.expired.set()
+            return not self.sent
+
+    def shut_down(self) -> None:
+        """Mark the request expired and shut its socket down.
+
+        ``shutdown`` makes a read blocked on the socket return end of
+        stream at once, wherever the request is (the status line, the
+        headers, a chunk's size line, the body); a ``close`` would not
+        wake it.  The socket is not there yet while the host's name is
+        looked up or the connect is in progress: both waits end within
+        :data:`_EXPIRY_POLL_S` of the flag (:func:`_addresses`,
+        :func:`_dial`), nothing is sent once it is set
+        (:meth:`_Connection.connect`), and :func:`_request` checks the
+        flag once the request is sent.  On Windows a shutdown leaves a
+        read that already waits waiting, for as long as the bridge says
+        nothing: that read is cancelled after it, as a
+        :class:`~kiss.agents.sorcar.http_deadline.Deadline` cancels its own.
+        """
+        self.expired.set()
+        sock = self.sock
+        if sock is not None:
+            with contextlib.suppress(OSError):  # closed already
+                sock.shutdown(socket.SHUT_RDWR)
+            if sys.platform == "win32":
+                _cancel_wait(sock)
 
 
 class _Connection(http.client.HTTPConnection):
-    """An HTTP connection that keeps its socket where its deadline's timer finds it.
+    """An HTTP connection that keeps its socket where the request's early end finds it."""
 
-    ``getresponse`` sets ``sock`` to ``None`` once it has handed the
-    socket to a reply that ends the connection (every reply of the
-    bridge: the request says ``Connection: close``), so
-    :func:`_shut_down` reads ``watched``, set at the connect and kept
-    until the close.
-    """
-
-    watched: socket.socket | None = None
-
-    def __init__(self, host: str, port: int, timeout: float) -> None:
-        """Name the endpoint; the request, its connect included, ends *timeout* seconds on."""
+    def __init__(self, host: str, port: int, timeout: float, expiry: _Expiry) -> None:
+        """Name the endpoint; an idle read gets *timeout* seconds, the request ends at *expiry*."""
         super().__init__(host, port, timeout=timeout)
-        self.deadline = time.monotonic() + timeout
+        self.expiry = expiry
 
     def connect(self) -> None:
-        """Connect before the deadline, then remember the socket for :func:`_shut_down`.
+        """Connect before the request ends, then leave the socket to :meth:`_Expiry.shut_down`.
 
         ``socket.create_connection`` bounds neither the lookup of a
         name nor the connects to its addresses as a whole (each would
-        get the full timeout): the lookup is :func:`_addresses`', and
-        each address gets the time left.
+        get the full timeout), and ends neither for a request that was
+        given up: the lookup is :func:`_addresses`', each connect
+        :func:`_dial`'s, and both end with the request.  One that
+        expired before its socket was there (its deadline passed, its
+        caller gave up on it) fails here, before anything is sent.
         """
         sys.audit("http.client.connect", self, self.host, self.port)  # as ``http.client`` does
         error: OSError = TimeoutError("timed out")
-        for address in _addresses(self.host, self.port, self.deadline):
-            left = self.deadline - time.monotonic()
-            if left <= 0:
+        for info in _addresses(self.host, self.port, self.expiry):
+            if self.expiry.expired.is_set():  # over, or given up: no address (more) is dialled
                 break
             try:
-                self.sock = self.watched = socket.create_connection(address, left)
+                self.sock = self.expiry.sock = _dial(info, self.expiry)
             except OSError as failure:
                 error = failure
                 continue
+            if not self.expiry.commit():  # over, or given up during the dial: nothing is sent
+                break
             self.sock.settimeout(self.timeout)  # an idle read's, as ``http.client`` sets it
+            if sys.platform == "win32":  # a read that ``shut_down`` can cancel, same timeout
+                _block_with_timeouts(self.sock)
             with contextlib.suppress(OSError):  # an OS without it: ``http.client`` goes on too
                 self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             return
         raise error
 
 
-def _shut_down(connection: _Connection, expired: threading.Event) -> None:
-    """Mark the request on *connection* *expired* and shut its socket down (its deadline's timer).
-
-    ``shutdown`` makes a read blocked on the socket return end of stream
-    at once, wherever the request is (the status line, the headers, a
-    chunk's size line, the body); a ``close`` would not wake it.  The
-    socket is not there yet while the connect is in progress: that one
-    ends at the same deadline (:meth:`_Connection.connect`), and
-    :func:`_request` checks the flag once the request is sent.
-    """
-    expired.set()
-    sock = connection.watched
-    if sock is not None:
-        with contextlib.suppress(OSError):  # closed already
-            sock.shutdown(socket.SHUT_RDWR)
-
-
-def _request(url: str, path: str, body: dict[str, Any] | None, timeout: float) -> dict[str, Any]:
+def _request(
+    url: str, path: str, body: dict[str, Any] | None, timeout: float,
+    expiry: _Expiry | None = None,
+) -> dict[str, Any]:
     """Request *url* + *path* (POST *body* as JSON, GET without) and return the reply dict.
 
-    *timeout* bounds the request as a whole: the lookup of the host's
-    name and the connect end at the deadline (:meth:`_Connection.connect`),
-    and the socket's timeout bounds one idle read, which a peer that
-    trickles a byte at a time never lets fire, so a timer shuts the
-    socket down at the deadline (:func:`_shut_down`) wherever the
-    request is then, and the failure past the deadline is that timeout.
+    *timeout* bounds the request as a whole: the socket's timeout
+    bounds one idle read, which a peer that trickles a byte at a time
+    never lets fire, so a timer ends the request at the deadline
+    (:meth:`_Expiry.shut_down`) wherever it is then, the lookup of the
+    host's name and the connect (:meth:`_Connection.connect`) or a read
+    of the reply, whose socket it shuts down, and the failure past the
+    deadline is that timeout.
+    A caller that waits for the reply on another thread ends the request
+    the same way when it gives up, through the *expiry* it passed.
     The connection is closed before this returns, whatever happened.
 
     Raises:
         KISSError: When the bridge cannot be reached (also for want of
             a thread for the timer), the reply did not complete in
-            time, or the reply is no JSON object.
+            time, is an HTTP error or is no JSON object.
     """
+    if expiry is None:
+        expiry = _Expiry()
     try:
         target = urllib.parse.urlsplit(url.rstrip("/") + path)
         # The port is always passed: given none, ``http.client`` looks for one
         # after the host's last colon, which an IPv6 address has too.
         port = http.client.HTTP_PORT if target.port is None else target.port
-        connection = _Connection(target.hostname or "", port, timeout)
+        connection = _Connection(target.hostname or "", port, timeout, expiry)
     except _BRIDGE_ERRORS as error:  # a port that is no number, an unclosed IPv6 bracket
         raise KISSError(f"Exec bridge {url} unreachable: {error}") from error
-    expired = threading.Event()
-    watchdog = threading.Timer(timeout, _shut_down, (connection, expired))
+    watchdog = threading.Timer(timeout, expiry.shut_down)
     watchdog.daemon = True
     try:
         # On the task thread for some requests: a Stop raised as the start
@@ -288,14 +378,17 @@ def _request(url: str, path: str, body: dict[str, Any] | None, timeout: float) -
             body=None if body is None else json.dumps(body).encode(),
             headers={"Content-Type": "application/json", "Connection": "close"},
         )
-        if expired.is_set():  # the deadline passed during the connect
+        if expiry.expired.is_set():  # the deadline passed during the connect
             raise TimeoutError
         with connection.getresponse() as response:
+            if response.status != http.client.OK:  # an error's body is no reply, whatever it holds
+                raise ValueError(f"HTTP status {response.status}")
             reply = json.loads(response.read().decode("utf-8", errors="replace"))
-        if expired.is_set():  # a body read to its end as the deadline passed
+        if expiry.expired.is_set():  # a body read to its end as the deadline passed
             raise TimeoutError
     except _BRIDGE_ERRORS as error:
-        reason = "the reply did not complete within the deadline" if expired.is_set() else error
+        reason = ("the reply did not complete within the deadline" if expiry.expired.is_set()
+                  else error)
         raise KISSError(f"Exec bridge {url} unreachable: {reason}") from error
     finally:
         watchdog.cancel()
@@ -315,9 +408,13 @@ def _kill_quietly(url: str, token: str) -> None:
         pass
 
 
-def _kill_bounded(url: str, token: str) -> None:
+def _kill_bounded(url: str, token: str, expiry: _Expiry) -> None:
     """Post ``/kill`` for *token* from a helper thread; wait at most :data:`_KILL_WAIT_S` for it.
 
+    A request that had not decided to send the command (*expiry*) is
+    ended instead, before any wait, and never sends it: there is nothing
+    to kill, and the bridge server keeps the token of a kill whose
+    command never arrives for good.
     The bridge server sweeps the remote sandbox before it replies, and a
     stalled sandbox must not hold the task thread for the request's
     whole socket timeout: the kill goes on with the helper thread.
@@ -325,6 +422,8 @@ def _kill_bounded(url: str, token: str) -> None:
     timer too), and the error being handled is not replaced by that
     one: the bridge sweeps the command itself once its deadline passes.
     """
+    if tool_interrupt.call_without_injection(expiry.revoke):
+        return
     killer = threading.Thread(
         target=_kill_quietly, args=(url, token),
         name=f"exec-bridge-kill-{token[:8]}", daemon=True,
@@ -360,9 +459,16 @@ def bridge_exec(
     reported as timed out; the request thread's request ends at the same
     deadline (:func:`_request`'s timer), so it does not outlive the call, and
     its failure past the deadline is that timeout, whichever of the two
-    notices first.  A Stop set before the call posts nothing; one
-    landing as the reply completes wins over it, as it does for a
-    Docker exec.
+    notices first.  A wait given up earlier (a Stop, an exception) ends
+    the request then, after the kill: its thread, its socket and its
+    timer do not wait out the deadline for a reply nobody reads.  A
+    request not sent yet (its host's name being looked up, its connect
+    unanswered) is ended first instead and never is sent, so no kill is
+    posted for it (:meth:`_Expiry.revoke`).  A Stop set before the call posts
+    nothing; one landing as the reply completes wins over it, as it does
+    for a Docker exec.  A reply is the wire protocol's or an invalid
+    one: an ``exit_code`` that is an integer (no boolean) or ``null``,
+    and an ``output`` that is a string.
 
     Args:
         url: The bridge's base URL (``http://127.0.0.1:<port>``).
@@ -384,10 +490,11 @@ def bridge_exec(
     token = uuid.uuid4().hex
     body = {"command": command, "timeout": timeout, "token": token}
     outcome: list[dict[str, Any] | KISSError] = []
+    expiry = _Expiry()
 
     def fetch() -> None:
         try:
-            outcome.append(_request(url, "/exec", body, timeout + _REPLY_MARGIN_S))
+            outcome.append(_request(url, "/exec", body, timeout + _REPLY_MARGIN_S, expiry))
         except KISSError as error:
             outcome.append(error)
 
@@ -408,23 +515,24 @@ def bridge_exec(
             if not worker.is_alive():
                 break
             if _stop_requested(cancel):
-                _kill_bounded(url, token)
+                _kill_bounded(url, token, expiry)
                 return -1, STOPPED_MESSAGE
             if time.monotonic() >= deadline:
-                _kill_bounded(url, token)
+                _kill_bounded(url, token, expiry)
                 return None, ""
             worker.join(0.2)
         if _stop_requested(cancel):
-            _kill_bounded(url, token)
+            _kill_bounded(url, token, expiry)
             return -1, STOPPED_MESSAGE
         reply = outcome[0]
         if isinstance(reply, KISSError):
             if time.monotonic() >= deadline:
-                _kill_bounded(url, token)
+                _kill_bounded(url, token, expiry)
                 return None, ""
             raise reply
-        code = reply.get("exit_code")
-        if "output" not in reply or not (code is None or isinstance(code, int)):
+        # ("": an absent ``exit_code`` is no ``null``, the command's deadline passing)
+        code, output = reply.get("exit_code", ""), reply.get("output")
+        if not (code is None or type(code) is int) or not isinstance(output, str):
             raise KISSError(f"Exec bridge {url} returned an invalid reply: {reply!r}")
     except BaseException:
         # The wait was unwound from outside (an injected Stop, a
@@ -432,9 +540,16 @@ def bridge_exec(
         # have started the command: the request thread and the command
         # on the environment must not go on without anyone waiting for
         # them.
-        _kill_bounded(url, token)
+        _kill_bounded(url, token, expiry)
         raise
-    return code, str(reply["output"])
+    finally:
+        # Over or given up, the request ends here rather than at its own deadline;
+        # after the kill, so that a bridge answering that one delivers the reply first.
+        # One step for a Stop: raised where ``expired.set()`` has taken the event's
+        # lock, it left the lock held and the socket open, and the request's timer,
+        # which ends the request the same way, waited on that lock for good.
+        tool_interrupt.call_without_injection(expiry.shut_down)
+    return code, output
 
 
 def bridge_alive(url: str) -> bool:
@@ -473,7 +588,9 @@ class ExecBridge:
                 ``volumes``), accepted and ignored so the two are built alike.
         """
         self.url = docker_image[len(BRIDGE_PREFIX):]
-        self.stop_event: threading.Event | None = None
+        # The task's Stop, from the start: the agent binds the same event
+        # again once its tools are built, after ``__enter__``.
+        self.stop_event = get_thread_stop_event()
         self.stream_callback: Callable[[str], None] | None = None
         self.volumes: dict[str, str] = {}
         self.workdir: str | None = None
@@ -484,13 +601,28 @@ class ExecBridge:
         self.pending_append: PendingRewrite | None = None
 
     def __enter__(self) -> ExecBridge:
-        if not bridge_alive(self.url):
+        self._raise_if_stopped()
+        alive = bridge_alive(self.url)
+        self._raise_if_stopped()
+        if not alive:
             raise KISSError(f"Exec bridge {self.url} is not answering.")
         # Where the environment starts every command: the here-document
-        # guard resolves relative targets against it (unknown: refused).
-        cwd = bridge_exec(self.url, "pwd", 30)[1].strip()
-        self.workdir = cwd if cwd.startswith("/") else None
+        # guard resolves relative targets against it (unknown: refused,
+        # as after a ``pwd`` that failed).
+        exit_code, output = bridge_exec(self.url, "pwd", 30, self.stop_event)
+        self._raise_if_stopped()
+        cwd = output.strip()
+        self.workdir = cwd if exit_code == 0 and cwd.startswith("/") else None
         return self
+
+    def _raise_if_stopped(self) -> None:
+        """Keep the start from going on once the task was stopped.
+
+        Raises:
+            KeyboardInterrupt: The task's Stop, as the agent raises it.
+        """
+        if self.stop_event is not None and self.stop_event.is_set():
+            raise KeyboardInterrupt("Agent stop requested")
 
     def __exit__(self, *exc: object) -> None:
         return None

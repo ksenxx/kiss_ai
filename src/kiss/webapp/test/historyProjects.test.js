@@ -31,7 +31,6 @@
 
 const assert = require('assert');
 const {
-  makePage,
   send,
   click,
   byId,
@@ -46,246 +45,137 @@ const {makeRunner, key} = require('./ui_antipattern_harness');
 const {MACHINES} = require('./settings_helpers');
 const {
   groupedSession,
-  todayNoonSec,
-  freezeClock,
   pressFilterOption,
   tickedFilterOptions,
   selectFilter,
   rowByTitle,
   chatHeader,
+  layOutHistoryList,
 } = require('./history_helpers');
 const {currentDir, errorNotifications} = require('./workdir_helpers');
+const {
+  windows,
+  T,
+  PAGE,
+  project,
+  PAPER,
+  SITE,
+  CHAT_PROJECTS,
+  STREAM,
+  PAPER_ROWS,
+  plain,
+  openList,
+  streamRequests,
+  projectRequests,
+  generation,
+  pageRequest,
+  sendStream,
+  sendProjectPage,
+  rowsOf,
+  pageOf,
+  rowCount,
+  moreRows,
+  showTask,
+  panelOf,
+  press,
+  bodyShape,
+  shape,
+  transfer,
+  drag,
+  pressAndRelease,
+  startDrag,
+  dropTargets,
+  moves,
+  menuToggles,
+} = require('./historyProjects_helpers');
 
-const windows = [];
 const {test, report} = makeRunner({windows});
 
-// Noon today: every row of these tests ran today.  The pages' clock
-// stands at that instant (openList), so a run that crosses midnight
-// still lists the rows under Today.
-const T = todayNoonSec();
-// The rows of one project the list asks for at a time.
-const PAGE = 200;
+/**
+ * Put a finger on `target`, at (x, y) of the window: what a tap, a
+ * scroll or a long press begins with.  `second`: another finger is on
+ * the screen already.
+ */
+function fingerOn(win, target, x, y, second) {
+  target.dispatchEvent(
+    new win.PointerEvent('pointerdown', {
+      bubbles: true,
+      pointerId: second ? 3 : 2,
+      pointerType: 'touch',
+      isPrimary: !second,
+      clientX: x,
+      clientY: y,
+    }),
+  );
+}
 
-/** A project as the daemon's `projects` event lists it. */
-function project(id, name, extra) {
-  return Object.assign(
-    {
-      id,
-      name,
-      description: '',
-      settings: {},
-      isPinned: false,
-      createdAt: T - 9000,
-      updatedAt: T - 9000,
+/**
+ * Fire the touch event `type` of the finger put on `target`, which is
+ * at (x, y) now, over `under`: jsdom lays nothing out, so the test
+ * says what is there (null: nothing of the page).  A lifted finger
+ * (touchend) says pointerup first, as in a browser.  Returns the
+ * touch event.
+ */
+function touch(win, target, type, x, y, under) {
+  win.document.elementFromPoint = () => under;
+  if (type === 'touchend') {
+    win.dispatchEvent(new win.PointerEvent('pointerup', {pointerId: 2, pointerType: 'touch'}));
+  }
+  const ev = new win.TouchEvent(type, {
+    bubbles: true,
+    cancelable: true,
+    touches: type === 'touchend' ? [] : [{clientX: x, clientY: y}],
+  });
+  target.dispatchEvent(ev);
+  return ev;
+}
+
+/** The browser takes the press of the finger put on `target` from the page: it scrolls. */
+function takeFinger(win, target) {
+  target.dispatchEvent(new win.PointerEvent('pointercancel', {bubbles: true, pointerId: 2}));
+}
+
+/**
+ * The finger put down since `timers[from]` stays for the long press:
+ * the timer that waits for it fires now.  False when none waits.
+ */
+function holdFinger(win, timers, from) {
+  const waits = timers.slice(from).filter(t => t.ms === 500 && !t.cleared);
+  const held = waits.length;
+  assert.ok(held <= 1, 'one long press at most');
+  fireCapturedTimers(win, waits);
+  return held === 1;
+}
+
+/**
+ * jsdom lays nothing out, so the test says where the list is in the
+ * window (from `top` to `bottom` px down) and how far it scrolls
+ * (`most` px): `scrollTop` stays between 0 and that, as in a browser.
+ */
+function layOutList(win, top, bottom, most) {
+  const list = byId(win, 'history-list');
+  let scrolled = 0;
+  list.getBoundingClientRect = () => ({top, bottom});
+  Object.defineProperty(list, 'scrollTop', {
+    get: () => scrolled,
+    set: to => {
+      scrolled = Math.max(0, Math.min(most, to));
     },
-    extra,
-  );
-}
-
-const PAPER = project('p1', 'Paper');
-const SITE = project('p2', 'Site', {isPinned: true});
-// Chats c1 and c2 are in Paper, c3 is in Site, c4 is in no project.
-const CHAT_PROJECTS = {c1: 'p1', c2: 'p1', c3: 'p2'};
-const STREAM = [
-  groupedSession('c4', 14, T - 10),
-  groupedSession('c1', 11, T - 20),
-  groupedSession('c3', 13, T - 30),
-  groupedSession('c2', 12, T - 40),
-  groupedSession('c1', 10, T - 50),
-];
-// The page of Paper's rows: the tasks of c1 and c2.
-const PAPER_ROWS = [STREAM[1], STREAM[3], STREAM[4]];
-
-/** Plain copy of a value made in the page's realm. */
-function plain(value) {
-  return JSON.parse(JSON.stringify(value));
-}
-
-/**
- * A page with the Chats drawer open that knows `projects` and the
- * chats in them and lists `stream` (default STREAM).  `pageOpts` are
- * further options of the page (`beforeScripts`, `url`); its
- * `beforeScripts` runs after the page's clock is frozen at T.
- */
-function openList(projects, chatProjects, stream, pageOpts) {
-  const {beforeScripts, ...opts} = pageOpts || {};
-  const page = makePage(
-    Object.assign(
-      {
-        bodyClass: 'remote-chat',
-        extraScripts: ['projects.js'],
-        sourceUrl: {'main.js': 'projects-main.js', 'projects.js': 'projects-page.js'},
-        beforeScripts: w => {
-          freezeClock(w, T * 1000);
-          if (beforeScripts) beforeScripts(w);
-        },
-      },
-      opts,
-    ),
-  );
-  windows.push(page.win);
-  byId(page.win, 'sidebar').classList.add('open');
-  send(page.win, {type: 'configData', config: {work_dir: '/work/ws'}, apiKeys: {}});
-  send(page.win, {type: 'projects', projects, chatProjects});
-  sendStream(page.win, page.posted, stream || STREAM);
-  return page;
-}
-
-/** The page's requests for the list's own rows. */
-function streamRequests(posted) {
-  return ofType(posted, 'getHistory').filter(m => !m.project);
-}
-
-/** The page's requests for the rows of projects, from `posted[from]` on. */
-function projectRequests(posted, from) {
-  return plain(ofType(posted.slice(from || 0), 'getHistory').filter(m => m.project));
-}
-
-/**
- * The generation of the list's view: what its last request for its own
- * rows carries, and the daemon's answers to the view's requests echo.
- */
-function generation(posted) {
-  const req = streamRequests(posted).pop();
-  return req ? req.generation : 0;
-}
-
-/**
- * What the page sends for `limit` rows of project `id` from row
- * `offset` on, under the WORKDIR filter `workDir` and the sharing
- * filter `scope` (default: All).
- */
-function pageRequest(posted, id, workDir, offset, limit, scope) {
-  return {
-    type: 'getHistory',
-    project: id,
-    workDir,
-    scope: scope || '',
-    offset,
-    limit,
-    generation: generation(posted),
-  };
-}
-
-/** Answer the list's last request for its own rows with `sessions`. */
-function sendStream(win, posted, sessions, extra) {
-  send(
-    win,
-    Object.assign(
-      {type: 'history', offset: 0, generation: generation(posted), sessions},
-      extra,
-    ),
-  );
-}
-
-/**
- * The daemon's page of project `id`'s rows from row `offset` on, asked
- * to hold `limit` rows (default: one page), for the list's view.
- */
-function sendProjectPage(win, posted, id, sessions, offset, limit) {
-  send(win, {
-    type: 'history',
-    project: id,
-    offset: offset || 0,
-    limit: limit || PAGE,
-    generation: generation(posted),
-    sessions,
   });
-}
-
-/** `count` rows of chat `chat`, newest first: tasks `first`, `first` - 1, ... */
-function rowsOf(chat, first, count) {
-  const rows = [];
-  for (let i = 0; i < count; i++) {
-    rows.push(groupedSession(chat, first - i, T - 5000 + first - i));
-  }
-  return rows;
+  return list;
 }
 
 /**
- * A full page of rows, newest first: tasks `first`, `first` - 1, ...,
- * each the one task of a chat of its own (`<chat>-0`, `<chat>-1`, ...).
+ * The time of a frame passes under the finger that holds a chat, over
+ * `under` now: the list's next step is due.  False when none waits.
  */
-function pageOf(chat, first) {
-  const rows = [];
-  for (let i = 0; i < PAGE; i++) {
-    rows.push(groupedSession(chat + '-' + i, first - i, T - 5000 + first - i));
-  }
-  return rows;
-}
-
-/** How many task rows the panel of project `id` holds. */
-function rowCount(win, id) {
-  return panelOf(win, id).querySelectorAll('.sidebar-item').length;
-}
-
-/** "Show more chats" of project `id`'s panel, or null. */
-function moreRows(win, id) {
-  return panelOf(win, id).querySelector('.history-project-more-rows');
-}
-
-/** Have the chat on screen show task `taskId` of chat `chatId`. */
-function showTask(win, chatId, taskId) {
-  send(win, {
-    type: 'task_settings',
-    tabId: win._testApi.getActiveTabId(),
-    taskId: String(taskId),
-    settings: {model: 'm', chat_id: chatId, task_id: taskId, start_ts: 1},
-  });
-}
-
-/** The panel of project `id` in the list. */
-function panelOf(win, id) {
-  return win.document.querySelector(
-    '#history-list .history-project[data-project-id="' + id + '"]',
-  );
-}
-
-/** Press the button `.cls` of project `id`'s panel. */
-function press(win, id, cls) {
-  click(win, panelOf(win, id).querySelector('.' + cls));
-}
-
-/** A chat panel as `chat:<id>[<its visible rows' titles>]`. */
-function chatShape(group) {
-  const titles = Array.from(group.querySelectorAll('.sidebar-item'))
-    .filter(r => r.style.display !== 'none')
-    .map(r => r.querySelector('.sidebar-item-text').textContent);
-  return 'chat:' + group.dataset.chatId + '[' + titles.join(',') + ']';
-}
-
-/** What the body of a project's `panel` shows, in order. */
-function bodyShape(panel) {
-  const body = panel.querySelector(':scope > .history-project-body');
-  const chats = Array.from(body.querySelectorAll(':scope > .history-chat-group'))
-    .filter(g => g.style.display !== 'none')
-    .map(chatShape);
-  const parts = chats.length
-    ? chats
-    : [body.querySelector('.history-project-note').textContent];
-  if (body.querySelector('.history-project-more-rows')) parts.push('more');
-  return parts;
-}
-
-/**
- * The visible top-level children of the list: `sep:<label>`, a chat
- * panel (chatShape), `row:<title>` and a project's panel, which reads
- * `project:<id>` while folded and `project:<id>{<its body>}` unfolded.
- */
-function shape(win) {
-  return Array.from(byId(win, 'history-list').children)
-    .filter(el => el.style.display !== 'none')
-    .map(el => {
-      if (el.classList.contains('history-day-sep')) return 'sep:' + el.textContent;
-      if (el.classList.contains('history-chat-group')) return chatShape(el);
-      if (el.classList.contains('sidebar-item')) {
-        return 'row:' + el.querySelector('.sidebar-item-text').textContent;
-      }
-      const name = 'project:' + el.dataset.projectId;
-      return el.classList.contains('collapsed')
-        ? name
-        : name + '{' + bodyShape(el).join(' ') + '}';
-    });
+function frame(win, timers, under) {
+  win.document.elementFromPoint = () => under;
+  const waits = timers.filter(t => t.ms === 16 && !t.cleared && !t.fired);
+  const due = waits.length;
+  assert.ok(due <= 1, 'one step at most');
+  fireCapturedTimers(win, waits);
+  return due === 1;
 }
 
 test('a project is a foldable panel of the list: unfolding lists its chats, its menu opens its settings and its header starts a new chat in it', () => {
@@ -483,89 +373,6 @@ test('"Pin project" and "Unpin project" of a project\u2019s menu tell the daemon
   assert.deepStrictEqual(reads('p2'), ['Pin project', 'false', false, false]);
 });
 
-test('a shared project carries the mark of a shared row; one another user shared has no pin and no Share, and read-only its header shows its chats instead of starting one', () => {
-  const ALICE = 'alice@example.com';
-  const {win, posted} = openList(
-    [
-      project('p1', 'Paper', {access: 'owner', sharedBy: '', sharedWith: 1}),
-      project('p2', 'Archive', {access: 'read', sharedBy: ALICE, sharedWith: 0}),
-      project('p3', 'Lab', {access: 'full', sharedBy: ALICE, sharedWith: 0}),
-    ],
-    {},
-  );
-  /** How project `id`'s panel reads: its header, its mark and its menu. */
-  const reads = id => {
-    const header = panelOf(win, id).querySelector('.history-project-header');
-    const mark = header.querySelector(':scope > .sidebar-item-shared');
-    return [
-      header.getAttribute('aria-label'),
-      header.dataset.tooltip,
-      mark ? mark.getAttribute('aria-label') : null,
-      Array.from(
-        header.querySelector('.history-project-actions').children,
-        el => el.getAttribute('aria-label') || el.textContent,
-      ),
-    ];
-  };
-  const byAlice = mode => 'Shared by ' + ALICE + ', ' + mode;
-  assert.deepStrictEqual(reads('p1'), [
-    'New chat in project Paper',
-    'New chat in Paper',
-    'Shared with 1 user',
-    ['Pin project', 'Project settings', 'Share', 'Shared with 1 user'],
-  ]);
-  assert.deepStrictEqual(reads('p2'), [
-    'Chats of project Archive',
-    byAlice('read-only'),
-    byAlice('read-only'),
-    ['Project settings', byAlice('read-only')],
-  ]);
-  assert.deepStrictEqual(reads('p3'), [
-    'New chat in project Lab',
-    'New chat in Lab',
-    byAlice('full access'),
-    ['Project settings', byAlice('full access')],
-  ]);
-  // The mark stands between the title and the fold button.
-  assert.deepStrictEqual(
-    Array.from(
-      panelOf(win, 'p1').querySelector('.history-project-header').children,
-      c => c.className.split(' ').pop(),
-    ).slice(1, 4),
-    ['history-project-title', 'sidebar-item-shared', 'history-project-collapse'],
-  );
-
-  // Share of the user's own project asks who the project is shared
-  // with: a project is this daemon's, so no machine is named.
-  let from = posted.length;
-  press(win, 'p1', 'sidebar-item-share');
-  const asked = plain(posted.slice(from));
-  assert.deepStrictEqual(asked, [
-    {type: 'getShares', kind: 'project', id: 'p1', token: asked[0].token},
-  ]);
-
-  // A project shared read-only takes no new chat: a click on its header
-  // unfolds it, and another folds it again.
-  const tabs = () => win._testApi.openTabs().length;
-  const before = tabs();
-  from = posted.length;
-  const archive = panelOf(win, 'p2').querySelector('.history-project-header');
-  const fold = archive.querySelector('.history-project-collapse');
-  click(win, archive);
-  assert.strictEqual(fold.getAttribute('aria-expanded'), 'true');
-  assert.deepStrictEqual(projectRequests(posted, from), [
-    pageRequest(posted, 'p2', '', 0, PAGE),
-  ]);
-  click(win, archive);
-  assert.strictEqual(fold.getAttribute('aria-expanded'), 'false');
-  assert.strictEqual(tabs(), before, 'no chat was started');
-  assert.strictEqual(byId(win, 'chat-project').value, '');
-  assert.ok(byId(win, 'sidebar').classList.contains('open'), 'the list stays');
-  // One shared in full takes a new chat, like the user's own.
-  click(win, panelOf(win, 'p3').querySelector('.history-project-header'));
-  assert.strictEqual(byId(win, 'chat-project').value, 'p3');
-});
-
 test('a pinned chat of a project and a pinned task are listed under Pinned on their own, and go back when unpinned', () => {
   // Chat c1 of Paper is pinned, and its task 10 too; so is task 12 of
   // Paper's chat c2, which is not.  Chat c5 is in no project: its two
@@ -686,130 +493,6 @@ test('a pinned chat of a project and a pinned task are listed under Pinned on th
   assert.strictEqual(body.lastElementChild, moreRows(long.win, 'p1'));
 });
 
-test('a panel whose page was a full one ends with "Show more chats"; a refresh asks for every row it holds', () => {
-  const first = pageOf('a', 1000);
-  const second = pageOf('b', 800);
-  const inPaper = {c1: 'p1', c2: 'p1'};
-  for (const row of first.concat(second)) inPaper[row.id] = 'p1';
-  const {win, posted} = openList([PAPER], inPaper, []);
-  // A project is listed while there is no task at all.
-  assert.deepStrictEqual(shape(win), ['sep:Projects', 'project:p1']);
-  // Group by: Chat has nothing to list then; Project brings the panel back.
-  pressFilterOption(win, 'group', 'Chat');
-  assert.strictEqual(
-    byId(win, 'history-list').textContent.trim(),
-    'No conversations yet',
-  );
-  pressFilterOption(win, 'group', 'Project');
-  assert.deepStrictEqual(shape(win), ['sep:Projects', 'project:p1']);
-  press(win, 'p1', 'history-project-collapse');
-  sendProjectPage(win, posted, 'p1', first);
-  const body = panelOf(win, 'p1').querySelector('.history-project-body');
-  assert.strictEqual(moreRows(win, 'p1').textContent, 'Show more chats');
-  assert.strictEqual(body.lastElementChild, moreRows(win, 'p1'), 'after the chats');
-  assert.strictEqual(rowCount(win, 'p1'), PAGE);
-
-  // It asks for the page after the rows held.  A full page keeps the
-  // button, and the keyboard on it.
-  let from = posted.length;
-  moreRows(win, 'p1').focus();
-  click(win, moreRows(win, 'p1'));
-  assert.deepStrictEqual(projectRequests(posted, from), [
-    pageRequest(posted, 'p1', '', PAGE, PAGE),
-  ]);
-  sendProjectPage(win, posted, 'p1', second, PAGE);
-  assert.strictEqual(rowCount(win, 'p1'), 2 * PAGE);
-  assert.strictEqual(win.document.activeElement, moreRows(win, 'p1'));
-  assert.strictEqual(
-    panelOf(win, 'p1').querySelector('.history-project-body').lastElementChild,
-    moreRows(win, 'p1'),
-    'still after the chats',
-  );
-  // A page that does not continue the rows held (it was asked for
-  // twice, or before they were replaced) is dropped.
-  sendProjectPage(win, posted, 'p1', second, PAGE);
-  sendProjectPage(win, posted, 'p1', second, 3 * PAGE);
-  assert.strictEqual(rowCount(win, 'p1'), 2 * PAGE);
-
-  // A refresh asks for every row held, in one page: the same rows
-  // leave the list as it is, with what "Show more chats" added.
-  from = posted.length;
-  send(win, {type: 'tasks_updated'});
-  assert.deepStrictEqual(projectRequests(posted, from), [
-    pageRequest(posted, 'p1', '', 0, 2 * PAGE),
-  ]);
-  const chat = win.document.querySelector('.history-chat-group[data-chat-id="b-0"]');
-  assert.ok(chat);
-  sendProjectPage(win, posted, 'p1', first.concat(second), 0, 2 * PAGE);
-  assert.strictEqual(
-    win.document.querySelector('.history-chat-group[data-chat-id="b-0"]'),
-    chat,
-  );
-  assert.ok(moreRows(win, 'p1'));
-
-  // A page with fewer rows than were asked for is the last: the button
-  // goes, and the keyboard focus it held with it.
-  moreRows(win, 'p1').focus();
-  click(win, moreRows(win, 'p1'));
-  sendProjectPage(win, posted, 'p1', rowsOf('c2', 600, 1), 2 * PAGE);
-  assert.strictEqual(rowCount(win, 'p1'), 2 * PAGE + 1);
-  assert.strictEqual(moreRows(win, 'p1'), null);
-  assert.ok(!byId(win, 'history-list').contains(win.document.activeElement));
-
-  // A refresh that brings other rows replaces the rows held.
-  send(win, {type: 'tasks_updated'});
-  sendProjectPage(win, posted, 'p1', rowsOf('c1', 1000, 2), 0, 2 * PAGE + 1);
-  assert.deepStrictEqual(shape(win), [
-    'sep:Projects',
-    'project:p1{chat:c1[task 1000,task 999]}',
-  ]);
-
-  // The WORKDIR filter narrows a project's rows as it does the list's.
-  sendStream(win, posted, [], {workDirs: ['/work/ws', '/work/other']});
-  from = posted.length;
-  const unfiltered = generation(posted);
-  selectFilter(win, 'hf-workdir', '/work/other');
-  assert.deepStrictEqual(projectRequests(posted, from), [
-    pageRequest(posted, 'p1', '/work/other', 0, PAGE),
-  ]);
-  sendProjectPage(win, posted, 'p1', []);
-  assert.deepStrictEqual(shape(win), ['sep:Projects', 'project:p1{No matching chats}']);
-  // The answer to a request of the view before the filter, coming
-  // late, is not this view's: the panel keeps this view's rows.
-  send(win, {
-    type: 'history',
-    project: 'p1',
-    offset: 0,
-    limit: PAGE,
-    generation: unfiltered,
-    sessions: rowsOf('c1', 1000, 2),
-  });
-  assert.strictEqual(rowCount(win, 'p1'), 0);
-
-  // So does the sharing filter (the `scope` of the request): a project
-  // with no chat that others shared says so too.
-  selectFilter(win, 'hf-workdir', '');
-  sendProjectPage(win, posted, 'p1', rowsOf('c1', 1000, 2));
-  assert.strictEqual(rowCount(win, 'p1'), 2);
-  from = posted.length;
-  pressFilterOption(win, 'sharing', 'Shared by others');
-  assert.deepStrictEqual(projectRequests(posted, from), [
-    pageRequest(posted, 'p1', '', 0, PAGE, 'shared'),
-  ]);
-  sendProjectPage(win, posted, 'p1', []);
-  assert.deepStrictEqual(shape(win), ['sep:Projects', 'project:p1{No matching chats}']);
-  pressFilterOption(win, 'sharing', 'All');
-  sendProjectPage(win, posted, 'p1', []);
-  assert.deepStrictEqual(shape(win), ['sep:Projects', 'project:p1{No chats yet}']);
-
-  // The last project gone, with no task at all: nothing to list.
-  send(win, {type: 'projects', projects: [], chatProjects: {}});
-  assert.strictEqual(
-    byId(win, 'history-list').textContent.trim(),
-    'No conversations yet',
-  );
-});
-
 test('an older chat that joins a project whose rows are all listed is listed in its panel', () => {
   // A project of one full page of rows, and of one row more: both
   // panels list every row, so neither ends with "Show more chats".
@@ -908,6 +591,54 @@ test('the projects changing while the first page of the list is on its way leave
       'BUG: the page that landed under the press is gone',
     );
   }
+});
+
+test('the list built again while a page is on its way asks for no page of its own, and a page answered twice ends no wait but its own', () => {
+  const {win, posted} = openList([PAPER], {c1: 'p1'}, []);
+  const list = byId(win, 'history-list');
+  // Laid out, and short of rows: the list asks for more by itself.
+  layOutHistoryList(win, 400);
+  const offsets = from => streamRequests(posted.slice(from)).map(m => m.offset);
+  const renameProject = name =>
+    send(win, {type: 'projects', projects: [project('p1', name)], chatProjects: {c1: 'p1'}});
+  const loaders = () => list.querySelectorAll('#history-loader').length;
+
+  // The first page of a refresh is on its way when the projects change.
+  let from = posted.length;
+  send(win, {type: 'tasks_updated'});
+  renameProject('Paper 2');
+  renameProject('Paper 3');
+  assert.deepStrictEqual(offsets(from), [0], 'BUG: the page on its way was asked for again');
+  sendStream(win, posted, []);
+
+  // A first page that leaves the list short: the next page is on its
+  // way, announced, when the projects change again.
+  from = posted.length;
+  sendStream(win, posted, rowsOf('c4', 100, 1), {limit: 1});
+  assert.deepStrictEqual([offsets(from), loaders()], [[1], 1]);
+  renameProject('Paper 4');
+  renameProject('Paper 5');
+  assert.deepStrictEqual(
+    [offsets(from), loaders()],
+    [[1], 1],
+    'BUG: the rows on their way were asked for again, or are no longer announced',
+  );
+  assert.strictEqual(panelOf(win, 'p1').querySelector('.history-project-title').textContent, 'Paper 5');
+
+  // That page lands; the one after it is on its way when the daemon
+  // answers the landed one a second time: the wait is not over.
+  sendStream(win, posted, rowsOf('c4', 99, 1), {offset: 1, limit: 1});
+  assert.deepStrictEqual(offsets(from), [1, 2]);
+  sendStream(win, posted, rowsOf('c4', 99, 1), {offset: 1, limit: 1});
+  list.dispatchEvent(new win.Event('scroll'));
+  assert.deepStrictEqual(
+    [offsets(from), loaders(), list.querySelectorAll('.sidebar-item').length],
+    [[1, 2], 1, 2],
+    'BUG: a page answered twice ended the wait for the next one',
+  );
+  // The page awaited ends the stream: nothing more is asked for.
+  sendStream(win, posted, [], {offset: 2, limit: 1});
+  assert.deepStrictEqual([offsets(from), loaders()], [[1, 2], 0]);
 });
 
 test('Group by offers Project, Chat and None; a search and the list of another machine show no panel', () => {
@@ -1236,6 +967,44 @@ test("a project's rows read what the daemon last said once the star of a click i
   assert.strictEqual(rebuilt(), 'false', 'BUG: the star the daemon agreed to drop was built again');
 });
 
+test('a star set and cleared again before the pages asked for come is not agreed to by what they read: the last click shows until its bound, whose refetch reads the daemon', () => {
+  const timers = [];
+  let now = T * 1000;
+  const row = favorite => [groupedSession('c1', 11, T - 20, {is_favorite: favorite})];
+  const {win, posted} = openList([PAPER], {c1: 'p1'}, row(false), {
+    beforeScripts: w => captureTimers(w, timers),
+  });
+  win.Date.now = () => now;
+  const shown = () => [
+    panelOf(win, 'p1').querySelector('[data-flag="is_favorite"]').getAttribute('aria-pressed'),
+    win._testApi.pendingHistoryFlagCount(),
+  ];
+  const click = () => panelOf(win, 'p1').querySelector('[data-flag="is_favorite"]').click();
+  press(win, 'p1', 'history-project-collapse');
+  sendProjectPage(win, posted, 'p1', row(false));
+  // The list's page and the project's are asked for, and the star is
+  // set and cleared again before either comes.
+  send(win, {type: 'tasks_updated'});
+  click();
+  click();
+  assert.deepStrictEqual(shown(), ['false', 1]);
+  // The list's page was read before the clicks, the project's between
+  // the two writes: neither is the daemon's answer to the last click.
+  sendStream(win, posted, row(false));
+  assert.deepStrictEqual(shown(), ['false', 1], 'BUG: a page read before the clicks agreed to them');
+  sendProjectPage(win, posted, 'p1', row(true));
+  assert.deepStrictEqual(shown(), ['false', 1], 'BUG: a page read between the writes took the last click back');
+  // The bound passes: the list is asked for again, and reads the
+  // daemon's value, whatever became of the writes.
+  const from = posted.length;
+  now += 10100;
+  timers.find(t => t.ms === 10100 && !t.cleared && !t.fired).cb();
+  assert.strictEqual(streamRequests(posted.slice(from)).length, 1, 'the bound asks for the list');
+  sendStream(win, posted, row(true));
+  sendProjectPage(win, posted, 'p1', row(true));
+  assert.deepStrictEqual(shown(), ['true', 0], 'the daemon is read once the click is over');
+});
+
 test("a flag the daemon agreed to is on the chat's other copy too, which Group by shows next", () => {
   // The list's own page and the page of an unfolded project each hold
   // the rows of a chat in the project, and a click marks the copy on
@@ -1277,8 +1046,753 @@ test("a flag the daemon agreed to is on the chat's other copy too, which Group b
   );
 });
 
-// The last test is asynchronous (a parked page lands a timer turn
-// after the release): the totals wait for it.
+test('a chat dragged by its header onto a project moves into it: the panel under the pointer shows the drop, and the daemon is told', () => {
+  const {win, posted} = openList([PAPER, SITE], CHAT_PROJECTS);
+  const list = byId(win, 'history-list');
+  const bar = win.document.querySelector('.history-drop-bar');
+  assert.strictEqual(bar.previousElementSibling, list, 'the bar is under the list');
+  assert.ok(bar.hidden);
+
+  // The drag carries the chat's title.  c4 is in no project: there is
+  // none to take it out of, so no bar.
+  const carried = startDrag(win, 'c4');
+  assert.strictEqual(carried.effectAllowed, 'move');
+  assert.deepStrictEqual(carried.data, {'text/plain': 'task 14'});
+  assert.ok(bar.hidden);
+
+  // Over a project a drop is allowed, and the panel says so: the one
+  // under the pointer, alone -- from the moment the drag comes over
+  // it (dragenter, all a browser says when the element under the
+  // pointer changes) and while it stays there (dragover).
+  for (const [id, type] of [['p1', 'dragenter'], ['p2', 'dragover']]) {
+    carried.dropEffect = 'none';
+    const header = panelOf(win, id).querySelector('.history-project-header');
+    assert.ok(drag(win, header, type, carried).defaultPrevented, id);
+    assert.strictEqual(carried.dropEffect, 'move');
+    assert.deepStrictEqual(dropTargets(win), [panelOf(win, id)]);
+  }
+  // Where a drop would move nothing, none is allowed and nothing says
+  // otherwise: the rest of the list (the chat is in no project as it
+  // is) and the page outside the list, where the composer, which
+  // takes dropped files, takes no chat.
+  for (const el of [chatHeader(win, 'c4'), list, byId(win, 'task-input')]) {
+    assert.ok(!drag(win, el, 'dragover', carried).defaultPrevented);
+    assert.deepStrictEqual(dropTargets(win), []);
+  }
+  assert.ok(!byId(win, 'input-container').classList.contains('drag-over'));
+
+  // Dropped on Paper, which is folded: the daemon is told and the chat
+  // is in the project at once, under no day any more.
+  drag(win, panelOf(win, 'p1'), 'dragover', carried);
+  let from = posted.length;
+  assert.ok(drag(win, panelOf(win, 'p1'), 'drop', carried).defaultPrevented);
+  assert.deepStrictEqual(moves(posted, from), [['c4', 'p1']]);
+  assert.deepStrictEqual(dropTargets(win), []);
+  assert.deepStrictEqual(shape(win), [
+    'sep:Pinned',
+    'project:p2',
+    'sep:Projects',
+    'project:p1',
+  ]);
+  // The daemon's word that the chat moved, which every page gets,
+  // changes nothing on the page that moved it.
+  from = posted.length;
+  send(win, {type: 'chatProject', chatId: 'c4', projectId: 'p1'});
+  assert.strictEqual(posted.length, from);
+  // Unfolded, the project lists the chat with its others.
+  press(win, 'p1', 'history-project-collapse');
+  sendProjectPage(win, posted, 'p1', [STREAM[0]].concat(PAPER_ROWS));
+  assert.strictEqual(
+    shape(win)[3],
+    'project:p1{chat:c4[task 14] chat:c1[task 11,task 10] chat:c2[task 12]}',
+  );
+
+  // Dropped on Site, unfolded a moment ago: its first page is still on
+  // its way, and the panel lists the chat alone until then.  That page
+  // was asked for before the move and does not have the chat: it is
+  // not taken.  The one asked for after the move, which follows the
+  // daemon's answer to the move, is.
+  press(win, 'p2', 'history-project-collapse');
+  drag(win, panelOf(win, 'p2'), 'drop', startDrag(win, 'c4'));
+  assert.strictEqual(shape(win)[1], 'project:p2{chat:c4[task 14]}');
+  sendProjectPage(win, posted, 'p2', [STREAM[2]]);
+  assert.strictEqual(shape(win)[1], 'project:p2{chat:c4[task 14]}');
+  send(win, {type: 'chatProject', chatId: 'c4', projectId: 'p2'});
+  sendProjectPage(win, posted, 'p2', [STREAM[0], STREAM[2]]);
+  assert.strictEqual(shape(win)[1], 'project:p2{chat:c4[task 14] chat:c3[task 13]}');
+
+  // Moved to Paper and at once back to Site: the daemon's answer to
+  // the first move does not undo the second, which the page shows
+  // through both answers.
+  drag(win, panelOf(win, 'p1'), 'drop', startDrag(win, 'c4'));
+  drag(win, panelOf(win, 'p2'), 'drop', startDrag(win, 'c4'));
+  for (const id of ['p1', 'p2']) {
+    send(win, {type: 'chatProject', chatId: 'c4', projectId: id});
+    assert.strictEqual(shape(win)[1], 'project:p2{chat:c4[task 14] chat:c3[task 13]}', id);
+  }
+});
+
+test('a chat is dragged out of its project onto the bar under the list or the rest of the list, and from one project to another: an unfolded panel lists it at once', () => {
+  // A row of c4 that another machine's history brought, and a task of
+  // c2 older than the rows the list holds: Paper's page alone has it.
+  const remote = groupedSession('c4', 94, T - 5, {machine: 'gpu-box'});
+  const older = groupedSession('c2', 9, T - 5000);
+  const {win, posted} = openList([PAPER, SITE], CHAT_PROJECTS, [remote].concat(STREAM));
+  const bar = win.document.querySelector('.history-drop-bar');
+  press(win, 'p1', 'history-project-collapse');
+  sendProjectPage(win, posted, 'p1', PAPER_ROWS.concat(older));
+  press(win, 'p2', 'history-project-collapse');
+  sendProjectPage(win, posted, 'p2', [STREAM[2]]);
+  assert.deepStrictEqual(shape(win), [
+    'sep:Pinned',
+    'project:p2{chat:c3[task 13]}',
+    'sep:Projects',
+    'project:p1{chat:c1[task 11,task 10] chat:c2[task 12,task 9]}',
+    'sep:Today',
+    'chat:c4[task 94,task 14]',
+  ]);
+
+  // c2 is in Paper: while it is dragged, the bar that takes a chat out
+  // of its project shows.  Its own project takes no drop; the bar does,
+  // and so does the rest of the list, where the bar says so.
+  let carried = startDrag(win, 'c2');
+  assert.ok(!bar.hidden);
+  assert.ok(!drag(win, panelOf(win, 'p1'), 'dragover', carried).defaultPrevented);
+  assert.deepStrictEqual(dropTargets(win), []);
+  for (const el of [bar, chatHeader(win, 'c4')]) {
+    assert.ok(drag(win, el, 'dragover', carried).defaultPrevented);
+    assert.deepStrictEqual(dropTargets(win), [bar]);
+  }
+  // Dropped on Site, which is unfolded: the panel lists the chat at
+  // once, in its place among the project's, with every row the list
+  // holds of it.  The daemon is told before it is asked for the rows
+  // of the unfolded projects, which it answers in that order.
+  let from = posted.length;
+  drag(win, panelOf(win, 'p2').querySelector('.history-project-body'), 'drop', carried);
+  assert.ok(bar.hidden);
+  assert.deepStrictEqual(shape(win).slice(0, 4), [
+    'sep:Pinned',
+    'project:p2{chat:c3[task 13] chat:c2[task 12,task 9]}',
+    'sep:Projects',
+    'project:p1{chat:c1[task 11,task 10]}',
+  ]);
+  const sent = posted.slice(from).filter(m => m.type === 'setChatProject' || m.project);
+  assert.deepStrictEqual(
+    sent.map(m => m.type + ':' + (m.project || m.projectId)),
+    ['setChatProject:p2', 'getHistory:p1', 'getHistory:p2'],
+  );
+  // A page of Site asked for before the move comes first: it does not
+  // have the chat, which stays where the list shows it.  After the
+  // daemon's answer to the move, its pages are what the panels list.
+  sendProjectPage(win, posted, 'p2', [STREAM[2]]);
+  assert.strictEqual(shape(win)[1], 'project:p2{chat:c3[task 13] chat:c2[task 12,task 9]}');
+  send(win, {type: 'chatProject', chatId: 'c2', projectId: 'p2'});
+  sendProjectPage(win, posted, 'p1', [STREAM[1], STREAM[4]]);
+  sendProjectPage(win, posted, 'p2', [STREAM[2], STREAM[3], older]);
+  assert.strictEqual(shape(win)[1], 'project:p2{chat:c3[task 13] chat:c2[task 12,task 9]}');
+
+  // c4, of no project, dropped on Site: the newest of its chats.  The
+  // row another machine brought stays the list's own, with its chat.
+  carried = startDrag(win, 'c4');
+  assert.ok(bar.hidden, 'c4 has no project to leave');
+  drag(win, panelOf(win, 'p2'), 'drop', carried);
+  assert.deepStrictEqual(shape(win), [
+    'sep:Pinned',
+    'project:p2{chat:c4[task 94,task 14] chat:c3[task 13] chat:c2[task 12,task 9]}',
+    'sep:Projects',
+    'project:p1{chat:c1[task 11,task 10]}',
+  ]);
+
+  // Out of the project: c3 on the bar, c2 on the rest of the list.
+  carried = startDrag(win, 'c3');
+  from = posted.length;
+  assert.ok(drag(win, bar, 'drop', carried).defaultPrevented);
+  assert.deepStrictEqual(moves(posted, from), [['c3', '']]);
+  assert.ok(bar.hidden);
+  assert.deepStrictEqual(shape(win).slice(-2), ['sep:Today', 'chat:c3[task 13]']);
+  carried = startDrag(win, 'c2');
+  from = posted.length;
+  drag(win, chatHeader(win, 'c3'), 'drop', carried);
+  assert.deepStrictEqual(moves(posted, from), [['c2', '']]);
+  assert.deepStrictEqual(shape(win), [
+    'sep:Pinned',
+    'project:p2{chat:c4[task 94,task 14]}',
+    'sep:Projects',
+    'project:p1{chat:c1[task 11,task 10]}',
+    'sep:Today',
+    'chat:c3[task 13]',
+    'chat:c2[task 12]',
+  ]);
+});
+
+test('only a chat that this machine holds is dragged, by its header but not by a control of it, while the list shows the projects', () => {
+  const stream = [
+    groupedSession('c9', 19, T - 5, {machine: 'gpu-box'}),
+    groupedSession('', 17, T - 7),
+  ].concat(STREAM);
+  const {win, posted} = openList([PAPER], {c1: 'p1', c2: 'p1'}, stream);
+  const bar = win.document.querySelector('.history-drop-bar');
+  press(win, 'p1', 'history-project-collapse');
+  sendProjectPage(win, posted, 'p1', PAPER_ROWS);
+  /** Whether a press on `el` of chat `chatId`'s header lets the header be dragged. */
+  const dragsFrom = (chatId, el) => {
+    pressAndRelease(win, el);
+    return chatHeader(win, chatId).draggable;
+  };
+  const title = chatId => chatHeader(win, chatId).querySelector('.history-chat-title');
+
+  // A press on the title or anywhere else on the header drags it; one
+  // on a control of the header is that control's: the fold button,
+  // the "…" button, the menu and the rename box.
+  const header = chatHeader(win, 'c4');
+  assert.ok(dragsFrom('c4', title('c4')));
+  assert.ok(dragsFrom('c4', header));
+  for (const ctrl of ['.history-chat-collapse', '.sidebar-item-more', '.sidebar-item-actions']) {
+    assert.ok(!dragsFrom('c4', header.querySelector(ctrl)), ctrl);
+  }
+  click(win, header.querySelector('.history-chat-rename'));
+  const box = header.querySelector('.history-chat-title-input');
+  assert.ok(!dragsFrom('c4', box), 'the rename box keeps its text selection');
+  key(win, box, 'Escape');
+  // Not a chat only another machine holds, nor a task of no chat.
+  assert.ok(!dragsFrom('c9', title('c9')), "another machine's");
+  assert.ok(!dragsFrom('', title('')), 'no chat');
+
+  // What is dragged from a header that cannot be (its selected text),
+  // from elsewhere on the page or into the page (a file) is no chat:
+  // the list takes no drop of it.
+  let carried = transfer();
+  for (const el of [chatHeader(win, 'c9'), byId(win, 'task-input')]) {
+    drag(win, el, 'dragstart', carried);
+  }
+  assert.deepStrictEqual(carried.data, {});
+  const from = posted.length;
+  for (const type of ['dragover', 'drop']) {
+    assert.ok(!drag(win, panelOf(win, 'p1'), type, carried).defaultPrevented, type);
+  }
+  assert.deepStrictEqual(dropTargets(win), []);
+
+  // The project a chat is in takes no drop of it: one made there
+  // moves nothing and ends the drag.
+  carried = startDrag(win, 'c1');
+  for (const type of ['dragover', 'drop']) {
+    assert.ok(!drag(win, panelOf(win, 'p1'), type, carried).defaultPrevented, type);
+    assert.deepStrictEqual(dropTargets(win), []);
+  }
+  assert.ok(bar.hidden, 'the drag is over');
+  assert.ok(!drag(win, bar, 'dragover', carried).defaultPrevented, 'over');
+  assert.deepStrictEqual(moves(posted, from), []);
+
+  // Firefox names the text under the pointer, not its element; over
+  // the page itself nothing is dropped.
+  carried = startDrag(win, 'c1');
+  assert.ok(!bar.hidden);
+  const text = win.document
+    .createTreeWalker(win.document.querySelector('.history-drop-bar'), 4)
+    .nextNode();
+  assert.strictEqual(text.nodeType, 3);
+  assert.ok(drag(win, text, 'dragover', carried).defaultPrevented);
+  assert.deepStrictEqual(dropTargets(win), [bar]);
+  assert.ok(!drag(win, win.document, 'dragover', carried).defaultPrevented);
+  assert.deepStrictEqual(dropTargets(win), []);
+  // A drag that ends without a drop (Escape, a drop outside the
+  // window) leaves the chat where it is.
+  drag(win, chatHeader(win, 'c1'), 'dragend', carried);
+  assert.ok(bar.hidden);
+  // The end of a drag may go untold (its header left the page): the
+  // next press, wherever it lands, is proof that it is over.
+  carried = startDrag(win, 'c1');
+  drag(win, bar, 'dragover', carried);
+  win.document.dispatchEvent(new win.PointerEvent('pointerdown', {pointerId: 1}));
+  assert.ok(bar.hidden);
+  assert.deepStrictEqual(dropTargets(win), []);
+  assert.deepStrictEqual(moves(posted, from), []);
+
+  // Grouped by chat the list shows no project to drop a chat on:
+  // nothing is dragged.
+  pressFilterOption(win, 'group', 'Chat');
+  assert.ok(!dragsFrom('c4', title('c4')));
+  pressFilterOption(win, 'group', 'Project');
+  assert.ok(dragsFrom('c4', title('c4')));
+});
+
+test('a finger held on a chat\u2019s header lifts the chat: its title follows the finger, what is under the finger shows the drop, and lifting the finger there moves the chat', () => {
+  const timers = [];
+  const {win, posted} = openList([PAPER, SITE], CHAT_PROJECTS, STREAM, {
+    beforeScripts: w => captureTimers(w, timers),
+  });
+  const doc = win.document;
+  const bar = doc.querySelector('.history-drop-bar');
+  const ghost = () => doc.querySelector('.history-drag-ghost');
+  const title = chatId => chatHeader(win, chatId).querySelector('.history-chat-title');
+  const paper = panelOf(win, 'p1').querySelector('.history-project-header');
+
+  // A browser's own drag is not for a finger: under one the header is
+  // not draggable, and a long press on it lifts the chat.  Its title
+  // shows where the finger is.
+  let armed = timers.length;
+  fingerOn(win, title('c4'), 30, 60);
+  assert.strictEqual(chatHeader(win, 'c4').draggable, false);
+  assert.strictEqual(ghost(), null, 'not before the long press');
+  assert.ok(holdFinger(win, timers, armed));
+  assert.strictEqual(ghost().textContent, 'task 14');
+  assert.strictEqual(ghost().parentElement, doc.body);
+  assert.deepStrictEqual([ghost().style.left, ghost().style.top], ['30px', '60px']);
+  assert.ok(bar.hidden, 'c4 is in no project');
+  // The finger moves: the list does not scroll, the title follows and
+  // the project under the finger shows the drop.
+  let ev = touch(win, title('c4'), 'touchmove', 40, 300, paper);
+  assert.ok(ev.defaultPrevented);
+  assert.deepStrictEqual([ghost().style.left, ghost().style.top], ['40px', '300px']);
+  assert.deepStrictEqual(dropTargets(win), [panelOf(win, 'p1')]);
+  // Lifted there, the finger drops the chat into the project.  Its
+  // release is no tap, which would open the chat.
+  let from = posted.length;
+  ev = touch(win, title('c4'), 'touchend', 40, 300, paper);
+  assert.ok(ev.defaultPrevented, 'no click follows');
+  assert.deepStrictEqual(moves(posted, from), [['c4', 'p1']]);
+  assert.strictEqual(ghost(), null);
+  assert.deepStrictEqual(dropTargets(win), []);
+  assert.deepStrictEqual(shape(win), ['sep:Pinned', 'project:p2', 'sep:Projects', 'project:p1']);
+
+  // A chat that is in a project: the bar that takes it out shows once
+  // the chat is lifted.  Over nothing of the page no drop shows, and
+  // the finger lifted there moves nothing, and is no tap either.
+  send(win, {type: 'chatProject', chatId: 'c4', projectId: 'p1'});
+  press(win, 'p1', 'history-project-collapse');
+  sendProjectPage(win, posted, 'p1', [STREAM[0]].concat(PAPER_ROWS));
+  from = posted.length;
+  armed = timers.length;
+  fingerOn(win, title('c2'), 30, 120);
+  assert.ok(bar.hidden);
+  holdFinger(win, timers, armed);
+  assert.ok(!bar.hidden);
+  assert.ok(touch(win, title('c2'), 'touchmove', 30, 900, null).defaultPrevented);
+  assert.deepStrictEqual(dropTargets(win), []);
+  assert.ok(touch(win, title('c2'), 'touchend', 30, 900, null).defaultPrevented);
+  assert.ok(bar.hidden);
+  assert.strictEqual(ghost(), null);
+  // Over the bar, the bar shows the drop and takes the chat out.
+  armed = timers.length;
+  fingerOn(win, title('c2'), 30, 120);
+  holdFinger(win, timers, armed);
+  touch(win, title('c2'), 'touchmove', 30, 700, bar);
+  assert.deepStrictEqual(dropTargets(win), [bar]);
+  touch(win, title('c2'), 'touchend', 30, 700, bar);
+  assert.deepStrictEqual(moves(posted, from), [['c2', '']]);
+  assert.ok(bar.hidden);
+
+  // A tap, as any press shorter than the long one, lifts nothing: its
+  // release is the tap's own, and the long press is awaited no more.
+  from = posted.length;
+  armed = timers.length;
+  fingerOn(win, title('c1'), 30, 90);
+  assert.ok(!touch(win, title('c1'), 'touchend', 30, 90, title('c1')).defaultPrevented);
+  assert.ok(!holdFinger(win, timers, armed));
+  // A finger that moves before the long press is over scrolls the
+  // list: nothing refuses the scroll, the browser takes the press from
+  // the page, and no chat is lifted however long the finger stays.
+  armed = timers.length;
+  fingerOn(win, title('c1'), 30, 90);
+  assert.ok(!touch(win, title('c1'), 'touchmove', 30, 80, title('c1')).defaultPrevented);
+  takeFinger(win, title('c1'));
+  assert.ok(!holdFinger(win, timers, armed));
+  for (const type of ['touchmove', 'touchend']) {
+    assert.ok(!touch(win, title('c1'), type, 30, 40, paper).defaultPrevented, type);
+  }
+  takeFinger(win, title('c1'));
+  // A finger on a control of the header leaves the control its tap.
+  armed = timers.length;
+  fingerOn(win, chatHeader(win, 'c1').querySelector('.sidebar-item-more'), 200, 90);
+  assert.ok(!holdFinger(win, timers, armed));
+
+  // A lifted chat moves nowhere once the browser takes the press, or
+  // a second finger is put on the screen.
+  armed = timers.length;
+  fingerOn(win, title('c1'), 30, 90);
+  holdFinger(win, timers, armed);
+  touch(win, title('c1'), 'touchmove', 30, 700, bar);
+  takeFinger(win, title('c1'));
+  assert.strictEqual(ghost(), null);
+  assert.deepStrictEqual(dropTargets(win), []);
+  assert.ok(bar.hidden);
+  armed = timers.length;
+  fingerOn(win, title('c1'), 30, 90);
+  holdFinger(win, timers, armed);
+  touch(win, title('c1'), 'touchmove', 30, 700, bar);
+  // The second finger, on another chat's header, lifts nothing however
+  // long it stays there, and the release of the first moves nothing.
+  armed = timers.length;
+  fingerOn(win, title('c2'), 30, 150, true);
+  assert.strictEqual(ghost(), null);
+  assert.deepStrictEqual(dropTargets(win), []);
+  assert.ok(!holdFinger(win, timers, armed));
+  assert.ok(!touch(win, title('c1'), 'touchend', 30, 700, bar).defaultPrevented);
+  assert.deepStrictEqual(moves(posted, from), []);
+});
+
+test('a finger that holds a chat near the bottom or the top edge of the list scrolls the list under it, the faster the nearer, until it leaves the edge, the list ends or the finger is lifted', () => {
+  const timers = [];
+  const {win, posted} = openList([PAPER, SITE], CHAT_PROJECTS, STREAM, {
+    beforeScripts: w => captureTimers(w, timers),
+  });
+  const list = layOutList(win, 100, 500, 20);
+  const title = chatHeader(win, 'c4').querySelector('.history-chat-title');
+  const paper = panelOf(win, 'p1').querySelector('.history-project-header');
+  const move = (y, under) => touch(win, title, 'touchmove', 30, y, under);
+  const armed = timers.length;
+  // The chat is lifted near the bottom edge: nothing scrolls before
+  // the finger moves.
+  fingerOn(win, title, 30, 480);
+  assert.ok(holdFinger(win, timers, armed));
+  assert.ok(!frame(win, timers, title));
+  // 20 px from the bottom edge the list goes down 7 px a frame under
+  // the resting finger, 4 px from it 11 px, and stops at its end.
+  move(480, title);
+  assert.strictEqual(list.scrollTop, 7);
+  assert.ok(frame(win, timers, title));
+  assert.strictEqual(list.scrollTop, 14);
+  // A finger that moves while the list scrolls hurries nothing: the
+  // step that is due takes the list on, by where the finger is then.
+  move(482, title);
+  move(496, title);
+  assert.strictEqual(list.scrollTop, 14);
+  assert.ok(frame(win, timers, title));
+  assert.strictEqual(list.scrollTop, 20);
+  assert.ok(frame(win, timers, title));
+  assert.ok(!frame(win, timers, title), 'the list is at its end');
+  // Away from the edges, and outside the list, nothing scrolls.
+  for (const y of [300, 148, 452, 99, 501]) {
+    move(y, title);
+    assert.deepStrictEqual([list.scrollTop, frame(win, timers, title)], [20, false], y);
+  }
+  // 10 px from the top edge the list goes up 10 px a frame; the
+  // project that comes under the resting finger shows the drop.
+  move(110, title);
+  assert.deepStrictEqual([list.scrollTop, dropTargets(win)], [10, []]);
+  assert.ok(frame(win, timers, paper));
+  assert.deepStrictEqual([list.scrollTop, dropTargets(win)], [0, [panelOf(win, 'p1')]]);
+  assert.ok(frame(win, timers, paper));
+  assert.ok(!frame(win, timers, paper), 'the list is at its top');
+  // A finger that leaves the edge while the list scrolls stops it:
+  // the step that is due moves nothing, and none follows.
+  move(496, title);
+  move(300, title);
+  assert.ok(frame(win, timers, title));
+  assert.deepStrictEqual([list.scrollTop, frame(win, timers, title)], [11, false]);
+  // So does lifting the finger, which drops the chat where its last
+  // move showed: on the project it came over while the list scrolled.
+  move(110, title);
+  assert.ok(frame(win, timers, title));
+  assert.deepStrictEqual([list.scrollTop, dropTargets(win)], [0, []]);
+  move(496, paper);
+  assert.deepStrictEqual([list.scrollTop, dropTargets(win)], [0, [panelOf(win, 'p1')]]);
+  assert.ok(frame(win, timers, paper));
+  const from = posted.length;
+  touch(win, title, 'touchend', 30, 496, paper);
+  assert.deepStrictEqual([list.scrollTop, frame(win, timers, paper)], [11, false]);
+  assert.deepStrictEqual(moves(posted, from), [['c4', 'p1']]);
+});
+
+test('"Move to project" of a chat\u2019s menu lists where the chat can go, and a line of it moves the chat there', () => {
+  const stream = [groupedSession('c9', 19, T - 5, {machine: 'gpu-box'})].concat(STREAM);
+  const {win, posted} = openList([PAPER, SITE], CHAT_PROJECTS, stream);
+  press(win, 'p1', 'history-project-collapse');
+  sendProjectPage(win, posted, 'p1', PAPER_ROWS);
+  const menuOf = chatId => chatHeader(win, chatId).querySelector('.sidebar-item-actions');
+  const entryOf = chatId => menuOf(chatId).querySelector('.history-chat-move');
+  /** The lines under "Move to project" of chat `chatId`'s menu. */
+  const lines = chatId =>
+    Array.from(menuOf(chatId).querySelectorAll('.history-chat-move-target'));
+  const labels = chatId => lines(chatId).map(l => l.getAttribute('aria-label'));
+
+  // c4 is in no project: it can go to each project.  The places are
+  // listed under the line once it is pressed, and the first of them
+  // takes the keyboard.
+  menuToggles(win, menuOf('c4'), 'open');
+  assert.strictEqual(entryOf('c4').getAttribute('aria-label'), 'Move to project');
+  assert.ok(!entryOf('c4').hidden);
+  assert.deepStrictEqual(labels('c4'), []);
+  click(win, entryOf('c4'));
+  assert.deepStrictEqual(labels('c4'), ['Move to Paper', 'Move to Site']);
+  assert.strictEqual(entryOf('c4').nextElementSibling, lines('c4')[0]);
+  assert.strictEqual(win.document.activeElement, lines('c4')[0]);
+  // Pressed again, it lists them once; a menu that closes keeps its
+  // lines, and one that opens starts without them.
+  click(win, entryOf('c4'));
+  assert.strictEqual(lines('c4').length, 2);
+  menuToggles(win, menuOf('c4'), 'closed');
+  assert.strictEqual(lines('c4').length, 2);
+  menuToggles(win, menuOf('c4'), 'open');
+  assert.deepStrictEqual(labels('c4'), []);
+  click(win, entryOf('c4'));
+  let from = posted.length;
+  click(win, lines('c4')[1]);
+  assert.deepStrictEqual(moves(posted, from), [['c4', 'p2']]);
+  assert.ok(!shape(win).includes('chat:c4[task 14]'), 'c4 is in Site, which is folded');
+
+  // c1 is in Paper: it can go to the other project, or out of its own.
+  menuToggles(win, menuOf('c1'), 'open');
+  click(win, entryOf('c1'));
+  assert.deepStrictEqual(labels('c1'), ['Move to Site', 'Remove from project']);
+  from = posted.length;
+  click(win, lines('c1')[1]);
+  assert.deepStrictEqual(moves(posted, from), [['c1', '']]);
+  assert.ok(shape(win).includes('chat:c1[task 11,task 10]'), 'c1 is under its day');
+
+  // The line is not there for a chat that cannot be moved: one only
+  // another machine holds has it hidden.
+  menuToggles(win, menuOf('c9'), 'open');
+  assert.ok(entryOf('c9').hidden);
+  // Nor where the chat can go nowhere: there is no project.
+  const none = openList([], {});
+  const menu = chatHeader(none.win, 'c4').querySelector('.sidebar-item-actions');
+  menuToggles(none.win, menu, 'open');
+  assert.ok(menu.querySelector('.history-chat-move').hidden);
+});
+
+test('a move the daemon refuses is undone: a notification says why, and the chat is listed where the daemon has it', () => {
+  const {win, posted} = openList([PAPER, SITE], CHAT_PROJECTS);
+  drag(win, panelOf(win, 'p1'), 'drop', startDrag(win, 'c4'));
+  assert.ok(!shape(win).includes('chat:c4[task 14]'));
+  const from = posted.length;
+  send(win, {
+    type: 'error',
+    code: 'chat_project_refused',
+    chatId: 'c4',
+    text: 'This project no longer exists.',
+  });
+  assert.deepStrictEqual(
+    Array.from(
+      win.document.querySelectorAll('.kiss-notification-error .kiss-notification-message'),
+      el => el.textContent,
+    ),
+    ['The chat was not moved: This project no longer exists.'],
+  );
+  assert.ok(
+    !byId(win, 'output').textContent.includes('no longer exists'),
+    'no banner in the transcript of the chat on screen',
+  );
+  assert.strictEqual(ofType(posted.slice(from), 'getProjects').length, 1);
+  send(win, {type: 'projects', projects: [SITE], chatProjects: {c3: 'p2'}});
+  assert.deepStrictEqual(shape(win), [
+    'sep:Pinned',
+    'project:p2',
+    'sep:Today',
+    'chat:c4[task 14]',
+    'chat:c1[task 11,task 10]',
+    'chat:c2[task 12]',
+  ]);
+
+  // A list of the chats in projects that was asked for before a move
+  // says nothing of that move: its chat stays where the page moved it,
+  // into a project or out of one, until the daemon answers the move.
+  const bar = win.document.querySelector('.history-drop-bar');
+  press(win, 'p2', 'history-project-collapse');
+  sendProjectPage(win, posted, 'p2', [STREAM[2]]);
+  drag(win, panelOf(win, 'p2'), 'drop', startDrag(win, 'c2'));
+  drag(win, bar, 'drop', startDrag(win, 'c3'));
+  const moved = [
+    'sep:Pinned',
+    'project:p2{chat:c2[task 12]}',
+    'sep:Today',
+    'chat:c4[task 14]',
+    'chat:c1[task 11,task 10]',
+    'chat:c3[task 13]',
+  ];
+  assert.deepStrictEqual(shape(win), moved);
+  send(win, {type: 'projects', projects: [SITE], chatProjects: {c3: 'p2'}});
+  assert.deepStrictEqual(shape(win), moved);
+  send(win, {type: 'chatProject', chatId: 'c2', projectId: 'p2'});
+  send(win, {type: 'chatProject', chatId: 'c3', projectId: ''});
+  assert.deepStrictEqual(shape(win), moved);
+
+  // A move whose answer went with the connection that ended is
+  // answered by the list the page asks for when it connects again.
+  drag(win, bar, 'drop', startDrag(win, 'c2'));
+  assert.ok(shape(win).includes('chat:c2[task 12]'));
+  const asked = posted.length;
+  for (const status of [{connected: true}, {connected: false}, {connected: true, unconfirmed: []}]) {
+    send(win, Object.assign({type: 'daemonStatus'}, status));
+  }
+  assert.strictEqual(ofType(posted.slice(asked), 'getProjects').length, 1);
+  send(win, {type: 'projects', projects: [SITE], chatProjects: {c2: 'p2'}});
+  assert.ok(!shape(win).includes('chat:c2[task 12]'));
+
+  // Moves made while the daemon is away go out when it is back (the
+  // transport says which commands it still owes) and are answered as
+  // usual: the answer to the first of two does not undo the second.
+  send(win, {type: 'daemonStatus', connected: false});
+  drag(win, panelOf(win, 'p2'), 'drop', startDrag(win, 'c4'));
+  drag(win, bar, 'drop', startDrag(win, 'c4'));
+  const away = shape(win);
+  assert.ok(away.includes('chat:c4[task 14]'));
+  const owed = ['p2', ''].map(id => ({type: 'setChatProject', chatId: 'c4', projectId: id}));
+  send(win, {type: 'daemonStatus', connected: true, unconfirmed: owed});
+  for (const move of owed) {
+    send(win, Object.assign({}, move, {type: 'chatProject'}));
+    assert.deepStrictEqual(shape(win), away, 'after the answer to ' + move.projectId);
+  }
+});
+
+test('the running task of the chat on screen unfolds its project, until the user folds it; a panel it unfolded folds again when another chat comes on screen', () => {
+  const scrolled = [];
+  // Task 12 of chat c2, which is in Paper, runs.
+  const live = STREAM.map(s =>
+    s.task_id === 12 ? Object.assign({}, s, {is_running: true}) : s,
+  );
+  const paperRows = [live[3], live[1], live[4]];
+  const {win, posted} = openList([PAPER, SITE], CHAT_PROJECTS, live, {
+    beforeScripts: w => {
+      w.Element.prototype.scrollIntoView = function () {
+        scrolled.push(this);
+      };
+    },
+  });
+  const tabId = win._testApi.getActiveTabId();
+  /**
+   * The tab of the chat on screen begins (true) or ceases to run a
+   * task, and the daemon answers the refresh of the list that follows.
+   */
+  const runs = running => {
+    send(win, {type: 'status', running, tabId});
+    sendStream(win, posted, live);
+  };
+  /** Which of project `id`'s panel, chat `chatId`'s and task `title`'s row carry `cls`. */
+  const marked = (cls, id, chatId, title) =>
+    [panelOf(win, id), chatHeader(win, chatId).parentElement, rowByTitle(win, title)].map(
+      el => el.classList.contains(cls),
+    );
+  const folded = id => panelOf(win, id).classList.contains('collapsed');
+
+  // The chat on screen is in Paper, and nothing runs in its tab: the
+  // folded panel is marked, and stays folded.
+  showTask(win, 'c2', 12);
+  assert.ok(folded('p1'));
+  assert.ok(panelOf(win, 'p1').classList.contains('history-active-project'));
+  assert.ok(!panelOf(win, 'p1').classList.contains('history-active-running'));
+
+  // Its task begins to run: the panel unfolds, which asks for the
+  // project's rows, and the project, the chat and the row of the task
+  // that runs carry the running mark.  The row comes into view.
+  const from = posted.length;
+  runs(true);
+  assert.ok(projectRequests(posted, from).every(r => r.project === 'p1'));
+  assert.ok(projectRequests(posted, from).length > 0);
+  scrolled.length = 0;
+  sendProjectPage(win, posted, 'p1', paperRows);
+  assert.strictEqual(
+    shape(win)[1],
+    'project:p1{chat:c2[task 12] chat:c1[task 11,task 10]}',
+  );
+  assert.deepStrictEqual(marked('history-active-running', 'p1', 'c2', 'task 12'), [true, true, true]);
+  assert.ok(!chatHeader(win, 'c2').parentElement.classList.contains('collapsed'));
+  assert.ok(chatHeader(win, 'c1').parentElement.classList.contains('collapsed'));
+  assert.strictEqual(scrolled[scrolled.length - 1], rowByTitle(win, 'task 12'));
+  // A task of the chat that does not run: its row is the one on
+  // screen, without the mark of a running task.
+  showTask(win, 'c2', 9);
+  assert.deepStrictEqual(marked('history-active-running', 'p1', 'c2', 'task 12'), [true, true, false]);
+  showTask(win, 'c2', 12);
+
+  // The user folds the panel: it is theirs, through the list's
+  // refreshes; the folded header keeps the mark.
+  press(win, 'p1', 'history-project-collapse');
+  send(win, {type: 'tasks_updated'});
+  sendStream(win, posted, live);
+  assert.ok(folded('p1'));
+  assert.ok(panelOf(win, 'p1').classList.contains('history-active-running'));
+  // The task ends, and another begins: the fold stays the user's.
+  runs(false);
+  assert.ok(!panelOf(win, 'p1').classList.contains('history-active-running'));
+  runs(true);
+  assert.ok(folded('p1'));
+  // The chat moves to Site, in another browser: its running task is
+  // found there, whatever the user folded where the chat was.
+  send(win, {type: 'chatProject', chatId: 'c2', projectId: 'p2'});
+  assert.deepStrictEqual([folded('p1'), folded('p2')], [true, false]);
+  // The task ends and the chat moves back: a chat whose task is over
+  // unfolds no project, and Site, which the task had unfolded, folds.
+  runs(false);
+  send(win, {type: 'chatProject', chatId: 'c2', projectId: 'p1'});
+  assert.deepStrictEqual([folded('p1'), folded('p2')], [true, true]);
+  // Its next task is found where the chat is now: what the user
+  // folded before the chat moved says nothing of it.
+  runs(true);
+  assert.deepStrictEqual([folded('p1'), folded('p2')], [false, true]);
+
+  // Another chat comes on screen, in Site, and its task runs: Site
+  // unfolds.  The user's unfolding of another project is no fold of
+  // the running task's.
+  showTask(win, 'c3', 13);
+  assert.ok(!folded('p2'));
+  sendProjectPage(win, posted, 'p2', [live[2]]);
+  press(win, 'p1', 'history-project-collapse');
+  sendProjectPage(win, posted, 'p1', paperRows);
+  assert.ok(!folded('p1'));
+  assert.ok(!folded('p2'));
+  // The chat is dragged to Paper, which the user unfolded: the panel
+  // the task had unfolded folds again, and Paper lists the chat.
+  drag(win, panelOf(win, 'p1'), 'drop', startDrag(win, 'c3'));
+  assert.ok(folded('p2'));
+  assert.ok(shape(win).some(s => s.startsWith('project:p1{') && s.includes('chat:c3[task 13]')));
+  assert.ok(panelOf(win, 'p1').classList.contains('history-active-running'));
+  // Dragged back on to Site, which is folded: its running task unfolds
+  // the panel, which lists the chat at once, ahead of the daemon's
+  // page of its rows.
+  drag(win, panelOf(win, 'p2'), 'drop', startDrag(win, 'c3'));
+  assert.ok(!folded('p2'));
+  assert.ok(shape(win).some(s => s.startsWith('project:p2{') && s.includes('chat:c3[task 13]')));
+  // A chat of no project comes on screen: Paper, unfolded by the
+  // user, stays so.
+  showTask(win, 'c4', 14);
+  assert.ok(!folded('p1'));
+  assert.deepStrictEqual(
+    [panelOf(win, 'p1'), panelOf(win, 'p2')].map(p => p.className.includes('history-active')),
+    [false, false],
+  );
+});
+
+test('the project a running task unfolded is forgotten with its panel: when the list groups by chat, and when the project is deleted', () => {
+  const live = STREAM.map(s =>
+    s.task_id === 13 ? Object.assign({}, s, {is_running: true}) : s,
+  );
+  const {win, posted} = openList([PAPER, SITE], CHAT_PROJECTS, live);
+  const tabId = win._testApi.getActiveTabId();
+  const folded = id => panelOf(win, id).classList.contains('collapsed');
+
+  // Grouped by chat there is no panel to unfold when the task of c3,
+  // which is in Site, begins to run; grouped by project again, the
+  // panel is unfolded.
+  pressFilterOption(win, 'group', 'Chat');
+  showTask(win, 'c3', 13);
+  const from = posted.length;
+  send(win, {type: 'status', running: true, tabId});
+  assert.strictEqual(projectRequests(posted, from).length, 0);
+  pressFilterOption(win, 'group', 'Project');
+  assert.ok(!folded('p2'));
+  sendProjectPage(win, posted, 'p2', [live[2]]);
+  // Another chat comes on screen while the list groups by chat: the
+  // panel the task unfolded is folded when the projects are listed
+  // again.
+  pressFilterOption(win, 'group', 'Chat');
+  showTask(win, 'c4', 14);
+  pressFilterOption(win, 'group', 'Project');
+  assert.ok(folded('p2'));
+
+  // The project of the running task is deleted while it is unfolded:
+  // one that takes its id later starts folded.
+  showTask(win, 'c3', 13);
+  assert.ok(!folded('p2'));
+  send(win, {type: 'projects', projects: [PAPER], chatProjects: {c1: 'p1', c2: 'p1'}});
+  assert.strictEqual(panelOf(win, 'p2'), null);
+  send(win, {type: 'status', running: false, tabId});
+  send(win, {type: 'projects', projects: [PAPER, SITE], chatProjects: {c1: 'p1', c2: 'p1'}});
+  assert.ok(folded('p2'));
+});
+
+// The last tests are asynchronous (a parked page lands a timer turn
+// after the release): the totals wait for them.
 (async () => {
   await test('a page of the list parked for a held press or an open rename box outlives the project page that lands meanwhile', async () => {
     const inPaper = groupedSession('c1', 11, T - 20);
@@ -1340,6 +1854,86 @@ test("a flag the daemon agreed to is on the chat's other copy too, which Group b
         [52],
         what + ': BUG: the list is left waiting for a page that is not coming',
       );
+    }
+  });
+
+  await test('the list is not rebuilt under a dragged chat: a page that lands meanwhile waits for the end of the drag, however long it takes', async () => {
+    const added = groupedSession('c5', 15, T - 5);
+    for (const end of ['drop', 'dragend']) {
+      const timers = [];
+      const {win, posted} = openList([PAPER], {c1: 'p1'}, STREAM, {
+        beforeScripts: w => captureTimers(w, timers),
+      });
+      const carried = startDrag(win, 'c4');
+      const header = chatHeader(win, 'c4');
+      send(win, {type: 'tasks_updated'});
+      sendStream(win, posted, [added].concat(STREAM));
+      assert.strictEqual(rowByTitle(win, 'task 15'), null, 'parked');
+      // The drag outlasts the bound of a press whose release never
+      // came: it is no such press, and the page stays parked.
+      win.Date.now = () => T * 1000 + 6000;
+      const safety = timers.filter(t => t.ms === 5000 && !t.cleared && !t.fired);
+      assert.strictEqual(safety.length, 1, 'the timer of a stale press is armed');
+      safety[0].cb();
+      await sleep(0);
+      assert.strictEqual(rowByTitle(win, 'task 15'), null, 'still parked');
+      assert.strictEqual(chatHeader(win, 'c4'), header, 'the dragged header is the list\u2019s');
+      const from = posted.length;
+      if (end === 'drop') drag(win, panelOf(win, 'p1'), 'drop', carried);
+      else drag(win, header, 'dragend', carried);
+      await sleep(0);
+      assert.ok(rowByTitle(win, 'task 15'), end + ': the parked page lands');
+      assert.deepStrictEqual(moves(posted, from), end === 'drop' ? [['c4', 'p1']] : []);
+      assert.strictEqual(shape(win).includes('chat:c4[task 14]'), end === 'dragend');
+    }
+  });
+
+  await test('a page hidden or left under a finger takes its press, whose release may never come: no chat is lifted or stays lifted, and the page that waited lands', async () => {
+    const added = groupedSession('c5', 15, T - 5);
+    const leave = {
+      hidden: win => {
+        Object.defineProperty(win.document, 'hidden', {value: true, configurable: true});
+        win.document.dispatchEvent(new win.Event('visibilitychange'));
+      },
+      left: win => win.dispatchEvent(new win.Event('blur')),
+    };
+    for (const how of Object.keys(leave)) {
+      for (const lifted of [false, true]) {
+        const timers = [];
+        const {win, posted} = openList([PAPER], {c1: 'p1'}, STREAM, {
+          beforeScripts: w => captureTimers(w, timers),
+        });
+        const title = chatHeader(win, 'c4').querySelector('.history-chat-title');
+        const paper = panelOf(win, 'p1').querySelector('.history-project-header');
+        const what = how + (lifted ? ' with a chat lifted' : ' before the long press is over');
+        fingerOn(win, title, 30, 60);
+        if (lifted) {
+          holdFinger(win, timers, 0);
+          touch(win, title, 'touchmove', 30, 300, paper);
+        }
+        send(win, {type: 'tasks_updated'});
+        sendStream(win, posted, [added].concat(STREAM));
+        assert.strictEqual(rowByTitle(win, 'task 15'), null, 'parked');
+        const from = posted.length;
+        leave[how](win);
+        if (!lifted) {
+          assert.ok(!holdFinger(win, timers, 0), what + ': BUG: the long press is still awaited');
+        }
+        await sleep(0);
+        assert.strictEqual(
+          win.document.querySelector('.history-drag-ghost'),
+          null,
+          what + ': BUG: a chat is lifted',
+        );
+        assert.deepStrictEqual(dropTargets(win), [], what);
+        assert.ok(
+          rowByTitle(win, 'task 15'),
+          what + ': BUG: the list waits for a release that may never come',
+        );
+        // A release that does come moves nothing.
+        touch(win, title, 'touchend', 30, 300, paper);
+        assert.deepStrictEqual(moves(posted, from), [], what);
+      }
     }
   });
   report('historyProjects');

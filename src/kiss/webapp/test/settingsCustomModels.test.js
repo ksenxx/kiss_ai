@@ -34,6 +34,7 @@ const {
   click,
 } = require('./simplify2_harness');
 const {openSettings, closeSettings, typeInto} = require('./settings_helpers');
+const {toast, toastButton} = require('./ui_antipattern_harness');
 
 function boxValues(win) {
   const el = id => win.document.getElementById(id);
@@ -108,15 +109,21 @@ function testSubpanelsCollapsedByDefaultAndToggle() {
   console.log('  ok - subpanels start collapsed and toggle/re-collapse');
 }
 
-function testSettingsPanelIsCenteredNotSlidIn() {
+function testSettingsPanelOpensInTheFlowNotSlidIn() {
   const {win} = makePage({beforeScripts: loadMainCss});
+  const panel = win.document.getElementById('settings-panel');
+  assert.strictEqual(
+    win.getComputedStyle(panel).display,
+    'none',
+    'the closed panel takes no room',
+  );
   openSettings(win);
-  const cs = win.getComputedStyle(win.document.getElementById('settings-panel'));
-  assert.strictEqual(cs.visibility, 'visible', 'the open panel is shown');
+  const cs = win.getComputedStyle(panel);
+  assert.strictEqual(cs.display, 'flex', 'the open panel is shown');
   assert.deepStrictEqual(
     [cs.position, cs.left, cs.top, cs.transform],
-    ['fixed', '50%', '50%', 'translate(-50%, -50%)'],
-    'the settings panel is centered in the window',
+    ['relative', 'auto', 'auto', 'none'],
+    'the settings panel lies in the flow of the page, not over it',
   );
   assert.strictEqual(
     cs.getPropertyValue('transition'),
@@ -124,7 +131,7 @@ function testSettingsPanelIsCenteredNotSlidIn() {
     'the settings panel no longer slides in from the right',
   );
   win.close();
-  console.log('  ok - settings panel is centered without entry animation');
+  console.log('  ok - settings panel opens in the flow without entry animation');
 }
 
 function testMyModelsListRenderAndAdd() {
@@ -302,6 +309,72 @@ function testDeletePostsAndAbandonsEdit() {
 
   win.close();
   console.log('  ok - Delete posts deleteMyModel and abandons edits');
+}
+
+function testAPencilNeverReplacesATypedDraftUnasked() {
+  const {win, posted} = makePage();
+  openSettings(win);
+  send(win, {type: 'myModelsData', models: MODELS});
+  const pencils = () => win.document.querySelectorAll('.custom-model-edit-btn');
+  const asked = () => toast(win, 'settings-discard-model-edit');
+
+  // The pencil of the model already in the editor keeps its draft.
+  click(win, pencils()[0]);
+  typeInto(win, 'cfg-custom-endpoint', 'http://new-a/v1');
+  click(win, pencils()[0]);
+  assert.strictEqual(boxValues(win).endpoint, 'http://new-a/v1');
+  assert.strictEqual(
+    win.document.activeElement,
+    win.document.getElementById('cfg-custom-model-name'),
+    'the editor takes the focus',
+  );
+  assert.ok(!asked(), 'nothing to ask: the edit goes on');
+
+  // Another model's pencil asks first; Keep editing changes nothing.
+  click(win, pencils()[1]);
+  assert.strictEqual(
+    asked().querySelector('.kiss-notification-message').textContent,
+    'The custom model "my-org/model-a" has unsaved changes.',
+  );
+  click(win, toastButton(asked(), 'Keep editing'));
+  assert.deepStrictEqual(
+    [boxValues(win).name, boxValues(win).endpoint],
+    ['my-org/model-a', 'http://new-a/v1'],
+  );
+
+  // Discard changes loads the other model as the list holds it now,
+  // not as its row did when the question was asked.
+  click(win, pencils()[1]);
+  send(win, {
+    type: 'myModelsData',
+    models: [MODELS[0], {...MODELS[1], endpoint: 'http://b-now/v1'}],
+  });
+  click(win, toastButton(asked(), 'Discard changes'));
+  assert.deepStrictEqual(
+    [boxValues(win).name, boxValues(win).endpoint],
+    ['model-b', 'http://b-now/v1'],
+  );
+  assert.ok(!asked());
+
+  // An untouched edit moves to another model without a question, and
+  // the first model's values are as listed: its draft was discarded.
+  click(win, pencils()[0]);
+  assert.strictEqual(boxValues(win).endpoint, 'http://localhost:8080/v1');
+  assert.ok(!asked());
+
+  // The model asked about left the list: Discard edits nothing.
+  typeInto(win, 'cfg-custom-endpoint', 'http://newer-a/v1');
+  click(win, pencils()[1]);
+  send(win, {type: 'myModelsData', models: [MODELS[0]]});
+  click(win, toastButton(asked(), 'Discard changes'));
+  assert.strictEqual(
+    win.document.getElementById('custom-model-save-btn').style.display,
+    'none',
+  );
+  assert.strictEqual(lastMsg(posted, 'saveMyModel'), null, 'nothing was saved');
+
+  win.close();
+  console.log('  ok - a pencil never replaces a typed draft unasked');
 }
 
 function testCollisionAndReservedNamesAreRejectedLocally() {
@@ -506,10 +579,11 @@ function testOutageEndsThePendingSaves() {
 
 function main() {
   testSubpanelsCollapsedByDefaultAndToggle();
-  testSettingsPanelIsCenteredNotSlidIn();
+  testSettingsPanelOpensInTheFlowNotSlidIn();
   testMyModelsListRenderAndAdd();
   testEditSaveCancelRestoreBoxes();
   testDeletePostsAndAbandonsEdit();
+  testAPencilNeverReplacesATypedDraftUnasked();
   testCollisionAndReservedNamesAreRejectedLocally();
   testCancelRestoresAuthoritativeConfigValues();
   testCloseMidEditFlushesUserValues();

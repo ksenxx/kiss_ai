@@ -15,7 +15,8 @@ info (right drawer).  A horizontal touch swipe moves one screen in the
 finger's direction and skips the file screen while no file is open.
 A drag that scrolled something sideways, a two-finger drag, a vertical
 drag, a short, a slow, or a selecting drag, one in the composer, or one
-under an open sheet, is not a swipe.
+that began on an open panel (the settings), is not a swipe; the same
+drag beside the panel is one.
 
 The file screen's tab bar lists the open files, terminals and browser
 pages and nothing else, also when there is only one.  A swipe right
@@ -52,7 +53,7 @@ from kiss.tests.webapp.test_workspace_sections import (
     _explorer_row,
     _open_page,
     _open_page_mobile,
-    _show_section,
+    _show_view,
     browser,  # noqa: F401  (module fixture used by param name)
 )
 
@@ -225,7 +226,7 @@ def _open_file_from_drawer(page, name: str) -> None:
     if _screen(page) != "info":
         page.click("#meta-drawer-btn")
         _wait_screen(page, "info")
-    _show_section(page, "meta-explorer")
+    _show_view(page, "explorer")
     page.wait_for_selector(".explorer-row.is-file", timeout=15000)
     _explorer_row(page, name).click()
     _wait_screen(page, "file")
@@ -485,9 +486,10 @@ def test_drags_that_are_not_swipes_keep_the_screen(browser, harness):
         _wait_screen(page, "info")
         _swipe_right(cdp)
         _wait_screen(page, "chat")
-        # A settings sheet over the page keeps the gesture.  Settings is
-        # on the task-info screen's strip and leaves that screen for its
-        # sheet.
+        # The open settings panel keeps the gesture: the finger is on
+        # it (a row of the chat pane, under the chat header).  Settings
+        # is on the task-info screen's strip and leaves that screen for
+        # its panel.
         _swipe_left(cdp)
         _wait_screen(page, "info")
         page.click("#settings-btn")
@@ -496,6 +498,14 @@ def test_drags_that_are_not_swipes_keep_the_screen(browser, harness):
         _swipe_right(cdp, y=300)
         assert _settled_screen(page) == "chat"
         assert page.locator("#settings-panel.open").count() == 1
+        # The same swipe beside the panel, on the transcript under it,
+        # is a swipe: the panel covers nothing.
+        panel = page.locator("#settings-panel").bounding_box()
+        chat = page.locator("#output").bounding_box()
+        assert panel is not None and chat is not None
+        assert panel["y"] < 300 < panel["y"] + panel["height"] <= chat["y"], (panel, chat)
+        _swipe_right(cdp, y=chat["y"] + chat["height"] / 2)
+        _wait_screen(page, "chats")
     finally:
         context.close()
 
@@ -594,7 +604,7 @@ def test_a_diff_tab_is_a_file_screen_and_swipes_like_one(browser, harness):
     try:
         page.click("#meta-drawer-btn")
         _wait_screen(page, "info")
-        _show_section(page, "meta-scm")
+        _show_view(page, "scm")
         page.wait_for_selector("#scm-graph .scm-commit.is-worktree", timeout=15000)
         page.locator("#scm-graph .scm-commit.is-worktree").click()
         # A modified file: the working tree against HEAD.
@@ -667,7 +677,7 @@ def box(harness):
         seed=[{"chat_id": "box-chat", "task": "Box task", "result": "done"}],
     )
     mach.save_machines([])
-    mach.add_machine("box", daemon.url, "pw-box")
+    mach.add_and_introduce("box", daemon.url, "pw-box")
     yield daemon
     daemon.stop()
     mach.save_machines([])

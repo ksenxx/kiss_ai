@@ -16,11 +16,15 @@ the daemon runs as a separate process.
 
 from __future__ import annotations
 
+import functools
 import json
 import os
+import shutil
+import subprocess
 import sys
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -45,7 +49,11 @@ from kiss.agents.third_party_agents._device_auth import (
 from kiss.agents.third_party_agents._oauth_apps import missing_client_id_error
 from kiss.agents.third_party_agents.github.github_sea import GitHubAgent
 from kiss.agents.third_party_agents.github.github_sea import _config as gh_config
-from kiss.agents.third_party_agents.matrix.matrix_sea import MatrixAgent, MatrixChannelBackend
+from kiss.agents.third_party_agents.matrix.matrix_sea import (
+    MatrixAgent,
+    MatrixChannelBackend,
+    _client_from_config,
+)
 from kiss.agents.third_party_agents.matrix.matrix_sea import _config as mx_config
 from kiss.agents.third_party_agents.msteams.msteams_sea import MSTeamsAgent
 from kiss.agents.third_party_agents.msteams.msteams_sea import _config as ms_config
@@ -57,9 +65,16 @@ from kiss.agents.third_party_agents.muse_auth.client import (
     store_credentials,
     vault_has_credentials,
 )
-from kiss.agents.third_party_agents.nextcloud.nextcloud_sea import NextcloudTalkAgent
+from kiss.agents.third_party_agents.nextcloud.nextcloud_sea import (
+    NextcloudTalkAgent,
+    NextcloudTalkChannelBackend,
+)
 from kiss.agents.third_party_agents.nextcloud.nextcloud_sea import _config as nc_config
-from kiss.agents.third_party_agents.signal.signal_sea import SignalAgent, SignalLinkSession
+from kiss.agents.third_party_agents.signal.signal_sea import (
+    SignalAgent,
+    SignalLinkSession,
+    _start_capture,
+)
 from kiss.agents.third_party_agents.signal.signal_sea import _config as sg_config
 from kiss.agents.third_party_agents.twitch.twitch_sea import TwitchAgent
 from kiss.agents.third_party_agents.twitch.twitch_sea import _config as tw_config
@@ -69,11 +84,13 @@ from kiss.core.browser_handoff import (
     set_browser_tab_opener,
     set_user_browser_opener,
 )
+from kiss.core.processes import pid_alive
 from kiss.server.browser_tab import BrowserTabService
 from kiss.tests.agents.third_party_agents.conftest import FAKE_SIGNAL_LINK_CLI
 from kiss.tests.agents.third_party_agents.muse_test_utils import (
     auth_tools,
     loopback_policy,
+    wait_until,
 )
 from kiss.tests.agents.third_party_agents.recording_http import (
     RecordingHandler,
@@ -82,6 +99,7 @@ from kiss.tests.agents.third_party_agents.recording_http import (
 )
 from kiss.tests.conftest import IS_WINDOWS, install_cli_script
 from kiss.tests.server._memory_printer import MemoryPrinter
+from kiss.tests.server.pause import Pause
 
 _MS_TENANT = "contoso.onmicrosoft.com"
 
@@ -126,6 +144,7 @@ class _AuthServer(RecordingServer):
         self.plain_text_device = False
         self.bad_expires_in = False
         self.bad_access_token = False
+        self.bad_refresh_token = False
         self.rotate = True
         self.refreshes = 0
         # Graph probe status (Teams); 200 answers the team list.
@@ -172,7 +191,7 @@ class _AuthServer(RecordingServer):
         if self.expiring if expiring is None else expiring:
             body["expires_in"] = "later" if self.bad_expires_in else self.expires_in
             if self.rotate or not self.refresh_tokens:
-                refresh = self.next_id("refresh")
+                refresh = "bad\nrefresh" if self.bad_refresh_token else self.next_id("refresh")
                 self.refresh_tokens[refresh] = refresh_scope or scope
                 body["refresh_token"] = refresh
         return body
@@ -966,6 +985,48 @@ def test_msteams_device_code_delegated_token(
     assert tools["clear_msteams_auth"]() == "MS Teams authentication cleared."
 
 
+def _storing_msteams(frame_locals: dict[str, Any]) -> bool:
+    """Match the ``store_credentials`` call that enrolls the live ``msteams`` credential."""
+    return frame_locals.get("service") == "msteams"
+
+
+def test_msteams_clear_waits_for_a_sign_in_under_way(
+    muse_env: Path, auth_server: _AuthServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A clear that arrives while a sign-in is being enrolled lands after it, whole.
+
+    The sign-in saved its metadata and then stored its credential with no
+    lock across the two, and the clear removed the two separately: a
+    clear in between left the sign-in's credential in the vault with no
+    metadata next to it.
+
+    The other half of the enrollment, a backend that cannot be wired
+    once the credential is stored, needs a daemon that fails between two
+    consecutive calls and is not reachable without a test double.
+    """
+    monkeypatch.setenv("MSTEAMS_LOGIN_BASE", auth_server.base_url)
+    monkeypatch.setenv("KISS_MSTEAMS_CLIENT_ID", "app-1")
+    auth_server.expiring = True  # the sign-in needs the refresh token it comes with
+    agent = MSTeamsAgent()
+    agent._backend._graph_base = f"{auth_server.base_url}/v1.0"
+    tools = auth_tools(agent)
+    assert json.loads(tools["authenticate_msteams"](_MS_TENANT))["status"] == "consent_required"
+    auth_server.approve()
+    signer = threading.Thread(target=_finish, args=(tools["finish_msteams_auth"],), daemon=True)
+    clearer = threading.Thread(target=tools["clear_msteams_auth"], daemon=True)
+    with Pause(store_credentials.__code__, _storing_msteams) as pause:
+        signer.start()
+        assert pause.paused.wait(30.0)
+        clearer.start()
+        clearer.join(0.5)
+        assert clearer.is_alive()  # it waits for the enrollment instead of landing inside it
+        pause.release()
+        signer.join(30.0)
+        clearer.join(30.0)
+    assert not signer.is_alive() and not clearer.is_alive()
+    assert not ms_config.path.exists() and not vault_has_credentials("msteams")
+
+
 def test_msteams_device_code_requires_refresh_token_and_muse(
     muse_env: Path, auth_server: _AuthServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1266,6 +1327,84 @@ def test_nextcloud_login_flow_failure_paths(
     # A hand-supplied app password is not revoked when cleared.
     assert tools["clear_nextcloud_auth"]() == "Nextcloud authentication cleared."
     assert nextcloud_server.revoked == []
+
+
+def _for_nextcloud(frame_locals: dict[str, Any]) -> bool:
+    """Match the Muse client call made for the ``nextcloud`` service."""
+    return frame_locals.get("service") == "nextcloud"
+
+
+def test_nextcloud_login_flow_marker_stays_with_its_own_sign_in(
+    muse_env: Path, nextcloud_server: _NextcloudServer
+) -> None:
+    """A direct sign-in made while a browser sign-in is finishing is not marked browser-managed.
+
+    The marker was added in a second write after the backend was wired,
+    to whatever config was stored by then; on a hand-given app password
+    it makes clearing the connection revoke that password.
+    """
+    tools = auth_tools(NextcloudTalkAgent())
+    started = json.loads(tools["authenticate_nextcloud"](nextcloud_server.base_url))
+    assert started["status"] == "consent_required"
+    nextcloud_server.grant()
+    nextcloud_server.app_passwords["direct-pw"] = "bob"
+    direct_sign_in = auth_tools(NextcloudTalkAgent())["authenticate_nextcloud"]
+    browser = threading.Thread(target=_finish, args=(tools["finish_nextcloud_auth"],), daemon=True)
+    direct = threading.Thread(
+        target=direct_sign_in, args=(nextcloud_server.base_url, "bob", "direct-pw"), daemon=True
+    )
+    with Pause(mint_surrogate.__code__, _for_nextcloud) as pause:
+        browser.start()
+        assert pause.paused.wait(10.0)  # stored, and now wiring its backend
+        direct.start()
+        direct.join(1.0)  # it lands now, or once the browser sign-in is through
+        pause.release()
+        browser.join(10.0)
+        direct.join(10.0)
+    assert not browser.is_alive() and not direct.is_alive()
+    stored = json.loads(nc_config.path.read_text())
+    assert stored == {"url": nextcloud_server.base_url, "username": "bob"}
+
+
+def _is_revocation(frame_locals: dict[str, Any]) -> bool:
+    """Match every entry of the paused code: it is paused wherever it is called."""
+    return True
+
+
+@pytest.mark.parametrize("same_agent", [False, True])
+@pytest.mark.parametrize("home", ["isolated_kiss_home", "muse_env"])
+def test_nextcloud_clear_leaves_a_sign_in_made_during_its_revocation(
+    home: str, same_agent: bool, request: pytest.FixtureRequest, nextcloud_server: _NextcloudServer
+) -> None:
+    """A sign-out that waits for its revocation leaves a later sign-in, its own agent's too."""
+    request.getfixturevalue(home)
+    tools = auth_tools(NextcloudTalkAgent())
+    assert json.loads(tools["authenticate_nextcloud"](nextcloud_server.base_url))["status"] == (
+        "consent_required"
+    )
+    nextcloud_server.grant()
+    assert _finish(tools["finish_nextcloud_auth"])["ok"] is True
+    nextcloud_server.app_passwords["direct-pw"] = "bob"
+    clearing = threading.Thread(target=tools["clear_nextcloud_auth"], daemon=True)
+    with Pause(NextcloudTalkChannelBackend.revoke_app_password.__code__, _is_revocation) as pause:
+        clearing.start()
+        assert pause.paused.wait(10.0)  # the sign-in to clear is read, its revocation not sent
+        signing_in = tools if same_agent else auth_tools(NextcloudTalkAgent())
+        direct = signing_in["authenticate_nextcloud"]
+        assert json.loads(direct(nextcloud_server.base_url, "bob", "direct-pw"))["ok"] is True
+        pause.release()
+        clearing.join(10.0)
+    assert not clearing.is_alive()
+    assert "direct-pw" not in nextcloud_server.revoked
+    assert json.loads(nc_config.path.read_text())["username"] == "bob"
+    if same_agent:  # the agent is left on the sign-in it made meanwhile
+        assert json.loads(tools["check_nextcloud_auth"]()) == {"ok": True, "room_count": 1}
+    later = auth_tools(NextcloudTalkAgent())
+    assert json.loads(later["check_nextcloud_auth"]()) == {"ok": True, "room_count": 1}
+    # A config that is no JSON names no browser sign-in: it is cleared, nothing is revoked.
+    nc_config.path.write_text("{corrupt")
+    assert later["clear_nextcloud_auth"]() == "Nextcloud authentication cleared."
+    assert not nc_config.path.exists() and "direct-pw" not in nextcloud_server.revoked
 
 
 def test_nextcloud_login_flow_legacy_mode(
@@ -1715,6 +1854,19 @@ def test_github_sign_in_never_disturbs_the_working_credential(
     assert _vault_entry("github")["authorized_user_info"]["kind"] == "bearer"
     assert _vault_entry("github")["authorized_user_info"] != working
 
+    # GitHub accepts the new token but the vault refuses to store it →
+    # the mode chosen for it is not written either.
+    working = _vault_entry("github")["authorized_user_info"]
+    auth_server.expiring = auth_server.bad_refresh_token = True
+    tools["authenticate_github"](read_only=True)
+    auth_server.approve(auth_server.pending_codes()[-1])
+    refused = _finish(tools["finish_github_auth"])
+    assert refused["ok"] is False and "invalid refresh_token value" in refused["error"]
+    assert json.loads(gh_config.path.read_text()) == {"read_only": "false"}
+    assert _vault_entry("github")["authorized_user_info"] == working
+    fresh = auth_tools(GitHubAgent())
+    assert json.loads(fresh["check_github_auth"]()) == {"ok": True, "read_only": False}
+
 
 def test_device_polling_ignores_ambient_proxy_settings(
     muse_env: Path,
@@ -1902,7 +2054,9 @@ def test_matrix_oauth_device_flow_registers_client_and_refreshes(
     # The backend renews the short-lived token by itself before it expires.
     backend = MatrixChannelBackend()
     try:
-        backend._client = _matrix_client(auth_server.base_url, cfg["access_token"])
+        # The client of the stored sign-in, as connect() makes it: a renewed token goes
+        # only to a client that names the homeserver, user and device of the sign-in.
+        backend._client = _client_from_config(cfg)
         backend.refresh_if_needed()
         assert backend._client.access_token == "access-1" and auth_server.refreshes == 0
         cfg["expires_at"] = str(time.time() + 30)  # inside the skew
@@ -2035,6 +2189,93 @@ def test_matrix_refresh_never_resurrects_a_cleared_or_replaced_session(
     assert auth_server.revoked == ["access-1"]  # no revocation URL configured this time
 
 
+def _hold_grant(answering: threading.Event, held: threading.Event) -> None:
+    """Say that a refresh grant is being answered, and hold the answer until *held* is set."""
+    answering.set()
+    held.wait(10.0)
+
+
+# A backend of the account in another process: it renews the token and prints the one
+# its client holds then.
+_RENEW_IN_ANOTHER_PROCESS = """
+from kiss.agents.third_party_agents.matrix import matrix_sea
+
+backend = matrix_sea.MatrixChannelBackend()
+backend._client = matrix_sea._client_from_config(matrix_sea._config.load())
+print("ready", flush=True)
+backend.refresh_if_needed()
+print(backend._client.access_token)
+"""
+
+
+def test_matrix_refresh_is_shared_by_the_backends_of_an_account(
+    isolated_kiss_home: Path, auth_server: _AuthServer
+) -> None:
+    """A token one backend renewed reaches the others; a deleted account does not come back."""
+    auth_server.expiring = True
+    auth_server.refresh_tokens["refresh-old"] = "urn:matrix:client:api:*"
+    mx_config.save(
+        {
+            "homeserver_url": auth_server.base_url,
+            "access_token": "old",
+            "refresh_token": "refresh-old",
+            "expires_at": "0",
+            "token_url": f"{auth_server.base_url}/mas/oauth2/token",
+            "oauth_client_id": "mas-client-9",
+        }
+    )
+    first, third = (MatrixChannelBackend() for _ in range(2))
+    for backend in (first, third):
+        backend._client = _matrix_client(auth_server.base_url, "old")
+    # Two backends want the token renewed at once, the second one in another process (a
+    # gateway beside an agent): it waits for the grant of the first and uses its answer.
+    # Both redeemed the refresh token: the server granted one of them, and the other took
+    # the refusal for a logout while the first had not stored its answer yet.
+    answering, held = threading.Event(), threading.Event()
+    auth_server.refresh_hook = functools.partial(_hold_grant, answering, held)
+    renewal = threading.Thread(target=first.refresh_if_needed, daemon=True)
+    renewal.start()
+    assert answering.wait(10.0)
+    with subprocess.Popen(
+        [sys.executable, "-c", _RENEW_IN_ANOTHER_PROCESS], stdout=subprocess.PIPE, text=True
+    ) as other:
+        assert other.stdout is not None and other.stdout.readline() == "ready\n"
+        with pytest.raises(subprocess.TimeoutExpired):
+            other.wait(1.0)
+        assert auth_server.refreshes == 1
+        held.set()
+        renewal.join(10.0)
+        assert not renewal.is_alive() and other.wait(20.0) == 0
+        assert first._client.access_token == other.stdout.read().strip() == "access-1"
+    # A backend that finds the stored token still valid uses it: the one it holds was
+    # replaced by the renewal.
+    third.refresh_if_needed()
+    assert third._client.access_token == "access-1"
+    assert auth_server.refreshes == 1
+    # A client of another account (a new sign-in replaced the stored one) is left alone.
+    third._client.user_id = "@ann:example.org"
+    stored = mx_config.load() or {}
+    mx_config.save({**stored, "access_token": "other", "user_id": "@other:example.org"})
+    third.refresh_if_needed()
+    assert third._client.access_token == "access-1"
+    # So is one that names no user or device (it was made from a hand-written config)
+    # when the sign-in names them, and one of another homeserver.
+    for homeserver, sign_in in (
+        (auth_server.base_url, {"user_id": "@other:example.org", "device_id": "DEVICE2"}),
+        ("https://elsewhere.example", {}),
+    ):
+        unnamed = MatrixChannelBackend()
+        unnamed._client = _matrix_client(homeserver, "hand-supplied")
+        mx_config.save({**stored, "access_token": "other", **sign_in})
+        unnamed.refresh_if_needed()
+        assert unnamed._client.access_token == "hand-supplied"
+    # The account is deleted, its folder with it, while a grant is in flight.
+    mx_config.save({**stored, "expires_at": "0"})
+    auth_server.refresh_hook = functools.partial(shutil.rmtree, mx_config.path.parent)
+    first.refresh_if_needed()
+    assert not mx_config.path.parent.exists()
+
+
 def test_matrix_without_oauth_api_and_failure_paths(
     isolated_kiss_home: Path, auth_server: _AuthServer, refusing_port: int
 ) -> None:
@@ -2108,11 +2349,22 @@ def test_matrix_without_oauth_api_and_failure_paths(
 
 
 @pytest.fixture()
-def fake_signal_cli(tmp_path: Path) -> Path:
-    """Install the scripted signal-cli stand-in and return its path."""
+def fake_signal_cli(tmp_path: Path) -> Iterator[Path]:
+    """Install the scripted signal-cli stand-in and yield its path."""
     binary = tmp_path / "signal-cli"
     install_cli_script(binary, FAKE_SIGNAL_LINK_CLI)
-    return binary
+    yield binary
+    (tmp_path / "fail").touch()  # ends a stand-in that a failed test left waiting for the phone
+
+
+def _link_files() -> list[str]:
+    """Return the names of the files of link attempts in the Signal account's folder."""
+    return sorted(path.name for path in sg_config.account_path().glob("link-qr-*"))
+
+
+def _no_link_files() -> bool:
+    """Whether every link attempt has removed its files (a cancelled one does as it ends)."""
+    return not _link_files()
 
 
 def test_signal_link_flow_renders_qr_and_records_linked_account(
@@ -2136,7 +2388,7 @@ def test_signal_link_flow_renders_qr_and_records_linked_account(
     assert len(qr_text.splitlines()) >= 10 and set(qr_text) <= set(" \u2580\u2584\u2588\n")
     assert qr_text in started["instructions"]
     page = Path(started["qr_page"])
-    assert page.name == "link-qr.html"
+    assert page.parent == sg_config.account_path() and page.name in _link_files()
     # NTFS has no POSIX mode bits: chmod(0o600) is a no-op there.
     assert IS_WINDOWS or (page.stat().st_mode & 0o777) == 0o600
     html = page.read_text()
@@ -2244,6 +2496,160 @@ def test_signal_link_failure_paths(isolated_kiss_home: Path, fake_signal_cli: Pa
         "ok": False,
         "error": "Signal linking failed: the sign-in request expired before it was approved",
     }
+
+
+def test_signal_link_ends_what_its_launcher_left_running(
+    isolated_kiss_home: Path, fake_signal_cli: Path
+) -> None:
+    """A process that outlives the launcher with its output open neither stalls the link nor stays.
+
+    The output was read from a pipe.  With the launcher gone and the pipe
+    still open in that process, the session waited on its reader for ever:
+    finish_signal_auth() kept answering 'pending' and the process ran on.
+    """
+    state = fake_signal_cli.parent
+    (state / "orphan").touch()
+    tools = auth_tools(SignalAgent())
+    started = json.loads(tools["authenticate_signal"](signal_cli_path=str(fake_signal_cli)))
+    assert started["status"] == "consent_required"
+    (state / "scanned").touch()
+    done = _finish(tools["finish_signal_auth"], attempts=100)
+    assert done == {"ok": True, "message": "Signal linked.", "phone_number": "+15550001111"}
+    assert not pid_alive(int((state / "orphan-pid").read_text())) and _link_files() == []
+    # Ended by a SIGTERM, which it records; Windows has none and terminates its job.
+    assert IS_WINDOWS or (state / "orphan-ended").exists()
+
+
+def _interrupt(*_: object) -> None:
+    """``sys.monitoring`` callback: raise in the function that is returning."""
+    raise KeyboardInterrupt
+
+
+@pytest.mark.parametrize(
+    "returning",
+    [_start_capture, ConsentSession.register, SignalLinkSession.__init__],
+    ids=["start", "registration", "constructor"],
+)
+def test_signal_link_interrupted_on_its_way_to_its_poll_thread_has_an_owner(
+    isolated_kiss_home: Path, fake_signal_cli: Path, returning: Any
+) -> None:
+    """An interrupt raised as a step of starting the link returns leaves no process or file.
+
+    As the start of ``signal-cli link`` returned, the clean-up began after
+    it, so the command ran on with nothing left to end it.  The session was
+    registered by the auth tool once its constructor had returned: an
+    interrupt in between left the command without an owner too.  A session
+    that was made is the active sign-in now, and is ended as one.
+    """
+    session = SignalLinkSession.__new__(SignalLinkSession)
+    monitoring, code = sys.monitoring, returning.__code__
+    returned = monitoring.events.PY_RETURN
+    hook = "kiss.tests interrupt the start of signal-cli link"
+    tool = next(i for i in range(6) if monitoring.get_tool(i) is None)
+    try:  # from before the hook is installed: it is removed however far that got
+        monitoring.use_tool_id(tool, hook)
+        monitoring.register_callback(tool, returned, _interrupt)
+        monitoring.set_local_events(tool, code, returned)
+        with pytest.raises(KeyboardInterrupt):
+            SignalLinkSession.__init__(session, str(fake_signal_cli))
+    finally:
+        if monitoring.get_tool(tool) == hook:
+            monitoring.set_local_events(tool, code, 0)
+            monitoring.register_callback(tool, returned, None)
+            monitoring.free_tool_id(tool)
+    if ConsentSession._active.get("signal") is session:
+        ConsentSession.cancel_active("signal")
+        session._thread.join(timeout=15)
+    assert not pid_alive(session._process.pid) and _link_files() == []
+
+
+@pytest.mark.parametrize(
+    ("script", "uri"),
+    [
+        (  # written in two pieces, by a command that runs on
+            "import sys, time\nsys.stdout.write('sgnl://linkdevice?uuid=first')\n"
+            "sys.stdout.flush()\ntime.sleep(0.6)\nprint('-second', flush=True)\ntime.sleep(60)\n",
+            "sgnl://linkdevice?uuid=first-second",
+        ),
+        (  # the last output, without a newline, of a command that exits
+            "import sys\nsys.stdout.write('sgnl://linkdevice?uuid=last')\n",
+            "sgnl://linkdevice?uuid=last",
+        ),
+    ],
+)
+def test_signal_link_shows_the_uri_once_its_line_is_whole(
+    isolated_kiss_home: Path, tmp_path: Path, script: str, uri: str
+) -> None:
+    """The provisioning URI is shown whole: a line that is still being written is not one yet."""
+    binary = tmp_path / "signal-cli"
+    install_cli_script(binary, "#!/usr/bin/env python3\n" + script)
+    tools = auth_tools(SignalAgent())
+    started = json.loads(tools["authenticate_signal"](signal_cli_path=str(binary)))
+    assert started["verification_uri"] == uri
+    assert tools["clear_signal_auth"]() == "Signal configuration cleared."
+    assert wait_until(_no_link_files, timeout=30.0)
+
+
+def test_signal_kept_messages_do_not_outlive_their_sign_in(isolated_kiss_home: Path) -> None:
+    """A clear and the sign-in of another number remove the inbox; the same number keeps it."""
+    tools = auth_tools(SignalAgent())
+    inbox = sg_config.account_path("inbox.json")
+    inbox.parent.mkdir(parents=True, exist_ok=True)
+    for number, kept in (("+15550001111", False), ("+15550001111", True), ("+15550002222", False)):
+        inbox.write_text('[{"text": "received before"}]')
+        assert json.loads(tools["authenticate_signal"](number))["ok"] is True
+        assert inbox.exists() is kept
+    inbox.write_text('[{"text": "received before"}]')
+    assert tools["clear_signal_auth"]() == "Signal configuration cleared."
+    assert not inbox.exists()
+
+
+def test_signal_link_started_again_keeps_its_own_page(
+    isolated_kiss_home: Path, fake_signal_cli: Path
+) -> None:
+    """The attempt that replaces a pending link keeps its page when the replaced one ends.
+
+    Both attempts wrote one page path, and the replaced attempt deleted,
+    on its way out, the page its successor had just written.  Each attempt
+    has files of its own now; those a killed process left behind go when
+    the next attempt starts.
+    """
+    folder = sg_config.account_path()
+    folder.mkdir(parents=True, exist_ok=True)
+    abandoned, recent = folder / "link-qr-abandoned.html", folder / "link-qr-recent.log"
+    abandoned.touch()
+    recent.touch()
+    long_ago = time.time() - 3600
+    os.utime(abandoned, (long_ago, long_ago))
+    tools = auth_tools(SignalAgent())
+    first = json.loads(tools["authenticate_signal"](signal_cli_path=str(fake_signal_cli)))
+    replaced = ConsentSession._active["signal"]
+    second = json.loads(tools["authenticate_signal"](signal_cli_path=str(fake_signal_cli)))
+    replaced._thread.join(timeout=15)
+    assert not replaced._thread.is_alive() and not Path(first["qr_page"]).exists()
+    assert "uuid=abc-123" in Path(second["qr_page"]).read_text()
+    assert not abandoned.exists() and recent.exists()
+    current = ConsentSession._active["signal"]
+    assert tools["clear_signal_auth"]() == "Signal configuration cleared."
+    current._thread.join(timeout=15)
+    assert _link_files() == [recent.name]
+
+
+def test_signal_link_without_a_poll_thread_ends_signal_cli_itself(
+    isolated_kiss_home: Path, fake_signal_cli: Path
+) -> None:
+    """An attempt that no poll thread will end stops signal-cli and deletes its files itself.
+
+    A provisioning URI that no QR code holds fails the making of the page:
+    signal-cli was left running, with no session that could be cancelled.
+    """
+    state = fake_signal_cli.parent
+    (state / "long-uri").touch()
+    tools = auth_tools(SignalAgent())
+    failed = json.loads(tools["authenticate_signal"](signal_cli_path=str(fake_signal_cli)))
+    assert failed["ok"] is False and "version" in failed["error"]  # the QR library's refusal
+    assert not pid_alive(int((state / "pid").read_text()))
+    assert _link_files() == [] and "signal" not in ConsentSession._active
 
 
 def _fetch_tokens(base_url: str, codes: list[str], errors: list[BaseException]) -> None:

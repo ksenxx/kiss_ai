@@ -74,6 +74,8 @@ globalThis.document = {
   querySelector: () => null,
   readyState: 'complete',
   addEventListener: () => {},
+  // The shim marks the body while the sign-in view is shown.
+  body: {classList: {add: () => {}, remove: () => {}}},
 };
 globalThis.window = globalThis;
 globalThis.dispatchEvent = () => {};

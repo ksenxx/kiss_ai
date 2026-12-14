@@ -3,11 +3,12 @@
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
 
-// End-to-end (JSDOM) tests for the SOURCE CONTROL header badge poll:
-// once the daemon is connected, main.js asks git for the workspace's
-// status every 5 s (gitStatus only, under the current token) so the
-// badge counts the files being modified even while the section is
-// folded; the poll pauses while the page is hidden or the daemon is
+// End-to-end (JSDOM) tests for the badge poll of the Explorer · Source
+// Control header: once the daemon is connected, main.js asks git for
+// the workspace's status every 5 s (gitStatus only, under the current
+// token) so the badge counts the files being modified even while the
+// section is folded or shows the Explorer, the tab picked on a first
+// visit; the poll pauses while the page is hidden or the daemon is
 // away, and a workspace the view has not loaded yet is loaded whole.
 
 'use strict';
@@ -60,6 +61,11 @@ function statusReply(token, n) {
   };
 }
 
+/** Pick the Source Control tab: its view is then the one on show. */
+function showSourceControl(win) {
+  byId(win, 'meta-scm-tab').click();
+}
+
 function setHidden(win, hidden) {
   Object.defineProperty(win.document, 'hidden', {
     configurable: true,
@@ -77,7 +83,7 @@ function subjects(win) {
 
 function testBadgeFollowsTheWorkingTree() {
   const {win, posted, clock} = makePage();
-  const section = byId(win, 'meta-scm');
+  const section = byId(win, 'meta-explorer');
   // Folded: the view itself is not loaded, only the badge matters.
   if (!section.classList.contains('collapsed'))
     section
@@ -172,6 +178,24 @@ function testNoWorkspaceNoPoll() {
     n,
     'without a workspace there is nothing to count',
   );
+  // A workspace with a changed file, counted behind the Explorer's
+  // tab (the one picked).  Once the chat has no workspace again the
+  // count, of a repository that is no longer the chat's, goes at once,
+  // out of sight as the Source Control view is, and git is asked for
+  // nothing.
+  send(win, {type: 'configData', config: {work_dir: WD}});
+  clock.tick(5000);
+  send(win, statusReply(lastToken(posted), 1));
+  assert.strictEqual(byId(win, 'scm-hdr-count').textContent, '1');
+  const asked = ofType(posted, 'gitStatus').length;
+  send(win, {type: 'configData', config: {work_dir: ''}});
+  assert.strictEqual(
+    byId(win, 'scm-hdr-count').textContent,
+    '',
+    'the count goes with the workspace, whichever tab is picked',
+  );
+  clock.tick(20000);
+  assert.strictEqual(ofType(posted, 'gitStatus').length, asked);
   win.close();
   console.log('  ok - no workspace, no poll');
 }
@@ -210,6 +234,7 @@ function lastToken(posted) {
 function testUnchangedPollReplyKeepsFocus() {
   const {win, posted, clock} = makePage();
   const doc = win.document;
+  showSourceControl(win);
   send(win, {type: 'daemonStatus', connected: true});
   send(win, {type: 'configData', config: {work_dir: WD}});
   const tok = lastToken(posted);
@@ -380,6 +405,7 @@ function testOneOutstandingStatusRequest() {
 // the graph is rebuilt from the fresh pair, not from the old log.
 function testAMovedHeadReloadsTheLog() {
   const {win, posted, clock} = makePage();
+  showSourceControl(win);
   const worktree = (reply, head) =>
     Object.assign(reply, {
       worktrees: [
@@ -480,6 +506,7 @@ function commitEntry(sha, parents, subject) {
 // `HEAD -> main` until the next full refresh.
 function testACheckoutAtTheSameCommitReloadsTheLog() {
   const {win, posted, clock} = makePage();
+  showSourceControl(win);
   const doc = win.document;
   const A = 'a1b2c3d';
   const head = () => doc.querySelector('#scm-graph .scm-ref.is-head');
@@ -520,6 +547,33 @@ function testACheckoutAtTheSameCommitReloadsTheLog() {
   clock.tick(5000);
   send(win, onBranch(statusReply(lastToken(posted), 1), 'feature'));
   assert.strictEqual(ofType(posted, 'gitLog').length, logs + 1);
+
+  // Audit 2026-12-13 (W4-7): the log is read by a git call of its own.
+  // One that ran during a temporary checkout (a script on `scratch`
+  // for a moment) names a branch no status reports: the status that
+  // repeats asks it again, once, and leaves the unchanged rows alone.
+  const dirtyMain = () => {
+    const reply = onBranch(statusReply(lastToken(posted), 1), 'main');
+    reply.worktrees[0].changes = reply.changes;
+    return reply;
+  };
+  clock.tick(5000);
+  send(win, dirtyMain());
+  send(win, logOn(lastMsg(posted, 'gitLog').token, 'scratch'));
+  assert.strictEqual(head().textContent, 'scratch', 'setup: the odd log shows');
+  const row = doc.querySelector('#scm-changes .scm-row');
+  for (let tick = 0; tick < 2; tick += 1) {
+    clock.tick(5000);
+    send(win, dirtyMain());
+    assert.strictEqual(
+      ofType(posted, 'gitLog').length,
+      logs + 3,
+      'BUG - a repeated status left the log of the temporary checkout',
+    );
+  }
+  send(win, logOn(lastMsg(posted, 'gitLog').token, 'main'));
+  assert.strictEqual(head().textContent, 'main', 'the graph is repaired');
+  assert.ok(row.isConnected, 'the unchanged file row was not rebuilt');
   win.close();
   console.log('  ok - a checkout at the same commit reloads the log');
 }
@@ -531,6 +585,7 @@ function testACheckoutAtTheSameCommitReloadsTheLog() {
 // refresh.
 function testAFailedLogIsAskedAgain() {
   const {win, posted, clock} = makePage();
+  showSourceControl(win);
   const doc = win.document;
   const graph = () => byId(win, 'scm-graph').textContent;
   const withTree = reply =>
@@ -582,6 +637,7 @@ function testAFailedLogIsAskedAgain() {
 // so the log is rightly not re-asked -- and the badges must still move.
 function testStatusOnlyWorktreeChangesRepaintTheBadges() {
   const {win, posted, clock} = makePage();
+  showSourceControl(win);
   const doc = win.document;
   const A = 'a'.repeat(40);
   const B = 'b'.repeat(40);
@@ -657,6 +713,7 @@ function testStatusOnlyWorktreeChangesRepaintTheBadges() {
 // for the status-only poll (testAMovedHeadReloadsTheLog).
 function testAFullRefreshAsksTheLogOnce() {
   const {win, posted} = makePage();
+  showSourceControl(win);
   const withTree = (reply, head) => {
     const tree = worktreeEntry(WD, 'repo', head, true);
     tree.changes = reply.changes || [];

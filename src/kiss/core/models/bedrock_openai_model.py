@@ -195,15 +195,15 @@ class BedrockOpenAIModel(OpenAICompatibleModel2):
         self._api_model_name = bedrock_model_id(model_name)
         self._aws_settings = settings
 
-    def _catalog_thinking_level(self) -> str | None:
+    def _catalog_thinking_level(self, registered: dict[str, Any] | None = None) -> str | None:
         """Return the catalog's reasoning effort: this id's entry's, else its ``gpt-*`` model's.
 
         An inference-profile id the catalog does not list (another
         geography's) is the same OpenAI model, so it runs at that model's
         level, as an unlisted Claude id runs at its ``claude-*`` entry's.
         """
-        return _model_thinking_level(self.model_name) or _model_thinking_level(
-            bedrock_openai_name(self.model_name) or ""
+        return _model_thinking_level(self.model_name, registered) or _model_thinking_level(
+            bedrock_openai_name(self.model_name) or "", registered
         )
 
     def _ensure_client(self) -> None:

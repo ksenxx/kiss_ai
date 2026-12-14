@@ -50,7 +50,7 @@ class FrameFlow[Frame]:
     def __init__(
         self,
         send: Callable[[str, Frame], None],
-        schedule: Callable[[float, Callable[[], None]], None],
+        schedule: Callable[[float, Callable[[], None]], object],
     ) -> None:
         """Set up the flow of one page.
 

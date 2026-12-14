@@ -27,14 +27,17 @@ late-charge policy in a history database of the test's own.
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from kiss.agents.sorcar import machine_channel
+from kiss.agents.sorcar import machines as mach
 from kiss.agents.sorcar import persistence as th
-from kiss.agents.sorcar.agent_dispatch import _attribute_dispatch_usage
+from kiss.agents.sorcar.agent_dispatch import _attribute_dispatch_usage, _machine_name
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.daemon_client import TaskResult, _Observed
 from kiss.server.task_update import charge_remote_subtask_usage
@@ -47,6 +50,7 @@ from kiss.tests.agents.sorcar.test_audit1103_remote_costs import (
     _task,
 )
 from kiss.tests.agents.sorcar.test_history_date_range import _redirect, _restore
+from kiss.tests.server.pause import Pause
 
 A, B = "a" * 32, "b" * 32
 
@@ -75,8 +79,11 @@ def _spend(task: str, cost: float, kind: str = "result") -> dict[str, Any]:
     }
 
 
-def _fold(events: list[dict[str, Any]]) -> tuple[str, TaskResult]:
-    """Fold a run of *events* on the machine ``box`` into a finished $10 parent; return both."""
+def _fold(events: list[dict[str, Any]], machine_id: str = "") -> tuple[str, TaskResult]:
+    """Fold a run of *events* on the machine ``box`` into a finished $10 parent; return both.
+
+    *machine_id* is who ``box`` was when the run was sent, when the test registers machines.
+    """
     seen = _Observed(run_token="run")
     charged: dict[str, dict[str, Any]] = {}
     for event in events:
@@ -85,8 +92,50 @@ def _fold(events: list[dict[str, Any]]) -> tuple[str, TaskResult]:
     parent = _task(OPUS, 10.0, 1000, 10)
     _attribute_dispatch_usage(
         ChatSorcarAgent("multiblock-parent"), result, parent_task_id=parent, machine="box",
+        machine_id=machine_id,
     )
     return parent, result
+
+
+def _rename_the_machine_called_box(_frame_locals: dict[str, Any]) -> bool:
+    """Rename the machine the registry calls ``box`` to ``desk`` as its daemon does; hold no one."""
+    registry = mach.load_machines()
+    if any(machine.name == "box" for machine in registry):
+        mach.save_machines([
+            dataclasses.replace(machine, name="desk") if machine.name == "box" else machine
+            for machine in registry
+        ])
+        th._rename_remote_subtasks_machine("box", "desk")
+    return False
+
+
+def test_a_record_is_filed_under_its_machine_though_its_old_name_went_to_one_renamed_since() -> (
+    None
+):
+    """The fold of a run on a renamed machine ends under that machine's name, by its ids.
+
+    The box became ``lab`` while its sub-agent ran, and ``box`` another
+    machine's name.  The fold writes its record under the name the run
+    was sent with, then moves it to the name its machine has now.  The
+    move looked for the record under the first name: the other machine,
+    renamed in between (here as the fold reads the registry), had taken
+    the record along, the move found nothing, and the late spend was
+    asked of a machine that never ran the task.
+    """
+    registry = mach.load_machines()
+    lab, spare = (
+        mach.Machine(name=name, key=machine_channel.encoded(f"the key of {name}".encode()))
+        for name in ("lab", "spare")
+    )
+    try:
+        mach.save_machines([lab, dataclasses.replace(spare, name="box")])
+        with Pause(_machine_name.__code__, _rename_the_machine_called_box):
+            _fold([_announce(A, ASTRA), _spend(A, 1.0)], machine_id=lab.key)
+        assert [machine.name for machine in mach.load_machines()] == ["lab", "desk"]
+    finally:
+        mach.save_machines(registry)
+    assert th._remote_subtask_ids("lab", 0) == [A]
+    assert th._remote_subtask_ids("desk", 0) == []
 
 
 def _records() -> dict[str, tuple[str, float, int, int]]:

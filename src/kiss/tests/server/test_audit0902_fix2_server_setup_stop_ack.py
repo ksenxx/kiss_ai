@@ -295,6 +295,40 @@ class TestSetupStopIsAcknowledgedAndLabelled(TestCase):
         handler.release_cancel.set()
         self._assert_run_ended(handler, state, thread, tab_id, _USER_STOP_LABEL)
 
+    def test_a_stop_for_an_earlier_run_of_the_tab_stops_nothing(self) -> None:
+        """A Stop names the run it was pressed for: one for a run that is over stops none.
+
+        Held back by a dropped connection, the Stop of the task that
+        ran in the tab before arrived once another task ran there, and
+        stopped that one (W6-2).  The page names the run by the start
+        its status announced; the answer to a Stop for another run says
+        so and names the run the tab shows, which the next Stop is for.
+        """
+        tab_id = "setup-stop-earlier-run"
+        handler, state, thread = self._start_parked_run(tab_id)
+        started = self.client.wait_for("status", tab_id, running=True)["startTs"]
+
+        self.client.send({"type": "stop", "tabId": tab_id, "runStartTs": started - 1})
+        ack = self.client.wait_for("stop_ack", tab_id)
+        self.assertEqual((ack["accepted"], ack.get("stale")), (False, True))
+        self.assertEqual(state.run_start_ms, started)
+        deadline = time.monotonic() + 30
+        while len([
+            event for event in list(self.client.events)
+            if (event.get("type"), event.get("tabId"), event.get("startTs"))
+            == ("status", tab_id, started)
+        ]) < 2:  # the run's own status, then the one that answers the Stop
+            self.assertLess(time.monotonic(), deadline, "no status after the refused Stop")
+            time.sleep(0.05)
+        assert state.stop_event is not None
+        self.assertFalse(state.stop_event.is_set(), "the Stop of another run stopped this one")
+
+        self.client.send({"type": "stop", "tabId": tab_id, "runStartTs": started})
+        self.client.wait_for("stop_ack", tab_id, accepted=True)
+        self.assertTrue(handler.cancel_logged.wait(timeout=15), "the run was not stopped")
+        handler.release_cancel.set()
+        self._assert_run_ended(handler, state, thread, tab_id, _USER_STOP_LABEL)
+
     def test_setup_error_is_still_reported_as_failure(self) -> None:
         """A non-interrupt setup failure keeps its diagnostic label."""
         tab_id = "setup-error"

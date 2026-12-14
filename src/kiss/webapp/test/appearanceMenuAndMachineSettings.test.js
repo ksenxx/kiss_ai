@@ -63,21 +63,24 @@ function testBedrockSubpanel() {
     win.document.querySelectorAll('#settings-panel .config-subpanel'),
   ).map(el => el.querySelector('.config-subpanel-toggle').id);
   assert.deepStrictEqual(
-    subpanels,
+    subpanels.slice(0, 3),
+    ['internet-access-toggle', 'voice-speech-toggle', 'sounds-toggle'],
+    'Internet access is the first subpanel, Voice and Speech the one after it, ' +
+      'then Sounds',
+  );
+  assert.deepStrictEqual(
+    subpanels.slice(-5),
     [
-      'internet-access-toggle',
-      'voice-speech-toggle',
       'api-keys-toggle',
       'custom-models-toggle',
       'bedrock-toggle',
       'claude-code-toggle',
       'codex-toggle',
     ],
-    'Internet access is the first subpanel, Voice and Speech the one after it, ' +
-      'Bedrock the one after Custom Models, Claude Code after it, Codex last',
+    'Bedrock is the subpanel after Custom Models, Claude Code after it, Codex last',
   );
   // The subpanels end the form: one divider under the fields and
-  // buttons, then the seven of them with nothing in between.
+  // buttons, then the subpanels with nothing in between.
   const first = byId(win, 'internet-access-toggle').parentElement;
   assert.ok(
     first.previousElementSibling.classList.contains('config-divider'),
@@ -410,6 +413,27 @@ function testSettingsOpenForTheSelectedMachine() {
     'saveMyModel is for gpu-box',
   );
   assert.strictEqual(save.name, 'new-model');
+
+  // A read of the sheet that the machine did not answer is not its
+  // refusal of that Add: the name box stays empty for the next model.
+  send(win, {
+    type: 'myModelsData',
+    forwarded: true,
+    machine: 'gpu-box',
+    command: 'getMyModels',
+    error: 'gpu-box (ssh me@gpu) did not answer',
+  });
+  assert.strictEqual(byId(win, 'cfg-custom-model-name').value, '');
+  // Its refusal of the Add itself brings the name back.
+  send(win, {
+    type: 'myModelsData',
+    forwarded: true,
+    machine: 'gpu-box',
+    command: 'saveMyModel',
+    generation: save.generation,
+    error: 'Could not write MY_MODELS.json',
+  });
+  assert.strictEqual(byId(win, 'cfg-custom-model-name').value, 'new-model');
 
   // A machine that does not answer is reported, not painted as blank.
   send(win, {

@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import sqlite3
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +26,7 @@ from kiss.core import guest
 CHAT_DB = Path.home() / "Library" / "Messages" / "chat.db"
 
 # Messages stores dates as nanoseconds since 2001-01-01 00:00:00 UTC.
-_APPLE_EPOCH = 978307200
+_APPLE_EPOCH = datetime(2001, 1, 1, tzinfo=UTC)
 _GROUP_CHAT_STYLE = 43
 
 _CONVERSATIONS_SQL = """
@@ -75,21 +75,31 @@ GUEST_REFUSAL = (
 )
 
 
-def _connect(db_path: Path) -> sqlite3.Connection:
-    """Open *db_path* read-only.
+def _connect(db_path: Path, limit: int) -> sqlite3.Connection:
+    """Open *db_path* read-only, in one read transaction, for a read of *limit* rows.
+
+    A ``SELECT`` alone starts no transaction that outlasts it: without
+    the ``BEGIN``, a chat and its participants (a message and its
+    attachments), read by two statements, could come from two versions
+    of the database when Messages commits in between.
 
     Raises:
+        ValueError: For a negative *limit*, which SQLite reads as "no limit".
         kiss.core.guest.Refused: For a guest of the machine.
     """
+    if limit < 0:
+        raise ValueError(f"limit must not be negative: {limit}")
     if guest.active():
         raise guest.Refused(GUEST_REFUSAL)
-    return sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)
+    conn = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)
+    conn.execute("BEGIN")
+    return conn
 
 
 def apple_time_to_iso(value: int) -> str:
     """Convert a Messages date (nanoseconds since 2001-01-01 UTC) to local ISO 8601."""
-    seconds = value / 1e9 + _APPLE_EPOCH
-    return datetime.fromtimestamp(seconds, UTC).astimezone().isoformat(timespec="seconds")
+    moment = _APPLE_EPOCH + timedelta(seconds=value // 10**9)
+    return moment.astimezone().isoformat(timespec="seconds")
 
 
 def iso_to_apple_time(value: str) -> int:
@@ -97,7 +107,7 @@ def iso_to_apple_time(value: str) -> int:
     moment = datetime.fromisoformat(value)
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=UTC)
-    return int((moment.timestamp() - _APPLE_EPOCH) * 1e9)
+    return (moment - _APPLE_EPOCH) // timedelta(microseconds=1) * 1000
 
 
 def _is_tapback(associated_message_type: int) -> bool:
@@ -152,7 +162,7 @@ def list_conversations(db_path: Path, limit: int) -> list[dict[str, Any]]:
         One dict per chat: id (the chat guid), identifier, name,
         service, is_group, participants and last_message_at.
     """
-    with closing(_connect(db_path)) as conn:
+    with closing(_connect(db_path, limit)) as conn:
         rows = conn.execute(_CONVERSATIONS_SQL, (limit,)).fetchall()
         return [
             {
@@ -187,7 +197,7 @@ def list_messages(db_path: Path, chat_id: str, since: str, limit: int) -> list[d
         service, text, is_reaction and attachments.
     """
     since_value = iso_to_apple_time(since) if since else 0
-    with closing(_connect(db_path)) as conn:
+    with closing(_connect(db_path, limit)) as conn:
         rows = conn.execute(
             _MESSAGES_SQL, (chat_id, chat_id, chat_id, since_value, limit)
         ).fetchall()

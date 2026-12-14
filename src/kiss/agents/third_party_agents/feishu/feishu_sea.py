@@ -25,6 +25,7 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     ChannelConfig,
     ToolMethodBackend,
     channel_main,
+    dump_bounded,
 )
 from kiss.core.browser_handoff import portal_handoff
 from kiss.core.config import kiss_home
@@ -87,11 +88,24 @@ class FeishuChannelBackend(ToolMethodBackend):
             self._connection_info = f"Feishu connection failed: {e}"
             return False
 
+    def _connected_client(self) -> Any:
+        """Return the SDK client of the stored sign-in.
+
+        Raises:
+            RuntimeError: Feishu is not connected (never signed in, or the
+                sign-in was cleared after the tools were handed out).
+        """
+        client = self._client  # read once: a clear between a check and a second read returns None
+        if client is None:
+            raise RuntimeError("Not connected to Feishu")
+        return client
+
     def poll_messages(
         self, channel_id: str, oldest: str, limit: int = 10
     ) -> tuple[list[dict[str, Any]], str]:
         """Poll Feishu chat for new messages."""
-        if not self._client or not channel_id:  # pragma: no branch
+        client = self._client
+        if not client or not channel_id:  # pragma: no branch
             return [], oldest
         try:
             from lark_oapi.api.im.v1 import ListMessageRequest
@@ -103,7 +117,7 @@ class FeishuChannelBackend(ToolMethodBackend):
                 .page_size(limit)
                 .build()
             )
-            resp = self._client.im.v1.message.list(req)
+            resp = client.im.v1.message.list(req)
             if not resp.success():  # pragma: no branch
                 return [], oldest
             messages: list[dict[str, Any]] = []
@@ -139,8 +153,7 @@ class FeishuChannelBackend(ToolMethodBackend):
         Raises:
             RuntimeError: If not connected or the Feishu API reports a failure.
         """
-        if not self._client:
-            raise RuntimeError("Not connected to Feishu")
+        client = self._connected_client()
         from lark_oapi.api.im.v1 import CreateMessageRequest, CreateMessageRequestBody
 
         body = (
@@ -150,13 +163,8 @@ class FeishuChannelBackend(ToolMethodBackend):
             .content(json.dumps({"text": text}))
             .build()
         )
-        req = (
-            CreateMessageRequest.builder()
-            .receive_id_type("chat_id")
-            .request_body(body)
-            .build()
-        )
-        resp = self._client.im.v1.message.create(req)
+        req = CreateMessageRequest.builder().receive_id_type("chat_id").request_body(body).build()
+        resp = client.im.v1.message.create(req)
         if not resp.success():
             raise RuntimeError(resp.msg)
 
@@ -174,8 +182,8 @@ class FeishuChannelBackend(ToolMethodBackend):
         Returns:
             JSON string with ok status and message id.
         """
-        assert self._client is not None
         try:
+            client = self._connected_client()
             from lark_oapi.api.im.v1 import CreateMessageRequest, CreateMessageRequestBody
 
             body = (
@@ -191,7 +199,7 @@ class FeishuChannelBackend(ToolMethodBackend):
                 .request_body(body)
                 .build()
             )
-            resp = self._client.im.v1.message.create(req)
+            resp = client.im.v1.message.create(req)
             if not resp.success():  # pragma: no branch
                 return json.dumps({"ok": False, "error": resp.msg})
             return json.dumps({"ok": True, "message_id": resp.data.message_id or ""})
@@ -208,8 +216,8 @@ class FeishuChannelBackend(ToolMethodBackend):
         Returns:
             JSON string with ok status and reply message id.
         """
-        assert self._client is not None
         try:
+            client = self._connected_client()
             from lark_oapi.api.im.v1 import ReplyMessageRequest, ReplyMessageRequestBody
 
             body = (
@@ -219,7 +227,7 @@ class FeishuChannelBackend(ToolMethodBackend):
                 .build()
             )
             req = ReplyMessageRequest.builder().message_id(message_id).request_body(body).build()
-            resp = self._client.im.v1.message.reply(req)
+            resp = client.im.v1.message.reply(req)
             if not resp.success():  # pragma: no branch
                 return json.dumps({"ok": False, "error": resp.msg})
             return json.dumps({"ok": True, "message_id": resp.data.message_id or ""})
@@ -235,12 +243,12 @@ class FeishuChannelBackend(ToolMethodBackend):
         Returns:
             JSON string with ok status.
         """
-        assert self._client is not None
         try:
+            client = self._connected_client()
             from lark_oapi.api.im.v1 import DeleteMessageRequest
 
             req = DeleteMessageRequest.builder().message_id(message_id).build()
-            resp = self._client.im.v1.message.delete(req)
+            resp = client.im.v1.message.delete(req)
             if not resp.success():  # pragma: no branch
                 return json.dumps({"ok": False, "error": resp.msg})
             return json.dumps({"ok": True})
@@ -265,8 +273,8 @@ class FeishuChannelBackend(ToolMethodBackend):
         Returns:
             JSON string with message list.
         """
-        assert self._client is not None
         try:
+            client = self._connected_client()
             from lark_oapi.api.im.v1 import ListMessageRequest
 
             builder = (
@@ -280,7 +288,7 @@ class FeishuChannelBackend(ToolMethodBackend):
             if end_time:  # pragma: no branch
                 builder = builder.end_time(end_time)
             req = builder.build()
-            resp = self._client.im.v1.message.list(req)
+            resp = client.im.v1.message.list(req)
             if not resp.success():  # pragma: no branch
                 return json.dumps({"ok": False, "error": resp.msg})
             messages = []
@@ -293,7 +301,7 @@ class FeishuChannelBackend(ToolMethodBackend):
                         "sender_id": item.sender.id if item.sender else "",
                     }
                 )
-            return json.dumps({"ok": True, "messages": messages}, indent=2)[:8000]
+            return dump_bounded({"ok": True, "messages": messages})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -305,16 +313,20 @@ class FeishuChannelBackend(ToolMethodBackend):
             page_token: Pagination token.
 
         Returns:
-            JSON string with chat list (chat_id, name, description).
+            JSON string with chat list (chat_id, name, description) and
+            the ``page_token`` of the page that follows.  A page too
+            long for one result comes cut, with ``"truncated": true``
+            and without ``page_token``, which would skip the chats cut:
+            ask for it again with a smaller ``page_size``.
         """
-        assert self._client is not None
         try:
+            client = self._connected_client()
             from lark_oapi.api.im.v1 import ListChatRequest
 
             req_builder = ListChatRequest.builder().page_size(page_size)
             if page_token:  # pragma: no branch
                 req_builder = req_builder.page_token(page_token)
-            resp = self._client.im.v1.chat.list(req_builder.build())
+            resp = client.im.v1.chat.list(req_builder.build())
             if not resp.success():  # pragma: no branch
                 return json.dumps({"ok": False, "error": resp.msg})
             chats = [
@@ -328,7 +340,7 @@ class FeishuChannelBackend(ToolMethodBackend):
             result: dict[str, Any] = {"ok": True, "chats": chats}
             if resp.data.page_token:  # pragma: no branch
                 result["page_token"] = resp.data.page_token
-            return json.dumps(result, indent=2)[:8000]
+            return dump_bounded(result)
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -341,12 +353,12 @@ class FeishuChannelBackend(ToolMethodBackend):
         Returns:
             JSON string with chat details.
         """
-        assert self._client is not None
         try:
+            client = self._connected_client()
             from lark_oapi.api.im.v1 import GetChatRequest
 
             req = GetChatRequest.builder().chat_id(chat_id).build()
-            resp = self._client.im.v1.chat.get(req)
+            resp = client.im.v1.chat.get(req)
             if not resp.success():  # pragma: no branch
                 return json.dumps({"ok": False, "error": resp.msg})
             data = resp.data
@@ -373,12 +385,12 @@ class FeishuChannelBackend(ToolMethodBackend):
         Returns:
             JSON string with user info.
         """
-        assert self._client is not None
         try:
+            client = self._connected_client()
             from lark_oapi.api.contact.v3 import GetUserRequest
 
             req = GetUserRequest.builder().user_id(user_id).user_id_type(user_id_type).build()
-            resp = self._client.contact.v3.user.get(req)
+            resp = client.contact.v3.user.get(req)
             if not resp.success():  # pragma: no branch
                 return json.dumps({"ok": False, "error": resp.msg})
             user = resp.data.user

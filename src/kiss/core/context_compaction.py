@@ -59,6 +59,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -156,26 +157,33 @@ ARGUMENT_PREVIEW_CHARS = 120
 """Leading characters of a compacted argument kept in its stub."""
 
 
-def _names_by_call_id(conversation: list[Any]) -> dict[str, str]:
-    """Map every tool-call id in *conversation* to its tool name."""
-    names: dict[str, str] = {}
-    for message in conversation:
-        if not isinstance(message, dict):
-            continue
-        if message.get("type") == "function_call":
-            names[str(message.get("call_id"))] = str(message.get("name", ""))
-            continue
-        if message.get("role") != "assistant":
-            continue
+_Call = tuple[int, str]
+"""A tool call: the index of the message that makes it, and its id.  The id alone does
+not tell it: a provider may give a call of a later turn the id of an earlier one (the id
+of a Chat-Completions call is kept as it came)."""
+
+
+def _call_names(message: dict[str, Any]) -> dict[str, str | None]:
+    """Map the id of every tool call *message* makes to its tool name.
+
+    ``None`` for an id it gives to two of its calls: nothing tells which
+    of them a result of that id answers.
+    """
+    made: list[tuple[Any, Any]] = []
+    if message.get("type") == "function_call":
+        made.append((message.get("call_id"), message.get("name", "")))
+    elif message.get("role") == "assistant":
         for call in message.get("tool_calls") or []:
             if isinstance(call, dict):
-                function = call.get("function") or {}
-                names[str(call.get("id"))] = str(function.get("name", ""))
+                made.append((call.get("id"), (call.get("function") or {}).get("name", "")))
         content = message.get("content")
         if isinstance(content, list):
             for block in content:
                 if isinstance(block, dict) and block.get("type") == "tool_use":
-                    names[str(block.get("id"))] = str(block.get("name", ""))
+                    made.append((block.get("id"), block.get("name", "")))
+    names: dict[str, str | None] = {}
+    for call_id, name in made:
+        names[str(call_id)] = None if str(call_id) in names else str(name)
     return names
 
 
@@ -183,46 +191,69 @@ def _is_assistant_turn(message: dict[str, Any]) -> bool:
     return message.get("role") == "assistant" or message.get("type") == "function_call"
 
 
-def _result_slots(conversation: list[Any]) -> list[list[tuple[dict[str, Any], str, str]]]:
-    """Return the ``(holder, key, call_id)`` of every text of each tool result the model has seen.
+def _result_texts(
+    message: dict[str, Any],
+) -> Iterator[tuple[Any, list[tuple[dict[str, Any], str]]]]:
+    """Yield ``(call id, [(holder, key), ...])`` of every tool result in *message* with a text.
 
-    One list per result that has a text, oldest first; ``holder[key]``
+    ``holder[key]`` is a ``str`` text of the result: its one text, or
+    each text part of an Anthropic result made of blocks.
+    """
+    if message.get("role") == "tool" and isinstance(message.get("content"), str):
+        yield message.get("tool_call_id"), [(message, "content")]
+    elif message.get("type") == "function_call_output" and isinstance(message.get("output"), str):
+        yield message.get("call_id"), [(message, "output")]
+    elif message.get("role") == "user" and isinstance(message.get("content"), list):
+        for block in message["content"]:
+            if not isinstance(block, dict) or block.get("type") != "tool_result":
+                continue
+            if isinstance(block.get("content"), str):
+                yield block.get("tool_use_id"), [(block, "content")]
+            elif isinstance(block.get("content"), list):
+                texts = [
+                    (part, "text")
+                    for part in block["content"]
+                    if isinstance(part, dict) and isinstance(part.get("text"), str)
+                ]
+                if texts:
+                    yield block.get("tool_use_id"), texts
+
+
+def _result_slots(conversation: list[Any]) -> list[list[tuple[dict[str, Any], str, _Call, str]]]:
+    """Return ``(holder, key, call, tool)`` of every text of each tool result the model has seen.
+
+    One list per result that has a text, oldest first (an empty one for
+    a result that is never a candidate: it still counts as one of the
+    newest results a compaction keeps); ``holder[key]``
     is a ``str`` text of it: its one text, or each text part of an
-    Anthropic result made of blocks (a result with a picture).  Results
-    appended after the last assistant turn have not been sent to the
-    model yet and are never candidates: compaction runs before a model
-    call, and hiding fresh evidence before the model's first look at it
-    would defeat the tool call that produced it.
+    Anthropic result made of blocks (a result with a picture).  The
+    call is the one the result answers, named with its tool: the newest
+    call of the result's id made before it (:data:`_Call`), or a call
+    of no message and no tool for an id that none was made with.  A
+    result whose id one message gave to two calls answers either: it is
+    never a candidate, so neither it nor the arguments of those calls
+    are compacted on a guess.  Results appended after the last
+    assistant turn have not been sent to the model yet and are never
+    candidates either: compaction runs before a model call, and hiding
+    fresh evidence before the model's first look at it would defeat the
+    tool call that produced it.
     """
     last_turn = max(
         (i for i, m in enumerate(conversation) if isinstance(m, dict) and _is_assistant_turn(m)),
         default=-1,
     )
-    results: list[list[tuple[dict[str, Any], str, str]]] = []
+    results: list[list[tuple[dict[str, Any], str, _Call, str]]] = []
+    newest: dict[str, tuple[_Call, str] | None] = {}
     for index, message in enumerate(conversation):
         if not isinstance(message, dict) or index > last_turn:
             continue
-        if message.get("role") == "tool" and isinstance(message.get("content"), str):
-            results.append([(message, "content", str(message.get("tool_call_id")))])
-        elif message.get("type") == "function_call_output" and isinstance(
-            message.get("output"), str
-        ):
-            results.append([(message, "output", str(message.get("call_id")))])
-        elif message.get("role") == "user" and isinstance(message.get("content"), list):
-            for block in message["content"]:
-                if not isinstance(block, dict) or block.get("type") != "tool_result":
-                    continue
-                call_id = str(block.get("tool_use_id"))
-                if isinstance(block.get("content"), str):
-                    results.append([(block, "content", call_id)])
-                elif isinstance(block.get("content"), list):
-                    texts = [
-                        (part, "text", call_id)
-                        for part in block["content"]
-                        if isinstance(part, dict) and isinstance(part.get("text"), str)
-                    ]
-                    if texts:
-                        results.append(texts)
+        for call_id, name in _call_names(message).items():
+            newest[call_id] = None if name is None else ((index, call_id), name)
+        for call_id, texts in _result_texts(message):
+            answered = newest.get(str(call_id), ((-1, str(call_id)), ""))
+            results.append(
+                [] if answered is None else [(holder, key, *answered) for holder, key in texts]
+            )
     return results
 
 
@@ -346,19 +377,19 @@ class Replacement:
     kind: str
 
 
-def _call_slots(conversation: list[Any]) -> list[tuple[str, str, dict[str, Any], str]]:
-    """Return ``(call_id, tool name, holder, key)`` for every tool call's arguments.
+def _call_slots(conversation: list[Any]) -> list[tuple[_Call, str, dict[str, Any], str]]:
+    """Return ``(call, tool name, holder, key)`` for every tool call's arguments.
 
     ``holder[key]`` is the arguments as the provider shape keeps them: a
     JSON string (Chat Completions ``function.arguments``, Responses
     ``arguments``) or a dict (Anthropic ``tool_use.input``).
     """
-    slots: list[tuple[str, str, dict[str, Any], str]] = []
-    for message in conversation:
+    slots: list[tuple[_Call, str, dict[str, Any], str]] = []
+    for index, message in enumerate(conversation):
         if not isinstance(message, dict):
             continue
         if message.get("type") == "function_call" and isinstance(message.get("arguments"), str):
-            slots.append((str(message.get("call_id")), str(message.get("name", "")),
+            slots.append(((index, str(message.get("call_id"))), str(message.get("name", "")),
                           message, "arguments"))
             continue
         if message.get("role") != "assistant":
@@ -366,14 +397,14 @@ def _call_slots(conversation: list[Any]) -> list[tuple[str, str, dict[str, Any],
         for call in message.get("tool_calls") or []:
             function = call.get("function") if isinstance(call, dict) else None
             if isinstance(function, dict) and isinstance(function.get("arguments"), str):
-                slots.append((str(call.get("id")), str(function.get("name", "")),
+                slots.append(((index, str(call.get("id"))), str(function.get("name", "")),
                               function, "arguments"))
         content = message.get("content")
         if isinstance(content, list):
             for block in content:
                 if (isinstance(block, dict) and block.get("type") == "tool_use"
                         and isinstance(block.get("input"), dict)):
-                    slots.append((str(block.get("id")), str(block.get("name", "")),
+                    slots.append(((index, str(block.get("id"))), str(block.get("name", "")),
                                   block, "input"))
     return slots
 
@@ -448,19 +479,19 @@ def _stubbed_arguments(
 
 
 def _argument_plan(
-    conversation: list[Any], old_call_ids: set[str], table: CompactionTable | None,
+    conversation: list[Any], old_calls: set[_Call], table: CompactionTable | None,
 ) -> list[Replacement]:
-    """Plan the argument stubs of the calls in *old_call_ids* (see :func:`plan_compaction`)."""
+    """Plan the argument stubs of the calls in *old_calls* (see :func:`plan_compaction`)."""
     slots = _call_slots(conversation)
-    calls = [_decoded_call(name, holder[key]) for _call_id, name, holder, key in slots]
+    calls = [_decoded_call(name, holder[key]) for _made, name, holder, key in slots]
     # The last call that touched each file: every earlier Edit/Write of it is superseded.
     last_touch = {
         call[1]: index for index, call in enumerate(calls) if call is not None and call[1]
     }
     plan: list[Replacement] = []
-    for index, (call_id, name, holder, key) in enumerate(slots):
+    for index, (made, name, holder, key) in enumerate(slots):
         call = calls[index]
-        if call is None or call_id not in old_call_ids or name in PROTECTED_ARGUMENT_TOOLS:
+        if call is None or made not in old_calls or name in PROTECTED_ARGUMENT_TOOLS:
             continue
         args, file_path = call
         superseded = bool(file_path) and last_touch[file_path] != index
@@ -510,17 +541,16 @@ def plan_compaction(
     candidates = [slot for result in old for slot in result]
     if not candidates:
         return []
-    names = _names_by_call_id(conversation)
     plan: list[Replacement] = []
-    for holder, key, call_id in candidates:
+    for holder, key, _call, name in candidates:
         text = holder[key]
         if len(text) <= MIN_COMPACT_CHARS or text.startswith(STUB_PREFIX):
             continue
-        if names.get(call_id, "") in PROTECTED_TOOLS:
+        if name in PROTECTED_TOOLS:
             continue
         stub = make_stub(text, table=table)
         plan.append(Replacement(holder, key, stub, len(text) - len(stub), "result"))
-    plan.extend(_argument_plan(conversation, {call_id for _, _, call_id in candidates}, table))
+    plan.extend(_argument_plan(conversation, {call for _, _, call, _ in candidates}, table))
     return plan
 
 
@@ -771,7 +801,7 @@ def reasoning_tokens(
         chars_per_token: Characters per token of the model's visible text
             (:func:`~kiss.core.models.model_families.chars_per_token`).
     """
-    visible = len(text) + sum(len(json.dumps(call, default=str)) for call in function_calls)
+    visible = len(text) + sum(_json_chars(call) for call in function_calls)
     return max(0, output_tokens - int(visible / chars_per_token))
 
 

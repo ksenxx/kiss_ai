@@ -17,28 +17,25 @@
  * they turn on.  The dropdown sends `setTunnelMode` at once (a mode
  * that needs a sign-in or a token waits for it; "Use this tunnel"
  * sends the token); a sign-in button sends `startTunnelLogin` and
- * paints the `tunnelLogin` reply; the status is then polled every 2 s
- * until the tunnel is up (or the sheet closes, or 5 minutes pass).
- * The tunnel controls never travel in `saveConfig`.  The owner of a
- * machine that is signed in also has "People who can sign in": the
- * addresses of `tunnelStatus.allowedUsers`, which Add and a row's
- * confirmed trash button change with `setAllowedUsers` (the whole new
- * list).  A guest, a user the owner let sign in (`isOwner` false),
- * sees who the owner is and none of the controls, nor the remote
- * password.  The subpanel
+ * paints the `tunnelLogin` reply: the page and the code on a card
+ * (signInCard.js, whose own behaviour is in signInCard.test.js), with
+ * the sign-in buttons disabled until the sign-in is over or the
+ * card's Cancel sends `cancelTunnelLogin`.  The status is then polled
+ * every 2 s until the tunnel is up (or the sheet closes, or 5 minutes
+ * pass and no code is on show).
+ * The tunnel controls never travel in `saveConfig`.  The subpanel
  * order is pinned in appearanceMenuAndMachineSettings.test.js;
- * settingsTunnel.coverage.js requires every line of the subpanel's
- * code in main.js to run here.
+ * settingsTunnelSubpanel.test.js covers where the subpanel sits, its
+ * header, the order of what it holds, the remote password and the URL
+ * block; settingsTunnel.coverage.js requires every line of the
+ * subpanel's code in main.js to run in the two suites.
  */
 
 'use strict';
 
 const assert = require('assert');
 const {
-  makePage,
   send,
-  fakeIntervals,
-  lastMsg,
   ofType,
   click,
   byId,
@@ -52,165 +49,26 @@ const {
   typeInto,
   MACHINES,
 } = require('./settings_helpers');
+const {
+  POLL_MS,
+  MODES,
+  STATUS,
+  SIGNED_OUT,
+  SIGNED_IN,
+  PROMPT,
+  last,
+  newPage,
+  onShow,
+  press,
+  panelState,
+  openTunnelPanel,
+  pickMode,
+  installClock,
+} = require('./settingsTunnel_helpers');
 
-const POLL_MS = 2000;
-const MODES = [
-  {id: 'cloudflare', label: 'Free Cloudflare tunnel'},
-  {id: 'cloudflare-named', label: 'Cloudflare tunnel', token: true},
-  {id: 'tailscale', label: 'Tailscale Funnel', unavailable: 'tailscale is not installed'},
-  {id: 'kiss-relay', label: 'KISS tunnel server', server: true},
-];
-// A server that runs without a tunnel: nobody is signed in, and no
-// sign-in is asked for.
-const STATUS = {type: 'tunnelStatus', modes: MODES, mode: 'cloudflare', locked: '',
-  url: 'https://abc.trycloudflare.com', server: 'https://tunnel.example.com', name: '',
-  providers: ['google', 'okta'], account: '', provider: '', signInRequired: false,
-  tokenSet: false, tunnelUrl: '', login: '', loginError: ''};
-const SIGNED_OUT = {...STATUS, url: '', signInRequired: true};
-const SIGNED_IN = {...STATUS, account: 'me@example.com', provider: 'google', name: 'laptop'};
-// What a daemon that knows the allowed users adds to a status: for the
-// owner's page with the people it lets sign in, for a guest's without.
-// The older daemon of the statuses above says neither.
-const OWNER = {...SIGNED_IN, isOwner: true, allowedUsers: ['b@y.org', 'c@z.org']};
-const GUEST = {...SIGNED_IN, isOwner: false, allowedUsers: ['b@y.org', 'c@z.org']};
-const PROMPT = {type: 'tunnelLogin', url: 'https://tunnel.example.com/device', code: 'ABCD-EFGH',
-  completeUrl: 'https://tunnel.example.com/device?user_code=ABCD-EFGH'};
-const FOLLOWING = 4; // Node.DOCUMENT_POSITION_FOLLOWING
-
-/** The last message of `type` the page posted, as a value of this realm. */
-function last(posted, type) {
-  return plain(lastMsg(posted, type));
-}
-
-/** A booted page whose main.js the coverage gate finds by its name. */
-function newPage(opts) {
-  return makePage({...opts, sourceUrl: 'tunnelsettings-main.js'});
-}
-
-/** Whether `id` is on show: neither it nor a box around it is hidden. */
-function onShow(win, id) {
-  return !byId(win, id).closest('[hidden]');
-}
-
-/**
- * Press the button `id` as the user does: it has to be on show and
- * enabled, which a click dispatched on a hidden button does not ask.
- */
-function press(win, id) {
-  assert.ok(onShow(win, id) && !byId(win, id).disabled, id + ' can be pressed');
-  click(win, byId(win, id));
-}
-
-/** How the subpanel stands: [unfolded, aria-expanded, its header folds nothing]. */
-function panelState(win) {
-  const toggle = byId(win, 'internet-access-toggle');
-  return [!byId(win, 'internet-access-body').hidden, toggle.getAttribute('aria-expanded'),
-    toggle.getAttribute('aria-disabled')];
-}
-
-/** A page with Settings open and the subpanel unfolded. */
-function openTunnelPanel() {
-  const page = newPage();
-  openSettings(page.win);
-  click(page.win, byId(page.win, 'internet-access-toggle'));
-  return page;
-}
-
-/** Pick `id` in the tunneling-mode dropdown, as the user does. */
-function pickMode(win, id) {
-  const select = byId(win, 'cfg-tunnel-mode');
-  select.value = id;
-  select.dispatchEvent(new win.Event('change', {bubbles: true}));
-}
-
-/**
- * Replace the booted page's interval timers with the harness's manual
- * clock; `polls()` counts the armed tunnel polls.
- */
-function installClock(win) {
-  const clock = fakeIntervals(win);
-  clock.polls = () => clock.intervals.filter(iv => iv.ms === POLL_MS).length;
-  return clock;
-}
-
-function testSubpanelHoldsThePasswordAndTheUrls() {
-  const {win, posted} = newPage();
-  openSettings(win);
-  const toggle = byId(win, 'internet-access-toggle');
-  const body = byId(win, 'internet-access-body');
-  assert.strictEqual(toggle.textContent.trim(), 'Access my machine from the Internet');
-  assert.strictEqual(toggle.getAttribute('aria-controls'), 'internet-access-body');
-  // It sits with the other subpanels, under the form's fields and
-  // buttons, right before Voice and Speech.
-  assert.ok(
-    byId(win, 'cfg-update-models-btn').compareDocumentPosition(toggle) & FOLLOWING,
-    "the subpanel follows the form's fields and buttons",
-  );
-  assert.strictEqual(
-    toggle.parentElement.nextElementSibling,
-    byId(win, 'voice-speech-toggle').parentElement,
-    'Voice and Speech is the subpanel right after it',
-  );
-
-  // Collapsed on every open; its header folds and unfolds it.
-  const folded = () => [body.hidden, toggle.getAttribute('aria-expanded'),
-    toggle.classList.contains('expanded')];
-  assert.deepStrictEqual(folded(), [true, 'false', false]);
-  click(win, toggle);
-  assert.deepStrictEqual(folded(), [false, 'true', true]);
-  click(win, toggle);
-  assert.deepStrictEqual(folded(), [true, 'false', false]);
-  click(win, toggle);
-  closeSettings(win);
-  openSettings(win);
-  assert.deepStrictEqual(folded(), [true, 'false', false], 'a reopened sheet starts collapsed');
-
-  // The sign-in note, the account, the note for a guest, mode + note,
-  // the fields of a mode (the server's end with the button for the
-  // boxes above it), the sign-in buttons, the URLs, the password, then
-  // the people who can sign in: in that order.
-  const ids = ['tunnel-sign-in-note', 'tunnel-account-row', 'tunnel-guest-note', 'cfg-tunnel-mode',
-    'tunnel-mode-note', 'tunnel-token-fields', 'tunnel-server-fields', 'cfg-tunnel-name',
-    'tunnel-server-apply', 'tunnel-login-row', 'tunnel-login-status', 'remote-url',
-    'tunnel-machine-url', 'cfg-remote-password', 'cfg-remote-password-note', 'allowed-users-label',
-    'allowed-users-list', 'allowed-users-new', 'allowed-users-add', 'allowed-users-error',
-    'allowed-users-note'];
-  ids.forEach((id, i) => {
-    assert.ok(body.contains(byId(win, id)), id + ' is in the subpanel');
-    if (i > 0) {
-      assert.ok(
-        byId(win, ids[i - 1]).compareDocumentPosition(byId(win, id)) & FOLLOWING,
-        id + ' follows ' + ids[i - 1],
-      );
-    }
-  });
-
-  // The moved password box loads, reveals and saves as before.
-  send(win, {type: 'configData', config: {remote_password: 'pw-1'}});
-  assert.strictEqual(byId(win, 'cfg-remote-password').value, 'pw-1');
-  assert.ok(body.contains(byId(win, 'cfg-remote-password-toggle')));
-  // Its note says what a change does and does not end: the devices
-  // that got in with the password, not the people who signed in with
-  // an account of their own.
-  assert.ok(new RegExp('you sign in with your own Google or Okta account gets this password ' +
-    'automatically.*signs out every device that got in with it.*people you let sign in with ' +
-    'their own account stay signed in until you remove them')
-    .test(byId(win, 'cfg-remote-password-note').textContent));
-  typeInto(win, 'cfg-remote-password', 'pw-2');
-  closeSettings(win);
-  assert.deepStrictEqual(last(posted, 'saveConfig').config, {remote_password: 'pw-2'});
-
-  // The moved URL block follows the daemon's remote_url events: the
-  // URL of the mode switched to replaces the one before.
-  const urls = () => Array.from(body.querySelectorAll('#remote-url .remote-url-link'), a => a.href);
-  send(win, {type: 'remote_url', url: 'https://abc.trycloudflare.com',
-    loopbackUrl: 'https://127.0.0.1:8787'});
-  assert.deepStrictEqual(urls(), ['https://abc.trycloudflare.com/', 'https://127.0.0.1:8787/']);
-  send(win, {type: 'remote_url', url: 'https://laptop.tunnel.example.com',
-    loopbackUrl: 'https://127.0.0.1:8787'});
-  assert.deepStrictEqual(urls(), ['https://laptop.tunnel.example.com/', 'https://127.0.0.1:8787/']);
-  win.close();
-  console.log('  ok - the subpanel: title, toggle, the password box and the URL block');
+/** [disabled, aria-disabled] of each of `buttons`. */
+function disabledStates(buttons) {
+  return buttons.map(btn => [btn.disabled, btn.getAttribute('aria-disabled')]);
 }
 
 function testStatusPaintsTheControls() {
@@ -222,8 +80,8 @@ function testStatusPaintsTheControls() {
   const fields = byId(win, 'tunnel-server-fields');
   const line = byId(win, 'tunnel-login-status');
   const displayed = id => win.getComputedStyle(byId(win, id)).display !== 'none';
-  assert.deepStrictEqual(last(posted, 'getTunnelStatus'), {type: 'getTunnelStatus'},
-    'opening the sheet asks this daemon');
+  assert.deepStrictEqual(last(posted, 'getTunnelStatus'), {type: 'getTunnelStatus', generation: 1},
+    'opening the sheet asks this daemon, the question numbered as a poll\'s is');
   assert.strictEqual(controls.hidden, true, 'no controls before the daemon answers');
   assert.deepStrictEqual([select.options.length, byId(win, 'cfg-tunnel-server').value], [0, ''],
     'the page has no mode and no server address of its own');
@@ -401,28 +259,48 @@ function testSignIn() {
   press(win, 'tunnel-login-google');
   assert.deepStrictEqual(last(posted, 'startTunnelLogin'), {type: 'startTunnelLogin',
     provider: 'google', server: 'https://my.example.com', name: 'typed'});
-  assert.deepStrictEqual([google.disabled, okta.disabled], [true, true]);
+  assert.deepStrictEqual(disabledStates([google, okta]), [[true, 'true'], [true, 'true']]);
   assert.ok(/^Starting/.test(line.textContent));
   // A status meanwhile repaints neither the wait nor the typed boxes.
   send(win, {...STATUS, name: 'stored'});
   assert.deepStrictEqual([google.disabled, nameBox.value], [true, ' typed ']);
   assert.strictEqual(clock.polls(), 0, 'no poll before the daemon answers');
 
-  // The page to open and the code; the link carries the code.
+  // The card under the buttons, brought into sight: the page to open
+  // (the link carries the code) and the code; the daemon names no
+  // expiry, so the card counts down to none.  Both buttons stay
+  // disabled while it is on show.
+  const scrolled = [];
+  line.scrollIntoView = opts => scrolled.push(opts);
   send(win, PROMPT);
-  assert.deepStrictEqual([google.disabled, okta.disabled], [false, false]);
-  assert.strictEqual(line.textContent,
-    'Open https://tunnel.example.com/device and enter the code ABCD-EFGH');
-  const link = line.querySelector('a');
+  const card = line.querySelector('.sign-in-card');
+  assert.deepStrictEqual(disabledStates([google, okta]), [[true, 'true'], [true, 'true']]);
+  assert.deepStrictEqual([line.hidden, plain(scrolled)], [false, [{block: 'nearest'}]]);
+  const link = card.querySelector('a.sign-in-card-url');
   assert.deepStrictEqual([link.href, link.target, link.rel, link.textContent],
     [PROMPT.completeUrl, '_blank', 'noopener noreferrer', PROMPT.url]);
-  assert.strictEqual(line.querySelector('code').textContent, 'ABCD-EFGH');
+  assert.strictEqual(card.querySelector('code').textContent, 'ABCD-EFGH');
+  assert.strictEqual(card.querySelector('.sign-in-card-expiry'), null);
   assert.strictEqual(clock.polls(), 1, 'the code starts the poll');
 
-  // Approved: who signed in, and the boxes take what the daemon stored.
+  // Cancel: the daemon is told, the card goes and both buttons work
+  // again, whatever a status that was on its way still says.
   clock.tick(POLL_MS);
   send(win, {...STATUS, login: 'pending'});
-  assert.strictEqual(line.querySelector('a'), link, 'a poll leaves the link and the code alone');
+  assert.strictEqual(line.querySelector('.sign-in-card'), card, 'a poll leaves the card alone');
+  assert.strictEqual(scrolled.length, 1, 'and scrolls nothing');
+  click(win, card.querySelector('.sign-in-card-cancel'));
+  assert.deepStrictEqual(last(posted, 'cancelTunnelLogin'), {type: 'cancelTunnelLogin'});
+  send(win, {...STATUS, login: 'pending'});
+  assert.deepStrictEqual([line.hidden, line.childNodes.length], [true, 0]);
+  assert.deepStrictEqual(disabledStates([google, okta]), [[false, 'false'], [false, 'false']]);
+  send(win, STATUS);
+
+  // Approved: who signed in, and the boxes take what the daemon stored.
+  press(win, 'tunnel-login-okta');
+  assert.strictEqual(last(posted, 'startTunnelLogin').provider, 'okta');
+  send(win, PROMPT);
+  clock.tick(POLL_MS);
   send(win, {...SIGNED_IN, mode: 'kiss-relay', name: 'granted', url: ''});
   assert.deepStrictEqual([line.hidden, byId(win, 'tunnel-account').textContent],
     [true, 'Signed in as me@example.com']);
@@ -440,19 +318,36 @@ function testSignIn() {
   assert.ok(apply.disabled && /^Starting/.test(line.textContent));
   send(win, {...PROMPT, completeUrl: ''});
   assert.strictEqual(line.querySelector('a').href, PROMPT.url);
-  assert.strictEqual(apply.disabled, false);
-  // The sign-in failed: its reason replaces the code, typed text stays.
+  assert.deepStrictEqual(disabledStates([apply]), [[true, 'true']], 'it waits for the approval too');
+  // The sign-in failed (it expired at the tunnel server): its reason
+  // replaces the card, the button works again, typed text stays.
   typeInto(win, 'cfg-tunnel-name', 'again');
   clock.tick(POLL_MS);
   send(win, {...SIGNED_IN, mode: 'kiss-relay', loginError: 'The sign-in expired.'});
   assert.strictEqual(line.textContent, 'The sign-in expired.');
+  assert.deepStrictEqual(disabledStates([apply]), [[false, 'false']]);
   assert.strictEqual(nameBox.value, 'again');
 
   // Only an https page becomes a link, and the reply is text.
   press(win, 'tunnel-server-apply');
   send(win, {type: 'tunnelLogin', url: 'javascript:alert(1)', code: '<b>code</b>', completeUrl: ''});
-  assert.strictEqual(line.textContent, 'Open javascript:alert(1) and enter the code <b>code</b>');
+  assert.deepStrictEqual(
+    [line.querySelector('.sign-in-card-url').textContent, line.querySelector('code').textContent],
+    ['javascript:alert(1)', '<b>code</b>']);
   assert.strictEqual(line.querySelector('a, b'), null);
+  // The first status of its poll no longer names the earlier failure:
+  // the card stays as it is, the focus on its button, nothing scrolled.
+  const retried = line.querySelector('.sign-in-card');
+  const copy = retried.querySelector('.sign-in-card-copy');
+  copy.focus();
+  const scrolls = scrolled.length;
+  clock.tick(POLL_MS);
+  send(win, {...SIGNED_IN, mode: 'kiss-relay', login: 'pending'});
+  assert.deepStrictEqual(
+    [line.querySelector('.sign-in-card') === retried, win.document.activeElement === copy,
+      scrolled.length],
+    [true, true, scrolls]);
+  click(win, line.querySelector('.sign-in-card-cancel'));
 
   // The sign-in could not start: the reason, the button works again.
   press(win, 'tunnel-server-apply');
@@ -686,6 +581,7 @@ function testPoll() {
   clock.tick(POLL_MS);
   assert.strictEqual(asked(), before, 'a hidden page asks nothing');
   Object.defineProperty(win.document, 'hidden', {value: false, configurable: true});
+  click(win, line.querySelector('.sign-in-card-cancel'));
   press(win, 'tunnel-server-apply');
   assert.strictEqual(apply.disabled, true);
   send(win, {type: 'daemonStatus', connected: false, reconnecting: true});
@@ -704,6 +600,72 @@ function testPoll() {
   assert.deepStrictEqual([asked(), clock.polls()], [before, 0]);
   win.Date.now = realNow;
 
+  // A sign-in whose code is on show is watched past the five minutes,
+  // until its own answer says that it is over; then the poll gives up.
+  press(win, 'tunnel-server-apply');
+  send(win, PROMPT);
+  win.Date.now = () => realNow() + 6 * 60 * 1000;
+  before = asked();
+  clock.tick(POLL_MS);
+  assert.deepStrictEqual([asked(), clock.polls()], [before + 1, 1]);
+  send(win, {...SIGNED_IN, mode: 'kiss-relay', url: '', loginError: 'The sign-in expired.'});
+  assert.deepStrictEqual([line.textContent, apply.disabled], ['The sign-in expired.', false]);
+  clock.tick(POLL_MS);
+  assert.deepStrictEqual([asked(), clock.polls()], [before + 1, 0]);
+  win.Date.now = realNow;
+
+  // A status that was on its way when the poll started is none of the
+  // poll's answers, however late it comes.  The daemon's statuses
+  // repeat the number of the question they answer (0: none of a
+  // poll's): the answer to the Cancel of one sign-in, or to a question
+  // of its poll, that comes once the code of the next is on show and
+  // its poll has asked ends neither that sign-in nor its poll.
+  const shown = () => [!!line.querySelector('code'), apply.disabled, clock.polls()];
+  press(win, 'tunnel-server-apply');
+  send(win, PROMPT);
+  clock.tick(POLL_MS);
+  const earlier = last(posted, 'getTunnelStatus').generation;
+  click(win, line.querySelector('.sign-in-card-cancel'));
+  press(win, 'tunnel-server-apply');
+  send(win, PROMPT);
+  clock.tick(POLL_MS);
+  assert.strictEqual(last(posted, 'getTunnelStatus').generation, earlier + 1);
+  for (const generation of [0, earlier]) {
+    send(win, {...SIGNED_IN, generation});
+    assert.deepStrictEqual(shown(), [true, true, 1],
+      'BUG: a status from before the sign-in ended it (' + generation + ')');
+  }
+  // The answer to its own question does.  The poll is over: an answer
+  // to an earlier question (or the same once more) that comes after
+  // it says how things stood, and no later one would put the sheet
+  // right, so the account on show stays; a newer answer is taken.
+  send(win, {...SIGNED_IN, mode: 'kiss-relay', generation: earlier + 1});
+  assert.deepStrictEqual(shown(), [false, false, 0]);
+  const account = () => byId(win, 'tunnel-account').textContent;
+  for (const generation of [earlier, earlier + 1]) {
+    send(win, {...SIGNED_OUT, login: 'pending', generation});
+    assert.strictEqual(account(), 'Signed in as me@example.com',
+      'BUG: an older answer undid the newer one (' + generation + ')');
+  }
+  send(win, {...SIGNED_OUT, generation: earlier + 2});
+  assert.strictEqual(account(), '');
+
+  // A Sign out supersedes the questions put before it: the answer to
+  // one of them that comes after the sign-out's own says how things
+  // stood, and no poll is left to put the sheet right.
+  send(win, {...SIGNED_IN, mode: 'kiss-relay'});
+  press(win, 'tunnel-server-apply');
+  send(win, PROMPT);
+  for (let i = 0; i < 3; i++) clock.tick(POLL_MS);
+  const late = last(posted, 'getTunnelStatus').generation;
+  send(win, {...SIGNED_IN, mode: 'kiss-relay', generation: late - 1});
+  assert.deepStrictEqual([account(), clock.polls()], ['Signed in as me@example.com', 0]);
+  click(win, byId(win, 'tunnel-logout'));
+  assert.strictEqual(last(posted, 'tunnelLogout').type, 'tunnelLogout');
+  send(win, {...SIGNED_OUT, generation: 0});
+  send(win, {...SIGNED_IN, mode: 'kiss-relay', generation: late});
+  assert.strictEqual(account(), '', 'BUG: an answer from before the Sign out undid it');
+
   // Closing the sheet ends the poll, and a code answered after it
   // starts none.
   send(win, SIGNED_IN);
@@ -715,7 +677,7 @@ function testPoll() {
   send(win, PROMPT);
   assert.strictEqual(clock.polls(), 0);
   win.close();
-  console.log('  ok - the status is polled until the tunnel is up, for five minutes at most');
+  console.log('  ok - the status is polled until the tunnel is up: five minutes, or as long as a code is on show');
 }
 
 function testMachineSheet() {
@@ -774,11 +736,39 @@ function testMachineSheet() {
   clock.tick(POLL_MS);
   assert.strictEqual(ofType(posted, 'getTunnelStatus').length, before + 1);
   assert.strictEqual(last(posted, 'getTunnelStatus').machine, 'gpu-box');
+  click(win, line.querySelector('.sign-in-card-cancel'));
+  assert.deepStrictEqual(last(posted, 'cancelTunnelLogin'),
+    {type: 'cancelTunnelLogin', machine: 'gpu-box'});
 
   // gpu-box does not answer: no controls, and no notification.
   send(win, fromGpu({type: 'tunnelStatus', error: 'machine unreachable'}));
   assert.strictEqual(controls.hidden, true);
   assert.strictEqual(win.document.querySelector('.kiss-notification'), null);
+
+  // A machine that stops answering while the code of a sign-in is on
+  // show hides the card, which no status then ends.  The sign-in is
+  // watched past the five minutes still, but not past the quarter of
+  // an hour that its tunnel server keeps it open: the poll ends, and
+  // the machine that is back shows no card of that sign-in.
+  const unreachable = fromGpu({type: 'tunnelStatus', error: 'machine unreachable'});
+  const asked = () => ofType(posted, 'getTunnelStatus').length;
+  const realNow = win.Date.now;
+  send(win, signedIn(''));
+  press(win, 'tunnel-server-apply');
+  send(win, fromGpu(PROMPT));
+  send(win, unreachable);
+  assert.deepStrictEqual([controls.hidden, clock.polls()], [true, 1]);
+  for (const [minutes, asks, polls] of [[6, 1, 1], [17, 0, 0]]) {
+    win.Date.now = () => realNow() + minutes * 60 * 1000;
+    const from = asked();
+    clock.tick(POLL_MS);
+    send(win, unreachable);
+    assert.deepStrictEqual([asked() - from, clock.polls()], [asks, polls],
+      'BUG: ' + minutes + ' minutes after the code, the machine is still asked');
+  }
+  win.Date.now = realNow;
+  send(win, signedIn(''));
+  assert.deepStrictEqual([line.querySelector('code'), clock.polls()], [null, 0]);
 
   // Its Sign out names it, and its sheet is held open once nobody is
   // signed in there.
@@ -798,7 +788,9 @@ function testMachineSheet() {
     "a token typed for gpu-box is not this daemon's");
   assert.strictEqual(panelState(win)[2], null);
   assert.strictEqual(clock.polls(), 0);
-  assert.deepStrictEqual(last(posted, 'getTunnelStatus'), {type: 'getTunnelStatus'});
+  const {generation: numbered, ...reread} = last(posted, 'getTunnelStatus');
+  assert.deepStrictEqual(reread, {type: 'getTunnelStatus'});
+  assert.ok(numbered > 0, 'the read has its number');
   assert.deepStrictEqual([controls.hidden, machineUrl.hidden], [true, true]);
   send(win, fromGpu(STATUS));
   assert.strictEqual(controls.hidden, true, "a late reply of gpu-box is not this daemon's");
@@ -873,251 +865,7 @@ function testPageThatCameThroughTheTunnelIsWarned() {
   console.log('  ok - a page that came through the tunnel is told a change cuts it off');
 }
 
-/** The addresses "People who can sign in" lists, top to bottom. */
-function listedPeople(win) {
-  return Array.from(win.document.querySelectorAll('#allowed-users-list .allowed-user-email'),
-    span => span.textContent);
-}
-
-/** The row of `email` in "People who can sign in". */
-function personRow(win, email) {
-  const rows = Array.from(win.document.querySelectorAll('#allowed-users-list .allowed-user'));
-  return rows.find(row => row.querySelector('.allowed-user-email').textContent === email);
-}
-
-/** Whether each button of "People who can sign in" is disabled. */
-function peopleButtonsDisabled(win) {
-  return Array.from(byId(win, 'allowed-users').querySelectorAll('button'), btn => btn.disabled);
-}
-
-/** Press `key` in the box that adds a person. */
-function pressKeyInPeopleBox(win, key) {
-  const event = new win.KeyboardEvent('keydown', {key, bubbles: true, cancelable: true});
-  byId(win, 'allowed-users-new').dispatchEvent(event);
-  return event;
-}
-
-function testPeopleWhoCanSignIn() {
-  const {win, posted} = openTunnelPanel();
-  loadMainCss(win);
-  const box = byId(win, 'allowed-users-new');
-  const error = byId(win, 'allowed-users-error');
-  const sent = () => plain(ofType(posted, 'setAllowedUsers'));
-
-  // On show only to the owner of a machine that is signed in to the
-  // tunnel server: not before a status, not on a machine nobody is
-  // signed in on, not for a daemon older than the list.
-  assert.strictEqual(onShow(win, 'allowed-users'), false, 'not before the daemon answers');
-  for (const status of [STATUS, SIGNED_IN, {...SIGNED_OUT, isOwner: true, allowedUsers: []}]) {
-    send(win, status);
-    assert.strictEqual(onShow(win, 'allowed-users'), false);
-  }
-  send(win, {...OWNER, allowedUsers: []});
-  assert.strictEqual(onShow(win, 'allowed-users'), true);
-  assert.strictEqual(byId(win, 'allowed-users-label').textContent, 'People who can sign in');
-  assert.strictEqual(byId(win, 'allowed-users-list').getAttribute('aria-labelledby'),
-    'allowed-users-label');
-  assert.strictEqual(win.getComputedStyle(byId(win, 'allowed-users-list')).display, 'none',
-    'an empty list takes no room');
-  assert.strictEqual(byId(win, 'allowed-users-note').textContent,
-    'They sign in with their own Google or Okta account. Each of them gets their own chats, ' +
-    'settings, keys and connected apps and sees nothing of yours unless you share it. The ' +
-    'programs they start run confined to their own folders. Removing someone ends their ' +
-    'sessions.');
-  assert.deepStrictEqual([error.hidden, error.getAttribute('aria-live')], [true, 'polite']);
-
-  // A row per address, with a trash button that names it.  A status
-  // with the same list (a poll's) leaves the rows alone.
-  send(win, OWNER);
-  assert.deepStrictEqual(listedPeople(win), ['b@y.org', 'c@z.org']);
-  assert.notStrictEqual(win.getComputedStyle(byId(win, 'allowed-users-list')).display, 'none');
-  const rowOfB = personRow(win, 'b@y.org');
-  assert.strictEqual(rowOfB.querySelector('.sidebar-item-delete').getAttribute('aria-label'),
-    'Remove b@y.org');
-  send(win, OWNER);
-  assert.strictEqual(personRow(win, 'b@y.org'), rowOfB, 'an unchanged list is not rebuilt');
-
-  // What is no address, or is listed already, stays in the box with
-  // the reason under it; an empty box does nothing; nor does a key
-  // other than Enter.
-  press(win, 'allowed-users-add');
-  assert.deepStrictEqual([sent(), error.hidden], [[], true]);
-  typeInto(win, 'allowed-users-new', 'not an address');
-  press(win, 'allowed-users-add');
-  assert.deepStrictEqual([sent(), error.hidden, error.textContent, box.value],
-    [[], false, 'That is not an e-mail address.', 'not an address']);
-  for (const bad of ['b@y', 'b@@y.org', '@y.org', 'b@.org', 'b@y..org']) {
-    typeInto(win, 'allowed-users-new', bad);
-    press(win, 'allowed-users-add');
-    assert.strictEqual(error.textContent, 'That is not an e-mail address.', bad);
-  }
-  typeInto(win, 'allowed-users-new', ' B@Y.org ');
-  press(win, 'allowed-users-add');
-  assert.deepStrictEqual([sent(), error.textContent, box.value],
-    [[], 'That address is on the list already.', ' B@Y.org ']);
-  typeInto(win, 'allowed-users-new', 'New@Y.org');
-  assert.strictEqual(pressKeyInPeopleBox(win, 'a').defaultPrevented, false);
-  assert.deepStrictEqual(sent(), []);
-
-  // Add sends the whole new list, the address lower-cased, and empties
-  // the box.  Until the daemon answers no button of the list can be
-  // pressed and Enter adds nothing: the next change starts from the
-  // list this one made.
-  press(win, 'allowed-users-add');
-  assert.deepStrictEqual(sent(),
-    [{type: 'setAllowedUsers', emails: ['b@y.org', 'c@z.org', 'new@y.org']}]);
-  assert.deepStrictEqual([box.value, error.hidden, box.disabled], ['', true, false]);
-  assert.ok(peopleButtonsDisabled(win).every(Boolean), 'the buttons wait for the answer');
-  typeInto(win, 'allowed-users-new', 'next@y.org');
-  assert.strictEqual(pressKeyInPeopleBox(win, 'Enter').defaultPrevented, true);
-  assert.deepStrictEqual([sent().length, box.value], [1, 'next@y.org']);
-
-  // The answer is the status with the list as stored: the new row is
-  // there, the buttons work again and Enter adds the address typed.
-  send(win, {...OWNER, allowedUsers: ['b@y.org', 'c@z.org', 'new@y.org']});
-  assert.deepStrictEqual(listedPeople(win), ['b@y.org', 'c@z.org', 'new@y.org']);
-  assert.ok(!peopleButtonsDisabled(win).some(Boolean));
-  pressKeyInPeopleBox(win, 'Enter');
-  assert.deepStrictEqual(sent()[1],
-    {type: 'setAllowedUsers', emails: ['b@y.org', 'c@z.org', 'new@y.org', 'next@y.org']});
-
-  // The daemon refuses a change with an error: its reason goes under
-  // the list, which is as it was, and the buttons work again.  An error
-  // that names another command is not the answer.
-  send(win, {type: 'error', text: 'no such promptlet', command: 'editTrick'});
-  assert.deepStrictEqual([error.hidden, peopleButtonsDisabled(win).every(Boolean)], [true, true]);
-  send(win, {type: 'error', text: 'At most 100 users can be allowed.'});
-  assert.deepStrictEqual([error.hidden, error.textContent],
-    [false, 'At most 100 users can be allowed.']);
-  assert.ok(!peopleButtonsDisabled(win).some(Boolean));
-  assert.deepStrictEqual(listedPeople(win), ['b@y.org', 'c@z.org', 'new@y.org']);
-  // An error while no change waits is none of the list's.
-  send(win, {...OWNER, allowedUsers: ['b@y.org', 'c@z.org', 'new@y.org']});
-  typeInto(win, 'allowed-users-new', 'next@y.org');
-  press(win, 'allowed-users-add');
-  send(win, {...OWNER, allowedUsers: ['b@y.org', 'c@z.org', 'new@y.org', 'next@y.org']});
-  assert.strictEqual(error.hidden, true, 'a change that went through clears the reason');
-  send(win, {type: 'error', text: 'the update failed'});
-  assert.strictEqual(error.hidden, true);
-
-  // A row's trash button asks first; Cancel keeps the address and
-  // Delete sends the list without it.
-  const rowOfC = personRow(win, 'c@z.org');
-  click(win, rowOfC.querySelector('.sidebar-item-delete'));
-  assert.strictEqual(sent().length, 3, 'the trash button alone removes nobody');
-  click(win, rowOfC.querySelector('.sidebar-confirm-no'));
-  assert.strictEqual(sent().length, 3);
-  click(win, rowOfC.querySelector('.sidebar-item-delete'));
-  click(win, rowOfC.querySelector('.sidebar-confirm-yes'));
-  assert.deepStrictEqual(sent()[3],
-    {type: 'setAllowedUsers', emails: ['b@y.org', 'new@y.org', 'next@y.org']});
-  assert.ok(peopleButtonsDisabled(win).every(Boolean));
-
-  // The daemon went away before it answered: no answer will come, and
-  // the buttons work again.
-  send(win, {type: 'daemonStatus', connected: false, reconnecting: true});
-  assert.ok(!peopleButtonsDisabled(win).some(Boolean));
-  send(win, {type: 'daemonStatus', connected: true});
-  send(win, {...OWNER, allowedUsers: ['b@y.org', 'new@y.org', 'next@y.org']});
-  assert.deepStrictEqual(listedPeople(win), ['b@y.org', 'new@y.org', 'next@y.org']);
-
-  // The list is no field of the form, and a reopened sheet starts
-  // with an empty box, no reason and buttons that work.
-  typeInto(win, 'allowed-users-new', 'typed@y.org');
-  press(win, 'allowed-users-add');
-  typeInto(win, 'allowed-users-new', 'not an address');
-  send(win, {type: 'error', text: 'The settings could not be written.'});
-  closeSettings(win);
-  assert.strictEqual(ofType(posted, 'saveConfig').length, 0);
-  openSettings(win);
-  assert.deepStrictEqual([box.value, onShow(win, 'allowed-users')], ['', false]);
-  send(win, OWNER);
-  assert.deepStrictEqual([error.hidden, peopleButtonsDisabled(win).some(Boolean)], [true, false]);
-  win.close();
-
-  // A machine's sheet: the list is that machine's, and so is the change.
-  const gpu = newPage();
-  send(gpu.win, {type: 'configData', config: {}, machine: 'laptop'});
-  send(gpu.win, {type: 'machines', machines: MACHINES, checkedAt: 1});
-  gpu.win._testApi.createNewTab();
-  pickMachine(gpu.win, 'gpu-box');
-  openSettings(gpu.win);
-  click(gpu.win, byId(gpu.win, 'internet-access-toggle'));
-  send(gpu.win, {...OWNER, forwarded: true, machine: 'gpu-box'});
-  assert.deepStrictEqual(listedPeople(gpu.win), ['b@y.org', 'c@z.org']);
-  const gpuRow = personRow(gpu.win, 'b@y.org');
-  click(gpu.win, gpuRow.querySelector('.sidebar-item-delete'));
-  click(gpu.win, gpuRow.querySelector('.sidebar-confirm-yes'));
-  assert.deepStrictEqual(last(gpu.posted, 'setAllowedUsers'),
-    {type: 'setAllowedUsers', emails: ['c@z.org'], machine: 'gpu-box'});
-  gpu.win.close();
-  console.log('  ok - People who can sign in: the owner adds and removes addresses, one change at a time');
-}
-
-function testGuestSeesNoControls() {
-  const {win, posted} = openTunnelPanel();
-  loadMainCss(win);
-  const displayed = id => win.getComputedStyle(byId(win, id)).display !== 'none';
-  const shown = ids => ids.map(id => onShow(win, id));
-  const OWNERS = ['tunnel-logout', 'cfg-tunnel-mode', 'tunnel-server-apply', 'tunnel-login-row',
-    'tunnel-sign-in-note', 'remote-password-row', 'cfg-remote-password-note', 'allowed-users'];
-
-  // A guest's own config carries no password, and its status says it
-  // is not the owner: the page names the owner and says why it has
-  // none of the controls.
-  send(win, {type: 'configData', config: {remote_password: ''}});
-  send(win, GUEST);
-  assert.deepStrictEqual(shown(['tunnel-controls', 'tunnel-account-row', 'tunnel-guest-note']),
-    [true, true, true]);
-  assert.strictEqual(byId(win, 'tunnel-account').textContent,
-    'The owner of this machine is me@example.com');
-  assert.strictEqual(byId(win, 'tunnel-guest-note').textContent,
-    'Only the owner can change how this machine is reached and who can sign in.');
-  assert.deepStrictEqual(shown(OWNERS), OWNERS.map(() => false));
-  assert.deepStrictEqual(['remote-password-row', 'tunnel-logout'].map(displayed), [false, false],
-    'hidden wins over the display of a field and of a button');
-
-  // With no password box to edit, a guest's sheet saves none: the
-  // daemon would refuse a save that carries one.
-  closeSettings(win);
-  assert.strictEqual(ofType(posted, 'saveConfig').length, 0);
-  openSettings(win);
-  click(win, byId(win, 'internet-access-toggle'));
-
-  // On a machine nobody is signed in on, a guest is offered no
-  // sign-in, and its subpanel folds as every other does.
-  send(win, {...SIGNED_OUT, isOwner: false, allowedUsers: []});
-  assert.deepStrictEqual(shown(['tunnel-account-row', 'tunnel-guest-note']), [false, true]);
-  assert.deepStrictEqual(shown(OWNERS), OWNERS.map(() => false));
-  assert.strictEqual(panelState(win)[2], null, 'the subpanel is not held open');
-  click(win, byId(win, 'internet-access-toggle'));
-  assert.strictEqual(panelState(win)[0], false);
-  click(win, byId(win, 'internet-access-toggle'));
-
-  // The owner's page, and the page of a daemon older than the list,
-  // have the controls and the password; neither has the note.
-  send(win, OWNER);
-  assert.strictEqual(byId(win, 'tunnel-account').textContent, 'Signed in as me@example.com');
-  assert.deepStrictEqual(shown(['tunnel-guest-note', 'tunnel-logout', 'cfg-tunnel-mode',
-    'remote-password-row', 'cfg-remote-password-note', 'allowed-users']),
-  [false, true, true, true, true, true]);
-  send(win, SIGNED_IN);
-  assert.deepStrictEqual(shown(['tunnel-guest-note', 'tunnel-logout', 'cfg-tunnel-mode',
-    'remote-password-row', 'cfg-remote-password-note', 'allowed-users']),
-  [false, true, true, true, true, false]);
-
-  // A guest's status again, then a sheet that knows no status (its
-  // machine does not answer): the password box is back.
-  send(win, GUEST);
-  assert.strictEqual(onShow(win, 'remote-password-row'), false);
-  send(win, {type: 'tunnelStatus', error: 'unreachable'});
-  assert.deepStrictEqual(shown(['tunnel-controls', 'remote-password-row']), [false, true]);
-  win.close();
-  console.log('  ok - a guest sees who the owner is and none of the controls, nor the password');
-}
-
 function main() {
-  testSubpanelHoldsThePasswordAndTheUrls();
   testStatusPaintsTheControls();
   testModeDropdown();
   testSignIn();
@@ -1128,8 +876,6 @@ function main() {
   testMachineSheet();
   testServerAndNameBoxesAreNotFormFields();
   testPageThatCameThroughTheTunnelIsWarned();
-  testPeopleWhoCanSignIn();
-  testGuestSeesNoControls();
   console.log('settingsTunnel: all tests passed');
 }
 

@@ -57,7 +57,7 @@ class ModelPickPersistTest(TwoClientHarness):
         agent_server = self.server._agent_server
         return (
             agent_server.tab_registry.picks(page.tab_id)[1] == model
-            and persistence._load_model_usage().get(model, 0) == uses
+            and persistence._load_model_usage().get(model, (0, 0))[0] == uses
         )
 
     def _pick(self, page: Client, model: str, uses: int = 1) -> None:

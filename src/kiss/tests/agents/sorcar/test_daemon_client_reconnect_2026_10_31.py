@@ -38,6 +38,7 @@ from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.core.config import kiss_home
 from kiss.core.locked import _race_delay
 from kiss.server import agent_state, task_runner, task_update
+from kiss.server.server import AgentServer
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.agents.sorcar.conftest import reset_sea_registry
 from kiss.tests.server.parallel_agent_harness import (
@@ -60,6 +61,10 @@ TOKENS_PER_CALL = 15
 PROBE_PROMPT = "reconnect probe"
 PARENT_PROMPT = "parent seed task"
 SUMMARY = "reconnect probe finished"
+#: The run another client starts in the probe run's tab once that run is over.
+SECOND_PROMPT = "a follow-up typed in the tab"
+SECOND_TOKEN = "the-follow-up-run"
+SECOND_SUMMARY = "follow-up finished"
 #: A SEA whose ``description()`` (its ``/slowhelp help`` answer) waits for a ``release`` file.
 SLOW_HELP_SEA = textwrap.dedent(
     """
@@ -548,6 +553,30 @@ class ReconnectTest(ReconnectHarness):
         self.assertEqual(spent.tokens, TOKENS_PER_CALL)
         self.assertEqual(spent.reconnects, 0)
         self.assertEqual(self.relay.accepted, 1)
+        # The run goes on unwatched: ``outcome_of`` is how its caller
+        # learns of its end (sweep 2026-12-13: a lost sub-task's budget
+        # stayed reserved for the rest of its caller's run).  No daemon
+        # to ask, then one that still runs the task: not known.
+        lost = error.lost_run
+        self.assertIsNone(daemon_client.outcome_of(lost, timeout=2.0))
+        self.relay.resume()
+        self.assertIsNone(daemon_client.outcome_of(lost))
+        self.release.set()
+        result = None
+        deadline = time.monotonic() + 120
+        while result is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+            result = daemon_client.outcome_of(lost)
+        assert result is not None, "the daemon never said how the run ended"
+        self.assertTrue(result.success, result)
+        self.assertIn(SUMMARY, result.text)
+        # Both model calls, the one made after the wait ended included.
+        self.assertEqual(result.tokens, 2 * TOKENS_PER_CALL)
+        row = self._history_row(result.task_id)
+        self.assertEqual(row["tokens"], result.tokens)
+        self.assertAlmostEqual(row["cost"], result.cost, places=9)
+        # Asking changed nothing of what the abort reported.
+        self.assertEqual(lost.seen.task_result().tokens, TOKENS_PER_CALL)
 
     def test_a_daemon_that_lost_the_task_is_reported_as_a_lost_connection(self) -> None:
         """Back after the drop, the daemon knows neither a running task nor a result."""
@@ -1478,3 +1507,212 @@ class BlocksOverWhileAwayTest(ReconnectHarness):
             self._forget_run()
             self._reconnect()
             self._assert_lost(self._collect(worker, out), 0)
+
+
+def _left(thread_id: int, code: CodeType) -> bool:
+    """Whether the thread *thread_id* is in no call of *code* (any more)."""
+    frame = sys._current_frames().get(thread_id)
+    while frame is not None and frame.f_code is not code:
+        frame = frame.f_back
+    return frame is None
+
+
+class TabTakenByANewerRunTest(ReconnectHarness):
+    """Another client starts a run in the probe run's tab once that run is over.
+
+    The tab is on every surface, and the probe run's client is not done
+    with it: it is back from a lost connection, or its close of the tab
+    is on its way.  The newer run's model call blocks until
+    ``second_release`` is set.
+    """
+
+    def setUp(self) -> None:
+        self.second_release = threading.Event()
+        self.second_blocked = threading.Event()
+        self.tab_id = ""
+        self.closing_thread = 0
+        super().setUp()
+        self.addCleanup(self.second_release.set)
+        self.agent = self.server._agent_server
+
+    def _respond(self, request: dict[str, Any]) -> dict[str, Any]:
+        if SECOND_PROMPT not in request_text(request):
+            return super()._respond(request)
+        self.second_blocked.set()
+        self.second_release.wait(timeout=120)
+        return finish_response(SECOND_SUMMARY)
+
+    def _run_until_blocked(self, **kwargs: Any) -> tuple[threading.Thread, dict[str, Any], str]:
+        """Start the probe run and note its tab; return its thread, outcome and chat."""
+        worker, out = self._start_run(**kwargs)
+        self._await_blocked_task()
+        state = self._probe_state()
+        self.tab_id = state.tab_id
+        return worker, out, state.chat_id
+
+    def _second_admitted(self) -> bool:
+        state = agent_state.find_by_tab(self.tab_id)
+        return state is not None and state.client_run_token == SECOND_TOKEN
+
+    def _start_second_run(self, chat_id: str) -> agent_state.AgentState:
+        """Send the newer run from a connection of its own; return its state once admitted."""
+        self.surface = local_endpoint.connect(
+            Path(self.endpoint_file), max_size=1 << 26, parts=True,
+        )
+        self.addCleanup(self.surface.close)
+        local_endpoint.send(self.surface, json.dumps(daemon_client.run_command(
+            SECOND_PROMPT, tab_id=self.tab_id, run_token=SECOND_TOKEN, work_dir=self.repo,
+            chat_id=chat_id, model=STANDIN_MODEL, model_config=self.standin.model_config,
+            max_budget=5.0, use_web_tools=False, auto_classify=False, use_memory=False,
+            is_parallel=False,
+        )))
+        self.assertTrue(
+            wait_for(self._second_admitted, timeout=60), "the newer run was not admitted",
+        )
+        state = agent_state.find_by_tab(self.tab_id)
+        assert state is not None
+        return state
+
+    def _is_the_tabs_close(self, entered: dict[str, Any]) -> bool:
+        """A :class:`Pause` matching: the daemon thread closing the tab, which is noted."""
+        if entered["tab_id"] != self.tab_id:
+            return False
+        self.closing_thread = threading.get_ident()
+        return True
+
+    def _let_the_close_pass(self, closing: Pause) -> None:
+        """Release the daemon thread held at the tab's close; return once the close is over."""
+        self.assertTrue(closing.paused.wait(timeout=60), "the client never closed its tab")
+        closing.release()
+        self.assertFalse(closing.expired, "the close went on before the newer run was admitted")
+        code = AgentServer._close_tab.__code__
+        self.assertTrue(
+            wait_for(lambda: _left(self.closing_thread, code), timeout=60), "the close never ended",
+        )
+
+    def _bound(self, second: agent_state.AgentState) -> tuple[str | None, str | None, list[str]]:
+        """What ties the tab to the newer run: its chat view, its pin and its subscription."""
+        return (
+            self.agent._tab_chat_views.get(self.tab_id),
+            self.agent._tab_opened_task_ids.get(self.tab_id),
+            self.agent.printer.viewer_tab_ids(second.task_id),
+        )
+
+    def _check_the_tab_is_the_newer_runs(self, second: agent_state.AgentState) -> None:
+        """The tab is on every surface, shows the newer run and gets what it says next."""
+        self.assertTrue(self.second_blocked.wait(timeout=120), "the newer run never got going")
+        self.assertTrue(second.running(), "the newer run was stopped")
+        self.assertFalse(second.frontend_closed, "the newer run's tab was marked closed")
+        self.assertTrue(self.agent.tab_registry.has_tab(self.tab_id), "the tab left the surfaces")
+        self.assertEqual(self._bound(second)[2], [self.tab_id])
+        self.second_release.set()
+        joiner = local_endpoint.FrameJoiner()
+        while True:
+            whole = joiner.feed(json.loads(self.surface.recv(timeout=120)))
+            frame = whole[0] if whole else None
+            if (
+                isinstance(frame, dict)
+                and frame.get("type") == "result"
+                and frame.get("tabId") == self.tab_id
+            ):
+                break
+        self.assertIn(SECOND_SUMMARY, json.dumps(frame))
+
+    def test_a_client_back_after_a_newer_run_took_its_tab_returns_its_own_result(self) -> None:
+        """The run ends while its client is away, and a newer run is started in its tab.
+
+        The returning client's resume pinned the tab to the ended run,
+        cut the newer run off from the tab and was answered that the
+        tab runs: the client waited for the newer run's end (V5-7).
+        """
+        worker, out, chat_id = self._run_until_blocked(reconnect_seconds=120.0)
+        self.relay.pause()
+        self.relay.cut()
+        self.release.set()
+        self.assertTrue(wait_for(self._task_over, timeout=120), "the task did not end")
+        second = self._start_second_run(chat_id)
+        self.assertTrue(self.second_blocked.wait(timeout=120), "the newer run never got going")
+        bound = self._bound(second)
+        replayed = Pause(daemon_client._Inbox.replay_done.__code__, lambda _locals: True)
+        closing = Pause(AgentServer._close_tab.__code__, self._is_the_tabs_close)
+        with Pauses(replayed, closing):
+            self.relay.resume()
+            self.assertTrue(replayed.paused.wait(timeout=120), "the daemon never replayed the run")
+            self.assertEqual(self._bound(second), bound)
+            replayed.release()
+            result = self._collect(worker, out)
+            self._let_the_close_pass(closing)
+        self.assertIsInstance(result, daemon_client.TaskResult, result)
+        self.assertIn(SUMMARY, result.text)
+        self._check_the_tab_is_the_newer_runs(second)
+
+    def test_a_newer_run_over_before_the_replays_end_is_not_the_returning_clients(self) -> None:
+        """The newer run ends before the daemon tells the returning client its replay is over.
+
+        Until that ``replayDone`` the client took every event of its tab
+        for its own run's: it returned the newer run's result and row,
+        and charged the spend of both runs (V5-RR1).
+        """
+        worker, out, chat_id = self._run_until_blocked(reconnect_seconds=120.0)
+        self.relay.pause()
+        self.relay.cut()
+        self.release.set()
+        self.assertTrue(wait_for(self._task_over, timeout=120), "the task did not end")
+        second = self._start_second_run(chat_id)
+        self.assertTrue(self.second_blocked.wait(timeout=120), "the newer run never got going")
+        replayed = Pause(
+            AgentServer._broadcast_to_conn.__code__,
+            lambda entered: entered["event"].get("type") == "replayDone",
+        )
+        closing = Pause(AgentServer._close_tab.__code__, self._is_the_tabs_close)
+        with Pauses(replayed, closing):
+            self.relay.resume()
+            self.assertTrue(replayed.paused.wait(timeout=120), "the daemon never replayed the run")
+            self.second_release.set()
+            self.assertTrue(wait_for(self._task_over, timeout=120), "the newer run did not end")
+            replayed.release()
+            result = self._collect(worker, out)
+            self._let_the_close_pass(closing)
+        self.assertIsInstance(result, daemon_client.TaskResult, result)
+        self.assertIn(SUMMARY, result.text)
+        self.assertEqual(result.tokens, 2 * TOKENS_PER_CALL)
+        self.assertTrue(second.task_id)
+        self.assertNotIn(second.task_id, [result.task_id, *(task.task_id for task in result.tasks)])
+        self.assertTrue(self.agent.tab_registry.has_tab(self.tab_id), "the tab left the surfaces")
+
+    def test_a_clients_close_of_its_tab_leaves_it_to_the_run_started_in_it_since(self) -> None:
+        """The client's close of its tab is on its way when a newer run is started in the tab.
+
+        The close named no run: it marked the newer run's tab closed and
+        took it off every surface while the run went on (V5-8).
+        """
+        worker, out, chat_id = self._run_until_blocked()
+        with Pause(AgentServer._close_tab.__code__, self._is_the_tabs_close) as closing:
+            self.release.set()
+            result = self._collect(worker, out)
+            self.assertTrue(closing.paused.wait(timeout=60), "the client never closed its tab")
+            second = self._start_second_run(chat_id)
+            self._let_the_close_pass(closing)
+        self.assertIsInstance(result, daemon_client.TaskResult, result)
+        self.assertIn(SUMMARY, result.text)
+        self._check_the_tab_is_the_newer_runs(second)
+
+    def test_a_clients_close_past_its_check_leaves_the_tab_to_the_run_started_in_it_since(
+        self,
+    ) -> None:
+        """A newer run is started in the tab once the client's close has checked its own run.
+
+        The close had marked the ended run's state and taken the tab off
+        every surface, its cleanup still to come: the newer run inherited
+        the mark, withdrew the tab it published and went on unseen.
+        """
+        worker, out, chat_id = self._run_until_blocked()
+        with Pause(AgentServer._drop_tab_state.__code__, self._is_the_tabs_close) as dropping:
+            self.release.set()
+            result = self._collect(worker, out)
+            self.assertTrue(dropping.paused.wait(timeout=60), "the client never closed its tab")
+            second = self._start_second_run(chat_id)
+            self._let_the_close_pass(dropping)
+        self.assertIsInstance(result, daemon_client.TaskResult, result)
+        self.assertIn(SUMMARY, result.text)
+        self._check_the_tab_is_the_newer_runs(second)

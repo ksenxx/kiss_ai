@@ -344,6 +344,35 @@ class TestTheFilterReleasesProseAsSoonAsItIsProse:
         assert "next line" in "".join(during)
 
 
+_SPACES = " " * 120_000
+
+
+class TestTheFenceHandlingIsLinear:
+    """A long run of white space around a fence costs its length, not its square.
+
+    The opener was matched again from its start for every way of splitting
+    the run between the pattern's two white-space parts, the held opener
+    was matched again whole for each further token of it, and the
+    closing-fence eater counted and copied what it held once per character.
+    """
+
+    @pytest.mark.parametrize(
+        ("chunks", "shown"),
+        [
+            (["```" + _SPACES + "!"], "```" + _SPACES + "!"),
+            (["```" + _SPACES + "!{}"], "```" + _SPACES + "!{}"),
+            (["```", *_SPACES[:30_000], "\xa0"], "```" + _SPACES[:30_000] + "\xa0"),
+            (["```json\n" + _TOOL_CALL_JSON + _SPACES + "```" + _SPACES + "\nprose"], "prose"),
+        ],
+        ids=["tail", "before-a-brace", "a-token-per-space", "closing-fence"],
+    )
+    def test_long_white_space_around_a_fence(self, chunks: list[str], shown: str) -> None:
+        started = time.thread_time()
+        during, after = _stream(chunks)
+        assert time.thread_time() - started < _LINEAR_BUDGET_SECONDS
+        assert "".join(during) + "".join(after) == shown
+
+
 def _claude_script(lines: list[str], pause: float) -> str:
     """Build a stand-in ``claude`` that streams *lines* with *pause* seconds between them."""
     return f"""

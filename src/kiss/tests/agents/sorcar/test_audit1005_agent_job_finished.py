@@ -17,8 +17,11 @@ running" although the error was already on the job.  ``AgentJob.finished``
 
 from __future__ import annotations
 
+import re
+import threading
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -29,6 +32,7 @@ from kiss.agents.sorcar.agent_dispatch import (
     make_run_agent_tool,
 )
 from kiss.tests.agents.sorcar.test_dispatch_timeout import _detached_job, _StopConfirmingDaemon
+from kiss.tests.server.pause import Pause
 
 
 @pytest.fixture(autouse=True)
@@ -51,16 +55,21 @@ def test_wait_false_returns_the_error_when_the_dispatch_already_failed(tmp_path:
     assert agent_dispatch.agent_jobs_of(None) == {}
 
 
-def test_a_recorded_result_is_never_reported_as_still_running(tmp_path: Path) -> None:
-    job = agent_dispatch.new_agent_job(
+def _job(tmp_path: Path, owner: object = None) -> agent_dispatch.AgentJob:
+    """An unlaunched job of *owner* whose dispatch finds no daemon."""
+    return agent_dispatch.new_agent_job(
         "sorcar",
         {
             "name": "sorcar", "prompt": "say hi", "sea_path": DEFAULT_AGENT_PATH,
             "work_dir": str(tmp_path), "model_name": "", "budget": None, "timeout": 5.0,
             "alias": "",
         },
-        None,
+        owner,
     )
+
+
+def test_a_recorded_result_is_never_reported_as_still_running(tmp_path: Path) -> None:
+    job = _job(tmp_path)
     agent_dispatch.launch_agent_job(job)
     assert job.running.wait(10)
     # Woken by the event, a caller sees the result at once, whether or
@@ -90,3 +99,56 @@ def test_wait_false_keeps_its_notice_for_a_task_that_is_running(
         assert job.finished and tool(job.job_id, "tail") == killed
     finally:
         daemon.close()
+
+
+class _Sets:
+    """``Pause`` matcher that never holds: counts the ``set`` calls of *event*."""
+
+    def __init__(self, event: threading.Event) -> None:
+        self.event = event
+        self.count = 0
+
+    def __call__(self, frame_locals: dict[str, Any]) -> bool:
+        self.count += frame_locals.get("self") is self.event
+        return False
+
+
+def test_a_dispatch_that_raises_signals_its_error_once() -> None:
+    """Audit 2026-12-13 (S1-9): the failure set ``running`` itself, then the thread's end again."""
+    job = agent_dispatch.new_agent_job("sorcar", {"timeout": 5.0}, None)  # no prompt: a TypeError
+    sets = _Sets(job.running)
+    with Pause(agent_dispatch._JobEvent.set.__code__, sets):
+        agent_dispatch.launch_agent_job(job)
+        job.thread.join(10)
+    assert job.result.startswith("Error: the sorcar agent task could not run: "), job.result
+    assert job.outcome == job.result and job.running.is_set()
+    assert sets.count == 1
+
+
+def test_a_job_id_in_use_is_drawn_again_and_a_stale_forget_drops_nothing(tmp_path: Path) -> None:
+    """Audit 2026-12-13 (S1-8): a job id is 32 random bits for every task of the daemon.
+
+    A job that drew a registered job's id took its place, which hid the first job from its
+    owner's kill, budget and finish gate; the first job's cleanup then dropped the second.
+    """
+    one, other = object(), object()
+    first, second, third = _job(tmp_path, one), _job(tmp_path, other), _job(tmp_path, other)
+    try:
+        agent_dispatch.launch_agent_job(first)
+        second.job_id = first.job_id  # the same draw, forced
+        agent_dispatch.launch_agent_job(second)
+        assert re.fullmatch(r"agent-[0-9a-f]{8}", second.job_id) and second.job_id != first.job_id
+        assert second.thread.name == f"agent-job-{second.job_id}"
+        assert agent_dispatch.agent_jobs_of(one) == {first.job_id: first}
+        assert agent_dispatch.agent_jobs_of(other) == {second.job_id: second}
+        # The first job's result is taken, a later job draws its id, and a
+        # second cleanup of the first (an interrupted call's) comes late.
+        agent_dispatch.forget_agent_job(first)
+        third.job_id = first.job_id
+        agent_dispatch.launch_agent_job(third)
+        agent_dispatch.forget_agent_job(first)
+        assert agent_dispatch.agent_jobs_of(one) == {}
+        assert agent_dispatch.agent_jobs_of(other) == {second.job_id: second, first.job_id: third}
+    finally:
+        agent_dispatch.kill_jobs_of(one)
+        agent_dispatch.kill_jobs_of(other)

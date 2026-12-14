@@ -39,6 +39,7 @@ from pathlib import Path
 import pytest
 
 import kiss.server.web_server as ws
+from kiss.agents.sorcar import http_deadline
 from kiss.core.file_lock import lock_exclusive, unlock
 from kiss.server import speech
 from kiss.tests.local_ws import make_test_tls
@@ -242,8 +243,8 @@ class TestVoiceModelDownloadTimeout(unittest.TestCase):
         completed as the deadline fired, a redirect's next connection)
         was left alone, so a server trickling its headers kept the
         download, and the lock its caller holds, blocked past the
-        deadline for as long as it pleased.  Registering on an expired
-        watch must end the transfer there and then.
+        deadline for as long as it pleased.  A connection that an expired
+        deadline is asked to watch is closed unused, there and then.
         """
         os.environ["KISS_VOICE_DOWNLOAD_TIMEOUT"] = "1"
         stop_sending = threading.Event()
@@ -260,15 +261,21 @@ class TestVoiceModelDownloadTimeout(unittest.TestCase):
                 target=_trickle, args=(listener, head, tail, stop_sending), daemon=True,
             ).start()
             listeners.append(listener)
-        # The watch of a download whose deadline fired before its connection registered.
-        watched = speech._WatchedHandler(time.monotonic() + 60)
-        watched.expire()
+        # A connection made as the deadline fired: the deadline is asked to watch it afterwards.
+        deadline = http_deadline.Deadline(60)
+        self.addCleanup(deadline.close)
+        late = socket.create_connection(listeners[0].getsockname(), 5)
+        self.addCleanup(late.close)
+        deadline.expire()
+        with self.assertRaises(TimeoutError):
+            deadline.watch(late)
+        # And one that the request asks for after that is not even made.
         started = time.monotonic()
-        with self.assertRaises(OSError):  # a URLError or a RemoteDisconnected
-            urllib.request.build_opener(watched).open(
+        with self.assertRaises(OSError):  # a URLError
+            http_deadline.opener(deadline).open(
                 f"http://127.0.0.1:{listeners[0].getsockname()[1]}/model.tar.gz", timeout=1,
             )
-        self.assertLess(time.monotonic() - started, 1.0, "the late socket was not shut down")
+        self.assertLess(time.monotonic() - started, 1.0, "the late connection was waited for")
         # Through the download itself: a deadline so short that it fires
         # around the connect, whichever side of the registration it lands on.
         os.environ["KISS_VOICE_DOWNLOAD_TOTAL_TIMEOUT"] = "0.001"

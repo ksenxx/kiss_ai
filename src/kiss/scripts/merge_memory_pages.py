@@ -23,7 +23,9 @@ For every page in ``SOURCE_DIR`` and in each of its domain memories:
   tombstone for it that is not older than the page: then the page was
   deleted after it was last written, and it stays out (deleted in the same
   second, it stays out as a conflict, see below);
-* a page both have with the same bytes is left alone;
+* a page both have with the same bytes is left alone, but for the file's
+  modification time: the later of the two is kept, so that a third copy is
+  measured against the same time whichever of the two it meets;
 * a page both have with different content is replaced when the source's
   ``updated`` is the newer (a page without a parsable ``updated`` counts its
   file modification time instead); an older source is kept out;
@@ -61,7 +63,11 @@ No file other than a page or a tombstone is touched -- in particular not the
 keyed by page content, and the next agent that opens the memory re-embeds
 what changed.  Pages are put in place by an atomic rename, so an agent
 reading the memory meanwhile sees either the old page or the new one, never
-a half-written file.  Run from the command line, the merge holds the locks
+a half-written file.  Every file is read once (:func:`read_file`): what is
+put in place is what was compared, whatever its path names by then, and a
+named pipe or a symlink lying where a page belongs is refused -- the pipe
+is not waited on, the link not followed.  Run from
+the command line, the merge holds the locks
 an agent takes to write or delete a page (``kiss.core.memoryfield.pages
 .MemoryDir``: ``<memory>.lock`` beside the memory, ``<memory>/<domain>.lock``
 for a domain memory; see :func:`memory_locks`), so an agent's write lands
@@ -82,8 +88,9 @@ from __future__ import annotations
 import errno
 import os
 import re
-import shutil
+import stat
 import sys
+import tempfile
 import time
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager, suppress
@@ -115,6 +122,8 @@ UPDATED_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 # two attempts at it.
 LOCK_TIMEOUT = 60.0
 LOCK_POLL = 0.05
+# What a merge counts, in the order of its summary line.
+COUNTED: tuple[str, ...] = ("added", "updated", "kept", "conflicts", "removed")
 
 
 def is_page(path: Path) -> bool:
@@ -148,7 +157,85 @@ def parse_stamp(raw: str) -> float | None:
         return None
 
 
-def updated_at(path: Path, text: str) -> float:
+def _open_without_waiting(path: str, flags: int) -> int:
+    """Open *path* for ``open(..., opener=)``: no wait for a pipe's writer, no symlink followed."""
+    return os.open(path, flags | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
+
+
+def read_file(path: Path) -> tuple[bytes, os.stat_result]:
+    """Return the bytes of the regular file at *path* and its status, both from one open file.
+
+    One open, so that the two describe one file whatever *path* names a
+    moment later: the merge installs the bytes, mode and times it compared.
+    A named pipe is not waited on -- nothing writes to one that lies in a
+    memory, and the merge holds the memory's locks meanwhile -- and is
+    refused, like everything else that is not a regular file.  A symlink is
+    not one either, dangling or not: the memory takes none for a page
+    (``MemoryDir.page_path``), and read through it the merge compared,
+    touched and replaced a file that lies somewhere else.
+
+    Args:
+        path: A page or a tombstone.
+
+    Raises:
+        FileNotFoundError: When nothing is there.
+        OSError: When *path* is a symlink, a named pipe, a device or a
+            socket (``EINVAL``; ``ELOOP`` for a link put there this very
+            moment), or a directory.
+    """
+    if path.is_symlink():
+        raise OSError(errno.EINVAL, "not a regular file", str(path))
+    with open(path, "rb", opener=_open_without_waiting) as file:
+        status = os.fstat(file.fileno())
+        if not stat.S_ISREG(status.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", str(path))
+        return file.read(), status
+
+
+def read_if_there(path: Path) -> tuple[bytes, os.stat_result] | None:
+    """Return what :func:`read_file` returns, or None when nothing is at *path*.
+
+    Only then does the destination lack a page: a dangling symlink has
+    nothing behind it and is refused all the same.
+
+    Args:
+        path: Where a page of the destination belongs.
+    """
+    try:
+        return read_file(path)
+    except FileNotFoundError:
+        return None
+
+
+def set_time(path: Path, status: os.stat_result, when: float) -> None:
+    """Give the file that was read at *path* the modification time *when*.
+
+    The time goes to the file, opened again without following a link and
+    checked to be the one that was read, not to the name: a name is
+    followed anew, and may by now be a link to a file the merge never read.
+
+    Args:
+        path: The page, as given to :func:`read_file`.
+        status: The status :func:`read_file` returned for it.
+        when: Seconds since the epoch.
+
+    Raises:
+        OSError: When *path* names another file by now (``ESTALE``), a
+            symlink (``ELOOP``) or nothing.
+    """
+    descriptor = _open_without_waiting(str(path), os.O_RDONLY)
+    try:
+        if not os.path.samestat(os.fstat(descriptor), status):
+            raise OSError(errno.ESTALE, "replaced while it was compared", str(path))
+        if os.utime in os.supports_fd:
+            os.utime(descriptor, (when, when))
+        else:  # pragma: no cover - Windows sets no time by descriptor; the name was just checked
+            os.utime(path, (when, when))
+    finally:
+        os.close(descriptor)
+
+
+def updated_at(data: bytes, status: os.stat_result) -> float:
     """Return when the page was last written, as seconds since the epoch.
 
     The ``updated`` field of the frontmatter block is used when it is there
@@ -157,29 +244,17 @@ def updated_at(path: Path, text: str) -> float:
     ``---`` is not frontmatter.
 
     Args:
-        path: The page file, for its modification time.
-        text: The page's full text.
+        data: The page's bytes.
+        status: The status of the file they were read from (:func:`read_file`).
     """
-    block = FRONTMATTER_RE.match(text)
+    block = FRONTMATTER_RE.match(data.decode("utf-8", errors="replace"))
     if block:
         match = UPDATED_RE.search(block.group(1))
         if match:
             stamp = parse_stamp(match.group(1))
             if stamp is not None:
                 return stamp
-    return path.stat().st_mtime
-
-
-def modified_at(path: Path) -> int:
-    """Return the file's modification time in whole seconds.
-
-    Whole seconds because a page that travelled in a tar stream keeps its
-    time only to the second, and a copy must compare equal to its original.
-
-    Args:
-        path: The file.
-    """
-    return int(path.stat().st_mtime)
+    return status.st_mtime
 
 
 def compare(first: float, second: float, tolerance: float) -> int:
@@ -199,25 +274,32 @@ def compare(first: float, second: float, tolerance: float) -> int:
     return 1 if first > second else -1
 
 
-def install_file(source: Path, dest: Path) -> None:
-    """Put *source* in place as *dest* by an atomic rename, keeping its mtime.
+def install_file(data: bytes, status: os.stat_result, dest: Path) -> None:
+    """Put *data* in place as *dest* by an atomic rename, with the mode and times of *status*.
 
     The temporary file sits in the destination directory (a rename across
-    filesystems is not atomic) and does not end in ``.md``, so a memory
-    listing meanwhile does not take it for a page; a copy that fails half-way
-    takes it away again.
+    filesystems is not atomic) under a name made for this one copy, so that
+    no file lying there is written over or removed.  The name is short
+    whatever the page is called -- a page's file name may be as long as a
+    file name can be, and a longer one beside it cannot be created -- and
+    does not end in ``.md``, so a memory listing meanwhile does not take it
+    for a page; a copy that fails half-way takes it away again.
 
     Args:
-        source: The page or tombstone to copy.
-        dest: Where it goes.
+        data: The bytes of the page or tombstone to copy.
+        status: The status of the file they were read from (:func:`read_file`).
+        dest: Where the copy goes.
     """
-    staging = dest.with_name(dest.name + ".incoming")
+    descriptor, staging = tempfile.mkstemp(".incoming", ".sync-", dest.parent)
     try:
-        shutil.copy2(source, staging)
+        with open(descriptor, "wb") as file:
+            file.write(data)
+        os.chmod(staging, stat.S_IMODE(status.st_mode))
+        os.utime(staging, ns=(status.st_atime_ns, status.st_mtime_ns))
         os.replace(staging, dest)
     finally:
-        if staging.exists():
-            staging.unlink()
+        with suppress(FileNotFoundError):  # renamed into place
+            os.unlink(staging)
 
 
 def is_domain_memory(path: Path) -> bool:
@@ -236,6 +318,15 @@ def is_domain_memory(path: Path) -> bool:
 def tombstones(memory_dir: Path) -> dict[str, tuple[Path, float]]:
     """Map the name of every deleted page of *memory_dir* to its tombstone and deletion time.
 
+    Args:
+        memory_dir: A memory or domain memory directory (see :func:`read_tombstones`).
+    """
+    return {name: found[:2] for name, found in read_tombstones(memory_dir).items()}
+
+
+def read_tombstones(memory_dir: Path) -> dict[str, tuple[Path, float, bytes, os.stat_result]]:
+    """Map the name of every deleted page of *memory_dir* to its tombstone, read once.
+
     A tombstone is ``.tombstones/<name>`` holding the deletion time as an
     ``updated`` stamp (kiss.core.memoryfield.pages.MemoryDir.delete); one
     that holds something else counts its modification time.  Entries that
@@ -246,8 +337,12 @@ def tombstones(memory_dir: Path) -> dict[str, tuple[Path, float]]:
 
     Args:
         memory_dir: A memory or domain memory directory.
+
+    Returns:
+        Per name: the tombstone's path, the deletion time, and the bytes and
+        file status (:func:`read_file`) that time was taken from.
     """
-    found: dict[str, tuple[Path, float]] = {}
+    found: dict[str, tuple[Path, float, bytes, os.stat_result]] = {}
     directory = memory_dir / TOMBSTONES_DIR
     if not directory.is_dir() or directory.is_symlink():
         return found
@@ -255,14 +350,19 @@ def tombstones(memory_dir: Path) -> dict[str, tuple[Path, float]]:
         if not PAGE_NAME_RE.fullmatch(path.name) or path.is_symlink() or not path.is_file():
             continue
         with suppress(FileNotFoundError):
-            first_line = path.read_text(encoding="utf-8", errors="replace").split("\n", 1)[0]
+            data, status = read_file(path)
+            first_line = data.decode("utf-8", errors="replace").split("\n", 1)[0]
             stamp = parse_stamp(first_line.strip())
-            found[path.name] = (path, path.stat().st_mtime if stamp is None else stamp)
+            found[path.name] = (path, status.st_mtime if stamp is None else stamp, data, status)
     return found
 
 
 def merge(
-    source_dir: Path, dest_dir: Path, tolerance: float, prefix: str = ""
+    source_dir: Path,
+    dest_dir: Path,
+    tolerance: float,
+    prefix: str = "",
+    domains: dict[str, Path] | None = None,
 ) -> tuple[dict[str, int], list[str]]:
     """Fold the pages and tombstones of *source_dir* into *dest_dir*, domain memories included.
 
@@ -274,12 +374,23 @@ def merge(
             (see :func:`compare`).
         prefix: Prepended to conflicting page names, ``"<memory>/"`` when
             merging a domain memory.
+        domains: The directory receiving each domain memory of the source,
+            by name; one it does not name is left out.  None, the default:
+            all of them, into ``dest_dir/<name>``.  :func:`locked_merge`
+            names the directories it holds the locks of; each is checked
+            again when its turn comes (:func:`refuse_moved`).
 
     Returns:
         The counts of ``added``, ``updated``, ``kept``, ``conflicts`` and
         ``removed`` pages, and the names of the conflicting pages.
+
+    Raises:
+        OSError: When what lies at a page's name in the destination is no
+            regular file (:func:`read_file`), a copy cannot be put in
+            place, or a directory of *domains* has moved.  What was merged
+            until then stays merged.
     """
-    counts = {"added": 0, "updated": 0, "kept": 0, "conflicts": 0, "removed": 0}
+    counts = dict.fromkeys(COUNTED, 0)
     conflicts: list[str] = []
     if not source_dir.is_dir():
         return counts, conflicts
@@ -294,24 +405,27 @@ def merge(
             del dest_tombstones[name]
     source_tombstones = {
         name: found
-        for name, found in tombstones(source_dir).items()
+        for name, found in read_tombstones(source_dir).items()
         if not is_page(source_dir / f"{name}.md")
     }
     for source in sorted(source_dir.iterdir()):
         if not prefix and is_domain_memory(source):
-            sub_counts, sub_conflicts = merge(
-                source, dest_dir / source.name, tolerance, source.name + "/"
-            )
-            for key, value in sub_counts.items():
-                counts[key] += value
-            conflicts.extend(sub_conflicts)
+            domain_dest = dest_dir / source.name if domains is None else domains.get(source.name)
+            if domain_dest is not None:
+                if domains is not None:
+                    refuse_moved(domain_dest)
+                sub_counts, sub_conflicts = merge(source, domain_dest, tolerance, source.name + "/")
+                for key, value in sub_counts.items():
+                    counts[key] += value
+                conflicts.extend(sub_conflicts)
             continue
         if not is_page(source):
             continue
         dest = dest_dir / source.name
-        source_bytes = source.read_bytes()
-        source_time = updated_at(source, source_bytes.decode("utf-8", errors="replace"))
-        if not dest.exists():
+        source_bytes, source_status = read_file(source)
+        source_time = updated_at(source_bytes, source_status)
+        stored = read_if_there(dest)
+        if stored is None:
             deleted = dest_tombstones.get(source.stem)
             if deleted is not None:
                 # The destination deleted this page: the page stays out
@@ -324,38 +438,42 @@ def merge(
                     counts["conflicts"] += 1
                     conflicts.append(prefix + source.stem)
                     continue
-            install_file(source, dest)
+            install_file(source_bytes, source_status, dest)
             if deleted is not None:
                 # Only now, with the page in place (as MemoryDir.write): a
                 # failed copy keeps the tombstone, and with it the deletion.
                 deleted[0].unlink()
             counts["added"] += 1
             continue
-        dest_bytes = dest.read_bytes()
+        dest_bytes, dest_status = stored
         if source_bytes == dest_bytes:
+            written = source_status.st_mtime
+            if written > dest_status.st_mtime:
+                set_time(dest, dest_status, written)
             counts["kept"] += 1
             continue
-        dest_time = updated_at(dest, dest_bytes.decode("utf-8", errors="replace"))
+        dest_time = updated_at(dest_bytes, dest_status)
         if source_time == dest_time:
             # One side was edited without the agent, which moves the file's
             # time but not the stamp: the copy modified later is the edit.
-            verdict = compare(modified_at(source), modified_at(dest), tolerance)
+            # In whole seconds: a page that travelled in a tar stream keeps
+            # its time only to the second, and must compare equal to its original.
+            verdict = compare(int(source_status.st_mtime), int(dest_status.st_mtime), tolerance)
         else:
             verdict = compare(source_time, dest_time, tolerance)
         if verdict > 0:
-            install_file(source, dest)
+            install_file(source_bytes, source_status, dest)
             counts["updated"] += 1
         elif verdict < 0:
             counts["kept"] += 1
         else:
             counts["conflicts"] += 1
             conflicts.append(prefix + source.stem)
-    for name, (tombstone, deleted_at) in sorted(source_tombstones.items()):
+    for name, (_, deleted_at, data, status) in sorted(source_tombstones.items()):
         dest = dest_dir / f"{name}.md"
-        doomed = dest.exists()
-        if doomed:
-            page_time = updated_at(dest, dest.read_bytes().decode("utf-8", errors="replace"))
-            verdict = compare(deleted_at, page_time, tolerance)
+        stored = read_if_there(dest)
+        if stored is not None:
+            verdict = compare(deleted_at, updated_at(*stored), tolerance)
             if verdict == 0:
                 counts["conflicts"] += 1
                 conflicts.append(prefix + name)
@@ -367,9 +485,9 @@ def merge(
         # The deletion travels on, unless the destination knows a later one.
         known = dest_tombstones.get(name)
         if known is None or deleted_at > known[1]:
-            if not install_tombstone(tombstone, dest_dir, name):
+            if not install_tombstone(data, status, dest_dir, name):
                 continue  # nowhere to record the deletion: it is not carried out
-        if doomed:
+        if stored is not None:
             # Only now, with its tombstone in place (as MemoryDir.delete): a
             # merge that fails in between leaves the page beside a tombstone,
             # never a page gone with no record, which the next sync brings back.
@@ -378,14 +496,15 @@ def merge(
     return counts, conflicts
 
 
-def install_tombstone(tombstone: Path, dest_dir: Path, name: str) -> bool:
-    """Copy *tombstone* into *dest_dir*'s tombstone directory as *name*.
+def install_tombstone(data: bytes, status: os.stat_result, dest_dir: Path, name: str) -> bool:
+    """Copy a tombstone into *dest_dir*'s tombstone directory as *name*.
 
     A tombstone directory that is a symlink is not one (:func:`tombstones`
     reads none from it), and nothing is written through it either.
 
     Args:
-        tombstone: The tombstone to copy.
+        data: The tombstone's bytes.
+        status: The status of the file they were read from (:func:`read_tombstones`).
         dest_dir: The memory receiving it.
         name: The deleted page's name.
 
@@ -397,12 +516,12 @@ def install_tombstone(tombstone: Path, dest_dir: Path, name: str) -> bool:
     if directory.is_symlink():
         return False
     directory.mkdir(exist_ok=True)
-    install_file(tombstone, directory / name)
+    install_file(data, status, directory / name)
     return True
 
 
 @contextmanager
-def memory_locks(memory_dir: Path, domains: list[str]) -> Iterator[None]:
+def memory_locks(memory_dir: Path, domains: list[str]) -> Iterator[dict[str, Path]]:
     """Hold the mutation locks of a memory and of the named domain memories for the block.
 
     The locks are the ones ``kiss.core.memoryfield.pages.MemoryDir`` takes
@@ -421,17 +540,33 @@ def memory_locks(memory_dir: Path, domains: list[str]) -> Iterator[None]:
     either.  The two primitives are called here rather than through
     ``kiss.core.file_lock`` because this file cannot import the package.
 
+    The wait for the locks can be long, and a name may lead elsewhere when
+    it is over: an alias pointed at another directory, a link put where a
+    domain memory was.  That directory's lock is not among the ones held,
+    so the names are followed again once all are, and a merge whose names
+    have moved is refused.  The directories are created before the wait
+    for the same reason: the merge then creates none after it, where a
+    link put in a missing one's place would go unnoticed.
+
     Args:
-        memory_dir: The memory; it must exist for the domain locks to be
-            created inside it.
+        memory_dir: The memory; created when missing, as are the domain
+            memories named.
         domains: Names of its domain memories to lock as well.
+
+    Yields:
+        The directory each name stands for, ``""`` being the memory
+        itself.  Writing into these is writing under the locks held.
 
     Raises:
         TimeoutError: When a lock is still held after :data:`LOCK_TIMEOUT`.
+        OSError: When a name leads to another directory once the locks are
+            held than when they were asked for.
     """
-    roots = {root.resolve() for root in [memory_dir, *(memory_dir / name for name in domains)]}
+    roots = {name: (memory_dir / name).resolve() for name in ["", *domains]}
+    for root in roots.values():
+        root.mkdir(parents=True, exist_ok=True)
     # Ordered by directory, as text: one order, whatever names led to the directories.
-    paths = [Path(f"{root}.lock") for root in sorted(roots, key=str)]
+    paths = [Path(f"{root}.lock") for root in sorted(set(roots.values()), key=str)]
     # Each descriptor is closed whatever happens, and unlocked first only once its
     # lock was taken: Windows refuses to unlock a byte range that is not held.
     with ExitStack() as stack:
@@ -440,7 +575,34 @@ def memory_locks(memory_dir: Path, domains: list[str]) -> Iterator[None]:
             stack.callback(os.close, descriptor)
             _lock(descriptor, path)
             stack.callback(_unlock, descriptor)
-        yield
+        for name, root in roots.items():
+            found = (memory_dir / name).resolve()
+            if found != root:
+                raise OSError(
+                    f"{memory_dir / name} leads to {found} now, and the lock taken"
+                    f" is that of {root}; nothing was merged"
+                )
+        yield roots
+
+
+def refuse_moved(root: Path) -> None:
+    """Raise OSError when *root*, a directory whose lock is held, is not what its path names now.
+
+    The check :func:`memory_locks` makes once the locks are held is long
+    past when the merge of the pages before it reaches a domain memory.  A
+    path that leads elsewhere by then -- the directory moved away, a link
+    put in its place -- leads to a directory whose lock is not held, and a
+    directory that is gone would be made again without a word.
+
+    Args:
+        root: A directory :func:`memory_locks` yielded, a resolved path.
+    """
+    found = root.resolve()
+    if found != root or not root.is_dir():
+        raise OSError(
+            f"{root} leads to {found} now and is not the directory whose lock was"
+            " taken; it was not merged, nor anything after it"
+        )
 
 
 def _lock(descriptor: int, path: Path) -> None:
@@ -487,18 +649,21 @@ def locked_merge(
     """Run :func:`merge` holding the mutation locks of *dest_dir* and of its domain memories.
 
     The domain memories locked are the ones *source_dir* holds, the only
-    ones the merge touches.  A source that is not a directory holds no
+    ones the merge touches: it writes into the directories the locks were
+    taken for (:func:`memory_locks`), and leaves out a domain memory the
+    source got only after that.  A source that is not a directory holds no
     pages: nothing is locked, and the destination is not even created.
 
     Raises:
         TimeoutError: When a lock is still held after :data:`LOCK_TIMEOUT`.
+        OSError: When the destination, or a domain memory of it, leads to
+            another directory after the wait for the locks than before it.
     """
     if not source_dir.is_dir():
-        return merge(source_dir, dest_dir, tolerance)
-    dest_dir.mkdir(parents=True, exist_ok=True)
+        return dict.fromkeys(COUNTED, 0), []
     domains = [entry.name for entry in source_dir.iterdir() if is_domain_memory(entry)]
-    with memory_locks(dest_dir, domains):
-        return merge(source_dir, dest_dir, tolerance)
+    with memory_locks(dest_dir, domains) as roots:
+        return merge(source_dir, roots[""], tolerance, domains=roots)
 
 
 def main(argv: list[str]) -> int:
@@ -526,7 +691,7 @@ def main(argv: list[str]) -> int:
         return 2
     try:
         counts, conflicts = locked_merge(Path(argv[0]), Path(argv[1]), tolerance)
-    except OSError as exc:  # a lock still held (TimeoutError), or a path that is no directory
+    except OSError as exc:  # a lock still held, a name that moved, what is no directory or page
         print(f"{Path(sys.argv[0]).name}: {exc}", file=sys.stderr)
         return 1
     print(" ".join(f"{key} {value}" for key, value in counts.items()))

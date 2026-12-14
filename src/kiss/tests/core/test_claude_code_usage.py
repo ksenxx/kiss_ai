@@ -192,6 +192,14 @@ _SESSION_ROW = [_row("Current session", 8)]
         ("team", {"five_hour": 7, "seven_day": _window(True), "seven_day_sonnet": _window("9"),
                   "model_scoped": "none"}, [], None),
         ("max", {"five_hour": _window(float("nan"))}, [], None),
+        # Nor is an integer past the largest float a share or an amount: the rest stands.
+        ("max", {**_SESSION, "seven_day": _window(10**500)}, _SESSION_ROW, None),
+        ("team", {**_SESSION, "extra_usage": {"is_enabled": True, "monthly_limit": 10**500,
+                                              "used_credits": 420, "utilization": 10**500}},
+         _SESSION_ROW, {"currency": "USD", "used": 420, "limit": None, "percent": None}),
+        ("team", {**_SESSION, "extra_usage": {"is_enabled": True, "monthly_limit": 1,
+                                              "used_credits": 10**308}},
+         _SESSION_ROW, {"currency": "USD", "used": 10**308, "limit": 1, "percent": 100}),
         # Usage credits: off, not an object, and on a login whose plan the CLI does not name.
         ("max", {**_SESSION, "extra_usage": {"is_enabled": False, "monthly_limit": 100}},
          _SESSION_ROW, None),
@@ -341,7 +349,7 @@ def test_a_cli_that_no_thread_can_read_is_ended(fake_claude: _FakeClaude) -> Non
 
 def test_get_claude_code_usage_command_answers_the_sender(fake_claude: _FakeClaude) -> None:
     """``getClaudeCodeUsage`` replies ``claudeCodeUsage`` stamped with the connId."""
-    fake_claude.answers(_usage("pro", {"five_hour": _window(64)}))
+    fake_claude.answers(_usage("pro", {"five_hour": _window(64), "seven_day": _window(10**500)}))
     server = _FakeServer()
     _CommandsMixin._HANDLERS["getClaudeCodeUsage"](server, {"connId": "c7"})
     msg = server.wait_for("claudeCodeUsage")

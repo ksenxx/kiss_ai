@@ -253,12 +253,23 @@ _PAGES = {
 }
 
 
+# Set while the site answers its ``?held`` pages: a test clears it to keep such a page loading.
+_ANSWERING = threading.Event()
+_ANSWERING.set()
+
+
 class _Site(BaseHTTPRequestHandler):
-    """Serves ``_PAGES``; ``/csp/<page>`` forbids ``eval``; ``?ms=N`` answers N ms late."""
+    """Serves ``_PAGES``; ``/csp/<page>`` forbids ``eval``; ``?ms=N`` answers N ms late,
+
+    and ``?held`` once ``_ANSWERING`` is set (after a minute at the latest).
+    """
 
     def do_GET(self) -> None:  # noqa: N802 - http.server API
         url = urlsplit(self.path)
-        time.sleep(int(parse_qs(url.query).get("ms", ["0"])[0]) / 1000)
+        query = parse_qs(url.query, keep_blank_values=True)
+        time.sleep(int(query.get("ms", ["0"])[0]) / 1000)
+        if "held" in query:
+            _ANSWERING.wait(60)
         csp = url.path.startswith("/csp/")
         body = _PAGES.get(url.path[4:] if csp else url.path, "").encode()
         try:
@@ -643,6 +654,38 @@ def test_a_port_that_never_answers_is_given_up_after_ten_seconds(chrome: _Chrome
         listener.accept()[0].close()  # and tried again
 
 
+@posix_only("a named pipe stands where the file is")
+def test_a_bridge_file_that_is_never_read_to_its_end_holds_up_one_attempt(chrome: _Chrome) -> None:
+    """The read of the bridge's file has ten seconds: the attempt after it reads the file anew.
+
+    A pipe in the file's place that nobody writes to is not even opened
+    to its end.  The worker waited for that read without limit and took
+    every wake-up meanwhile for a second one: it found no bridge for as
+    long as it lived.
+    """
+    chrome.release()
+    config = extension_dir() / CONFIG_FILE_NAME
+    config.unlink(missing_ok=True)
+    os.mkfifo(config)
+    try:
+        chrome.browser.click_toolbar_icon()
+        time.sleep(5)  # of the attempts, only one that reads the pipe is under way this long
+        assert chrome.browser.worker_eval("connecting")
+        _until(lambda: not chrome.browser.worker_eval("connecting"), 20)  # given up
+    finally:
+        os.close(os.open(config, os.O_WRONLY | os.O_NONBLOCK))  # Chrome's open of it returns
+    chrome.new_bridge()  # its file takes the pipe's place, and the extension finds it
+
+
+# Not covered: the three other calls of Chrome's that the extension waits a bounded time for
+# and Chrome never leaves unanswered here, whatever a test does to the browser. They are
+# chrome.debugger.getTargets as a worker starts (ten seconds, then it connects),
+# chrome.tabs.reload for a tab with no page (the load is over after its fifteen seconds) and
+# chrome.debugger.attach for a viewer (the attach lets go of the tab at its deadline, which
+# test_a_deadline_that_passes_while_the_tunnel_attaches_leaves_the_tab_free runs with an
+# attach Chrome answers late). Only a stand-in for Chrome would never answer them.
+
+
 def test_the_extension_finds_a_bridge_started_later(chrome: _Chrome) -> None:
     """No bridge, then a dead port in the file: it keeps trying and finds the next bridge."""
     chrome.new_bridge()
@@ -662,27 +705,52 @@ def test_the_extension_finds_a_bridge_started_later(chrome: _Chrome) -> None:
     assert isinstance(chrome.bridge.call("list_tabs", timeout=10), list)
 
 
-def test_a_second_profile_keeps_the_first_away_until_its_icon_is_clicked(chrome: _Chrome) -> None:
-    """Replaced by another profile's extension (close 4002), this one stays down, alarm disarmed."""
+@pytest.mark.parametrize("reading", [False, True], ids=["at-rest", "reading-its-alarms"])
+def test_a_second_profile_keeps_the_first_away_until_its_icon_is_clicked(
+    chrome: _Chrome, reading: bool
+) -> None:
+    """Replaced by another profile's extension (close 4002), this one stays down, alarm disarmed:
+
+    the worker that was replaced, also when the replacement came while a tick of its alarm
+    was reading the alarms, and the worker Chrome starts next for a closed tab.
+    """
     bridge = chrome.new_bridge()
+    _, url = chrome.open("/blank?displaced")
     config = json.loads((extension_dir() / CONFIG_FILE_NAME).read_text())
-    with connect(f"ws://127.0.0.1:{config['port']}") as other:  # the other profile's extension
-        nonce = json.loads(other.recv(timeout=10))["nonce"]
-        other.send(json.dumps(_hello(config["token"], nonce)))
-        assert json.loads(other.recv(timeout=10))["type"] == "hello_ok"
-        _until(lambda: chrome.browser.worker_eval(_ALARMS) == 0)  # no alarm to wake a later worker
-        # A tick that comes with the alarm gone (one on its way when it was
-        # disarmed) wakes nothing: it is over once its one-shot alarm is gone.
-        chrome.browser.worker_eval("chrome.alarms.create('tick', { when: Date.now() })")
-        _until(lambda: chrome.browser.worker_eval(_ALARMS) == 0)
-        # A reconnect would replace this connection in turn; none comes,
-        # from the tick or from the 3 s retry.
-        with pytest.raises(TimeoutError):
-            other.recv(timeout=5)
-    _until(lambda: not bridge.extension_connected)
-    chrome.browser.click_toolbar_icon()
-    assert bridge.wait_for_extension(15), "the toolbar icon did not wake the extension"
-    assert isinstance(bridge.call("list_tabs", timeout=10), list)
+    names = "chrome.alarms.getAll().then((alarms) => alarms.map((alarm) => alarm.name).join())"
+    tick = "chrome.alarms.create('tick', { when: Date.now() })"
+    try:
+        if reading:  # the tick stands before its look at the alarms while the other connects
+            chrome.browser.stop_worker_at("await chrome.alarms.get(")
+            chrome.browser.worker_eval(tick)
+            chrome.browser.await_stopped_worker()
+        with connect(f"ws://127.0.0.1:{config['port']}") as other:  # the other profile's
+            nonce = json.loads(other.recv(timeout=10))["nonce"]
+            other.send(json.dumps(_hello(config["token"], nonce)))
+            assert json.loads(other.recv(timeout=10))["type"] == "hello_ok"
+            if reading:
+                chrome.browser.let_worker_go()
+            # No alarm to wake a later worker.
+            _until(lambda: "reconnect" not in chrome.browser.worker_eval(names))
+            # A tick that comes with the alarm gone (one on its way when it was
+            # disarmed) wakes nothing: it is over once its one-shot alarm is gone.
+            chrome.browser.worker_eval(tick)
+            _until(lambda: "tick" not in chrome.browser.worker_eval(names))
+            # Chrome ends the idle worker and starts the next one for a closed tab.
+            chrome.browser.kill_worker()
+            chrome.browser.close_page(chrome.browser.pages()[url])
+            # A reconnect would replace this connection in turn; none comes, from
+            # the ticks, from the 3 s retry or from the worker the closed tab started.
+            with pytest.raises(TimeoutError):
+                other.recv(timeout=5)
+            assert "reconnect" not in chrome.browser.worker_eval(names)  # of a worker that runs
+        _until(lambda: not bridge.extension_connected)
+        chrome.browser.click_toolbar_icon()
+        assert bridge.wait_for_extension(15), "the toolbar icon did not wake the extension"
+        assert isinstance(bridge.call("list_tabs", timeout=10), list)
+        assert chrome.browser.worker_eval(names) == "kiss-bridge-reconnect"
+    finally:
+        chrome.fresh_worker()
 
 
 def test_the_commands_of_a_connection_that_closed_do_not_run(chrome: _Chrome) -> None:
@@ -700,6 +768,41 @@ def test_the_commands_of_a_connection_that_closed_do_not_run(chrome: _Chrome) ->
     time.sleep(2.5)  # the first is over by now, and the second's turn has come
     assert chrome.browser.page_eval(url, "document.title") == "Blank"
     assert chrome.evaluate(tab, "document.title") == "Blank"  # the next bridge's commands run
+
+
+def test_a_command_whose_connection_closed_while_its_tab_loaded_does_not_run(
+    chrome: _Chrome,
+) -> None:
+    """Begun, and waiting for its tab to load again, a command is dropped with its connection.
+
+    Whether the socket is open was asked once, as the command began.  One
+    that then waited for a discarded tab to be loaded again injected its
+    script into the page, or brought the tab to the front, once the page
+    was there, the bridge long gone.  The site keeps the page back until
+    the extension has seen the connection close.
+    """
+    tab, url = chrome.open("/blank?held&lost")
+    chrome.open("/blank?front-of-the-lost")
+    _unload(chrome, tab, url, crashed=False)
+    bridge = chrome.live_bridge()
+    _ANSWERING.clear()
+    try:
+        shown = _in_thread(bridge.call, "activate_tab", {"tabId": tab}, 60)
+        _until(partial(_tab_shows, bridge, {"id": tab, "status": "loading"}))  # it has begun
+        late = _in_thread(chrome.evaluate, tab, "document.title = 'ran after the close'", 60)
+        _until(partial(chrome.browser.worker_eval, f"tabChains.has({tab})"))  # and so has this
+        chrome.release()  # the bridge stops, and its connection closes
+        for call in (shown, late):
+            with pytest.raises(ChromeBridgeError):
+                call.result(10)
+        _until(partial(chrome.browser.worker_eval, "!ws || ws.readyState !== WebSocket.OPEN"))
+    finally:
+        _ANSWERING.set()
+    # The next bridge's command has its turn after the dropped one of its tab, once the page
+    # is there; the dropped switch of tabs resumed with it, ahead of the list asked for here.
+    title = chrome.evaluate(tab, "document.title")
+    in_front = _tab_shows(chrome.live_bridge(), {"id": tab, "active": True})
+    assert (title, in_front) == ("Blank", False)
 
 
 def test_the_keepalive_follows_the_config_file(chrome: _Chrome) -> None:
@@ -768,6 +871,8 @@ def test_a_debugger_left_by_an_ended_worker_does_not_block_its_tab(chrome: _Chro
 # ------------------------------------------------------------------ the tabs
 
 _RED, _BLUE = (255, 0, 0), (0, 0, 255)
+# Whether the worker listens for the activation of tabs: only a screenshot under way does.
+_WATCHING_TABS = "chrome.tabs.onActivated.hasListeners()"
 # Deadlines in milliseconds, from one that is over at once to one a quick command meets.
 _SHORT = [0.2, 0.5, 1, 1.5, 2, 3, 4, 6, 8, 12, 16, 24, 40, 80]
 
@@ -785,7 +890,10 @@ def _sweep(
     """Send *cmd* for *tabs* in turn with each deadline of *budgets*; return the replies.
 
     Repeated until every step of the command has been the one a deadline
-    passed in: V8's record of what the worker ran tells.
+    passed in: V8's record of what the worker ran tells.  Only the deadline
+    refusals count: the command's other code (a screenshot's refusal of a
+    picture another tab took the window during) is another test's, which
+    a split of the suite may not run before this one.
     """
     replies = []
     until = time.monotonic() + 60
@@ -793,7 +901,7 @@ def _sweep(
         for index, ms in enumerate(budgets):
             replies.append(link.ask(cmd, {"tabId": tabs[index % len(tabs)]}, ms))
             assert replies[-1]["ok"] or _EXPIRED.match(replies[-1]["error"]), replies[-1]
-        missing = chrome.browser.uncovered(cmd)
+        missing = [code for code in chrome.browser.uncovered(cmd) if "deadlineError" in code]
         if not missing:
             return replies
         assert time.monotonic() < until, missing
@@ -969,6 +1077,39 @@ def test_screenshots_in_a_row_each_show_the_tab_asked_for(chrome: _Chrome) -> No
     assert [_centre(shot.result(25)) for shot in shots] == [_RED, _BLUE, _RED]
 
 
+@pytest.mark.parametrize("back", [False, True], ids=["stays-away", "comes-back"])
+def test_a_picture_taken_while_another_tab_had_the_window_is_not_the_tabs(
+    chrome: _Chrome, back: bool
+) -> None:
+    """A screenshot is the tab's own picture, or a refusal: never another tab's.
+
+    The capture is of whatever tab the window shows.  A tab activated in
+    the window while the asked tab painted (a user, a page that opens a
+    tab; here the worker's own ``tabs.update``, as soon as the asked tab
+    is the active one) had its picture handed back as the asked tab's.
+    The asked tab that has the window back by the time of the capture
+    was not shown for all of the time it is given to paint: refused too.
+    """
+    bridge = chrome.live_bridge()
+    red, _ = chrome.open("/red")
+    blue, _ = chrome.open("/blue")  # the active tab now
+    again = f" await chrome.tabs.update({red}, {{ active: true }});" if back else ""
+    # Listening before the screenshot is asked for, and for 15 s at most.
+    chrome.browser.worker_eval(
+        "globalThis.strayed = new Promise((done, fail) => {"
+        " const leave = () => {"
+        " chrome.tabs.onActivated.removeListener(stray); clearTimeout(late); };"
+        " const late = setTimeout(() => { leave(); fail(new Error('never activated')); }, 15000);"
+        f" const stray = async (info) => {{ if (info.tabId !== {red}) return; leave();"
+        f" await chrome.tabs.update({blue}, {{ active: true }});{again} done(1); }};"
+        " chrome.tabs.onActivated.addListener(stray); }); 1"
+    )
+    with pytest.raises(ChromeBridgeError, match="was not the tab its window showed"):
+        bridge.call("screenshot", {"tabId": red}, 20)
+    assert chrome.browser.worker_eval("strayed") == 1
+    assert _centre(bridge.call("screenshot", {"tabId": red}, 20)) == _RED
+
+
 def test_a_focus_command_past_its_deadline_is_refused_at_every_step(chrome: _Chrome) -> None:
     """Deadlines from a fraction of a millisecond up: each step of a screenshot and of an
 
@@ -982,6 +1123,11 @@ def test_a_focus_command_past_its_deadline_is_refused_at_every_step(chrome: _Chr
         pages = [chrome.site + "/red", chrome.site + "/blue"]
         tabs = [link.result("open_tab", {"url": url})["id"] for url in pages]
         assert _centre(link.result("screenshot", {"tabId": tabs[0]})) == _RED
+        # Refused in its wait of a second for Chrome's capture quota, a screenshot stops
+        # watching the window's tabs at its deadline: not at the end of the call it waits
+        # in, which for a call Chrome never answers never comes.
+        assert _EXPIRED.match(link.ask("screenshot", {"tabId": tabs[1]}, 200)["error"])
+        _until(lambda: not chrome.browser.worker_eval(_WATCHING_TABS), 0.5)
         # None of these deadlines outlasts the wait for the tab to paint.
         refused = _sweep(chrome, link, "screenshot", tabs, [*_SHORT, 150, 200])
         assert not any(reply["ok"] for reply in refused)
@@ -1451,6 +1597,66 @@ def test_a_handle_names_its_element_or_nothing(chrome: _Chrome) -> None:
         chrome.click(untouched, 1)
 
 
+# Another KISS process: its bridge takes the extension over, and its first command is a
+# snapshot of the tab ``argv[1]``; then it clicks ``argv[2]``, a handle of an earlier KISS.
+_OTHER_KISS = """
+import json, sys
+from kiss.agents.sorcar.chrome_bridge import ChromeBridge, ChromeBridgeError
+bridge = ChromeBridge(write_config=True)
+bridge.start(takeover=True)
+print("started", flush=True)
+assert bridge.wait_for_extension(30), "the extension never connected"
+tab, handle = int(sys.argv[1]), int(sys.argv[2])
+listing = bridge.call("snapshot", {"tabId": tab}, 10)
+try:
+    clicked = bridge.call("click", {"tabId": tab, "uid": handle}, 10)
+except ChromeBridgeError as refusal:
+    clicked = f"refused: {refusal}"
+print(json.dumps([listing, clicked]), flush=True)
+bridge.stop()
+"""
+
+
+def test_a_handle_of_an_earlier_kiss_is_no_element_of_a_later_snapshot(chrome: _Chrome) -> None:
+    """The next KISS process does not give an earlier one's handles to other elements.
+
+    A snapshot's handles were made from the number of its command.  Each
+    bridge numbers its commands from 1, so the first snapshot of the KISS
+    that took the browser over (a restarted daemon, the daemon after a
+    CLI run) handed out the numbers of the first snapshot of the one
+    before: a handle an agent still held (its chat goes on) then named
+    whatever element had taken its place in the page's order, and a click
+    on it went there.
+
+    The worker of the release before numbered that way and kept no count,
+    and a chat of its time goes on under this worker after the upgrade, in
+    the same profile and tabs: no handle of this worker is one a KISS
+    process of that release could have given (2**32 commands of 200
+    handles each).  The upgrade itself is not run here: that worker's
+    source is not in the tree.
+    """
+    tab, _ = chrome.open("/controls")
+    chrome.new_bridge()
+    save = _uid(chrome.snapshot(tab), '<button> "Save"')  # the bridge's first command
+    assert save > 200 * 2**32
+    chrome.evaluate(tab, "document.getElementById('save').remove(); log.splice(0); 1")
+    chrome.release()
+    other = subprocess.Popen(
+        [sys.executable, "-c", _OTHER_KISS, str(tab), str(save)], stdout=subprocess.PIPE, text=True
+    )
+    try:
+        assert other.stdout is not None and other.stdout.readline() == "started\n"
+        chrome.browser.click_toolbar_icon()
+        listing, clicked = json.loads(other.stdout.readline())
+        other.wait(30)
+    finally:
+        other.kill()  # one that failed on its way; it has ended otherwise
+        other.wait()
+    assert save not in _handles(listing.split("\n"))
+    assert re.match(rf"refused: .*element \[{save}\] no longer exists", clicked)
+    assert chrome.evaluate(tab, "log") == []
+
+
 # ------------------------------------------------------- the debugger tunnel
 
 # Megabytes of console events, half a megabyte each.
@@ -1644,7 +1850,7 @@ def test_a_session_that_chrome_ends_tells_its_viewer_once(chrome: _Chrome) -> No
     """A closed tab or a debugger Chrome took away ends the session; every closed tab is told."""
     bridge = chrome.live_bridge()
     removed: list[int] = []
-    bridge.on_tab_removed = removed.append
+    bridge.on_tab_removed = lambda _connection, tab_id: removed.append(tab_id)
     closing, url = chrome.open("/blank?closing")
     session, viewer = _watch(chrome, closing)
     chrome.browser.close_page(chrome.browser.pages()[url])
@@ -1890,6 +2096,65 @@ def test_a_viewer_that_falls_behind_while_it_attaches_loses_its_session_too(
     assert _over(session)
 
 
+# Has the worker tell (``toldConsole``) that it was told a tab's next word to its console:
+# by a listener of the test's, which Chrome tells after the extension's own; 10 s at most.
+_TOLD_CONSOLE = (
+    "globalThis.toldConsole = new Promise((done, fail) => {"
+    " const leave = () => { chrome.debugger.onEvent.removeListener(hear); clearTimeout(late); };"
+    " const late = setTimeout(() => { leave(); fail(new Error('no console event')); }, 10000);"
+    " const hear = (source, method) => {"
+    " if (method === 'Runtime.consoleAPICalled') { leave(); done(1); } };"
+    " chrome.debugger.onEvent.addListener(hear); }); 1"
+)
+
+
+class _Asking(_Viewer):
+    """A viewer that asks its session for the page's title from every event it is told."""
+
+    def __init__(self, session: ChromeTabSession) -> None:
+        super().__init__()
+        self.session = session
+        self.titles: queue.Queue[str] = queue.Queue()
+
+    def on_event(self, method: str, params: dict[str, Any]) -> None:
+        try:
+            self.titles.put(str(_value(self.session, "document.title")))
+        except MirrorError as e:
+            self.titles.put(str(e))
+
+
+def test_a_viewer_told_an_event_that_outran_its_attach_can_ask_its_session(
+    chrome: _Chrome,
+) -> None:
+    """The session is attached before its viewer is told the first event.
+
+    The viewer takes a tab whose console is told already, and an event of
+    the tab is there before the attach has returned.  The viewer was told
+    it by a thread started ahead of the session knowing its attachment:
+    what it sent from there was refused, the tab "not attached".  (A
+    thread that cannot be started lets the tab go again; no test can run
+    this process out of threads.)
+    """
+    tab, _ = chrome.open("/blank?asking")
+    first, _ = _watch(chrome, tab)
+    first.send("Runtime.enable", {})
+    session = ChromeTabSession(chrome.live_bridge(), tab)
+    viewer = _Asking(session)
+    with LinePause(ChromeBridge.attach_debugger, "return watch") as attaching:
+        attached = _in_thread(session.attach, viewer.on_event, viewer.on_detached)
+        assert attaching.paused.wait(10)
+        chrome.browser.worker_eval(_TOLD_CONSOLE)
+        assert chrome.evaluate(tab, "console.log('early'); 1") == 1
+        # The extension has sent the event on, and the bridge hands it on as it reads it:
+        # before it reads the answer to a command sent after.
+        assert chrome.browser.worker_eval("toldConsole") == 1
+        chrome.live_bridge().call("list_tabs", timeout=10)
+    attached.result(10)
+    assert viewer.titles.get(timeout=10) == "Blank"
+    session.detach()
+    _until(lambda: _debugger_refusal(chrome, tab) == "")
+
+
 def _deaf(msg: dict[str, Any], size: int) -> None:
     """A listener that makes nothing of what its attachment says."""
 
@@ -2006,13 +2271,19 @@ def test_a_deadline_that_passes_while_the_tunnel_attaches_leaves_the_tab_free(
 ) -> None:
     """Deadlines of milliseconds, until one has passed in the attach: no debugger stays behind.
 
+    Both ways a deadline ends an attach have run by then: its timer lets go of the tab,
+    and the attach, which Chrome answers after it, finds its deadline passed.
     Sent by a peer, as every deadline shorter than a bridge's own wait is.
     """
     with chrome.peer() as peer:
         link = peer.login()
         tab = link.result("open_tab", {"url": chrome.site + "/blank?late"})["id"]
         until = time.monotonic() + 60
-        while any("deadlineError" in line for line in chrome.browser.uncovered("debugger_attach")):
+        while any(
+            "deadlineError" in line or "debugger_detach" in line
+            for function in ("debugger_attach", "handleCommand")
+            for line in chrome.browser.uncovered(function)
+        ):
             assert time.monotonic() < until, "no deadline passed during an attach"
             for ms in (1, 2, 3, 4, 6, 8):
                 reply = link.ask("debugger_attach", {"tabId": tab}, ms)

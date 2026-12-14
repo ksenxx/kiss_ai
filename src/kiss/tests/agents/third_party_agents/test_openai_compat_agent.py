@@ -15,15 +15,26 @@ deterministically fails fast (no daemon endpoint file under the fresh
 from __future__ import annotations
 
 import json
+import signal
+import socket
 import stat
+import subprocess
 import sys
+import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 import requests
 
+from kiss.agents.sorcar.channel_workspace import use_workspace
+from kiss.agents.third_party_agents import auth_status
+from kiss.agents.third_party_agents._channel_agent_utils import (
+    config_file_lock,
+    write_private_file,
+)
 from kiss.agents.third_party_agents.oai.oai_sea import (
     _MAX_BODY_BYTES,
     OpenAICompatAgent,
@@ -35,7 +46,7 @@ from kiss.agents.third_party_agents.oai.oai_sea import (
     _system_prompt_text,
 )
 from kiss.tests.agents.third_party_agents.muse_test_utils import auth_tools
-from kiss.tests.agents.third_party_agents.recording_http import raw_post
+from kiss.tests.agents.third_party_agents.recording_http import raw_post, send_pieces
 
 _API_KEY = "test-secret-key"
 
@@ -270,6 +281,27 @@ def test_chat_map_store_and_lookup_persist(isolated_home: Path) -> None:
         assert stat.S_IMODE(map_path.stat().st_mode) == 0o600
     assert json.loads(map_path.read_text(encoding="utf-8"))[key1] == "chat-abc"
 
+    # Another account has a map of its own, in its folder.
+    with use_workspace("work"):
+        assert _lookup_chat_id(key1) == ""
+        _store_chat_id(key1, "chat-work")
+        work_map = _chat_map_path()
+    assert work_map == map_path.parent / "accounts" / "work" / "chat_map.json"
+    assert _lookup_chat_id(key1) == "chat-abc"
+    if sys.platform != "win32":  # where creating a symlink needs no privilege
+        # No file beside the map is written through: with a link there, the map is stored
+        # all the same and the file the link leads to is as it was.
+        work_map.with_name("chat_map.json.tmp").symlink_to(map_path)
+        with use_workspace("work"):
+            _store_chat_id(key2, "chat-work-2")
+            assert (_lookup_chat_id(key1), _lookup_chat_id(key2)) == ("chat-work", "chat-work-2")
+        assert (_lookup_chat_id(key1), _lookup_chat_id(key2)) == ("chat-abc", "chat-def")
+        # A link in the map's place is not read: the default account's chats stay its own.
+        work_map.unlink()
+        work_map.symlink_to(map_path)
+        with use_workspace("work"), pytest.raises(ValueError, match="chat_map.json is a link"):
+            _lookup_chat_id(key2)
+
     # Overwriting a key keeps a single up-to-date entry.
     _store_chat_id(key1, "chat-xyz")
     assert _lookup_chat_id(key1) == "chat-xyz"
@@ -393,23 +425,159 @@ def test_bad_content_length_is_rejected_without_hanging(
         assert body["error"]["type"] == "invalid_request_error"
 
 
+def _chat_request(length_claim: int, body: bytes) -> bytes:
+    """Return a raw, authorized chat request that declares *length_claim* body bytes."""
+    head = (
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n"
+        f"Authorization: Bearer {_API_KEY}\r\nContent-Length: {length_claim}\r\n\r\n"
+    )
+    return head.encode() + body
+
+
+def test_stalled_client_is_dropped(api_server: tuple[str, OpenAICompatChannelBackend]) -> None:
+    """A client that stalls or trickles its headers or body is dropped at the request deadline."""
+    _, backend = api_server
+    assert backend._server is not None
+    port = backend._server.server_address[1]
+    handler: Any = backend._server.RequestHandlerClass  # typed as a factory
+    assert handler.timeout is not None and handler.timeout <= 60
+    handler.timeout = 0.2  # the deadline of this server only: the class is made per connect
+    for stalled in (_chat_request(50, b"")[:30], _chat_request(50, b'{"messages"')):
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+            sock.sendall(stalled)
+            assert sock.recv(1024) == b""  # closed by the server: no 500, no task
+    # No pause of this client is as long as the deadline; its request takes longer.
+    body = b'{"messages": []}'
+    pieces = [_chat_request(len(body), b""), *(body[n : n + 3] for n in range(0, len(body), 3))]
+    assert send_pieces(port, pieces, gap=0.1) == b""
+    assert send_pieces(port, pieces).split()[1] == b"400"  # sent at once, it is answered
+
+
+def test_short_body_starts_no_task(api_server: tuple[str, OpenAICompatChannelBackend]) -> None:
+    """A body that ends before its declared length is refused, complete JSON or not."""
+    _, backend = api_server
+    assert backend._server is not None
+    body = json.dumps({"messages": [{"role": "user", "content": "hi"}]}).encode()
+    address = ("127.0.0.1", backend._server.server_address[1])
+    with socket.create_connection(address, timeout=10) as sock:
+        sock.sendall(_chat_request(len(body) + 100, body))
+        sock.shutdown(socket.SHUT_WR)
+        reply = b""
+        while chunk := sock.recv(65536):
+            reply += chunk
+    assert reply.split(b"\r\n", 1)[0].split()[1] == b"400"
+    assert b"Incomplete request body." in reply
+
+
 def test_store_chat_id_is_atomic_and_survives_corrupt_map(isolated_home: Path) -> None:
     """A pre-existing corrupt chat_map.json is replaced atomically.
 
-    The corrupt map reads as empty, the store rewrites it via a temp
-    file + ``os.replace`` (0600, no leftover temp file), and the
-    result reloads as valid JSON.
+    The corrupt map (bad JSON, bad UTF-8) reads as empty, the store
+    rewrites it via a temp file + ``os.replace`` (0600, no leftover
+    temp file), and the result reloads as valid JSON.  A map that
+    cannot be read at all is left as it is.
     """
     map_path = _chat_map_path()
     map_path.parent.mkdir(parents=True, exist_ok=True)
-    map_path.write_text("{corrupt json", encoding="utf-8")
-
     key = _conversation_key([{"role": "user", "content": "q"}])
-    assert _lookup_chat_id(key) == ""  # corrupt map treated as empty
+    for corrupt in (b"{corrupt json", b"\xfe", b"[1]"):
+        map_path.write_bytes(corrupt)
+        assert _lookup_chat_id(key) == ""  # corrupt map treated as empty
 
-    _store_chat_id(key, "chat-1")
-    assert _lookup_chat_id(key) == "chat-1"
-    assert json.loads(map_path.read_text(encoding="utf-8")) == {key: "chat-1"}
-    if sys.platform != "win32":
-        assert stat.S_IMODE(map_path.stat().st_mode) == 0o600
-    assert not map_path.with_name(map_path.name + ".tmp").exists()
+        _store_chat_id(key, "chat-1")
+        assert _lookup_chat_id(key) == "chat-1"
+        assert json.loads(map_path.read_text(encoding="utf-8")) == {key: "chat-1"}
+        if sys.platform != "win32":
+            assert stat.S_IMODE(map_path.stat().st_mode) == 0o600
+        assert not map_path.with_name(map_path.name + ".tmp").exists()
+
+    map_path.unlink()
+    map_path.mkdir()  # reading it fails with an OSError that is not "missing"
+    assert _lookup_chat_id(key) == ""
+    _store_chat_id(key, "chat-2")
+    assert map_path.is_dir()
+
+
+def test_chat_map_updates_of_two_servers_are_both_kept(isolated_home: Path) -> None:
+    """A store waits for the map's file lock, so another server's update is not overwritten."""
+    map_path = _chat_map_path()
+    storing = threading.Thread(target=_store_chat_id, args=("B", "chat-B", "B2"))
+    with config_file_lock(map_path):  # another server, in the middle of its update
+        storing.start()
+        storing.join(0.5)
+        assert storing.is_alive()
+        write_private_file(map_path, json.dumps({"A": "chat-A"}))
+    storing.join(10)
+    assert not storing.is_alive()
+    assert json.loads(map_path.read_text(encoding="utf-8")) == {
+        "A": "chat-A",
+        "B": "chat-B",
+        "B2": "chat-B",
+    }
+
+
+def test_chat_of_a_task_that_outlasted_its_account_is_not_stored(isolated_home: Path) -> None:
+    """A deleted account's folder is not made anew; a new sign-in under its name gets no entry."""
+    agent = OpenAICompatAgent()
+    authenticate = auth_tools(agent)["authenticate_openai_compat"]
+    with use_workspace("work"):
+        assert json.loads(authenticate("work-key", port="0"))["ok"] is True
+        backend = agent._backend
+        assert backend.connect() is True
+        try:
+            served = backend._sign_in  # what a request is bound to as it comes in
+            backend._keep_chat(served, "K1", "chat-1", "K1b")
+            assert (_lookup_chat_id("K1"), _lookup_chat_id("K1b")) == ("chat-1", "chat-1")
+            folder = _chat_map_path().parent
+            assert not auth_status.forget_account(OpenAICompatAgent, "work")
+            assert not folder.exists()
+            backend._keep_chat(served, "K2", "chat-2")
+            assert not folder.exists()
+            # The account is added again with the same key, through the backend that serves:
+            # the task of the earlier sign-in still stores nothing, one of the new sign-in does.
+            assert json.loads(authenticate("work-key", port="0"))["ok"] is True
+            backend._keep_chat(served, "K2", "chat-2")
+            assert not _chat_map_path().exists()
+            backend._keep_chat(backend._sign_in, "K3", "chat-3")
+            assert (_lookup_chat_id("K2"), _lookup_chat_id("K3")) == ("", "chat-3")
+        finally:
+            backend.disconnect()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the server is stopped with SIGINT")
+def test_serve_runs_the_named_account(isolated_home: Path) -> None:
+    """``kiss-oai --workspace WS --serve`` serves the account WS, not ``default``."""
+    authenticate = auth_tools(OpenAICompatAgent())["authenticate_openai_compat"]
+    assert json.loads(authenticate("default-key", port="0"))["ok"] is True
+    with use_workspace("work"):
+        assert json.loads(authenticate("work-key", port="0"))["ok"] is True
+    cli = [sys.executable, "-u", "-m", "kiss.agents.third_party_agents.oai.oai_sea"]
+    printed = isolated_home / "serve.out"  # a file, so that the wait for its first line can end
+    with printed.open("w") as sink:
+        server = subprocess.Popen([*cli, "--workspace", "work", "--serve"], stdout=sink)
+    try:
+        deadline = time.monotonic() + 60
+        while "\n" not in (started := printed.read_text()):
+            assert server.poll() is None and time.monotonic() < deadline, started
+            time.sleep(0.05)
+        assert "serving on 127.0.0.1:" in started, started
+        url = f"http://127.0.0.1:{started.split()[4].rsplit(':', 1)[1]}/v1/chat/completions"
+        statuses = [
+            requests.post(
+                url, json={}, headers={"Authorization": f"Bearer {key}"}, timeout=10
+            ).status_code
+            for key in ("work-key", "default-key")
+        ]
+        assert statuses == [400, 401]
+        server.send_signal(signal.SIGINT)
+        server.wait(timeout=30)
+        assert "Stopping..." in printed.read_text()
+    finally:
+        server.kill()
+        server.wait(timeout=30)
+
+    # A name that is no account, and an argument the server does not know, start nothing.
+    for bad_args in (["--workspace", "../work", "--serve"], ["--serve", "--no-such-flag"]):
+        refused = subprocess.run([*cli, *bad_args], capture_output=True, text=True, timeout=60)
+        assert refused.returncode != 0, bad_args
+        assert "serving on" not in refused.stdout

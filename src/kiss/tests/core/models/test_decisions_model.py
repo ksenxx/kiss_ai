@@ -80,6 +80,8 @@ class _DecisionsHandler(BaseHTTPRequestHandler):
     envelope, ``"unauthorized"`` → 401, ``"html-error"`` → 502 with a
     non-JSON body, ``"huge-error"`` → 502 with :data:`_ERROR_PAGE`,
     ``"weird-status"`` → 599 (no HTTP reason phrase),
+    ``"redirect"`` → 307 with a ``Location`` and an answer-shaped, charged
+    body, ``"empty-redirect"`` → 307 with a ``Location`` and no body,
     ``"not-json"`` → 200 with a non-JSON body, ``"no-answers"`` → 200
     without an ``answers`` object, ``"trickle"`` → 200 whose body is a
     space every 15 ms (legal JSON whitespace, each one resetting a read
@@ -117,6 +119,11 @@ class _DecisionsHandler(BaseHTTPRequestHandler):
             self._send_raw(502, _ERROR_PAGE.encode())
         elif state == "weird-status":
             self._send_raw(599, b"upstream exploded")
+        elif state == "redirect":
+            charged = {"answers": LIVE_ANSWERS, "usage": {"input_tokens": 9, "cost": 1}}
+            self._send_raw(307, json.dumps(charged).encode(), location="/elsewhere")
+        elif state == "empty-redirect":
+            self._send_raw(307, b"", location="/elsewhere")
         elif state == "not-json":
             self._send_raw(200, b"this is not json")
         elif state == "no-answers":
@@ -158,10 +165,12 @@ class _DecisionsHandler(BaseHTTPRequestHandler):
     def _send(self, status: int, payload: dict[str, Any]) -> None:
         self._send_raw(status, json.dumps(payload).encode())
 
-    def _send_raw(self, status: int, payload: bytes) -> None:
+    def _send_raw(self, status: int, payload: bytes, location: str = "") -> None:
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
+        if location:
+            self.send_header("Location", location)
         self.end_headers()
         self.wfile.write(payload)
 
@@ -304,6 +313,22 @@ def test_decide_reports_http_errors_with_reason_phrase() -> None:
     # The message is the decide tool's result, so the model's context: a page is cut short.
     assert str(huge.value).endswith("(HTTP 502 Bad Gateway): " + _ERROR_PAGE[:500])
     assert str(weird.value).endswith("Decisions request failed (HTTP 599 ): upstream exploded")
+
+
+def test_decide_reports_a_redirect_as_an_http_error() -> None:
+    """A 3xx reply is no answer: the client follows no redirect, so nothing was decided.
+
+    December 2026 audit: only a status of 400 and above was refused, so a
+    redirect with an answer-shaped body was returned as a paid answer and
+    an empty one was reported as a malformed success, its status lost.
+    """
+    with _decisions_server() as root:
+        m = DecisionsModel(JEV, base_url=root, api_key="k")
+        for state in ("redirect", "empty-redirect"):
+            with pytest.raises(KISSError, match=r"\(HTTP 307 Temporary Redirect\)"):
+                m.decide(state, QUESTIONS)
+            assert m.take_partial_usage_response() is None
+    assert len(_DecisionsHandler.requests) == 2, "a Location was followed"
 
 
 def test_decide_rejects_malformed_success_bodies() -> None:

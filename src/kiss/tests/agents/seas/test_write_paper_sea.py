@@ -22,6 +22,8 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -30,12 +32,15 @@ from kiss.agents.seas.write_paper import write_paper_sea
 from kiss.agents.seas.write_paper.write_paper_sea import WritePaperSea
 from kiss.agents.sorcar import sea_commands
 from kiss.agents.sorcar.sea_settings import resolve_settings
-from kiss.tests.agents.seas.conftest import gate
+from kiss.core import tool_interrupt
+from kiss.core.processes import pid_alive
+from kiss.tests.agents.seas.conftest import gate, tex_program
 from kiss.tests.agents.seas.sea_contract import assert_appending_sea_run, assert_no_removed_getters
 from kiss.tests.agents.sorcar.local_model_server import (
     finish_body,
     tool_call_body,
 )
+from kiss.tests.conftest import IS_WINDOWS
 
 _ABSTRACT = " ".join(f"word{i}" for i in range(160))
 
@@ -173,8 +178,10 @@ def test_sea_methods_follow_the_user_contract() -> None:
         "timeout": 6 * 3600,
     }
     assert sea.settings({"model": "m"}) == {"model": "m", **sea.settings({})}
-    assert sea_commands.base_settings([sea]) == resolve_settings(sea.settings({})) == (
-        sea.settings({})
+    assert (
+        sea_commands.base_settings([sea])
+        == resolve_settings(sea.settings({}))
+        == (sea.settings({}))
     )
     # The default system prompt is kept: ``system_prompt`` only appends to
     # it, and the module defines none of the removed getters, which
@@ -430,8 +437,15 @@ def test_check_paper_flags_the_iclr_2027_reviewer_tells(tmp_path: Path) -> None:
         "engineering trivia in the abstract and introduction: 7 (limit 0) FAIL"
     )
     block = report.split("engineering trivia", 1)[1].split("hedged or question", 1)[0]
-    for needle in ("five Python modules", "LocFive{} significant lines", "3,851-word",
-                   "./tmp/ideas.md", "$81", "wall-clock", "steering messages"):
+    for needle in (
+        "five Python modules",
+        "LocFive{} significant lines",
+        "3,851-word",
+        "./tmp/ideas.md",
+        "$81",
+        "wall-clock",
+        "steering messages",
+    ):
         assert needle in block, needle
     assert "tmp/notes.md" not in block and "$12" not in block
     headings = gate(report, "hedged or question headings")
@@ -541,7 +555,11 @@ def test_build_paper_builds_a_clean_paper_with_bibtex(
 ) -> None:
     """pdflatex, bibtex, pdflatex, pdflatex produce a PDF with no errors, refs or overfull boxes."""
     path = _write(tmp_path, _CLEAN_TEX, _CLEAN_BIB)
-    report = write_paper_sea.build_paper(str(path), tex_bin=tex_bin)
+    # The paper and the TeX directory are named from a directory that is not the paper's:
+    # the programs found from here run there.
+    (tmp_path / "elsewhere").mkdir()
+    monkeypatch.chdir(tmp_path / "elsewhere")
+    report = write_paper_sea.build_paper("../paper.tex", tex_bin=os.path.relpath(tex_bin))
     lines = report.splitlines()
     assert lines[0] == "pdflatex 1: exit 0"
     assert lines[1] == "bibtex: exit 0"
@@ -551,7 +569,7 @@ def test_build_paper_builds_a_clean_paper_with_bibtex(
     assert gate(report, "overfull boxes over 10pt") == "overfull boxes over 10pt: 0 (limit 0) PASS"
     assert "pages: 1" in lines
     assert f"pdf: {tmp_path / 'paper.pdf'}" in lines
-    assert (tmp_path / "paper.pdf").is_file()
+    assert (tmp_path / "paper.pdf").read_bytes().startswith(b"%PDF-")
     # Without a bib request the bibliography pass is skipped; pdflatex is found on PATH.
     monkeypatch.setenv("PATH", tex_bin + os.pathsep + os.environ.get("PATH", ""))
     assert shutil.which("pdflatex") == str(Path(tex_bin) / "pdflatex")
@@ -619,6 +637,268 @@ def test_build_paper_summarizes_errors_undefined_refs_and_overfull_boxes(
     )
     assert "pt at lines 5--7" in report, report
     assert f"pdf: {tmp_path / 'paper.pdf'}" in report
+    # TeX wraps the warning about a long label; the key is read across the line break.
+    path.write_text(
+        "\\documentclass{article}\\begin{document}\n"
+        "See \\ref{fig:measurements-on-the-longitudinal-results}.\n\\end{document}\n",
+        encoding="utf-8",
+    )
+    report = write_paper_sea.build_paper(str(path), tex_bin=tex_bin)
+    assert "    fig:measurements-on-the-longitudinal-results" in report
+    # A paper without pages writes no PDF: the one the build before left is not this build's.
+    path.write_text("\\documentclass{article}\\begin{document}\\end{document}\n", encoding="utf-8")
+    lines = write_paper_sea.build_paper(str(path), tex_bin=tex_bin).splitlines()
+    assert (tmp_path / "paper.pdf").is_file() and "pdflatex 3: exit 0" in lines
+    assert "pages: ?" in lines and "last page fill: ?" in lines
+    assert "pdf: not written FAIL" in lines
+    # Nor does a paper typeset to a DVI: its page is not a page of the PDF left on disk.
+    earlier = (tmp_path / "paper.pdf").read_bytes()
+    path.write_text(
+        "\\pdfoutput=0\n\\documentclass{article}\\begin{document}Other.\\end{document}\n",
+        encoding="utf-8",
+    )
+    lines = write_paper_sea.build_paper(str(path), tex_bin=tex_bin).splitlines()
+    assert (tmp_path / "paper.dvi").is_file() and "pdflatex 3: exit 0" in lines
+    assert (tmp_path / "paper.pdf").read_bytes() == earlier
+    assert "pages: ?" in lines and "last page fill: ?" in lines
+    assert "pdf: not written FAIL" in lines
+    # Nor is a line the paper prints the record of that PDF, which has not the size it says.
+    path.write_text(
+        "\\documentclass{article}\\begin{document}"
+        "\\typeout{Output written on paper.pdf (3 pages, 123 bytes).}\\end{document}\n",
+        encoding="utf-8",
+    )
+    lines = write_paper_sea.build_paper(str(path), tex_bin=tex_bin).splitlines()
+    assert (tmp_path / "paper.pdf").read_bytes() == earlier and "pdflatex 3: exit 0" in lines
+    assert "pages: ?" in lines and "last page fill: ?" in lines
+    assert "pdf: not written FAIL" in lines
+
+
+def test_summarize_log_reads_wrapped_and_quoted_undefined_keys() -> None:
+    """TeX breaks its output lines at 79 characters; a key is read across the break."""
+    log = (
+        "LaTeX Warning: Reference `fig:measurements-on-the-longitudinal-results' on page\n"
+        " 1 undefined on input line 3.\n\n"
+        "LaTeX Warning: Citation `a-key-that-is-wrapped-in-the-middle-of-its-own-very-long-na\n"
+        "me' on page iv undefined on input line 4.\n\n"
+        "LaTeX Warning: Citation 'biblatex-key' on page 2 undefined on input line 5.\n\n"
+        "LaTeX Warning: Reference `fig:measurements-on-the-longitudinal-results' on page 2 u\n"
+        "ndefined on input line 9.\n"
+    )
+    assert write_paper_sea._summarize_log(log)[1] == [
+        "a-key-that-is-wrapped-in-the-middle-of-its-own-very-long-name",
+        "biblatex-key",
+        "fig:measurements-on-the-longitudinal-results",
+    ]
+    # The closing warning alone, with no key that could be read, still fails the gate.
+    log = "LaTeX Warning: There were undefined references.\n"
+    assert write_paper_sea._summarize_log(log)[1] == ["not named in the build output: see the log"]
+    # The pages are those of the PDF the run wrote, its record wrapped and quoted as TeX
+    # prints it; a DVI has none to report, and a width that is no number is no overfull box.
+    pages = "Output written on " + "a-very-long-job-name-" * 4 + "paper.pdf (3 pages, 99 bytes)."
+    wrapped = "\n".join(pages[i : i + 79] for i in range(0, len(pages), 79))
+    log = f"Overfull \\hbox (1.2.3pt too wide) in paragraph\n{wrapped}\nTranscript written.\n"
+    assert write_paper_sea._summarize_log(log)[2:] == ([], "3")
+    log = 'Output written on "my paper.pdf" (1 page, 9 bytes).\n'
+    assert write_paper_sea._summarize_log(log)[3] == "1"
+    log = "Output written on paper.dvi (1 page, 260 bytes).\nTranscript written on paper.log.\n"
+    assert write_paper_sea._summarize_log(log)[3] == "?"
+    # A file name that holds a page count of its own is read to its end.
+    for suffix, pages in (("dvi", "?"), ("pdf", "1")):
+        log = f'Output written on "draft.pdf (2 pages).{suffix}" (1 page, 252 bytes).\n'
+        assert write_paper_sea._summarize_log(log)[3] == pages
+    # A log full of lines that only begin like the record, or like a warning whose quote
+    # never closes, or a box width of digits without end, is read once: searching on from
+    # each of them takes seconds, not hundredths.
+    for log in (
+        "Output written on draft\n" * 8000,
+        "LaTeX Warning: Reference `x on page 1 undefined\n" * 8000,
+        "Overfull \\hbox (" + "9" * 40000 + "x",
+    ):
+        started = time.process_time()
+        summary = write_paper_sea._summarize_log(log)
+        assert time.process_time() - started < 1.0, log[:40]
+        assert summary == ([], [], [], "?")
+
+
+def test_a_percent_after_a_line_break_starts_a_comment(tmp_path: Path) -> None:
+    """``%`` is text after an odd number of backslashes and starts a comment after an even one."""
+    for backslashes in range(5):
+        tex = (
+            "\\begin{document}\nA" + "\\" * backslashes + "% delve and \\ref{dead}\n"
+            "\\end{document}\n"
+        )
+        report = write_paper_sea.check_paper(str(_write(tmp_path, tex, None)))
+        live = backslashes % 2
+        assert gate(report, "slop vocabulary").startswith(f"slop vocabulary: {live} "), tex
+        assert gate(report, "\\ref without \\label").startswith(
+            f"\\ref without \\label: {live} "
+        ), tex
+
+
+def test_abstract_counts_words_and_whole_numbers_not_punctuation(tmp_path: Path) -> None:
+    """The period a dropped command leaves is no word; a number that ends a sentence is reused."""
+    head, tail = "\\begin{document}\\begin{abstract}", "\\end{abstract}\nBody.\n\\end{document}\n"
+    for count, last, verdict in (
+        (149, "\\cite{x}.", "FAIL"),
+        (150, "\\emph{w}.", "PASS"),
+        (250, "w \\cite{x}.", "PASS"),
+        (251, "w \\emph{w}.", "FAIL"),
+    ):
+        words = " ".join(["w"] * (149 if count < 200 else 249))
+        report = write_paper_sea.check_paper(
+            str(_write(tmp_path, f"{head}{words} {last}{tail}", None))
+        )
+        assert gate(report, "abstract words") == f"abstract words: {count} (150 to 250) {verdict}"
+    numbers = "abstract numbers or macros unused elsewhere in the body"
+    abstract = head + "We counted 12 samples.\\end{abstract}\n"
+    tex = abstract + "We counted 12.\n\\end{document}\n"
+    report = write_paper_sea.check_paper(str(_write(tmp_path, tex, None)))
+    assert gate(report, numbers) == f"{numbers}: 0 (limit 0) PASS"
+    tex = abstract + "We counted 120 and 12.5 and 3.12.\n\\end{document}\n"
+    report = write_paper_sea.check_paper(str(_write(tmp_path, tex, None)))
+    assert gate(report, numbers) == f"{numbers}: 1 (limit 0) FAIL" and "\n    12\n" in report
+
+
+def test_bib_names_keep_their_dots_and_a_file_named_twice_is_read_once(tmp_path: Path) -> None:
+    """``refs.v1`` is ``refs.v1.bib``, not ``refs.bib``; *bib_path* may name the paper's own bib."""
+    (tmp_path / "refs.v1.bib").write_text(
+        "@misc{real, title={T}, author={John Doe}}\n", encoding="utf-8"
+    )
+    tex = "\\begin{document}\\cite{real}\\bibliography{refs.v1}\\end{document}\n"
+    path = _write(tmp_path, tex, "@misc{wrong, title={T}}\n")
+    for bib_path in ("", "refs.v1.bib"):
+        report = write_paper_sea.check_paper(str(path), bib_path)
+        assert f"bib files: {tmp_path / 'refs.v1.bib'}" in report.splitlines()
+        assert gate(report, "\\cite without bib entry").endswith(": 0 (limit 0) PASS")
+        assert gate(report, "bib entries never cited").endswith(": 0 (limit 0) PASS")
+        assert gate(report, "fabricated-reference signatures").startswith(
+            "fabricated-reference signatures: 1 (limit 0) FAIL"
+        )
+
+
+def test_summary_counts_failed_gates_and_concessions_are_found_in_linear_time(
+    tmp_path: Path,
+) -> None:
+    """A quoted line that says FAIL is no failed gate; each conceding sentence is listed once."""
+    tex = "\\begin{document}\nThis is a CHECK VERDICT sample with \u2014.\n\\end{document}\n"
+    report = write_paper_sea.check_paper(
+        str(_write(tmp_path, tex.replace("VERDICT", "FAIL;"), None))
+    )
+    # Two gates fail (the em dash and the missing abstract); both quote the line.
+    assert "This is a CHECK FAIL; sample" in report
+    assert report.endswith("summary: 2 gate(s) failed"), report
+    report = write_paper_sea.check_paper(
+        str(_write(tmp_path, tex.replace("VERDICT", "PASS;"), None))
+    )
+    assert report.endswith("summary: 2 gate(s) failed"), report
+    text = (
+        "We report one run and no baseline\nfor this claim. Another sentence.\n\n\\section{X}\n"
+        "This holds within noise. We do not claim more, and we cannot tell why.\n"
+    )
+    assert write_paper_sea._concessions(text) == [
+        "L1: We report one run and no baseline for this claim.",
+        "L5: This holds within noise.",
+        "L5: We do not claim more, and we cannot tell why.",
+    ]
+    # 6000 conceding sentences: scanning every sentence boundary for each hit takes seconds
+    # of processor time, looking the boundary up takes hundredths.
+    started = time.process_time()
+    found = write_paper_sea._concessions("One run.\n" * 6000)
+    assert time.process_time() - started < 1.0
+    assert len(found) == 6000 and found[-1] == "L6000: One run."
+
+
+def _build_as_tool_call(outcome: list[str], tex_path: str, tex_bin: str) -> None:
+    """Thread body: run ``build_paper`` as the agent runs a tool call, so a Stop reaches it."""
+    token = tool_interrupt.new_tool_call("build_paper")
+    tool_interrupt.register_tool_call(token)
+    try:
+        report = write_paper_sea.build_paper(tex_path, tex_bin)
+        tool_interrupt.end_tool_call(token)
+        outcome.append(report)
+    except tool_interrupt.ToolCallInterrupted:
+        outcome.append("stopped")
+    finally:
+        tool_interrupt.unregister_tool_call(token)
+
+
+def test_build_paper_stops_with_the_task_and_fails_a_program_it_cannot_use(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A silent TeX ends with the task's Stop; a flood of output or a file that cannot run fails.
+
+    The programs are Python programs in the ``tex_bin`` directory.  A program that runs longer
+    than ``_PASS_SECONDS`` (and a pdftotext longer than its two minutes) is killed like the
+    one that floods; no test waits that long, and only a patch could shorten the constants.
+    """
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    path = _write(docs, "\\documentclass{article}\\begin{document}Hi.\\end{document}\n", None)
+    # Stop reaches a build that waits for a program printing nothing, and kills the program.
+    quiet = tex_program(
+        tmp_path / "quiet",
+        "import os, time\nwith open('pid', 'w') as out:\n    out.write(str(os.getpid()))\n"
+        "time.sleep(30)\n",
+    )
+    outcome: list[str] = []
+    worker = threading.Thread(target=_build_as_tool_call, args=(outcome, str(path), quiet))
+    worker.start()
+    deadline = time.monotonic() + 60
+    while not ((docs / "pid").is_file() and (docs / "pid").read_text().strip()):
+        assert time.monotonic() < deadline, "the build never ran its pdflatex"
+        time.sleep(0.02)
+    assert worker.ident is not None and tool_interrupt.interrupt_tool_call(worker.ident)
+    worker.join(10)
+    assert outcome == ["stopped"]
+    # ``pid_alive``: ``os.kill(pid, 0)`` ends a process on Windows, where the program is
+    # the last of the build's job to go, a moment after the kill.
+    pid = int((docs / "pid").read_text())
+    deadline = time.monotonic() + 10
+    while pid_alive(pid):
+        assert time.monotonic() < deadline, "the Stop left the pdflatex running"
+        time.sleep(0.02)
+    # A program that floods its output, on either stream, is killed and the build ends there.
+    for stream in ("stdout", "stderr"):
+        flood = tex_program(
+            tmp_path / "flood", f"import sys\nsys.{stream}.buffer.write(bytes(20_000_000))\n"
+        )
+        lines = write_paper_sea.build_paper(str(path), tex_bin=flood).splitlines()
+        assert lines[:4] == [
+            "pdflatex 1: exit 124 FAIL",
+            "no bibliography requested; bibtex skipped",
+            "errors: 1 (limit 0) FAIL",
+            "    ! pdflatex killed: more than 16777216 bytes of output",
+        ], stream
+        assert "pdf: not written FAIL" in lines
+    # The two streams are one log: an error on stderr is listed where the program wrote it.
+    mixed = tex_program(
+        tmp_path / "mixed",
+        "import sys\nprint('a.tex:1: first', flush=True)\n"
+        "print('! second', file=sys.stderr, flush=True)\nprint('a.tex:3: third', flush=True)\n"
+        "sys.exit(1)\n",
+    )
+    report = write_paper_sea.build_paper(str(path), tex_bin=mixed)
+    listed = "errors: 3 (limit 0) FAIL\n    a.tex:1: first\n    ! second\n    a.tex:3: third\n"
+    assert "pdflatex 3: exit 1 FAIL\n" + listed in report
+    # A file that is no program fails every pass instead of raising: one without the
+    # executable bit, which on Windows is one without the extension of a program.
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (plain / "pdflatex").write_text("no program\n", encoding="utf-8")
+    report = write_paper_sea.build_paper(str(path), tex_bin=str(plain))
+    assert report.startswith("pdflatex 1: exit 126 FAIL\n")
+    assert "pdflatex 3: exit 126 FAIL" in report
+    refused = "is not a valid Win32 application" if IS_WINDOWS else "Permission denied"
+    assert gate(report, "errors") == "errors: 1 (limit 0) FAIL" and refused in report
+    # A pdftotext that floods gives no last-page figure.
+    poppler = tex_program(
+        tmp_path / "poppler",
+        "import sys\nsys.stdout.buffer.write(bytes(20_000_000))\n",
+        "pdftotext",
+    )
+    monkeypatch.setenv("PATH", poppler + os.pathsep + os.environ.get("PATH", ""))
+    assert write_paper_sea.last_page_fill(path) == "?"
 
 
 def test_agent_gets_the_rules_and_the_tools_and_the_real_gate_report(tmp_path: Path) -> None:

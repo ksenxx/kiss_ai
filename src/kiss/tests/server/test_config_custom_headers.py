@@ -64,6 +64,7 @@ class TestCmdSaveConfigHandlesHeaders(unittest.TestCase):
                 self.work_dir = "/tmp"
                 self._state_lock = threading.RLock()
                 self._default_model = ""
+                self._models_revision = 0
 
             def _get_models(self, conn_id: str = "", generation: int = 0) -> None:
                 pass

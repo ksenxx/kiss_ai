@@ -11,6 +11,7 @@ the resulting files back with plain SQL.  Nothing is mocked.
 
 from __future__ import annotations
 
+import functools
 import os
 import shlex
 import shutil
@@ -483,6 +484,63 @@ def test_missing_databases_are_reported(tmp_path: Path) -> None:
     assert not target.exists()
     assert missing_source.returncode == 1
     assert "database not found" in missing_source.stderr
+
+
+# The sync_db command line; the database named first is moved away when SQLite is first asked
+# to open one, after the sync found the file in place.  The audit hook is the interpreter's
+# own notice of that open: no part of the sync is replaced.
+VANISH_AT_OPEN = """
+import os, sys
+from kiss.scripts import sync_db
+
+def vanish(event, args):
+    if event == "sqlite3.connect" and os.path.exists(sys.argv[1]):
+        os.rename(sys.argv[1], sys.argv[1] + ".moved")
+
+sys.addaudithook(vanish)
+sys.exit(sync_db.main(sys.argv[2:]))
+"""
+
+
+@pytest.mark.parametrize(("victim", "flags"), [("dst.db", ()), ("src.db", ("--full",))])
+def test_a_database_moved_away_before_it_is_opened_is_not_recreated(
+    tmp_path: Path, victim: str, flags: tuple[str, ...]
+) -> None:
+    """Finding the file and opening it are two steps: the open must not create what is gone.
+
+    It left an empty database where one was being moved, even the source it only reads.
+    """
+    source, target = tmp_path / "src.db", tmp_path / "dst.db"
+    src = make_db(source)
+    add_task(src, "a", events=1)
+    src.close()
+    make_db(target).close()
+    moved = tmp_path / victim
+    command = [sys.executable, "-c", VANISH_AT_OPEN, str(moved), str(source), str(target), *flags]
+
+    done = subprocess.run(command, capture_output=True, text=True, check=False, timeout=120)
+
+    assert done.returncode == 1, done.stderr
+    assert "unable to open database" in done.stderr
+    assert not moved.exists()
+    assert task_ids(tmp_path / f"{victim}.moved") == (["a"] if victim == "src.db" else [])
+
+
+@posix_only("a question mark cannot appear in a Windows file name")
+def test_uri_syntax_in_a_database_path_is_part_of_its_name(tmp_path: Path) -> None:
+    """``?``, ``#`` and ``%41`` name the file, also of a WAL-mode source another connection has."""
+    source, target = tmp_path / "s?r#c%41.db", tmp_path / "d?s#t%41.db"
+    src = make_db(source)
+    src.execute("PRAGMA journal_mode=WAL")
+    add_task(src, "a", events=1)
+    make_db(target).close()
+
+    done = sync(str(source), str(target), timeout=120)
+
+    src.close()
+    assert done.returncode == 0, done.stderr
+    assert event_keys(target) == [("a", 1)]
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["d?s#t%41.db", "s?r#c%41.db"]
 
 
 def test_same_database_is_rejected(tmp_path: Path) -> None:
@@ -1637,10 +1695,8 @@ def test_edit_delta_sees_the_source_columns_and_a_quoted_path(tmp_path: Path) ->
 
     assert done.returncode == 0, done.stderr
     assert done.stdout.count(str(temp)) == 1, done.stdout
-    assert (
-        "['deleted_chats', 'deleted_tasks', 'events', 'sqlite_sequence', 'task_history']"
-        in done.stdout
-    )
+    tables = "'deleted_chats', 'deleted_tasks', 'event_tasks', 'events', 'sqlite_sequence'"
+    assert f"[{tables}, 'task_history']" in done.stdout
     assert event_keys(target) == [("a", 1)]
 
 
@@ -1784,6 +1840,129 @@ def test_a_task_recreated_after_its_deletion_travels(tmp_path: Path) -> None:
         assert done.returncode == 0, done.stderr
         assert task_ids(path) == ["reused", "reused-sub"], flags
         assert event_keys(path) == [("reused", 1), ("reused", 2), ("reused-sub", 1)], flags
+
+
+@pytest.mark.parametrize("unique_event_index", [True, False])
+@pytest.mark.parametrize("target_events", [1, 0])
+@pytest.mark.parametrize(
+    ("source_started", "target_started", "deleted", "appended"),
+    [
+        (1000.0, 6000.0, 5000.0, False),  # the source still holds the deleted task
+        (6000.0, 1000.0, 5000.0, False),  # the target still runs the deleted task
+        (1000.0, 6000.0, 8000.0, False),  # both deleted, the second while the target runs it
+        (1000.0, 1000.0, 5000.0, True),  # one task, deleted while the target still runs it
+        (6000.0, 6000.0, 5000.0, True),  # one task, begun after the deletion
+        # A source whose task rows are not dated: its row is as old as can be, so only a
+        # target row younger than the deletion is another task.
+        (None, 1000.0, 5000.0, True),
+        (None, 6000.0, 5000.0, False),
+    ],
+)
+def test_events_reach_only_the_task_they_are_of_under_a_reused_id(
+    tmp_path: Path,
+    source_started: float | None,
+    target_started: float,
+    deleted: float,
+    appended: bool,
+    target_events: int,
+    unique_event_index: bool,
+) -> None:
+    """Two rows of one id that began at different moments are two tasks, each with its own events.
+
+    The events above the target's highest ``seq`` travelled whichever task the
+    source held under the id, and the merge gave them to whichever the target held;
+    the last deletion on record does not tell apart two tasks that are both older
+    than it.  The first events of one task the target still runs stayed behind,
+    except in a ``--full`` sync.
+    """
+    source, target = tmp_path / "src.db", tmp_path / "dst.db"
+    src = make_db(source)
+    if source_started is None:
+        src.execute("ALTER TABLE task_history DROP COLUMN timestamp")
+    add_task(src, "r", timestamp=source_started or 0.0, events=3)
+    src.close()
+    dst = make_db(target, unique_event_index)
+    _tombstone(dst, "deleted_tasks", "r", deleted)
+    running = sync_db.UNFINISHED_RESULT
+    add_task(dst, "r", timestamp=target_started, events=target_events, result=running)
+    dst.close()
+    full = tmp_path / "dst-full.db"
+    shutil.copy(target, full)
+    events = 3 if appended else target_events
+
+    for flags, path in (((), target), (("--full",), full)):
+        done = sync(str(source), str(path), *flags, timeout=120)
+        assert done.returncode == 0, done.stderr
+        held = rows(path, "SELECT timestamp, has_events FROM task_history")
+        assert held == [(target_started, int(events > 0))], flags
+        assert event_keys(path) == [("r", seq) for seq in range(1, events + 1)], flags
+
+
+def _replace_task(target: Path, _delta_path: str) -> None:
+    """Delete the target's task ``r`` as the web app does and begin another under its id."""
+    dst = sqlite3.connect(target, isolation_level=None)
+    dst.execute("DELETE FROM events")
+    dst.execute("DELETE FROM task_history")
+    _tombstone(dst, "deleted_tasks", "r", 5000.0)
+    add_task(dst, "r", timestamp=6000.0, events=1)
+    dst.close()
+
+
+def test_a_task_replaced_during_the_sync_does_not_take_the_old_ones_events(tmp_path: Path) -> None:
+    """The merge has the last word: the extract saw the target hold the very task it read."""
+    source, target = tmp_path / "src.db", tmp_path / "dst.db"
+    src = make_db(source)
+    add_task(src, "r", events=2)
+    src.close()
+    dst = make_db(target)
+    add_task(dst, "r", events=1)
+    dst.close()
+    ends = sync_db.Location(str(source)), sync_db.Location(str(target))
+    replace = functools.partial(_replace_task, target)
+
+    stats = sync_db.synchronize(*ends, sync_db.Runner("python3", None, []), delta_edits=[replace])
+
+    assert stats["events_inserted"] == 0
+    assert rows(target, "SELECT timestamp FROM task_history") == [(6000.0,)]
+    assert event_keys(target) == [("r", 1)]
+
+
+def test_a_task_whose_events_arrive_is_marked_as_having_them(tmp_path: Path) -> None:
+    """``has_events`` is what the web app offers a task's replay by; the merge left it at 0.
+
+    So it did for a task the target held before its first event (a row the
+    target holds is never rewritten) and for every task of a source from
+    before the column (the target's default).  Nothing else of the row changes,
+    and a ``--full`` sync marks the rows earlier merges left unmarked.
+    """
+    source, target = tmp_path / "src.db", tmp_path / "dst.db"
+    src = make_db(source)
+    src.execute("ALTER TABLE task_history DROP COLUMN has_events")
+    add_task(src, "held")
+    add_task(src, "quiet")
+    make_db(target).close()
+    assert sync(str(source), str(target), timeout=120).returncode == 0
+    dst = sqlite3.connect(target, isolation_level=None)
+    dst.execute("UPDATE task_history SET is_favorite = 1, result = 'kept' WHERE id = 'held'")
+    dst.close()
+    append_events(src, "held", 1, 2)
+    add_task(src, "new", events=1)
+    src.close()
+    marks = (
+        "SELECT id, has_events, is_favorite, result,"
+        " (SELECT COUNT(*) FROM events e WHERE e.task_id = t.id) FROM task_history t ORDER BY id"
+    )
+    marked = [("held", 1, 1, "kept", 2), ("new", 1, 0, "ok", 1), ("quiet", 0, 0, "ok", 0)]
+
+    assert sync(str(source), str(target), "--dry-run", timeout=120).returncode == 0
+    assert rows(target, marks) == [("held", 0, 1, "kept", 0), ("quiet", 0, 0, "ok", 0)]
+    assert sync(str(source), str(target), timeout=120).returncode == 0
+    assert rows(target, marks) == marked
+    dst = sqlite3.connect(target, isolation_level=None)
+    dst.execute("UPDATE task_history SET has_events = 0")
+    dst.close()
+    assert sync(str(source), str(target), "--full", timeout=120).returncode == 0
+    assert rows(target, marks) == marked
 
 
 def test_a_deleted_chat_takes_the_tasks_its_deleting_machine_never_saw(tmp_path: Path) -> None:
@@ -2004,10 +2183,12 @@ def test_a_chat_that_arrives_gets_its_owner_and_what_is_deleted_takes_its_shares
     with its first task: the user of its oldest task that is no
     sub-agent's.  A chat that has a row keeps it, whatever arrives, and
     a chat of sub-agent rows alone gets none.  A deleted task takes its
-    shares; a deleted chat that has no task left takes its shares and
-    its owner row; the rest stays shared.  A dry run changes neither
-    table, and a target from before the tables is not given them.
+    shares; a deleted chat that has no task left takes its shares, its
+    owner row and the messages that waited in it to be allowed; the
+    rest stays shared.  A dry run changes neither table, and a target
+    from before the tables is not given them.
     """
+    waits = "SELECT chat_id FROM write_requests ORDER BY chat_id"
     source, target, plain = (tmp_path / name for name in ("src.db", "dst.db", "plain.db"))
     src = make_db(source)
     src.execute("ALTER TABLE task_history ADD COLUMN user TEXT DEFAULT ''")
@@ -2036,11 +2217,16 @@ def test_a_chat_that_arrives_gets_its_owner_and_what_is_deleted_takes_its_shares
         [("task", "known-1"), ("task", "gone-task"), ("task", "gone-1"),
          ("chat", "chat-known"), ("chat", "chat-gone"), ("project", "chat-gone")],
     )
+    dst.executemany(
+        "INSERT INTO write_requests VALUES (?, 'bob@example.org', 0, 0, ?, '{}', 1.0)",
+        [("chat-known", "waits-on"), ("chat-gone", "went-with-its-chat")],
+    )
     dst.close()
     before = _sharing(target)
 
     assert sync(str(source), str(target), "--dry-run").returncode == 0
     assert _sharing(target) == before
+    assert rows(target, waits) == [("chat-gone",), ("chat-known",)]
     done = sync(str(source), str(target))
 
     assert done.returncode == 0, done.stderr
@@ -2050,6 +2236,7 @@ def test_a_chat_that_arrives_gets_its_owner_and_what_is_deleted_takes_its_shares
         [("chat", "chat-known"), ("project", "chat-gone"), ("task", "known-1")],
     )
     assert _sharing(target) == after
+    assert rows(target, waits) == [("chat-known",)]
     assert sync(str(source), str(target)).returncode == 0
     assert _sharing(target) == after
 
@@ -2062,19 +2249,30 @@ def test_a_chat_that_arrives_gets_its_owner_and_what_is_deleted_takes_its_shares
     ) == []
 
 
-def test_a_deleted_task_ends_what_its_share_in_full_mode_allowed(tmp_path: Path) -> None:
-    """A task deleted on another machine ends here what its share in full mode allowed.
+SHARES = "SELECT kind, object_id, grantee, mode FROM shares ORDER BY kind, object_id, grantee"
+"""Who each task and chat of a database is shared with and how, in a fixed order."""
 
-    Whoever was shared a task in full mode got a share in full mode of
-    each task they added to its chat after it; the daemon ends those
-    with the share (``persistence._end_follow_up_shares``), and so does
-    a merge that deletes the task.  Bob loses the one of the task he
-    added to the chat.  What stays: his share of a task of that chat
-    that is not his, the one of his task in another chat, Ann's share
-    of his task, and Dan's of his own, as Dan had the deleted task to
-    read only; and what is no share in full mode of a task: Bob's
-    share to read only of another task he added, and his share of a
-    chat that has the id of his task.
+SHARES_LEFT = [
+    ("chat", "bobs", "bob@example.org", "full"), ("task", "bobread", "bob@example.org", "read"),
+    ("task", "bobs", "ann@example.org", "full"),
+    ("task", "cys", "*", "ask"), ("task", "cys", "bob@example.org", "full"),
+    ("task", "dans", "dan@example.org", "full"),
+    ("task", "elsewhere", "*", "ask"), ("task", "elsewhere", "bob@example.org", "full"),
+]
+"""The :data:`SHARES` of :func:`a_shared_task_deleted_elsewhere`'s target once the task went."""
+
+
+def a_shared_task_deleted_elsewhere(tmp_path: Path) -> tuple[Path, Path]:
+    """Make the databases of a task that is shared here and was deleted on another machine.
+
+    The source records that the task ``shared`` was deleted.  The
+    target is a daemon's: seven tasks of five users in two chats, with
+    the shares that
+    :func:`test_a_deleted_task_ends_what_its_share_in_full_mode_allowed`
+    tells of.
+
+    Returns:
+        The source and the target.
     """
     source, target = tmp_path / "src.db", tmp_path / "dst.db"
     src = make_db(source)
@@ -2083,7 +2281,7 @@ def test_a_deleted_task_ends_what_its_share_in_full_mode_allowed(tmp_path: Path)
     dst = _daemon_db(target)
     users = {
         "shared": "cy", "cys": "cy", "bobs": "bob", "bobread": "bob", "elsewhere": "bob",
-        "dans": "dan",
+        "dans": "dan", "eves": "eve",
     }
     for task_id, user in users.items():
         add_task(dst, task_id, chat_id="bobs" if task_id == "elsewhere" else "chat")
@@ -2100,31 +2298,48 @@ def test_a_deleted_task_ends_what_its_share_in_full_mode_allowed(tmp_path: Path)
             ("chat", "bobs", "bob", "full"),
         )],
     )
+    with_ask = [
+        ("shared", "eve@example.org"), ("eves", "eve@example.org"),
+        ("shared", "*"), ("bobs", "*"), ("cys", "*"), ("elsewhere", "*"),
+        ("shared", "group:7"), ("dans", "group:7"),
+    ]
+    dst.executemany(
+        "INSERT INTO shares VALUES ('task', ?, ?, 'ask', 'cy@example.org', 1.0)", with_ask,
+    )
     dst.close()
-    twin = Path(shutil.copy(target, tmp_path / "twin.db"))
+    return source, target
+
+
+def test_a_deleted_task_ends_what_its_share_in_full_mode_allowed(tmp_path: Path) -> None:
+    """A task deleted on another machine ends here what its share in full mode allowed.
+
+    Whoever was shared a task in full mode got a share in full mode of
+    each task they added to its chat after it; a daemon that serves
+    several users ends those with the share, and so does
+    a merge that deletes the task.  Bob loses the one of the task he
+    added to the chat.  What stays: his share of a task of that chat
+    that is not his, the one of his task in another chat, Ann's share
+    of his task, and Dan's of his own, as Dan had the deleted task to
+    read only; and what is no share in full mode of a task: Bob's
+    share to read only of another task he added, and his share of a
+    chat that has the id of his task.
+
+    A share to write with ask allows the same and ends the same: Eve's
+    of the task she added.  One with everybody or with a group ends on
+    the tasks that somebody else than its sharer added to the chat
+    (Bob's and Dan's), not on the sharer's own (Cy's) nor in another
+    chat.
+    """
+    source, target = a_shared_task_deleted_elsewhere(tmp_path)
 
     done = sync(str(source), str(target))
 
     assert done.returncode == 0, done.stderr
-    assert task_ids(target) == ["bobread", "bobs", "cys", "dans", "elsewhere"]
-    shared = [
-        ("chat", "bobs", "bob@example.org", "full"), ("task", "bobread", "bob@example.org", "read"),
-        ("task", "bobs", "ann@example.org", "full"), ("task", "cys", "bob@example.org", "full"),
-        ("task", "dans", "dan@example.org", "full"),
-        ("task", "elsewhere", "bob@example.org", "full"),
-    ]
-    of_whom = "SELECT kind, object_id, grantee, mode FROM shares ORDER BY kind, object_id, grantee"
-    assert rows(target, of_whom) == shared
+    assert task_ids(target) == ["bobread", "bobs", "cys", "dans", "elsewhere", "eves"]
+    assert rows(target, SHARES) == SHARES_LEFT
     # No sync writes a share, so nothing brings one back: a second one changes none.
     assert sync(str(source), str(target)).returncode == 0
-    assert rows(target, of_whom) == shared
-    # The merge runs where the daemon's code is not, so each states the rule itself: on
-    # the database as it was, the daemon's ends the same shares with Bob's of the task.
-    daemon = sqlite3.connect(twin, isolation_level=None)
-    persistence._end_follow_up_shares(daemon, "task", "shared", "bob@example.org")
-    daemon.execute("DELETE FROM shares WHERE kind = 'task' AND object_id = 'shared'")
-    daemon.close()
-    assert rows(twin, of_whom) == shared
+    assert rows(target, SHARES) == SHARES_LEFT
 
 
 def test_owners_are_not_worked_out_from_tasks_that_record_no_user(tmp_path: Path) -> None:

@@ -6,6 +6,8 @@
 //     the frames queued while the socket was down and their trailing ping;
 //   * a post-auth error/auth_failed (the password was rotated) forgets the
 //     stored password so the reconnect probes with the empty one;
+//   * what such a frame says beyond "Wrong password." (why the server
+//     ended the session) is shown in the dialog the reconnect opens;
 //   * a browser the daemon admits without a password (http://127.0.0.1,
 //     nothing stored) sends its frames bare: no password key at all;
 //   * the auth frame says the page joins the parts of a big frame
@@ -93,6 +95,10 @@ async function run() {
 
     // 4. The password typed into the dialog is the one later frames carry.
     sockets[1].fireMessage({type: 'auth_required'});
+    assert.strictEqual(
+      window.document.getElementById('auth-modal-error').textContent, '',
+      'the dialog of a changed password says nothing by itself',
+    );
     await unlock(window.document, 'NewPassword000000000');
     assert.strictEqual(sockets[1].sent.length, 2, 'the typed password went out');
     // Posted while socket 2 waits for its auth_ok: queued for it.
@@ -326,6 +332,52 @@ async function run() {
       ok('the parts of a big frame are joined; a part out of sequence is dropped');
     } catch (err) {
       fail('parts joining', err);
+    }
+    window.close();
+  }
+
+  // 10. A server that ends a session for a reason of its own says it in
+  //     the text of the auth_failed that shuts the page out: the dialog
+  //     the reconnect opens shows it.  A page that got in again with no
+  //     dialog (another tab stored its password meanwhile) drops it: the
+  //     next dialog follows the end of another session.
+  {
+    const {window} = newAuthDom('https://example.test/');
+    window.localStorage.setItem('sorcar-remote-pwd', 'Secret20Chars0000000');
+    const sockets = [];
+    installFakeWebSocket(window, sockets);
+    const timers = installFakeTimers(window);
+    bootShim(window);
+    const modal = window.document.getElementById('auth-modal');
+    const alertLine = window.document.getElementById('auth-modal-error');
+    const why = 'You are signed out, but this machine could not save that.';
+    const shutOut = {type: 'error', code: 'auth_failed', text: why};
+    sockets[0].fireOpen();
+    sockets[0].fireMessage({type: 'auth_ok'});
+    try {
+      sockets[0].fireMessage(shutOut);
+      sockets[0].close();
+      openNextSocket(sockets, timers, 0).fireOpen();
+      sockets[1].fireMessage({type: 'auth_required'});
+      assert.strictEqual(modal.style.display, 'flex', 'the dialog is open');
+      assert.strictEqual(alertLine.textContent, why);
+      ok('the reason of a shut-out is shown in the dialog the reconnect opens');
+      await unlock(window.document, 'NewPassword000000000');
+      sockets[1].fireMessage({type: 'auth_ok'});
+      sockets[1].fireMessage(shutOut);
+      sockets[1].close();
+      window.localStorage.setItem('sorcar-remote-pwd', 'OtherTabsPassword000');
+      openNextSocket(sockets, timers, 1).fireOpen();
+      sockets[2].fireMessage({type: 'auth_ok'});
+      // The link drops, and the password is changed before it is back.
+      sockets[2].close();
+      openNextSocket(sockets, timers, 2).fireOpen();
+      sockets[3].fireMessage({type: 'auth_required'});
+      assert.strictEqual(modal.style.display, 'flex', 'the dialog is open');
+      assert.strictEqual(alertLine.textContent, '');
+      ok('a page that got in again drops the reason of the earlier shut-out');
+    } catch (err) {
+      fail('the reason of a shut-out', err);
     }
     window.close();
   }

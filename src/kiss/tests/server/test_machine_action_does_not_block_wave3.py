@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
+from kiss.agents.sorcar import machine_channel
 from kiss.agents.sorcar import machines as mach
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.conftest import find_free_port
@@ -53,8 +54,11 @@ class MachineActionDoesNotBlockTest(IsolatedAsyncioTestCase):
         certfile = Path(self.tmpdir) / "cert.pem"
         keyfile = Path(self.tmpdir) / "key.pem"
         _generate_self_signed_cert(certfile, keyfile)
+        # The entry of a machine that was added holds its key (this one is no
+        # daemon's): one without a key is an older version's, enrolled first.
         machine = mach.Machine(
-            name="hole", url=f"https://127.0.0.1:{self.hole.getsockname()[1]}", password="pw",
+            name="hole", url=f"https://127.0.0.1:{self.hole.getsockname()[1]}",
+            key=machine_channel.encoded(b"the key of no daemon"),
         )
         machine.cert_file().parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(certfile, machine.cert_file())

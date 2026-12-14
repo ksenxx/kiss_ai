@@ -18,6 +18,8 @@ publish leaves no residue behind.
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 import threading
 import time
@@ -161,3 +163,154 @@ def test_flush_saves_what_a_stop_during_the_save_left_unwritten(tmp_path: Path) 
     reg.flush()
     assert TabRegistry(path).snapshot() == reg.snapshot()
     assert reg.snapshot()[0]["title"] == "new title"
+
+
+def test_flush_saves_what_a_stop_after_the_replace_left_unnoted(tmp_path: Path) -> None:
+    """A save whose outcome a Stop hid is unsaved, whatever the state changes to next.
+
+    The Stop lands once the file is replaced (title B), before the
+    registry has noted it; the title then changes back to A while the
+    disk cannot be written.  The registry compared A with the text it
+    had noted last (A) and skipped the flush: a restart restored B.
+    """
+    path, aside = tmp_path / "tabs.json", tmp_path / "aside"
+    reg = TabRegistry(path)
+    reg.update_tab("t", title="A", create=True)
+
+    def stop_after_the_replace(frame: FrameType, event: str, arg: object) -> None:
+        if event == "return" and frame.f_code is atomic_write_text.__code__:
+            sys.setprofile(None)
+            inject(threading.current_thread())  # the runner's Stop, the file replaced
+
+    sys.setprofile(stop_after_the_replace)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            reg.update_tab("t", title="B")
+    finally:
+        sys.setprofile(None)
+    assert json.loads(path.read_text(encoding="utf-8"))["tabs"][0]["title"] == "B"
+    # The disk cannot be written (a non-empty directory at the target) for the next change.
+    path.rename(aside)
+    path.mkdir()
+    (path / "occupant").write_text("x", encoding="utf-8")
+    reg.update_tab("t", title="A")
+    (path / "occupant").unlink()
+    path.rmdir()
+    aside.rename(path)
+    reg.flush()
+    assert TabRegistry(path).snapshot()[0]["title"] == "A"
+
+
+# A daemon of another process: it serves the file, and when told to stop
+# changes a tab a second later (a task it stops) before it lets the file go.
+_SERVING_DAEMON = """
+import sys, time
+from pathlib import Path
+from kiss.server.tab_registry import TabRegistry
+reg = TabRegistry(Path(sys.argv[1]))
+reg.take_over(0)
+reg.open_tab("served")
+print("serving", flush=True)
+sys.stdin.readline()
+time.sleep(1)
+reg.open_tab("last")
+reg.release()
+sys.stdin.readline()
+"""
+
+
+def _ids_on_disk(path: Path) -> list[str]:
+    return [row["tabId"] for row in json.loads(path.read_text(encoding="utf-8"))["tabs"]]
+
+
+@pytest.mark.timeout(120)
+def test_take_over_waits_for_the_daemon_serving_the_file(tmp_path: Path) -> None:
+    """V7-1: the file is read again once the daemon serving it has written its last.
+
+    A registry kept the rows read at construction, so a daemon built
+    while the last one still served published them over the newer ones.
+    The file has one writer at a time (V7-R1): a registry that did not
+    get the lock, and one that let it go, wrote their rows over those
+    of the daemon serving the file.
+    """
+    path = tmp_path / "tabs.json"
+    early = TabRegistry(path)  # built before the daemon wrote anything
+    daemon = subprocess.Popen(
+        [sys.executable, "-c", _SERVING_DAEMON, str(path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+        env=dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path)),
+    )
+    try:
+        assert daemon.stdout is not None and daemon.stdin is not None
+        assert daemon.stdout.readline() == "serving\n"
+        # A daemon that does not let go is waited for no longer than asked;
+        # the file is read, and stays that daemon's to write.
+        started = time.monotonic()
+        assert early.take_over(0.5) is True
+        assert time.monotonic() - started >= 0.5
+        assert [tab["tabId"] for tab in early.snapshot()] == ["served"]
+        early.open_tab("unowned")
+        early.flush()
+        assert [tab["tabId"] for tab in early.snapshot()] == ["served", "unowned"]
+        assert _ids_on_disk(path) == ["served"], "a second writer replaced the served rows"
+        early.release()
+        # One that is stopping is waited for, to its last write.
+        successor = TabRegistry(path)
+        daemon.stdin.write("\n")
+        daemon.stdin.flush()
+        assert successor.take_over(60) is True
+        assert [tab["tabId"] for tab in successor.snapshot()] == ["served", "last"]
+        # A second server of this process is not waited for: the first serves on, the writer.
+        twin = TabRegistry(path)
+        started = time.monotonic()
+        assert twin.take_over(60) is False, "nothing changed in the file"
+        assert time.monotonic() - started < 30
+        successor.open_tab("current")
+        twin.open_tab("twin")
+        twin.release()
+        assert _ids_on_disk(path) == ["served", "last", "current"]
+        # Nor does a registry write once it has let the file go (a worker
+        # that outlived the shutdown's wait): the file is its successor's.
+        successor.release()
+        heir = TabRegistry(path)
+        assert heir.take_over(60) is False
+        heir.open_tab("heir")
+        successor.open_tab("late")
+        successor.flush()
+        assert _ids_on_disk(path) == ["served", "last", "current", "heir"]
+        # The same registry serves again (a server started a second time): it reads, then writes.
+        heir.release()
+        assert successor.take_over(60) is True
+        assert successor.take_over(60) is False, "its own lock kept it out"
+        successor.open_tab("again")
+        assert _ids_on_disk(path) == ["served", "last", "current", "heir", "again"]
+        successor.release()
+    finally:
+        daemon.kill()
+        daemon.wait()
+
+
+@pytest.mark.skipif(not os.path.isdir("/dev/fd"), reason="lists descriptors through /dev/fd")
+def test_a_take_over_that_gets_no_lock_keeps_no_lock_file_open(tmp_path: Path) -> None:
+    """V7-RR1: each attempt kept out by the server of its process left the lock file open.
+
+    ``release`` closes the lock of the registry that has it, so the
+    file an attempt without it had opened stayed open on the registry.
+    """
+    path = tmp_path / "tabs.json"
+    owner, twin = TabRegistry(path), TabRegistry(path)
+    owner.take_over(0)
+    lock = os.stat(path.with_name("tabs.json.lock"))
+    for _ in range(3):
+        twin.take_over(0)
+        twin.release()
+    held = []
+    for name in os.listdir("/dev/fd"):
+        try:
+            held.append(os.path.samestat(os.fstat(int(name)), lock))
+        except OSError:  # the listing's own descriptor is closed by now
+            pass
+    assert held.count(True) == 1, "only the owner holds the lock file"
+    owner.release()

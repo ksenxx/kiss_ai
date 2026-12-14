@@ -26,12 +26,15 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 from types import CodeType
 from typing import Any, cast
 
 import pytest
 
+from kiss.agents.third_party_agents._channel_agent_utils import config_file_lock
 from kiss.agents.third_party_agents.muse_auth._common import (
     muse_auth_dir,
     platform_supports_muse_daemon,
@@ -39,6 +42,7 @@ from kiss.agents.third_party_agents.muse_auth._common import (
 )
 from kiss.agents.third_party_agents.muse_auth.client import stop_daemon
 from kiss.tests.agents.third_party_agents.recording_http import RecordingHandler
+from kiss.tests.server.pause import Pause
 
 _DAEMON_SKIP_REASON = "Linux-only: the Muse-auth daemon authenticates clients with SO_PEERCRED"
 
@@ -201,6 +205,39 @@ def wait_until(predicate: Callable[[], bool], timeout: float = 5.0) -> bool:
         time.sleep(0.05)
 
 
+def _asks_for_lock(path: Path, asked: threading.Event, frame_locals: dict[str, Any]) -> bool:
+    """Note a call of ``config_file_lock`` for *path*: a *matching* of :class:`Pause`."""
+    if frame_locals.get("path") == path:
+        asked.set()
+    return False
+
+
+@contextlib.contextmanager
+def held_at_config_lock[T](path: Path, call: Callable[[], T]) -> Iterator[Future[T]]:
+    """Hold the config lock of *path* while *call*, made on a thread, waits for it.
+
+    The block is entered once *call* has asked for the lock, so what
+    the block writes is in place before *call* reads the file under it.
+
+    Args:
+        path: The config file.
+        call: What the thread does; it takes the config lock of *path*.
+
+    Yields:
+        The future of *call*: what it returned, or the error it raised.
+    """
+    asked = threading.Event()
+    pool = ThreadPoolExecutor(max_workers=1)
+    lock_code = config_file_lock.__wrapped__.__code__  # type: ignore[attr-defined]
+    try:
+        with config_file_lock(path), Pause(lock_code, partial(_asks_for_lock, path, asked)):
+            worker = pool.submit(call)
+            assert asked.wait(10), "the call never asked for the config lock"
+            yield worker
+    finally:
+        pool.shutdown(wait=False)
+
+
 class MuseApiHandler(RecordingHandler):
     """Base for the loopback API emulators the Muse-auth daemon is pointed at.
 
@@ -348,3 +385,43 @@ def recorded_sleeps() -> Iterator[list[float]]:
         monitoring.set_events(tool, 0)
         monitoring.register_callback(tool, monitoring.events.CALL, None)
         monitoring.free_tool_id(tool)
+
+
+class HoldAt:
+    """Thread tracer: the first call of *code* waits until ``release`` is set.
+
+    Schedules a race window instead of timing it: the traced thread stops
+    at the call (``held`` is set) while the test runs the competing
+    operation, then goes on.
+
+    Args:
+        code: The code object of the function to hold at its call.
+        path: When given, only a call whose ``path`` argument equals it is held.
+        timeout: How long the held call waits for ``release`` at most (for
+            a competing operation that the code under test makes wait).
+    """
+
+    def __init__(self, code: CodeType, path: Path | None = None, timeout: float = 10.0) -> None:
+        self.code, self.path, self.timeout = code, path, timeout
+        self.held = threading.Event()
+        self.release = threading.Event()
+
+    def __call__(self, frame: Any, event: str, arg: Any) -> Any:
+        """Hold the first matching ``call`` event; trace nothing inside any frame."""
+        matches = event == "call" and frame.f_code is self.code and not self.held.is_set()
+        if matches and self.path in (None, frame.f_locals.get("path")):
+            self.held.set()
+            self.release.wait(self.timeout)
+        return None
+
+
+@contextlib.contextmanager
+def traced_worker(hold: HoldAt) -> Iterator[ThreadPoolExecutor]:
+    """Yield a one-thread pool whose worker thread runs under *hold*."""
+    previous = threading.gettrace()
+    threading.settrace(hold)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            yield pool
+    finally:
+        threading.settrace(previous)

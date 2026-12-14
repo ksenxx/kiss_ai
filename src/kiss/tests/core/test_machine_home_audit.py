@@ -5,8 +5,8 @@
 """E2E: which files follow a guest context and which stay the machine's.
 
 Inside a guest context (``kiss.core.user_context``) ``kiss_home()`` is the
-guest's store.  What belongs to the machine (the task history,
-``users.json``, the TLS folder, ``machines.json``, the local endpoint file,
+guest's store.  What belongs to the machine (the task history, the
+machine's keys, ``machines.json``, the local endpoint file,
 ``config.json``, the model catalog) must still be found in the machine
 home there, and what belongs to a user (a connector's credentials,
 ``api_keys.env``, ``mcp.json``, the memory folder, the browser profile,
@@ -34,11 +34,11 @@ from kiss.agents.sorcar import local_endpoint, machines, mcp_servers
 from kiss.agents.sorcar.web_use_tool import WebUseTool
 from kiss.agents.third_party_agents._channel_agent_utils import ChannelConfig
 from kiss.agents.third_party_agents._google_oauth import service_dir
-from kiss.core import user_config, user_context
+from kiss.core import key_store, singularity, user_config, user_context
 from kiss.core.config import DEFAULT_CONFIG, agents_md_path, kiss_home, remote_url_file
+from kiss.core.machine_keys import machine_keys
 from kiss.core.models import model_info
 from kiss.core.user_context import UserContext
-from kiss.server.users import Users
 from kiss.tests.conftest import posix_only
 
 _ENTER_GUEST = r"""
@@ -112,7 +112,7 @@ def machine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def test_the_machines_files_stay_in_the_machine_home(machine: Path, tmp_path: Path) -> None:
-    """Registry, endpoint, settings, catalog, TLS and sessions are the machine's for a guest."""
+    """Registry, endpoint, settings, catalog and keys are the machine's for a guest."""
     alice = guest(tmp_path, "alice")
     (machine / "config.json").write_text(json.dumps({"max_budget": 42}))
     with user_context.use(alice):
@@ -122,14 +122,8 @@ def test_the_machines_files_stay_in_the_machine_home(machine: Path, tmp_path: Pa
         assert model_info.user_model_info_path() == machine / "MODEL_INFO.json"
         assert user_config.CONFIG_PATH == machine / "config.json"
         assert user_config.load_config()["max_budget"] == 42
-        certificate, key = machines.client_cert_pair()
-        Users().record_sign_in("owner@example.com")
-    tls = machine / "tls"
-    assert (certificate, key) == (tls / "client.pem", tls / "client-key.pem")
-    assert certificate.is_file() and key.is_file()
-    assert list(json.loads((machine / "users.json").read_text())["lastLogin"]) == [
-        "owner@example.com"
-    ]
+        key = machines.own_key()  # made at its first use: here, for a guest
+    assert (machine / "keys" / "machine.sig.pub").read_bytes() == key.public
     assert list(alice.store.iterdir()) == []
 
 
@@ -145,6 +139,7 @@ def test_a_first_import_for_a_guest_still_finds_the_machine_home(tmp_path: Path)
     assert list(alice.store.iterdir()) == []
 
 
+@pytest.mark.skipif(not singularity.installed(), reason="a machine of one user has no guest")
 def test_a_users_files_are_in_the_guests_store(
     machine: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -182,9 +177,11 @@ def test_a_users_files_are_in_the_guests_store(
 def test_a_guests_api_key_is_kept_in_the_guests_store_alone(
     machine: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A guest saves, lists and deletes their own key; the machine's key, environment and
-    shell RC, and another guest's store, are neither shown to them nor changed."""
-    alice, bob = guest(tmp_path, "alice"), guest(tmp_path, "bob")
+    """A guest saves, lists and deletes their own key, sealed to that guest's key in their
+    store under ``users/``; the machine's key, environment and shell RC, and another
+    guest's store, are neither shown to them nor changed."""
+    machine_keys(machine / "keys")
+    alice, bob = guest(machine / "users", "alice"), guest(machine / "users", "bob")
     rc = tmp_path / ".bashrc"
     rc.write_text("export GEMINI_API_KEY=rc-key\n")
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -196,13 +193,19 @@ def test_a_guests_api_key_is_kept_in_the_guests_store_alone(
         user_config.save_api_key("GEMINI_API_KEY", "alice-key")
         assert user_config.stored_api_keys() == {"GEMINI_API_KEY": "alice-key"}
         assert user_config.get_current_api_keys()["GEMINI_API_KEY"] == "alice-key"
-    store_file = alice.store / "api_keys.env"
-    assert "alice-key" in store_file.read_text()
+    store_file = alice.store / "api_keys.env.kpq"
+    assert "alice-key" in key_store.read(alice.store)
+    assert b"alice-key" not in store_file.read_bytes()
+    # The guest's store has the sealed file alone, and the key it is sealed to is the guest's.
+    assert sorted(path.name for path in alice.store.iterdir()) == [
+        ".api_keys.env.kiss.lock", "api_keys.env.kpq",
+    ]
+    assert (alice.store.parent / "store.key").exists()
     assert stat.S_IMODE(store_file.stat().st_mode) == 0o600
     assert os.environ["GEMINI_API_KEY"] == "machine-key"
     assert DEFAULT_CONFIG.GEMINI_API_KEY == configured
     assert rc.read_text() == "export GEMINI_API_KEY=rc-key\n"
-    assert not (machine / "api_keys.env").exists()
+    assert not any((machine / name).exists() for name in ("api_keys.env", "api_keys.env.kpq"))
     assert user_config.get_current_api_keys()["GEMINI_API_KEY"] == "machine-key"
     assert user_config.stored_api_keys() == {}
     with user_context.use(bob):
@@ -229,5 +232,5 @@ def test_the_keys_loaded_at_start_up_are_the_machines(tmp_path: Path) -> None:
         "GEMINI_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
     )
     assert printed == "['', 'machine-key', ''] ['rc-key', 'machine-key', '']"
-    assert "export GEMINI_API_KEY=rc-key" in (machine / "api_keys.env").read_text()
+    assert "export GEMINI_API_KEY=rc-key" in key_store.read(machine)
     assert (alice.store / "api_keys.env").read_text() == "export ANTHROPIC_API_KEY=alice-key\n"

@@ -182,6 +182,10 @@ class TestUpdateModelsCommand(IsolatedAsyncioTestCase):
         self.assertIn(
             "Model catalog update complete", str(done.get("text", ""))
         )
+        # Both name the update they are about, the second as its last
+        # word: the page shows them as this update's and nothing else's.
+        self.assertEqual((notice["command"], "done" in notice), ("updateModels", False))
+        self.assertEqual((done["command"], done["done"]), ("updateModels", True))
         self.assertIn("catalog refreshed", self.log_path.read_text())
         proc = self.server._update_models_proc
         assert proc is not None
@@ -199,6 +203,7 @@ class TestUpdateModelsCommand(IsolatedAsyncioTestCase):
         text = str(err.get("text", ""))
         self.assertIn("Model catalog update failed (exit 7)", text)
         self.assertIn(str(self.log_path), text)
+        self.assertEqual((err["command"], err["done"]), ("updateModels", True))
         self.assertIn("boom", self.log_path.read_text())
 
     async def test_second_click_while_running_is_refused(self) -> None:
@@ -268,6 +273,7 @@ class TestUpdateModelsCommand(IsolatedAsyncioTestCase):
         self.assertIn(
             "Failed to start the model catalog update", str(err.get("text", ""))
         )
+        self.assertEqual((err["command"], err["done"]), ("updateModels", True))
         # The spawn thread reports the failure before the loop's
         # done-callback releases the single-flight guard, so the error
         # can be read first.  Commands on one connection are dispatched

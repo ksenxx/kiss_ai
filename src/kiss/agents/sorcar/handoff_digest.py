@@ -10,7 +10,7 @@ first one did.  That summary used to be written by a Read/Bash-equipped
 model that sliced the trajectory JSON with ``python3 -c`` in 6 to 11
 calls ($1.2 to $1.8 per hand-off in the 7-day audit of 2026-10-24).
 The facts it was digging for are mechanical: :func:`handoff_digest`
-extracts them here (the task text, the last ``summary`` texts, the
+extracts them here (the task text, the ``summary`` texts, the
 files written with their top-level symbols, the open errors and the
 last tool calls with the first line of each result), and the model
 writes the narrative in one tool-less call.
@@ -30,6 +30,7 @@ of the steps that model writes one from.
 from __future__ import annotations
 
 import ast
+import os
 import re
 from collections.abc import Collection
 from dataclasses import dataclass, field
@@ -46,7 +47,13 @@ RESULT_CHARS = 300
 ERROR_CHARS = 600
 """Characters of a failing tool result kept in the open-errors list."""
 SUMMARY_CHARS = 1500
-"""Characters of each ``summary`` text kept."""
+"""Characters kept of a ``summary`` text older than the ones :data:`SUMMARIES_CHARS` keeps whole."""
+SUMMARIES_CHARS = 40_000
+"""Characters of ``summary`` texts kept whole, counted from the newest one back."""
+ARG_CHARS = 120
+"""Characters of an argument kept in the title of a call."""
+HANDOFF_ARG_CHARS = 400
+"""Characters of an argument kept in the call lists of a hand-off: a command to run again."""
 STEP_WORDS_CHARS = 400
 """Characters of the model's own words kept per step of a :func:`steps_digest`."""
 SUMMARY_NOTE_HEAD = (
@@ -55,7 +62,6 @@ SUMMARY_NOTE_HEAD = (
 )
 """Opens the ``user`` message that carries a progress summary the harness wrote."""
 LAST_CALLS = 40
-LAST_SUMMARIES = 3
 LAST_ERRORS = 5
 MAX_WRITTEN_FILES = 40
 _CALL_BLOCK = re.compile(r"```python\n(.*?)\n```", re.S)
@@ -272,12 +278,28 @@ def steps_digest(messages: list[dict[str, Any]], first_step: int = 1) -> str:
 
 
 def _python_symbols(path: Path) -> list[str]:
-    """Return the top-level function and class names of a Python file (``[]`` if unparsable)."""
+    """Return the top-level function and class names of a Python file (``[]`` if unparsable).
+
+    Only a regular file is read, and the check is made on the open file:
+    a background job can put a FIFO in the place of the file the caller
+    saw, and a read of that waits for a writer that never comes.
+    """
+    # Without blocking: opening a FIFO waits for its writer too.
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     try:
-        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+        fd = os.open(path, flags)
+    except OSError:
+        return []
+    try:
+        if not S_ISREG(os.fstat(fd).st_mode):
+            return []
+        with open(fd, encoding="utf-8", errors="replace", closefd=False) as file:
+            tree = ast.parse(file.read())
     # MemoryError, RecursionError: the parser's stack gave out on deep source.
     except (OSError, SyntaxError, ValueError, MemoryError, RecursionError):
         return []
+    finally:
+        os.close(fd)
     names: list[str] = []
     for node in tree.body:
         if isinstance(node, ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef):
@@ -314,19 +336,41 @@ def describe_written_files(paths: Collection[Path]) -> list[str]:
     return lines
 
 
-def _call_title(call: ToolCall) -> str:
-    """Return ``name(arg, ...)`` with the call's arguments on one short line."""
+def _call_title(call: ToolCall, arg_chars: int = ARG_CHARS) -> str:
+    """Return ``name(arg, ...)`` on one line, each argument cut to *arg_chars* characters."""
     parts = []
     for key, value in call.args.items():
         text = " ".join(str(value).split())
-        parts.append(f"{key}={text[:120]}{'…' if len(text) > 120 else ''}")
+        parts.append(f"{key}={text[:arg_chars]}{'…' if len(text) > arg_chars else ''}")
     return f"{call.name}({', '.join(parts)})"
+
+
+def _summary_texts(summaries: list[str]) -> list[str]:
+    """Return *summaries* stripped, the newest ones whole and the older ones clipped.
+
+    Counted from the newest back, the texts stay whole while they add up
+    to at most :data:`SUMMARIES_CHARS`; each older one is clipped to
+    :data:`SUMMARY_CHARS`.  A session writes one every ten steps, a
+    median of nine by its end, and they are its own account of the
+    steps the call list no longer shows: of the 415 hand-offs of the
+    week before 2026-12-13, 356 came from a session with more than
+    three, and 61% of the texts were longer than the clip.
+    """
+    texts = [text.strip() for text in summaries]
+    spent = 0
+    for index in range(len(texts) - 1, -1, -1):
+        spent += len(texts[index])
+        if spent > SUMMARIES_CHARS:
+            texts[index] = clip(texts[index], SUMMARY_CHARS)
+    return texts
 
 
 def handoff_digest(messages: list[dict[str, Any]], written_files: Collection[Path]) -> str:
     """Return the Markdown digest of a session the summarizer writes its narrative from.
 
-    The newest :data:`LAST_CALLS` tool calls are listed.
+    Every progress summary of the session is listed (:func:`_summary_texts`)
+    and the newest :data:`LAST_CALLS` tool calls, their arguments cut to
+    :data:`HANDOFF_ARG_CHARS` characters.
 
     Args:
         messages: The executor's ``messages`` list (its trajectory).
@@ -343,10 +387,12 @@ def handoff_digest(messages: list[dict[str, Any]], written_files: Collection[Pat
         for c in calls
         if c.name == "summary" and c.args.get("description")
     ]
-    summaries = (summaries + [text for _, text in summary_notes(messages)])[-LAST_SUMMARIES:]
+    summaries += [text for _, text in summary_notes(messages)]
     if summaries:
-        texts = [clip(text.strip(), SUMMARY_CHARS) for text in summaries]
-        sections.append("## Last progress summaries the session wrote\n" + "\n\n".join(texts))
+        sections.append(
+            f"## Progress summaries the session wrote (all {len(summaries)}, oldest first)\n"
+            + "\n\n".join(_summary_texts(summaries))
+        )
 
     written = describe_written_files(written_files)
     if written:
@@ -354,14 +400,18 @@ def handoff_digest(messages: list[dict[str, Any]], written_files: Collection[Pat
 
     errors = [c for c in calls if c.is_error][-LAST_ERRORS:]
     if errors:
-        lines = [f"- {_call_title(c)}\n  {clip(c.result.strip(), ERROR_CHARS)}" for c in errors]
+        lines = [
+            f"- {_call_title(c, HANDOFF_ARG_CHARS)}\n  {clip(c.result.strip(), ERROR_CHARS)}"
+            for c in errors
+        ]
         sections.append("## Last failing tool calls\n" + "\n".join(lines))
 
     recent = calls[-LAST_CALLS:]
     if recent:
         first = len(calls) - len(recent) + 1
         lines = [
-            f"{first + i}. {_call_title(c)} -> {clip(c.result.strip(), RESULT_CHARS)}"
+            f"{first + i}. {_call_title(c, HANDOFF_ARG_CHARS)}"
+            f" -> {clip(c.result.strip(), RESULT_CHARS)}"
             for i, c in enumerate(recent)
         ]
         sections.append(

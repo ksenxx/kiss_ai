@@ -33,12 +33,20 @@ server side by counting distinct TCP peers.
 
 from __future__ import annotations
 
+import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pytest
 
+from kiss.core.context_compaction import apply_compaction, plan_compaction
+from kiss.core.models.model_info import (
+    custom_model_config,
+    delete_custom_model,
+    model,
+    save_custom_model,
+)
 from kiss.core.models.openai_compatible_model import OpenAICompatibleModel
 from kiss.core.models.openai_compatible_model2 import OpenAICompatibleModel2
 from kiss.core.tool_interrupt import inject_async_exception
@@ -504,6 +512,110 @@ class TestDelegateStateSurvivesReuse:
             _run_tool_turn(model)
             assert model._responses_delegate is delegate
             assert delegate._pending_function_calls
+
+
+def _tool_turn_with_a_big_first_argument(request: Request) -> Reply:
+    """Answer every request with one tool call, the first carrying a 30,000-character argument."""
+    answered = sum(item.get("type") == "function_call_output" for item in request.body["input"])
+    response = _completed_response(f"call_{answered + 1}")
+    if not answered:
+        response["output"][-1]["arguments"] = json.dumps({"text": "x" * 30_000})
+    return Reply(json_body=response)
+
+
+def test_a_compacted_argument_is_the_one_the_delegate_replays() -> None:
+    """An argument that context compaction stubbed is replayed as the stub.
+
+    The delegated turn's raw Responses items were replayed as cached,
+    so the edit of the Chat conversation never reached the wire: every
+    later request carried (and the account paid for) the 30,000
+    characters reported dropped.  The turn's other items and the turn
+    nothing edited are still replayed as the provider sent them.
+    """
+    with ScriptedOpenAIServer(_tool_turn_with_a_big_first_argument) as server:
+        model = _make_chat_model(server.base_url)
+        _run_tool_turn(model)
+        _run_tool_turn(model)
+        # The second result is not old: no model turn has seen it yet.
+        plan = plan_compaction(model.conversation, keep_recent=0)
+        assert [(edit.kind, edit.dropped > 29_000) for edit in plan] == [("argument", True)]
+        apply_compaction(plan)
+        assert model.drop_stale_reasoning() == 0  # an OpenAI model's reasoning is not signed
+        _run_tool_turn(model)
+    replayed = [item for item in server.requests[-1].body["input"] if "type" in item]
+    first_call, second_call = (item for item in replayed if item["type"] == "function_call")
+    stub = plan[0].holder["arguments"]
+    assert first_call == {**_output_items("call_1")[-1], "arguments": stub}
+    assert second_call == _output_items("call_2")[-1]
+    assert [item["id"] for item in replayed if item["type"] == "reasoning"] == [
+        "rs_call_1",
+        "rs_call_2",
+    ]
+
+
+def _signed_tool_turn(request: Request) -> Reply:
+    """As :func:`_tool_turn_with_a_big_first_argument`, by a model that signs its reasoning."""
+    reply = _tool_turn_with_a_big_first_argument(request)
+    assert reply.json_body is not None
+    reply.json_body["output"][0]["format"] = "anthropic-claude-v1"
+    return reply
+
+
+@pytest.mark.parametrize("rejected", [False, True])
+def test_signed_reasoning_of_delegated_turns_goes_with_an_edit(rejected: bool) -> None:
+    """Round 2 (C6-R3): reasoning signed over an edited message is not replayed.
+
+    A delegated turn's reasoning is in the cache of raw items, not in
+    the Chat conversation, so the invalidation that follows an edit
+    found none (it returned 0, rejected or not) and the next request
+    carried both signed items after the stubbed argument: what the
+    provider rejects.  They go now; the calls and messages stay.
+    """
+    with ScriptedOpenAIServer(_signed_tool_turn) as server:
+        model = _make_chat_model(server.base_url)
+        _run_tool_turn(model)
+        _run_tool_turn(model)
+        apply_compaction(plan_compaction(model.conversation, keep_recent=0))
+        assert model.drop_stale_reasoning(rejected) == 2
+        _run_tool_turn(model)
+    replayed = [item for item in server.requests[-1].body["input"] if "type" in item]
+    assert [item["id"] for item in replayed if item["type"] != "function_call_output"] == [
+        "msg_call_1", "fc_call_1", "msg_call_2", "fc_call_2",
+    ]
+
+
+def _tool_turn_or_embedding(request: Request) -> Reply:
+    """Answer an embeddings request with one vector, any other with a tool call."""
+    if request.path.endswith("/embeddings"):
+        vector = {"object": "embedding", "index": 0, "embedding": [0.5]}
+        return Reply(json_body={"object": "list", "model": _MODEL, "data": [vector]})
+    return Reply(json_body=_completed_response("call_1"))
+
+
+def test_a_built_model_keeps_its_id_for_delegated_turns_and_embeddings() -> None:
+    """Round 2 (C6-R1): a model sends the id it was built with on every path.
+
+    The Responses delegate and the embeddings call resolved the name
+    again when they were first used.  A custom ``-xhigh`` id deleted
+    after the model was built was then sent to the model's endpoint as
+    the alias's base, another model, at this one's prices.
+    """
+    name = "fx21-review-xhigh"
+    with ScriptedOpenAIServer(_tool_turn_or_embedding) as server:
+        assert save_custom_model(name, server.base_url) is None
+        try:
+            built = model(name, model_config=custom_model_config(name))
+        finally:
+            assert delete_custom_model(name) is None
+        assert isinstance(built, OpenAICompatibleModel)
+        built.model_config.update(use_responses_api=True, reasoning_effort="high")
+        built.initialize("Do the thing.")
+        _run_tool_turn(built)
+        built.get_embedding("x")
+    assert [(request.path, request.body["model"]) for request in server.requests] == [
+        ("/v1/responses", name),
+        ("/v1/embeddings", name),
+    ]
 
 
 @pytest.mark.parametrize("streaming", [False, True])

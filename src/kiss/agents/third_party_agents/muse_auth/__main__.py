@@ -23,9 +23,13 @@ Usage (via ``python -m kiss.agents.third_party_agents.muse_auth``):
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import sys
+from collections import deque
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from kiss.agents.third_party_agents.muse_auth._common import muse_auth_dir, valid_http_url
@@ -131,54 +135,66 @@ def _service_base_url(service: str, cfg: dict) -> str:
     return str(cfg.get("server_url") or "")
 
 
-def _scrub_imported_config(service: str, expected: str | None = None) -> None:
-    """Remove a just-imported token from its legacy ``config.json``.
+def _import_config(service: str, migrate: Callable[[Path, dict[str, Any]], int]) -> int:
+    """Migrate a connector's legacy ``config.json`` as one transaction with its writers.
 
-    Completes the migration in the same command instead of leaving a
-    plaintext copy behind: non-secret metadata keys (``base_url``,
-    ``server``, ``application_id``, ...) survive, and the file is
-    deleted when nothing but the token was stored.  What survives is
-    written back as stored: as text, a ``true`` or a number where LINE
-    or Zalo keep their webhook-verification key would become a string,
-    and so a key anyone can guess.
-
-    The read-compare-replace cycle runs under the shared
-    ``config_file_lock``, serialized against every other config writer
-    (a concurrent writer's value lands before the read or after the
-    replacement, never in between).
+    *migrate* gets the config as read under ``config_file_lock``, stores
+    its secret in the vault and writes back what survives
+    (:func:`_write_scrubbed`) while the lock is still held.  A save, an
+    enrollment or a clear by the connector therefore lands whole before
+    the read (and is what gets migrated) or whole after the scrub (and
+    survives it).  Read outside the lock, a config saved while the vault
+    stored the old secret lost its own secret to the scrub.
 
     Args:
-        service: A :data:`_TOKEN_SERVICES` connector name.
-        expected: When given, the exact (unprefixed) token value that
-            was just migrated; the scrub backs off if the config now
-            holds a different value (a newer token a concurrent writer
-            landed after the migration must not be deleted — it never
-            made it into the vault).
-    """
-    from kiss.agents.third_party_agents._channel_agent_utils import (
-        config_file_lock,
-        write_private_file,
-    )
+        service: Connector service name (the name of its config folder).
+        migrate: Called with the config's path and parsed content;
+            returns the process exit code.
 
-    spec = _TOKEN_SERVICES[service]
-    scrubbed = {spec["key"], *spec.get("also_scrub", ())}
+    Returns:
+        Process exit code (1 when there is no config).
+    """
+    from kiss.agents.third_party_agents._channel_agent_utils import config_file_lock
+
     path = muse_auth_dir().parent / "third_party_agents" / service / "config.json"
-    with config_file_lock(path):
-        try:
-            cfg = json.loads(path.read_text())
-        except (OSError, ValueError):
-            return
-        if not isinstance(cfg, dict) or not scrubbed.intersection(cfg):
-            return
-        if expected is not None and cfg.get(spec["key"]) != expected:
-            return
-        kept = {k: v for k, v in cfg.items() if k not in scrubbed and v}
-        # Raw primitives: config_file_lock is not reentrant, so the
-        # locked save_json_config must not be used here.
-        if kept:
-            write_private_file(path, json.dumps(kept, indent=2))
-        else:
-            path.unlink()
+    # Nothing is made for a connector without a config, not its lock file either.
+    if path.exists():
+        with config_file_lock(path):
+            try:
+                text = path.read_text()
+            except FileNotFoundError:  # cleared while this waited for the lock
+                text = None
+            if text is not None:
+                return migrate(path, json.loads(text))
+    print(f"no legacy config at {path}", file=sys.stderr)
+    return 1
+
+
+def _write_scrubbed(path: Path, kept: dict[str, Any]) -> None:
+    """Replace a migrated ``config.json`` with the settings that survive it.
+
+    Completes the migration in the same command instead of leaving a
+    plaintext copy behind: the non-secret keys (``base_url``,
+    ``server``, ``application_id``, ...) are written back as stored, a
+    ``false``, a ``0`` or an empty list included: as text, a ``true``
+    or a number where LINE or Zalo keep their webhook-verification key
+    would become a string, and so a key anyone can guess.  The file is
+    deleted when nothing but the secret was stored.
+
+    Raw primitives: the caller holds ``config_file_lock``
+    (:func:`_import_config`), which is not reentrant, so the locked
+    ``save_json_config`` must not be used here.
+
+    Args:
+        path: The connector's ``config.json``.
+        kept: Its content without the migrated secret.
+    """
+    from kiss.agents.third_party_agents._channel_agent_utils import write_private_file
+
+    if kept:
+        write_private_file(path, json.dumps(kept, indent=2))
+    else:
+        path.unlink()
 
 
 def _cmd_status() -> int:
@@ -223,21 +239,7 @@ def _cmd_import(service: str) -> int:
         Process exit code.
     """
     if service == "slack":
-        from kiss.agents.third_party_agents.slack.slack_sea import (
-            _legacy_vault_credential,
-            _load_config,
-            _token_path,
-        )
-
-        cfg = _load_config("default")
-        if not cfg or not cfg.get("access_token"):
-            print(f"no legacy token at {_token_path('default')}", file=sys.stderr)
-            return 1
-        store_credentials("slack", _legacy_vault_credential(cfg), [])
-        _token_path("default").unlink()
-        print("migrated the default Slack workspace token into the Muse-auth vault "
-              "and removed the plaintext token.")
-        return 0
+        return _cmd_import_slack()
     if service == "govee":
         key = os.environ.get("GOVEE_API_KEY", "")
         if not key:
@@ -249,99 +251,157 @@ def _cmd_import(service: str) -> int:
         print("enrolled $GOVEE_API_KEY into the Muse-auth vault; you may unset it now.")
         return 0
     if service == "nextcloud":
-        return _cmd_import_nextcloud()
+        return _import_config(service, _import_nextcloud)
     if service == "synology":
-        return _cmd_import_synology()
+        return _import_config(service, _import_synology)
     if service in _TOKEN_SERVICES:
-        spec = _TOKEN_SERVICES[service]
-        path = muse_auth_dir().parent / "third_party_agents" / service / "config.json"
-        if not path.exists():
-            print(f"no legacy config at {path}", file=sys.stderr)
-            return 1
-        cfg = json.loads(path.read_text())
-        token = cfg.get(spec["key"], "")
-        if not token:
-            print(f"no '{spec['key']}' key in {path}", file=sys.stderr)
-            return 1
-        if not isinstance(token, str):
-            # Type-strict pre-coercion: a JSON boolean/number is a
-            # malformed config, not a credential.
-            print(f"'{spec['key']}' in {path} must be a string", file=sys.stderr)
-            return 1
-        # Validate a configured self-hosted URL the same way the
-        # authenticate tools do: a userinfo/malformed URL must not be
-        # migrated (its password would persist and the credential could
-        # not be spent).
-        url_key = {
-            "firecrawl": "base_url",
-            "homeassistant": "base_url",
-            "ntfy": "server",
-            "bluebubbles": "server_url",
-        }.get(service)
-        if url_key is not None:
-            raw_url = cfg.get(url_key)
-            if raw_url is None or raw_url == "":
-                # Null/absent/empty selects the documented default for
-                # the optional firecrawl/ntfy URLs (their loaders and
-                # _import_hosts substitute it).  Home Assistant and
-                # BlueBubbles are always self-hosted: without a base URL
-                # the credential would be stored hostless and unusable,
-                # so reject.
-                if service in ("homeassistant", "bluebubbles"):
-                    print(
-                        f"'{url_key}' in {path} is required and must be a "
-                        "valid http(s):// URL",
-                        file=sys.stderr,
-                    )
-                    return 1
-            elif not isinstance(raw_url, str) or not valid_http_url(raw_url):
-                # Non-string JSON values (false, 0, [], {}) are
-                # malformed configs, not "use the default".
-                print(
-                    f"'{url_key}' in {path} is not a valid http(s):// URL "
-                    "(no userinfo, valid host and port)",
-                    file=sys.stderr,
-                )
-                return 1
-        if service == "mattermost" and not valid_http_url(_service_base_url(service, cfg)):
-            # Mattermost's origin is composed from url/scheme/port.
-            print(
-                f"the mattermost config in {path} does not compose a valid "
-                "http(s):// server URL (url, scheme, port)",
-                file=sys.stderr,
-            )
-            return 1
-        raw_token = token
-        token = spec.get("prefix", "") + token
-        header = spec.get("header", "")
-        param = spec.get("param", "")
-        if spec.get("kind") == "path":
-            info = {"kind": "path", "token": token}
-        elif param:
-            info = {"kind": "query", "param": param, "token": token}
-        elif header:
-            info = {"kind": "header", "header": header, "token": token}
-        else:
-            info = {"kind": "bearer", "token": token}
-        hosts, insecure_hosts = _import_hosts(service, cfg)
-        store_credentials(service, info, [], hosts=hosts, insecure_hosts=insecure_hosts)
-        _scrub_imported_config(service, expected=raw_token)
-        print(
-            f"imported the {service} token into the Muse-auth vault and scrubbed "
-            f"the plaintext copy from {path}."
-        )
-        return 0
+        return _import_config(service, functools.partial(_import_token, service))
     print(f"unknown service '{service}' for import", file=sys.stderr)
     return 1
 
 
-def _cmd_import_nextcloud() -> int:
+def _cmd_import_slack() -> int:
+    """Migrate the default Slack workspace's token file into the vault.
+
+    The move of a token file of the old flat layout into the workspace's
+    folder, the read, the store and the removal of the plaintext file
+    are one step for the workspace's removal (``state_changes``), and
+    the last three for every writer of the file (``config_file_lock``),
+    as in the connector's own migration: a token saved meanwhile is not
+    the one deleted, and a workspace removed meanwhile is not enrolled
+    again, nor is its folder taken away under the move.
+
+    Returns:
+        Process exit code.
+    """
+    from kiss.agents.third_party_agents._channel_agent_utils import (
+        config_file_lock,
+        load_json_config,
+        state_changes,
+    )
+    from kiss.agents.third_party_agents.slack.slack_sea import (
+        _legacy_vault_credential,
+        _migrate_legacy_token,
+        _token_path,
+    )
+
+    path = _token_path("default")
+    cfg = None
+    with state_changes():
+        _migrate_legacy_token()
+        # Nothing is made for a workspace without a token file, not its
+        # lock file either.
+        if path.exists():
+            with config_file_lock(path):
+                cfg = load_json_config(path, ("access_token",))
+                if cfg is not None:
+                    store_credentials("slack", _legacy_vault_credential(cfg), [])
+                    path.unlink()
+    if cfg is None:
+        print(f"no legacy token at {path}", file=sys.stderr)
+        return 1
+    print("migrated the default Slack workspace token into the Muse-auth vault "
+          "and removed the plaintext token.")
+    return 0
+
+
+def _import_token(service: str, path: Path, cfg: dict[str, Any]) -> int:
+    """Migrate a token connector's legacy config; :func:`_import_config` holds its lock.
+
+    Args:
+        service: A :data:`_TOKEN_SERVICES` connector name.
+        path: The connector's ``config.json``.
+        cfg: Its parsed content.
+
+    Returns:
+        Process exit code.
+    """
+    spec = _TOKEN_SERVICES[service]
+    token = cfg.get(spec["key"], "")
+    if not token:
+        print(f"no '{spec['key']}' key in {path}", file=sys.stderr)
+        return 1
+    if not isinstance(token, str):
+        # Type-strict pre-coercion: a JSON boolean/number is a
+        # malformed config, not a credential.
+        print(f"'{spec['key']}' in {path} must be a string", file=sys.stderr)
+        return 1
+    # Validate a configured self-hosted URL the same way the
+    # authenticate tools do: a userinfo/malformed URL must not be
+    # migrated (its password would persist and the credential could
+    # not be spent).
+    url_key = {
+        "firecrawl": "base_url",
+        "homeassistant": "base_url",
+        "ntfy": "server",
+        "bluebubbles": "server_url",
+    }.get(service)
+    if url_key is not None:
+        raw_url = cfg.get(url_key)
+        if raw_url is None or raw_url == "":
+            # Null/absent/empty selects the documented default for
+            # the optional firecrawl/ntfy URLs (their loaders and
+            # _import_hosts substitute it).  Home Assistant and
+            # BlueBubbles are always self-hosted: without a base URL
+            # the credential would be stored hostless and unusable,
+            # so reject.
+            if service in ("homeassistant", "bluebubbles"):
+                print(
+                    f"'{url_key}' in {path} is required and must be a "
+                    "valid http(s):// URL",
+                    file=sys.stderr,
+                )
+                return 1
+        elif not isinstance(raw_url, str) or not valid_http_url(raw_url):
+            # Non-string JSON values (false, 0, [], {}) are
+            # malformed configs, not "use the default".
+            print(
+                f"'{url_key}' in {path} is not a valid http(s):// URL "
+                "(no userinfo, valid host and port)",
+                file=sys.stderr,
+            )
+            return 1
+    if service == "mattermost" and not valid_http_url(_service_base_url(service, cfg)):
+        # Mattermost's origin is composed from url/scheme/port.
+        print(
+            f"the mattermost config in {path} does not compose a valid "
+            "http(s):// server URL (url, scheme, port)",
+            file=sys.stderr,
+        )
+        return 1
+    token = spec.get("prefix", "") + token
+    header = spec.get("header", "")
+    param = spec.get("param", "")
+    if spec.get("kind") == "path":
+        info = {"kind": "path", "token": token}
+    elif param:
+        info = {"kind": "query", "param": param, "token": token}
+    elif header:
+        info = {"kind": "header", "header": header, "token": token}
+    else:
+        info = {"kind": "bearer", "token": token}
+    hosts, insecure_hosts = _import_hosts(service, cfg)
+    store_credentials(service, info, [], hosts=hosts, insecure_hosts=insecure_hosts)
+    scrubbed = {spec["key"], *spec.get("also_scrub", ())}
+    _write_scrubbed(path, {k: v for k, v in cfg.items() if k not in scrubbed})
+    print(
+        f"imported the {service} token into the Muse-auth vault and scrubbed "
+        f"the plaintext copy from {path}."
+    )
+    return 0
+
+
+def _import_nextcloud(path: Path, cfg: dict[str, Any]) -> int:
     """Migrate a legacy Nextcloud username/password into the vault.
 
     The pair becomes one header-kind ``Authorization: Basic`` credential
     bound to the configured server origin; the ``password`` is scrubbed
     from ``config.json`` while the non-secret ``url``/``username``
-    survive.
+    survive.  :func:`_import_config` holds the config's lock.
+
+    Args:
+        path: The connector's ``config.json``.
+        cfg: Its parsed content.
 
     Returns:
         Process exit code.
@@ -352,11 +412,6 @@ def _cmd_import_nextcloud() -> int:
     )
     from kiss.agents.third_party_agents.nextcloud import nextcloud_sea as nc
 
-    path = muse_auth_dir().parent / "third_party_agents" / "nextcloud" / "config.json"
-    if not path.exists():
-        print(f"no legacy config at {path}", file=sys.stderr)
-        return 1
-    cfg = json.loads(path.read_text())
     url = str(cfg.get("url") or "").rstrip("/")
     username = str(cfg.get("username") or "")
     password = str(cfg.get("password") or "")
@@ -381,7 +436,7 @@ def _cmd_import_nextcloud() -> int:
         hosts=origin_hosts(url),
         insecure_hosts=insecure_origin_hosts(url),
     )
-    nc._scrub_config_password()
+    _write_scrubbed(path, {k: v for k, v in cfg.items() if k != "password"})
     print(
         f"imported the nextcloud credentials into the Muse-auth vault and scrubbed "
         f"the plaintext password from {path}."
@@ -389,11 +444,17 @@ def _cmd_import_nextcloud() -> int:
     return 0
 
 
-def _cmd_import_synology() -> int:
+def _import_synology(path: Path, cfg: dict[str, Any]) -> int:
     """Migrate the token embedded in a Synology webhook URL into the vault.
 
     The ``token=`` query parameter becomes a query-kind credential bound
-    to the webhook's origin; ``config.json`` keeps the URL without it.
+    to the webhook's origin; ``config.json`` keeps the URL without it,
+    and the marker that tells a scrubbed URL from one that never had a
+    token.  :func:`_import_config` holds the config's lock.
+
+    Args:
+        path: The connector's ``config.json``.
+        cfg: Its parsed content.
 
     Returns:
         Process exit code.
@@ -401,14 +462,10 @@ def _cmd_import_synology() -> int:
     from kiss.agents.third_party_agents.muse_auth._common import (
         insecure_origin_hosts,
         origin_hosts,
+        strip_url_query_param,
     )
     from kiss.agents.third_party_agents.synology import synology_sea as syno
 
-    path = muse_auth_dir().parent / "third_party_agents" / "synology" / "config.json"
-    if not path.exists():
-        print(f"no legacy config at {path}", file=sys.stderr)
-        return 1
-    cfg = json.loads(path.read_text())
     webhook_url = str(cfg.get("webhook_url") or "")
     if not webhook_url:
         print(f"no 'webhook_url' key in {path}", file=sys.stderr)
@@ -431,7 +488,10 @@ def _cmd_import_synology() -> int:
         hosts=origin_hosts(webhook_url),
         insecure_hosts=insecure_origin_hosts(webhook_url),
     )
-    syno._scrub_config_webhook_token()
+    _write_scrubbed(
+        path,
+        {**cfg, "webhook_url": strip_url_query_param(webhook_url, "token"), "muse": "1"},
+    )
     print(
         f"imported the synology webhook token into the Muse-auth vault and scrubbed "
         f"it from the webhook_url in {path}."
@@ -474,18 +534,34 @@ def _cmd_audit(tail: int) -> int:
     """Print the last *tail* Sentinel audit records.
 
     Args:
-        tail: Number of records to show.
+        tail: Number of records to show (none for 0).
 
     Returns:
         Process exit code.
     """
-    path = muse_auth_dir() / "audit.jsonl"
-    if not path.exists():
+    try:
+        with open(muse_auth_dir() / "audit.jsonl", encoding="utf-8") as log:
+            # The log only grows: keep the last *tail* lines while
+            # reading it, never the whole file.  (A deque holds at most
+            # ``sys.maxsize`` items and refuses a larger ``maxlen``.)
+            for line in deque(log, maxlen=min(tail, sys.maxsize)) if tail else ():
+                print(line.rstrip("\n"))
+    except FileNotFoundError:
         print("no audit records yet")
-        return 0
-    for line in path.read_text().splitlines()[-tail:]:
-        print(line)
     return 0
+
+
+def _record_count(text: str) -> int:
+    """Parse the ``--tail`` value: a number of records, 0 or more.
+
+    Raises:
+        argparse.ArgumentTypeError: When *text* is negative.
+        ValueError: When *text* is not an integer.
+    """
+    count = int(text)
+    if count < 0:
+        raise argparse.ArgumentTypeError("must be 0 or more")
+    return count
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -513,7 +589,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("export").add_argument("service")
     sub.add_parser("clear").add_argument("service")
     p_audit = sub.add_parser("audit")
-    p_audit.add_argument("--tail", type=int, default=20)
+    p_audit.add_argument("--tail", type=_record_count, default=20)
     sub.add_parser("daemon")
     sub.add_parser("stop")
     args = parser.parse_args(argv)
@@ -542,7 +618,9 @@ def main(argv: list[str] | None = None) -> int:
 
         daemon_main()
         return 0
-    stop_daemon()
+    if not stop_daemon():
+        print("the daemon did not stop", file=sys.stderr)
+        return 1
     print("daemon stopped")
     return 0
 

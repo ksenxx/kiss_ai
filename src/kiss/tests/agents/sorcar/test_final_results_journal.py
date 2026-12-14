@@ -25,7 +25,10 @@ Branch-coverage notes: the ``OSError`` fallbacks in
 ``_journal_final_result``, ``_load_final_results``, and
 ``_prune_final_results_journal`` are reached without test doubles by
 making the sidecar path a *directory* (``open()`` then raises
-``IsADirectoryError``, an ``OSError`` subclass).  The
+``IsADirectoryError``, an ``OSError`` subclass), or a file of mode
+000.  A read that fails midway through a file (an I/O error after the
+first lines) takes the same ``OSError`` path as one that fails at the
+``open``; no real file fails there without a test double.  The
 ``fcntl is None`` fallbacks inside ``_journal_file_lock`` and
 ``_prune_final_results_journal`` are platform-specific (Windows) and
 unreachable on this platform, as already documented in
@@ -43,7 +46,10 @@ import threading
 import time
 from pathlib import Path
 
+import pytest
+
 import kiss.agents.sorcar.persistence as th
+from kiss.tests.conftest import is_root, made_unreadable
 
 _SENTINEL = "Agent Failed Abruptly"
 _KILLED = "Task terminated unexpectedly (process killed)"
@@ -191,6 +197,73 @@ class TestFinalResultsJournal:
         assert not thread.is_alive(), "the sweep did not finish"
 
         assert swept == [1]
+        assert self._row_result(task_id) == "<p>spilled</p>"
+
+    @pytest.mark.skipif(is_root(), reason="root reads a file of any mode")
+    def test_sweep_waits_for_a_journal_file_it_cannot_read(self) -> None:
+        """A journal file that is there and cannot be read is not an empty one.
+
+        The sweep read it as empty: the finished task whose result it
+        held was labelled "process killed" for good, and the prune
+        after the sweep rewrote the sidecar without its records and
+        deleted the spill unread.  While a file cannot be read, no task
+        without a result is decided (the readable file is no better: it
+        may hold an older record of the task) and nothing is pruned; a
+        dead task that has a result is finalized as ever.
+        """
+        in_sidecar = self._add_sentinel_task("finished, result in the sidecar")
+        in_spill = self._add_sentinel_task("finished, result in a spill")
+        killed = self._add_sentinel_task("killed mid-task")
+        stopped = self._add_sentinel_task("stopped at shutdown")
+        sidecar = self._sidecar()
+        th._save_task_result("<p>in the sidecar</p>", task_id=in_sidecar, success=True)
+        record = {"task_id": in_spill, "result": "<p>spilled</p>", "success": 0, "ts": time.time()}
+        spill = th._spill_journal_lines(sidecar, [json.dumps(record) + "\n"])
+        stale = {"task_id": "old", "result": "x", "ts": 1.0}  # something for a prune to drop
+        with open(sidecar, "a", encoding="utf-8") as stream:
+            stream.write(json.dumps(stale) + "\n")
+        for task_id in (in_sidecar, in_spill, killed, stopped):
+            self._simulate_wal_loss(task_id)
+        th._get_db().execute(
+            "UPDATE task_history SET result = 'Task interrupted' WHERE id = ?", (stopped,),
+        )
+        files = {path: Path(path).read_bytes() for path in (sidecar, spill)}
+
+        for swept, unreadable in ((1, spill), (0, sidecar)):
+            with made_unreadable(Path(unreadable)):
+                assert th._recover_orphaned_tasks(set()) == swept  # the stopped task, once
+                th._prune_final_results_journal(sidecar)
+            assert {path: Path(path).read_bytes() for path in files} == files
+            for task_id in (in_sidecar, in_spill, killed):
+                assert self._row_result(task_id) == _SENTINEL
+
+        assert th._recover_orphaned_tasks(set()) == 3
+        rows = th._get_db().execute(
+            "SELECT id, result, success FROM task_history WHERE id IN (?, ?, ?)",
+            (in_sidecar, in_spill, killed),
+        ).fetchall()
+        assert {row["id"]: (row["result"], row["success"]) for row in rows} == {
+            in_sidecar: ("<p>in the sidecar</p>", 1),
+            in_spill: ("<p>spilled</p>", 0),
+            killed: (_KILLED, None),
+        }
+        # Read whole, the journal is pruned: the stale record and the spill go.
+        assert not os.path.exists(spill)
+        assert set(th._load_final_results(sidecar)) == {in_sidecar, in_spill}
+
+    @pytest.mark.skipif(is_root(), reason="root lists a directory of any mode")
+    def test_sweep_waits_for_spills_it_cannot_list(self) -> None:
+        """A journal directory that cannot be listed may hold spills: the same wait."""
+        task_id = self._add_sentinel_task("finished, result in a spill")
+        sidecar = self._sidecar()
+        record = {"task_id": task_id, "result": "<p>spilled</p>", "success": 1, "ts": time.time()}
+        th._spill_journal_lines(sidecar, [json.dumps(record) + "\n"])
+        self._simulate_wal_loss(task_id)
+        # Files open by name; the names cannot be read.
+        with made_unreadable(Path(sidecar).parent):
+            assert th._recover_orphaned_tasks(set()) == 0
+        assert self._row_result(task_id) == _SENTINEL
+        assert th._recover_orphaned_tasks(set()) == 1
         assert self._row_result(task_id) == "<p>spilled</p>"
 
     def test_last_journal_entry_wins(self) -> None:

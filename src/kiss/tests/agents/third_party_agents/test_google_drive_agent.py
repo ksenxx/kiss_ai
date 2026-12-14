@@ -18,7 +18,14 @@ fresh temporary directory and the config paths resolve ``$KISS_HOME`` lazily.
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import json
+import mimetypes
+import os
+import stat
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, cast
 
@@ -34,8 +41,10 @@ from kiss.tests.agents.third_party_agents.google_test_utils import (
     read_json,
     sign_in,
 )
+from kiss.tests.agents.third_party_agents.muse_test_utils import HoldAt, traced_worker
 from kiss.tests.agents.third_party_agents.recording_http import (
     RecordingHandler,
+    RecordingServer,
     serve_recording,
 )
 
@@ -80,6 +89,7 @@ _FILES: dict[str, dict[str, Any]] = {
 }
 
 _BIN_CONTENT = b"hello plain content"
+_LONG_FILES = [{"id": f"long{n}", "name": "n" * 800} for n in range(40)]
 
 
 class _DriveRequestHandler(RecordingHandler):
@@ -107,6 +117,18 @@ class _DriveRequestHandler(RecordingHandler):
         elif self.command == "GET" and path == "/files":
             if query.get("q") == ["name = 'none'"]:
                 self._json(200, {"files": []})
+            elif query.get("q") == ["long"]:  # forty long names, by pages as Drive serves them
+                start = int(query.get("pageToken", ["0"])[0])
+                end = start + int(query["pageSize"][0])
+                page: dict[str, Any] = {"files": _LONG_FILES[start:end]}
+                if end < len(_LONG_FILES):
+                    page["nextPageToken"] = str(end)
+                self._json(200, page)
+            elif query.get("q") == ["stuck"]:  # the long page whatever is asked for, five times
+                asked = cast(RecordingServer, self.server).requests
+                stuck = sum(request["query"].get("q") == ["stuck"] for request in asked)
+                files = _LONG_FILES[: 40 if stuck <= 5 else 1]
+                self._json(200, {"files": files, "nextPageToken": "40"})
             else:
                 self._json(200, {"files": list(_FILES.values()), "nextPageToken": "tok-next"})
         elif self.command == "GET" and path.endswith("/export"):
@@ -200,6 +222,40 @@ def test_search_files_with_query_and_paging(backend) -> None:
     assert query["pageSize"] == ["5"]
     assert query["pageToken"] == ["tok-1"]
     assert query["orderBy"] == ["modifiedTime desc"]
+
+
+def test_search_files_over_the_cap_come_by_shorter_pages(backend) -> None:
+    """A page over 8000 characters is fetched again, shorter: its token names what follows it.
+
+    The long page was cut and kept the token of the whole page, so the
+    files cut were skipped by whoever went on from that token.
+    """
+    b, _ = backend
+    ids: list[str] = []
+    token = "0"
+    while token:
+        raw = b.gdrive_search_files(query="long", page_token=token)
+        result = json.loads(raw)
+        assert len(raw) <= 8000 and result["ok"] is True and "truncated" not in result
+        ids += [file["id"] for file in result["files"]]
+        token = result.get("next_page_token", "")
+    assert ids == [file["id"] for file in _LONG_FILES]
+
+
+def test_search_files_asks_once_for_a_shorter_page(backend) -> None:
+    """A server that answers with the long page all the same is asked for a shorter one once.
+
+    The shorter page was asked for, with the same size, for as long as
+    the answer was too long: for ever, with a server that ignores the size.
+    """
+    b, server = backend
+    before = len(server.requests)
+    raw = b.gdrive_search_files(query="stuck")
+    result = json.loads(raw)
+    assert len(server.requests) - before == 2
+    assert len(raw) <= 8000 and result["truncated"] is True and "next_page_token" not in result
+    kept = [file["id"] for file in result["files"]]
+    assert 1 < len(kept) < 40 and kept == [file["id"] for file in _LONG_FILES[: len(kept)]]
 
 
 def test_get_file(backend) -> None:
@@ -339,6 +395,94 @@ def test_upload_file_size_limit_and_missing_file(backend, tmp_path) -> None:
     assert json.loads(b.gdrive_upload_file(str(exact), folder_id="../x"))["ok"] is False
     b._upload_base_url = b._base_url + "/files/boom"
     assert json.loads(b.gdrive_upload_file(str(exact)))["ok"] is False
+
+
+def test_failed_download_keeps_the_file_that_was_there(backend, tmp_path) -> None:
+    """A download replaces its target in one step: a write that fails leaves the old file."""
+    resource = pytest.importorskip("resource")  # POSIX: a file size limit cuts the write short
+    b, _ = backend
+    folder = tmp_path / "saved"
+    folder.mkdir()
+    target, link = folder / "notes.txt", folder / "link.txt"
+    target.write_bytes(b"the file of before")
+    target.chmod(0o640)
+    link.symlink_to(target)
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (4, hard))
+    try:
+        failed = json.loads(b.gdrive_download_file("bin1", str(target)))
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+    assert failed["ok"] is False and os.strerror(errno.EFBIG) in failed["error"]
+    assert target.read_bytes() == b"the file of before"
+    assert sorted(path.name for path in folder.iterdir()) == ["link.txt", "notes.txt"]
+    # A download that succeeds replaces the file a link names, which keeps its permission bits.
+    assert json.loads(b.gdrive_download_file("bin1", str(link)))["ok"] is True
+    assert link.is_symlink() and target.read_bytes() == _BIN_CONTENT
+    assert stat.S_IMODE(target.stat().st_mode) == 0o640
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs are POSIX")
+def test_download_refuses_a_fifo_without_waiting(backend, tmp_path) -> None:
+    """A FIFO at the target is refused at once: opening it would wait for a reader."""
+    b, _ = backend
+    fifo = tmp_path / "pipe"
+    os.mkfifo(fifo)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        download = pool.submit(b.gdrive_download_file, "bin1", str(fifo))
+        try:
+            result = json.loads(download.result(timeout=10))
+        finally:
+            # A reader, for a download that did wait: its thread ends and the pool closes.
+            reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+            download.exception()
+            os.close(reader)
+    assert result == {"ok": False, "error": f"not a regular file: {fifo}"}
+    assert stat.S_ISFIFO(fifo.stat().st_mode)
+
+
+def _grow_past_the_limit(source: Path) -> None:
+    """Make *source* one byte longer than the multipart upload limit."""
+    with source.open("r+b") as f:
+        f.seek(5 * 1024 * 1024)
+        f.write(b"\0")
+
+
+def _swap_for_fifo(source: Path) -> None:
+    """Put a FIFO in the place of the file *source*."""
+    source.unlink()
+    os.mkfifo(source)
+
+
+def _upload_changed_before_the_open(
+    b: GoogleDriveChannelBackend, source: Path, change: Callable[[Path], None]
+) -> dict[str, Any]:
+    """Upload *source*; *change* runs between the tool's look at the path and its open."""
+    hold = HoldAt(mimetypes.guess_type.__code__)
+    with traced_worker(hold) as pool:
+        upload = pool.submit(b.gdrive_upload_file, str(source))
+        assert hold.held.wait(10)
+        change(source)
+        hold.release.set()
+        try:
+            return cast(dict[str, Any], json.loads(upload.result(timeout=10)))
+        finally:
+            # A writer, for an upload that waits at a FIFO: its thread ends and the pool closes.
+            with contextlib.suppress(OSError):
+                os.close(os.open(source, os.O_WRONLY | getattr(os, "O_NONBLOCK", 0)))
+
+
+def test_upload_judges_the_file_it_opened(backend, tmp_path) -> None:
+    """The size limit and the kind of file are those of the opened file, not of the path before."""
+    b, server = backend
+    source = tmp_path / "report.bin"
+    source.write_bytes(b"x")
+    grown = _upload_changed_before_the_open(b, source, _grow_past_the_limit)
+    assert grown == {"ok": False, "error": "file exceeds the 5 MB multipart upload limit"}
+    if hasattr(os, "mkfifo"):
+        swapped = _upload_changed_before_the_open(b, source, _swap_for_fifo)
+        assert swapped == {"ok": False, "error": f"not a regular file: {source}"}
+    assert server.requests == []
 
 
 def test_create_folder(backend) -> None:

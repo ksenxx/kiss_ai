@@ -30,7 +30,6 @@ import hashlib
 import hmac
 import json
 import logging
-import queue
 import sys
 import threading
 import time
@@ -42,17 +41,25 @@ from urllib.parse import parse_qs, urlparse
 import requests
 
 from kiss.agents.seas.base.base_sea import ChannelSea
+from kiss.agents.third_party_agents._account_inbox import (
+    InboxBackend,
+    drop_account_inbox,
+    keep_message,
+    replace_sign_in,
+    sign_in_change,
+    sign_in_id,
+)
 from kiss.agents.third_party_agents._backend_utils import (
     ThreadedHTTPServer,
-    drain_queue_messages,
+    announced_length,
     drain_request_body,
+    read_body,
     start_http_server,
     stop_http_server,
 )
 from kiss.agents.third_party_agents._channel_agent_utils import (
     BaseChannelAgent,
     ChannelConfig,
-    ToolMethodBackend,
     channel_main,
 )
 from kiss.core.brand import HOME_DIR
@@ -64,6 +71,7 @@ logger = logging.getLogger(__name__)
 _DEFAULT_CALLBACK_PORT = "18085"
 _DEFAULT_API_BASE = "https://api.weixin.qq.com"
 _MAX_BODY_BYTES = 1024 * 1024
+_MAX_INBOX_MESSAGES = 1000
 
 _WEIXIN_DIR = kiss_home() / "third_party_agents" / "weixin"
 _config = ChannelConfig(_WEIXIN_DIR, ("appid", "appsecret"))
@@ -78,8 +86,8 @@ class WeixinSea(ChannelSea):
             "Sends customer-service messages from a WeChat Official Account (appid and appsecret "
             f"in ~/{HOME_DIR}/third_party_agents/weixin/config.json) and receives "
             "inbound messages on an "
-            "embedded callback server; use it with `run_agent(agent=\"weixin\", task=...)` or the "
-            "`kiss-weixin -t \"<task>\"` CLI (`kiss-weixin --channel <openid>` polls for new "
+            'embedded callback server; use it with `run_agent(agent="weixin", task=...)` or the '
+            '`kiss-weixin -t "<task>"` CLI (`kiss-weixin --channel <openid>` polls for new '
             "messages and answers them)."
         )
 
@@ -112,25 +120,46 @@ def _verification_signature(token: str, timestamp: str, nonce: str) -> str:
     return hashlib.sha1("".join(sorted([token, timestamp, nonce])).encode("utf-8")).hexdigest()
 
 
-def _parse_content_length(value: str | None) -> int | None:
-    """Parse a ``Content-Length`` header value.
+def _keep_xml_message(raw: bytes, sign_in: str | None) -> bool:
+    """Parse a plaintext WeChat XML payload and keep its message in the account's inbox file.
+
+    A gateway tick polls once and exits; the message waits in the file
+    for the poll of a later tick's backend.  DTD-bearing payloads are
+    dropped without parsing (entity-expansion defusing); malformed XML
+    is ignored.
 
     Args:
-        value: The raw header value, or None if the header is missing.
+        raw: The request body.
+        sign_in: The :func:`sign_in_id` of the sign-in the request was
+            checked against.
 
     Returns:
-        The non-negative integer length, or None when the header is
-        missing, negative, not a plain decimal integer, or longer than
-        10 digits (an absurd length; unguarded ``int()`` would raise
-        past Python's integer-string conversion limit on a header of
-        thousands of digits).
+        False when the payload has a message that was not kept, and so
+        must not be acknowledged: the inbox is full, the sign-in was
+        cleared or replaced meanwhile, or the file cannot be written
+        (the account was deleted).  True when it was kept or dropped.
     """
-    if value is None:
-        return None
-    value = value.strip()
-    if not value.isascii() or not value.isdigit() or len(value) > 10:
-        return None
-    return int(value)
+    if b"<!DOCTYPE" in raw or b"<!ENTITY" in raw:
+        logger.warning("Dropped Weixin callback payload containing a DTD")
+        return True
+    try:
+        root = ET.fromstring(raw.decode("utf-8"))
+    except (ET.ParseError, UnicodeDecodeError):
+        logger.warning("Dropped malformed Weixin callback XML")
+        return True
+    if root.tag != "xml":
+        return True
+    fields = {child.tag: (child.text or "") for child in root}
+    from_user = fields.get("FromUserName", "")
+    message = {
+        "ts": fields.get("CreateTime", ""),
+        "user": from_user,
+        "text": fields.get("Content", ""),
+        "channel_id": from_user,
+        "msg_type": fields.get("MsgType", ""),
+        "msg_id": fields.get("MsgId", ""),
+    }
+    return keep_message(_config, message, _MAX_INBOX_MESSAGES, sign_in)
 
 
 def _is_valid_port(port: str) -> bool:
@@ -138,13 +167,17 @@ def _is_valid_port(port: str) -> bool:
     return port.isascii() and port.isdigit() and 1 <= int(port) <= 65535
 
 
-class WeixinChannelBackend(ToolMethodBackend):
+class WeixinChannelBackend(InboxBackend):
     """Channel backend for the WeChat Official Account platform.
 
     Sends messages via the customer-service message API (with an
     in-memory cached access token) and receives messages via an
-    embedded plaintext callback HTTP server.
+    embedded plaintext callback HTTP server, which keeps them in the
+    account's inbox file until a poll takes them
+    (:meth:`.InboxBackend.poll_messages`).
     """
+
+    _inbox_config = _config
 
     def __init__(self) -> None:
         self._appid: str = ""
@@ -154,27 +187,55 @@ class WeixinChannelBackend(ToolMethodBackend):
         self._api_base: str = _DEFAULT_API_BASE
         self._access_token: str = ""
         self._token_expiry: float = 0.0
+        # ``_token_lock`` makes a token refresh single-flight and is held across
+        # its network call; ``_account_lock`` guards the account (appid, secret,
+        # API base) together with its cached token, and never across a call.
         self._token_lock = threading.Lock()
-        self._message_queue: queue.Queue[dict[str, Any]] = queue.Queue()
+        self._account_lock = threading.Lock()
         self._callback_server: ThreadedHTTPServer | None = None
         self._callback_thread: threading.Thread | None = None
         self._connection_info: str = ""
 
-    def _apply_config(self, cfg: dict[str, str]) -> None:
-        """Copy persisted config values onto the backend."""
-        self._appid = cfg["appid"]
-        self._appsecret = cfg["appsecret"]
-        self._callback_token = cfg.get("callback_token", "")
-        self._port = cfg.get("port", "") or _DEFAULT_CALLBACK_PORT
-        self._api_base = (cfg.get("api_base", "") or _DEFAULT_API_BASE).rstrip("/")
+    def _apply_config(self, cfg: dict[str, str], sign_in: str) -> None:
+        """Copy config values onto the backend; a config without account clears it.
+
+        The cached access token belongs to the account it was fetched
+        for (appid, secret, API base): it is dropped when any of them
+        changes, so another account fetches its own.
+
+        Args:
+            cfg: The config to apply.
+            sign_in: The :func:`sign_in_id` read before *cfg* was: a
+                callback is checked against the token of *cfg* and kept
+                under this id, so not for a sign-in that replaced it.
+        """
+        account = (
+            cfg["appid"],
+            cfg["appsecret"],
+            (cfg.get("api_base", "") or _DEFAULT_API_BASE).rstrip("/"),
+        )
+        with self._account_lock:
+            if account != (self._appid, self._appsecret, self._api_base):
+                self._access_token = ""
+                self._token_expiry = 0.0
+            self._appid, self._appsecret, self._api_base = account
+            self._callback_token = cfg.get("callback_token", "")
+            self._sign_in = sign_in
+            self._port = cfg.get("port", "") or _DEFAULT_CALLBACK_PORT
+
+    def _load_config(self) -> bool:
+        """Apply the stored config, with the id of its sign-in; False when there is none."""
+        sign_in = sign_in_id(_config)  # read first: a later replacement makes it stale
+        cfg = _config.load()
+        if cfg:
+            self._apply_config(cfg, sign_in)
+        return bool(cfg)
 
     def connect(self) -> bool:
         """Load the Weixin config and start the inbound callback server."""
-        cfg = _config.load()
-        if not cfg:
+        if not self._load_config():
             self._connection_info = "No Weixin config found."
             return False
-        self._apply_config(cfg)
         self._connection_info = f"Weixin configured for appid {self._appid}"
         if not self._start_callback_server():
             return False
@@ -204,21 +265,25 @@ class WeixinChannelBackend(ToolMethodBackend):
                 self.wfile.write(body)
 
             def do_POST(self) -> None:
-                """Authenticate and queue an inbound plaintext WeChat XML message.
+                """Authenticate and keep an inbound plaintext WeChat XML message.
 
                 A rejection path with a parseable ``Content-Length``
                 drains the (bounded) unread request body after sending
                 the response — see ``drain_request_body`` — so the
                 client reads the status code instead of a connection
-                reset.
+                reset.  A message is acknowledged only once it is in
+                the account's inbox file, else 503: WeChat sends it again.
+                A body the sender did not send whole is refused with 400.
                 """
-                length = _parse_content_length(self.headers.get("Content-Length"))
-                if backend._callback_token:
+                length = announced_length(self)
+                with backend._account_lock:  # the token and the sign-in it is of, as one
+                    token, sign_in = backend._callback_token, backend._sign_in
+                if token:
                     params = parse_qs(urlparse(self.path).query)
                     signature = params.get("signature", [""])[0]
                     timestamp = params.get("timestamp", [""])[0]
                     nonce = params.get("nonce", [""])[0]
-                    expected = _verification_signature(backend._callback_token, timestamp, nonce)
+                    expected = _verification_signature(token, timestamp, nonce)
                     if not hmac.compare_digest(expected, signature):
                         self.send_response(401)
                         self.end_headers()
@@ -233,8 +298,11 @@ class WeixinChannelBackend(ToolMethodBackend):
                     self.end_headers()
                     drain_request_body(self, length)
                     return
-                raw = self.rfile.read(length)
-                backend._queue_xml_message(raw)
+                raw = read_body(self, length)
+                if raw is None or not _keep_xml_message(raw, sign_in):
+                    self.send_response(400 if raw is None else 503)
+                    self.end_headers()
+                    return
                 body = b"success"
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(body)))
@@ -259,61 +327,40 @@ class WeixinChannelBackend(ToolMethodBackend):
             return False
         return True
 
-    def _queue_xml_message(self, raw: bytes) -> None:
-        """Parse a plaintext WeChat XML payload and queue the message.
+    def _session(self) -> tuple[str, str]:
+        """Return the API base and an access token of one account, refreshing a stale token.
 
-        DTD-bearing payloads are dropped without parsing (entity-expansion
-        defusing); malformed XML is silently ignored.
-        """
-        if b"<!DOCTYPE" in raw or b"<!ENTITY" in raw:
-            logger.warning("Dropped Weixin callback payload containing a DTD")
-            return
-        try:
-            root = ET.fromstring(raw.decode("utf-8"))
-        except (ET.ParseError, UnicodeDecodeError):
-            logger.warning("Dropped malformed Weixin callback XML")
-            return
-        if root.tag != "xml":
-            return
-        fields = {child.tag: (child.text or "") for child in root}
-        from_user = fields.get("FromUserName", "")
-        self._message_queue.put(
-            {
-                "ts": fields.get("CreateTime", ""),
-                "user": from_user,
-                "text": fields.get("Content", ""),
-                "channel_id": from_user,
-                "msg_type": fields.get("MsgType", ""),
-                "msg_id": fields.get("MsgId", ""),
-            }
-        )
-
-    def _get_access_token(self) -> str:
-        """Return a cached Official Account access token, refreshing if stale.
+        Both come from one look at the account, so a request is never
+        sent to one account's API with another's token.  A token
+        fetched for an account that was replaced or cleared meanwhile is
+        handed to the request that asked for it but not cached: the
+        clear does not wait for the fetch, and the next account fetches
+        its own.
 
         Raises:
             RuntimeError: If the token endpoint returns an error.
         """
         with self._token_lock:
             now = time.time()
-            if self._access_token and now < self._token_expiry:
-                return self._access_token
+            with self._account_lock:
+                account = (self._appid, self._appsecret, self._api_base)
+                if self._access_token and now < self._token_expiry:
+                    return self._api_base, self._access_token
+            appid, appsecret, api_base = account
             resp = requests.get(
-                f"{self._api_base}/cgi-bin/token",
-                params={
-                    "grant_type": "client_credential",
-                    "appid": self._appid,
-                    "secret": self._appsecret,
-                },
+                f"{api_base}/cgi-bin/token",
+                params={"grant_type": "client_credential", "appid": appid, "secret": appsecret},
                 timeout=30,
             )
             data = resp.json()
-            token = data.get("access_token", "")
+            token = str(data.get("access_token", "") or "")
             if not token:
                 raise RuntimeError(f"Weixin access token fetch failed: {data}")
-            self._access_token = str(token)
-            self._token_expiry = now + float(data.get("expires_in", 7200)) - 60.0
-            return self._access_token
+            with self._account_lock:
+                if account == (self._appid, self._appsecret, self._api_base):
+                    self._access_token = token
+                    self._token_expiry = now + float(data.get("expires_in", 7200)) - 60.0
+            return api_base, token
 
     def _send_custom_text(self, openid: str, text: str) -> dict[str, Any]:
         """Send a customer-service text message, raising on API errors.
@@ -322,9 +369,9 @@ class WeixinChannelBackend(ToolMethodBackend):
             RuntimeError: If the HTTP status is not 200 or the API
                 reports a non-zero ``errcode``.
         """
-        token = self._get_access_token()
+        api_base, token = self._session()
         resp = requests.post(
-            f"{self._api_base}/cgi-bin/message/custom/send",
+            f"{api_base}/cgi-bin/message/custom/send",
             params={"access_token": token},
             json={"touser": openid, "msgtype": "text", "text": {"content": text}},
             timeout=30,
@@ -335,20 +382,6 @@ class WeixinChannelBackend(ToolMethodBackend):
         if data.get("errcode", 0) != 0:
             raise RuntimeError(f"Weixin send failed: {data}")
         return data
-
-    def poll_messages(
-        self, channel_id: str, oldest: str, limit: int = 10
-    ) -> tuple[list[dict[str, Any]], str]:
-        """Drain the callback message queue.
-
-        Drained messages not matching ``channel_id`` are discarded.
-        """
-        messages = drain_queue_messages(
-            self._message_queue,
-            limit=limit,
-            keep=lambda msg: not channel_id or msg.get("channel_id") == channel_id,
-        )
-        return messages, oldest
 
     def send_message(self, channel_id: str, text: str, thread_ts: str = "") -> None:
         """Send a text message to a follower's openid.
@@ -393,9 +426,9 @@ class WeixinChannelBackend(ToolMethodBackend):
             JSON string with ok status and the user profile.
         """
         try:
-            token = self._get_access_token()
+            api_base, token = self._session()
             resp = requests.get(
-                f"{self._api_base}/cgi-bin/user/info",
+                f"{api_base}/cgi-bin/user/info",
                 params={"access_token": token, "openid": openid, "lang": "en"},
                 timeout=30,
             )
@@ -419,9 +452,7 @@ class WeixinAgent(BaseChannelAgent):
     def __init__(self) -> None:
         super().__init__("Weixin Agent")
         self._backend = WeixinChannelBackend()
-        cfg = _config.load()
-        if cfg:
-            self._backend._apply_config(cfg)
+        self._backend._load_config()
 
     def _is_authenticated(self) -> bool:
         """Return True if the backend is authenticated."""
@@ -485,8 +516,9 @@ class WeixinAgent(BaseChannelAgent):
                 "port": port_value,
                 "api_base": (api_base.strip() or _DEFAULT_API_BASE).rstrip("/"),
             }
-            _config.save(cfg)
-            agent._backend._apply_config(cfg)
+            with sign_in_change(_config):
+                replace_sign_in(_config, cfg, "appid")  # another account's inbox goes with it
+                agent._backend._apply_config(cfg, sign_in_id(_config))
             return json.dumps({"ok": True, "message": "Weixin configured."})
 
         def clear_weixin_auth() -> str:
@@ -495,12 +527,10 @@ class WeixinAgent(BaseChannelAgent):
             Returns:
                 Status message.
             """
-            _config.clear()
-            agent._backend._appid = ""
-            agent._backend._appsecret = ""
-            agent._backend._callback_token = ""
-            agent._backend._access_token = ""
-            agent._backend._token_expiry = 0.0
+            with sign_in_change(_config):
+                _config.clear()
+                drop_account_inbox(_config)
+                agent._backend._apply_config({"appid": "", "appsecret": ""}, sign_in_id(_config))
             return "Weixin configuration cleared."
 
         return [check_weixin_auth, authenticate_weixin, clear_weixin_auth]
@@ -509,11 +539,9 @@ class WeixinAgent(BaseChannelAgent):
 def _make_backend() -> WeixinChannelBackend:
     """Create a configured backend for channel poll mode."""
     backend = WeixinChannelBackend()
-    cfg = _config.load()
-    if not cfg:
+    if not backend._load_config():
         print("Not configured. Run: kiss-weixin -t 'authenticate'")
         sys.exit(1)
-    backend._apply_config(cfg)
     return backend
 
 

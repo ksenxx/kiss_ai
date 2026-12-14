@@ -38,7 +38,7 @@ from typing import Any
 
 import pytest
 
-from kiss.agents.sorcar import web_stealth
+from kiss.agents.sorcar import web_stealth, web_use_tool
 from kiss.agents.sorcar.web_use_tool import (
     _CDP_CALL_TIMEOUT_SECS,
     _DRIVER_START_SECS,
@@ -526,8 +526,7 @@ class _FrozenDriver:
     lands as that coroutine starts (a :class:`Pause` hook acting at its
     entry, once: the hook is told of its resumptions too), so the read
     it belongs to is the one that must time out, after the reads before
-    it answered; *when* picks the entry by its arguments (the first
-    without it); without *at* the driver is frozen before the block.  A
+    it answered; without *at* the driver is frozen before the block.  A
     safety timer resumes the driver *resume_after* seconds into the
     freeze for an unbounded call.  The tool kills a driver that does not even
     acknowledge the cancel, so the resume on exit tolerates a pid that
@@ -541,11 +540,9 @@ class _FrozenDriver:
         at: Any = None,
         resume_after: float = 100.0,
         also: tuple[Pause, ...] = (),
-        when: Callable[[dict[str, Any]], bool] | None = None,
     ) -> None:
         self._pid = _driver_pid(tool)
         self._frozen = False
-        self._when = when
         self._pause = (
             None if at is None else Pauses(Pause(at.__code__, self._freeze_at_entry), *also)
         )
@@ -557,7 +554,7 @@ class _FrozenDriver:
         self._resume.start()
 
     def _freeze_at_entry(self, entry: dict[str, Any]) -> bool:
-        if not self._frozen and (self._when is None or self._when(entry)):
+        if not self._frozen:
             self._frozen = True
             self._freeze()
         return False
@@ -695,13 +692,8 @@ def _restore_storage(tool: WebUseTool, base: str) -> str:
     return "restored" if tool._carried_storage[0] else "Error restoring: nothing was written"
 
 
-def _is_final_click(entry: dict[str, Any]) -> bool:
-    """Whether a ``Locator.click`` is the click itself, not the trial before it."""
-    return not entry["trial"]
-
-
 def _stalled_call(tool: WebUseTool, base: str, stalled: str, shot: str) -> tuple[Any, ...]:
-    """The ``_FrozenDriver`` arguments *at* and *when*, the error prefix and the call of a case."""
+    """The ``_FrozenDriver`` argument *at*, the error prefix and the call of a case."""
     page = tool._page
     page_impl, locator_impl = type(page._impl_obj), type(page.locator("body")._impl_obj)
     connect = type(tool._playwright.chromium._impl_obj).connect_over_cdp
@@ -710,15 +702,15 @@ def _stalled_call(tool: WebUseTool, base: str, stalled: str, shot: str) -> tuple
     click, attach = "Error clicking element 1: ", "Error attaching to Chrome at "
     cases: dict[str, tuple[Any, ...]] = {
         # frozen at the key press itself, after the preflight read
-        "press_key": (type(page.keyboard._impl_obj).press, None, key, press),
-        "go_to_url": (None, None, "Error navigating to ", call(tool.go_to_url, f"{base}/ok")),
-        "screenshot": (None, None, "Error taking screenshot: ", call(tool.screenshot, shot)),
-        # after the glide and the trial: the click, and the hover, themselves
-        "click": (locator_impl.click, _is_final_click, click, call(tool.click, 1)),
-        "hover": (locator_impl.hover, None, click, call(tool.click, 1, "hover")),
-        "pause": (page_impl.wait_for_timeout, None, key, press),  # the one after the key press
-        "attach": (connect, None, attach, call(tool.attach_to_chrome, "http://127.0.0.1:9")),
-        "restore": (page_impl.goto, None, "Error restoring: ", call(_restore_storage, tool, base)),
+        "press_key": (type(page.keyboard._impl_obj).press, key, press),
+        "go_to_url": (None, "Error navigating to ", call(tool.go_to_url, f"{base}/ok")),
+        "screenshot": (None, "Error taking screenshot: ", call(tool.screenshot, shot)),
+        # after the glide: the click (after its hover onto the point), and the hover, themselves
+        "click": (locator_impl.click, click, call(tool.click, 1)),
+        "hover": (locator_impl.hover, click, call(tool.click, 1, "hover")),
+        "pause": (page_impl.wait_for_timeout, key, press),  # the one after the key press
+        "attach": (connect, attach, call(tool.attach_to_chrome, "http://127.0.0.1:9")),
+        "restore": (page_impl.goto, "Error restoring: ", call(_restore_storage, tool, base)),
     }
     return cases[stalled]
 
@@ -748,9 +740,9 @@ def test_input_and_navigation_end_when_the_driver_stalls(tmp_path, stalled):
     try:
         assert tool.go_to_url(f"{base}/ok").startswith("Page: fine page\n")
         driver = _driver_pid(tool)
-        at, when, prefix, call = _stalled_call(tool, base, stalled, str(tmp_path / "shot.png"))
+        at, prefix, call = _stalled_call(tool, base, stalled, str(tmp_path / "shot.png"))
         t0 = time.monotonic()
-        with _FrozenDriver(tool, at=at, resume_after=60.0, when=when):
+        with _FrozenDriver(tool, at=at, resume_after=60.0):
             result = call()
         secs = time.monotonic() - t0
         assert result.startswith(prefix) and secs < 50, f"{secs:.0f}s: {result[:200]!r}"
@@ -798,6 +790,51 @@ def test_a_driver_that_stalls_while_starting_fails_the_start(tmp_path):
             result = tool.go_to_url(f"{base}/ok")
         secs = time.monotonic() - t0
         assert frozen and secs < 50, f"{secs:.0f}s: {result[:200]!r}"
+        assert result.startswith("Error navigating to "), result[:200]
+        assert tool.go_to_url(f"{base}/ok").startswith("Page: fine page\n")
+    finally:
+        resume.cancel()
+        _resume(frozen)
+        tool.close()
+        srv.shutdown()
+        srv.server_close()
+
+
+def _freeze_driver_as_it_is_spawned(frozen: list[int], hold: float, entry: dict[str, Any]) -> bool:
+    """A :class:`Pause` hook on asyncio's process object, made as a spawn returns.
+
+    SIGSTOP the first driver spawned, and keep it from the start that
+    spawned it for *hold* seconds more.
+    """
+    if not frozen:
+        frozen.append(entry["transport"].get_pid())
+        os.kill(frozen[0], signal.SIGSTOP)
+        time.sleep(hold)
+    return False
+
+
+@posix_only("the driver is frozen with SIGSTOP")
+def test_a_driver_kept_after_the_starts_deadline_is_killed_all_the_same(tmp_path, monkeypatch):
+    """A start that has its driver only after the deadline still ends when that driver is silent.
+
+    The start keeps the process it spawned once the spawn has returned.
+    The watchdog found none at the deadline and was spent: the driver,
+    kept a moment later and never answering, was waited for for good.
+    """
+    monkeypatch.setattr(web_use_tool, "_DRIVER_START_SECS", 2.0)
+    srv, base = _serve()
+    tool = WebUseTool(user_data_dir=str(tmp_path / "prof"), headless=True)
+    frozen: list[int] = []
+    freeze = functools.partial(_freeze_driver_as_it_is_spawned, frozen, 3.0)
+    resume = threading.Timer(20.0, _resume, args=(frozen,))
+    resume.daemon = True
+    try:
+        resume.start()
+        t0 = time.monotonic()
+        with Pause(asyncio.subprocess.Process.__init__.__code__, freeze):
+            result = tool.go_to_url(f"{base}/ok")
+        secs = time.monotonic() - t0
+        assert frozen and secs < 12, f"{secs:.0f}s: {result[:200]!r}"
         assert result.startswith("Error navigating to "), result[:200]
         assert tool.go_to_url(f"{base}/ok").startswith("Page: fine page\n")
     finally:
@@ -1213,6 +1250,23 @@ def _stop_registering_a_pidfd(thread: int, entry: dict[str, Any]) -> bool:
     return False
 
 
+def _open_descriptors() -> set[tuple[int, int, int]]:
+    """The descriptors the process holds, each as its number and the file it is open on.
+
+    Garbage from earlier tests is collected first, so what it closes is closed before.
+    The descriptor ``os.listdir`` opens on ``/dev/fd`` is closed again when listed.
+    """
+    gc.collect()
+    descriptors = set()
+    for name in os.listdir("/dev/fd"):
+        try:
+            status = os.fstat(int(name))
+        except OSError:
+            continue
+        descriptors.add((int(name), status.st_dev, status.st_ino))
+    return descriptors
+
+
 def _stop_a_start(tool: WebUseTool, hook: Callable[[], Any], stop: type[BaseException]) -> None:
     """Start *tool*'s driver under a new *hook*, which interrupts that start once, with *stop*."""
     began = time.monotonic()
@@ -1289,11 +1343,12 @@ def test_a_stopped_start_gives_back_what_it_opened(stop, stopped_as, caplog):
     handler = signal.signal(signal.SIGINT, signal.default_int_handler)
     try:
         _stop_a_start(tool, hook, stop)  # what the process opens once is open after this one
-        opened = len(os.listdir("/dev/fd"))
+        opened = _open_descriptors()
         for _ in range(3):
             _stop_a_start(tool, hook, stop)
-        assert len(os.listdir("/dev/fd")) == opened, "the stopped starts left descriptors open"
-        gc.collect()  # a pending task is reported when it is collected
+        # Compared as sets: what another test's thread closes meanwhile is no leak (F3 of 12-14).
+        # The collection also reports a pending task, which is reported when it is collected.
+        assert _open_descriptors() - opened == set(), "the stopped starts left descriptors open"
         assert [record.getMessage() for record in caplog.records if record.name == "asyncio"] == []
         tool._start_playwright()
         assert pid_alive(_driver_pid(tool))

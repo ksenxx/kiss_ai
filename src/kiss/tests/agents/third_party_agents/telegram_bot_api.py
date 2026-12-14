@@ -9,6 +9,9 @@ plus ``token``, ``api_method``, the raw ``body`` and lower-cased ``headers``)
 and answers ``getMe`` / ``sendMessage`` / ``sendPhoto`` like
 api.telegram.org; every other method gets ``{"ok": <status == 200>,
 "result": updates}`` with the configurable ``response_status``.  With
+``confirms`` set, ``getUpdates`` first drops the updates below the
+request's ``offset`` for good and serves at most ``limit`` of the rest, as
+Telegram does.  With
 ``expected_token`` set, any other token is answered 401.  ``badJson``,
 ``errorObject`` and ``listBody`` are malformed-reply probes for the
 transport tests.  Test modules wrap :func:`serve_bot_api`
@@ -33,11 +36,15 @@ TOKEN = "123456:TEST-telegram-token"
 
 
 class BotApiServer(JsonWebhookServer):
-    """Recording Bot API server; knobs: ``response_status``, ``updates``, ``expected_token``."""
+    """Recording Bot API server.
+
+    Knobs: ``response_status``, ``updates``, ``confirms``, ``expected_token``.
+    """
 
     def __init__(self, address: tuple[str, int], handler: type) -> None:
         super().__init__(address, handler)
         self.updates: list[dict[str, Any]] = []
+        self.confirms = False
         self.expected_token = ""
 
 
@@ -71,6 +78,12 @@ class _BotApiHandler(JsonWebhookHandler):
             self._json(500, {"error": {"message": "boom"}})
         elif method == "listBody":
             self._reply(200, "[]")
+        elif method == "getUpdates" and server.confirms:
+            # A body that is no JSON object asks with the API's defaults.
+            asked = entry["json"] if isinstance(entry["json"], dict) else {}
+            pending = [u for u in server.updates if u["update_id"] >= asked.get("offset", 0)]
+            server.updates = pending
+            self._json(200, {"ok": True, "result": pending[: asked.get("limit", 100)]})
         else:
             ok = server.response_status == 200
             self._json(server.response_status, {"ok": ok, "result": server.updates})

@@ -9,9 +9,9 @@ model.
 The synthetic catalog goes through the real script as a subprocess
 (``--scrub-only``: offline, no vendor key), which publishes it through
 ``_write_model_info_json`` as every other run does.  ``main()`` asks
-``_has_openrouter_fallback_changes`` whether a run with nothing else to do
-must still write, but only after it has fetched the vendor listings, which
-needs the network; the helper is therefore called directly here.
+``_has_thinking_normalization_changes`` whether a run with nothing else to
+do must still write, but only after it has fetched the vendor listings,
+which needs the network; the helper is therefore called directly here.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ import pytest
 
 from kiss.core import config as config_module
 from kiss.core.models.model_info import declared_fallback, get_fallback_model
-from kiss.scripts.update_models import _has_openrouter_fallback_changes
+from kiss.scripts.update_models import _has_thinking_normalization_changes
 
 _REPO = Path(__file__).resolve().parents[4]
 _SCRIPT = _REPO / "src" / "kiss" / "scripts" / "update_models.py"
@@ -89,11 +89,8 @@ def _catalog() -> dict[str, dict[str, Any]]:
     }
 
 
-def test_vendor_models_get_their_openrouter_twin(tmp_path: Path) -> None:
-    data = _catalog()
-    assert _has_openrouter_fallback_changes(data)
-    path = tmp_path / "MODEL_INFO.json"
-    path.write_text(json.dumps(data), encoding="utf-8")
+def _scrub(path: Path) -> dict[str, dict[str, Any]]:
+    """Publish the catalog at *path* through the real script; return what it wrote."""
     proc = subprocess.run(
         [sys.executable, str(_SCRIPT), "--scrub-only", "--model-info", str(path)],
         capture_output=True,
@@ -102,7 +99,16 @@ def test_vendor_models_get_their_openrouter_twin(tmp_path: Path) -> None:
         cwd=str(_REPO),
     )
     assert proc.returncode == 0, proc.stderr
-    written = json.loads(path.read_text(encoding="utf-8"))
+    written: dict[str, dict[str, Any]] = json.loads(path.read_text(encoding="utf-8"))
+    return written
+
+
+def test_vendor_models_get_their_openrouter_twin(tmp_path: Path) -> None:
+    data = _catalog()
+    assert _has_thinking_normalization_changes(data)
+    path = tmp_path / "MODEL_INFO.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    written = _scrub(path)
     assert set(written) == set(data)
     generated = {
         name: entry["openrouter_fallback"]
@@ -126,14 +132,14 @@ def test_vendor_models_get_their_openrouter_twin(tmp_path: Path) -> None:
         "claude-lonely-1": "claude-zeta-9-1",
         "openrouter/anthropic/claude-lonely-3": "openrouter/anthropic/gone",
     }
-    assert not _has_openrouter_fallback_changes(written)
+    assert _scrub(path) == written  # the fallbacks published are final
 
 
 def test_bundled_catalog_is_normalized(monkeypatch: pytest.MonkeyPatch) -> None:
     """The shipped catalog carries every OpenRouter fallback, and at run time
     each is used only with the OpenRouter key and is nobody's declared one."""
     data = json.loads(_BUNDLED.read_text(encoding="utf-8"))
-    assert not _has_openrouter_fallback_changes(data)
+    assert not _has_thinking_normalization_changes(data)
     twins = {
         name: entry["openrouter_fallback"]
         for name, entry in data.items()
@@ -150,3 +156,6 @@ def test_bundled_catalog_is_normalized(monkeypatch: pytest.MonkeyPatch) -> None:
         assert get_fallback_model(name) is None, name
     monkeypatch.setattr(config_module.DEFAULT_CONFIG, "OPENROUTER_API_KEY", "sk-or-test")
     assert {name: get_fallback_model(name) for name in twins} == twins
+    # One stale fallback alone makes an otherwise idle run publish.
+    del data["claude-fable-5"]["openrouter_fallback"]
+    assert _has_thinking_normalization_changes(data)

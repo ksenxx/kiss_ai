@@ -17,10 +17,12 @@ endpoints and compares what they received with ``same_model_and_effort``.
 from __future__ import annotations
 
 import contextlib
+import functools
 import itertools
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import FrameType
 from typing import Any
 
 import pytest
@@ -35,14 +37,20 @@ from kiss.core.models.model_families import (
     fallback_of_another_family,
     family_of,
     other_family_model,
+    other_worker_model,
     same_family,
     same_model_and_effort,
 )
 from kiss.core.models.model_info import (
     _NATIVE_PROVIDERS,
     OPENAI_COMPATIBLE_PROVIDERS,
+    _configured_providers,
+    _read_my_models,
+    bedrock_model_id,
+    delete_custom_model,
     model,
     registered_bedrock_model,
+    save_custom_model,
 )
 from kiss.tests.core.models.anthropic_sse_harness import (
     ScriptedAnthropicServer,
@@ -325,3 +333,163 @@ def test_an_unlisted_xhigh_alias_is_another_worker_only_when_its_cli_is_launched
     apart = _launch(base) != _launch(alias)
     assert apart == base.startswith("codex/")
     assert same_model_and_effort(base, alias) == (not apart)
+
+
+def test_an_effort_suffix_bedrock_is_not_sent_names_no_other_worker() -> None:
+    """A level the catalog does not list for a Bedrock id is not another worker (audit C5-7).
+
+    Bedrock is sent the id without the suffix, and with no entry to read a
+    level from, the adapter asks for none: the name runs exactly as the id
+    does, yet it passed for a second worker.  A level the catalog lists is
+    asked for, and stays one.
+    """
+    base = "bedrock/us.openai.gpt-5.4"
+    assert bedrock_model_id(f"{base}-high") == bedrock_model_id(base) == "us.openai.gpt-5.4"
+    assert same_model_and_effort(base, f"{base}-high")
+    astra = "bedrock/us.openai.gpt-6-astra"
+    assert bedrock_model_id(f"{astra}-xhigh") == bedrock_model_id(astra)
+    assert not same_model_and_effort(astra, f"{astra}-xhigh")
+    # A gateway named in the configuration is not Bedrock: it is sent each name as written,
+    # less an alias the catalog lists for that very name, at that entry's level.  The EU id,
+    # which the catalog does not list, used to take both from ``gpt-6-astra`` (C5-RR1).
+    gateway = {"base_url": _GATEWAY, "api_key": "k"}
+    eu = "bedrock/eu.openai.gpt-6-astra"
+    pairs = ((base, "-high"), (eu, "-high"), (eu, "-xhigh"), (astra, "-high"), (astra, "-xhigh"))
+    sent: list[tuple[str, str]] = []
+    for name, suffix in pairs:
+        sent = [
+            (built._api_model_name, built.default_reasoning_effort)  # type: ignore[attr-defined]
+            for built in (model(name, gateway), model(name + suffix, gateway))
+        ]
+        one = same_model_and_effort(name, name + suffix, gateway, gateway)
+        assert one == (sent[0] == sent[1]), (name, suffix, sent)
+    assert sent == [(astra, "high"), (astra, "xhigh")]
+
+
+_GATEWAY = "http://127.0.0.1:9/v1"
+
+
+def test_registered_gateway_names_are_told_apart_letter_for_letter() -> None:
+    """Models with an endpoint of their own are equal only to themselves (audit C5-8).
+
+    A gateway serves each name it is registered under as it is spelled.
+    The names were compared as the routes of a bundled model are, dots as
+    dashes and in lower case, so three models passed for one worker.
+    """
+    names = ("lab.a", "lab-a", "Lab-A")
+    try:
+        for name in names:
+            assert save_custom_model(name, endpoint=_GATEWAY) is None
+        for one, other in itertools.product(names, repeat=2):
+            assert same_model_and_effort(one, other) == (one == other), (one, other)
+    finally:
+        for name in names:
+            delete_custom_model(name)
+    assert same_model_and_effort("lab.a", "lab-a")  # names of no gateway: one unknown model
+
+
+class _Watch:
+    """A profile function that counts the calls of *function* while it is installed.
+
+    Nothing is replaced: the code under test runs as it is.  An *edit* is
+    run once, as the first of those calls returns: a real Settings edit,
+    made at a point where the edit of another thread can land.
+    """
+
+    def __init__(self, function: Any, edit: Callable[[], str | None] | None = None) -> None:
+        self.code = function.__code__
+        self.edit = edit
+        self.edit_errors: list[str | None] = []
+        self.calls = 0
+
+    def __call__(self, frame: FrameType, event: str, arg: object) -> None:
+        if frame.f_code is not self.code:
+            return
+        if event == "call":
+            self.calls += 1
+        elif event == "return" and self.edit is not None:
+            edit, self.edit = self.edit, None
+            self.edit_errors.append(edit())
+
+    def __enter__(self) -> _Watch:
+        sys.setprofile(self)
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        sys.setprofile(None)
+
+
+@pytest.mark.parametrize("registered_first", [True, False])
+def test_a_settings_edit_during_a_comparison_leaves_a_model_equal_to_itself(
+    registered_first: bool,
+) -> None:
+    """One reading of the registry answers for both models of a comparison (audit C5-2).
+
+    ``openai/gpt-6-astra`` is the bundled GPT until a gateway is registered
+    under that name, and that gateway's model from then on.  The edit lands
+    right after the registry is first read.  The comparison used to read
+    it again for every question, so the name was the gateway's model by
+    one answer and the bundled one by the next: a worker that differed
+    from itself, which the fan-out guard then let run twice.
+    """
+    name = "openai/gpt-6-astra"
+    add = functools.partial(save_custom_model, name, endpoint=_GATEWAY)
+    remove = functools.partial(delete_custom_model, name)
+    try:
+        if registered_first:
+            assert add() is None
+        with _Watch(_read_my_models, remove if registered_first else add) as registry:
+            same = same_model_and_effort(name, name)
+        assert registry.edit_errors == [None]  # the edit was made, during the comparison
+        assert same
+    finally:
+        remove()
+
+
+_BEDROCK_GPT = "bedrock/global.openai.gpt-6-astra"  # the strongest GPT, on its cheapest profile
+
+
+def test_bedrock_alone_is_a_second_opinion_of_either_family(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Bedrock serves Claude and GPT: with it alone, each has the other (audit C5-9).
+
+    The Bedrock slot stood for the default model alone, a Claude one, so a
+    Claude caller was told that no other family is configured and its
+    fail-over had nothing to switch to.
+
+    A registry with ``bedrock/`` models of one family still leaves that
+    family's caller without another: not reachable here, as a checkout
+    reads the bundled catalog, which lists both.
+    """
+    _put_on_path(monkeypatch, tmp_path)
+    _configure_only(monkeypatch, _BEDROCK)
+    claude = registered_bedrock_model(cheapest=False)
+    assert claude is not None and family_of(claude) == "anthropic"
+    for caller in (claude, "claude-opus-5-5", "cc/opus"):
+        assert other_family_model(caller) == _BEDROCK_GPT
+        assert fallback_of_another_family(caller) == _BEDROCK_GPT
+    assert other_family_model(_BEDROCK_GPT) == claude
+
+
+def test_one_choice_of_a_worker_reads_the_credentials_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``other_worker_model`` decides on one reading of the credentials (audit C5-10).
+
+    Every candidate was checked against a reading of its own (both CLIs
+    searched for, the AWS credentials resolved), the ones no caller would
+    get included: 21 readings where Bedrock is the only provider.  The
+    next choice reads them anew, so a credential added since counts.
+    """
+    _put_on_path(monkeypatch, tmp_path)
+    _configure_only(monkeypatch, _BEDROCK)
+    caller = registered_bedrock_model(cheapest=False)
+    assert caller is not None
+    with _Watch(_configured_providers) as credentials:
+        pin = other_worker_model(caller)
+    assert (credentials.calls, pin) == (1, _BEDROCK_GPT)
+    _configure_only(monkeypatch, _BEDROCK, "OPENAI_API_KEY")
+    with _Watch(_configured_providers) as credentials:
+        pin = other_worker_model(caller)
+    assert (credentials.calls, pin) == (1, "gpt-6-astra")

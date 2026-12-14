@@ -357,10 +357,34 @@ def test_two_chats_keep_their_folders_and_the_one_without_a_pick_follows_a_new_d
         _save_settings(harness, work_dir=repo)
 
 
+# The folder dialog the "Default working directory" button of Settings
+# opened: its box, the box of the button's row and of the settings
+# panel, whether it follows that row in the form, and what would make
+# it a dialog over the page.
+_SETTINGS_PICKER_JS = """() => {
+  const box = el => {
+    const r = el.getBoundingClientRect();
+    return {top: r.top, bottom: r.bottom, left: r.left, right: r.right};
+  };
+  const picker = document.getElementById('folder-picker');
+  const row = document.getElementById('cfg-default-work-dir').closest('.config-defaults-row');
+  return {
+    picker: box(picker), row: box(row), panel: box(document.getElementById('settings-panel')),
+    followsRow: picker.previousElementSibling === row,
+    position: getComputedStyle(picker).position,
+    modal: document.querySelectorAll('[aria-modal]').length,
+  };
+}"""
+
+
 def test_settings_default_folder_refuses_a_root_saves_nothing_cancelled_and_says_a_refusal(
     browser, harness, settings_undone,
 ):
-    """The "Default working directory" of Settings: a root, a cancelled dialog, a folder gone."""
+    """The "Default working directory" of Settings: a root, a cancelled dialog, a folder gone.
+
+    The dialog opens in the flow of the settings, under the row of its
+    button, and an Escape in it cancels it alone.
+    """
     context, page, frames = _open_in_a_new_chat(browser, harness)
     repo = str(harness.work_dir)
     doomed = os.path.join(harness.tmpdir, "doomed")
@@ -386,11 +410,22 @@ def test_settings_default_folder_refuses_a_root_saves_nothing_cancelled_and_says
             ".textContent === text",
             arg=_ROOT_REFUSED,
         )
-        # Cancelled, the dialog leaves the button as it was and the sheet
-        # has nothing to save.  The sheet opened again asks the daemon for its
-        # settings: its answer is behind whatever the page sent before.
-        page.click("#folder-picker .folder-picker-cancel")
+        # It lies in the settings, right under the row of its button,
+        # and nothing in the page is modal.
+        placed = page.evaluate(_SETTINGS_PICKER_JS)
+        assert (placed["followsRow"], placed["position"], placed["modal"]) == (True, "static", 0)
+        assert placed["row"]["bottom"] <= placed["picker"]["top"] + 1
+        assert placed["panel"]["left"] <= placed["picker"]["left"]
+        assert placed["picker"]["right"] <= placed["panel"]["right"]
+        # Cancelled with an Escape in it, the dialog closes alone: the
+        # sheet stays open, the button has the keyboard back and is as it
+        # was, and the sheet has nothing to save.  The sheet opened again
+        # asks the daemon for its settings: its answer is behind whatever
+        # the page sent before.
+        page.press("#folder-picker .folder-picker-input", "Escape")
         page.wait_for_selector("#folder-picker", state="hidden", timeout=15000)
+        assert page.locator("#settings-panel.open").count() == 1
+        assert page.evaluate("document.activeElement.id") == "cfg-default-work-dir"
         assert _shown(page, "#cfg-default-work-dir") == repo
         _close_settings(page)
         _open_settings(page)

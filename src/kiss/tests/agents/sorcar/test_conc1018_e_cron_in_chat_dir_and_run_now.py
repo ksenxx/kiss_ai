@@ -33,12 +33,13 @@ import yaml
 from kiss.agents.sorcar import cron_agent
 from kiss.agents.sorcar.cron_agent import cron_job, load_jobs
 from kiss.tests.conftest import is_root, posix_only
+from kiss.tests.persistence_helpers import use_home
 
 
 @pytest.fixture(autouse=True)
 def _isolated_kiss_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Isolate the job store and point the daemon endpoint at a missing file."""
-    monkeypatch.setenv("KISS_HOME", str(tmp_path))
+    use_home(monkeypatch, tmp_path)
     monkeypatch.setenv("KISS_SORCAR_LOCAL", str(tmp_path / "no-daemon.json"))
     return tmp_path
 

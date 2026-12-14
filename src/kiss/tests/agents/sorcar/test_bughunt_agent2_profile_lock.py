@@ -34,6 +34,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from contextlib import ExitStack
 
 import pytest
 
@@ -111,7 +112,7 @@ def test_resolve_user_data_dir_skips_unsignalable_locked_profile(tmp_path) -> No
     profile = tmp_path / "profile_busy"
     _make_lock(profile, 1)
     tool = WebUseTool(user_data_dir=str(profile))
-    resolved = tool._resolve_user_data_dir()
+    resolved = tool._resolve_user_data_dir(ExitStack())
     assert resolved == f"{profile}_1", (
         "locked profile was handed out for reuse instead of a numbered variant"
     )

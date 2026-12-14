@@ -56,21 +56,27 @@ from __future__ import annotations
 
 import json
 import os
+import threading
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 import requests
 
+from kiss.agents.sorcar.channel_workspace import use_workspace
 from kiss.agents.third_party_agents import govee
-from kiss.agents.third_party_agents._channel_agent_utils import channel_override_config
+from kiss.agents.third_party_agents._channel_agent_utils import (
+    channel_override_config,
+    write_private_file,
+)
 from kiss.agents.third_party_agents.discord.discord_sea import (
     DiscordAgent,
     DiscordChannelBackend,
     _make_backend,
 )
 from kiss.agents.third_party_agents.discord.discord_sea import _config as discord_config
-from kiss.agents.third_party_agents.discord.discord_sea import _scrub_config_token as discord_scrub
 from kiss.agents.third_party_agents.firecrawl.firecrawl_sea import (
     FirecrawlAgent,
     FirecrawlChannelBackend,
@@ -83,9 +89,6 @@ from kiss.agents.third_party_agents.homeassistant.homeassistant_sea import (
 )
 from kiss.agents.third_party_agents.homeassistant.homeassistant_sea import (
     _config as ha_config,
-)
-from kiss.agents.third_party_agents.homeassistant.homeassistant_sea import (
-    _scrub_config_token as ha_scrub,
 )
 from kiss.agents.third_party_agents.muse_auth import __main__ as muse_cli
 from kiss.agents.third_party_agents.muse_auth._common import (
@@ -102,6 +105,7 @@ from kiss.agents.third_party_agents.muse_auth.client import (
     MuseAuthError,
     MuseBoundarySession,
     clear_credentials,
+    enrolled_services,
     grant,
     mint_surrogate,
     store_credentials,
@@ -116,11 +120,13 @@ from kiss.server.web_server import _get_local_ips
 from kiss.tests.agents.third_party_agents.muse_test_utils import (
     MuseApiHandler,
     auth_tools,
+    held_at_config_lock,
     loopback_policy,
     teardown_muse_env,
     tools_by_name,
 )
 from kiss.tests.agents.third_party_agents.recording_http import (
+    RecordingHandler,
     RecordingServer,
     serve_recording,
     serving,
@@ -531,6 +537,131 @@ def test_homeassistant_authenticate_and_clear_tools(
     assert "No Home Assistant config found." in backend._connection_info
 
 
+def test_homeassistant_clear_that_cannot_ask_the_vault_keeps_the_sign_in(
+    muse_env: Path, api_server: _DeviceApiServer
+) -> None:
+    """A clear that fails before the vault is asked leaves settings and credential as they were.
+
+    With a file where the daemon's folder belongs no daemon can be
+    started, so the request to clear the credential is never sent.
+    """
+    base_url = api_server.base_url
+    tools = auth_tools(HomeAssistantAgent())
+    assert json.loads(tools["authenticate_homeassistant"](base_url, "ha-kept"))["ok"] is True
+    teardown_muse_env()  # the daemon is down: the clear has to start one
+    folder = muse_auth_dir()
+    held = folder.rename(folder.with_name("muse_auth.held"))
+    folder.write_text("")
+    try:
+        with pytest.raises(OSError):
+            tools["clear_homeassistant_auth"]()
+    finally:
+        folder.unlink()
+        held.rename(folder)
+    assert json.loads(ha_config.path.read_text()) == {"base_url": base_url}
+    assert json.loads(HomeAssistantAgent()._backend.ha_get_states())["ok"] is True
+    assert api_server.header("Authorization") == "Bearer ha-kept"
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0, reason="directory modes bind neither root nor Windows"
+)
+def test_homeassistant_clear_that_cannot_remove_the_settings_keeps_the_sign_in(
+    muse_env: Path, api_server: _DeviceApiServer
+) -> None:
+    """A clear whose settings file cannot be removed leaves the vault's credential too."""
+    base_url = api_server.base_url
+    tools = auth_tools(HomeAssistantAgent())
+    assert json.loads(tools["authenticate_homeassistant"](base_url, "ha-kept"))["ok"] is True
+    folder = ha_config.path.parent
+    mode = folder.stat().st_mode
+    folder.chmod(0o500)  # the lock file is there and opens; nothing can be removed
+    try:
+        with pytest.raises(PermissionError):
+            tools["clear_homeassistant_auth"]()
+    finally:
+        folder.chmod(mode)
+    assert json.loads(ha_config.path.read_text()) == {"base_url": base_url}
+    assert vault_has_credentials("homeassistant")
+    assert json.loads(HomeAssistantAgent()._backend.ha_get_states())["ok"] is True
+    assert api_server.header("Authorization") == "Bearer ha-kept"
+
+
+def test_homeassistant_migration_waits_for_an_enrollment(
+    muse_env: Path, api_server: _DeviceApiServer
+) -> None:
+    """A backend migrating a legacy file and a sign-in elsewhere do not mix their halves.
+
+    The test is the sign-in of another process: holding the config lock,
+    as ``enroll_credential`` does, it writes the new address and stores
+    the new token (in the vault, then as a legacy file of its own).  A
+    backend that connects meanwhile must wait and then migrate what that
+    sign-in left, not the legacy file it could read before, whose
+    address it would otherwise write back over the new one.
+    """
+    base_url = api_server.base_url
+    assert not vault_has_credentials("homeassistant")  # the daemon is up
+    for token, in_file in (("ha-new", False), ("ha-newer", True)):
+        ha_config.save({"base_url": "https://old.example", "token": "ha-old"})
+        backend = HomeAssistantChannelBackend()
+        with held_at_config_lock(ha_config.path, backend.connect) as connecting:
+            stored = {"base_url": base_url, "token": token} if in_file else {"base_url": base_url}
+            write_private_file(ha_config.path, json.dumps(stored))
+            if not in_file:
+                store_credentials(
+                    "homeassistant",
+                    {"kind": "bearer", "token": token},
+                    [],
+                    hosts=(url_origin_entry(base_url),),
+                )
+        assert connecting.result(timeout=30) is True
+        assert json.loads(ha_config.path.read_text()) == {"base_url": base_url}
+        assert json.loads(backend.ha_get_states())["ok"] is True
+        assert api_server.header("Authorization") == f"Bearer {token}"
+
+
+def _after(start: threading.Barrier, errors: list[Exception], call: Any, *args: str) -> None:
+    """Run ``call(*args)`` once every thread of *start* is ready; an error goes to *errors*."""
+    try:
+        start.wait()
+        call(*args)
+    except Exception as error:  # the test's to report: a thread's own error is only printed
+        errors.append(error)
+
+
+def test_homeassistant_sign_ins_and_a_clear_at_once_leave_one_of_them(
+    muse_env: Path, api_server: _DeviceApiServer
+) -> None:
+    """Concurrent sign-ins and a clear end as one of them, whichever came last.
+
+    Each agent enrolls an address and a token of its own.  After every
+    round the stored address and the vault's token are the same agent's
+    (a request goes to that address with that token), or both are gone.
+    """
+    tools = [auth_tools(HomeAssistantAgent()) for _ in range(4)]
+    for _ in range(25):
+        start = threading.Barrier(len(tools), timeout=30)
+        errors: list[Exception] = []
+        clear = tools[0]["clear_homeassistant_auth"]
+        threads = [threading.Thread(target=_after, args=(start, errors, clear), daemon=True)]
+        for number, agent_tools in enumerate(tools[1:]):
+            sign_in = agent_tools["authenticate_homeassistant"]
+            address, token = f"{api_server.base_url}/w{number}", f"ha-w{number}"
+            call = (start, errors, sign_in, address, token)
+            threads.append(threading.Thread(target=_after, args=call, daemon=True))
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+        assert not any(thread.is_alive() for thread in threads) and not errors
+        if not ha_config.path.exists():
+            assert not vault_has_credentials("homeassistant")
+            continue
+        assert json.loads(HomeAssistantAgent()._backend.ha_get_states())["ok"] is True
+        writer = api_server.requests[-1]["path"].removesuffix("/api/states")
+        assert api_server.header("Authorization") == f"Bearer ha-{writer.strip('/')}"
+
+
 def test_ntfy_token_enrollment_and_scrub(muse_env: Path, api_server: _DeviceApiServer) -> None:
     """A configured ntfy token is enrolled with the self-hosted server host."""
     server_url = api_server.base_url
@@ -601,7 +732,11 @@ def test_ntfy_tokenless_stays_legacy_and_rotation(
     assert json.loads(agent._backend.publish_notification("rotated"))["ok"] is True
     assert api_server.header("Authorization") == "Bearer tk-second"
 
-    # Re-configuring tokenless drops the stale vault credential.
+    # Re-configuring tokenless drops the stale vault credential.  It is the one
+    # enrollment step of a token (``enroll_credential``), whose rollback the
+    # daemon's refusal of a malformed token exercises
+    # (test_failed_enrollment_is_transactional); the daemon refuses no clear, and
+    # a reply lost after one landed needs a daemon that dies mid-answer.
     assert json.loads(tools["authenticate_ntfy"]("t1", server_url))["ok"] is True
     assert not vault_has_credentials("ntfy")
     assert not agent._backend._muse
@@ -621,12 +756,30 @@ def test_govee_header_kind_credential_and_action_classes(
     monkeypatch.setattr(govee, "_MUSE_SESSION", None)
     monkeypatch.setenv("GOVEE_API_KEY", _REAL_GOVEE_KEY)
 
+    # Govee is the one API key of this machine: for another account nothing is
+    # enrolled and nothing is asked, in a call and from the command line.
+    refusal = f"error: {govee.ONE_ACCOUNT}"
+    with use_workspace("work"), pytest.raises(SystemExit) as refused:
+        govee.list_devices()
+    assert str(refused.value) == refusal
+    for flag in ("--workspace", "--list-workspaces", "--delete-workspace"):
+        # Wherever the flag stands: before the command, after it, with its value attached.
+        for words in ([flag, "work"], ["list", flag, "work"], ["list", f"{flag}=work"]):
+            with pytest.raises(SystemExit) as refused:
+                govee.main(["govee.py", *words])
+            assert str(refused.value) == refusal
+    assert enrolled_services() == [] and api_server.requests == []
+
     # Device listing (GET) is a read; the excluded-name filter applies.
     devices = govee.list_devices()
     assert [d["deviceName"] for d in devices] == ["Desk lamp"]
     assert vault_has_credentials("govee")
     assert api_server.header("Govee-API-Key") == _REAL_GOVEE_KEY
     assert api_server.header("Authorization") == ""
+    # Any other word on the command line is still a command.
+    listed = len(api_server.requests)
+    govee.main(["govee.py", "list"])
+    assert len(api_server.requests) == listed + 1
 
     # The state query is a POST but classifies as a read.
     state = govee.state(devices[0])
@@ -644,6 +797,9 @@ def test_govee_header_kind_credential_and_action_classes(
     result = govee.control(devices[0], "devices.capabilities.on_off", "powerSwitch", 1)
     assert result["code"] == 200
     assert api_server.header("Govee-API-Key") == _REAL_GOVEE_KEY
+    # The session this process holds by now is the default account's, and stays that.
+    with use_workspace("work"), pytest.raises(SystemExit, match="one account"):
+        govee.state(devices[0])
 
     # The real key was dropped from this process's environment at
     # enrollment, and the vault alone keeps the CLI working.
@@ -690,11 +846,14 @@ def test_cli_import_devices(
     assert api_server.header("Authorization") == f"Bot {_REAL_DISCORD_TOKEN}"
 
     # Home Assistant: the http:// base URL host imports as insecure.
+    # The settings that survive the scrub keep their values and types,
+    # the false, zero and empty ones included.
     ip = lan_api_server.lan_ip
     base_url = f"http://{ip}:{lan_api_server.server_address[1]}"
-    ha_config.save({"base_url": base_url, "token": _REAL_HA_TOKEN})
+    kept: dict[str, Any] = {"base_url": base_url, "verify_tls": False, "retries": 0, "areas": []}
+    ha_config.save({**kept, "token": _REAL_HA_TOKEN})
     assert muse_cli.main(["import", "homeassistant"]) == 0
-    assert json.loads(ha_config.path.read_text()) == {"base_url": base_url}
+    assert json.loads(ha_config.path.read_text()) == kept
     ha_backend = HomeAssistantChannelBackend()
     assert ha_backend.connect()
     assert json.loads(ha_backend.ha_get_states())["ok"] is True
@@ -758,26 +917,21 @@ def test_scrub_helpers_tolerate_malformed_configs(isolated_kiss_home: Path) -> N
     """The metadata readers and scrubbers never crash on odd files."""
 
     # Absent files: every helper is a no-op.
-    discord_scrub()
-    ha_scrub()
+    ha_config.scrub_secrets(("token",))
     ntfy_scrub()
     assert _read_base_url() == ""
 
     # Non-dict JSON: tolerated everywhere.
-    for config in (discord_config, ha_config, ntfy_config):
+    for config in (ha_config, ntfy_config):
         config.path.parent.mkdir(parents=True, exist_ok=True)
         config.path.write_text("[1, 2]")
-    discord_scrub()
-    ha_scrub()
+    ha_config.scrub_secrets(("token",))
     ntfy_scrub()
     assert _read_base_url() == ""
 
     # Files without the secret key are left alone.
-    discord_config.path.write_text(json.dumps({"application_id": "app1"}))
-    discord_scrub()
-    assert json.loads(discord_config.path.read_text()) == {"application_id": "app1"}
     ha_config.path.write_text(json.dumps({"base_url": "https://ha.example"}))
-    ha_scrub()
+    ha_config.scrub_secrets(("token",))
     assert _read_base_url() == "https://ha.example"
     ntfy_config.path.write_text(json.dumps({"topic": "t1"}))
     ntfy_scrub()
@@ -785,18 +939,16 @@ def test_scrub_helpers_tolerate_malformed_configs(isolated_kiss_home: Path) -> N
 
     # A token-only Home Assistant config is deleted outright.
     ha_config.path.write_text(json.dumps({"token": "x"}))
-    ha_scrub()
+    ha_config.scrub_secrets(("token",))
     assert not ha_config.path.exists()
 
-    # The CLI's import-time scrubber tolerates the same odd files.
-    muse_cli._scrub_imported_config("homeassistant")  # file absent
-    ha_config.path.write_text("[1, 2]")
-    muse_cli._scrub_imported_config("homeassistant")  # not a dict
+    # The CLI's import finds nothing to migrate in a config without the
+    # token, or without a config, and leaves the file as it was.
     ha_config.path.write_text(json.dumps({"base_url": "https://ha.example"}))
-    muse_cli._scrub_imported_config("homeassistant")  # no token key
+    assert muse_cli.main(["import", "homeassistant"]) == 1
     assert json.loads(ha_config.path.read_text()) == {"base_url": "https://ha.example"}
-    ha_config.path.write_text(json.dumps({"token": "x"}))
-    muse_cli._scrub_imported_config("homeassistant")  # token-only file
+    ha_config.path.unlink()
+    assert muse_cli.main(["import", "homeassistant"]) == 1
     assert not ha_config.path.exists()
 
     # load_metadata tolerates missing, malformed, and non-dict files.
@@ -812,6 +964,7 @@ def test_scrub_helpers_tolerate_malformed_configs(isolated_kiss_home: Path) -> N
     # config through the same tolerant reader.
 
     overrides = {"application_id": "app9", "channel_model_name": "model-x"}
+    discord_config.path.parent.mkdir(parents=True, exist_ok=True)
     discord_config.path.write_text(json.dumps(overrides))
     assert discord_config.load() is None
     assert channel_override_config(DiscordAgent) == overrides
@@ -928,6 +1081,299 @@ def test_vault_direct_reads(muse_env: Path) -> None:
     assert vault.enrolled_insecure_hosts("not-enrolled") == ()
 
 
+def test_pre_generation_entry_reads_unlike_a_cleared_one(muse_env: Path) -> None:
+    """A clear of an entry stored before generations existed changes its reading.
+
+    The enrollment transaction puts a connector's config back when the
+    vault generation reads the same after a failed clear; an entry
+    without a nonce used to read ``""`` like no entry, so a clear that
+    committed with its reply lost restored the config.
+    """
+    store_credentials("govee", {"kind": "header", "header": "Govee-API-Key", "token": "gk"}, [])
+    vault = CredentialVault()
+    entry = vault._entry_path("govee")
+    payload = json.loads(entry.read_text())
+    del payload["generation"]
+    entry.write_text(json.dumps(payload))
+    legacy = vault.generation("govee")
+    assert legacy == vault.generation("govee") != ""
+    # A request pinned to the legacy entry still resolves its credential.
+    assert vault.resolve_credential("govee", legacy) == ("header", "Govee-API-Key", "gk")
+    # A clear pinned to another generation leaves the entry alone.
+    vault.clear("govee", "another-generation")
+    assert vault.generation("govee") == legacy
+    vault.clear("govee", legacy)
+    assert vault.generation("govee") == "" != legacy
+
+
+class _TokenEndpoint(RecordingServer):
+    """A token endpoint whose answers wait until the test opens the gate."""
+
+    def __init__(self, address: tuple[str, int], handler: type) -> None:
+        super().__init__(address, handler)
+        self.arrived = threading.Event()
+        self.gate = threading.Event()
+        # (status, body) of every answer; None: a numbered access token.
+        self.answer: tuple[int, Any] | None = None
+
+
+class _TokenEndpointHandler(RecordingHandler):
+    """Answer a grant with a numbered access token, or with the endpoint's set answer."""
+
+    def do_POST(self) -> None:  # noqa: N802
+        endpoint: Any = self.server
+        self.record_request(self._read_raw())
+        count = len(endpoint.requests)
+        endpoint.arrived.set()
+        endpoint.gate.wait(10.0)
+        if endpoint.answer is None:
+            self._json(200, {"access_token": f"access-{count}", "expires_in": 3600})
+        elif isinstance(endpoint.answer[1], str):
+            status, text = endpoint.answer
+            self._reply(status, text, "text/plain")
+        else:
+            self._json(*endpoint.answer)
+
+
+def _expired_entry(endpoint: _TokenEndpoint) -> dict[str, Any]:
+    """Return a refresh-token credential whose access token has run out."""
+    return {
+        "kind": "oauth2_refresh_token",
+        "token_url": f"{endpoint.base_url}/token",
+        "client_id": "app",
+        "refresh_token": "refresh-1",
+        "access_token": "access-0",
+        "expires_at": 0,
+    }
+
+
+def _collect(out: list[Any], target: Callable[..., Any], *args: Any) -> None:
+    """Append what *target* returns, or the exception it raises, to *out*."""
+    try:
+        out.append(target(*args))
+    except Exception as e:
+        out.append(e)
+
+
+def _use_other_service(vault: CredentialVault) -> str:
+    """Store, mint for and resolve a second service; return its token."""
+    vault.store("svc-b", {"kind": "bearer", "token": "token-b"}, [])
+    assert vault.surrogate_service(vault.mint_surrogate("svc-b")) == "svc-b"
+    return vault.resolve_token("svc-b")
+
+
+def test_vault_refresh_waits_for_its_endpoint_without_the_vault_lock(muse_env: Path) -> None:
+    """A token refresh that waits for its endpoint holds up no other vault work.
+
+    The refresh ran under the vault lock, so one stalled endpoint blocked
+    the stores, clears, mints and requests of every service.
+    """
+    vault = CredentialVault()
+    with serving(_TokenEndpoint(("127.0.0.1", 0), _TokenEndpointHandler)) as endpoint:
+        vault.store("svc-a", _expired_entry(endpoint), [])
+        first: list[Any] = []
+        second: list[Any] = []
+        resolvers = [
+            threading.Thread(target=_collect, args=(out, vault.resolve_token, "svc-a"), daemon=True)
+            for out in (first, second)
+        ]
+        for resolver in resolvers:
+            resolver.start()
+        assert endpoint.arrived.wait(10.0)
+        other: list[Any] = []
+        work = threading.Thread(
+            target=_collect, args=(other, _use_other_service, vault), daemon=True
+        )
+        work.start()
+        work.join(5.0)
+        assert other == ["token-b"]  # done while the exchange still waits
+        endpoint.gate.set()
+        for resolver in resolvers:
+            resolver.join(10.0)
+        # One refresh served both requests of the unchanged entry.
+        assert first == second == ["access-1"] and len(endpoint.requests) == 1
+
+        # A refresh under way for an entry that is replaced meanwhile is dropped.
+        entry_file = vault._entry_path("svc-a")
+        payload = json.loads(entry_file.read_text())
+        payload["authorized_user_info"]["expires_at"] = 0
+        entry_file.write_text(json.dumps(payload))
+        endpoint.gate.clear()
+        endpoint.arrived.clear()
+        pinned: list[Any] = []
+        stale = threading.Thread(
+            target=_collect,
+            args=(pinned, vault.resolve_token, "svc-a", vault.generation("svc-a")),
+            daemon=True,
+        )
+        stale.start()
+        assert endpoint.arrived.wait(10.0)
+        waited: list[Any] = []
+        waiter = threading.Thread(
+            target=_collect, args=(waited, vault.resolve_token, "svc-a"), daemon=True
+        )
+        waiter.start()
+        waiter.join(0.3)  # it waits for the refresh under way
+        assert waited == []
+        replaced: list[Any] = []
+        replace = threading.Thread(
+            target=_collect,
+            args=(replaced, vault.store, "svc-a", {"kind": "bearer", "token": "token-a2"}, []),
+            daemon=True,
+        )
+        replace.start()
+        replace.join(5.0)
+        assert replaced == [True]
+        # The request that waited is let go by the store, not by the old entry's endpoint.
+        waiter.join(5.0)
+        assert waited == ["token-a2"]
+        endpoint.gate.set()
+        stale.join(10.0)
+        assert isinstance(pinned[0], RuntimeError) and "replaced" in str(pinned[0])
+        assert vault.resolve_token("svc-a") == "token-a2"
+        assert "access-2" not in entry_file.read_text()
+
+        # A clear lets it go as well, and a refresh of a new entry does not wait for the old one.
+        vault.store("svc-a", _expired_entry(endpoint), [])
+        endpoint.gate.clear()
+        endpoint.arrived.clear()
+        outcomes: list[list[Any]] = [[], [], []]
+        old, waiter, new = (
+            threading.Thread(target=_collect, args=(out, vault.resolve_token, "svc-a"), daemon=True)
+            for out in outcomes
+        )
+        old.start()
+        assert endpoint.arrived.wait(10.0)
+        waiter.start()
+        waiter.join(0.3)
+        vault.clear("svc-a")
+        waiter.join(5.0)
+        assert isinstance(outcomes[1][0], KeyError)
+        vault.store("svc-a", _expired_entry(endpoint), [])
+        endpoint.arrived.clear()
+        new.start()
+        assert endpoint.arrived.wait(10.0)  # its own exchange, begun while the old one waits
+        endpoint.gate.set()
+        old.join(10.0)
+        new.join(10.0)
+        # What the old exchange answered is dropped: both have the new entry's token.
+        assert outcomes[0] == outcomes[2] and outcomes[2][0].startswith("access-")
+
+
+class _EndlessTokenHandler(RecordingHandler):
+    """A token endpoint whose answer comes a byte every 0.2s and is never whole."""
+
+    def do_POST(self) -> None:  # noqa: N802
+        self.record_request(self._read_raw())
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", "100000")
+        self.end_headers()
+        try:
+            for _ in range(150):  # half a minute, unless the vault hangs up
+                self.wfile.write(b" ")
+                self.wfile.flush()
+                time.sleep(0.2)
+        except OSError:
+            pass
+
+
+def test_vault_refresh_ends_with_its_budget_whatever_the_endpoint_sends(
+    muse_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A token endpoint that never finishes its answer costs a resolution its budget, no more.
+
+    The exchange's timeout bounded each read, and every byte of this
+    answer comes in time: the refresh never ended, nor did any request
+    that waited for it, though the entry was neither stored nor cleared.
+    """
+    monkeypatch.setattr("kiss.agents.third_party_agents.muse_auth.vault.REFRESH_SECONDS", 1.5)
+    vault = CredentialVault()
+    with serving(_TokenEndpoint(("127.0.0.1", 0), _EndlessTokenHandler)) as endpoint:
+        vault.store("svc-a", _expired_entry(endpoint), [])
+        outcomes: list[list[Any]] = [[], []]
+        owner, waiter = (
+            threading.Thread(target=_collect, args=(out, vault.resolve_token, "svc-a"), daemon=True)
+            for out in outcomes
+        )
+        started = time.monotonic()
+        owner.start()
+        while not endpoint.requests and time.monotonic() - started < 10.0:
+            time.sleep(0.01)
+        waiter.start()  # it waits for the refresh under way
+        owner.join(8.0)
+        waiter.join(8.0)
+        assert not owner.is_alive() and not waiter.is_alive()
+        assert time.monotonic() - started < 6.0
+        assert isinstance(outcomes[0][0], RuntimeError), outcomes
+        assert "Timeout during the 'svc-a' token refresh" in str(outcomes[0][0])
+        assert isinstance(outcomes[1][0], RuntimeError), outcomes
+        # Whether it still yields a token cannot be told, and asking takes no longer.
+        started = time.monotonic()
+        assert vault.token_status("svc-a") == "UNKNOWN"
+        assert time.monotonic() - started < 4.0
+
+
+def test_vault_refusal_without_json_and_huge_expiries(muse_env: Path) -> None:
+    """A 400/401 without a JSON body is a refusal; an expiry beyond a float is no expiry."""
+    vault = CredentialVault()
+    with serving(_TokenEndpoint(("127.0.0.1", 0), _TokenEndpointHandler)) as endpoint:
+        endpoint.gate.set()
+        vault.store("svc-a", _expired_entry(endpoint), [])
+        for status, body, expected in (
+            (401, "refresh-1 is not known here", "EXPIRED"),
+            (400, "", "EXPIRED"),
+            (400, {"error": "invalid_grant"}, "EXPIRED"),
+            (429, "slow down, refresh-1", "UNKNOWN"),
+            (500, "<html>refresh-1</html>", "UNKNOWN"),
+        ):
+            endpoint.answer = (status, body)
+            assert vault.token_status("svc-a") == expected
+            with pytest.raises(RuntimeError) as refused:
+                vault.resolve_token("svc-a")
+            assert "refresh-1" not in str(refused.value)
+        # A JSON integer beyond a float's range is no lifetime on the write path ...
+        endpoint.answer = (200, {"access_token": "access-big", "expires_in": 10**400})
+        assert vault.resolve_token("svc-a") == "access-big"
+        entry_file = vault._entry_path("svc-a")
+        stored = json.loads(entry_file.read_text())
+        assert 3500 < stored["authorized_user_info"]["expires_at"] - time.time() <= 3600
+        # ... and an expired token on the read path.
+        stored["authorized_user_info"]["expires_at"] = 10**400
+        entry_file.write_text(json.dumps(stored))
+        endpoint.answer = None
+        refreshed = vault.resolve_token("svc-a")
+        assert refreshed == f"access-{len(endpoint.requests)}" != "access-big"
+
+
+def test_vault_keeps_no_record_per_minted_surrogate(muse_env: Path) -> None:
+    """A surrogate per opened backend does not grow the vault; a rotation still ends them all."""
+    vault = CredentialVault()
+    vault.store("svc-a", {"kind": "bearer", "token": "token-a"}, [])
+    vault.store("svc-b", {"kind": "bearer", "token": "token-b"}, [])
+    in_use = vault.mint_surrogate("svc-a")
+    other = vault.mint_surrogate("svc-b")
+    retired = {vault.mint_surrogate("svc-a") for _ in range(2000)}
+    assert len(retired) == 2000 and in_use not in retired
+    kept = sum(len(value) for value in vars(vault).values() if isinstance(value, dict))
+    assert kept <= 2  # one entry per service, none per surrogate
+    assert vault.surrogate_service(in_use) == "svc-a"
+    assert vault.surrogate_service(other) == "svc-b"
+    # A surrogate is bound to its service and cannot be made up.
+    assert vault.surrogate_service(in_use.replace("svc-a", "svc-b")) is None
+    assert vault.surrogate_service(in_use[:-1] + ("1" if in_use[-1] == "0" else "0")) is None
+    assert vault.surrogate_service(in_use.rsplit(".", 1)[0] + ".") is None
+    # A rotation ends every surrogate minted before it, and a clear the later ones.
+    vault.store("svc-a", {"kind": "bearer", "token": "token-a2"}, [])
+    assert vault.surrogate_service(in_use) is None
+    assert not any(vault.surrogate_service(surrogate) for surrogate in retired)
+    fresh = vault.mint_surrogate("svc-a")
+    assert vault.surrogate_service(fresh) == "svc-a"
+    vault.clear("svc-a")
+    assert vault.surrogate_service(fresh) is None
+    assert vault.surrogate_service(other) == "svc-b"
+
+
 def test_store_rejects_invalid_insecure_hosts(muse_env: Path) -> None:
     """The daemon validates insecure enrollment hosts like regular ones."""
 
@@ -957,6 +1403,13 @@ def test_failed_enrollment_is_transactional(muse_env: Path, api_server: _DeviceA
     assert json.loads(ha_config.path.read_text()) == {"base_url": base_url}
     assert json.loads(ha_agent._backend.ha_get_states())["ok"] is True
     assert api_server.header("Authorization") == "Bearer ha-good"
+    # Rejected at ANOTHER address, the file still names the instance the
+    # vault's token is enrolled for; a legacy file keeps its only token.
+    for stored in (json.dumps({"base_url": base_url}), '{"base_url": "x", "token": "only"}'):
+        ha_config.path.write_text(stored)
+        failed = json.loads(ha_tools["authenticate_homeassistant"]("https://ha.example", "h\nevil"))
+        assert failed["ok"] is False
+        assert ha_config.path.read_text() == stored
 
     ntfy_agent_obj = NtfyAgent()
     ntfy_tools = auth_tools(ntfy_agent_obj)
@@ -970,6 +1423,48 @@ def test_failed_enrollment_is_transactional(muse_env: Path, api_server: _DeviceA
     assert json.loads(ntfy_agent_obj._backend.publish_notification("still good"))["ok"] is True
     assert ntfy_agent_obj._backend._muse
     assert api_server.header("Authorization") == "Bearer tk-good"
+    # Rejected with ANOTHER topic, the file still names the topic the vault's token is for.
+    stored = ntfy_config.path.read_text()
+    assert json.loads(ntfy_tools["authenticate_ntfy"]("t2", base_url, "tk\nevil"))["ok"] is False
+    assert ntfy_config.path.read_text() == stored
+
+
+def test_ntfy_deferred_wiring_works_on_the_stored_config(
+    muse_env: Path, api_server: _DeviceApiServer
+) -> None:
+    """A wiring deferred to the first request does not undo a sign-in made since."""
+    from kiss.agents.third_party_agents.ntfy.ntfy_sea import _make_backend as make_ntfy_backend
+
+    server_url = api_server.base_url
+    # A token removed while Muse was off: the agent built on it would drop the vault entry.
+    ntfy_config.save({"topic": "t1", "server": server_url, "token": ""})
+    stale, polling, ticking = NtfyAgent(), NtfyAgent(), NtfyAgent()
+    tools = auth_tools(NtfyAgent())
+    assert json.loads(tools["authenticate_ntfy"]("t2", server_url, "tk-new"))["ok"] is True
+    grant("ntfy", "write", "once")
+    assert json.loads(stale._backend.publish_notification("first use"))["ok"] is True
+    assert vault_has_credentials("ntfy")
+    assert stale._backend._topic == "t2"
+    assert api_server.header("Authorization") == "Bearer tk-new"
+    # A poll that is an agent's first request asks for the topic stored now, too.
+    assert json.loads(polling._backend.poll_topic())["ok"] is True
+    assert api_server.requests[-1]["path"].startswith("/t2/json")
+    ticking._backend.poll_messages("t1", "")
+    assert api_server.requests[-1]["path"].startswith("/t2/json")
+    assert api_server.header("Authorization") == "Bearer tk-new"
+
+    # A gateway's backend is wired by its tick's connect(), once, not when it is made.
+    made = make_ntfy_backend()
+    assert not made._muse
+    assert made.connect() and made._muse
+
+    # Signed out since the agent was built: its first request says so and sends nothing.
+    stale = NtfyAgent()
+    assert "cleared" in tools["clear_ntfy_auth"]()
+    sent = len(api_server.requests)
+    result = json.loads(stale._backend.publish_notification("too late"))
+    assert result["ok"] is False and "signed out" in result["error"]
+    assert len(api_server.requests) == sent and not ntfy_config.path.exists()
 
 
 def test_boundary_ignores_ambient_proxy_env(
@@ -1247,6 +1742,33 @@ def test_govee_legacy_mode_unchanged(
     # Legacy path: the real key travels directly (no surrogate, no vault).
     assert api_server.header("Govee-API-Key") == _REAL_GOVEE_KEY
     assert not (muse_auth_dir() / "vault").exists()
+    # The words of a subcommand are read before its device is looked up: a
+    # missing or malformed one is a usage error that makes no request.
+    listed = len(api_server.requests)
+    for words in (
+        ["state"],
+        ["on"],
+        ["off"],
+        ["brightness", "desk"],
+        ["brightness", "desk", "x"],
+        ["color", "desk"],
+        ["color", "desk", "notRGB"],
+        ["kelvin", "desk", "4k"],
+    ):
+        with pytest.raises(SystemExit, match=f"usage: govee.py {words[0]} <device>"):
+            govee.main(["govee.py", *words])
+    assert len(api_server.requests) == listed
+    for words, instance, value in (
+        (["color", "desk", "#ff8800"], "colorRgb", 0xFF8800),
+        (["brightness", "desk", "40"], "brightness", 40),
+        (["kelvin", "desk", "4000"], "colorTemperatureK", 4000),
+    ):
+        govee.main(["govee.py", *words])
+        capability = json.loads(api_server.requests[-1]["body"])["payload"]["capability"]
+        assert (capability["instance"], capability["value"]) == (instance, value)
+    assert len(api_server.requests) == listed + 6  # the device list and one control each
+    with use_workspace("work"), pytest.raises(SystemExit, match="one account"):
+        govee.list_devices()
 
 
 def test_fqdn_enrollment_entries_match(muse_env: Path) -> None:

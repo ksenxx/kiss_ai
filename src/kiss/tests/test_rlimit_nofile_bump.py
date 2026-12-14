@@ -10,6 +10,9 @@ as ``OSError: [Errno 24] Too many open files`` inside asyncio
 ``socket.accept``. The root ``conftest.py`` raises the soft limit to at least
 4096 at import time so every pytest invocation gets the bigger cap without
 relying on a shell-level ``ulimit`` setting. This test pins that behavior.
+
+The same ``conftest.py`` gives a session that inherits ``SIGINT`` ignored
+Python's handler back (:class:`TestSigintOfABackgroundSession`).
 """
 
 from __future__ import annotations
@@ -138,6 +141,54 @@ class TestRLimitNoFileBump(unittest.TestCase):
             f"`ulimit -Sn 256`) but reported BEFORE={before_value}. "
             f"Full output:\n{combined}",
         )
+
+
+class TestSigintOfABackgroundSession(unittest.TestCase):
+    """A session that inherits ``SIGINT`` ignored is interrupted by it all the same."""
+
+    def test_session_started_with_sigint_ignored_takes_the_signal_again(self) -> None:
+        """A fresh Python that ignores ``SIGINT`` is interrupted by it once it loaded the conftest.
+
+        A shell without job control starts a background job with the
+        signal ignored (``pytest ... &`` in a script), and Python leaves
+        an ignored signal alone.  The tests of an interrupt then waited
+        for one that never came, in the session and in the programs it
+        started, which inherit what it has (the full run of 2026-12-13).
+        """
+        if sys.platform == "win32":
+            self.skipTest("A shell's background job ignores SIGINT on POSIX only.")
+        repo_root = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "..", "..")
+        )
+        conftest_path = os.path.join(repo_root, "conftest.py")
+        child_program = textwrap.dedent(
+            f"""
+            import runpy, signal, subprocess, sys
+            print(signal.getsignal(signal.SIGINT) == signal.SIG_IGN)
+            runpy.run_path({conftest_path!r}, run_name="conftest")
+            try:
+                signal.raise_signal(signal.SIGINT)
+                print("not interrupted")
+            except KeyboardInterrupt:
+                print("interrupted")
+            sys.stdout.flush()
+            # A program the session starts.
+            started = "import signal; handler = signal.getsignal(signal.SIGINT); "
+            started += "print(handler is signal.default_int_handler)"
+            subprocess.run([sys.executable, "-c", started], check=True)
+            """
+        )
+        result = subprocess.run(
+            ["bash", "-c", 'trap "" INT; exec "$0" -c "$1"', sys.executable, child_program],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+            cwd=repo_root,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        said = [line for line in result.stdout.splitlines() if not line.startswith("[conftest]")]
+        self.assertEqual(said, ["True", "interrupted", "True"])
 
 
 if __name__ == "__main__":

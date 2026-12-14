@@ -32,8 +32,11 @@ choice does not depend on which providers this machine has keys for.
 from __future__ import annotations
 
 import json
+import os
 import socketserver
 import ssl
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Generator, Iterator
@@ -42,13 +45,16 @@ from pathlib import Path
 from typing import Any
 
 import anthropic
+import openai
 import pytest
+import yaml
 
+from kiss.agents.sorcar.relentless_agent import RelentlessAgent
 from kiss.core import config as config_module
-from kiss.core import stop_signal
-from kiss.core.kiss_agent import KISSAgent
+from kiss.core import stop_signal, user_config
+from kiss.core.kiss_agent import MAX_CONSECUTIVE_ERRORS, KISSAgent
 from kiss.core.kiss_error import ContentFilterError, KISSError, OutputCapError
-from kiss.core.models import model_families
+from kiss.core.models import model_families, model_info
 from kiss.core.models.anthropic_model import AnthropicModel
 from kiss.core.models.model_info import MODEL_INFO, ModelInfo
 from kiss.core.models.openai_compatible_model import OpenAICompatibleBase, OpenAICompatibleModel
@@ -286,6 +292,7 @@ def _run_openai(
     *,
     responses_api: bool,
     max_steps: int = 6,
+    tools: list[Callable[..., Any]] | None = None,
 ) -> str:
     """Run an agent on *model_name* against the scripted server.
 
@@ -297,6 +304,7 @@ def _run_openai(
     return agent.run(
         model_name=model_name,
         prompt_template="Do the task.",
+        tools=tools,
         max_steps=max_steps,
         max_budget=1.0,
         verbose=False,
@@ -583,6 +591,285 @@ def test_content_policy_http_error_with_no_fallback_ends_the_run(
 
     assert info.value.stop_reason == "content_policy"
     assert seen == [_OPENAI_PRIMARY, _OPENAI_PRIMARY]
+    assert printer.notices() == []
+
+
+# --- The same refusal, and a cut connection, reported as a failed response ------
+
+
+def _responses_failed(message: str, model: str, code: str = "invalid_prompt") -> dict[str, Any]:
+    """A billed Responses-API answer the provider ended as ``failed``, saying *message*."""
+    return {
+        "id": "resp_failed",
+        "object": "response",
+        "created_at": 0,
+        "model": model,
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+        "status": "failed",
+        "error": {"code": code, "message": message},
+        "output": [],
+        "usage": _responses_usage(),
+    }
+
+
+def _finish_body(model: str) -> dict[str, Any]:
+    """The body of a completed Responses-API turn calling ``finish``."""
+    body = _responses_finish(model).json_body
+    assert body is not None
+    return body
+
+
+def _note_body(model: str) -> dict[str, Any]:
+    """The body of a completed Responses-API turn calling the tool ``note``."""
+    body = _finish_body(model)
+    body["output"][0].update(name="note", arguments=json.dumps({"text": "started"}))
+    return body
+
+
+def _streamed(event_type: str, body: dict[str, Any]) -> Reply:
+    """A Responses stream that carries *body* in one *event_type* event and then ends."""
+    return Reply(sse_chunks=[responses_event(event_type, {"response": body})])
+
+
+def _cut_stream(model: str) -> Reply:
+    """A Responses stream whose body ends before any terminal event, and so before any usage."""
+    body = {**_finish_body(model), "status": "in_progress", "output": [], "usage": None}
+    return _streamed("response.created", body)
+
+
+def _flagged(model: str) -> Reply:
+    """A Responses stream the provider ended as ``failed`` for its cybersecurity flag, billed."""
+    return _streamed("response.failed", _responses_failed(_CYBER_FLAG, model))
+
+
+def _lost_connection(model: str) -> Reply:
+    """A Responses stream the provider ended as ``failed`` for a connection it lost, billed."""
+    body = _responses_failed("Network connection lost.", model, code="server_error")
+    return _streamed("response.failed", body)
+
+
+@pytest.mark.parametrize("streaming", [True, False], ids=["streamed", "blocking"])
+def test_content_policy_failed_response_switches_to_another_family_at_once(
+    monkeypatch: pytest.MonkeyPatch, streaming: bool
+) -> None:
+    """The content flag as a ``failed`` response is the refusal of the HTTP 400 above.
+
+    OpenAI also reports its cybersecurity flag as the terminal
+    ``response.failed`` event of a stream, which the adapter raises as a
+    plain ``KISSError``.  The loop raised it on: the session ended, and the
+    next one, started from a summary on the same model, was flagged again
+    (the reviewer 4d68ec28 of 2026-12-09 ran six such sessions of seven to
+    nine steps).  The second request goes to the other family instead.
+    """
+    _register(monkeypatch, _OPENAI_PRIMARY, _ANTHROPIC_OTHER, thinking="high")
+    _register(monkeypatch, _ANTHROPIC_OTHER, None)
+
+    def respond(request: Request) -> Reply:
+        model = str(request.body.get("model"))
+        refused = model == _OPENAI_PRIMARY
+        body = _responses_failed(_CYBER_FLAG, model) if refused else _finish_body(model)
+        if not streaming:
+            return Reply(json_body=body)
+        return _streamed("response.failed" if refused else "response.completed", body)
+
+    printer = CapturePrinter(streaming=streaming)
+    with ScriptedOpenAIServer(respond) as server:
+        result = _run_openai(server, printer, _OPENAI_PRIMARY, responses_api=True)
+        seen = _models_seen(server)
+
+    assert result == "done"
+    assert seen == [_OPENAI_PRIMARY, _ANTHROPIC_OTHER]
+    assert printer.notices() == [
+        f"Switched model from {_OPENAI_PRIMARY} to {_ANTHROPIC_OTHER} after a content "
+        "policy refusal of the request"
+    ]
+    # The failed response was billed, and its call is on the record.
+    calls = printer.llm_calls()
+    assert [c["model"] for c in calls] == [_OPENAI_PRIMARY, _ANTHROPIC_OTHER]
+    assert calls[0]["input_tokens"] == 700 and calls[0]["output_tokens"] == 300
+
+
+@pytest.mark.parametrize(
+    ("early_end", "says", "billed_steps"),
+    [
+        (_cut_stream, "without a terminal response.completed event", [2]),
+        (_lost_connection, "with response.failed: Network connection lost", [1, 2]),
+    ],
+    ids=["no-terminal-event", "failed-event"],
+)
+def test_a_stream_that_ended_early_is_sent_again(
+    monkeypatch: pytest.MonkeyPatch,
+    early_end: Callable[[str], Reply],
+    says: str,
+    billed_steps: list[int],
+) -> None:
+    """A response stream that ends early is trouble on the way: the request is sent again.
+
+    "Responses API stream ended without a terminal response.completed
+    event" is a plain ``KISSError`` of the adapter, as is one that ended
+    "with response.failed: Network connection lost", and the loop raised
+    every ``KISSError`` on at once.  One cut connection so ended the
+    session (about 40 tasks in the week before 2026-12-13, two sub-agents
+    at their first step), and the next session started from a summary.
+    """
+    _register(monkeypatch, _OPENAI_PRIMARY, None, thinking="high")
+    replies = [
+        early_end(_OPENAI_PRIMARY),
+        _streamed("response.completed", _finish_body(_OPENAI_PRIMARY)),
+    ]
+
+    printer = CapturePrinter(streaming=True)
+    with ScriptedOpenAIServer(lambda request: replies.pop(0)) as server:
+        result = _run_openai(server, printer, _OPENAI_PRIMARY, responses_api=True)
+        seen = _models_seen(server)
+        second = json.dumps(server.requests[1].body)
+
+    assert result == "done"
+    assert seen == [_OPENAI_PRIMARY, _OPENAI_PRIMARY]
+    asked_again = "Failed to get response from Model: KISS Error: Responses API stream ended "
+    assert asked_again + says in second
+    assert printer.notices() == []
+    # A failed event carries its response's usage, which is billed beside the
+    # answer's; a body that just ended had reported none.
+    billed = [(c["step"], c["input_tokens"], c["output_tokens"]) for c in printer.llm_calls()]
+    assert billed == [(step, 700, 300) for step in billed_steps]
+
+
+_NOT_CURED = pytest.mark.parametrize(
+    ("early_end", "sent"),
+    [(_flagged, 2), (_cut_stream, MAX_CONSECUTIVE_ERRORS)],
+    ids=["flagged-with-no-other-family", "cut"],
+)
+
+
+@_NOT_CURED
+def test_an_early_end_that_goes_on_ends_an_answered_session_with_the_adapters_error(
+    monkeypatch: pytest.MonkeyPatch,
+    no_other_family: None,
+    early_end: Callable[[str], Reply],
+    sent: int,
+) -> None:
+    """The retries used up, the error is raised as the adapter raised it.
+
+    One context-stating retry of a flag with nothing to switch to, two
+    of a cut.  Then a plain ``KISSError`` without a cause, not the typed
+    refusal of the HTTP 400 or the "failed with 3 consecutive errors" of
+    the other transport errors: the session loop of ``RelentlessAgent``
+    ends a task on those, and summarizes and continues from this one, as
+    it did before the retries.  A machine with one family loses nothing.
+    """
+    _register(monkeypatch, _OPENAI_PRIMARY, None, thinking="high")
+    answers = [_streamed("response.completed", _note_body(_OPENAI_PRIMARY))]
+
+    def respond(request: Request) -> Reply:
+        return answers.pop() if answers else early_end(_OPENAI_PRIMARY)
+
+    printer = CapturePrinter(streaming=True)
+    with ScriptedOpenAIServer(respond) as server:
+        with pytest.raises(KISSError, match="Responses API stream ended with") as info:
+            _run_openai(server, printer, _OPENAI_PRIMARY, responses_api=True, tools=[note])
+        seen = _models_seen(server)
+
+    assert type(info.value) is KISSError and info.value.__cause__ is None
+    assert seen == [_OPENAI_PRIMARY] * (1 + sent)
+    assert printer.notices() == []
+
+
+@_NOT_CURED
+def test_an_early_end_that_goes_on_ends_the_task_of_a_session_no_model_answered(
+    monkeypatch: pytest.MonkeyPatch,
+    no_other_family: None,
+    tmp_path: Path,
+    early_end: Callable[[str], Reply],
+    sent: int,
+) -> None:
+    """A session that got no answer has nothing to hand over: its task ends with a failed result.
+
+    ``RelentlessAgent`` ends a task on an error of a session's first step
+    and starts the next session from a summary after a later one.  The
+    retries are steps of their own, so the adapter's error raised after
+    them started a second session, which got the same early ends, and the
+    run raised "2 consecutive sub-sessions with no progress" where one
+    request had returned a failed result.
+    """
+    _register(monkeypatch, _OPENAI_PRIMARY, None, thinking="high")
+
+    def respond(request: Request) -> Reply:
+        return early_end(_OPENAI_PRIMARY)
+
+    with ScriptedOpenAIServer(respond) as server:
+        result = RelentlessAgent("no-answer-under-test").run(
+            model_name=_OPENAI_PRIMARY,
+            prompt_template="Do the task.",
+            max_budget=1.0,
+            work_dir=str(tmp_path),
+            verbose=False,
+            printer=CapturePrinter(streaming=True),
+            model_config={
+                "base_url": server.base_url,
+                "api_key": "sk-test",
+                "use_responses_api": True,
+            },
+        )
+        seen = _models_seen(server)
+
+    payload = yaml.safe_load(result)
+    assert payload["success"] is False and payload["is_continue"] is False
+    assert "Responses API stream ended with" in payload["summary"]
+    assert seen == [_OPENAI_PRIMARY] * sent
+
+
+@pytest.mark.parametrize(
+    ("event_type", "body", "says"),
+    [
+        pytest.param(
+            "response.failed",
+            _responses_failed("This model is not available", _OPENAI_PRIMARY, "model_not_found"),
+            "with response.failed: This model is not available",
+            id="no-retry-cures-it",
+        ),
+        pytest.param(
+            "response.failed",
+            _responses_failed(
+                "in_flight_budget_exhausted: Retry after in-flight requests settle",
+                _OPENAI_PRIMARY,
+                "in_flight_budget_exhausted",
+            ),
+            "with response.failed: in_flight_budget_exhausted",
+            id="in-flight-requests",
+        ),
+        pytest.param(
+            "response.incomplete",
+            _responses_incomplete("unknown_reason", _OPENAI_PRIMARY).json_body,
+            "incomplete: unknown_reason",
+            id="incomplete-for-an-untyped-reason",
+        ),
+    ],
+)
+def test_an_early_end_that_sending_again_does_not_cure_ends_the_session_at_once(
+    monkeypatch: pytest.MonkeyPatch, event_type: str, body: dict[str, Any], says: str
+) -> None:
+    """Only a cut and a failure on the way are sent again: these are raised as they were.
+
+    A failed event can say what an HTTP error says of a request that no
+    retry cures ("This model is not available") or that has to wait for
+    the key's in-flight requests, and the provider ended an incomplete
+    response on purpose.  All three name a "stream ended" and were sent
+    three times in a row while that alone made a cut.
+    """
+    _register(monkeypatch, _OPENAI_PRIMARY, None, thinking="high")
+
+    printer = CapturePrinter(streaming=True)
+    with ScriptedOpenAIServer(lambda request: _streamed(event_type, body)) as server:
+        with pytest.raises(KISSError) as info:
+            _run_openai(server, printer, _OPENAI_PRIMARY, responses_api=True)
+        seen = _models_seen(server)
+
+    assert type(info.value) is KISSError and info.value.__cause__ is None
+    assert f"Responses API stream ended {says}" in str(info.value)
+    assert seen == [_OPENAI_PRIMARY]
     assert printer.notices() == []
 
 
@@ -894,25 +1181,48 @@ def _point_at(anthropic_url: str, openai_url: str) -> Any:
     return hook
 
 
+def _finish(request: Request) -> Reply:
+    """Scripted responder: a ``finish`` call, on whichever of the two APIs is asked."""
+    model = str(request.body.get("model"))
+    return _responses_finish(model) if request.path.endswith("/responses") else _chat_finish(model)
+
+
+@pytest.mark.parametrize(
+    ("setting", "fallback", "asked", "path", "note"),
+    [
+        ("", _OPENAI_OTHER, _OPENAI_OTHER, "/chat/completions", ""),
+        (
+            config_module.DEFAULT_REFUSAL_FALLBACK_MODEL,
+            config_module.DEFAULT_REFUSAL_FALLBACK_MODEL,
+            "minimax/minimax-m4",
+            "/responses",
+            "; it is the refusal fallback model of the settings",
+        ),
+    ],
+    ids=["another-family", "the-refusal-fallback-model-of-the-settings"],
+)
 def test_anthropic_refusal_fails_over_to_an_openai_family_model(
     monkeypatch: pytest.MonkeyPatch,
     anthropic_server: str,
     anthropic_scripts: dict[str, list[list[bytes]]],
+    setting: str,
+    fallback: str,
+    asked: str,
+    path: str,
+    note: str,
 ) -> None:
-    """A Claude refusal continues on a GPT-family model over the other wire
-    format: the conversation is handed across and the fallback finishes."""
+    """A Claude refusal continues over the other wire format, on the declared
+    GPT-family model or, when the settings name one, on their refusal fallback
+    model: the conversation is handed across and the fallback finishes."""
     _register(monkeypatch, _ANTHROPIC_PRIMARY, _OPENAI_OTHER, extended_thinking=False)
     _register(monkeypatch, _OPENAI_OTHER, None)
-    _ensure_key(monkeypatch, "ANTHROPIC_API_KEY")
-    _ensure_key(monkeypatch, "OPENAI_API_KEY")
+    monkeypatch.setattr(config_module.DEFAULT_CONFIG, "refusal_fallback_model", setting)
+    for key in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"):
+        _ensure_key(monkeypatch, key)
     anthropic_scripts[_ANTHROPIC_PRIMARY] = [_refusal_stream(_ANTHROPIC_PRIMARY)]
 
-    def respond(request: Request) -> Reply:
-        assert request.path.endswith("/chat/completions")
-        return _chat_finish(str(request.body.get("model")))
-
     printer = CapturePrinter()
-    with ScriptedOpenAIServer(respond) as server:
+    with ScriptedOpenAIServer(_finish) as server:
         agent = KISSAgent("refusal-crosses-families")
         agent.pre_step_hook = _point_at(anthropic_server, server.base_url)
         result = agent.run(
@@ -924,19 +1234,457 @@ def test_anthropic_refusal_fails_over_to_an_openai_family_model(
             printer=printer,
         )
         openai_seen = _models_seen(server)
-        openai_messages = server.requests[0].body["messages"]
+        first = server.requests[0]
 
     assert result == "done"
-    assert agent.model_name == _OPENAI_OTHER
+    assert agent.model_name == fallback
     assert _ANTHROPIC_SEEN == [_ANTHROPIC_PRIMARY]
-    assert openai_seen == [_OPENAI_OTHER]
+    assert openai_seen == [asked]
+    assert first.path.endswith(path)
     # The task went across with the conversation.
-    assert any("Do the task." in str(msg.get("content")) for msg in openai_messages)
+    assert "Do the task." in json.dumps(first.body)
     assert printer.notices() == [
-        f"Switched model from {_ANTHROPIC_PRIMARY} to {_OPENAI_OTHER} after a safety "
-        'refusal (stop_reason="refusal")'
+        f"Switched model from {_ANTHROPIC_PRIMARY} to {fallback} after a safety "
+        f'refusal (stop_reason="refusal"){note}'
     ]
     assert printer.llm_calls()[0]["stop_reason"] == "refusal"
+
+
+# --- The refusal fallback model of the settings --------------------------------
+
+_MINIMAX = "openrouter/minimax/minimax-m4"
+_OWN_ENDPOINT_MODEL = "refusal-fallback-with-its-own-endpoint"
+_NO_TOOLS_MODEL = "openrouter/~typesafe/jev-latest"
+# The key each provider's adapter is built with: the settings field and its value.
+_PROVIDER_KEYS = {
+    "https://openrouter.ai/api/v1": ("OPENROUTER_API_KEY", "sk-of-openrouter"),
+    "https://api.openai.com/v1": ("OPENAI_API_KEY", "sk-of-openai"),
+}
+
+
+def _says_partial(request: Request) -> Reply:
+    """Scripted responder: a completed Chat Completions answer, the text ``partial``."""
+    return _chat_cut_short("stop", str(request.body.get("model")))
+
+
+class _RefusesPrimary:
+    """Scripted responder: *refusal* for the primary model, *answer* (``finish``) for any other."""
+
+    def __init__(self, refusal: Reply, answer: Callable[[Request], Reply] = _finish) -> None:
+        self.refusal = refusal
+        self.answer = answer
+
+    def __call__(self, request: Request) -> Reply:
+        primary = request.body.get("model") == _OPENAI_PRIMARY
+        return self.refusal if primary else self.answer(request)
+
+
+class _SendsProviderModelsTo:
+    """A ``pre_step_hook``: an adapter built for its provider's endpoint is sent to *base_url*.
+
+    The primary model and a model with an endpoint of its own already
+    point at a local server; a fallback built by name (OpenRouter's
+    minimax-m4) would otherwise call its provider.  It keeps the key it
+    was built with.  ``built`` lists the provider endpoints such adapters
+    were built for.
+    """
+
+    def __init__(self, base_url: str) -> None:
+        self.base_url = base_url
+        self.built: list[str] = []
+
+    def __call__(self, m: Any) -> None:
+        if not str(m.base_url).startswith("http://127.0.0.1"):
+            self.built.append(str(m.base_url).rstrip("/"))
+            m.base_url = self.base_url
+
+
+def _name_refusal_fallback(monkeypatch: pytest.MonkeyPatch, setting: str) -> None:
+    """Make *setting* the refusal fallback model of the daemon's settings."""
+    monkeypatch.setattr(config_module.DEFAULT_CONFIG, "refusal_fallback_model", setting)
+
+
+def _run_refused(
+    monkeypatch: pytest.MonkeyPatch,
+    server: ScriptedOpenAIServer,
+    hook: _SendsProviderModelsTo | None = None,
+    **primary: Any,
+) -> list[str]:
+    """Run an agent on the primary model of *server*; return the notices of the run.
+
+    The primary model declares a fallback (of another family unless
+    *primary* names one), which keeps the endpoint override and so lands
+    on *server*.  Any other model the run switches to is built for its
+    own provider, with its own key, and is sent to a local server by
+    *hook* before its first request (to *server* without one), unless it
+    has an endpoint of its own.  The run ends with ``finish``.
+
+    Args:
+        monkeypatch: Registers the models for the test.
+        server: The endpoint the run is pointed at.
+        hook: The ``pre_step_hook`` of the run.
+        **primary: What the primary's catalog entry says besides.
+    """
+    _register(monkeypatch, _OPENAI_PRIMARY, **{"fallback": _ANTHROPIC_OTHER, **primary})
+    _register(monkeypatch, _ANTHROPIC_OTHER, None)
+    _register(monkeypatch, _OPENAI_OTHER, None)
+    printer = CapturePrinter()
+    agent = KISSAgent("refusal-fallback-under-test")
+    agent.pre_step_hook = hook or _SendsProviderModelsTo(server.base_url)
+    result = agent.run(
+        model_name=_OPENAI_PRIMARY,
+        prompt_template="Do the task.",
+        max_steps=6,
+        max_budget=1.0,
+        verbose=False,
+        printer=printer,
+        model_config={
+            "base_url": server.base_url,
+            "api_key": "sk-primary",
+            "extra_headers": {"X-Primary": "1"},
+            "use_responses_api": True,
+        },
+    )
+    assert result == "done"
+    return printer.notices()
+
+
+_CONTENT_FILTER_STOP = 'a content filter stop (stop_reason="content_filter")'
+
+
+@pytest.mark.parametrize(
+    ("refusal", "reason", "declared", "setting", "asked", "provider"),
+    [
+        (
+            _responses_incomplete("content_filter", _OPENAI_PRIMARY),
+            _CONTENT_FILTER_STOP,
+            _ANTHROPIC_OTHER,
+            config_module.DEFAULT_REFUSAL_FALLBACK_MODEL,
+            "minimax/minimax-m4",
+            "https://openrouter.ai/api/v1",
+        ),
+        (
+            _content_policy_400(),
+            "a content policy refusal of the request",
+            config_module.DEFAULT_REFUSAL_FALLBACK_MODEL,
+            config_module.DEFAULT_REFUSAL_FALLBACK_MODEL,
+            "minimax/minimax-m4",
+            "https://openrouter.ai/api/v1",
+        ),
+        (
+            _responses_incomplete("content_filter", _OPENAI_PRIMARY),
+            _CONTENT_FILTER_STOP,
+            _ANTHROPIC_OTHER,
+            f"openai/{_OPENAI_OTHER}",
+            _OPENAI_OTHER,
+            "https://api.openai.com/v1",
+        ),
+    ],
+    ids=[
+        "content-filter-stop",
+        "content-policy-http-error-and-the-declared-fallback",
+        "a-model-named-with-its-provider",
+    ],
+)
+def test_a_refused_request_continues_on_the_refusal_fallback_model_of_the_settings(
+    monkeypatch: pytest.MonkeyPatch,
+    refusal: Reply,
+    reason: str,
+    declared: str,
+    setting: str,
+    asked: str,
+    provider: str,
+) -> None:
+    """A request the model refused on content policy goes to the refusal
+    fallback model of the settings, ``openrouter/minimax/minimax-m4`` unless
+    another is picked (which may be named with its provider, as the factory
+    takes it), although the refusing model declares a fallback of another
+    family.  The model runs at its own provider: nothing of the refusing
+    model's endpoint goes with it, not even when the catalog declares the
+    very same model as the fallback, which would stay on that endpoint.
+    The notice says the settings chose it."""
+    assert config_module.DEFAULT_REFUSAL_FALLBACK_MODEL == _MINIMAX
+    _name_refusal_fallback(monkeypatch, setting)
+    for field, key in _PROVIDER_KEYS.values():
+        monkeypatch.setattr(config_module.DEFAULT_CONFIG, field, key)
+
+    with (
+        ScriptedOpenAIServer(_RefusesPrimary(refusal)) as server,
+        ScriptedOpenAIServer(_finish) as its_provider,
+    ):
+        hook = _SendsProviderModelsTo(its_provider.base_url)
+        notices = _run_refused(monkeypatch, server, hook, fallback=declared)
+        seen, routed = _models_seen(server), list(its_provider.requests)
+
+    assert seen == [_OPENAI_PRIMARY]
+    # The provider is asked for the model without the route prefix, by an
+    # adapter built for it with the provider's key, not the primary's.
+    assert [str(r.body.get("model")) for r in routed] == [asked]
+    assert hook.built == [provider]
+    assert routed[0].headers["authorization"] == f"Bearer {_PROVIDER_KEYS[provider][1]}"
+    assert "x-primary" not in routed[0].headers
+    assert notices == [
+        f"Switched model from {_OPENAI_PRIMARY} to {setting} after {reason}; it is the "
+        "refusal fallback model of the settings"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("setting", "openrouter_key", "primary"),
+    [
+        ("", "", {}),
+        ("no-such-model-under-test", "", {}),
+        (_OPENAI_PRIMARY, "", {}),
+        (_MINIMAX, "", {}),
+        (_MINIMAX, "sk-or-test", {"openrouter_fallback": _MINIMAX}),
+        (_NO_TOOLS_MODEL, "sk-or-test", {}),
+    ],
+    ids=[
+        "none",
+        "unknown-model",
+        "the-refusing-model-itself",
+        "provider-without-a-key",
+        "the-refusing-model-on-openrouter",
+        "a-model-that-calls-no-tools",
+    ],
+)
+def test_a_refusal_fallback_model_that_cannot_take_the_request_leaves_the_other_family(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    setting: str,
+    openrouter_key: str,
+    primary: dict[str, Any],
+) -> None:
+    """No setting, a model nothing can run, the refusing model itself (under
+    its own name, or the one the catalog gives its OpenRouter route), a
+    model whose provider has no key or one that cannot call tools (at its
+    provider or on an endpoint of its own): the refused request goes where
+    it went before the setting existed, to a model of another family."""
+    monkeypatch.setattr(model_info, "USER_MY_MODELS_PATH", tmp_path / "MY_MODELS.json")
+    assert model_info.save_custom_model(_NO_TOOLS_MODEL, endpoint="http://127.0.0.1:9/v1") is None
+    _name_refusal_fallback(monkeypatch, setting)
+    monkeypatch.setattr(config_module.DEFAULT_CONFIG, "OPENROUTER_API_KEY", openrouter_key)
+    _ensure_key(monkeypatch, "OPENAI_API_KEY")
+    refusal = _responses_incomplete("content_filter", _OPENAI_PRIMARY)
+
+    with ScriptedOpenAIServer(_RefusesPrimary(refusal)) as server:
+        notices = _run_refused(monkeypatch, server, **primary)
+        seen = _models_seen(server)
+
+    assert seen == [_OPENAI_PRIMARY, _ANTHROPIC_OTHER]
+    assert notices == [
+        f"Switched model from {_OPENAI_PRIMARY} to {_ANTHROPIC_OTHER} after a content "
+        'filter stop (stop_reason="content_filter")'
+    ]
+
+
+def test_an_output_cap_cut_off_does_not_use_the_refusal_fallback_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cut-off is no refusal: it keeps failing over to another family."""
+    _name_refusal_fallback(monkeypatch, _MINIMAX)
+    _ensure_key(monkeypatch, "OPENROUTER_API_KEY")
+    cut_off = _responses_incomplete("max_output_tokens", _OPENAI_PRIMARY)
+
+    with ScriptedOpenAIServer(_RefusesPrimary(cut_off)) as server:
+        notices = _run_refused(monkeypatch, server)
+        seen = _models_seen(server)
+
+    assert seen == [_OPENAI_PRIMARY, _ANTHROPIC_OTHER]
+    assert notices == [
+        f"Switched model from {_OPENAI_PRIMARY} to {_ANTHROPIC_OTHER} after an output "
+        'cap cut-off (stop_reason="max_output_tokens")'
+    ]
+
+
+@pytest.mark.parametrize(
+    "in_registry", [True, False], ids=["a-registry-entry", "the-custom-endpoint-of-the-settings"]
+)
+def test_a_projects_refusal_fallback_model_runs_on_its_own_endpoint(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, in_registry: bool
+) -> None:
+    """The fallback a run reads from its ``Config`` overlay (a project's
+    choice) replaces the daemon's, and a custom model takes the refused
+    request on its own endpoint (the one of its ``MY_MODELS.json`` entry, or
+    the settings' custom endpoint when it is that endpoint's model) with
+    that endpoint's key and headers and over the API it serves: nothing the
+    run says of the refusing model's endpoint goes with it."""
+    monkeypatch.setattr(model_info, "USER_MY_MODELS_PATH", tmp_path / "MY_MODELS.json")
+    monkeypatch.setattr(user_config, "CONFIG_PATH", tmp_path / "config.json")
+    _name_refusal_fallback(monkeypatch, "no-such-model-under-test")
+    refusal = _responses_incomplete("content_filter", _OPENAI_PRIMARY)
+
+    with (
+        ScriptedOpenAIServer(_RefusesPrimary(refusal)) as server,
+        ScriptedOpenAIServer(_RefusesPrimary(refusal)) as own_server,
+        config_module.run_overlay() as overlay,
+    ):
+        endpoint = {"endpoint": own_server.base_url, "api_key": "sk-own", "headers": "X-Own: 1"}
+        if in_registry:
+            name = _OWN_ENDPOINT_MODEL
+            assert model_info.save_custom_model(name, **endpoint) is None
+        else:
+            user_config.save_config({f"custom_{key}": value for key, value in endpoint.items()})
+            name = f"custom/{own_server.base_url.rsplit('/', 1)[-1]}"
+            # The registry prices the endpoint's model, as a task on it needs.
+            assert model_info.save_custom_model(name) is None
+        overlay["refusal_fallback_model"] = name
+        notices = _run_refused(monkeypatch, server)
+        seen, own_requests = _models_seen(server), list(own_server.requests)
+
+    assert seen == [_OPENAI_PRIMARY]
+    assert [str(r.body.get("model")) for r in own_requests] == [name]
+    # The run forced /responses on the refusing model's endpoint only.
+    assert own_requests[0].path.endswith("/chat/completions")
+    headers = own_requests[0].headers
+    assert headers["authorization"] == "Bearer sk-own"
+    assert headers["x-own"] == "1" and "x-primary" not in headers
+    assert notices[0].startswith(f"Switched model from {_OPENAI_PRIMARY} to {name}")
+
+
+def _generate(server: ScriptedOpenAIServer, error: type[Exception]) -> tuple[str | None, list[str]]:
+    """Run one generation without tools on the primary model of *server*.
+
+    Returns:
+        The text of the answer (``None`` when the run ended with
+        *error*) and the notices of the run.
+    """
+    printer = CapturePrinter()
+    try:
+        text: str | None = KISSAgent("refused-generation-under-test").run(
+            model_name=_OPENAI_PRIMARY,
+            prompt_template="Say it.",
+            is_agentic=False,
+            max_budget=1.0,
+            verbose=False,
+            printer=printer,
+            model_config={
+                "base_url": server.base_url,
+                "api_key": "sk-primary",
+                "use_responses_api": False,
+            },
+        )
+    except error:
+        text = None
+    return text, printer.notices()
+
+
+@pytest.mark.parametrize(
+    ("reply", "error", "reason"),
+    [
+        (
+            _chat_cut_short("content_filter", _OPENAI_PRIMARY),
+            ContentFilterError,
+            _CONTENT_FILTER_STOP,
+        ),
+        (_content_policy_400(), openai.BadRequestError, "a content policy refusal of the request"),
+        (_chat_cut_short("length", _OPENAI_PRIMARY), OutputCapError, ""),
+    ],
+    ids=["content-filter-stop", "content-policy-http-error", "output-cap-cut-off"],
+)
+def test_a_refused_generation_without_tools_is_made_once_more_on_the_refusal_fallback_model(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    reply: Reply,
+    error: type[Exception],
+    reason: str,
+) -> None:
+    """A non-agentic run is one request, and it has one recovery: refused on
+    content policy, the request is made once more on the refusal fallback
+    model of the settings.  With none named, on a daemon that pins its
+    tasks' model, or after any other failure (a cut-off), the error ends
+    the run as it did before the setting existed."""
+    monkeypatch.setattr(model_info, "USER_MY_MODELS_PATH", tmp_path / "MY_MODELS.json")
+    _register(monkeypatch, _OPENAI_PRIMARY, None)
+
+    with (
+        ScriptedOpenAIServer(_RefusesPrimary(reply, _says_partial)) as server,
+        ScriptedOpenAIServer(_says_partial) as own_server,
+    ):
+        saved = model_info.save_custom_model(_OWN_ENDPOINT_MODEL, endpoint=own_server.base_url)
+        assert saved is None
+        outcomes = []
+        for setting, pinned in (("", ""), (_OWN_ENDPOINT_MODEL, "1"), (_OWN_ENDPOINT_MODEL, "")):
+            _name_refusal_fallback(monkeypatch, setting)
+            monkeypatch.setenv(model_families.PIN_TASK_MODEL_ENV, pinned)
+            outcomes.append(_generate(server, error))
+        seen, own_seen = _models_seen(server), _models_seen(own_server)
+
+    switched = (
+        "partial",
+        [
+            f"Switched model from {_OPENAI_PRIMARY} to {_OWN_ENDPOINT_MODEL} after {reason}; it "
+            "is the refusal fallback model of the settings"
+        ],
+    )
+    assert outcomes == [(None, []), (None, []), switched if reason else (None, [])]
+    assert seen == [_OPENAI_PRIMARY] * 3
+    assert own_seen == ([_OWN_ENDPOINT_MODEL] if reason else [])
+
+
+def _keep_changing_the_refusal_fallback(stop: threading.Event) -> None:
+    """Name and clear the refusal fallback model of the settings until *stop* is set."""
+    while not stop.wait(0.0002):
+        named = config_module.DEFAULT_CONFIG.refusal_fallback_model
+        config_module.DEFAULT_CONFIG.refusal_fallback_model = "" if named else _OWN_ENDPOINT_MODEL
+
+
+def test_a_settings_change_never_sends_a_refused_generation_to_the_declared_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A refusal reads the setting once.  While another thread keeps saving
+    the settings, a refused generation ends with the refusal or is answered
+    by the refusal fallback model it read, never by the fallback the catalog
+    declares for the refusing model, which is no recovery of such a run."""
+    monkeypatch.setattr(model_info, "USER_MY_MODELS_PATH", tmp_path / "MY_MODELS.json")
+    _register(monkeypatch, _OPENAI_PRIMARY, _OPENAI_OTHER)
+    _register(monkeypatch, _OPENAI_OTHER, None)
+    _name_refusal_fallback(monkeypatch, "")
+    stop = threading.Event()
+    changer = threading.Thread(target=_keep_changing_the_refusal_fallback, args=(stop,))
+
+    with (
+        ScriptedOpenAIServer(_RefusesPrimary(_content_policy_400(), _says_partial)) as server,
+        ScriptedOpenAIServer(_says_partial) as own_server,
+    ):
+        saved = model_info.save_custom_model(_OWN_ENDPOINT_MODEL, endpoint=own_server.base_url)
+        assert saved is None
+        changer.start()
+        try:
+            answers = [_generate(server, openai.BadRequestError)[0] for _ in range(40)]
+        finally:
+            stop.set()
+            changer.join()
+        seen, own_seen = _models_seen(server), _models_seen(own_server)
+
+    assert set(seen) == {_OPENAI_PRIMARY}
+    assert len(own_seen) == answers.count("partial")
+
+
+def test_a_fresh_installation_names_minimax_m4_and_keeps_the_model_picked(tmp_path: Path) -> None:
+    """Without ``KISS_REFUSAL_FALLBACK_MODEL`` (this suite sets it empty), a new
+    process has ``openrouter/minimax/minimax-m4`` as its refusal fallback
+    model and as the stored settings' default; a model saved in the settings
+    reaches the process, and a junk value is the default again."""
+    script = (
+        "from kiss.core.config import DEFAULT_CONFIG\n"
+        "from kiss.core.user_config import apply_config_to_env, load_config, save_config\n"
+        "print(DEFAULT_CONFIG.refusal_fallback_model)\n"
+        "print(load_config()['refusal_fallback_model'])\n"
+        "for value in ('model-picked', 7):\n"
+        "    save_config({'refusal_fallback_model': value})\n"
+        "    apply_config_to_env(load_config())\n"
+        "    print(DEFAULT_CONFIG.refusal_fallback_model)\n"
+    )
+    env = {k: v for k, v in os.environ.items() if k != "KISS_REFUSAL_FALLBACK_MODEL"}
+    done = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env | {"KISS_HOME": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert done.stdout.split() == [_MINIMAX, _MINIMAX, "model-picked", _MINIMAX], done.stderr
 
 
 _CUT_OFF_FINISH = (_tool_block("toolu_1", "finish"), '{"result": "do')
@@ -1300,3 +2048,82 @@ def test_a_stop_ends_the_wait_to_reconnect(
         stop_signal.set_thread_stop_event(None)
 
     assert ended - third_wait[0] < 2.5
+
+
+# --- OpenRouter's 402 for a key whose credits in-flight requests have reserved ---------
+
+_IN_FLIGHT_MESSAGE = (
+    "This request would exceed your available credits given your current in-flight "
+    "requests. Retry after in-flight requests settle, or add credits."
+)
+
+
+def _in_flight_402() -> Reply:
+    """OpenRouter's answer while the key's running requests hold its credits (88893a80)."""
+    return Reply(
+        status=402,
+        json_body={
+            "error": {
+                "message": _IN_FLIGHT_MESSAGE,
+                "code": 402,
+                "metadata": {
+                    "reason": "in_flight_budget_exhausted",
+                    "limit_source": "openrouter_in_flight_budget",
+                },
+            }
+        },
+    )
+
+
+def test_in_flight_refusals_are_waited_out_not_retried_three_times(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Four 402 "in_flight_budget_exhausted" refusals in a row, one more than
+    MAX_CONSECUTIVE_ERRORS, do not end the run: each is followed by a wait and the
+    same request, with no "Please try again" message added, and the fifth succeeds.
+    Twenty tasks of 2026-12-06..13 died of "3 consecutive errors" on this reply."""
+    from kiss.core import kiss_agent as kiss_agent_module
+
+    monkeypatch.setattr(kiss_agent_module, "CONNECT_RETRY_MAX_SECONDS", 0.01)
+    _register(monkeypatch, _OPENAI_PRIMARY, None)
+    refusals = [4]
+
+    def respond(request: Request) -> Reply:
+        if refusals[0]:
+            refusals[0] -= 1
+            return _in_flight_402()
+        return _responses_finish(str(request.body.get("model")))
+
+    printer = CapturePrinter()
+    with ScriptedOpenAIServer(respond) as server:
+        result = _run_openai(server, printer, _OPENAI_PRIMARY, responses_api=True)
+        bodies = [json.dumps(r.body.get("input")) for r in server.requests]
+
+    assert result == "done"
+    assert len(bodies) == 5 and len(set(bodies)) == 1
+    assert "Please try again" not in bodies[-1]
+    assert printer.notices() == [
+        f"{_OPENAI_PRIMARY}'s provider is waiting for in-flight requests to settle; "
+        f"retrying in 0 s (attempt {n} of {kiss_agent_module.MAX_IN_FLIGHT_WAITS})"
+        for n in range(1, 5)
+    ]
+
+
+def test_in_flight_refusals_that_never_settle_end_the_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A key whose credits stay reserved ends the run after MAX_IN_FLIGHT_WAITS waits,
+    naming the provider's text."""
+    from kiss.core import kiss_agent as kiss_agent_module
+
+    monkeypatch.setattr(kiss_agent_module, "CONNECT_RETRY_MAX_SECONDS", 0.01)
+    monkeypatch.setattr(kiss_agent_module, "MAX_IN_FLIGHT_WAITS", 2)
+    _register(monkeypatch, _OPENAI_PRIMARY, None)
+
+    printer = CapturePrinter()
+    with ScriptedOpenAIServer(lambda request: _in_flight_402()) as server:
+        with pytest.raises(KISSError, match="3 consecutive refusals for in-flight requests"):
+            _run_openai(server, printer, _OPENAI_PRIMARY, responses_api=True, max_steps=10)
+        sent = len(server.requests)
+
+    assert sent == 3

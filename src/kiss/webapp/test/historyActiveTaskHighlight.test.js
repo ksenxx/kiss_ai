@@ -7,10 +7,13 @@
 // highlight in media/main.js: the row of the task the visible tab
 // shows carries `.history-active-task`, its chat panel carries
 // `.history-active-chat`, and the row (or, while the panel is folded,
-// the chat's header) is scrolled into view.  No panel ever unfolds on
-// its own: folding is the user's alone.  The task the page shows is
-// read from the visible tab itself: its task_settings event and its
-// chat binding (tabs_state), re-read on every tab switch.
+// the chat's header) is scrolled into view.  One panel unfolds on its
+// own: that of the chat on screen while its tab runs a task, which
+// carries `.history-active-running` with the row of the task that
+// runs; every other fold is the user's alone.  The task the page shows
+// is read from the visible tab itself: its task_settings event, its
+// chat binding (tabs_state) and whether it runs (status), re-read on
+// every tab switch.
 //
 // Covered behavior:
 //  - the visible tab's task highlights the row of that very task and
@@ -28,7 +31,12 @@
 //  - a panel the user unfolded stays unfolded across moves away and
 //    back and across rebuilds (the row is the scroll target); a panel
 //    the user folded stays folded (the header stands in);
-//  - a running task does not unfold its chat's panel;
+//  - a task that runs in no tab on screen does not unfold its chat's
+//    panel;
+//  - the task the tab on screen runs unfolds its chat's panel and
+//    marks the chat and its own row as running, until the user folds
+//    the panel or another chat comes on screen; its end takes the
+//    marks away and scrolls nothing;
 //  - a row the filters hide is marked but its scroll waits for the
 //    filter change that shows it;
 //  - a fresh tab (no chat, no task) clears both highlights;
@@ -390,8 +398,12 @@ function testRunningTaskDoesNotUnfold() {
     '1',
     'the chat is marked running for the Running section',
   );
-  assert.ok(collapsed(win, 'chat-1'), 'a task starting does not unfold');
+  assert.ok(collapsed(win, 'chat-1'), 'a task of no tab on screen does not unfold');
   assert.ok(activeChat(win, 'chat-1'), 'the chat is highlighted');
+  assert.ok(
+    !group(win, 'chat-1').classList.contains('history-active-running'),
+    'the tab on screen runs nothing: no running mark',
+  );
   assert.deepStrictEqual(highlighted(win), [rowFor(win, 'chat-1', 2)]);
 
   // The user unfolds it; the task finishing (a rebuild) keeps that.
@@ -402,7 +414,82 @@ function testRunningTaskDoesNotUnfold() {
   assert.ok(!collapsed(win, 'chat-1'), 'the user\u2019s unfold stands');
   assert.ok(collapsed(win, 'chat-2'), 'the other chat is folded');
   win.close();
-  console.log('PASS a running task leaves the fold to the user');
+  console.log('PASS a task that runs in no tab on screen leaves the fold to the user');
+}
+
+/** The tab on screen begins (true) or ceases to run a task. */
+function tabRuns(win, running) {
+  send(win, {type: 'status', running, tabId: win._testApi.getActiveTabId()});
+}
+
+function testRunningTabUnfoldsItsChat() {
+  const {win, posted, scrolled} = boot();
+  const running = threeSessions();
+  running[1].is_running = true;
+  sendHistory(win, posted, running);
+  /** Which of chat-1's panel and the rows of its tasks 2 and 1 carry the running mark. */
+  const marks = () =>
+    [group(win, 'chat-1'), rowFor(win, 'chat-1', 2), rowFor(win, 'chat-1', 1)].map(el =>
+      el.classList.contains('history-active-running'),
+    );
+
+  // A task starts in a tab that names no chat yet: nothing unfolds.
+  // The daemon then names the chat and the task: the chat's panel
+  // unfolds, the chat and the row of the task that runs carry the
+  // running mark, and the row comes into view.
+  tabRuns(win, true);
+  sendHistory(win, posted, running);
+  assert.ok(collapsed(win, 'chat-1') && collapsed(win, 'chat-2'));
+  scrolled.length = 0;
+  showTask(win, 'chat-1', 2);
+  assert.ok(!collapsed(win, 'chat-1'), 'the running task unfolds its chat');
+  assert.ok(collapsed(win, 'chat-2'), 'no other chat unfolds');
+  assert.deepStrictEqual(marks(), [true, true, false]);
+  assert.deepStrictEqual(scrolled, [rowFor(win, 'chat-1', 2)]);
+  // Another task of the chat on screen, which does not run: the chat
+  // keeps the mark, the row shown has none.
+  showTask(win, 'chat-1', 1);
+  assert.deepStrictEqual(highlighted(win), [rowFor(win, 'chat-1', 1)]);
+  assert.deepStrictEqual(marks(), [true, false, false]);
+  showTask(win, 'chat-1', 2);
+
+  // The user folds another chat's panel, then this one: this fold is
+  // theirs from then on, through the list's refreshes, and the folded
+  // header keeps the mark.
+  clickChevron(win, 'chat-2');
+  clickChevron(win, 'chat-2');
+  assert.ok(!collapsed(win, 'chat-1'), 'folding another chat releases nothing');
+  clickChevron(win, 'chat-1');
+  send(win, {type: 'tasks_updated'});
+  running[2].cost = 1.5;
+  sendHistory(win, posted, running);
+  assert.ok(collapsed(win, 'chat-1'), 'the user\u2019s fold stands while the task runs');
+  assert.deepStrictEqual(marks(), [true, true, false]);
+
+  // The task ends: the marks go, and the list stays where the user
+  // scrolled it.
+  scrolled.length = 0;
+  tabRuns(win, false);
+  assert.deepStrictEqual(marks(), [false, false, false]);
+  assert.deepStrictEqual(scrolled, [], 'the end of a task scrolls nothing');
+  assert.ok(activeChat(win, 'chat-1'), 'the chat is still the one on screen');
+  win.close();
+
+  // A panel the running task unfolded stays so when the task ends,
+  // and folds again when another chat comes on screen: one whose tab
+  // runs nothing, which stays folded.
+  const next = boot();
+  sendHistory(next.win, next.posted, running);
+  showTask(next.win, 'chat-1', 2);
+  tabRuns(next.win, true);
+  assert.ok(!collapsed(next.win, 'chat-1'));
+  tabRuns(next.win, false);
+  assert.ok(!collapsed(next.win, 'chat-1'), 'the end of the task folds nothing');
+  showTask(next.win, 'chat-2', 3);
+  assert.ok(collapsed(next.win, 'chat-1'), 'the unfold was the task\u2019s, not the user\u2019s');
+  assert.ok(collapsed(next.win, 'chat-2'));
+  next.win.close();
+  console.log('PASS the task the tab on screen runs unfolds and marks its chat');
 }
 
 function testFilteredRowWaitsForTheFilter() {
@@ -489,6 +576,7 @@ function main() {
   testRefreshAndRebuildKeepHighlight();
   testFoldIsTheUsersAlone();
   testRunningTaskDoesNotUnfold();
+  testRunningTabUnfoldsItsChat();
   testFilteredRowWaitsForTheFilter();
   testPagePaintsFromOwnTabs();
   console.log('historyActiveTaskHighlight: all tests passed');

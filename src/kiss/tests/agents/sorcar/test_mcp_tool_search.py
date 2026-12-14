@@ -22,9 +22,11 @@ import json
 import os
 import re
 import sys
+import time
 from collections.abc import Iterable, Iterator
 from dataclasses import replace
 from pathlib import Path
+from types import FrameType
 from typing import Any
 
 import pytest
@@ -36,6 +38,8 @@ from kiss.agents.sorcar.mcp_servers import (
     make_mcp_tools,
     save_mcp_server,
 )
+from kiss.agents.sorcar.mcp_tool_search import DeferredTools
+from kiss.core import tool_interrupt
 from kiss.core.models.model_info import model
 
 _REPLAY_SERVER = '''
@@ -566,6 +570,85 @@ def test_a_call_runs_only_on_a_definition_its_conversation_already_had(project: 
     (rerun,) = _results(requests[6])
     assert json.JSONDecoder().raw_decode(rerun)[0]["tool"] == "create_issue"
     assert _calls(log) == ["call create_issue", "call list_issues", "call create_issue"]
+
+
+class _StopAtDefinition:
+    """``sys.settrace`` hook: the user's Stop on the search that starts its *count*-th definition.
+
+    The search is held there, as a slow one would be, until the Stop
+    is forced on it: the ``ToolCallInterrupted`` that ends the wait
+    also uninstalls the hook.
+    """
+
+    def __init__(self, count: int) -> None:
+        self._left = count
+
+    def __call__(self, frame: FrameType, event: str, arg: Any) -> None:
+        if event != "call" or frame.f_code is not DeferredTools._definition.__code__:
+            return
+        self._left -= 1
+        if self._left:
+            return
+        call = tool_interrupt.current_tool_call()
+        assert call is not None
+        assert tool_interrupt.interrupt_tool_call(call.thread_ident, call_id=call.call_id)
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            time.sleep(0.01)
+
+
+def test_a_definition_of_an_interrupted_search_is_not_one_the_model_has(project: Path) -> None:
+    """Sweep 2026-12-13, S7-4: a search the user stopped is answered with the interruption.
+
+    Its definitions never reached the model, so a call of one of them
+    is answered with the definition, as any first call is; one that an
+    earlier search did give still runs.
+    """
+    from kiss.agents.sorcar.sorcar_agent import SorcarAgent
+    from kiss.tests.agents.sorcar.local_model_server import (
+        MODEL,
+        finish_body,
+        serve,
+        tool_call_body,
+    )
+
+    log = _add_server(project, "tracker", TRACKER, alwaysLoad=False)
+    whoami = ("mcp_tool_call", {"name": "tracker_whoami"})
+    issue = ("mcp_tool_call", {
+        "name": "tracker_create_issue", "arguments": {"repo": "o/d", "title": "Flaky"},
+    })
+    listing = ("mcp_tool_call", {"name": "tracker_list_issues", "arguments": {"repo": "o/d"}})
+    both = "tracker_create_issue tracker_list_issues"
+    script = [
+        tool_call_body("mcp_tool_search", {"query": "tracker_whoami"}, 500),
+        tool_call_body("mcp_tool_search", {"query": both}, 500),  # stopped at its second
+        _two_calls(3, whoami, issue),
+        _two_calls(4, issue, listing),
+        finish_body("<p>done</p>"),
+    ]
+    previous = sys.gettrace()  # coverage's tracer, when measuring
+    sys.settrace(_StopAtDefinition(3))
+    try:
+        with serve(script) as (url, requests):
+            SorcarAgent("test-deferred-interrupted-search").run(
+                model_name=MODEL,
+                prompt_template="Open an issue in o/d and list its issues, then finish.",
+                work_dir=str(project),
+                model_config={"base_url": url, "api_key": "local"},
+                web_tools=False,
+                verbose=False,
+            )
+    finally:
+        sys.settrace(previous)
+    (stopped,) = _results(requests[2])
+    assert stopped.startswith(tool_interrupt.USER_INTERRUPTED_MESSAGE)
+    ran, refused = _results(requests[3])
+    assert json.JSONDecoder().raw_decode(ran)[0]["tool"] == "whoami"
+    assert refused.startswith("Not run: the definition of tracker_create_issue was not loaded.")
+    ran, refused = _results(requests[4])
+    assert json.JSONDecoder().raw_decode(ran)[0]["tool"] == "create_issue"
+    assert refused.startswith("Not run: the definition of tracker_list_issues was not loaded.")
+    assert _calls(log) == ["call whoami", "call create_issue"]
 
 
 def test_a_deferred_tool_called_by_name_in_cli_text_keeps_its_argument_types(

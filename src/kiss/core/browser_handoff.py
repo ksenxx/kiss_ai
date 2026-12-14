@@ -348,7 +348,10 @@ def my_chrome_tab(url: str) -> int:
         surface or its record has passed the reopen guard.
     """
     opening = _recent.get(url)
-    return opening.chrome_tab if opening is not None and opening.settled else 0
+    if opening is None or not opening.settled:
+        return 0
+    # A spent record stays until the next claim prunes it (:func:`_claim_locked`).
+    return opening.chrome_tab if time.monotonic() - opening.opened_at < _REOPEN_AFTER else 0
 
 
 @locked(_lock)

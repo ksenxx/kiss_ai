@@ -45,6 +45,11 @@ the guest typed.  And a loopback redirect is not listened for: the port
 is one per machine and the guest's browser is elsewhere, so the guest
 pastes the address their browser ended on and the agent hands it over
 with :func:`sign_in_callback`.
+
+A connector can hold several accounts
+(:mod:`~kiss.agents.third_party_agents.channel_accounts`), so a pending
+sign-in also belongs to the account it was started for: it is registered
+under that account, and its poll thread works on that account.
 """
 
 from __future__ import annotations
@@ -63,6 +68,7 @@ from urllib.parse import SplitResult, parse_qsl, urlencode, urlsplit
 
 import requests
 
+from kiss.agents.sorcar.channel_workspace import current_workspace, run_in_workspace
 from kiss.core import guard_proxy, user_context
 from kiss.core.brand import PRODUCT_NAME
 from kiss.core.browser_handoff import (
@@ -76,6 +82,7 @@ from kiss.core.browser_handoff import (
     release_loopback_port,
 )
 from kiss.core.config import kiss_home
+from kiss.core.tool_interrupt import call_without_injection
 
 DEVICE_CODE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
 USER_AGENT = PRODUCT_NAME
@@ -204,18 +211,21 @@ class ConsentSession:
     Subclasses implement :meth:`_poll_once` (one provider round trip
     returning the credential result or ``None`` while pending) and set
     ``verification_uri``/``user_code`` in their constructor.  At most
-    one session per user and service is active: starting a new one
-    cancels the previous one, so abandoned sessions never accumulate
-    threads, and no user can collect or cancel another user's sign-in.
+    one session per user, service and account is active: starting a new
+    one cancels the previous one, so abandoned sessions never accumulate
+    threads, and no user can collect or cancel another user's sign-in,
+    nor one account another account's.
     """
 
-    _active: dict[str | tuple[str, str], ConsentSession] = {}
+    _active: dict[str | tuple[str, ...], ConsentSession] = {}
     _registry_lock = threading.Lock()
 
     def __init__(self, service: str, lifetime: float, interval: float) -> None:
         self.service = service
-        # Whose sign-in this is: the store of the user who started it.
+        # Whose sign-in this is: the store of the user who started it,
+        # and the account it was started for.
         self.store = str(kiss_home())
+        self.account = current_workspace()
         self.verification_uri = ""
         self.user_code = ""
         # True when ``verification_uri`` already carries the code.
@@ -233,21 +243,29 @@ class ConsentSession:
         self._interval = interval
         self._deadline = time.monotonic() + lifetime
         self._cancelled = False
+        # The poll thread works for the user and on the account of the
+        # code that starts the sign-in.
         self._thread = threading.Thread(
             target=user_context.run_in,
-            args=(user_context.current(), self._run_guarded),
+            args=(user_context.current(), run_in_workspace, self.account, self._run_guarded),
             daemon=True,
         )
 
     @staticmethod
-    def _key(service: str) -> str | tuple[str, str]:
+    def _key(service: str) -> str | tuple[str, ...]:
         """Return the registry key of *service*'s sign-in of whoever is current.
 
         The owner's is the service name.  A guest's adds the guest's
         store, where that guest's connector files live, so two users'
-        sign-ins to the same service are two entries.
+        sign-ins to the same service are two entries.  A sign-in for
+        another account than ``default`` adds the account
+        (:func:`~kiss.agents.sorcar.channel_workspace.current_workspace`),
+        so two accounts' sign-ins are two entries as well.
         """
         ctx = user_context.current()
+        account = current_workspace()
+        if account != "default":
+            return ("" if ctx is None else str(ctx.store), service, account)
         return service if ctx is None else (str(ctx.store), service)
 
     def _run_guarded(self) -> None:
@@ -312,15 +330,35 @@ class ConsentSession:
         """Make this the active session of its service and start polling.
 
         A previously started, still-pending session of the same user
-        for the same service is cancelled first.
+        for the same service is cancelled.  The session enters the
+        registry with its poll thread running, in one step under the
+        registry's lock, so :meth:`finish` never finds a session whose
+        thread it cannot wait for.
+
+        Raises:
+            RuntimeError: When the session was cancelled before it got
+                here (a sign-in started after it took its redirect
+                port, and that one stays the active one), or when its
+                poll thread cannot be started.  The session is then
+                cancelled, which frees what it holds, and the registry
+                is as it was.
         """
         key = self._key(self.service)
-        with ConsentSession._registry_lock:
-            previous = ConsentSession._active.pop(key, None)
-            ConsentSession._active[key] = self
+        try:
+            with ConsentSession._registry_lock:
+                if self._cancelled:
+                    raise RuntimeError(
+                        f"this {self.service} sign-in was replaced by a newer sign-in "
+                        "before it started"
+                    )
+                call_without_injection(self._thread.start)
+                previous = ConsentSession._active.pop(key, None)
+                ConsentSession._active[key] = self
+        except BaseException:
+            self.cancel()
+            raise
         if previous is not None:
             previous.cancel()
-        self._thread.start()
 
     @classmethod
     def finish(
@@ -550,16 +588,33 @@ class _CallbackHandler(BaseHTTPRequestHandler):
 
 
 class _LoopbackServer(HTTPServer):
-    """Loopback redirect server bound to one :class:`LoopbackPkceSession`."""
+    """Loopback redirect server held by one :class:`LoopbackPkceSession` at a time."""
 
     allow_reuse_address = True
 
     def __init__(self, port: int, callback_path: str, session: LoopbackPkceSession) -> None:
         self.callback_path = callback_path
+        # The sign-in that holds the server: a redirect none claims is its to refuse.
         self.session = session
+        # Set by the last sign-in that held the server: the serving loop ends.
+        self.closing = False
         # The daemon's listener for a sign-in of another machine gives way.
         release_loopback_port(port)
         super().__init__(("127.0.0.1", port), _CallbackHandler)
+
+    def serve(self) -> None:
+        """Answer redirect requests until told to close, then close the socket.
+
+        The socket is closed here, on the serving thread: closing it from
+        another thread while ``handle_request`` is blocked in ``select``
+        keeps the kernel socket (and the port) alive until that call
+        returns, so a replacing session would fail to bind.
+        """
+        try:
+            while not self.closing:
+                self.handle_request()
+        finally:
+            self.server_close()
 
 
 class LoopbackPkceSession(ConsentSession):
@@ -584,11 +639,17 @@ class LoopbackPkceSession(ConsentSession):
     and the pasted callback URL reaches it through :meth:`deliver`.  So
     does the redirect of a guest whose browser runs on this machine
     when it lands on the owner's listener, which keeps its own sign-in.
+    And so does the redirect of a sign-in for another account of the
+    listening one's service: the two wait side by side, and the one
+    without the port gets the listener as it is, its socket open, when
+    the one that holds it ends (:meth:`_close_server`).
     """
 
     loopback = True
     _port_lock = threading.RLock()
     _port_owner: LoopbackPkceSession | None = None
+    # The sign-ins that wait on the owner's listener (:meth:`_listen`), oldest first.
+    _port_heirs: list[LoopbackPkceSession] = []
 
     def __init__(
         self,
@@ -646,35 +707,58 @@ class LoopbackPkceSession(ConsentSession):
         self.verification_uri = f"{provider.authorize_url}?{urlencode(query)}"
 
     def _listen(self, redirect: SplitResult) -> None:
-        """Take the redirect port from its previous owner and serve it."""
+        """Take the redirect port from its previous owner and serve it.
+
+        The pending sign-in of another account of this service, on this
+        redirect address, keeps the port instead: one account's sign-in
+        does not end another's.  Its listener hands this session the
+        redirect that carries this session's state
+        (:class:`_CallbackHandler`), and this session gets the listener
+        when the one that holds it ends (:meth:`_close_server`).
+
+        An earlier sign-in of this session's own account ends here,
+        whether it holds the port or waits on it: one that has not
+        registered yet is refused when it does (:meth:`register`), so
+        it never replaces this one.
+        """
         with LoopbackPkceSession._port_lock:
-            owner = LoopbackPkceSession._port_owner
-            if owner is not None:
+            # Ending an owner may pass its listener on to a sign-in that
+            # waited on it, which is then the owner to look at.
+            while (owner := LoopbackPkceSession._port_owner) is not None:
+                # Only a sign-in still under way is waited on: the listener
+                # of one that ended closes, and is not passed on any more.
+                if (
+                    owner._pending()
+                    and owner.service == self.service
+                    and owner.account != self.account
+                    and owner.redirect_uri == self.redirect_uri
+                ):
+                    heirs = LoopbackPkceSession._port_heirs
+                    for earlier in [heir for heir in heirs if heir.account == self.account]:
+                        earlier.cancel()
+                    heirs.append(self)
+                    return
                 owner.cancel()
             server = _LoopbackServer(redirect.port or 80, redirect.path or "/", self)
             server.timeout = 0.25
-            self._server = server
-            self._server_thread = threading.Thread(
-                target=self._serve, args=(server,), daemon=True
-            )
-            self._server_thread.start()
-            # Published only once fully set up: a concurrent constructor
-            # cancels the owner, which joins its serving thread.
-            LoopbackPkceSession._port_owner = self
+            thread = threading.Thread(target=server.serve, daemon=True)
+            try:
+                # The owner is named before its thread runs, so nothing that
+                # ends the start leaves a listener no sign-in can close.
+                self._server, self._server_thread = server, thread
+                LoopbackPkceSession._port_owner = self
+                call_without_injection(thread.start)
+            except BaseException:
+                # No thread to be had, or a Stop: a thread that runs all the
+                # same ends at its first look at ``closing``.
+                server.closing = True
+                server.server_close()
+                LoopbackPkceSession._port_owner = None
+                raise
 
-    def _serve(self, server: _LoopbackServer) -> None:
-        """Answer redirect requests until the session stops, then close the socket.
-
-        The socket is closed here, on the serving thread: closing it from
-        another thread while ``handle_request`` is blocked in ``select``
-        keeps the kernel socket (and the port) alive until that call
-        returns, so a replacing session would fail to bind.
-        """
-        try:
-            while not self._cancelled and self.result is None and not self.error:
-                server.handle_request()
-        finally:
-            server.server_close()
+    def _pending(self) -> bool:
+        """Return whether the sign-in still waits for its redirect or its code's exchange."""
+        return not self._cancelled and self.result is None and not self.error
 
     def deliver(self, callback_url: str) -> bool:
         """Take the redirect the user's browser could not deliver itself.
@@ -700,26 +784,48 @@ class LoopbackPkceSession(ConsentSession):
         return True
 
     def cancel(self) -> None:
-        """Stop polling and release the redirect port."""
+        """Stop polling and give up the redirect server."""
         super().cancel()
         self._close_server()
 
     def _close_server(self) -> None:
-        """Wait for the redirect server to close and give up port ownership.
+        """Pass the redirect server on to a waiting sign-in, or wait for it to close.
 
         Every caller has already set a stop condition (cancel, result or
-        error), so the serving loop exits within one ``handle_request``
-        timeout.  A guest's session has no server to close.
+        error).  A pending sign-in that waited on this listener
+        (:meth:`_listen`) gets it as it is, its socket open and its
+        thread serving, so no redirect is refused between the two.  With
+        none waiting the serving loop exits within one ``handle_request``
+        timeout and the port is free.  A session that holds no server (a
+        guest's, one that waits, one that passed its server on) has none
+        to close.
+
+        The session stays the port's owner until the listener is closed
+        or in its heir's hands: a call that is interrupted in its wait
+        (a Stop, a ``KeyboardInterrupt``) leaves the listener to the
+        next call, the poll thread's own or the next sign-in's, which
+        ends what this one began.
         """
-        if self._server is None:
-            return
         with LoopbackPkceSession._port_lock:
-            if LoopbackPkceSession._port_owner is self:
-                LoopbackPkceSession._port_owner = None
-            self._server_thread.join()
+            if LoopbackPkceSession._port_owner is not self:
+                return
+            server = self._server
+            assert server is not None  # set before the session was named the owner
+            heirs = LoopbackPkceSession._port_heirs
+            heirs[:] = [session for session in heirs if session._pending()]
+            heir = heirs[0] if heirs else None
+            if heir is None:
+                server.closing = True
+                self._server_thread.join()
+            else:
+                heir._server, heir._server_thread = server, self._server_thread
+                server.session = heir
+            LoopbackPkceSession._port_owner = heir
+            del heirs[:1]
+            self._server = None
 
     def _run(self) -> None:
-        """Poll for the redirect, then release the port."""
+        """Poll for the redirect, then give up the redirect server."""
         try:
             super()._run()
         finally:

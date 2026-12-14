@@ -59,10 +59,10 @@ from kiss.core.memoryfield.pages import (
     MemoryDir,
     page_summary,
     page_title,
+    read_page_bytes,
     split_frontmatter,
 )
 from kiss.core.memoryfield.statements import STATEMENT_FORMAT, page_statements
-from kiss.core.utils import read_bytes_waiting_for_writer
 
 if TYPE_CHECKING:
     import numpy as np
@@ -736,7 +736,12 @@ class VectorIndex:
         are then written in one short transaction, so an interrupted build
         keeps the batches it finished.  A page that changes while it is being
         embedded is left for the next sync rather than stored with a stale
-        vector.
+        vector.  That check and the write of the batch's rows are made under
+        the memory's lock, and so is the removal of the rows of missing
+        pages, after the directory is listed again (a page that is back
+        keeps its row): a :meth:`MemoryDir.write` or :meth:`MemoryDir.delete`
+        of the page waits for the transaction, so the sync that follows it
+        finds the row and brings it in line.
 
         Every write is an optimistic compare-and-swap against the snapshot
         of the index this sync started from.  Each row carries a
@@ -751,9 +756,10 @@ class VectorIndex:
         category.  (Recording a stat key for an unchanged row, or the
         current format for a kept one, is not a content write: it applies
         only while the row still holds the digest and the format it was
-        verified against.)  Two things the CAS cannot see: the disk —
-        a page deleted after its post-embed check keeps (or gains) a row
-        until the next sync drops it, exactly as with a single sync — and a
+        verified against.)  Two things neither the CAS nor the lock can
+        see: a page changed or deleted after its post-embed check by
+        something that takes no lock (an editor), whose row stays as
+        checked until the next sync, and a
         still-running process on the pre-``revision`` code, whose rows land
         with the column default ``0`` and are matched (or blindly replaced
         by that process) until every writer runs this version.  Both are
@@ -781,6 +787,12 @@ class VectorIndex:
         Returns:
             A :class:`SyncReport` with per-category counts of the writes
             that were actually applied.
+
+        Raises:
+            TimeoutError: If another process holds the memory's lock past
+                :data:`~kiss.core.memoryfield.pages.MUTATION_LOCK_TIMEOUT`
+                when rows are to be written or removed; the batches written
+                before are kept.
         """
         started = time.monotonic()
         unchanged = 0
@@ -834,7 +846,7 @@ class VectorIndex:
                 continue
             try:
                 path = self.memory.page_path(name)  # refuses a page swapped for a symlink
-                data = read_bytes_waiting_for_writer(path)
+                data = read_page_bytes(path)
             except FileNotFoundError:
                 # Deleted by another process since the scan: its row (if
                 # any) is stale and is removed below.
@@ -891,35 +903,43 @@ class VectorIndex:
                 break
             vectors = iter(_embed_all(self.embed, [text for item in batch for text in item[4]]))
             rows = []
-            for filename, digest, raw, key, inputs in batch:
-                vector, *statement_vectors = itertools.islice(vectors, len(inputs))
-                path = self.memory.root / filename  # validated by page_path above
-                try:
-                    changed = hashlib.sha256(read_bytes_waiting_for_writer(path)).digest() != digest
-                    mtime = path.stat().st_mtime
-                except FileNotFoundError:
-                    changed, mtime = True, 0.0  # deleted mid-embed; skipped below
-                if changed:
-                    logger.info(
-                        "%s changed while being embedded; it will be indexed on the next sync",
-                        filename,
+            with self.memory._mutation_lock():  # no write or delete between check and rows
+                for filename, digest, raw, key, inputs in batch:
+                    vector, *statement_vectors = itertools.islice(vectors, len(inputs))
+                    path = self.memory.root / filename  # validated by page_path above
+                    try:
+                        data = read_page_bytes(path)
+                        changed = hashlib.sha256(data).digest() != digest
+                        mtime = path.stat().st_mtime
+                    except FileNotFoundError:
+                        changed, mtime = True, 0.0  # deleted mid-embed; skipped below
+                    if changed:
+                        logger.info(
+                            "%s changed while being embedded; it will be indexed on the next sync",
+                            filename,
+                        )
+                        continue
+                    rows.append(
+                        (
+                            filename,
+                            _frontmatter_json(split_frontmatter(raw)[0]),
+                            mtime,
+                            digest,
+                            serialize_float32(normalize(vector)),
+                            EMBEDDING_INPUT_FORMAT,
+                            key,
+                            serialize_float16(statement_vectors) if self.statements else None,
+                        )
                     )
-                    continue
-                rows.append(
-                    (
-                        filename,
-                        _frontmatter_json(split_frontmatter(raw)[0]),
-                        mtime,
-                        digest,
-                        serialize_float32(normalize(vector)),
-                        EMBEDDING_INPUT_FORMAT,
-                        key,
-                        serialize_float16(statement_vectors) if self.statements else None,
-                    )
-                )
-            report = self._write(stored, rows, [], [], report, generation)
+                report = self._write(stored, rows, [], [], report, generation)
         if stale:
-            report = self._write(stored, [], [], stale, report, generation)
+            with self.memory._mutation_lock():
+                # A page that is back since the scan keeps its row: the row's
+                # revision does not tell (a sync that found the page again,
+                # unchanged, wrote nothing).
+                pages = self.memory.page_stats()
+                stale = [filename for filename in stale if filename[:-3] not in pages]
+                report = self._write(stored, [], [], stale, report, generation)
         return report
 
     def _write(

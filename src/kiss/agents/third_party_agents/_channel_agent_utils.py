@@ -6,29 +6,39 @@
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import functools
 import hashlib
 import json
 import logging
 import math
+import os
 import re
 import secrets
+import shutil
 import sys
 import time as _time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 from kiss.agents.seas.base.base_sea import BaseSea
+from kiss.agents.sorcar.channel_workspace import (
+    current_workspace,
+    use_workspace,
+    use_workspace_in_process,
+)
 from kiss.agents.sorcar.my_chrome import use_my_chrome
+from kiss.agents.third_party_agents import channel_accounts
 from kiss.agents.third_party_agents._device_auth import sign_in_callback
 from kiss.core import guard_proxy, user_context
 from kiss.core.brand import HOME_DIR
 from kiss.core.config import kiss_home
-from kiss.core.file_lock import lock_exclusive, unlock
+from kiss.core.file_lock import exclusive_file_lock, lock_exclusive, unlock
 from kiss.core.utils import atomic_write_text
 
 logger = logging.getLogger(__name__)
@@ -60,6 +70,133 @@ def summary_for_reply(result: str) -> str | None:
         return None
     return summary
 
+
+_CONTINUATIONS = frozenset({"next_page_token", "page_token", "next_cursor"})
+"""The keys under which the result of a tool that lists by pages names the page that follows."""
+
+
+def _cut(
+    root: dict[str, Any], holder: Any, key: Any, least: int, limit: int, indent: int | None
+) -> None:
+    """Cut the string or list ``holder[key]`` to the longest prefix with which *root* fits.
+
+    Args:
+        root: The whole result, which contains *holder*.
+        holder: The dict or list that holds the value to cut.
+        key: The value's key or index in *holder*.
+        least: The shortest prefix to keep, even if *root* still does not fit.
+        limit: The maximum length of the encoded *root*.
+        indent: The ``json.dumps`` indent.
+    """
+    value = holder[key]
+    low, high = least, len(value) - 1
+    while low < high:
+        middle = (low + high + 1) // 2
+        holder[key] = value[:middle]
+        if len(json.dumps(root, indent=indent)) <= limit:
+            low = middle
+        else:
+            high = middle - 1
+    holder[key] = value[:low]
+
+
+def _shorten(root: dict[str, Any], holder: Any, limit: int, indent: int | None) -> bool:
+    """Shorten the largest string or collection in *holder*, in place.
+
+    A string or a list of several items is cut to the longest prefix
+    with which *root* fits (a list keeps its first item); a collection
+    of one item is shortened inside.  The ``id`` of a record is never
+    cut, nor is a record emptied: a prefix of an id names nothing.
+
+    Args:
+        root: The whole result, which contains *holder*.
+        holder: A dict or list of decoded JSON values.
+        limit: The maximum length of the encoded *root*.
+        indent: The ``json.dumps`` indent.
+
+    Returns:
+        Whether anything was removed.
+    """
+    keys = range(len(holder)) if isinstance(holder, list) else list(holder)
+    for _, key in sorted(((len(json.dumps(holder[k])), k) for k in keys), reverse=True):
+        value = holder[key]
+        if (holder is root and key in _CONTINUATIONS) or key == "id":
+            continue  # a part of a continuation continues nothing, a part of an id names nothing
+        if isinstance(value, str) and value:
+            _cut(root, holder, key, 0, limit, indent)
+            return True
+        if isinstance(value, list) and len(value) > 1:
+            _cut(root, holder, key, 1, limit, indent)
+            return True
+        if isinstance(value, (list, dict)) and _shorten(root, value, limit, indent):
+            return True
+    return False
+
+
+def dump_bounded(payload: dict[str, Any], limit: int = 8000, indent: int | None = 2) -> str:
+    """Serialize a tool result to JSON text of at most *limit* characters.
+
+    Slicing the encoded text cuts inside a JSON token and drops whatever
+    follows (a continuation token, the closing braces).  This shortens
+    the values instead (:func:`_shorten`) until the text fits and marks
+    the result ``"truncated": true``.  A continuation
+    (:data:`_CONTINUATIONS`) is never cut, and a page that lost items is
+    returned without it: it names what follows the whole page, so it
+    would skip them.  Such a page is one to ask for again in smaller
+    pieces (:func:`fitting`).  A result that is too long with all of
+    that cut (a continuation or the id of a record takes the room) is
+    answered with an error of its own.  *payload* is not modified.
+
+    Args:
+        payload: The result to serialize.
+        limit: The maximum length of the returned text.
+        indent: The ``json.dumps`` indent.
+
+    Returns:
+        Valid JSON text.
+    """
+    text = json.dumps(payload, indent=indent)
+    if len(text) <= limit:
+        return text
+    shortened = {**json.loads(text), "truncated": True}
+    lengths = {key: len(value) for key, value in shortened.items() if isinstance(value, list)}
+    text = json.dumps(shortened, indent=indent)
+    while len(text) > limit and _shorten(shortened, shortened, limit, indent):
+        text = json.dumps(shortened, indent=indent)
+    if any(len(shortened[key]) < length for key, length in lengths.items()):
+        for key in _CONTINUATIONS:
+            shortened.pop(key, None)
+        text = json.dumps(shortened, indent=indent)
+    if len(text) > limit:
+        return json.dumps({"ok": False, "error": f"The result does not fit in {limit} characters."})
+    return text
+
+
+def fitting(payload: dict[str, Any], key: str, limit: int = 8000, indent: int | None = 2) -> int:
+    """Return how many items of the page ``payload[key]`` a result of *limit* characters holds.
+
+    A tool that lists by pages asks for a page of that many items when
+    its page holds more: the shorter page comes with a continuation of
+    its own, where :func:`dump_bounded` would cut the page and leave
+    the continuation out.
+
+    Args:
+        payload: A tool result.
+        key: The key of its list of items; a result without it (an error) has none.
+        limit: The maximum length of the encoded result.
+        indent: The ``json.dumps`` indent.
+
+    Returns:
+        The length of the longest prefix of the list with which
+        *payload* fits; 1 when not even its first item fits.
+    """
+    if key not in payload or len(json.dumps(payload, indent=indent)) <= limit:
+        return len(payload.get(key, ()))
+    page = dict(payload)
+    _cut(page, page, key, 1, limit, indent)
+    return len(page[key])
+
+
 _NON_TOOL_METHODS = frozenset(
     {
         "connect",
@@ -75,7 +212,11 @@ _NON_TOOL_METHODS = frozenset(
         "get_tool_methods",
         "poll_thread_messages",
         "ack_message",
+        "reply_route",
         "bind_channel_state",
+        "poll_saved",
+        # The read-only reader of kiss.agents.third_party_agents.recent_messages.
+        "recent_messages",
     }
 )
 
@@ -179,6 +320,12 @@ class ToolMethodBackend:
         ]
 
 
+# What reading a JSON file raises for the file as it is on disk: it cannot be
+# read; it is not UTF-8, not JSON, or holds an integer past Python's digit
+# limit (each a ``ValueError``); it nests deeper than the parser goes.
+_UNREADABLE_JSON = (OSError, ValueError, RecursionError)
+
+
 def load_json_config(path: Path, required_keys: tuple[str, ...]) -> dict[str, str] | None:
     """Load a JSON config file containing string values.
 
@@ -194,7 +341,7 @@ def load_json_config(path: Path, required_keys: tuple[str, ...]) -> dict[str, st
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
+    except _UNREADABLE_JSON:
         return None
     if not isinstance(data, dict):
         return None
@@ -204,6 +351,22 @@ def load_json_config(path: Path, required_keys: tuple[str, ...]) -> dict[str, st
     for key, value in data.items():
         result[str(key)] = "" if value is None else str(value)
     return result
+
+
+def config_lock_path(path: Path) -> Path:
+    """Return the path of the lock file of the config file at *path*.
+
+    Args:
+        path: The config file.
+
+    Returns:
+        Its ``<name>.lock`` sibling, which :func:`config_file_lock` locks.
+
+    Raises:
+        ValueError: When it is a link and the bound account is not
+            ``default`` (:func:`.channel_accounts.not_a_link`).
+    """
+    return channel_accounts.not_a_link(path.parent / (path.name + ".lock"))
 
 
 @contextlib.contextmanager
@@ -231,9 +394,12 @@ def config_file_lock(path: Path) -> Iterator[None]:
 
     Yields:
         None while the lock is held.
+
+    Raises:
+        ValueError: When the lock file is a link and the bound account
+            is not ``default`` (:func:`.channel_accounts.open_beside`).
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path.parent / (path.name + ".lock"), "a+b") as lock_file:
+    with channel_accounts.open_beside(config_lock_path(path)) as lock_file:
         lock_exclusive(lock_file)
         try:
             yield
@@ -324,13 +490,56 @@ def clear_json_config(path: Path) -> None:
             path.unlink()
 
 
+def save_refreshed_tokens(
+    path: Path, refresh_token: str, tokens: dict[str, str]
+) -> dict[str, str] | None:
+    """Save the *tokens* that a refresh grant answered into the config they were refreshed from.
+
+    A gateway, a tool of an agent or the status probe has a token that
+    is about to expire refreshed, and the provider answers a while
+    later.  By then the account may have been signed out or deleted
+    (:func:`delete_named_account`, Slack's ``_remove_workspace``), or
+    signed in anew.  Written there, the answer would bring the deleted
+    account back, its folder and its credential, or replace the newer
+    sign-in.  So the tokens go only into a config that still holds
+    *refresh_token*, the one the grant was made with, and for a config
+    that is gone nothing is made, not its lock file either.
+
+    :func:`state_changes` is held for the look and the write, so the
+    deletion of the account comes before both or after both, and
+    :func:`config_file_lock`, so a sign-in or a clear does.  No request
+    to the provider is made under either.
+
+    Args:
+        path: The config file of the bound account.
+        refresh_token: The refresh token the grant was made with.
+        tokens: The keys the grant renews (``access_token``,
+            ``refresh_token``, ``expires_at``).
+
+    Returns:
+        The config as it is stored now: with *tokens* when they were
+        saved, else what another refresh or sign-in stored, and
+        ``None`` when no sign-in is stored any more.
+    """
+    with state_changes():
+        if not path.exists():
+            return None
+        with config_file_lock(path):
+            stored = load_json_config(path, ("access_token",))
+            if stored is not None and stored.get("refresh_token") == refresh_token:
+                stored.update(tokens)
+                write_private_file(path, json.dumps(stored, indent=2))
+            return stored
+
+
 def enroll_credential(
     path: Path,
     metadata: dict[str, str] | None,
     service: str,
-    credential: dict[str, Any],
+    credential: dict[str, Any] | None,
     hosts: tuple[str, ...] = (),
     insecure_hosts: tuple[str, ...] = (),
+    scopes: tuple[str, ...] = (),
 ) -> None:
     """Store a Muse vault credential and its ``config.json`` metadata as one enrollment.
 
@@ -350,11 +559,15 @@ def enroll_credential(
         metadata: The non-secret settings to write, or ``None`` to
             delete the file.
         service: The Muse vault service name.
-        credential: The credential to store.
+        credential: The credential to store; ``None`` for a
+            configuration without a secret, which drops the one the
+            vault holds.
         hosts: Origins the credential may be injected into.
         insecure_hosts: The subset of *hosts* allowed over plain HTTP.
+        scopes: The scopes the credential was granted.
     """
     from kiss.agents.third_party_agents.muse_auth.client import (
+        clear_credentials,
         credential_generation,
         store_credentials,
     )
@@ -367,7 +580,12 @@ def enroll_credential(
         generation = credential_generation(service)
         try:
             _replace_config(path, None if metadata is None else json.dumps(metadata, indent=2))
-            store_credentials(service, credential, [], hosts=hosts, insecure_hosts=insecure_hosts)
+            if credential is None:
+                clear_credentials(service, generation)
+            else:
+                store_credentials(
+                    service, credential, list(scopes), hosts=hosts, insecure_hosts=insecure_hosts
+                )
         except BaseException:
             if not _vault_moved_on(service, generation):
                 _replace_config(path, previous)
@@ -396,6 +614,36 @@ def _replace_config(path: Path, text: str | None) -> None:
         write_private_file(path, text)
 
 
+def clear_enrollment(path: Path, service: str) -> None:
+    """Delete a connector's ``config.json`` and its Muse vault credential as one clear.
+
+    With Muse-auth on it is :func:`enroll_credential` with nothing to
+    store, whose :func:`config_file_lock` is held across both removals:
+    a sign-in in another thread or process lands whole before the clear
+    (and is cleared whole) or whole after it (and stays whole), never
+    its metadata without its credential.  A clear that fails at either
+    step (the file cannot be removed, or the vault cannot be asked
+    because no daemon can be started) raises with the sign-in whole:
+    the vault is asked only once the file is gone, and the file is put
+    back when the vault still holds the credential.  The clear names
+    the credential generation read under the lock: the daemon may run
+    it after its caller is gone and the lock is free again, and a
+    sign-in stored by then stays.  While Muse-auth is off only the file
+    is removed, under the same lock.
+
+    Args:
+        path: The connector's ``config.json``.
+        service: The Muse vault service name.
+    """
+    from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
+
+    if muse_auth_enabled():
+        enroll_credential(path, None, service, None)
+        return
+    with config_file_lock(path):
+        path.unlink(missing_ok=True)
+
+
 class ChannelConfig:
     """Encapsulates the 4-function config persistence pattern used by channel agents.
 
@@ -405,11 +653,17 @@ class ChannelConfig:
     Args:
         channel_dir: Directory for this channel (e.g. ``~/.kiss/third_party_agents/discord``).
         required_keys: Keys that must be present and non-empty for a valid config.
+        subdir: For a second config of a channel (Discord's webhook), the
+            folder of its file inside each account's folder; ``""`` for the
+            channel's own config.
     """
 
-    def __init__(self, channel_dir: Path, required_keys: tuple[str, ...]) -> None:
+    def __init__(
+        self, channel_dir: Path, required_keys: tuple[str, ...], subdir: str = ""
+    ) -> None:
         self._channel_dir = channel_dir
         self.required_keys = required_keys
+        self._subdir = subdir
         self._kiss_relative_dir: Path | None = None
         # The homes a channel dir may have been built under: the current
         # one (the bundled agents' ``kiss_home() / ...`` constants), the
@@ -437,12 +691,45 @@ class ChannelConfig:
         user has their own file; a channel dir outside every KISS home
         would be one file for all users, so a guest's is kept in the
         store under the dir's name.
+
+        That is the file of the account ``default``.  Code bound to
+        another account
+        (:func:`~kiss.agents.sorcar.channel_workspace.current_workspace`)
+        gets that account's file, in ``accounts/<account>/`` of the same
+        dir (:meth:`account_path`).
+
+        Raises:
+            ValueError: When the bound account is no account name, or a
+                link is on the way to its file.
+        """
+        return self.account_path(self._subdir, "config.json")
+
+    def account_path(self, *parts: str) -> Path:
+        """Return the path of a file or folder the bound account keeps in this channel's dir.
+
+        Every file of an account is named through here: its configs,
+        the state of its gateway, the store of a program it runs.
+
+        Args:
+            *parts: The names from the account's folder down to the file;
+                none for the folder itself.
+
+        Returns:
+            The path in the channel's dir for the account ``default``,
+            in ``accounts/<account>/`` of it for another one
+            (:func:`channel_accounts.path`).
+
+        Raises:
+            ValueError: When the bound account is no account name, or a
+                link is on the way from the channel's dir to the path.
         """
         if self._kiss_relative_dir is not None:
-            return kiss_home() / self._kiss_relative_dir / "config.json"
-        if user_context.current() is not None:
-            return kiss_home() / "third_party_agents" / self._channel_dir.name / "config.json"
-        return self._channel_dir / "config.json"
+            channel_dir = kiss_home() / self._kiss_relative_dir
+        elif user_context.current() is not None:
+            channel_dir = kiss_home() / "third_party_agents" / self._channel_dir.name
+        else:
+            channel_dir = self._channel_dir
+        return channel_accounts.path(channel_dir, *parts)
 
     def load(self) -> dict[str, str] | None:
         """Load the config, returning ``None`` if missing or invalid.
@@ -466,7 +753,7 @@ class ChannelConfig:
         """
         try:
             data = json.loads(self.path.read_text())
-        except (OSError, ValueError):
+        except _UNREADABLE_JSON:
             return None
         if not isinstance(data, dict):
             return None
@@ -493,7 +780,7 @@ class ChannelConfig:
             if not isinstance(value, str):
                 return ""
             value.encode()
-        except (OSError, ValueError, AttributeError, RecursionError):
+        except (*_UNREADABLE_JSON, AttributeError):
             return ""
         return value
 
@@ -526,25 +813,33 @@ class ChannelConfig:
             secret_keys: Keys holding real credentials (e.g. ``("token",)``).
         """
         with config_file_lock(self.path):
-            try:
-                cfg = json.loads(self.path.read_text())
-            except (OSError, ValueError):
-                return
-            if not isinstance(cfg, dict) or not any(k in cfg for k in secret_keys):
-                return
-            kept = {str(k): str(v) for k, v in cfg.items() if k not in secret_keys and v}
-            if kept:
-                write_private_file(self.path, json.dumps(kept, indent=2))
-            else:
-                try:
-                    self.path.unlink()
-                except FileNotFoundError:
-                    pass
+            self.scrub_secrets_locked(secret_keys)
+
+    def scrub_secrets_locked(self, secret_keys: tuple[str, ...]) -> None:
+        """:meth:`scrub_secrets` for a caller that already holds :func:`config_file_lock`.
+
+        A migration that reads the config, stores its secret in the
+        vault and scrubs it holds the lock across all three steps, so
+        the file it scrubs is the file it migrated: a concurrent save or
+        enrollment lands whole before the read or whole after the scrub.
+
+        Args:
+            secret_keys: Keys holding real credentials (e.g. ``("token",)``).
+        """
+        try:
+            cfg = json.loads(self.path.read_text())
+        except _UNREADABLE_JSON:
+            return
+        if not isinstance(cfg, dict) or not any(k in cfg for k in secret_keys):
+            return
+        kept = {str(k): str(v) for k, v in cfg.items() if k not in secret_keys and v}
+        _replace_config(self.path, json.dumps(kept, indent=2) if kept else None)
 
 
 _BREAKER_FAILURE_LIMIT = 5
 _BREAKER_PAUSE_SECONDS = 900.0
 _MAX_THREADS_PER_TICK = 20
+_THREAD_PAGE_SIZE = 100
 _THREAD_MAX_AGE_SECONDS = 7 * 24 * 3600.0
 
 
@@ -561,6 +856,39 @@ def _ts_float(value: Any) -> float:
         return float(value)
     except (TypeError, ValueError):
         return 0.0
+
+
+def _thread_replies(
+    poll_thread: Callable[..., Any], channel_id: str, thread_ts: str, oldest: str
+) -> list[dict[str, Any]]:
+    """Return the replies of a thread from *oldest* on, read a page at a time.
+
+    A backend returns the oldest replies from *oldest* on, as many as it
+    is asked for, and the cursor past them; fewer only when the thread
+    has no more.  What a service itself cuts short of that is the
+    backend's to read on (Slack names the next page in its answer, and
+    its backend follows it): how many replies one answer of the service
+    holds says nothing about the end of the thread.  A full page may
+    have been cut: the read goes on from its cursor until a page is not
+    full or its cursor did not move.  So a reply past the first page is
+    found, however many bot posts and ignored replies come before it.
+
+    Args:
+        poll_thread: The backend's ``poll_thread_messages``.
+        channel_id: Channel ID containing the thread.
+        thread_ts: The thread parent timestamp.
+        oldest: Where to start: a timestamp of the thread, or ``"0"``.
+
+    Returns:
+        The replies of every page, in the order they were returned.
+    """
+    replies: list[dict[str, Any]] = []
+    while True:
+        page, cursor = poll_thread(channel_id, thread_ts, oldest, limit=_THREAD_PAGE_SIZE)
+        replies += page
+        if len(page) < _THREAD_PAGE_SIZE or not cursor or cursor == oldest:
+            return replies
+        oldest = cursor
 
 
 def _message_ts(msg: dict[str, Any]) -> float:
@@ -580,8 +908,8 @@ def default_channel_state() -> dict[str, Any]:
 
     Returns:
         A state dict with empty ``threads``/``ledger``/``approved_users``/
-        ``pending_pairing``/``pending_envelopes`` collections and zeroed
-        ``failures``/``paused_until`` counters.
+        ``pending_pairing``/``pending_envelopes``/``inbox_claim``
+        collections and zeroed ``failures``/``paused_until`` counters.
     """
     return {
         "threads": {},
@@ -593,6 +921,7 @@ def default_channel_state() -> dict[str, Any]:
         "cursor": "0",
         "thread_rotation": 0,
         "pending_envelopes": [],
+        "inbox_claim": [],
     }
 
 
@@ -603,7 +932,9 @@ def _pending_envelope(entry: dict[str, Any]) -> dict[str, Any]:
     written in, when that is not the sender's direct chat: a group) as a
     string and ``own`` (written by the account's owner from another device)
     as ``True`` only when present, so an envelope is delivered to the right
-    chat and its sender judged right on a later tick.
+    chat and its sender judged right on a later tick; ``thread_ts`` when
+    the backend gave one, so a later tick finds the thread (and the chat
+    session stored under it) that the first one did.
 
     Args:
         entry: A parked envelope whose ``text`` is a string.
@@ -618,6 +949,9 @@ def _pending_envelope(entry: dict[str, Any]) -> dict[str, Any]:
         stored["chat"] = chat
     if entry.get("own") is True:
         stored["own"] = True
+    thread_ts = entry.get("thread_ts")
+    if isinstance(thread_ts, str):
+        stored["thread_ts"] = thread_ts
     return stored
 
 
@@ -633,7 +967,10 @@ def _finite_float(value: Any, default: float = 0.0) -> float:
     """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return default
-    result = float(value)
+    try:
+        result = float(value)
+    except OverflowError:  # an integer past the float range
+        return default
     return result if math.isfinite(result) else default
 
 
@@ -666,8 +1003,9 @@ def _normalize_ledger_entry(entry: Any) -> dict[str, Any] | None:
 
     Returns:
         A normalized entry with string ``channel_id``/``thread_ts``/
-        ``text`` and a finite float ``created``, or ``None`` when
-        *entry* is not a dict with all three string keys.
+        ``text``, a finite float ``created`` and the ``route`` the
+        backend gave for the reply when it is a dict of strings, or
+        ``None`` when *entry* is not a dict with all three string keys.
     """
     if not isinstance(entry, dict):
         return None
@@ -676,6 +1014,9 @@ def _normalize_ledger_entry(entry: Any) -> dict[str, Any] | None:
         return None
     normalized = {key: entry[key] for key in keys}
     normalized["created"] = _finite_float(entry.get("created", 0.0))
+    route = entry.get("route")
+    if isinstance(route, dict) and all(isinstance(x, str) for kv in route.items() for x in kv):
+        normalized["route"] = route
     return normalized
 
 
@@ -684,9 +1025,9 @@ def _normalize_state(data: dict[str, Any]) -> dict[str, Any]:
 
     Every canonical field and nested entry is checked for the expected
     type and value range; anything invalid (wrong type, NaN/inf floats,
-    negative counters, malformed nested entries) is replaced with the
-    safe default so a schema-invalid but JSON-valid file can never
-    crash or corrupt a tick.
+    a pause that ends at no date, negative counters, malformed nested
+    entries) is replaced with the safe default so a schema-invalid but
+    JSON-valid file can never crash or corrupt a tick.
 
     Args:
         data: Raw dict parsed from the state file.
@@ -709,7 +1050,11 @@ def _normalize_state(data: dict[str, Any]) -> dict[str, Any]:
     failures = data.get("failures")
     if isinstance(failures, int) and not isinstance(failures, bool) and failures >= 0:
         state["failures"] = failures
-    state["paused_until"] = _finite_float(data.get("paused_until", 0.0))
+    paused_until = _finite_float(data.get("paused_until", 0.0))
+    # A tick names the end of a pause as a date: a time the platform has none for is no pause.
+    with contextlib.suppress(OverflowError, OSError):
+        _time.ctime(paused_until)
+        state["paused_until"] = paused_until
     approved = data.get("approved_users")
     if isinstance(approved, list):
         state["approved_users"] = [u for u in approved if isinstance(u, str)]
@@ -729,6 +1074,12 @@ def _normalize_state(data: dict[str, Any]) -> dict[str, Any]:
             for e in envelopes
             if isinstance(e, dict) and isinstance(e.get("text"), str)
         ]
+    claim = data.get("inbox_claim")
+    if isinstance(claim, list):  # as the inbox holds them: they are looked for there
+        state["inbox_claim"] = [m for m in claim if isinstance(m, dict)]
+    sign_in = data.get("sign_in")
+    if isinstance(sign_in, str):  # the sign-in the parked envelopes were received for
+        state["sign_in"] = sign_in
     rotation = data.get("thread_rotation")
     if isinstance(rotation, int) and not isinstance(rotation, bool) and rotation >= 0:
         state["thread_rotation"] = rotation
@@ -744,24 +1095,28 @@ def load_channel_state(path: Path) -> dict[str, Any]:
     present with the expected type, even when the file is JSON-valid
     but schema-invalid.
 
+    The state is read before the deletion of its account starts or
+    after it ended, never while it is under way (:func:`state_changes`).
+
     Args:
         path: State file path.
 
     Returns:
         The channel state dict.
     """
-    if path.exists():
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            logger.exception("Failed to read channel state %s", path)
-            data = None
-        if isinstance(data, dict):
-            return _normalize_state(data)
+    with state_changes():
+        if path.exists():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except _UNREADABLE_JSON:
+                logger.exception("Failed to read channel state %s", path)
+                data = None
+            if isinstance(data, dict):
+                return _normalize_state(data)
     return default_channel_state()
 
 
-def save_channel_state(path: Path, state: dict[str, Any]) -> None:
+def save_channel_state(path: Path, state: dict[str, Any], lock: Any = None) -> None:
     """Persist channel state atomically with restricted permissions.
 
     Writes to a uniquely named temporary sibling file (via
@@ -769,15 +1124,126 @@ def save_channel_state(path: Path, state: dict[str, Any]) -> None:
     it over *path* so readers never observe a partially written state
     and concurrent writers never clobber each other's temp file.
 
+    A gateway's tick and the pairing admin save under the lock of the
+    state file (:func:`channel_state_lock`) and pass the lock file they
+    hold.  The state is then saved only while that is still the lock
+    file of *path*.  One that is gone was deleted with its account
+    (:func:`delete_named_account`, :func:`forgetting_channel_state`)
+    while its holder was at work, and a save would bring the deleted
+    account's state back, in its folder made anew, for an account
+    added again under the same name.  No such deletion comes between
+    the look at the lock file and the write (:func:`state_changes`).
+
     Args:
         path: State file path.
         state: The channel state dict to persist.
+        lock: The open lock file of *path* that the caller holds;
+            ``None`` for a caller that holds none (a state written
+            before any gateway runs).
     """
-    write_private_file(path, json.dumps(state, indent=2))
+    with state_changes():
+        if lock is None or _is_file_at(lock, path.with_suffix(".lock")):
+            write_private_file(path, json.dumps(state, indent=2))
+        else:
+            logger.warning("State not saved, its account was deleted meanwhile: %s", path)
 
 
 @contextlib.contextmanager
-def channel_state_lock(state_path: Path, blocking: bool) -> Iterator[Any | None]:
+def state_changes(deadline: float | None = None) -> Iterator[None]:
+    """Hold the lock that orders what is done with gateway states and the deletions of accounts.
+
+    A tick holds the lock of its state file for its whole run, the
+    launched agent's included, so the deletion of its account cannot
+    wait for that lock.  This one is held for a single read, a single
+    save, the making of a lock file, the look whether a locked lock
+    file is still in its place, or the whole deletion of an account,
+    from the check that starts it to its last removal, the sign-in and
+    the vault entry included (:func:`delete_named_account`, Slack's
+    ``_remove_workspace``).  So a tick starts before a deletion or
+    after it, never in the middle, where it would find a part of the
+    account gone and another still there.  A save that finds its lock
+    file in place is written before a deletion starts, and one that
+    comes after the deletion finds the lock file gone.  A state read
+    before a deletion is its holder's to save only while the holder's
+    lock file, which was there before the read, is in place, and the
+    deletion takes that file; a state read after it has nothing of the
+    deleted account.  A lock file is made before a deletion starts,
+    and goes with it, or once it has ended, never in a folder that is
+    being removed.
+
+    It is not reentrant: nothing that is called while it is held
+    takes it (a ``clear_*_auth`` tool, :func:`forgetting_channel_state`).
+
+    Args:
+        deadline: The ``time.monotonic()`` at which the wait for the
+            lock is given up; ``None`` waits without limit.
+
+    Raises:
+        TimeoutError: When the lock is still held at *deadline*.
+    """
+    lock_path = kiss_home() / "third_party_agents" / "channel_state.lock"
+    timeout = None if deadline is None else deadline - _time.monotonic()
+    with exclusive_file_lock(lock_path, timeout=timeout):
+        yield
+
+
+def _is_file_at(open_file: Any, path: Path) -> bool:
+    """Return whether *open_file* is still the file at *path*, not one deleted or replaced."""
+    try:
+        return os.path.samefile(open_file.fileno(), path)
+    except OSError:
+        return False
+
+
+class AccountDeletedError(FileNotFoundError):
+    """The account that a gateway tick or an account's inbox works on was deleted meanwhile."""
+
+
+_tick_lock: ContextVar[tuple[Any, Path] | None] = ContextVar("kiss_gateway_tick_lock", default=None)
+"""The open lock file of the gateway tick that runs here and its path; ``None`` outside a tick."""
+
+
+def tick_account_deleted() -> bool:
+    """Return whether the account of the gateway tick that runs here was deleted since it started.
+
+    The lock file the tick holds went with the account
+    (:func:`delete_named_account`); what is at its path now, if
+    anything, is of an account added again under the same name.  The
+    name tells the two apart no more, so what a tick does by the name
+    of its account (its inbox, a launch, a send) it does behind this
+    check.  The caller holds :func:`state_changes`.
+
+    Returns:
+        ``False`` outside a tick, and in a tick that keeps no state.
+    """
+    held = _tick_lock.get()
+    return held is not None and not _is_file_at(*held)
+
+
+def check_tick_account() -> None:
+    """End the gateway tick that runs here when its account was deleted since it started.
+
+    The lock of :func:`state_changes` is held for the look alone
+    (:func:`tick_account_deleted`), not for the step that follows it,
+    and is not taken outside a tick, where there is nothing to look at.
+
+    Raises:
+        AccountDeletedError: When the account was deleted.
+    """
+    if _tick_lock.get() is None:
+        return
+    with state_changes():
+        if tick_account_deleted():
+            raise AccountDeletedError("The account of this gateway tick was deleted")
+
+
+_STATE_CHANGES_PATIENCE_SECONDS = 10.0
+
+
+@contextlib.contextmanager
+def channel_state_lock(
+    state_path: Path, blocking: bool, patience: float = _STATE_CHANGES_PATIENCE_SECONDS
+) -> Iterator[Any | None]:
     """Acquire the per-channel file lock guarding a state file.
 
     The same lock serializes the runner's tick (non-blocking: an
@@ -787,23 +1253,40 @@ def channel_state_lock(state_path: Path, blocking: bool) -> Iterator[Any | None]
 
     Args:
         state_path: The state file whose sibling ``.lock`` file to lock.
-        blocking: Whether to wait for the lock (admin path) or give up
-            immediately when it is held (tick path).
+        blocking: Whether to wait for the lock or give up immediately
+            when it is held (the tick and the admin, which polls).
+        patience: Without *blocking*, the most seconds to wait in all
+            for the lock of :func:`state_changes`, which is held for a
+            step of another gateway or the deletion of an account, not
+            for a tick: an unrelated holder that is stuck costs that
+            long, not the whole wait for it.
 
     Yields:
         The open lock file object while the lock is held, or ``None``
-        when *blocking* is ``False`` and another process holds it.
+        when it is not: *blocking* is ``False`` and another process
+        holds it or kept the lock of :func:`state_changes` for
+        *patience* seconds, or the lock file was deleted with its
+        account after it was opened here (a lock on a file that is no
+        longer at its path keeps no one out).
+
+    Raises:
+        ValueError: When the lock file is a link and the bound account
+            is not ``default`` (:func:`.channel_accounts.open_beside`).
     """
     lock_path = state_path.with_suffix(".lock")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fp = lock_path.open("a+", encoding="utf-8")
-    try:
-        if not lock_exclusive(fp, blocking=blocking):
-            yield None
-            return
-        yield fp
-    finally:
-        fp.close()
+    deadline = None if blocking else _time.monotonic() + patience
+    with contextlib.ExitStack() as opened:
+        fp, held = None, False
+        try:
+            with state_changes(deadline):  # no lock file is made while an account is being deleted
+                fp = opened.enter_context(channel_accounts.open_beside(lock_path))
+            if lock_exclusive(fp, blocking=blocking):
+                # Nor looked for: a deletion moves it to another name and back.
+                with state_changes(deadline):
+                    held = _is_file_at(fp, lock_path)
+        except TimeoutError:  # the lock of state_changes was not to be had by the deadline
+            pass
+        yield fp if held else None
 
 
 _ADMIN_LOCK_TIMEOUT_SECONDS = 30.0
@@ -812,38 +1295,42 @@ _SEND_RETRY_DELAY_SECONDS = 1.0
 
 
 @contextlib.contextmanager
-def _channel_state_lock_with_deadline(state_path: Path, timeout: float) -> Iterator[None]:
+def _channel_state_lock_with_deadline(state_path: Path, timeout: float) -> Iterator[Any]:
     """Hold the channel state lock, giving up after *timeout* seconds.
 
     The tick holds the state lock for its whole duration, including the
     launched agent's run, which has no upper bound.  A blocking acquire
     would therefore make ``--approve`` / ``--list-pending`` appear hung
     for hours; this polls the non-blocking lock against a monotonic
-    deadline and exits with an actionable message instead.
+    deadline and exits with an actionable message instead.  No attempt
+    for the lock starts once the deadline has passed: the sleep before
+    the last one is cut to what is left of *timeout*.  An attempt that
+    started in time keeps the lock it takes, however late a waiter that
+    was kept from running takes it: the deadline bounds the wait, and
+    the lock keeps the tick out whenever it was taken.
 
     Args:
         state_path: The state file whose sibling ``.lock`` file to lock.
         timeout: Seconds to keep retrying before giving up.
 
     Yields:
-        None while the lock is held.
+        The open lock file while the lock is held.
 
     Raises:
         SystemExit: Nonzero when the lock is still held at the deadline.
     """
     deadline = _time.monotonic() + timeout
-    while True:
-        with channel_state_lock(state_path, blocking=False) as lock_fp:
+    while (patience := deadline - _time.monotonic()) > 0:
+        with channel_state_lock(state_path, blocking=False, patience=patience) as lock_fp:
             if lock_fp is not None:
-                yield
+                yield lock_fp
                 return
-        if _time.monotonic() >= deadline:
-            print(
-                f"Error: the channel tick is still running (state lock held for "
-                f"{timeout:.0f}s); retry once the current run finishes"
-            )
-            sys.exit(1)
-        _time.sleep(_ADMIN_LOCK_POLL_SECONDS)
+        _time.sleep(max(0.0, min(_ADMIN_LOCK_POLL_SECONDS, deadline - _time.monotonic())))
+    print(
+        f"Error: the channel tick is still running (state lock held for "
+        f"{timeout:.0f}s); retry once the current run finishes"
+    )
+    sys.exit(1)
 
 
 def sanitize_state_component(name: str) -> str:
@@ -868,7 +1355,12 @@ def derive_state_path(
     :class:`ChannelConfig` (the convention followed by the channel
     adapters), the state file lives next to that adapter's
     ``config.json``; otherwise it falls back to a per-agent directory
-    under ``$KISS_HOME/third_party_agents/channel_state/``.
+    under ``$KISS_HOME/third_party_agents/channel_state/``.  The state
+    of a named account (:mod:`.channel_accounts`) is in the account's
+    folder in both cases, so it goes when the account is deleted; only
+    a module that keeps its accounts itself (Slack) has no such folder
+    and keeps every workspace's state in the fallback directory, from
+    which :func:`forgetting_channel_state` takes a deleted workspace's.
 
     The file name combines a readable (sanitized, truncated) prefix
     with a stable hash digest of the *raw* workspace and channel
@@ -888,15 +1380,223 @@ def derive_state_path(
     """
     module = sys.modules.get(agent_cls.__module__)
     cfg = getattr(module, "_config", None) if module is not None else None
-    digest = hashlib.sha256(f"{workspace}\x00{channel}".encode()).hexdigest()[:10]
-    file_name = (
-        f"channel_state_{sanitize_state_component(workspace)[:24]}_"
-        f"{sanitize_state_component(channel)[:24]}_{digest}.json"
-    )
+    file_name = _state_file_name(workspace, channel)
     if isinstance(cfg, ChannelConfig):
-        return cfg.path.parent / file_name
-    slug = sanitize_state_component(agent_label or agent_cls.__name__)
-    return kiss_home() / "third_party_agents" / "channel_state" / slug / file_name
+        return cfg.account_path(file_name)
+    if current_workspace() != channel_accounts.DEFAULT:
+        # Imported here: the probe's module imports this one.
+        from kiss.agents.third_party_agents import auth_status
+
+        path = auth_status.account_path(module, file_name)
+        if path is not None:
+            return path
+    state_dir = _shared_state_dir(agent_label or agent_cls.__name__)
+    own = _own_state_dir(state_dir, workspace)
+    return (own if own.is_dir() else state_dir) / file_name
+
+
+def has_gateway_state(config: ChannelConfig, channel: str) -> bool:
+    """Tell whether a gateway of the bound account has saved a state for *channel*.
+
+    Such a chat is one a gateway asks the account's inbox for
+    (:func:`._account_inbox.trim_inbox`).
+
+    Args:
+        config: The config of a channel that keeps its gateways' states
+            in the account's folder (:func:`derive_state_path`).
+        channel: The chat, as a gateway of it is given it.
+
+    Returns:
+        Whether the state file is there.
+    """
+    return config.account_path(_state_file_name(current_workspace(), channel)).exists()
+
+
+GATEWAY_FILE_PREFIX = "channel_state_"
+"""What the name of a gateway's state file starts with, and of the lock file beside it."""
+
+
+def _state_file_name(workspace: str, channel: str) -> str:
+    """Return the name of the state file of the gateway of *channel* of *workspace*."""
+    return (
+        f"{_state_file_prefix(workspace)}{sanitize_state_component(channel)[:24]}_"
+        f"{_state_digest(workspace, channel)}.json"
+    )
+
+
+def _state_file_prefix(workspace: str) -> str:
+    """Return what the name of every state file of *workspace* starts with."""
+    return f"{GATEWAY_FILE_PREFIX}{sanitize_state_component(workspace)[:24]}_"
+
+
+def _state_digest(workspace: str, channel: str) -> str:
+    """Return the digest in the name of the state file of *channel* of *workspace*."""
+    return hashlib.sha256(f"{workspace}\x00{channel}".encode()).hexdigest()[:10]
+
+
+def _shared_state_dir(agent_label: str) -> Path:
+    """Return the folder of the state files of a channel that has no folder per account."""
+    slug = sanitize_state_component(agent_label)
+    return kiss_home() / "third_party_agents" / "channel_state" / slug
+
+
+def _own_state_dir(state_dir: Path, workspace: str) -> Path:
+    """Return the folder in *state_dir* that holds the state of *workspace* alone, once it exists.
+
+    Its name is the digest of the workspace's exact name, so it is no
+    other workspace's (:func:`forgetting_channel_state` makes it).
+    """
+    return state_dir / f"workspace_{hashlib.sha256(workspace.encode()).hexdigest()[:16]}"
+
+
+def _check_removable(locks: Iterable[Path]) -> None:
+    """Raise what would stop the removal of one of the lock files *locks*, all left in place.
+
+    Each file is moved to a name beside it and back.  What stops that
+    stops its removal too: a folder that may not be changed, and on
+    Windows a file that a program holds open, which can be neither
+    moved nor removed (a tick of a gateway holds its lock file open
+    for its whole run).  A deletion that starts with this check ends
+    here, before anything is cleared, or meets no such file.
+
+    Only lock files are moved.  They hold nothing, so a check that is
+    cut short between the two moves (the program is killed) loses
+    nothing: a tick makes its lock file anew.  The state files are in
+    the same folders, and no program holds one open while a deletion
+    runs (:func:`state_changes`).
+
+    The caller holds :func:`state_changes`: no tick makes, opens or
+    looks for its lock file while a file is at its other name.
+
+    Raises:
+        OSError: When a file cannot be moved.
+    """
+    for path in locks:
+        aside = path.with_suffix(".aside")
+        path.replace(aside)
+        aside.replace(path)
+
+
+@contextlib.contextmanager
+def forgetting_channel_state(
+    agent_label: str, workspace: str, others: Iterable[str]
+) -> Iterator[None]:
+    """Delete the gateway state of a workspace once the block has removed its sign-in.
+
+    For a channel that has no folder per account (Slack).  The state
+    files of all workspaces of such a channel are in
+    one folder (:func:`derive_state_path`), and a file's name starts
+    with its workspace's name, sanitized and cut at 24 characters,
+    which the name of another workspace's file may start with as well.
+    Deleted are the files that are this workspace's for certain: those
+    whose name starts like no file of *others*, and those whose digest
+    is the one of this workspace and the channel in the file's name.
+    When a file that may be this workspace's is left, the workspace
+    gets a folder of its own for its state from now on: one added again
+    under the same name never reads what the deleted one left (its
+    pending replies, its approved senders, its cursor).  A workspace
+    that was never deleted keeps its state file where it is.
+
+    Before the block runs, the lock files that are to go are shown to
+    be removable (:func:`_check_removable`): the deletion ends there,
+    with the sign-in and every state in place, or goes through.  The
+    block removes the sign-in, so a gateway that is started meanwhile
+    finds none to work with.  Then the files go, the lock files before
+    the state files.  A tick of the workspace that is under way holds
+    one of the lock files open, finds it gone when it saves, and saves
+    nothing (:func:`save_channel_state`).  When the block raises, no
+    file is removed.
+
+    The caller holds :func:`state_changes` around the whole.
+
+    Args:
+        agent_label: The channel's name as :func:`derive_state_path`
+            is given it (``"Slack"``).
+        workspace: The deleted workspace.
+        others: The channel's other workspaces: their files are kept.
+
+    Raises:
+        OSError: When a lock file that is to go cannot be moved
+            (nothing is removed), or a lock file, a state file or the
+            workspace's own folder cannot be removed.
+    """
+    state_dir = _shared_state_dir(agent_label)
+    own = _own_state_dir(state_dir, workspace)
+    prefix = _state_file_prefix(workspace)
+    kept = tuple(_state_file_prefix(other) for other in others)
+    left = False
+    doomed = list(own.glob("*"))
+    for path in state_dir.glob(f"{prefix}*"):
+        channel, _, digest = path.stem.removeprefix(prefix).rpartition("_")
+        if path.name.startswith(kept) and digest != _state_digest(workspace, channel):
+            left = True
+        else:
+            doomed.append(path)
+    _check_removable(path for path in doomed if path.suffix == ".lock")
+    yield
+    for path in doomed:
+        if path.suffix == ".lock":
+            path.unlink()
+    for path in doomed:
+        if path.suffix != ".lock":
+            path.unlink()
+    if left:
+        own.mkdir(exist_ok=True)
+    elif own.is_dir():
+        own.rmdir()
+
+
+def delete_named_account(folder: Path, clear: Callable[[], Any], service: str) -> Any:
+    """Delete a named account as one step for its gateways: sign-in, folder and vault entry.
+
+    :func:`state_changes` is held from before the sign-in is cleared
+    until the vault entry is gone, so a tick of a gateway starts before
+    the deletion or after it, and one that starts after it finds
+    nothing of the account, no credential in the vault either.
+
+    A tick that is under way holds the lock file of its state open.
+    The lock files of the account's gateways are first shown to be
+    removable (:func:`_check_removable`): where a file that is held
+    open cannot be removed (Windows), the deletion ends there, before
+    anything is cleared, and is asked for again when the tick has
+    ended.  Then *clear* runs.  When it leaves the sign-in or fails,
+    nothing was changed for the tick, which saves its state at its
+    end.  Once the sign-in is cleared, the folder goes with all that
+    is in it, the state of the gateways and their lock files included:
+    the tick finds its lock file gone when it saves, and saves nothing
+    (:func:`save_channel_state`), so the folder is not made anew with
+    the deleted account's state.  Last goes the vault entry, which the
+    tool leaves while Muse-auth is off: a sign-in that another program
+    saved before the folder went is deleted whole.
+
+    Args:
+        folder: The account's folder (``.../accounts/<account>``), in
+            which the state files of its gateways are
+            (:func:`derive_state_path`).
+        clear: The ``clear_*_auth`` tool of the account's agent.
+        service: The vault service of the account.
+
+    Returns:
+        What *clear* answered: a :class:`NotDone` when it left the
+        sign-in, and nothing more is removed then.
+
+    Raises:
+        OSError: When a lock file cannot be moved (nothing is cleared),
+            or the folder or a file in it cannot be removed.
+    """
+    from kiss.agents.third_party_agents.muse_auth.client import (
+        clear_credentials,
+        vault_has_credentials,
+    )
+
+    with state_changes():
+        _check_removable(list(folder.glob(f"{GATEWAY_FILE_PREFIX}*.lock")))
+        answer = clear()
+        if not isinstance(answer, NotDone):
+            shutil.rmtree(folder)  # it is there: the tool took the lock of a file in it
+            if vault_has_credentials(service):
+                clear_credentials(service)
+        return answer
 
 
 def channel_override_config(agent_cls: type) -> dict[str, str] | None:
@@ -1052,6 +1752,48 @@ def _guarded_tool(tool: Callable[..., Any]) -> Callable[..., Any]:
     return guarded_tool
 
 
+def _account_tool(workspace: str, tool: Callable[..., Any]) -> Callable[..., Any]:
+    """Return *tool* as the agent of the account *workspace* holds it: it works on that account.
+
+    A connector reads its config file and its vault entry through the
+    account the calling code is bound to
+    (:func:`~kiss.agents.sorcar.channel_workspace.current_workspace`).
+    The tool binds the account of its agent on every call, so it works
+    on that account on whatever thread and at whatever time the run
+    calls it.
+
+    Args:
+        workspace: The account of the agent the tool belongs to.
+        tool: A connector tool (a function or bound method).
+
+    Returns:
+        A function with *tool*'s name, docstring and signature, and
+        with the ``__self__`` of a bound method: it is still that
+        backend's tool to whoever asks.
+    """
+
+    @functools.wraps(tool)
+    def account_tool(*args: Any, **kwargs: Any) -> Any:
+        with use_workspace(workspace):
+            return tool(*args, **kwargs)
+
+    if hasattr(tool, "__self__"):
+        account_tool.__self__ = tool.__self__  # type: ignore[attr-defined]
+    return account_tool
+
+
+class NotDone(str):
+    """A tool's answer that says the tool did not do its work.
+
+    It reads like any other answer.  A caller that ran the tool for
+    what it does tells from the type that it is not done: a
+    ``clear_*_auth`` tool that leaves the sign-in where it is (it
+    refuses, or it cannot delete what it should) answers with one, and
+    :func:`~kiss.agents.third_party_agents.auth_status.forget_account`
+    then keeps the account.
+    """
+
+
 def tools_for_current_user(tools: list, refusal: str) -> list:
     """Return *tools* for the owner, and stand-ins that only answer *refusal* for a guest.
 
@@ -1068,17 +1810,18 @@ def tools_for_current_user(tools: list, refusal: str) -> list:
     return [_refusing(tool, refusal) for tool in tools]
 
 
-def _refusing(tool: Callable[..., Any], refusal: str) -> Callable[..., str]:
+def _refusing(tool: Callable[..., Any], refusal: str) -> Callable[..., NotDone]:
     """Return a stand-in with *tool*'s name, docstring and signature that only answers *refusal*.
 
     Args:
         tool: A connector tool; it is never called.
-        refusal: The answer, whatever the stand-in is given.
+        refusal: The answer, whatever the stand-in is given: a
+            :class:`NotDone`, as the tool's work is not done.
     """
 
     @functools.wraps(tool)
-    def refused(*args: Any, **kwargs: Any) -> str:
-        return refusal
+    def refused(*args: Any, **kwargs: Any) -> NotDone:
+        return NotDone(refusal)
 
     return refused
 
@@ -1095,7 +1838,7 @@ class BaseChannelAgent:
     channel agent instance is the *carrier* of channel identity: the
     :attr:`sea_path` naming the module whose SEA ``tools()`` the
     daemon runs to build the channel tools, the :attr:`workspace`
-    those tools authenticate under, the :attr:`channel_system_prompt`
+    (the account) those tools authenticate under, the :attr:`channel_system_prompt`
     guidance, and the run results the launcher writes back
     (:attr:`last_run_result`, :attr:`budget_used`,
     :attr:`total_tokens_used`, :attr:`total_steps`).
@@ -1110,15 +1853,32 @@ class BaseChannelAgent:
         class SlackSea(ChannelSea):
             def tools(self, tools):
                 return tools + SlackAgent()._get_tools()
+
+    A connector that works on the one identity of the machine's user
+    (iMessage on the Mac user's Messages) sets :attr:`one_account`: no
+    agent of it is built for another account than ``default``.
     """
 
     _backend: Any
 
     channel_system_prompt: str = ""
 
-    def __init__(self, name: str = "", workspace: str = "default") -> None:
+    one_account: str = ""
+    """Why the connector has one account on this machine, as a sentence for the user.
+
+    The Connectors window shows it as it is; the connector's CLI adds
+    what to run instead (:func:`channel_main`).  ``""`` for a connector
+    that can hold several accounts.
+    """
+
+    def __init__(self, name: str = "", workspace: str = "") -> None:
         self.name = name
-        self.workspace = workspace or "default"
+        # The account the agent works on: the one it is built for, else
+        # the one the building code is bound to (a run's ``workspace``
+        # option, a CLI's ``--workspace``), ``"default"`` outside a binding.
+        self.workspace = workspace or current_workspace()
+        if self.one_account and self.workspace != channel_accounts.DEFAULT:
+            raise ValueError(self.one_account)
         self.last_run_result: str = ""
         self.budget_used: float = 0.0
         self.total_tokens_used: int = 0
@@ -1168,14 +1928,20 @@ class BaseChannelAgent:
         every one of its tools connects to public addresses only
         (:func:`_guarded_tool`), as does the sign-in check made here.
 
+        The tools are built for the agent's account (:attr:`workspace`)
+        and each of them works on it whenever it is called
+        (:func:`_account_tool`).
+
         Returns:
             Combined list of channel tool callables.
         """
-        with guard_proxy.guarded_for_guest():
-            tools: list = list(self._get_auth_tools())
-            signed_in = self._is_authenticated()
-        if signed_in:
-            tools.extend(self._backend.get_tool_methods())
+        with use_workspace(self.workspace):
+            with guard_proxy.guarded_for_guest():
+                tools: list = list(self._get_auth_tools())
+                signed_in = self._is_authenticated()
+            if signed_in:
+                tools.extend(self._backend.get_tool_methods())
+        tools = [_account_tool(self.workspace, tool) for tool in tools]
         if user_context.current() is not None:
             return [_guarded_tool(tool) for tool in (*tools, sign_in_callback)]
         if not signed_in:
@@ -1259,6 +2025,7 @@ class ChannelRunner:
         self._dm_pairing = dm_pairing
         self._cli_name = cli_name
         self._state: dict[str, Any] | None = None
+        self._lock: Any = None  # the open lock file of the state, while a tick holds it
 
     def run_once(self) -> int:
         """Check for pending messages, process them, and exit.
@@ -1290,6 +2057,8 @@ class ChannelRunner:
                     "Another tick holds the lock for %s; skipping", self._state_path
                 )
                 return 0
+            self._lock = lock_fp
+            bound = _tick_lock.set((lock_fp, self._state_path.with_suffix(".lock")))
             try:
                 self._state = load_channel_state(self._state_path)
                 paused_until = float(self._state.get("paused_until", 0.0) or 0.0)
@@ -1308,7 +2077,8 @@ class ChannelRunner:
                 self._save_state()
                 return processed
             finally:
-                self._state = None
+                _tick_lock.reset(bound)
+                self._state = self._lock = None
 
     def _run_tick(self) -> int:
         """Connect, redeliver pending replies, and process new messages.
@@ -1335,6 +2105,9 @@ class ChannelRunner:
             raise RuntimeError(f"Failed to connect: {self._backend.connection_info}")
         logger.info("Connected: %s", self._backend.connection_info)
         try:
+            # The backend read its configuration again as it connected: it may
+            # be that of an account added since under the deleted one's name.
+            self._check_account()
             channel_id = ""
             if self._channel_name:
                 channel_id = self._backend.find_channel(self._channel_name) or ""
@@ -1349,36 +2122,38 @@ class ChannelRunner:
             if self._state is not None:
                 oldest = str(self._state.get("cursor", "0") or "0")
             bind_state = getattr(self._backend, "bind_channel_state", None)
-            state_bound = False
             if bind_state is not None and self._state is not None:
                 # Destructive-read backends (Signal) park consumed
                 # envelopes they cannot return this tick (foreign
                 # senders, overflow past the limit) in the shared state
                 # dict under "pending_envelopes" instead of losing them.
                 bind_state(self._state)
-                state_bound = True
+            self._check_account()
             messages, new_cursor = self._backend.poll_messages(channel_id, oldest, limit=50)
-            if state_bound:
+            if bind_state is not None and self._state is not None:
                 # Persist queue changes immediately: the rest of the
                 # tick launches agent tasks that can run for minutes,
                 # and a crash would lose envelopes that the destructive
-                # poll already consumed server-side.
+                # poll already consumed server-side.  Those it returned
+                # stay parked too, first in the queue, each until it is
+                # settled: a tick that is stopped or dies has the rest
+                # of its batch returned by the next poll.
+                parked = self._state.get("pending_envelopes", [])
+                self._state["pending_envelopes"] = [*messages, *parked]
                 self._save_state()
+                # The batch is in the state file now: a backend that had
+                # it in a file of its own until then (the account's
+                # inbox) takes it out there, and the state forgets where.
+                poll_saved = getattr(self._backend, "poll_saved", None)
+                if poll_saved is not None and poll_saved():
+                    self._save_state()
 
             processed = 0
             allow = self._effective_allow()
             for msg in messages:
-                if self._backend.is_from_bot(msg):
-                    continue
-                user_id = msg.get("user", "")
-                if allow is not None and user_id not in allow:
-                    self._maybe_send_pairing(channel_id, msg, user_id)
-                    continue
-                if self._has_bot_reply(channel_id, msg):
-                    continue
-                self._handle_message(channel_id, msg)
-                self._ack_message(channel_id, msg)
-                processed += 1
+                processed += self._process_message(channel_id, msg, allow)
+                if self._retire(msg):  # settled without a reply: skipped, or answered by the agent
+                    self._save_state()
 
             continued, continuations_ok = self._process_thread_continuations(channel_id)
             processed += continued
@@ -1390,8 +2165,66 @@ class ChannelRunner:
             ):
                 self._state["cursor"] = new_cursor
             return processed
+        except AccountDeletedError:
+            logger.warning("Tick ended, its account was deleted: %s", self._state_path)
+            return 0
         finally:
             self._disconnect_backend()
+
+    def _check_account(self) -> None:
+        """End the tick when its account was deleted since the tick took its lock.
+
+        Called before each step that works by the name of the account
+        or with what the tick has read of it: a poll, a launch, a send
+        (:func:`tick_account_deleted`).  The lock of
+        :func:`state_changes` is held for the look alone, not for the
+        step: an account that goes right after the look is found gone
+        at the next one.
+
+        Raises:
+            AccountDeletedError: When the account was deleted.
+        """
+        if self._lock is not None:
+            check_tick_account()
+
+    def _retire(self, msg: dict[str, Any]) -> bool:
+        """Take the settled message *msg* out of the batch that a destructive poll parked.
+
+        The message being settled is the first of the batch.  One that
+        left it with the save that recorded its reply
+        (:meth:`_send_reply`) is not taken out again: no later message
+        goes in its place.
+
+        Returns:
+            Whether the message was parked: the state is then to be saved.
+        """
+        parked = self._state.get("pending_envelopes") if self._state is not None else None
+        if not parked or parked[0] is not msg:
+            return False
+        del parked[0]
+        return True
+
+    def _process_message(
+        self, channel_id: str, msg: dict[str, Any], allow: set[str] | None
+    ) -> bool:
+        """Settle one polled message; return whether an agent task ran for it.
+
+        Args:
+            channel_id: Channel the message came from.
+            msg: Message dict from ``poll_messages``.
+            allow: The effective allow set, ``None`` when everyone may write.
+        """
+        if self._backend.is_from_bot(msg):
+            return False
+        user_id = msg.get("user", "")
+        if allow is not None and user_id not in allow:
+            self._maybe_send_pairing(channel_id, msg, user_id)
+            return False
+        if self._has_bot_reply(channel_id, msg):
+            return False
+        self._handle_message(channel_id, msg)
+        self._ack_message(channel_id, msg)
+        return True
 
     def _save_state(self) -> None:
         """Persist the loaded state to the state file, if any.
@@ -1400,10 +2233,12 @@ class ChannelRunner:
         channel's tick lock (the state is only loaded inside the locked
         section), and the pairing admin takes the same lock in blocking
         mode, so a save can never overwrite a concurrent admin
-        approval.
+        approval.  The save is given that lock: once the account of
+        the gateway was deleted, nothing is saved
+        (:func:`save_channel_state`).
         """
         if self._state_path is not None and self._state is not None:
-            save_channel_state(self._state_path, self._state)
+            save_channel_state(self._state_path, self._state, self._lock)
 
     def _record_transport_failure(self) -> None:
         """Count a transport failure; pause the channel after too many.
@@ -1501,7 +2336,7 @@ class ChannelRunner:
         pending[user_id] = {"code": code, "ts": _time.time()}
         self._save_state()
         thread_ts = msg.get("thread_ts", msg.get("ts", ""))
-        self._send_reply(channel_id, self._pairing_reply_text(code), thread_ts)
+        self._send_reply(channel_id, self._pairing_reply_text(code), thread_ts, msg)
 
     def _has_bot_reply(self, channel_id: str, msg: dict[str, Any]) -> bool:
         """Check if the bot has already replied to a message's thread.
@@ -1543,14 +2378,14 @@ class ChannelRunner:
         if not msg_ts:
             return False
         try:
-            replies, _ = self._poll_thread_fn(channel_id, msg_ts, "0", limit=100)
+            replies = _thread_replies(self._poll_thread_fn, channel_id, msg_ts, "0")
             return any(self._backend.is_from_bot(r) for r in replies)
         except Exception:
             logger.debug("Error checking thread replies for %s", msg_ts, exc_info=True)
             return False
 
     def _bot_posted_after(
-        self, channel_id: str, thread_ts: str, snapshot_ts: float
+        self, channel_id: str, thread_ts: str, snapshot_ts: float, oldest: str = "0"
     ) -> bool:
         """Check whether the bot posted in a thread after a snapshot time.
 
@@ -1565,6 +2400,8 @@ class ChannelRunner:
             thread_ts: The thread parent timestamp.
             snapshot_ts: Newest bot-message timestamp observed before
                 the task was launched.
+            oldest: Where to read the thread from: a timestamp no post
+                made after the launch can be older than.
 
         Returns:
             True if a bot message newer than *snapshot_ts* exists.
@@ -1573,7 +2410,7 @@ class ChannelRunner:
         if self._poll_thread_fn is None:
             return False
         try:
-            replies, _ = self._poll_thread_fn(channel_id, thread_ts, "0", limit=100)
+            replies = _thread_replies(self._poll_thread_fn, channel_id, thread_ts, oldest)
         except Exception:
             logger.debug("Error re-polling thread %s", thread_ts, exc_info=True)
             return False
@@ -1695,6 +2532,7 @@ class ChannelRunner:
             run_agent_via_kiss_web,
         )
 
+        self._check_account()  # no typing notice by the name of an account that is gone
         agent = KissWebChatAgent(self._agent_name, sea_path=self._sea_path)
         agent.workspace = self._workspace
         chat_id = self._stored_chat_id(thread_ts)
@@ -1765,10 +2603,12 @@ class ChannelRunner:
                 if summary is None:
                     logger.info("Silence token; no reply sent for %s", session_key)
                 else:
-                    self._send_reply(channel_id, summary, thread_ts)
+                    self._send_reply(channel_id, summary, thread_ts, msg)
+        except AccountDeletedError:
+            raise
         except Exception as e:
             logger.error("Agent error for %s: %s", session_key, e, exc_info=True)
-            self._send_reply(channel_id, f"Error processing your message: {e}", thread_ts)
+            self._send_reply(channel_id, f"Error processing your message: {e}", thread_ts, msg)
 
     def _select_thread_followups(
         self,
@@ -1877,13 +2717,20 @@ class ChannelRunner:
         the ledger-backed :meth:`_send_reply` (honoring silence
         tokens).
 
+        A thread is read from its ``last_reply_ts`` on, every page of
+        it (:func:`_thread_replies`): a long thread's new replies are
+        not on its first page.
+
         Retry semantics: a failed continuation launch posts a
         best-effort error reply to the thread but never advances the
-        thread's ``last_reply_ts`` (:meth:`_launch_task` stores it only
-        after a successful run), and :meth:`_select_thread_followups`
+        thread's ``last_reply_ts``, and :meth:`_select_thread_followups`
         deduplicates only on that marker — never on bot posts — so the
         same follow-up is selected and retried on the next tick despite
-        the error reply.
+        the error reply.  The marker advances once the answer is
+        settled, in the save that records the reply to send in the
+        ledger (or in one of its own when there is none to send): a
+        tick that is stopped between the task and that save runs the
+        follow-up again, instead of losing its answer.
 
         Args:
             channel_id: Channel the threads live in.
@@ -1905,15 +2752,17 @@ class ChannelRunner:
             entry = self._state.get("threads", {}).get(thread_ts)
             if not isinstance(entry, dict):
                 continue
+            marker = str(entry.get("last_reply_ts", ""))
+            self._check_account()
             try:
-                replies, _ = self._poll_thread_fn(channel_id, thread_ts, "0", limit=100)
+                replies = _thread_replies(
+                    self._poll_thread_fn, channel_id, thread_ts, marker or "0"
+                )
             except Exception:
                 logger.debug("Thread poll failed for %s", thread_ts, exc_info=True)
                 all_success = False
                 continue
-            followups = self._select_thread_followups(
-                replies, thread_ts, str(entry.get("last_reply_ts", ""))
-            )
+            followups = self._select_thread_followups(replies, thread_ts, marker)
             if not followups:
                 continue
             text = "\n\n".join(
@@ -1927,7 +2776,9 @@ class ChannelRunner:
                 default=0.0,
             )
             try:
-                result = self._launch_task(channel_id, thread_ts, prompt, last_ts)
+                result = self._launch_task(channel_id, thread_ts, prompt, marker)
+            except AccountDeletedError:
+                raise
             except Exception as e:
                 logger.error(
                     "Continuation error for %s: %s", thread_ts, e, exc_info=True
@@ -1938,19 +2789,27 @@ class ChannelRunner:
                 all_success = False
                 continue
             summary = summary_for_reply(result)
+            suppressed = summary is not None and self._bot_posted_after(
+                channel_id, thread_ts, bot_snapshot, oldest=last_ts
+            )
+            self._state["threads"][thread_ts]["last_reply_ts"] = last_ts  # saved below
             if summary is None:
                 logger.info("Silence token; no reply sent for thread %s", thread_ts)
-            elif self._bot_posted_after(channel_id, thread_ts, bot_snapshot):
+                self._save_state()
+            elif suppressed:
                 logger.info(
                     "Agent replied in thread %s itself; automatic summary suppressed",
                     thread_ts,
                 )
+                self._save_state()
             else:
                 self._send_reply(channel_id, summary, thread_ts)
             processed += 1
         return processed, all_success
 
-    def _send_reply(self, channel_id: str, text: str, thread_ts: str) -> None:
+    def _send_reply(
+        self, channel_id: str, text: str, thread_ts: str, settles: dict[str, Any] | None = None
+    ) -> None:
         """Send a reply message with at-least-once delivery semantics.
 
         When persistent state is loaded the reply is first recorded in
@@ -1960,10 +2819,17 @@ class ChannelRunner:
         next tick with a ``(recovered reply)`` prefix.  Without state
         this is exactly the legacy retry-once send.
 
+        The save that records the reply also takes the message it
+        settles out of the batch a destructive poll parked
+        (:meth:`_retire`): a tick that is stopped in the send has the
+        reply redelivered by the next one, which is not handed the
+        message again and so runs no second task for it.
+
         Args:
             channel_id: Channel to post to.
             text: Message text.
             thread_ts: Thread timestamp for threading.
+            settles: The polled message that this reply settles, if any.
         """
         entry: dict[str, Any] | None = None
         if self._state is not None:
@@ -1973,7 +2839,12 @@ class ChannelRunner:
                 "text": text,
                 "created": _time.time(),
             }
+            route = self._reply_route(channel_id, thread_ts, {})
+            if route:
+                entry["route"] = route
             self._state.setdefault("ledger", []).append(entry)
+            if settles is not None:
+                self._retire(settles)
             self._save_state()
         sent = self._send_with_retry(channel_id, text, thread_ts)
         if sent and entry is not None and self._state is not None:
@@ -1981,6 +2852,28 @@ class ChannelRunner:
             if entry in ledger:
                 ledger.remove(entry)
             self._save_state()
+
+    def _reply_route(
+        self, channel_id: str, thread_ts: str, stored: dict[str, str]
+    ) -> dict[str, str]:
+        """Return the backend's route of a reply, handing back one an earlier process *stored*.
+
+        A backend whose ``thread_ts`` does not tell a later process
+        where the reply goes (email: the polled mail may be gone by
+        then) implements an optional ``reply_route(channel_id,
+        thread_ts, stored)``.  The route is kept in the ledger entry of
+        the reply and handed back before the reply is sent again.
+
+        Args:
+            channel_id: Channel of the reply.
+            thread_ts: Thread of the reply.
+            stored: The route of the reply's ledger entry, or ``{}``.
+
+        Returns:
+            The route to keep; ``{}`` for a backend without the hook.
+        """
+        hook = getattr(self._backend, "reply_route", None)
+        return hook(channel_id, thread_ts, stored) if hook is not None else {}
 
     def _send_with_retry(self, channel_id: str, text: str, thread_ts: str) -> bool:
         """Send a message, retrying once on transient failure.
@@ -1992,8 +2885,14 @@ class ChannelRunner:
 
         Returns:
             Whether the send succeeded.
+
+        Raises:
+            AccountDeletedError: When the account of the tick was deleted:
+                nothing is sent, or nothing more after a first attempt
+                that failed (:meth:`_check_account`).
         """
         for attempt in range(2):
+            self._check_account()
             try:
                 self._backend.send_message(channel_id, text, thread_ts)
                 return True
@@ -2017,9 +2916,10 @@ class ChannelRunner:
             return
         for entry in list(self._state.get("ledger", [])):
             text = "(recovered reply) " + str(entry.get("text", ""))
-            sent = self._send_with_retry(
-                str(entry.get("channel_id", "")), text, str(entry.get("thread_ts", ""))
-            )
+            channel_id = str(entry.get("channel_id", ""))
+            thread_ts = str(entry.get("thread_ts", ""))
+            self._reply_route(channel_id, thread_ts, entry.get("route", {}))
+            sent = self._send_with_retry(channel_id, text, thread_ts)
             if sent:
                 ledger = self._state.get("ledger", [])
                 if entry in ledger:
@@ -2075,7 +2975,7 @@ def _handle_pairing_admin(
         print("Error: --approve and --list-pending require --channel")
         sys.exit(1)
     state_path = derive_state_path(agent_cls, agent_label, workspace, channel)
-    with _channel_state_lock_with_deadline(state_path, _ADMIN_LOCK_TIMEOUT_SECONDS):
+    with _channel_state_lock_with_deadline(state_path, _ADMIN_LOCK_TIMEOUT_SECONDS) as lock:
         state = load_channel_state(state_path)
         pending = state.get("pending_pairing", {})
         if list_pending:
@@ -2089,11 +2989,52 @@ def _handle_pairing_admin(
                 if user_id not in approved:
                     approved.append(user_id)
                 del pending[user_id]
-                save_channel_state(state_path, state)
+                save_channel_state(state_path, state, lock)
                 print(f"Approved user: {user_id}")
                 return
     print(f"Error: no pending pairing request with code {approve_code!r}")
     sys.exit(1)
+
+
+def _handle_account_admin(agent_cls: type, list_accounts: bool, delete_account: str) -> None:
+    """Handle the ``--list-workspaces`` / ``--delete-workspace WS`` admin flags.
+
+    ``--list-workspaces`` prints the accounts of the connector that are
+    signed in, one per line and ``default`` first, or ``No accounts are
+    connected.``  ``--delete-workspace WS`` forgets the sign-in of the
+    account WS on this machine (its files and its vault entry; the
+    account at the service is not touched) and prints ``Account 'WS'
+    deleted.``
+
+    Args:
+        agent_cls: The channel agent class.
+        list_accounts: Whether to list the connected accounts.
+        delete_account: The account to forget, or ``""``.
+
+    Raises:
+        SystemExit: Nonzero when *delete_account* is no account name,
+            nothing is stored for it, or the connector refused to
+            forget it (the reason is printed).
+    """
+    # Imported here: the probe's module imports this one.
+    from kiss.agents.third_party_agents import auth_status
+
+    enrolled = auth_status.vault_services()
+    if list_accounts:
+        accounts = auth_status.agent_accounts(agent_cls, enrolled)
+        print("\n".join(accounts) if accounts else "No accounts are connected.")
+        return
+    try:
+        if not auth_status.has_account(agent_cls, delete_account, enrolled):
+            print(f"Account {delete_account!r} not found.")
+            sys.exit(1)
+        refusal = auth_status.forget_account(agent_cls, delete_account)
+    except (ValueError, OSError) as exc:
+        refusal = str(exc)
+    if refusal:
+        print(f"Error: {refusal}")
+        sys.exit(1)
+    print(f"Account {delete_account!r} deleted.")
 
 
 def channel_main(
@@ -2102,7 +3043,6 @@ def channel_main(
     *,
     channel_name: str = "",
     make_backend: Callable[..., Any] | None = None,
-    extra_usage: str = "",
 ) -> None:
     """Standard CLI entry point shared by all channel agents.
 
@@ -2122,6 +3062,19 @@ def channel_main(
     least one message, so a tick scheduled as a cron command job (an
     always-on gateway) is silent when there is nothing to report.
 
+    ``--workspace WS`` names the account of the connector the process
+    works on (:mod:`.channel_accounts`; ``default`` when it is not
+    given): the task ``-t`` launches runs with that workspace, and a
+    poll tick reads that account's sign-in and keeps its state in that
+    account's folder.  A name that is no account name ends the process
+    with one sentence, except for a connector that keeps its accounts
+    itself (its module defines ``accounts()``: Slack's workspaces); so
+    does another account than ``default`` of a connector that has one
+    (:attr:`BaseChannelAgent.one_account`).
+    ``--list-workspaces`` prints the connected accounts and
+    ``--delete-workspace WS`` forgets one
+    (:func:`_handle_account_admin`).
+
     Args:
         agent_cls: The channel Agent class to instantiate (e.g. ``SlackAgent``).
         cli_name: CLI command name for the usage message (e.g. ``"kiss-slack"``).
@@ -2132,16 +3085,8 @@ def channel_main(
             so, the ``--workspace`` CLI value is forwarded.  Should call
             ``sys.exit(1)`` if required config is missing.
             Pass ``None`` to disable poll mode.
-        extra_usage: Additional usage flags to append to the usage line
-            (e.g. ``"[--list-workspaces]"``).
     """
-    import inspect
-
-    from kiss.agents.third_party_agents._channel_cli import (
-        _build_arg_parser,
-        _build_run_kwargs,
-        _print_run_stats,
-    )
+    from kiss.agents.third_party_agents._channel_cli import _build_arg_parser
     from kiss.core.user_config import load_api_keys, load_api_keys_readonly
 
     # Import the canonical key store before any backend or connector
@@ -2162,12 +3107,10 @@ def channel_main(
     if len(sys.argv) <= 1:  # pragma: no branch
         parts = [f"Usage: {cli_name} [-m MODEL] [-e ENDPOINT] [-b BUDGET]"]
         parts.append("[-w PWD] [-t TASK] [-f FILE]")
-        parts.append("[--workspace WS]")
+        parts.append("[--workspace WS] [--list-workspaces] [--delete-workspace WS]")
         if make_backend is not None:
             parts.append("[--channel CH]")
             parts.append("[--pairing] [--quiet] [--approve CODE] [--list-pending]")
-        if extra_usage:
-            parts.append(extra_usage)
         print(" ".join(parts))
         sys.exit(1)
 
@@ -2175,7 +3118,19 @@ def channel_main(
     parser.add_argument(
         "--workspace",
         default="default",
-        help="Workspace identifier for multi-workspace token management (default: 'default')",
+        help="The account of the connector to work on (default: 'default')",
+    )
+    parser.add_argument(
+        "--list-workspaces",
+        action="store_true",
+        default=False,
+        help="List the connected accounts and exit",
+    )
+    parser.add_argument(
+        "--delete-workspace",
+        default="",
+        metavar="WS",
+        help="Forget the sign-in of the account WS on this machine and exit",
     )
     if make_backend is not None:
         parser.add_argument("--channel", default="", help="Channel/chat to monitor for messages")
@@ -2210,8 +3165,55 @@ def channel_main(
         )
     args = parser.parse_args()
 
-    workspace: str = args.workspace
+    module = sys.modules.get(agent_cls.__module__)
+    one_account: str = getattr(agent_cls, "one_account", "")
+    try:
+        if one_account and args.workspace != channel_accounts.DEFAULT:
+            raise ValueError(f"{one_account} Run it without --workspace.")
+        if not callable(getattr(module, "accounts", None)):
+            channel_accounts.checked(args.workspace)
+    except ValueError as exc:
+        print(f"Error: {exc}")
+        sys.exit(1)
+    # A channel CLI works on one account for as long as it runs: its
+    # poll loop, its worker threads and the threads its backend starts
+    # all read that account's sign-in.
+    use_workspace_in_process(args.workspace)
+    try:
+        if args.list_workspaces or args.delete_workspace:
+            _handle_account_admin(agent_cls, args.list_workspaces, args.delete_workspace)
+        else:
+            _run_channel_cli(agent_cls, cli_name, channel_name, make_backend, args)
+    finally:
+        use_workspace_in_process("")
 
+
+def _run_channel_cli(
+    agent_cls: type,
+    cli_name: str,
+    channel_name: str,
+    make_backend: Callable[..., Any] | None,
+    args: argparse.Namespace,
+) -> None:
+    """Run what a channel CLI's arguments ask for: a pairing flag, one poll tick, or a task.
+
+    The process works on the account ``args.workspace``
+    (:func:`channel_main` bound it), so the backend, the state file and
+    the agent built here are that account's.
+
+    Args:
+        agent_cls: The channel Agent class.
+        cli_name: CLI command name (e.g. ``"kiss-slack"``).
+        channel_name: Human-readable channel name (e.g. ``"Slack"``).
+        make_backend: The poll-mode backend factory of
+            :func:`channel_main`, or ``None``.
+        args: The parsed arguments.
+    """
+    import inspect
+
+    from kiss.agents.third_party_agents._channel_cli import _build_run_kwargs, _print_run_stats
+
+    workspace: str = args.workspace
     channel: str = getattr(args, "channel", "")
     if make_backend is not None:
         approve_code = str(args.approve or "")

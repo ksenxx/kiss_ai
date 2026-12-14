@@ -53,6 +53,7 @@ from kiss.agents.sorcar.persistence import (
     _get_db,
     _load_chat_events_by_task_id,
 )
+from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 from kiss.server.task_runner import inject_keyboard_interrupt
 from kiss.tests.conftest import clear_classification_cache
 from kiss.tests.server.parallel_agent_harness import (
@@ -242,6 +243,46 @@ def test_stop_as_the_row_is_allocated_finishes_that_row(home: IsolatedKissHome) 
         "SELECT result, end_ts FROM task_history WHERE id = ?", (task_id,),
     ).fetchone()
     assert row["result"] == "Task interrupted" and row["end_ts"] > 0, dict(row)
+
+
+def _stop_as_the_base_run_starts(frame: FrameType, event: str, arg: Any) -> None:
+    """Trace function: raise the Stop on the entry of ``SorcarAgent.run``."""
+    if event == "call" and frame.f_code is SorcarAgent.run.__code__:
+        sys.settrace(None)
+        raise KeyboardInterrupt
+
+
+def test_stop_as_the_base_run_starts_keeps_the_rows_own_settings(home: IsolatedKissHome) -> None:
+    """Audit 2026-12-13 (S1-2): the final save took the agent's live mode and model too early.
+
+    ``SorcarAgent.run`` sets them some statements in.  A Stop on its entry saved those of the
+    agent's previous run (a new agent's defaults) over the settings the row was created with.
+    """
+    server = StandInModelServer(_finish)
+    agent = ChatSorcarAgent("base-run-stop")
+    try:
+        _run_headless(agent, "an earlier task, parallel", home, server)
+    finally:
+        server.stop()
+    sys.settrace(_stop_as_the_base_run_starts)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            agent.run(
+                prompt_template="a sequential task of another model",
+                model_name="another-model",
+                work_dir=str(home.repo),
+                web_tools=False,
+                use_memory=False,
+                is_parallel=False,
+            )
+    finally:
+        sys.settrace(None)
+    row = _get_db().execute(
+        "SELECT model, is_parallel, result, end_ts FROM task_history WHERE id = ?",
+        (agent.last_task_id,),
+    ).fetchone()
+    assert tuple(row)[:3] == ("another-model", 0, "Task interrupted"), dict(row)
+    assert row["end_ts"] > 0
 
 
 def test_second_verbose_run_persists_its_task_settings(home: IsolatedKissHome) -> None:

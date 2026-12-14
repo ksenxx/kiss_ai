@@ -14,9 +14,9 @@ registered as machine ``box``, and a client on the local connection:
 * ``getMyModels`` / ``saveMyModel`` / ``deleteMyModel`` stamped
   ``machine`` read and write the machine's custom models, which this
   daemon's own list never shows;
-* ``getTunnelStatus`` / ``setTunnelMode`` / ``startTunnelLogin`` stamped
-  ``machine`` are answered by the machine's daemon (the sheet's "Access
-  my machine from the Internet" subpanel);
+* ``getTunnelStatus`` / ``setTunnelMode`` / ``startTunnelLogin`` /
+  ``cancelTunnelLogin`` stamped ``machine`` are answered by the machine's
+  daemon (the sheet's "Access my machine from the Internet" subpanel);
 * an unknown machine answers with an ``error`` reply of the right type.
 """
 
@@ -123,6 +123,10 @@ class RemoteMachineCase(IsolatedAsyncioTestCase):
             "type": "machineAction", "action": "add", "name": "box",
             "address": self.remote.url, "machinePassword": "pw-remote",
         }, "machines")
+        # The registry that the add wrote is pushed as it is, before the add is answered
+        # with the machines pinged: the answer is the event that names the action.
+        while added["action"] != "add":
+            added = await self._next("machines")
         self.assertEqual(added["error"], "")
 
     async def _send(self, cmd: dict[str, Any]) -> None:
@@ -283,14 +287,22 @@ class TestRemoteMachineSettings(RemoteMachineCase):
         box still answers the next request."""
         started = asyncio.get_running_loop().time()
         refused = await self._ask_box(
-            {"type": "saveMyModel", "name": "_reserved"}, "myModelsData",
+            {"type": "saveMyModel", "name": "_reserved", "generation": 5}, "myModelsData",
         )
         self.assertTrue(refused["error"], refused)
         self.assertNotIn("did not answer", refused["error"])
         self.assertLess(asyncio.get_running_loop().time() - started, 5.0)
+        # The reply type is the one of a read of the list too: the page
+        # is told that a save failed, and which of its saves.
+        self.assertEqual((refused["command"], refused["generation"]), ("saveMyModel", 5))
         again = await self._ask_box({"type": "getMyModels"}, "myModelsData")
         self.assertEqual(again.get("error", ""), "")
         self.assertEqual(again["models"], [])
+        self.assertNotIn("command", again)
+        # A read no machine answered names itself, and no save.
+        lost = await self._ask({"type": "getMyModels", "machine": "nowhere"}, "myModelsData")
+        self.assertIn("no machine named 'nowhere'", lost["error"])
+        self.assertEqual((lost["command"], "generation" in lost), ("getMyModels", False))
 
     async def test_broadcasts_queued_on_the_link_do_not_answer_a_later_request(self) -> None:
         """Edits by another client of the box push ``myModelsData`` to
@@ -304,18 +316,6 @@ class TestRemoteMachineSettings(RemoteMachineCase):
         self.assertEqual(sorted(m["name"] for m in listed["models"]), ["one", "two"])
         saved = await self._ask_box({"type": "saveMyModel", "name": "three"}, "myModelsData")
         self.assertEqual(sorted(m["name"] for m in saved["models"]), ["one", "three", "two"])
-
-    async def test_a_changed_remote_password_re_registers_the_machine(self) -> None:
-        saved = await self._ask_box(
-            {"type": "saveConfig", "config": {"remote_password": "pw-new"}}, "configData",
-        )
-        self.assertEqual(saved["config"]["remote_password"], "pw-new")
-        (entry,) = [m for m in mach.load_machines() if m.name == "box"]
-        self.assertEqual(entry.password, "pw-new")
-        # The next request authenticates with the new password.
-        again = await self._ask_box({"type": "getConfig"}, "configData")
-        self.assertEqual(again.get("error", ""), "")
-        self.assertEqual(again["config"]["remote_password"], "pw-new")
 
     async def _box_with_picker_seas(self, *names: str) -> list[Path]:
         """Give the box SEAs *names*, each a model-picker entry, and return their scripts
@@ -341,11 +341,10 @@ class TestRemoteMachineSettings(RemoteMachineCase):
     async def test_a_save_is_answered_before_the_machine_lists_its_models(self) -> None:
         """Two SEAs of the box take 13 s each to say whether they are a
         model: a listing takes 26 s, past the 23 s a save's answer is
-        waited for.  A save is answered before the listing, so the new
-        password comes back sooner than one SEA answers and is
-        adopted.  Answered after it, the save the box had applied was
-        reported as unanswered and this daemon kept the old password,
-        which the box rejected from then on.  A save that names one of
+        waited for.  A save is answered before the listing, so what it
+        saved (a new password, here) comes back sooner than one SEA
+        answers.  Answered after it, the save the box had applied was
+        reported as unanswered.  A save that names one of
         the SEAs as the default model waits for that SEA alone, past the
         usual budget, and never for the other.  The box lists on the
         connection the save came in on: the link's next request, one
@@ -357,8 +356,7 @@ class TestRemoteMachineSettings(RemoteMachineCase):
         for script in scripts:
             script.write_text(_PICKER_SEA.format(seconds=slow), encoding="utf-8")
         clock = asyncio.get_running_loop().time
-        # A save that leaves the password alone, so the link stays the
-        # one it is, while the Machines panel's ping waits for the
+        # A save while the Machines panel's ping waits for the
         # link's turn.  Sent on the save's connection, the ping waited
         # behind the box's listing: the box was reported as not
         # answering and backed off, which failed the sheet's next
@@ -396,8 +394,7 @@ class TestRemoteMachineSettings(RemoteMachineCase):
         )
         self.assertEqual(saved.get("error", ""), "")
         self.assertLess(clock() - started, slow)
-        (entry,) = [m for m in mach.load_machines() if m.name == "box"]
-        self.assertEqual(entry.password, "pw-new")
+        self.assertEqual(saved["config"]["remote_password"], "pw-new")
         started = clock()
         saved = await self._ask_box({
             "type": "saveConfig",
@@ -406,8 +403,7 @@ class TestRemoteMachineSettings(RemoteMachineCase):
         self.assertEqual((saved.get("error", ""), saved.get("notice", "")), ("", ""))
         self.assertEqual(saved["config"]["default_model"], "picktwo")
         self.assertGreater(clock() - started, mach.REQUEST_TIMEOUT)
-        (entry,) = [m for m in mach.load_machines() if m.name == "box"]
-        self.assertEqual(entry.password, "pw-newer")
+        self.assertEqual(saved["config"]["remote_password"], "pw-newer")
 
     async def test_a_slow_listing_of_the_machines_models_is_waited_for(self) -> None:
         """A SEA of the box takes a second longer than a request is
@@ -439,18 +435,24 @@ class TestRemoteMachineSettings(RemoteMachineCase):
         self.assertIn("pickslow", [model["name"] for model in models["models"]])
         self.assertGreater(clock() - started, mach.REQUEST_TIMEOUT)
 
-    async def test_a_password_changed_behind_the_link_is_a_rejection_not_a_reply(self) -> None:
+    async def test_a_password_changed_behind_the_link_changes_nothing_for_it(self) -> None:
         """The box's password changes through another client (not the
-        sheet): the link's next frame is refused, and that refusal is an
-        error ("rejected the password"), never an empty success."""
+        sheet): the box admits the link by this machine's key, so the
+        socket the link holds still answers, and so does the one it
+        dials next."""
         await self._ask_box({"type": "getConfig"}, "configData")
         await asyncio.to_thread(
             _as_another_client, self.remote.url,
             [{"type": "saveConfig", "config": {"remote_password": "pw-other"}}], "configData",
         )
-        refused = await self._ask_box({"type": "getConfig"}, "configData")
-        self.assertIn("rejected the password", refused["error"])
-        self.assertNotIn("config", refused)
+        kept = await self._ask_box({"type": "getConfig"}, "configData")
+        self.assertEqual(kept.get("error", ""), "")
+        self.assertEqual(kept["config"]["remote_password"], "pw-other")
+        (box,) = [m for m in mach.load_machines() if m.name == "box"]
+        await asyncio.to_thread(mach.link_for(box).close)
+        dialled = await self._ask_box({"type": "getConfig"}, "configData")
+        self.assertEqual(dialled.get("error", ""), "")
+        self.assertEqual(dialled["config"]["remote_password"], "pw-other")
 
     async def test_unknown_machine_answers_with_an_error_of_the_right_type(self) -> None:
         await self._send({"type": "getConfig", "machine": "nowhere"})
@@ -463,6 +465,9 @@ class TestRemoteMachineSettings(RemoteMachineCase):
         await self._send({"type": "startTunnelLogin", "provider": "google", "machine": "nowhere"})
         login = await self._next("tunnelLogin", forwarded=True)
         self.assertIn("no machine named 'nowhere'", login["error"])
+        await self._send({"type": "cancelTunnelLogin", "machine": "nowhere"})
+        cancelled = await self._next("tunnelStatus", forwarded=True)
+        self.assertIn("no machine named 'nowhere'", cancelled["error"])
 
     async def test_tunnel_commands_are_the_machines(self) -> None:
         """The tunnel subpanel of ``box`` asks the box: its status, its mode and its sign-in."""
@@ -479,5 +484,30 @@ class TestRemoteMachineSettings(RemoteMachineCase):
             {"type": "startTunnelLogin", "provider": "google"}, "tunnelLogin",
         )
         self.assertEqual((login["machine"], login["error"]), ("box", no_tunnel))
+        cancelled = await self._ask_box({"type": "cancelTunnelLogin"}, "tunnelStatus")
+        self.assertEqual(
+            (cancelled["machine"], cancelled["forwarded"], cancelled["login"]), ("box", True, "")
+        )
+        # A status repeats the number its command carried (not the link's
+        # own), 0 for none: the sheet tells the answer to its poll's
+        # question from the answer to a Cancel that was on its way before.
+        self.assertEqual((status["generation"], cancelled["generation"]), (0, 0))
+        asked = await self._ask_box({"type": "getTunnelStatus", "generation": 7}, "tunnelStatus")
+        self.assertEqual((asked["generation"], asked.get("error", "")), (7, ""))
         signed_out = await self._ask_box({"type": "tunnelLogout"}, "tunnelStatus")
         self.assertEqual((signed_out["machine"], signed_out["account"]), ("box", ""))
+        # Two modes picked one right after the other reach the box in that
+        # order: the first is held on its way and the second waits for its
+        # answer, while a status asked meanwhile is answered.  (The box
+        # refuses both; a refusal names the pick by its ``generation``.)
+        pick = {"type": "setTunnelMode", "machine": "box"}
+        sending = functools.partial(_sends, "setTunnelMode")
+        with Pause(mach.MachineLink.request.__code__, sending) as first:
+            await self._send({**pick, "mode": "tailscale", "generation": 1})
+            self.assertTrue(await asyncio.to_thread(first.paused.wait, REPLY_SECONDS))
+            await self._send({**pick, "mode": "cloudflare", "generation": 2})
+            status = await self._ask_box({"type": "getTunnelStatus"}, "tunnelStatus")
+            self.assertNotIn("error", status)
+            first.release()
+            answers = [await self._next("tunnelStatus", forwarded=True) for _ in range(2)]
+        self.assertEqual([answer["generation"] for answer in answers], [1, 2])

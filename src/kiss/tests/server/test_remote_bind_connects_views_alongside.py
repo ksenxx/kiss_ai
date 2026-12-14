@@ -6,21 +6,26 @@
 
 A history click on a remote machine's chat binds the tab to the
 machine: the daemon connects the tab's stream (TLS, WebSocket upgrade,
-login), then forwards the ``resumeSession``.  The machine's view stream
-(its browser pages and terminals) used to be connected after the tab's
-stream, before the resume was forwarded, so the user waited for two
-full rounds of handshakes before the first frame of the transcript; on
-a link with tens of milliseconds of latency that was most of the delay.
-Now the view stream connects alongside the tab's stream
+the link's handshake), then forwards the ``resumeSession``.  The
+machine's view stream (its browser pages and terminals) used to be
+connected after the tab's stream, before the resume was forwarded, so
+the user waited for two full rounds of handshakes before the first
+frame of the transcript; on a link with tens of milliseconds of
+latency that was most of the delay.  Now the view stream connects
+alongside the tab's stream
 (:meth:`kiss.server.remote_views.RemoteViews.warm`).
 
 The remote daemon is reached through a TCP proxy that delays every
 byte by ``DELAY`` seconds in each direction, so each round trip costs
-``2 * DELAY``, and that counts the connections it accepts.  Between
-the binding's ``tabMachine`` (sent once the tab's stream is up) and
-the replay's first frame (``status``) lies one forwarded round trip
-when the view stream connected alongside, and its own connect (one
-more connection, three or more round trips) when it did not.
+``2 * DELAY``, and that counts the connections it accepts.  The chat
+that is clicked is made while the machine is registered as ``box``,
+dialled directly; the machine is then registered as ``slow``, dialled
+through the proxy (a machine has one entry in the registry, it is
+known by its key: ``slow`` replaces ``box``).  Between the binding's
+``tabMachine`` (sent once the tab's stream is up) and the replay's
+first frame (``status``) lies one forwarded round trip when the view
+stream connected alongside, and its own connect (one more connection,
+three or more round trips) when it did not.
 
 A bind that is refused (the machine is down) leaves no view stream
 behind: the one warmed for it is closed, as the registry has nothing
@@ -45,7 +50,7 @@ from urllib.parse import urlsplit
 
 from kiss.agents.sorcar import machines as mach
 from kiss.tests.conftest import find_free_port
-from kiss.tests.server.test_remote_tabs import RemoteTabsHarness
+from kiss.tests.server.test_remote_tabs import RemoteTabsHarness, register_dead_machine
 
 DELAY = 0.25
 """One-way delay of the proxy, seconds (a round trip is twice that)."""
@@ -91,18 +96,7 @@ class TestRemoteBindConnectsViewsAlongside(RemoteTabsHarness):
 
         self.proxy_port = find_free_port()
         self.proxy = await asyncio.start_server(handle, "127.0.0.1", self.proxy_port)
-        slow_url = self.remote.url.replace(f":{port}", f":{self.proxy_port}")
-        await self._send({
-            "type": "machineAction", "action": "add", "name": "slow",
-            "address": slow_url, "machinePassword": "pw-remote",
-        })
-        # The add's own reply (an earlier ``machines`` reply may be in
-        # flight): the registry holds ``slow`` from then on.
-        reply = await self._until("machines")
-        while not any(m.get("name") == "slow" for m in reply["machines"]):
-            reply = await self._until("machines")
-        self.assertEqual(reply["error"], "")
-        self.assertIn("slow", [m.name for m in mach.load_machines()])
+        self.slow_url = self.remote.url.replace(f":{port}", f":{self.proxy_port}")
 
     async def asyncTearDown(self) -> None:
         # Not waited for: a link socket the daemon still holds through
@@ -110,10 +104,27 @@ class TestRemoteBindConnectsViewsAlongside(RemoteTabsHarness):
         self.proxy.close()
         await super().asyncTearDown()
 
-    async def _box_row(self, title: str) -> dict[str, Any]:
-        """The history row of box's task *title*, as the CHATS panel gets it."""
+    async def _hello_row(self) -> dict[str, Any]:
+        """Run a task on the machine and return its history row; the machine is ``slow`` then.
+
+        The task runs while the machine is ``box``, dialled directly,
+        and its row is the one the CHATS panel gets.  Registering the
+        machine as ``slow`` replaces ``box``: every connection to it
+        from here on is one the proxy counts.
+        """
+        await self._submit("tab-a", "Say hello", "box")
+        await self._run_until_idle("tab-a")
+        await self._send({"type": "closeTab", "tabId": "tab-a"})
+        await self._until("tabs_state")
         reply = await self._ask({"type": "getHistory", "machine": "box"}, "history")
-        return next(s for s in reply["sessions"] if s["title"] == title)
+        row: dict[str, Any] = next(s for s in reply["sessions"] if s["title"] == "Say hello")
+        added = await self._ask({
+            "type": "machineAction", "action": "add", "name": "slow",
+            "address": self.slow_url, "machinePassword": "pw-remote",
+        }, "machines")
+        self.assertEqual(added["error"], "")
+        self.assertEqual([m.name for m in mach.load_machines()], ["slow"])
+        return row
 
     async def _click_history_row(self, tab: str, row: dict[str, Any], machine: str) -> None:
         """Send what a click on a CHATS-panel row of *machine* sends."""
@@ -149,11 +160,7 @@ class TestRemoteBindConnectsViewsAlongside(RemoteTabsHarness):
         there and closes the tab it left.  With *refusing*, the proxy
         drops the connections made from the click on.
         """
-        await self._submit("tab-a", "Say hello", "box")
-        await self._run_until_idle("tab-a")
-        await self._send({"type": "closeTab", "tabId": "tab-a"})
-        await self._until("tabs_state")
-        hello = await self._box_row("Say hello")
+        hello = await self._hello_row()
         await self._frames_after_click("tab-one", hello)
         self.switched = (self.server._server_api.remote_views._streams["slow"], self.dials)
         self.refusing = refusing
@@ -184,11 +191,7 @@ class TestRemoteBindConnectsViewsAlongside(RemoteTabsHarness):
 
     async def test_the_replay_follows_the_binding_within_one_round_trip(self) -> None:
         """No connection is made between ``tabMachine`` and the first replay frame."""
-        await self._submit("tab-a", "Say hello", "box")
-        await self._run_until_idle("tab-a")
-        await self._send({"type": "closeTab", "tabId": "tab-a"})
-        await self._until("tabs_state")
-        hello = await self._box_row("Say hello")
+        hello = await self._hello_row()
         seen = await self._frames_after_click("tab-slow", hello)
         # The view stream was connected before the binding, alongside the
         # tab's.  Counted, not timed: the seconds between the two frames
@@ -209,14 +212,8 @@ class TestRemoteBindConnectsViewsAlongside(RemoteTabsHarness):
 
     async def test_a_refused_bind_leaves_no_view_stream(self) -> None:
         """A click on a machine that is down is refused, and no view stream stays open for it."""
-        await self._submit("tab-a", "Say hello", "box")
-        await self._run_until_idle("tab-a")
-        await self._send({"type": "closeTab", "tabId": "tab-a"})
-        await self._until("tabs_state")
-        hello = await self._box_row("Say hello")
-        dead = mach.Machine(name="dead", url=f"https://127.0.0.1:{find_free_port()}",
-                            password="x")
-        mach.save_machines([*mach.load_machines(), dead])
+        hello = await self._hello_row()
+        register_dead_machine()
         await self._send({"type": "openTab", "tabId": "tab-dead", "title": hello["title"]})
         await self._until("tabs_state")
         await self._click_history_row("tab-dead", hello, "dead")

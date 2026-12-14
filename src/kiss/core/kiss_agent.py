@@ -64,6 +64,8 @@ from kiss.core.models.model import (
 from kiss.core.models.model_families import (
     chars_per_token,
     fallback_of_another_family,
+    own_endpoint,
+    refusal_fallback_model,
     same_family,
     task_model_pinned,
 )
@@ -150,6 +152,15 @@ MAX_CONSECUTIVE_STALLS = 12
 # successful steps then stand for no more such copies than without the switch.
 MAX_CONNECT_FAILURES = 12
 CONNECT_RETRY_MAX_SECONDS = 60.0
+# OpenRouter answers HTTP 402 "in_flight_budget_exhausted" ("Retry after in-flight
+# requests settle") when the requests still running on the key, the task's own
+# parallel sub-agents included, have reserved the key's credits: nothing reached a
+# model, and the same request succeeds once those settle.  Three instant retries
+# ended twenty tasks of 2026-12-06..13 this way (594ace8f after 359 steps), so the
+# request is sent again after the same doubling wait as a failed connection, up to
+# MAX_IN_FLIGHT_WAITS times in a row, about seven minutes.
+MAX_IN_FLIGHT_WAITS = 12
+_IN_FLIGHT_MARKERS = ("in_flight_budget_exhausted", "retry after in-flight requests settle")
 # Added to the final error when the connection failed on the host's certificate.
 _CERTIFICATE_HINT = (
     ". The host that answered presented a certificate that failed verification. That can"
@@ -180,6 +191,10 @@ NATIVE_TOOLS_CONTINUE_MSG = (
 # they belong to the provider that just failed and do not travel to a
 # fallback of another provider (the OpenRouter twin, another family).
 _ENDPOINT_CONFIG_KEYS = frozenset({"base_url", "api_key", "extra_headers"})
+# What a ``model_config`` says of the endpoint of the model that refused a
+# request: the endpoint, and whether it serves /responses.  The refusal
+# fallback model of the settings runs on its own endpoint instead.
+_REFUSED_ENDPOINT_KEYS = _ENDPOINT_CONFIG_KEYS | {"use_responses_api"}
 # The reasoning effort of the one retry of a request the output-token cap
 # cut short, and the levels at or below which such a retry changes nothing.
 RETRY_EFFORT = "low"
@@ -220,6 +235,12 @@ _CONTENT_POLICY_PHRASES = (
     "usage policies",
     "responsibleaipolicyviolation",
 )
+# How an adapter's plain ``KISSError`` names a response stream that ended early:
+# without its terminal event ("Anthropic stream ended without a message_stop
+# event") or with a failed one ("Responses API stream ended with
+# response.failed: Network connection lost").  Not the Responses stream that
+# "ended incomplete": the provider ended that response on purpose.
+_CUT_STREAM_PHRASES = ("stream ended without ", "stream ended with ")
 
 
 class _UsageTotals(NamedTuple):
@@ -247,6 +268,18 @@ class _UsageTotals(NamedTuple):
     and how many of its fees the totals include, so each fee is billed
     exactly once with that same store: a stop before it leaves the fee
     unbilled in the list, a stop after it finds it billed.
+
+    ``by_model`` is the part of the totals that the agent's own billed
+    model calls explain, summed per model as ``(model, usd, tokens)``
+    in the order the models first ran, under the name the call's
+    ``llm_call`` event carries.  A run a fallback moved to another model
+    has an entry for each model that was billed
+    (``KISSAgent.spend_by_model``).  It is published by the store that
+    adds the call to the totals, so it never holds more than they do.
+    ``run_model`` is the name of the model the run of those calls
+    started on, published by that same store: a reader of the split
+    takes the calls and the model they are told apart by from ONE
+    snapshot, whatever run the agent has started since.
     """
 
     budget_used: float
@@ -254,9 +287,26 @@ class _UsageTotals(NamedTuple):
     step_count: int
     helper_mark: tuple[object, float, int] = (None, 0.0, 0)
     fee_mark: tuple[object, int] = (None, 0)
+    by_model: tuple[tuple[str, float, int], ...] = ()
+    run_model: str = ""
 
 
 _ZERO_USAGE = _UsageTotals(0.0, 0, 0)
+
+SPEND_NOISE_USD = 1e-12
+"""A USD amount below this is rounding noise of adding and subtracting call
+costs, not spend: the cheapest token of the catalog costs far more."""
+
+
+def _with_model_call(
+    by_model: tuple[tuple[str, float, int], ...], model: str, cost: float, tokens: int
+) -> tuple[tuple[str, float, int], ...]:
+    """Return ``_UsageTotals.by_model`` with one call of *model* added to its entry."""
+    for index, (name, spent, used) in enumerate(by_model):
+        if name == model:
+            entry = (name, spent + cost, used + tokens)
+            return (*by_model[:index], entry, *by_model[index + 1 :])
+    return (*by_model, (model, cost, tokens))
 
 
 def _helper_usage_of(model: object) -> tuple[object, float, int] | None:
@@ -622,6 +672,55 @@ def is_content_policy_error(e: BaseException) -> bool:
     return any(phrase in error_msg for phrase in _CONTENT_POLICY_PHRASES)
 
 
+def _content_policy_refusal(e: Exception) -> ContentFilterError:
+    """Return the content filter stop that *e*, a provider's refusal of the request, stands for.
+
+    Args:
+        e: An error :func:`is_content_policy_error` recognises.
+    """
+    return ContentFilterError(
+        f"Content policy refusal from model: {e}", stop_reason=CONTENT_POLICY_STOP
+    )
+
+
+def _is_in_flight_refusal(e: Exception) -> bool:
+    """Return whether *e* refuses a request for the key's in-flight requests.
+
+    Args:
+        e: The error the model call raised; only its text is read
+            (:data:`_IN_FLIGHT_MARKERS`).
+    """
+    error_msg = str(e).lower()
+    return any(marker in error_msg for marker in _IN_FLIGHT_MARKERS)
+
+
+def _is_cut_stream_error(e: KISSError) -> bool:
+    """Return whether *e* reports a response stream that ended early and is worth sending again.
+
+    Every adapter raises a plain :class:`KISSError` naming a "stream
+    ended" when the body of a response ends before its terminal event
+    ("Responses API stream ended without a terminal response.completed
+    event", "Anthropic stream ended without a message_stop event") or
+    with a failed one ("... with response.failed: Network connection
+    lost"), :data:`_CUT_STREAM_PHRASES`.  The connection was cut on the
+    way or the provider gave up: no tool ran on such a response, and the
+    same request may well be answered when it is sent again.  Not so
+    when the failed event says what an HTTP error says of a request
+    that no retry cures ("This model is not available",
+    :func:`_is_retryable_error`) or of one that has to wait for the
+    key's in-flight requests (:func:`_is_in_flight_refusal`): sending
+    that one again at once is what the wait is there to prevent.  A
+    typed stop (an output cap, a content filter) is no such error
+    either: its class says what to do.
+
+    Args:
+        e: The error the step raised.
+    """
+    if type(e) is not KISSError or not any(phrase in str(e) for phrase in _CUT_STREAM_PHRASES):
+        return False
+    return _is_retryable_error(e) and not _is_in_flight_refusal(e)
+
+
 def _is_stale_reasoning_error(e: Exception) -> bool:
     """Return True when the provider rejected reasoning sent back after an earlier message changed.
 
@@ -682,6 +781,14 @@ class KISSAgent(Base):
     # ``STORE_ATTR``).
     _usage_totals: _UsageTotals = _ZERO_USAGE
 
+    _run_model: str = ""
+    """The name of the model the current run started on, as that model
+    carries it (:meth:`_billed_model_name`); ``""`` before the first run.
+    Written by the run's own thread as it starts and copied into the
+    usage snapshot with each billed call (``_UsageTotals.run_model``),
+    where :meth:`spend_by_model` reads it to tell the calls of that
+    model from those of a model the run switched to."""
+
     @property
     def budget_used(self) -> float:
         """Cumulative USD spend, derived from the atomic usage snapshot."""
@@ -733,6 +840,58 @@ class KISSAgent(Base):
         """
         totals = self._usage_totals
         return (totals.budget_used, totals.total_tokens_used, totals.step_count)
+
+    def _billed_model_name(self) -> str:
+        """Return the name a call of the current model is billed under, ``""`` when it has none.
+
+        It is the name the call's ``llm_call`` event carries; a duck-typed
+        model stand-in may have none.
+        """
+        return str(getattr(getattr(self, "model", None), "model_name", "") or "")
+
+    def spend_by_model(self, asked: str) -> tuple[tuple[str, float, int], ...]:
+        """Return the agent's spend as ``(model, usd, tokens)`` parts that add up to its totals.
+
+        For a caller that ran the agent on the model *asked* and files
+        its spend by model (a call made for a task outside the task's
+        agent loop emits no ``llm_call``).  A generation that *asked*
+        refused on content policy is made once more on the refusal
+        fallback model of the settings (:meth:`_run_non_agentic`), so
+        the spend of one run can be two models'.  The billed calls of
+        every model the run switched to are a part under that model's
+        name; all the rest is one part under *asked*, as the caller
+        named it: the calls of the model the run started on and what no
+        call explains (the model's helper spend, a total set from
+        outside).  A run that never switched has one part, exactly its
+        totals.  A part without spend is left out.  The totals, the
+        calls and the model the run started on are read from ONE
+        snapshot (:meth:`usage_snapshot`), so a run the agent starts
+        meanwhile cannot relabel the calls of the one before.
+
+        Args:
+            asked: The model name the caller started the run on.
+
+        Returns:
+            The parts, the one under *asked* first.
+        """
+        totals = self._usage_totals
+        others = tuple(
+            part for part in totals.by_model if part[0] and part[0] not in (asked, totals.run_model)
+        )
+        cost, tokens = totals.budget_used, totals.total_tokens_used
+        if others:
+            cost -= sum(part[1] for part in others)
+            tokens -= sum(part[2] for part in others)
+            if cost < -SPEND_NOISE_USD or tokens < 0:
+                # The totals were set from outside below what the calls
+                # cost: the record is not a split of them.
+                others, cost, tokens = (), totals.budget_used, totals.total_tokens_used
+            elif cost < SPEND_NOISE_USD:
+                # What a subtraction left of costs that cancel is rounding
+                # noise; totals nothing was taken from are kept as they are.
+                cost = 0.0
+        parts = ((asked, cost, tokens), *others)
+        return tuple(part for part in parts if part[1] > 0 or part[2] > 0)
 
     def reset_usage(self) -> None:
         """Zero this agent's usage counters before a run.
@@ -788,6 +947,14 @@ class KISSAgent(Base):
         description, ``Model.helper_calls``) once it is billed, so the
         task's split of spend by model files it under the model that made
         it; it may see a key twice and must record it once.  ``SorcarAgent``
+        installs it (through ``RelentlessAgent`` for its sessions)."""
+        self.late_helper_charge_hook: Callable[[float, int, str, str], None] | None = None
+        """Called with the USD, tokens, unique key and model of a helper
+        call that ended after this run billed for the last time (the
+        handler of a natively served call that a forced Stop abandoned
+        went on describing a picture), so that the task the run was made
+        for pays it; it may see a key twice and must charge it once.
+        Without it such a call is billed to nobody.  ``SorcarAgent``
         installs it (through ``RelentlessAgent`` for its sessions)."""
         self._helper_calls_filed: frozenset[str] = frozenset()
         self._transcription_fees: list[float] = []
@@ -893,12 +1060,16 @@ class KISSAgent(Base):
         # raises for an unknown model name, and ``run()`` saves the
         # trajectory from its ``finally``: with the previous run's
         # ``run_start_timestamp`` and messages still in place, that save
-        # would land on the previous run's file and overwrite it.
+        # would land on the previous run's file and overwrite it.  The
+        # trajectory stamp comes last: until it is this run's, ``run()``
+        # saves nothing.
         self.is_agentic = is_agentic
         self.max_steps = max_steps if max_steps is not None else 10000
         self.max_budget = max_budget if max_budget is not None else 10.0
         self.function_map: dict[str, Callable[..., Any]] = {}
         self.messages: list[dict[str, Any]] = []
+        self.arguments: dict[str, str] = {}
+        self.prompt_template = ""
         self.reset_usage()
         self._reset_run_state()
         self.compaction = compaction
@@ -953,6 +1124,7 @@ class KISSAgent(Base):
         # of them stops at the cap; hand_off_conversation carries the hook
         # to a replacement model.
         self.model.limit_check = self._check_limits_for_helper
+        self._run_model = self._billed_model_name()
 
     def _reset_progress_trackers(self) -> None:
         """Clear the text-only-turn counter and last text.
@@ -1095,6 +1267,7 @@ class KISSAgent(Base):
         self.llm_call_hook = llm_call_hook
         self.tool_call_hook = tool_call_hook
         self.llm_response_hook = llm_response_hook
+        previous_stamp = self._trajectory_stamp
         try:
             # Audio a Claude model is sent is transcribed (a paid OpenAI
             # call) wherever the conversation is converted: the prompt's
@@ -1140,12 +1313,16 @@ class KISSAgent(Base):
                     bind_printer(previous_printer)
 
         finally:
-            self._bill_unclaimed_transcription_fees()
-            # Spend the model still holds (a description made in the last
-            # step before the step limit, or before an error ended the
-            # run) joins the totals before they are saved.
-            self._bill_helper_usage()
-            self._save()
+            # A run stopped while ``_reset`` was clearing the previous run's
+            # state has made no call and has no record of its own yet: a
+            # save would overwrite the previous run's.
+            if self._trajectory_stamp != previous_stamp:
+                self._bill_unclaimed_transcription_fees()
+                # Spend the model still holds (a description made in the last
+                # step before the step limit, or before an error ended the
+                # run) joins the totals before they are saved.
+                self._settle_helper_usage()
+                self._save()
 
     def _setup_tools(self, tools: list[Callable[..., Any]] | None) -> None:
         """Setup tools for agentic mode.
@@ -1197,7 +1374,11 @@ class KISSAgent(Base):
         The generation is a paid request like any step of the agentic
         loop, so it is under the same limits (:meth:`_check_limits`: a
         spent budget, a parent's ``budget_check_hook``) and made only
-        when they allow it.
+        when they allow it.  A request the model refuses on content
+        policy (a typed refusal, or the provider's HTTP error) is made
+        once more, on the refusal fallback model of the settings when
+        it can run (:meth:`_try_switch_to_fallback`); the mode has no
+        other recovery.
 
         Returns:
             str: The generated response text from the model.
@@ -1208,7 +1389,19 @@ class KISSAgent(Base):
         start_timestamp = int(time.time())
         self.step_count += 1
         self._check_limits()
-        response_text, _response = self._billed_model_call(self.model.generate)
+        try:
+            response_text, _response = self._billed_model_call(self.model.generate)
+        except Exception as e:
+            if isinstance(e, ModelRefusalError):
+                refused = e
+            elif not isinstance(e, KISSError) and is_content_policy_error(e):
+                refused = _content_policy_refusal(e)
+            else:
+                raise
+            if not self._try_switch_to_fallback(reason=_failure_reason(refused), refusal=True):
+                raise
+            self._check_limits()
+            response_text, _response = self._billed_model_call(self.model.generate)
         self._add_message(
             "model",
             _with_usage_footer(response_text, self._get_usage_info_string()),
@@ -1218,7 +1411,10 @@ class KISSAgent(Base):
         return str(response_text)
 
     def _try_switch_to_fallback(
-        self, reason: str = "a non-retryable error", other_family: bool = False
+        self,
+        reason: str = "a non-retryable error",
+        other_family: bool = False,
+        refusal: bool = False,
     ) -> str | None:
         """Swap ``self.model`` to a fallback model, if one is available.
 
@@ -1234,7 +1430,16 @@ class KISSAgent(Base):
         family, so the fallback is
         :func:`kiss.core.models.model_families.fallback_of_another_family`:
         a model of another family when one is configured, the declared
-        fallback or twin only when nothing else is.  This method:
+        fallback or twin only when nothing else is.  A content-policy
+        refusal (``refusal=True``) goes first to the model the settings
+        name for it, when that one can run
+        (:func:`kiss.core.models.model_families.refusal_fallback_model`:
+        ``openrouter/minimax/minimax-m4`` unless the Settings sheet or
+        the run's project names another); a non-agentic run
+        (:meth:`_run_non_agentic`) asks for that model alone, with
+        ``refusal=True`` and no ``other_family``.  The setting is read
+        here, once, so a save of the settings meanwhile leaves the run
+        with the model that was read or with none.  This method:
 
         1. Guards against repeated swaps within a single run (only one
            fallback is allowed per :meth:`run` invocation).
@@ -1247,7 +1452,13 @@ class KISSAgent(Base):
            the user pointed); any other fallback is a different
            provider, so those keys are dropped and it routes with its
            own configured key instead of re-using the endpoint and
-           credentials that just failed.
+           credentials that just failed.  The refusal fallback model of
+           the settings runs where a task started on it would, whatever
+           the catalog declares: what the configuration says of the
+           refusing model's endpoint (those keys and
+           ``use_responses_api``) is dropped, and the model's own
+           endpoint, key and headers are added when it has them
+           (:func:`kiss.core.models.model_families.own_endpoint`).
         1. Copies the primary model's conversation history onto the
            new model so no context is lost.
         1. Rebuilds :attr:`_cached_tools_schema` so
@@ -1255,12 +1466,16 @@ class KISSAgent(Base):
            (Anthropic-vs-OpenAI-vs-Gemini all differ).
         1. Emits a visible ``system_prompt`` warning naming the old and
            the new model and the stop reason, and saying so when the
+           new model is the refusal fallback of the settings or when the
            same family was the only choice.
 
         Args:
             reason: What the model returned, named in the warning.
             other_family: Whether the failure is one the whole family
                 shares, so a model of another family is preferred.
+            refusal: Whether the failure is a content-policy refusal, so
+                the refusal fallback model of the settings is preferred;
+                without *other_family* it is the only choice.
 
         Returns:
             The new model name on a successful swap, or ``None`` when no
@@ -1272,7 +1487,12 @@ class KISSAgent(Base):
         """
         if self._fallback_used or task_model_pinned():
             return None
-        if other_family and is_known_model(self.model_name):
+        configured = refusal_fallback_model(self.model_name) if refusal else None
+        if configured:
+            new_name: str | None = configured
+        elif refusal and not other_family:
+            return None
+        elif other_family and is_known_model(self.model_name):
             new_name = fallback_of_another_family(self.model_name)
         else:
             # A model outside the catalog has no family to fail over from.
@@ -1280,7 +1500,14 @@ class KISSAgent(Base):
         if not new_name or new_name == self.model_name:
             return None
         fallback_config = self._model_config
-        if fallback_config and new_name != declared_fallback(self.model_name):
+        if configured:
+            kept = {
+                k: v
+                for k, v in (fallback_config or {}).items()
+                if k not in _REFUSED_ENDPOINT_KEYS
+            }
+            fallback_config = {**kept, **(own_endpoint(configured) or {})} or None
+        elif fallback_config and new_name != declared_fallback(self.model_name):
             fallback_config = {
                 k: v for k, v in fallback_config.items() if k not in _ENDPOINT_CONFIG_KEYS
             } or None
@@ -1296,11 +1523,12 @@ class KISSAgent(Base):
         old_name = self.model_name
         self.switch_model(new_model, new_name, fallback_config)
         self._fallback_used = True
-        note = (
-            "; no other model family is configured"
-            if other_family and same_family(new_name, old_name)
-            else ""
-        )
+        if configured:
+            note = "; it is the refusal fallback model of the settings"
+        elif other_family and same_family(new_name, old_name):
+            note = "; no other model family is configured"
+        else:
+            note = ""
         if self.printer:
             self.printer.print(
                 f"Switched model from {old_name} to {new_name} after {reason}{note}",
@@ -1410,10 +1638,12 @@ class KISSAgent(Base):
 
         A refusal, a content filter, an output cap or repeated empty
         turns are deterministic for the request, so the step is retried
-        on a model of another family when one is configured
-        (:meth:`_try_switch_to_fallback`); failing that, a refusal gets
-        one retry with the task's context stated (:data:`REFUSAL_RETRY_MSG`),
-        and a second refusal is final.
+        on another model (:meth:`_try_switch_to_fallback`): after a
+        refusal or a content filter the refusal fallback model of the
+        settings when it can run, else, as after the other failures, a
+        model of another family when one is configured.  Failing that, a
+        refusal gets one retry with the task's context stated
+        (:data:`REFUSAL_RETRY_MSG`), and a second refusal is final.
 
         Args:
             error: The typed failure of the step.
@@ -1422,7 +1652,11 @@ class KISSAgent(Base):
             Whether the loop continues (a model was switched or the
             retry message was added); ``False`` means *error* ends the run.
         """
-        new_name = self._try_switch_to_fallback(reason=_failure_reason(error), other_family=True)
+        new_name = self._try_switch_to_fallback(
+            reason=_failure_reason(error),
+            other_family=True,
+            refusal=isinstance(error, ModelRefusalError),
+        )
         if new_name is not None:
             self._low_effort_retried = False
             self._reset_progress_trackers()
@@ -1456,10 +1690,26 @@ class KISSAgent(Base):
             )
         (stop_signal.get_thread_stop_event() or threading.Event()).wait(seconds)
 
+    def _wait_for_in_flight(self, waits: int) -> None:
+        """Wait before re-sending a request refused for the key's in-flight requests.
+
+        Args:
+            waits: Which wait in a row this is, from 1 (see :data:`MAX_IN_FLIGHT_WAITS`).
+        """
+        seconds = min(2.0 ** (waits - 1), CONNECT_RETRY_MAX_SECONDS)
+        if self.printer:
+            self.printer.print(
+                f"{self.model_name}'s provider is waiting for in-flight requests to settle; "
+                f"retrying in {seconds:.0f} s (attempt {waits} of {MAX_IN_FLIGHT_WAITS})",
+                type="system_prompt",
+            )
+        (stop_signal.get_thread_stop_event() or threading.Event()).wait(seconds)
+
     def _run_agentic_loop(self) -> str:
         consecutive_errors = 0
         consecutive_stalls = 0
         connect_failures = 0
+        in_flight_waits = 0
         answered = False  # whether a model has answered in this run
         # The step bound lives here and nowhere else: driving the loop
         # off ``step_count`` (rather than a fixed ``range``) keeps it
@@ -1470,7 +1720,7 @@ class KISSAgent(Base):
             self._check_limits()
             try:
                 result = self._execute_step()
-                consecutive_errors = consecutive_stalls = connect_failures = 0
+                consecutive_errors = consecutive_stalls = connect_failures = in_flight_waits = 0
                 answered = True
                 self.model.send_once = False
                 self._low_effort_retried = False
@@ -1491,7 +1741,50 @@ class KISSAgent(Base):
                 ) and self._recover_from_family_failure(e):
                     consecutive_errors = 0
                     continue
-                raise
+                if type(e) is KISSError and is_content_policy_error(e):
+                    # The provider's content flag as a failed response
+                    # ("Responses API stream ended with response.failed:
+                    # This content was flagged for possible cybersecurity
+                    # risk"): the refusal an HTTP 400 carries below, in
+                    # another spelling.  Raised on, it ended the session,
+                    # and the next one, started from a summary on the
+                    # same model, was flagged again: 29 hand-offs of one
+                    # reviewer model in the week before 2026-12-13, one
+                    # review restarted six times.  With no model to switch
+                    # to and the one retry used, the session ends the way
+                    # it did.  One a model has answered ends on the error
+                    # as it was, and the next starts from a summary.  One
+                    # that got no answer ended its task, the error being
+                    # its first step's (RelentlessAgent); the retry was a
+                    # step too, so that one ends on the refusal and its
+                    # cause, which ends a task at any step, as below.
+                    refused = _content_policy_refusal(e)
+                    if self._recover_from_family_failure(refused):
+                        consecutive_errors = 0
+                        continue
+                    if answered:
+                        raise
+                    raise refused from e
+                if not _is_cut_stream_error(e):
+                    raise
+                # A stream cut before its terminal event is trouble on the
+                # way, like the errors counted below: the request is sent
+                # again.  Raised on at once, each cut ended the session
+                # (about 40 tasks of that week, two sub-agents at their
+                # first step) and had the next one start from a summary.
+                # When the cuts go on, the session ends the way it did,
+                # as for the flag above: on the error itself once a model
+                # has answered, else as three errors in a row end it.
+                consecutive_errors += 1
+                if consecutive_errors < MAX_CONSECUTIVE_ERRORS:
+                    self._ask_again(e)
+                elif answered:
+                    raise
+                else:
+                    raise KISSError(
+                        f"Agent {self.name} failed with {consecutive_errors} "
+                        f"consecutive errors. Last error: {e}"
+                    ) from e
             except Exception as e:
                 logger.debug("Exception caught", exc_info=True)
                 if _is_stale_reasoning_error(e):
@@ -1518,9 +1811,7 @@ class KISSAgent(Base):
                     # "content was flagged ..."): the same request gets the
                     # same answer from the whole family, so it is a
                     # content filter, not an outage to retry three times.
-                    refused = ContentFilterError(
-                        f"Content policy refusal from model: {e}", stop_reason=CONTENT_POLICY_STOP
-                    )
+                    refused = _content_policy_refusal(e)
                     if self._recover_from_family_failure(refused):
                         consecutive_errors = 0
                         continue
@@ -1539,6 +1830,17 @@ class KISSAgent(Base):
                             f"Agent {self.name} failed with {consecutive_stalls} "
                             f"consecutive stalled streams. Last error: {e}"
                         ) from e
+                elif _is_in_flight_refusal(e):
+                    # Refused before any model ran: the same request is sent
+                    # again once the key's in-flight requests have settled.
+                    in_flight_waits += 1
+                    if in_flight_waits > MAX_IN_FLIGHT_WAITS:
+                        raise KISSError(
+                            f"Agent {self.name} failed with {in_flight_waits} consecutive "
+                            f"refusals for in-flight requests. Last error: {e}"
+                        ) from e
+                    self._wait_for_in_flight(in_flight_waits)
+                    continue
                 elif self.model.send_once and _could_not_connect(e):
                     # Sent once and not connected: nothing reached the provider.
                     connect_failures += 1
@@ -1575,11 +1877,19 @@ class KISSAgent(Base):
                             f"Agent {self.name} failed with {consecutive_errors} "
                             f"consecutive errors. Last error: {e}"
                         ) from e
-                content = f"Failed to get response from Model: {e}.\nPlease try again.\n"
-                self.model.add_message_to_conversation("user", content)
-                self._add_message("user", content)
+                self._ask_again(e)
 
         raise StepLimitExceededError(f"Agent {self.name} exceeded {self.max_steps} steps.")
+
+    def _ask_again(self, e: Exception) -> None:
+        """Tell the model its last request got no answer; the next step sends it again.
+
+        Args:
+            e: What the model call raised.
+        """
+        content = f"Failed to get response from Model: {e}.\nPlease try again.\n"
+        self.model.add_message_to_conversation("user", content)
+        self._add_message("user", content)
 
     def _execute_step(self) -> str | None:
         """Execute a single step in the ReAct loop.
@@ -3281,9 +3591,9 @@ class KISSAgent(Base):
             KISSError: If the agent's budget or context limit is exceeded.
         """
         self._bill_helper_usage(turn)
-        budget_hook = self._turn_step(turn, self._check_budget)
-        if budget_hook is not None:
-            budget_hook()
+        asked = self._turn_step(turn, self._check_budget)
+        if asked is not None:
+            self._check_task_budget(*asked)
         self._turn_step(turn, self._check_context)
 
     def _check_limits_for_helper(self) -> None:
@@ -3309,15 +3619,52 @@ class KISSAgent(Base):
         if turn is not None and turn.closed.is_set():
             raise KISSError("The turn has ended.")
 
-    def _check_budget(self) -> Callable[[], None] | None:
-        """Raise if the budget is spent; else return the :attr:`budget_check_hook` to ask next.
+    def _check_budget(
+        self,
+    ) -> tuple[float, Callable[[], tuple[float, float]] | None, Callable[[], None] | None]:
+        """Raise if the budget is spent; else return what :meth:`_check_task_budget` asks next.
+
+        A transcription fee no call is billed for yet is spent all the
+        same: the request it was paid for may have failed unbilled, and
+        the fee waits for the next billed call
+        (:meth:`_unbilled_transcription_fees`).
+
+        Returns:
+            The transcription fees not billed yet (USD), the
+            :attr:`budget_status_hook` and the :attr:`budget_check_hook`.
 
         Raises:
             BudgetExceededError: If the agent's budget is exceeded.
         """
-        if self.budget_used >= self.max_budget:
+        totals = self._usage_totals
+        owed = self._unbilled_transcription_fees(totals)[0]
+        if totals.budget_used + owed >= self.max_budget:
             raise BudgetExceededError(f"Agent {self.name} budget exceeded.")
-        return self.budget_check_hook
+        return owed, self.budget_status_hook, self.budget_check_hook
+
+    def _check_task_budget(
+        self,
+        owed: float,
+        status_hook: Callable[[], tuple[float, float]] | None,
+        check_hook: Callable[[], None] | None,
+    ) -> None:
+        """Raise if the budget of the task this agent runs a session of is spent.
+
+        Args:
+            owed: The transcription fees not billed yet (USD), which the
+                task's numbers do not hold.
+            status_hook: The :attr:`budget_status_hook`, asked when fees are owed.
+            check_hook: The :attr:`budget_check_hook`.
+
+        Raises:
+            BudgetExceededError: If the task's budget is exceeded.
+        """
+        if owed and status_hook is not None:
+            spent, cap = status_hook()
+            if spent + owed >= cap:
+                raise BudgetExceededError(f"Agent {self.name} budget exceeded.")
+        if check_hook is not None:
+            check_hook()
 
     def _check_context(self) -> None:
         """Raise if the conversation has reached the context limit.
@@ -3359,6 +3706,20 @@ class KISSAgent(Base):
         """
         self._turn_step(turn, self._fold_helper_usage)
         self._file_helper_calls(turn)
+
+    def _settle_helper_usage(self) -> None:
+        """Bill the model's helpers for the last time in this run (:meth:`_bill_helper_usage`).
+
+        No billing of this run follows that would add a later credit to
+        the totals, so what a helper call credits from now on goes to
+        the :attr:`late_helper_charge_hook` (``Model.end_helper_usage``).
+        The record is ended first: a call is on it for this billing, or
+        charged through the hook.  Idempotent, like the billing.
+        """
+        end = getattr(getattr(self, "model", None), "end_helper_usage", None)
+        if self.late_helper_charge_hook is not None and callable(end):
+            end(self.late_helper_charge_hook)
+        self._bill_helper_usage()
 
     def _fold_helper_usage(self) -> None:
         """Bill the model's helper spend above the totals' ``helper_mark`` and advance the mark."""
@@ -3642,6 +4003,10 @@ class KISSAgent(Base):
                 budget_used=totals.budget_used + usage["cost"],
                 total_tokens_used=totals.total_tokens_used + call_tokens,
                 fee_mark=fee_mark,
+                by_model=_with_model_call(
+                    totals.by_model, self._billed_model_name(), usage["cost"], call_tokens
+                ),
+                run_model=self._run_model,
             )
         except KISSError:
             raise
@@ -3799,8 +4164,10 @@ class KISSAgent(Base):
             pings: The keep-alive's responses so far, not billed yet.
         """
         try:
-            unbilled = sum(self._usage_of_response(ping)[0]["cost"] for ping in pings)
-            budgets = [(self.budget_used, self.max_budget)]
+            totals = self._usage_totals
+            unbilled = self._unbilled_transcription_fees(totals)[0]
+            unbilled += sum(self._usage_of_response(ping)[0]["cost"] for ping in pings)
+            budgets = [(totals.budget_used, self.max_budget)]
             if self.budget_status_hook is not None:
                 budgets.append(self.budget_status_hook())
             elif pings and self.budget_check_hook is not None:

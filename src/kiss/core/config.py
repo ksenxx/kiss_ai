@@ -112,6 +112,15 @@ disagreed with itself depending on which entry point the user reached
 first.
 """
 
+DEFAULT_REFUSAL_FALLBACK_MODEL = "openrouter/minimax/minimax-m4"
+"""The model a run continues on when its model refuses a request on content policy.
+
+The one source of that name: it backs :attr:`Config.refusal_fallback_model`
+and ``user_config.DEFAULTS['refusal_fallback_model']`` (what the Settings
+sheet shows until the user picks another), both of which the
+``KISS_REFUSAL_FALLBACK_MODEL`` environment variable overrides.
+"""
+
 _artifact_dir: str | None = None
 # Reentrant for ``locked_call``: the first ``get_artifact_dir`` of a
 # daemon runs on a task thread (the trajectory save in ``run``'s
@@ -191,21 +200,41 @@ def remote_url_file() -> Path:
     return machine_home() / "remote-url.json"
 
 
-def read_remote_urls(url_file: Path) -> dict[str, Any]:
+def read_remote_urls(url_file: Path, wait: bool = False) -> dict[str, Any]:
     """Return the URLs the kiss-web daemon published in *url_file* (:func:`remote_url_file`).
 
     The daemon writes one JSON object there: ``local`` and, when it has
     them, ``tunnel``, ``loopback``, ``lan`` (a list) and ``localCa``.
+    It publishes the file again whenever a URL changes, with an atomic
+    replace; on Windows the name cannot be opened while it is being
+    replaced.
 
     Args:
         url_file: The file to read.
+        wait: Whether a file that cannot be opened is waited for
+            (:func:`~kiss.core.utils.read_bytes_waiting_for_writer`: a
+            replace is over in milliseconds, a file that stays
+            unreadable costs the ten seconds of that wait) instead of
+            taken for missing.  For a caller that reads once and takes
+            the answer for the daemon's; one that polls the file, or
+            that must answer at once, reads without.
 
     Returns:
-        That object, or ``{}`` when the file is missing, unreadable or
-        not a JSON object.
+        That object, or ``{}`` when the file is missing, unreadable
+        (a named pipe there is refused unread: nobody writes to it,
+        and its open would never return) or not a JSON object.
     """
+    from kiss.core.utils import (  # utils imports this module
+        _read_regular_file,
+        read_bytes_waiting_for_writer,
+    )
+
     try:
-        data = json.loads(url_file.read_text(encoding="utf-8"))
+        data = json.loads(
+            read_bytes_waiting_for_writer(url_file, regular_only=True)
+            if wait
+            else _read_regular_file(url_file)
+        )
     except (OSError, ValueError, RecursionError):
         return {}
     return data if isinstance(data, dict) else {}
@@ -258,14 +287,16 @@ def adopt_legacy_file(
     one that arrives second finds nothing left to do.  The lock is
     skipped only once the adoption is visibly done -- the legacy name is
     a symlink to *path* itself -- so the lookups every task start makes
-    cost no lock cycle; a legacy name that is missing, or a dangling
-    link, is no legacy file at all and takes no lock either.
+    cost no lock cycle; a legacy name that is missing, a dangling link
+    or no regular file (a directory, a named pipe, which an open would
+    wait on) is no legacy file at all and takes no lock either.
 
     A name that comes back into use can find its new location already
     taken by a file an even older version left there.  When both names
     exist as distinct files and ``stale(path)`` says the file at *path*
     is such a leftover, that file (and its sidecars) is moved out of the
-    way to ``<path>.stale-<UTC time>`` -- kept, never deleted -- before
+    way to ``<path>.stale-<UTC time>`` -- kept, never deleted, and never
+    put over a file that has one of those names already -- before
     the legacy file is renamed over its name.  Without *stale*, or when
     it answers ``False``, two distinct files are left as they are.
 
@@ -289,7 +320,7 @@ def adopt_legacy_file(
             caller must not create a file under *path* meanwhile.
     """
     legacy = path.with_name(legacy_name)
-    if not legacy.exists():
+    if not legacy.is_file():
         return
     try:
         # The state a finished adoption leaves behind for the life of
@@ -312,7 +343,8 @@ def adopt_legacy_file(
         try:
             if path.exists() and not _hard_linked(path, legacy):
                 stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-                set_aside = path.with_name(f"{path.name}.stale-{stamp}")
+                # Not over the leftover an adoption of the same second set aside.
+                set_aside = _free_name(path.with_name(f"{path.name}.stale-{stamp}"), suffixes)
                 for suffix in suffixes:
                     source = path.with_name(path.name + suffix)
                     if source.exists():
@@ -328,8 +360,10 @@ def adopt_legacy_file(
             if os.name == "nt":
                 return
             link = legacy.with_name(legacy.name + ".link")
-            link.unlink(missing_ok=True)
-            os.symlink(path.name, link)
+            # Staged like the hard links (:func:`_link_over`): beside what has the name.
+            if not (link.is_symlink() and os.readlink(link) == path.name):
+                link = _free_name(link)
+                os.symlink(path.name, link)
             os.replace(link, legacy)
             for suffix in suffixes:
                 if suffix:
@@ -386,11 +420,30 @@ def _hard_linked(path: Path, other: Path) -> bool:
         return False
 
 
+def _free_name(path: Path, suffixes: tuple[str, ...] = ("",)) -> Path:
+    """Return *path*, or the first of *path* + ``+``, ``++``, ... that names nothing yet.
+
+    Nothing with any of *suffixes* either, so that a database and its
+    sidecars get one name together.  Asked under the rename lock: no
+    other adoption takes the name before it is used.
+    """
+    while any(os.path.lexists(f"{path}{suffix}") for suffix in suffixes):
+        path = path.with_name(path.name + "+")
+    return path
+
+
 def _link_over(source: Path, target: Path) -> None:
-    """Make *target* a hard link of *source*, replacing whatever *target* was."""
+    """Make *target* a hard link of *source*, replacing whatever *target* was.
+
+    The link is staged as ``<target>.link``, or under the next name that
+    is free (:func:`_free_name`): what somebody keeps under that name
+    stays.  The link an attempt that died here left staged is taken up
+    again.
+    """
     staged = target.with_name(target.name + ".link")
-    staged.unlink(missing_ok=True)
-    os.link(source, staged)
+    if not _hard_linked(staged, source):
+        staged = _free_name(staged)
+        os.link(source, staged)
     os.replace(staged, target)
 
 
@@ -403,7 +456,7 @@ def _adoption_pending(path: Path, legacy: Path, stale: Callable[[Path], bool] | 
     link to the other) and *stale* judges the one at *path* to be the
     leftover of an older version.
     """
-    if not legacy.exists():
+    if not legacy.is_file():
         return False
     if not path.exists() or _hard_linked(path, legacy):
         return True
@@ -435,8 +488,12 @@ def is_pre_2026_04_db(path: Path) -> bool:
     Returns:
         True for the pre-rename schema; False for the current schema, for
         a file without a ``task_history`` table, and for one SQLite cannot
-        read (left as it is: nothing is set aside on a guess).
+        read (left as it is: nothing is set aside on a guess).  What is no
+        regular file is not opened to find out: SQLite waits on a named
+        pipe for a writer that never comes.
     """
+    if not os.path.isfile(path):
+        return False
     try:
         conn = sqlite3.connect(f"{Path(os.path.abspath(path)).as_uri()}?mode=ro", uri=True)
     except sqlite3.Error:  # pragma: no cover — unreadable file
@@ -503,8 +560,9 @@ def run_overlay() -> Iterator[dict[str, Any]]:
     included), in this context and in the copies made of it (the helper
     threads an agent calls its tools on); every other thread keeps
     reading the real values.  A task of a project runs under it with the
-    project's API keys and switches (``task_runner._run_task``), so two
-    tasks of different projects use different keys at the same time.
+    project's API keys, switches and refusal fallback model
+    (``task_runner._run_task``), so two tasks of different projects use
+    different keys at the same time.
     The dict starts empty: the run fills it once it knows its project.
 
     Yields:
@@ -557,15 +615,6 @@ class Config(BaseModel):
     ANTHROPIC_API_KEY: str = Field(
         default_factory=lambda: os.getenv("ANTHROPIC_API_KEY", ""),
         description="Anthropic API key (can also be set via ANTHROPIC_API_KEY env var)",
-    )
-    ANTHROPIC_WORKSPACE_ID: str = Field(
-        default_factory=lambda: os.getenv("ANTHROPIC_WORKSPACE_ID", ""),
-        description=(
-            "Anthropic workspace id (wrkspc_...) sent as the "
-            "anthropic-workspace-id request header; the Anthropic API requires "
-            "it when ANTHROPIC_API_KEY is an identity-linked key "
-            "(can also be set via ANTHROPIC_WORKSPACE_ID env var)"
-        ),
     )
     OPENROUTER_API_KEY: str = Field(
         default_factory=lambda: os.getenv("OPENROUTER_API_KEY", ""),
@@ -695,6 +744,25 @@ class Config(BaseModel):
             "(config.json key ``summaries``, the settings panel's checkbox) is "
             "mirrored here by user_config.apply_config_to_env; a run reads it "
             "once, when it starts."
+        ),
+    )
+    refusal_fallback_model: str = Field(
+        default_factory=lambda: os.environ.get(
+            "KISS_REFUSAL_FALLBACK_MODEL", DEFAULT_REFUSAL_FALLBACK_MODEL
+        ),
+        description=(
+            "The model an agent continues on when its model refuses a request on "
+            "content policy: a content-filter stop, a safety refusal, or a request "
+            "the provider rejects as flagged (KISS_REFUSAL_FALLBACK_MODEL; empty: "
+            "none, a model of another family is chosen instead).  It is used when "
+            "it calls tools, has an endpoint of its own or a provider with a "
+            "credential, and is not the refusing model itself "
+            "(kiss.core.models.model_families.refusal_fallback_model).  The "
+            "daemon's setting (config.json key ``refusal_fallback_model``, the "
+            "Settings sheet's \"Fallback model on a content-policy refusal\") is "
+            "mirrored here by user_config.apply_config_to_env, and a project's own "
+            "choice replaces it in the runs of that project's chats (Config's run "
+            "overlay)."
         ),
     )
     compaction_start_tokens: int = Field(

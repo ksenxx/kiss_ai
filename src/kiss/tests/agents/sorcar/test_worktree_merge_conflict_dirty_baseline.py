@@ -404,6 +404,11 @@ class TestTaskChangesAFileThatWasUntracked:
         assert GitWorktreeOps.status_porcelain(repo) == ""
         assert GitWorktreeOps.merge_has_content_conflict(repo, task.branch, task.baseline_commit)
 
+    # A Git without ``merge-tree --write-tree`` (before 2.38) is told this
+    # conflict too, off the merge prepared in a private worktree.  Not tested:
+    # the Git here has the command, and no state of a repository makes it
+    # refuse it.
+
     def test_a_commit_on_main_keeps_the_conflict(self, task: GitWorktree) -> None:
         """``HEAD != baseline^``: what main lacks may be a commit of the user's, not dirty state."""
         repo = task.repo_root

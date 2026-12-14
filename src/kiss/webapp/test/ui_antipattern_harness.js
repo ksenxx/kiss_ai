@@ -122,14 +122,26 @@ function key(win, el, name, extra) {
 const IME_FORMS = [{isComposing: true}, {keyCode: 229}];
 
 /**
- * Bring a workspace section of the task-info panel (meta-explorer /
- * meta-scm) on screen: expand it if it is collapsed.  An expanded
- * section is already live (the workspace pin loads it).
+ * Bring a section of the task-info panel (meta-explorer, meta-apps)
+ * on screen: expand it if it is collapsed.  An expanded section is
+ * already live (the workspace pin loads the view its picked tab
+ * shows).
  */
 function showSection(win, id) {
   const section = byId(win, id);
   if (section.classList.contains('collapsed'))
     click(win, section.querySelector('.meta-section-toggle'));
+}
+
+/**
+ * Bring the pane of a tab of a tabbed section (meta-explorer-tab,
+ * meta-scm-tab, meta-schedule-tab, ...) on screen: expand the section
+ * if it is collapsed, and pick the tab.
+ */
+function showPane(win, tabId) {
+  const tab = byId(win, tabId);
+  showSection(win, tab.closest('.meta-section').id);
+  click(win, tab);
 }
 
 function all(win, sel) {
@@ -179,7 +191,7 @@ function pinWorkspace(win, wd) {
 /** Open the Explorer on WD and answer its root listing with *entries*. */
 function openExplorer(win, posted, entries) {
   pinWorkspace(win);
-  showSection(win, 'meta-explorer');
+  showPane(win, 'meta-explorer-tab');
   const list = ofType(posted, 'listDir');
   const req = list[list.length - 1];
   send(win, {
@@ -214,7 +226,7 @@ function commit(sha, parents, subject, message) {
 /** Open Source Control on WD with one commit and return its graph row. */
 function openScm(win, posted) {
   pinWorkspace(win);
-  showSection(win, 'meta-scm');
+  showPane(win, 'meta-scm-tab');
   const st = ofType(posted, 'gitStatus');
   const lg = ofType(posted, 'gitLog');
   const worktrees = [
@@ -437,6 +449,7 @@ module.exports = {
   IME_FORMS,
   byId,
   showSection,
+  showPane,
   ofType,
   all,
   menuItem,

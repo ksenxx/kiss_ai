@@ -40,6 +40,7 @@ const {
 const {
   all,
   showSection,
+  showPane,
   menuItem,
   rightClick,
   toast: toastById,
@@ -111,7 +112,9 @@ const DIR = {name: 'pkg', path: '/srv/proj/pkg', isDir: true};
 
 /**
  * A page on this daemon's /work/ws (with /extra added to the Explorer
- * earlier), both views expanded and loaded.
+ * earlier), the views' section expanded and both views loaded: the
+ * Explorer, whose tab is left picked, and Source Control, whose tab
+ * was picked for a moment.
  */
 function boot() {
   const made = makePage();
@@ -126,12 +129,13 @@ function boot() {
   });
   send(win, {type: 'machines', machines: MACHINES, checkedAt: 1});
   showSection(win, 'meta-explorer');
-  showSection(win, 'meta-scm');
   answerListing(win, posted, '/work/ws', '', [
     {name: 'home.txt', path: '/work/ws/home.txt', isDir: false},
   ]);
   assert.deepStrictEqual(rootPaths(win), ['/work/ws', '/extra']);
+  showPane(win, 'meta-scm-tab');
   assert.strictEqual(msgs(posted, 'gitStatus')[0].machine, undefined);
+  showPane(win, 'meta-explorer-tab');
   posted.length = 0;
   return made;
 }
@@ -311,6 +315,7 @@ function testTheExplorerShowsTheMachinesFolder() {
 
 function testSourceControlShowsTheMachinesRepository() {
   const {win, posted} = boot();
+  showPane(win, 'meta-scm-tab');
   goToBox(win);
   const status = msgs(posted, 'gitStatus');
   const log = msgs(posted, 'gitLog');
@@ -340,15 +345,19 @@ function testSourceControlShowsTheMachinesRepository() {
   click(win, byId(win, 'scm-refresh'));
   assert.strictEqual(msgs(posted, 'gitStatus')[0].machine, 'gpu-box');
   // A pick of another directory on the machine (the daemon's `set`
-  // reply) moves both views there.
+  // reply) moves both views there: Source Control, on show, at once
+  // and the Explorer when its tab is picked.
   posted.length = 0;
   send(win, {...BOX_DIRS, workDir: '/srv/other', set: true});
   assert.strictEqual(msgs(posted, 'gitStatus')[0].workDir, '/srv/other');
   assert.strictEqual(msgs(posted, 'gitStatus')[0].machine, 'gpu-box');
+  assert.strictEqual(msgs(posted, 'listDir').length, 0);
+  showPane(win, 'meta-explorer-tab');
   answerListing(win, posted, '/srv/other', 'gpu-box', []);
   assert.deepStrictEqual(rootPaths(win), ['/srv/other']);
   assert.strictEqual(msgs(posted, 'listDir')[0].machine, 'gpu-box');
   // Home: this daemon's repository, unstamped.
+  showPane(win, 'meta-scm-tab');
   posted.length = 0;
   pickMachine(win, '');
   assert.strictEqual(msgs(posted, 'gitStatus')[0].machine, undefined);
@@ -365,9 +374,13 @@ function testTheDaemonsBindingMovesTheViews() {
   answerListing(win, posted, '/srv/proj', 'gpu-box', []);
   assert.deepStrictEqual(rootPaths(win), ['/srv/proj']);
   assert.strictEqual(msgs(posted, 'listDir')[0].machine, 'gpu-box');
+  showPane(win, 'meta-scm-tab');
   assert.strictEqual(msgs(posted, 'gitStatus')[0].machine, 'gpu-box');
+  answerScm(win, posted, 'gpu-box', 'box-main', 'first');
+  assert.strictEqual(byId(win, 'scm-hdr-count').textContent, '1');
   // A machine that cannot be asked leaves the views empty, not on
   // this daemon's folders, and not waiting on gpu-box's for ever.
+  showPane(win, 'meta-explorer-tab');
   posted.length = 0;
   send(win, {type: 'tabMachine', tabId: tab, machine: 'office'});
   assert.ok(held(win, 'explorer-tree'), 'kept while office is asked');
@@ -380,8 +393,14 @@ function testTheDaemonsBindingMovesTheViews() {
   });
   assert.deepStrictEqual(rootPaths(win), []);
   assert.ok(!held(win, 'explorer-tree'), 'nothing left to wait for');
+  // The header's count was of gpu-box's repository: it went too,
+  // behind the Explorer's tab as the Source Control view is.
+  assert.strictEqual(byId(win, 'scm-hdr-count').textContent, '');
+  showPane(win, 'meta-scm-tab');
+  assert.deepStrictEqual(waitingTexts(win, '#scm-body'), []);
   assert.strictEqual(msgs(posted, 'listDir').length, 0);
   assert.strictEqual(msgs(posted, 'gitStatus').length, 0);
+  showPane(win, 'meta-explorer-tab');
   send(win, {type: 'tabMachine', tabId: tab, machine: ''});
   assert.deepStrictEqual(rootPaths(win), ['/work/ws', '/extra']);
 }
@@ -391,7 +410,8 @@ function testTheDaemonsBindingMovesTheViews() {
  * "Loading..." whenever something made them look again -- a folder
  * picked for this machine on any surface, the chat's binding dropping
  * out and coming back with the machine's connection, a reconnect.
- * None of these changes what the views show.
+ * None of these changes what the views show: the Explorer is on show
+ * while they happen first, then Source Control.
  */
 function testAnUnchangedWorkspaceIsNeverBlanked() {
   const {win, posted} = boot();
@@ -399,19 +419,16 @@ function testAnUnchangedWorkspaceIsNeverBlanked() {
   send(win, {type: 'tabMachine', tabId: tab, machine: 'gpu-box'});
   send(win, BOX_DIRS);
   answerListing(win, posted, '/srv/proj', 'gpu-box', [DIR, FILE]);
-  answerScm(win, posted, 'gpu-box', 'box-main', 'box commit');
   const fileRow = rowFor(win, '/srv/proj/main.py');
-  const commitRow = byId(win, 'scm-graph').firstElementChild;
-  assert.ok(fileRow && commitRow, 'both views show the machine');
+  assert.ok(fileRow, 'the Explorer shows the machine');
 
   // Another surface picks a folder for THIS machine: the chat browses
   // gpu-box, whose folder did not change.
   posted.length = 0;
   send(win, {type: 'workDirChanged', workDir: '/work/elsewhere'});
   assert.strictEqual(rowFor(win, '/srv/proj/main.py'), fileRow, 'same row');
-  assert.strictEqual(byId(win, 'scm-graph').firstElementChild, commitRow);
-  assert.ok(!held(win, 'explorer-tree') && !held(win, 'scm-graph'));
-  assert.deepStrictEqual(waitingTexts(win), []);
+  assert.ok(!held(win, 'explorer-tree'));
+  assert.deepStrictEqual(waitingTexts(win, '#explorer-tree'), []);
   assert.strictEqual(
     msgs(posted, 'listDir')[0].path,
     '/srv/proj',
@@ -425,17 +442,34 @@ function testAnUnchangedWorkspaceIsNeverBlanked() {
   posted.length = 0;
   send(win, {type: 'tabMachines', machines: {}});
   assert.strictEqual(rowFor(win, '/srv/proj/main.py'), fileRow, 'kept');
-  assert.strictEqual(byId(win, 'scm-graph').firstElementChild, commitRow);
   assert.ok(held(win, 'explorer-tree'), 'the tree is out of reach');
-  assert.ok(held(win, 'scm-graph') && held(win, 'scm-changes'));
-  assert.deepStrictEqual(waitingTexts(win), []);
+  assert.deepStrictEqual(waitingTexts(win, '#explorer-tree'), []);
   send(win, {type: 'tabMachines', machines: {[tab]: 'gpu-box'}});
   assert.strictEqual(rowFor(win, '/srv/proj/main.py'), fileRow, 'same row');
   assert.ok(!held(win, 'explorer-tree'), 'back in reach');
+
+  // The same two with Source Control on show.
+  showPane(win, 'meta-scm-tab');
+  answerScm(win, posted, 'gpu-box', 'box-main', 'box commit');
+  const commitRow = byId(win, 'scm-graph').firstElementChild;
+  assert.ok(commitRow, 'Source Control shows the machine');
+  send(win, {type: 'workDirChanged', workDir: '/work/further'});
+  assert.strictEqual(byId(win, 'scm-graph').firstElementChild, commitRow);
+  assert.ok(!held(win, 'scm-graph') && !held(win, 'scm-changes'));
+  assert.deepStrictEqual(waitingTexts(win), []);
+  send(win, {type: 'tabMachines', machines: {}});
+  assert.strictEqual(byId(win, 'scm-graph').firstElementChild, commitRow);
+  assert.ok(held(win, 'scm-graph') && held(win, 'scm-changes'));
+  assert.deepStrictEqual(waitingTexts(win), []);
+  send(win, {type: 'tabMachines', machines: {[tab]: 'gpu-box'}});
   answerScm(win, posted, 'gpu-box', 'box-main', 'box commit');
   assert.ok(!held(win, 'scm-graph') && !held(win, 'scm-changes'));
   assert.deepStrictEqual(waitingTexts(win), []);
   assert.strictEqual(byId(win, 'scm-branch').textContent, 'box-main');
+  // The Explorer, behind its tab meanwhile, comes back as it was.
+  showPane(win, 'meta-explorer-tab');
+  assert.strictEqual(rowFor(win, '/srv/proj/main.py'), fileRow, 'same row');
+  assert.ok(!held(win, 'explorer-tree'));
 }
 
 function testAListingAskedAheadIsNotShownOnceTheChatMovedOn() {
@@ -457,6 +491,7 @@ function testAListingAskedAheadIsNotShownOnceTheChatMovedOn() {
 
 function testSourceControlKeepsItsRowsUntilTheNextWorkspaceAnswers() {
   const {win, posted} = boot();
+  showPane(win, 'meta-scm-tab');
   // A list that has shown nothing yet has nothing to keep: it says
   // it is loading.
   assert.deepStrictEqual(waitingTexts(win, '#scm-graph'), ['Loading...']);
@@ -728,10 +763,12 @@ function testAnActionKeepsTheMachineItWasPickedOn() {
 function testAHomeChatSendsNothingStamped() {
   const {win, posted} = boot();
   click(win, byId(win, 'explorer-refresh'));
+  showPane(win, 'meta-scm-tab');
   click(win, byId(win, 'scm-refresh'));
   const stamped = posted.filter(m => m && m.machine !== undefined);
   assert.deepStrictEqual(stamped, []);
   assert.strictEqual(msgs(posted, 'listDir')[0].workDir, '/work/ws');
+  assert.strictEqual(msgs(posted, 'gitStatus')[0].workDir, '/work/ws');
 }
 
 const tests = [

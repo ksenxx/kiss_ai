@@ -48,7 +48,9 @@ def _persist_task(prompt: str, events: list[dict[str, Any]]) -> str:
 
 def test_sea_methods_and_prompt_follow_the_contract() -> None:
     """The SEA pins its run: transcript tool, bash profile, no extras."""
-    assert sea.build_prompt("abc123") == (
+    # The prompt of the releases in which this agent wrote the panel's update: their rows
+    # are recognised by it (``kiss.server.task_update``).
+    assert sea.PROMPT_TEMPLATE.format(task_id="abc123") == (
         "What have the task with abc123 done so far and what are the partial results?"
     )
     agent = TaskUpdateSea()
@@ -81,8 +83,8 @@ def test_agent_reads_the_transcript_and_finishes_with_the_report(tmp_path: Path)
         tool_call_body("task_transcript", {"task_id": task_id}, prompt_tokens=500),
         finish_body(report, prompt_tokens=700),
     ]
-    run = sea_commands.evaluate_sea([TaskUpdateSea()], sea.build_prompt(task_id))
-    assert run.prompt == sea.build_prompt(task_id)
+    run = sea_commands.evaluate_sea([TaskUpdateSea()], task_id)  # ``/task_update <task_id>``
+    assert run.prompt == task_id
     assert run.tools_hook is not None and run.system_prompt_hook is not None
     parsed, agentic = run_sea(run, script, tmp_path, max_steps=4)
     assert parsed["success"] is True
@@ -95,7 +97,7 @@ def test_agent_reads_the_transcript_and_finishes_with_the_report(tmp_path: Path)
         system = system_message(request)
         assert system.startswith(sea.SYSTEM_PROMPT)
     user = next(m for m in agentic[0]["messages"] if m["role"] == "user")
-    assert sea.build_prompt(task_id) in str(user["content"])
+    assert task_id in str(user["content"])
     results = tool_results(agentic[1])
     assert len(results) == 1
     digest = results[0]

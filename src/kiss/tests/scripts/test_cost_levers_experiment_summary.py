@@ -74,6 +74,18 @@ def test_a_session_removes_its_temporary_home_and_restores_the_process(tmp_path:
     assert _process_state() == before
 
 
+@posix_only("Windows refuses to replace a file that is open")
+def test_a_reader_of_the_results_gets_all_of_those_it_opened(tmp_path: Path) -> None:
+    """Audit K1-13: the results were emptied and refilled in place, under whoever read them."""
+    out = tmp_path / "results.json"
+    assert main(["--repeats", "0", "--model", "another-session's-model", "--out", str(out)]) == 0
+    earlier = out.read_text()
+    with open(out) as reader:
+        assert main(["--repeats", "0", "--out", str(out)]) == 0
+        assert reader.read() == earlier
+    assert json.loads(out.read_text())["model"] == "claude-haiku-4-5"
+
+
 def test_the_results_go_to_the_agents_temp_directory_by_default(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

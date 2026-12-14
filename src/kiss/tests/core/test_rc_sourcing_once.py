@@ -30,6 +30,7 @@ from pathlib import Path
 
 import pytest
 
+from kiss.core import key_store
 from kiss.core.user_config import API_KEY_ENV_VARS
 from kiss.tests.conftest import posix_only
 
@@ -83,7 +84,7 @@ def test_key_the_textual_scan_imports_needs_no_shell(tmp_path: Path, home: Path)
     (home / ".bashrc").write_text(_TOUCH + "export GEMINI_API_KEY=plain\n")
     assert _run_loader(tmp_path, 2) == "plain|"
     assert _sourced_count(tmp_path) == 0
-    assert "export GEMINI_API_KEY=plain" in (tmp_path / "kiss" / "api_keys.env").read_text()
+    assert "export GEMINI_API_KEY=plain" in key_store.read(tmp_path / "kiss")
 
 
 def test_indirect_key_is_sourced_once_and_stays_migrated(tmp_path: Path, home: Path) -> None:
@@ -108,6 +109,6 @@ def test_marker_lands_on_its_own_line_in_a_store_without_final_newline(
     (home / ".bashrc").write_text(_TOUCH + "# GEMINI_API_KEY lives elsewhere\n")
     assert _run_loader(tmp_path, 2) == "|kept"
     assert _sourced_count(tmp_path) == 1
-    lines = store.read_text().splitlines()
+    lines = key_store.read(store.parent).splitlines()
     assert lines[0] == "export OPENAI_API_KEY=kept"
     assert len(lines) == 2 and lines[1].startswith("#")

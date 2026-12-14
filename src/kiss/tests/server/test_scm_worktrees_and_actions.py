@@ -1166,7 +1166,8 @@ class TestReviewRegressions:
     ) -> None:
         from kiss.server.explorer import parse_porcelain_status
 
-        rows = parse_porcelain_status("RM new.txt\0old.txt\0", "/repo")
+        rename = "2 RM N... 100644 100644 100644 " + "1" * 40 + " " + "2" * 40 + " R100 "
+        rows = parse_porcelain_status(rename + "new.txt\0old.txt\0", "/repo")["changes"]
         abs_path = str(Path("/repo") / "new.txt")  # native separators
         assert rows == [
             {"path": "new.txt", "absPath": abs_path, "status": "R",

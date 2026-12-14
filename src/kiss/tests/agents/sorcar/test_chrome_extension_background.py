@@ -57,10 +57,11 @@ function maybeHold(name, result) {
 const chrome = {
   runtime: { onStartup: { addListener() {} }, onInstalled: { addListener() {} }, getURL: (p) => p },
   action: { onClicked: { addListener() {} } },
-  alarms: { onAlarm: { addListener() {} }, create() {}, clear() {} },
+  alarms: { onAlarm: { addListener() {} }, create() {}, clear() {}, async get() {} },
   debugger: { onEvent: { addListener() {} }, onDetach: { addListener() {} } },
   tabs: {
     onRemoved: { addListener() {} },
+    onActivated: { addListener() {}, removeListener() {} },
     get: (id) => maybeHold('tabs.get', { ...tabs.get(id) }),
     update(id, props) {
       if (props.active) { active = id; calls.push('activate:' + id); }
@@ -135,10 +136,11 @@ let release = null;
 const chrome = {
   runtime: { onStartup: { addListener() {} }, onInstalled: { addListener() {} }, getURL: (p) => p },
   action: { onClicked: { addListener() {} } },
-  alarms: { onAlarm: { addListener() {} }, create() {}, clear() {} },
+  alarms: { onAlarm: { addListener() {} }, create() {}, clear() {}, async get() {} },
   debugger: { onEvent: { addListener() {} }, onDetach: { addListener() {} } },
   tabs: {
     onRemoved: { addListener() {} },
+    onActivated: { addListener() {}, removeListener() {} },
     create: () => new Promise((resolve) => { release = () => resolve({ id: 2 }); }),
     async get(id) { return { id, windowId: 1, status: 'complete' }; },
     async remove(id) { calls.push('close:' + id); },

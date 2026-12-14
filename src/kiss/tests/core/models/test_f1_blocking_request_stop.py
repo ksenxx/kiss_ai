@@ -23,16 +23,19 @@ which is exactly the case nothing else bounds.
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from collections.abc import Callable
 from typing import Any
 
 import httpcore
+import httpx
 import openai
 import pytest
 
 from kiss.core import stop_signal
+from kiss.core.kiss_error import KISSError
 from kiss.core.models.openai_compatible_model import (
     _ADAPTIVE_TOOL_EFFORT_LOCK,
     OpenAICompatibleModel,
@@ -40,7 +43,7 @@ from kiss.core.models.openai_compatible_model import (
 )
 from kiss.core.models.openai_compatible_model2 import OpenAICompatibleModel2
 from kiss.tests.core.models.openai_sse_harness import Reply, Request, ScriptedOpenAIServer
-from kiss.tests.server.pause import Pause
+from kiss.tests.server.pause import Pause, Pauses
 
 _MODEL = "gpt-blocking-under-test"
 _STOP_AFTER = 0.3
@@ -362,6 +365,38 @@ def test_a_stop_while_the_connection_is_set_up_never_sends_the_request(
     assert silent_server.requests == [], "the stopped request reached the provider"
 
 
+def _ignore_token(_token: str) -> None:
+    """A token callback: having one makes the turn a streamed one."""
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["blocking", "streamed"])
+@pytest.mark.parametrize("transport", [OpenAICompatibleModel, OpenAICompatibleModel2])
+def test_a_turn_stopped_before_its_request_is_dispatched_sends_nothing(
+    transport: type[OpenAICompatibleModel] | type[OpenAICompatibleModel2], streamed: bool
+) -> None:
+    """A Stop that landed while the request was being built: nothing is sent, so nothing billed.
+
+    The agent looks at the Stop before it calls the model, not after the
+    conversation was normalized and the request built; the transport
+    used to dispatch the request first and look at the Stop afterwards,
+    so the provider got (and billed) a request of a stopped turn.
+    """
+    stop = threading.Event()
+    stop.set()
+    with ScriptedOpenAIServer(lambda request: Reply(json_body=_json_reply(request.path))) as server:
+        model = transport(
+            _MODEL,
+            base_url=server.base_url,
+            api_key="k",
+            token_callback=_ignore_token if streamed else None,
+        )
+        model.initialize("Say something.")
+        error, _elapsed = _run_with_stop(model.generate, stop, None)
+    assert isinstance(error, KeyboardInterrupt), f"the stopped turn returned {error!r}"
+    assert server.requests == [], "the stopped turn's request was sent"
+    assert model.take_partial_usage_response() is None, "nothing was sent, nothing to bill"
+
+
 def test_a_stop_landing_with_the_reply_is_still_a_stop() -> None:
     """A Stop set as the reply is written never comes back as a finished turn.
 
@@ -515,7 +550,14 @@ def test_a_turn_nobody_stopped_still_completes() -> None:
         assert model.take_partial_usage_response() is None
 
 
-def test_a_trickling_reply_is_cut_at_the_request_deadline() -> None:
+@pytest.mark.parametrize(
+    ("send_once", "timeout", "cut_by"),
+    [(False, 0.3, _UNWIND_WITHIN), (True, 1.0, 2.5)],
+    ids=["retried", "sent-once"],
+)
+def test_a_trickling_reply_is_cut_at_the_request_deadline(
+    send_once: bool, timeout: float, cut_by: float
+) -> None:
     """A peer sending a byte before every read timeout is cut at the whole-request deadline.
 
     The per-request ``timeout`` bounds the silence between two reads
@@ -524,12 +566,18 @@ def test_a_trickling_reply_is_cut_at_the_request_deadline() -> None:
     task nobody stops and outside any task alike, as a retryable stall;
     the cut reaches the peer, so no reader or socket outlives the call,
     and the next turn gets a fresh connection.
+
+    The deadline is the read timeout over the attempts the SDK makes:
+    two and the backoff between them (1.1 s here), but one for a request
+    sent once (``Model.send_once``), which is cut at its 1.0 s and not
+    at the 2.5 s a retry that is never made would add up to.
     """
     gateway = _TricklingGateway()
     with ScriptedOpenAIServer(gateway) as server:
         model = OpenAICompatibleModel(
-            _MODEL, base_url=server.base_url, api_key="k", model_config={"timeout": 0.3}
+            _MODEL, base_url=server.base_url, api_key="k", model_config={"timeout": timeout}
         )
+        model.send_once = send_once
         model.initialize("Say something.")
         for stop in (threading.Event(), None):
             server.client_disconnected.clear()
@@ -544,7 +592,7 @@ def test_a_trickling_reply_is_cut_at_the_request_deadline() -> None:
                 error, _ = _run_with_stop(model.generate, stop, None)
             elapsed = time.monotonic() - started
             assert isinstance(error, TimeoutError) and "exceeded" in str(error), repr(error)
-            assert elapsed < _UNWIND_WITHIN, f"the trickling request ran {elapsed:.2f}s"
+            assert timeout <= elapsed < cut_by, f"the trickling request ran {elapsed:.2f}s"
             assert server.client_disconnected.wait(_UNWIND_WITHIN), "the cut request kept reading"
             deadline = time.monotonic() + _UNWIND_WITHIN
             while _worker_threads() and time.monotonic() < deadline:
@@ -553,6 +601,85 @@ def test_a_trickling_reply_is_cut_at_the_request_deadline() -> None:
             assert model.take_partial_usage_response() is None, "nothing arrived, nothing to bill"
         assert len(server.requests) == 2, "the SDK retried the cut request"
     gateway.release.set()
+
+
+@pytest.mark.parametrize("read", [math.nan, math.inf, 1e308], ids=["nan", "infinity", "overflow"])
+@pytest.mark.parametrize("streamed", [False, True], ids=["blocking", "streamed"])
+def test_a_timeout_that_gives_no_finite_deadline_is_refused(streamed: bool, read: float) -> None:
+    """A read timeout that is not a finite number of seconds is an error, not an endless request.
+
+    No clock ever reaches a ``nan`` or infinite deadline (a huge timeout
+    overflows to one over the SDK's attempts), neither the whole
+    request's nor the read's own: a silent peer held such a turn for
+    good.  It is refused before anything is sent.
+    """
+    with ScriptedOpenAIServer(lambda request: Reply(json_body=_json_reply(request.path))) as server:
+        model = OpenAICompatibleModel(
+            _MODEL,
+            base_url=server.base_url,
+            api_key="k",
+            model_config={
+                "timeout": httpx.Timeout(2.0, read=read),
+                "stream_stall_timeout": read,
+            },
+            token_callback=_ignore_token if streamed else None,
+        )
+        model.initialize("Say something.")
+        with pytest.raises(KISSError, match="finite"):
+            model.generate()
+    assert server.requests == [], "the request without a deadline was sent"
+    assert not _worker_threads()
+
+
+class _ReplyStoredInTheStopCheck:
+    """A :class:`Pause` matcher that never pauses: it lets the worker *held* store its reply.
+
+    The turn's own thread enters ``stop_signal.stop_requested`` between
+    ``_blocking_request``'s look for a billed reply and its decision on
+    what to return: the held worker is released there, and has stored
+    its reply and ended before the check returns (``stored``).
+    """
+
+    def __init__(self, held: Pause) -> None:
+        self._held = held
+        self._caller = threading.current_thread()
+        self.stored = False
+
+    def __call__(self, _frame_locals: dict[str, Any]) -> bool:
+        """Release the held worker and wait for it to end; never pause the caller."""
+        if threading.current_thread() is self._caller and self._held.paused.is_set():
+            self._held.release()
+            deadline = time.monotonic() + _UNWIND_WITHIN
+            while _worker_threads() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.stored = not _worker_threads()
+        return False
+
+
+def test_a_reply_stored_after_the_request_was_given_up_is_not_handed_out_unbilled() -> None:
+    """A reply the worker stores after the deadline's look at the outcome is not consumed.
+
+    The worker has the whole reply in hand (no choices, with usage: one
+    the turn rejects) but is held before it stores it, past the
+    deadline, the abort and its bounded join; it stores the reply while
+    the caller is between recording a billed reply and deciding what to
+    return.  The request was given up, so the turn ends as the stall: it
+    used to take the reply after all, reject it, and leave no usage for
+    the drain.
+    """
+    body = {**_json_reply("/v1/chat/completions"), "choices": []}
+    with ScriptedOpenAIServer(lambda request: Reply(json_body=body)) as server:
+        model = OpenAICompatibleModel(
+            _MODEL, base_url=server.base_url, api_key="k", model_config={"timeout": 0.3}
+        )
+        model.initialize("Say something.")
+        held = Pause(openai.OpenAI._process_response.__code__, _on_the_worker)
+        check = _ReplyStoredInTheStopCheck(held)
+        with Pauses(held, Pause(stop_signal.stop_requested.__code__, check)):
+            with pytest.raises(TimeoutError, match="exceeded"):
+                model.generate()
+        assert check.stored, "the reply was not stored inside the caller's stop check"
+        assert len(server.requests) == 1
 
 
 def test_a_reply_landing_as_the_abort_runs_is_billed() -> None:
@@ -681,6 +808,8 @@ def test_a_reply_stored_before_a_forced_interrupt_is_billed() -> None:
 
     class _InterruptedPoll(threading.Event):
         def is_set(self) -> bool:
+            if not _worker_threads():  # the look before the request is dispatched
+                return False
             # Let the worker finish (it stores the reply and exits), then
             # interrupt the waiter in its poll.
             waiting.set()

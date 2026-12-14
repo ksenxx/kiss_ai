@@ -6,9 +6,16 @@ if the directory tree is swapped underneath a live ``MemoryDir``; it stays as
 defence in depth.
 """
 
+import contextlib
+import errno
+import os
+import stat
 import sys
+import threading
+import time
 from collections.abc import Callable
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from types import FrameType
 
@@ -396,6 +403,39 @@ def test_memory_dir_reads_invalid_utf8_with_replacement(tmp_path: Path) -> None:
     assert page.title == "D" and "bytes" in page.body and "\ufffd" in page.body
     updated = MemoryDir(tmp_path).write("damaged", "repaired")
     assert updated.title == "D" and updated.body == "repaired"
+
+
+def _use_the_piped_page(memory: MemoryDir, seen: list[object]) -> None:
+    """Record what a read and a write of page ``pipe`` raise, then write another page."""
+    for use in (partial(memory.read, "pipe"), partial(memory.write, "pipe", "content")):
+        try:
+            use()
+        except OSError as e:
+            seen.append(e.errno)
+    seen.append(memory.write("normal", "body").body)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="a named pipe is made with os.mkfifo")
+def test_a_named_pipe_at_a_page_name_is_refused_not_waited_on(tmp_path: Path) -> None:
+    """A pipe nobody writes to held its reader in ``open`` for good: a write with the
+    memory's lock taken, and behind it every other write and delete of that memory."""
+    memory = MemoryDir(tmp_path)
+    pipe = tmp_path / "pipe.md"
+    os.mkfifo(pipe)
+    seen: list[object] = []
+    caller = threading.Thread(target=_use_the_piped_page, args=(memory, seen), daemon=True)
+    caller.start()
+    caller.join(30)
+    waited = caller.is_alive()
+    cleanup_ends = time.monotonic() + 10
+    # An end of file ends each wait on the pipe, and the hold of the lock.
+    while caller.is_alive() and time.monotonic() < cleanup_ends:
+        with contextlib.suppress(OSError):  # ENXIO: nobody waits on the pipe right now
+            os.close(os.open(pipe, os.O_WRONLY | os.O_NONBLOCK))
+        caller.join(0.05)
+    assert not waited, f"waited on the pipe; still stuck after the cleanup: {caller.is_alive()}"
+    assert seen == [errno.EINVAL, errno.EINVAL, "body"]
+    assert stat.S_ISFIFO(pipe.lstat().st_mode) and memory.page_names() == ["normal"]
 
 
 def test_memory_dir_page_names_skips_non_pages(tmp_path: Path) -> None:

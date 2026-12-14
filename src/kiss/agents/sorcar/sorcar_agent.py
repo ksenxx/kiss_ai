@@ -17,11 +17,13 @@ import mimetypes
 import os
 import re
 import shlex
+import shutil
 import sys
 import tempfile
 import threading
 import time
 import uuid
+import weakref
 from collections.abc import Callable, Generator, Iterable
 from contextlib import closing
 from pathlib import Path
@@ -35,6 +37,7 @@ from kiss.agents.sorcar.agent_dispatch import (
     make_agent_job_tool,
     make_run_agent_tool,
     make_run_parallel_tool,
+    settle_lost_jobs,
     task_model_pinned,
     unread_results_note,
 )
@@ -47,6 +50,7 @@ from kiss.agents.sorcar.git_worktree import (
     _PRECOMMIT_FIX_LINES,
     _WORKTREE_SLUG_PREFIX,
     _WORKTREE_SUBDIR,
+    GitDirUnwritableError,
     GitWorktree,
     GitWorktreeOps,
     MergeConflictResolver,
@@ -71,7 +75,7 @@ from kiss.agents.sorcar.relentless_agent import (
     publish_usage_offsets,
     resolve_work_dir,
 )
-from kiss.agents.sorcar.sea_commands import model_sea
+from kiss.agents.sorcar.sea_commands import model_seas
 from kiss.agents.sorcar.sea_settings import (
     SeaError,
     alias_free_profile,
@@ -494,7 +498,7 @@ def without_summary_rules(prompt: str) -> str:
     every bullet that names both the `` `Steps:` `` footer and the
     `` `summary` `` tool, which is how the SEAs that restate the rule in
     their own prompt word it (``bestrouter`` and the routers derived
-    from it, ``merge``, ``rsi7d``, ``git_extract_knowledge``).
+    from it, ``merge``, ``git_extract_knowledge``).
 
     Args:
         prompt: The run's system prompt, the SEA's additions included.
@@ -603,6 +607,21 @@ def _memory_settings() -> tuple[bool, Path]:
     raw_dir = "" if guest.active() else str(cfg.get("memory_dir", "")).strip()
     root = Path(raw_dir).expanduser() if raw_dir else kiss_home() / "memories"
     return enabled, root
+
+
+# Commands models reach for out of habit.  Where one is not installed the call
+# fails with exit 127 and a step is lost: 248 tasks of 2026-12-06..13 called
+# ``rg`` and 65 a bare ``python`` on a host that has neither.
+_HABITUAL_COMMANDS = ("rg", "fd", "python")
+
+
+def _missing_commands() -> list[str]:
+    """Name the commands of :data:`_HABITUAL_COMMANDS` that ``PATH`` lacks.
+
+    Returns:
+        Those commands, in that order; empty when every one is found.
+    """
+    return [name for name in _HABITUAL_COMMANDS if shutil.which(name) is None]
 
 
 def _existing_ancestor(path: Path) -> Path:
@@ -1278,7 +1297,8 @@ def side_call_binding(agent: Any) -> tuple[Any, str]:
 
 
 def _attribute_side_call_usage(agent: Any, model: str, budget: float, tokens: int,
-                               binding: tuple[Any, str] | None = None) -> None:
+                               binding: tuple[Any, str] | None = None,
+                               parts: tuple[tuple[str, float, int], ...] = ()) -> None:
     """Charge a model call made for *agent*'s task outside its agent loop, filed under *model*.
 
     Such a call (the commit message, a ``talk`` synthesis, a ``decide``
@@ -1292,6 +1312,16 @@ def _attribute_side_call_usage(agent: Any, model: str, budget: float, tokens: in
     An agent without a row has no split to file it in: the spend joins
     its ledger (:func:`_attribute_sub_usage`).
 
+    A call that paid two models (a refused generation made once more on
+    the refusal fallback model of the settings) is still ONE charge of
+    its whole spend under one key, so a Stop leaves the task with all of
+    it or with none of it; only the record under the row is one per
+    part of *parts*, each under its model.  A record that a Stop or a
+    failed write keeps back leaves its part with the task's own model
+    in the split, as the one record of a call of one model always did.
+    Every attribution is a charge of its own, under a new key: the
+    same spend attributed twice is charged twice.
+
     Args:
         agent: The agent whose task pays.
         model: The model the call ran on.
@@ -1299,17 +1329,51 @@ def _attribute_side_call_usage(agent: Any, model: str, budget: float, tokens: in
         tokens: Its tokens.
         binding: :func:`side_call_binding` taken when the call started,
             or ``None`` for *agent*'s task now.
+        parts: *budget* and *tokens* split by the model that made them,
+            as ``(model, usd, tokens)`` (``KISSAgent.spend_by_model``);
+            empty for a call of *model* alone.
     """
     if budget <= 0 and tokens <= 0:
         return
     epoch, task_id = binding if binding is not None else side_call_binding(agent)
     if task_id:
+        # A call of *model* alone is charged as it always was.
+        split = {} if not parts or parts == ((model, budget, tokens),) else {"parts": parts}
         agent._charge_side_call_usage(
             budget, tokens, 0, f"side:{uuid.uuid4().hex}",
-            epoch=epoch, task_id=task_id, model=model,
+            epoch=epoch, task_id=task_id, model=model, **split,
         )
     else:
         _attribute_sub_usage(agent, budget, tokens, 0, epoch=epoch)
+
+
+def _attribute_side_agent_usage(agent: Any, model: str, side_agent: Any,
+                                binding: tuple[Any, str] | None = None) -> None:
+    """Charge the spend of *side_agent*, which ran a model call for *agent*'s task outside its loop.
+
+    The caller ran *side_agent* on *model*.  A generation without tools
+    that its model refuses on content policy is made once more on the
+    refusal fallback model of the settings
+    (``KISSAgent._run_non_agentic``), so the spend can be two models'.
+    The whole spend is ONE side-call charge
+    (:func:`_attribute_side_call_usage`), the sum of the parts of one
+    usage snapshot (``KISSAgent.spend_by_model``), and each part is
+    filed under the model that ran it; a run that stayed on *model* is
+    one charge of the agent's totals under *model*.
+
+    Args:
+        agent: The agent whose task pays.
+        model: The model *side_agent* was run on.
+        side_agent: The ``KISSAgent`` that made the call, after its run
+            returned or raised.
+        binding: :func:`side_call_binding` taken when the call started,
+            or ``None`` for *agent*'s task now.
+    """
+    parts = side_agent.spend_by_model(model)
+    _attribute_side_call_usage(
+        agent, model, sum(cost for _, cost, _ in parts), sum(used for _, _, used in parts),
+        binding, parts,
+    )
 
 
 def _append_late_usage_events(updated: list[tuple[str, int, float, int]]) -> None:
@@ -1351,19 +1415,26 @@ def _attribute_tts_usage(agent: Any, usage: dict[str, Any],
     $64/M tokens) whose ``budget_used`` would otherwise vanish from the
     task's accounting — the reported per-task cost would lie low.  Steps
     are NOT attributed: the synthesis is one non-agentic model call, not
-    an agent step.
+    an agent step.  The record is ONE charge of its totals; each part
+    of ``by_model`` is filed under its model (a refused synthesis is
+    asked once more of the refusal fallback model of the settings), a
+    record without the split under ``model``.
 
     Args:
         agent: The Sorcar agent whose task accounting receives the spend.
         usage: The ``usage_out`` dict filled by ``synthesize_talk_audio``
-            (``budget_used`` USD, ``total_tokens_used``, ``model``); empty
-            when the synthesis never issued an API call.
+            (``budget_used`` USD, ``total_tokens_used``, ``model``,
+            ``by_model``); empty when the synthesis never issued an API
+            call.
         binding: :func:`side_call_binding` taken before the synthesis, or
             ``None`` for *agent*'s task now.
     """
     budget = float(usage.get("budget_used", 0.0) or 0.0)
     tokens = int(usage.get("total_tokens_used", 0) or 0)
-    _attribute_side_call_usage(agent, str(usage.get("model") or ""), budget, tokens, binding)
+    _attribute_side_call_usage(
+        agent, str(usage.get("model") or ""), budget, tokens, binding,
+        tuple(usage.get("by_model") or ()),
+    )
 
 
 _FACTORY_DEFAULT_BASE_URLS: frozenset[str] = frozenset(
@@ -1559,18 +1630,23 @@ def _guest_mkdir(path: str, mode: int) -> None:
 
     The directory is in the guest's home, where the guest's programs
     write: the folder is made inside its parent, never through a
-    symbolic link (:func:`kiss.core.guest.make_dirs`).
+    symbolic link (:func:`kiss.core.guest.make_dir`).
 
     Raises:
         FileExistsError: The name is taken.
         PermissionError: The folder is not in the guest's home.
     """
-    if os.path.lexists(path):
-        raise FileExistsError(path)
     try:
-        guest.make_dirs(path, "", mode)
+        guest.make_dir(path, "", mode)
     except guest.Refused as e:
         raise PermissionError(str(e)) from e
+
+
+#: Every agent of this process that is still referenced, for
+#: :meth:`SorcarAgent._live_worktree_branches`.  The lock covers the
+#: additions against the iteration of a reader on another thread.
+_live_agents: weakref.WeakSet[SorcarAgent] = weakref.WeakSet()
+_live_agents_lock = threading.Lock()
 
 
 class SorcarAgent(RelentlessAgent):
@@ -1612,14 +1688,13 @@ class SorcarAgent(RelentlessAgent):
         # may swap them), for the continuation message.
         self._written_files: set[Path] = set()
         self._wts: dict[Path, GitWorktree] = {}
+        with _live_agents_lock:
+            _live_agents.add(self)
         # The warning pending for the user (a worktree kept for review,
         # a stash that could not be restored, ...), flushed as one
         # ``warning`` event by ``_flush_warnings``.
         self._merge_conflict_warning: str | None = None
         self._warning_lock: threading.RLock = threading.RLock()
-        # Start of the current task block, stamped by the daemon's task
-        # runner (``cmd["_start_ms"]``) and read back when a tab rebinds.
-        self._task_start_ms: int = 0
         # Repositories whose worktree setup failed (detached HEAD, no
         # commits, a git failure): the task edits them in place.
         self._unisolated_repos: set[Path] = set()
@@ -2565,6 +2640,9 @@ class SorcarAgent(RelentlessAgent):
         self.pre_step_hook = self._drain_pending_user_messages
         self.tool_call_guard = self._guard_tool_call
         self.helper_charge_hook = self._file_helper_charge
+        self.late_helper_charge_hook = functools.partial(
+            self._charge_late_helper_call, side_call_binding(self)
+        )
         self._live_jobs_finish_gate_used = False
         self._live_jobs_merge_gate_used = False
         in_container = isinstance(self.docker_manager, DockerManager)
@@ -2629,7 +2707,7 @@ class SorcarAgent(RelentlessAgent):
         passes the result down as *model_name*.
 
         The default may name a model-picker SEA (``autorouter``,
-        ``bestrouter``; :func:`kiss.agents.sorcar.sea_commands.model_sea`),
+        ``bestrouter``; :func:`kiss.agents.sorcar.sea_commands.model_seas`),
         which is not a model: the daemon resolves it into a SEA run
         before any agent sees it, and a run launched without the daemon
         cannot route, so here it counts as no default at all.
@@ -2643,7 +2721,7 @@ class SorcarAgent(RelentlessAgent):
         if model_name:
             return model_name
         default = _load_default_model()
-        return get_default_model() if model_sea(default) is not None else default
+        return get_default_model() if default in model_seas(default) else default
 
     def _framework_instructions(self) -> str:
         """The framework's additions, asking for no ``summary`` call the harness makes itself.
@@ -2677,6 +2755,9 @@ class SorcarAgent(RelentlessAgent):
         interpreter = "" if self.docker_image else project_interpreter(self.work_dir)
         if interpreter:
             settings["Interpreter"] = interpreter
+        missing = [] if self.docker_image else _missing_commands()
+        if missing:
+            settings["Commands not on PATH"] = ", ".join(missing)
         return settings
 
     def _task_settings_section(self) -> str:
@@ -2975,6 +3056,8 @@ class SorcarAgent(RelentlessAgent):
         (:func:`~kiss.agents.sorcar.persistence._record_model_charge`,
         idempotent by *key*) so the Spend panel files it under the
         vision model, not the run's.  Nothing for a run without a row.
+        A call that cost nothing but used tokens (a free model) is
+        recorded too, as its ``llm_call`` would be.
 
         Args:
             model: The model the helper call ran on.
@@ -2983,8 +3066,35 @@ class SorcarAgent(RelentlessAgent):
             key: The call's unique key.
         """
         task_id = _persisted_task_id(self)
-        if task_id and model and cost > 0:
+        if task_id and model and (cost > 0 or tokens > 0):
             _record_model_charge(task_id, model, cost, tokens, key)
+
+    def _charge_late_helper_call(
+        self, binding: tuple[Any, str], cost: float, tokens: int, key: str, model: str,
+    ) -> None:
+        """The run's ``late_helper_charge_hook``: charge a helper call that outlived its session.
+
+        The handler of a natively served call that a forced Stop
+        abandoned may still be describing a picture: the description is
+        paid, and ends after its session billed for the last time.  It
+        is charged like a side call that returns late
+        (:meth:`_charge_side_call_usage`, once per *key*): banked on the
+        run's ledger while its row is unfinished, added to the row once
+        it is, and filed under *model* either way.
+
+        Args:
+            binding: :func:`side_call_binding` of the run that installed
+                the hook.
+            cost: The call's spend in USD.
+            tokens: Its tokens.
+            key: The call's unique key.
+            model: The model the call ran on.
+        """
+        if cost > 0 or tokens > 0:
+            epoch, task_id = binding
+            self._charge_side_call_usage(
+                cost, tokens, 0, key, epoch=epoch, task_id=task_id, model=model
+            )
 
     def _file_classifier_charges(self, spend: _ClassifierSpend, task_id: str) -> None:
         """Record the folded classifier *spend* under its models for the Spend panel's split.
@@ -3007,7 +3117,7 @@ class SorcarAgent(RelentlessAgent):
         if not task_id:
             return
         for index, (model, cost, tokens) in enumerate(spend.charges):
-            if not model or cost <= 0:
+            if not model or (cost <= 0 and tokens <= 0):
                 continue
             key = f"{spend.key}:{index}"
             try:
@@ -3659,7 +3769,10 @@ class SorcarAgent(RelentlessAgent):
         the directory under it.  The first ``finish`` and the first
         ``commit_and_merge`` with live jobs are rejected with their ids
         so the model can wait for or kill them; a second call passes,
-        so a model that means it is never trapped.
+        so a model that means it is never trapped.  A job whose
+        sub-task was left running by a lost connection is asked after
+        first (``settle_lost_jobs``): one that has ended since is no
+        longer named.
 
         Args:
             name: The tool name the model is calling.
@@ -3677,6 +3790,7 @@ class SorcarAgent(RelentlessAgent):
             return None
         if gate_used:
             return None
+        settle_lost_jobs(self)
         live = live_agent_jobs(self)
         if not live:
             return None
@@ -3916,6 +4030,8 @@ class SorcarAgent(RelentlessAgent):
                 "commits, or a git failure; see the log). Edit its files in "
                 "place."
             )
+        # A retry that succeeded: the checkout is no longer edited in place.
+        self._unisolated_repos.discard(repo.resolve())
         wt = self._wt_for_repo(repo)
         assert wt is not None
         if moves_work_dir:
@@ -4237,14 +4353,20 @@ class SorcarAgent(RelentlessAgent):
     def _live_worktree_branches(self) -> set[str]:
         """Return the set of ``kiss/wt-*`` branches owned by live agents.
 
-        Union of *self*'s current worktree branch (if any) and every
-        other live agent's branch as tracked by the server's agent-state
+        Union of the worktree branches of every agent of this process
+        that is still referenced (*self* among them) and every other
+        live agent's branch as tracked by the server's agent-state
         registry, reached through the printer's duck-typed
         ``live_worktree_branches`` bridge.  Excluded from the orphan
         reclaim in :meth:`_try_setup_worktree` so a concurrent live
         agent's active worktree is never adopted, merged, or removed.
+        The owner stamp of a worktree names the process, so between two
+        agents of one process with no server (a script, a headless run)
+        only the agents themselves tell a held worktree from an orphan.
         """
-        branches = {wt.branch for wt in self.worktrees}
+        with _live_agents_lock:
+            agents = list(_live_agents)
+        branches = {wt.branch for agent in agents for wt in agent.worktrees}
         live = getattr(
             getattr(self, "printer", None), "live_worktree_branches", None,
         )
@@ -4264,7 +4386,7 @@ class SorcarAgent(RelentlessAgent):
         Returns:
             The worktree-relative work directory, or ``None`` when no
             worktree can be created (detached HEAD, no commits, a git
-            failure).
+            dir that takes no lock file, a git failure).
         """
         # The whole baseline snapshot — reading the main tree's
         # checked-out branch and copying its dirty state — must be one
@@ -4276,9 +4398,13 @@ class SorcarAgent(RelentlessAgent):
         # Another tab's merge may hold ``repo_lock`` for minutes while
         # its conflict resolver runs; ``locked_call`` slices the acquire,
         # which keeps this task stoppable.
-        return locked_call(
-            repo_lock(repo), self._setup_worktree_locked, repo, work_dir_str,
-        )
+        try:
+            return locked_call(
+                repo_lock(repo), self._setup_worktree_locked, repo, work_dir_str,
+            )
+        except GitDirUnwritableError as exc:
+            logger.warning("No worktree for %s: %s", repo, exc)
+            return None
 
     def _setup_worktree_locked(self, repo: Path, work_dir_str: str) -> Path | None:
         """Body of :meth:`_try_setup_worktree`; the caller holds ``repo_lock(repo)``."""
@@ -4509,7 +4635,12 @@ class SorcarAgent(RelentlessAgent):
 
         After the LLM-driven commit, a single-shot retry runs
         :meth:`GitWorktreeOps.commit_all` with a generic message to
-        catch a file appearing between the staging and the commit.
+        catch a file appearing between the staging and the commit,
+        while the removal waited for ``repo_lock`` (another tab's merge
+        holds it for minutes), or right before the removal itself: the
+        worktree is found clean under that lock and removed without
+        force (:meth:`_remove_if_clean`), so git refuses one with a
+        file written since.
 
         Args:
             wt: The worktree to commit and clean up.
@@ -4518,23 +4649,51 @@ class SorcarAgent(RelentlessAgent):
             A ``(outcome, leftover)`` pair.  ``leftover`` is the raw
             ``git status --porcelain`` output when the outcome is
             :attr:`_WorktreeCleanupOutcome.PRESERVED_COMMIT_FAILED`
-            (e.g. a pre-commit hook rejection), otherwise ``""``.  The
+            (e.g. a pre-commit hook rejection), git's refusal to
+            remove a worktree with nothing left to commit (a locked
+            one) when it is
+            :attr:`_WorktreeCleanupOutcome.PRESERVED_REMOVAL_REFUSED`,
+            otherwise ``""``.  The
             worktree directory is removed only on
             :attr:`_WorktreeCleanupOutcome.COMMITTED_AND_REMOVED`; the
             preserved outcome leaves it in place so no work is lost.
         """
         if wt.wt_dir.exists():
             self._commit_worktree(wt)
-            if GitWorktreeOps.has_uncommitted_changes(wt.wt_dir):
-                GitWorktreeOps.commit_all(wt.wt_dir, "kiss: commit late-arriving changes")
-                # Fails closed: a ``git status`` that cannot run reads
-                # as a non-empty leftover, never as "all committed".
-                leftover = GitWorktreeOps.status_porcelain(wt.wt_dir)
-                if leftover:
-                    return _WorktreeCleanupOutcome.PRESERVED_COMMIT_FAILED, leftover
-        GitWorktreeOps.remove(wt.repo_root, wt.wt_dir)
+        lock = repo_lock(wt.repo_root)
+        leftover = locked_call(lock, self._remove_if_clean, wt)
+        # Only what is still a worktree is committed: in a directory git
+        # gave up deleting halfway, its ``.git`` link gone, ``git add``
+        # would find the user's checkout around it.
+        if leftover and os.path.lexists(wt.wt_dir / ".git"):
+            GitWorktreeOps.commit_all(wt.wt_dir, "kiss: commit late-arriving changes")
+            leftover = locked_call(lock, self._remove_if_clean, wt)
+        if leftover.startswith("git worktree remove failed"):
+            return _WorktreeCleanupOutcome.PRESERVED_REMOVAL_REFUSED, leftover
+        if leftover:
+            return _WorktreeCleanupOutcome.PRESERVED_COMMIT_FAILED, leftover
         self._restore_work_dir_after_teardown(wt)
         return _WorktreeCleanupOutcome.COMMITTED_AND_REMOVED, ""
+
+    @staticmethod
+    def _remove_if_clean(wt: GitWorktree) -> str:
+        """Remove *wt*'s directory unless it holds uncommitted work.
+
+        The caller holds ``repo_lock(wt.repo_root)``, which the removal
+        takes: nothing waits between the check and the removal.  The
+        writers of the worktree (Bash, the editors) do not take it, so
+        the removal forces nothing (:meth:`GitWorktreeOps.remove_clean`):
+        git refuses a worktree with a file written after the check.
+
+        Returns:
+            ``""`` once the directory is gone, else what keeps it, the
+            directory left as it is: its ``git status --porcelain``
+            output, or git's refusal to remove it.
+        """
+        # Fails closed: a ``git status`` that cannot run reads as a
+        # non-empty leftover, never as "all committed".
+        leftover = GitWorktreeOps.status_porcelain(wt.wt_dir) if wt.wt_dir.exists() else ""
+        return leftover or GitWorktreeOps.remove_clean(wt.repo_root, wt.wt_dir)
 
     def _finalize_worktree(self, wt: GitWorktree) -> _WorktreeCleanupOutcome:
         """Commit, remove worktree, prune; log why a worktree was preserved.
@@ -4558,6 +4717,8 @@ class SorcarAgent(RelentlessAgent):
                 "concurrent write); preserving %s\ngit status --porcelain:\n%s",
                 wt.wt_dir, leftover,
             )
+        elif outcome is _WorktreeCleanupOutcome.PRESERVED_REMOVAL_REFUSED:
+            logger.warning("%s; preserving %s", leftover, wt.wt_dir)
         return outcome
 
     def _do_merge(
@@ -4745,7 +4906,7 @@ class SorcarAgent(RelentlessAgent):
         user_prompt, task_result = self._commit_context()
         result = GitWorktreeOps.squash_merge(
             wt.repo_root, wt.branch, wt.baseline_commit,
-            user_prompt=user_prompt, task_result=task_result,
+            user_prompt=user_prompt, task_result=task_result, onto=original_branch,
         )
         if result != MergeResult.CONFLICT or conflict_resolver is None:
             return result, False
@@ -4801,6 +4962,14 @@ class SorcarAgent(RelentlessAgent):
             )
 
         outcome = self._finalize_worktree(wt)
+        if outcome is _WorktreeCleanupOutcome.PRESERVED_REMOVAL_REFUSED:
+            return (
+                f"Cannot merge: '{wt.branch}' is committed, but git refused to "
+                f"remove its worktree. The worktree is preserved at: {wt.wt_dir}\n\n"
+                "See why (a locked worktree needs `git worktree unlock` first):\n"
+                f"    git worktree remove {shlex.quote(str(wt.wt_dir))}\n\n"
+                "Then retry the merge."
+            )
         if outcome is not _WorktreeCleanupOutcome.COMMITTED_AND_REMOVED:
             return (
                 f"Cannot merge: committing '{wt.branch}' failed "
@@ -5023,11 +5192,13 @@ class SorcarAgent(RelentlessAgent):
                 f"lost; recover it there. git status --porcelain:\n{leftover}"
             )
         else:
+            # Committed either way; a refused removal names what git kept.
+            kept = f" Its worktree directory {wt.wt_dir} was kept: {leftover}." if leftover else ""
             self.add_warning(
                 f"The unmerged work of the previous task was committed to "
                 f"branch '{wt.branch}' (not merged into "
                 f"'{wt.original_branch}'). Merge or delete it when you are "
-                "ready."
+                f"ready.{kept}"
             )
         if self._keep_for_review(wt):
             self._wts.pop(_repo_key(wt), None)
@@ -5188,7 +5359,11 @@ class SorcarAgent(RelentlessAgent):
         before the broadcast, so two concurrent flushes never
         broadcast the same warning twice and a warning added
         concurrently survives for the next flush.  A broadcast that
-        fails puts the warning back.
+        does not complete puts the warning back, whether the printer
+        failed or a Stop ended it (the broadcast waits for the printer's
+        delivery lock, where the injected ``KeyboardInterrupt`` lands).
+        The take and the put-back each run with the Stop held back, so
+        it finds the warning pending or in ``taken``, never in neither.
 
         Args:
             printer: An object with a ``broadcast(event)`` method, or
@@ -5196,20 +5371,23 @@ class SorcarAgent(RelentlessAgent):
         """
         if printer is None or not hasattr(printer, "broadcast"):
             return
-        warning = locked_call(self._warning_lock, self._take_warning)
-        if not warning:
-            return
+        taken: list[str] = []
         try:
-            self._broadcast_to_watchers({"type": "warning", "message": warning}, printer)
+            call_without_injection(locked_call, self._warning_lock, self._take_warning, taken)
+            if taken:
+                self._broadcast_to_watchers({"type": "warning", "message": taken[0]}, printer)
+                taken.clear()
         except Exception:
             logger.debug("warning broadcast failed", exc_info=True)
-            self.add_warning(warning, prepend=True)
+        finally:
+            if taken:
+                call_without_injection(self.add_warning, taken[0], prepend=True)
 
-    def _take_warning(self) -> str | None:
-        """Clear and return the pending warning; the caller holds ``_warning_lock``."""
-        warning = self._merge_conflict_warning
+    def _take_warning(self, taken: list[str]) -> None:
+        """Move the pending warning, if any, into *taken*; the caller holds ``_warning_lock``."""
+        if self._merge_conflict_warning:
+            taken.append(self._merge_conflict_warning)
         self._merge_conflict_warning = None
-        return warning
 
     def _finish_run(self, unwinding: bool) -> None:
         """Release the run's resources, every step regardless of the others.
@@ -5330,8 +5508,14 @@ class SorcarAgent(RelentlessAgent):
             try:
                 # One call makes the folder and records that it did: a Stop
                 # is raised before that call or after it, never in between.
-                mkdir = _guest_mkdir if guest.active() else os.mkdir
-                self._private_dir_made.extend(map(mkdir, (path,), (0o700,)))
+                # A guest's folder is made by Python code, which a Stop can
+                # land in: there it is held back until the call has ended.
+                if guest.active():
+                    call_without_injection(
+                        self._private_dir_made.extend, map(_guest_mkdir, (path,), (0o700,)),
+                    )
+                else:
+                    self._private_dir_made.extend(map(os.mkdir, (path,), (0o700,)))
                 return
             except OSError as error:
                 self._private_dir = None
@@ -5394,7 +5578,11 @@ class SorcarAgent(RelentlessAgent):
         ``UsefulTools``; left in place it would keep that instance (its
         read cache, stream callback, stop event) alive for the next run
         and be called by a docker run that never installs one.  The
-        run's checkpoints end with it (:meth:`UsefulTools.close`).
+        three hooks of the model loop go too: the progress summaries'
+        (``StepSummaries``) remember the session they last wrote for,
+        which would keep that session's conversation, model and tools
+        on the idle agent.  The run's checkpoints end with it
+        (:meth:`UsefulTools.close`).
         """
         self._memory_tools = None
         self._skill_probe = None
@@ -5402,8 +5590,11 @@ class SorcarAgent(RelentlessAgent):
         self.pre_step_hook = None
         self.tool_call_guard = None
         self.helper_charge_hook = None
+        self.late_helper_charge_hook = None
         self.context_reset_hook = None
         self.llm_call_hook = None
+        self.tool_call_hook = None
+        self.llm_response_hook = None
         tools, self._useful_tools = self._useful_tools, None
         if tools is not None:
             # Last, with every hook dropped: a Stop landing in its git
@@ -5428,7 +5619,8 @@ class SorcarAgent(RelentlessAgent):
                 )
 
     def _charge_side_call_usage(self, budget: float, tokens: int, steps: int, key: str, *,
-                                epoch: Any = None, task_id: str = "", model: str = "") -> None:
+                                epoch: Any = None, task_id: str = "", model: str = "",
+                                parts: tuple[tuple[str, float, int], ...] = ()) -> None:
         """Attribute the spend of a model call made for the run outside its agent loop.
 
         Such a call (a ``decide`` call, a ``talk`` synthesis, the commit
@@ -5463,6 +5655,19 @@ class SorcarAgent(RelentlessAgent):
         (:func:`~kiss.agents.sorcar.persistence._record_model_charge`,
         once per key) for the Spend panel's split by model.
 
+        A call that paid two models (*parts*: a refused generation made
+        once more on the refusal fallback model of the settings) is one
+        charge all the same: *budget* and *tokens* are committed whole
+        under *key*, never a part at a time, and only the record under
+        the row is one per part, under that part's model and a key
+        derived from *key* (``key:<index>``), so a repeated charge
+        records each part once.  A part that cost nothing but used
+        tokens (a free model) is recorded too, as its ``llm_call``
+        would be.  A part whose record is not written (a Stop, or a
+        failed write, which is logged) stays with the row's own model
+        in the split, as an unwritten record of a call of one model
+        does; the charge is whole all the same.
+
         Args:
             budget: The call's spend in USD.
             tokens: Its tokens.
@@ -5472,6 +5677,9 @@ class SorcarAgent(RelentlessAgent):
                 (:func:`side_call_binding`); ``None`` for the current one.
             task_id: The run's persisted row id taken then, or ``""``.
             model: The model the call ran on, or ``""``.
+            parts: *budget* and *tokens* split by the model that made
+                them, as ``(model, usd, tokens)``; empty for a call of
+                *model* alone.
         """
         if task_id:
             charge = getattr(self.printer, "charge_task_usage", None)
@@ -5481,12 +5689,18 @@ class SorcarAgent(RelentlessAgent):
                 ledger = epoch if isinstance(epoch, _UsageLedger) else self._usage_ledger_object()
                 if not _ledger_totals_and_banked(ledger, key)[3]:
                     self._charge_persisted_usage(task_id, budget, tokens, steps, epoch, key)
-            if model and budget > 0:
+            # A call of one model is recorded under the charge's own key,
+            # as it always was.
+            filings = [(name, cost, used, f"{key}:{index}")
+                       for index, (name, cost, used) in enumerate(parts)]
+            for name, cost, used, part_key in filings or [(model, budget, tokens, key)]:
+                if not name or (cost <= 0 and used <= 0):
+                    continue
                 try:
-                    _record_model_charge(task_id, model, budget, tokens, key)
+                    _record_model_charge(task_id, name, cost, used, part_key)
                 except Exception:
                     logger.warning("side call spend of %s not filed under %s", task_id,
-                                   model, exc_info=True)
+                                   name, exc_info=True)
             return
         _attribute_sub_usage(self, budget, tokens, steps, epoch=epoch, key=key)
 

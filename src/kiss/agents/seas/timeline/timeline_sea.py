@@ -20,6 +20,9 @@ Two ways to run it::
 
     /timeline 36b8e451                 a task by the first characters of its id
     run_agent(agent="timeline", task="<task id>, write it to docs/run.svg")
+
+:func:`task_timeline` draws the chart with no model, for a view that
+shows it while the task runs: there a role is how a task text opens.
 """
 
 from __future__ import annotations
@@ -33,6 +36,8 @@ from urllib.parse import quote
 
 from kiss.agents.seas.base.base_sea import WorkerSea
 from kiss.agents.seas.timeline import chart, history
+from kiss.agents.sorcar.task_digest import load_task
+from kiss.core.utils import atomic_write_text
 from kiss.server.agent_state import current_agent
 
 ADD_TO_PROMPT = "Draw the timeline of the task named above."
@@ -43,6 +48,9 @@ LISTED_CHARS = 60
 
 MAX_LISTED = 100
 """How many openings one tool result lists."""
+
+OTHER = "other"
+"""The role of the sub-agents that :func:`task_timeline` gives no role of their own."""
 
 SYSTEM_PROMPT = """\
 You draw the timeline of a task: an SVG Gantt chart with one bar per sub-agent.
@@ -140,6 +148,41 @@ def _assign(agents: list[history.Agent], roles: str) -> str:
     return ""
 
 
+def _opening_role(agent: history.Agent) -> str:
+    """Return the role read off the task text of *agent*: the opening a tool lists of it."""
+    return agent.opening[:LISTED_CHARS] + "…" * (len(agent.opening) > LISTED_CHARS)
+
+
+def task_timeline(task_id: str) -> str:
+    """Return the SVG timeline of the task *task_id*, drawn with no model.
+
+    The sub-agents whose task texts open alike (:func:`_opening_role`)
+    share a role.  A chart has ``len(chart.PALETTE)`` colours: of more
+    openings than that, the ones most sub-agents start with keep a
+    role of their own and the rest are :data:`OTHER`, as is a
+    sub-agent with no task text.
+
+    Args:
+        task_id: The whole id of a task the caller may read.
+
+    Returns:
+        The chart, or ``""`` when it has no bar to draw: the history
+        holds no such task, or the task has started no sub-agent.
+    """
+    task = load_task(task_id)
+    run = history.read_run(task) if task is not None else None
+    if run is None or not run.agents:
+        return ""
+    dispatched = [agent for agent in run.agents if agent.role != history.MERGE]
+    counts = Counter(map(_opening_role, dispatched))
+    colours = len(chart.PALETTE)
+    own = {role for role, _ in counts.most_common(colours - (len(counts) > colours))}
+    for agent in dispatched:
+        role = _opening_role(agent)
+        agent.role = role if role and role in own else OTHER
+    return chart.render(run)
+
+
 def timeline_agents(task: str) -> str:
     """List how the task texts of a task's sub-agents open, to sort them into roles.
 
@@ -192,7 +235,9 @@ def draw_timeline(task: str, roles: str, svg_file: str = "") -> str:
     caller = current_agent()
     path = Path(caller.work_dir if caller is not None else Path.cwd()) / name
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(chart.render(run), encoding="utf-8")
+    # Whole or not at all: two timelines of one task written at once left a
+    # file holding one chart and the tail of the other.
+    atomic_write_text(path, chart.render(run), create_mode=0o666)
     held = Counter(agent.role for agent in run.agents)
     bars = ", ".join(f"{role} ({count})" for role, count in held.items())
     # A relative path is named with forward slashes on Windows too: a result shows

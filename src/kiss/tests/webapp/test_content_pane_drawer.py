@@ -211,17 +211,28 @@ def test_machine_name_leads_a_breadcrumb_at_the_top_left_of_the_chat(browser, ha
         assert style["color"] == style["fg"]
         assert style["weight"] == "500"
         # The header strip ("machine > directory") sits at the top of the
-        # chat pane: above the transcript and as wide as it, the machine
-        # name at the transcript's own left edge, left of the ">", and
-        # the directory right of it.
+        # chat pane: above the transcript and as wide as it, the app's
+        # icon (the page's own favicon, loaded) at the transcript's own
+        # left edge, the machine name right after it, left of the ">",
+        # and the directory right of it.
         header = _rect(page, "#chat-header")
         output = _rect(page, "#output")
         assert header["bottom"] <= output["top"] + 1
         mid_header = header["left"] + header["width"] / 2
         mid_output = output["left"] + output["width"] / 2
         assert mid_header == pytest.approx(mid_output, abs=2)
+        assert page.evaluate(
+            """() => {
+              const icon = document.getElementById('chat-header-icon');
+              const favicon = document.querySelector('link[rel="icon"][type="image/png"]');
+              return icon.complete && icon.naturalWidth > 0 && icon.src === favicon.href;
+            }"""
+        )
+        icon = _rect(page, "#chat-header-icon")
+        assert icon["left"] == pytest.approx(style["column"], abs=1)
+        assert icon["width"] == pytest.approx(icon["height"], abs=0.5)
         machine = _rect(page, "#chat-machine")
-        assert machine["left"] == pytest.approx(style["column"], abs=1)
+        assert icon["right"] < machine["left"] <= icon["right"] + 8
         sep = _rect(page, "#chat-header-sep")
         workdir = _rect(page, "#chat-workdir")
         assert page.locator("#chat-header-sep").inner_text() == ">"

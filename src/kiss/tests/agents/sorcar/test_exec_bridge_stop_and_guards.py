@@ -79,6 +79,24 @@
   one that posts its kill) has taken the lock of the thread's
   ``_started`` event strands no thread: each start is a step the Stop
   waits for (audit 2026-11-21, L3 O1).
+* A call given up before its reply (a Stop, an exception thrown into the
+  wait) ends the request it made, sent or not; the start of a bridge
+  obeys the task's Stop and trusts only a ``pwd`` that succeeded; and a
+  reply that is not the wire protocol's (no exit code, a boolean one, an
+  output that is no string, an HTTP error) is an error that kills the
+  command (audit 2026-12-13, S4-4 to S4-6).
+* The request of a call given up ends with it also where it has no
+  socket yet, waiting for its host's name or for a connect nobody
+  answers, and also when the Stop is raised as the call's cleanup ends
+  the request: raised where that had taken the lock of the request's
+  expiry, it left the socket open and the lock held, on which the
+  request's own timer then waited for good (review of S4-4).
+  Two branches of it have no test.  The wait for a name finding its
+  lookup done after a slice of the wait timed out takes a resolver whose
+  own failure is a ``TimeoutError``, or one that answers in the instant
+  between two looks at it: no real resolver does either on demand.  And
+  a failed connect is raised with the system's message through
+  ``ctypes.WinError`` on Windows alone.
 """
 
 from __future__ import annotations
@@ -87,6 +105,7 @@ import dis
 import inspect
 import json
 import queue
+import re
 import socket
 import sys
 import threading
@@ -105,6 +124,8 @@ from kiss.agents.sorcar.docker_manager import _KILL_WAIT_S, MAX_OUTPUT_CHARS, ST
 from kiss.agents.sorcar.exec_bridge import (
     _REPLY_MARGIN_S,
     ExecBridge,
+    _dial,
+    _Expiry,
     _kill_bounded,
     _request,
     bridge_alive,
@@ -112,6 +133,7 @@ from kiss.agents.sorcar.exec_bridge import (
 )
 from kiss.agents.sorcar.shell_guards import DESTRUCTIVE_VERDICT
 from kiss.core.kiss_error import KISSError
+from kiss.core.stop_signal import get_thread_stop_event, set_thread_stop_event
 from kiss.core.tool_interrupt import inject_async_exception
 from kiss.tests.conftest import nproc_limit_lowered_to_one, thread_start_can_be_starved
 from kiss.tests.lock_injection import stop_as_it_takes_its_lock, stranded_threads
@@ -135,8 +157,11 @@ class _Bridge(ThreadingHTTPServer):
     line that never completes), ``"list"`` (a JSON list) or ``"deep"``
     (:data:`_DEEP_JSON`).  *peer_gone* is set by a trickling handler
     whose client ended the connection.  *stop_on_exec* is set by the
-    ``/exec`` handler just before it replies: the task's Stop landing as
-    the reply completes.
+    ``/exec`` handler once it has recorded the command, before it
+    delays, trickles or replies: the task's Stop of a command the bridge
+    accepted, whenever that is; *stop_on_ping* by the ``/ping`` handler,
+    just before it replies.  *exec_reply* is what ``/exec`` answers
+    instead of its ``RAN``, with the HTTP status *exec_status*.
     """
 
     daemon_threads = True
@@ -148,6 +173,9 @@ class _Bridge(ThreadingHTTPServer):
         exec_fault: str = "",
         ping_fault: str = "",
         stop_on_exec: threading.Event | None = None,
+        stop_on_ping: threading.Event | None = None,
+        exec_reply: dict[str, Any] | None = None,
+        exec_status: int = 200,
     ) -> None:
         super().__init__(("127.0.0.1", 0), _Handler)
         self.exec_delay = exec_delay
@@ -155,6 +183,9 @@ class _Bridge(ThreadingHTTPServer):
         self.exec_fault = exec_fault
         self.ping_fault = ping_fault
         self.stop_on_exec = stop_on_exec
+        self.stop_on_ping = stop_on_ping
+        self.exec_reply = exec_reply
+        self.exec_status = exec_status
         self.commands: list[str] = []
         self.tokens: list[str] = []
         self.kills: list[str] = []
@@ -173,9 +204,9 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         """Silence request logging."""
 
-    def _reply(self, obj: dict[str, Any]) -> None:
+    def _reply(self, obj: dict[str, Any], status: int = 200) -> None:
         data = json.dumps(obj).encode()
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -194,6 +225,8 @@ class _Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
         else:
+            if self.bridge.stop_on_ping is not None:
+                self.bridge.stop_on_ping.set()
             self._reply({"ok": True})
 
     def do_POST(self) -> None:  # noqa: N802
@@ -202,14 +235,14 @@ class _Handler(BaseHTTPRequestHandler):
             self.bridge.commands.append(body["command"])
             self.bridge.tokens.append(body["token"])
             self.bridge.exec_at = time.monotonic()
+            if self.bridge.stop_on_exec is not None:
+                self.bridge.stop_on_exec.set()
             if self.bridge.exec_fault == "drop":
                 return  # HTTP/1.0: the connection closes without a reply
             if self.bridge.exec_fault == "trickle":
                 self._trickle()
                 return
             time.sleep(self.bridge.exec_delay)
-            if self.bridge.stop_on_exec is not None:
-                self.bridge.stop_on_exec.set()
             if self.bridge.exec_fault == "bad-code":
                 self._reply({"exit_code": "bad", "output": "accepted"})
                 return
@@ -219,7 +252,9 @@ class _Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(_DEEP_JSON)
                 return
-            self._reply({"exit_code": 0, "output": "RAN"})
+            self._reply(
+                self.bridge.exec_reply or {"exit_code": 0, "output": "RAN"},
+                self.bridge.exec_status)
         else:
             self.bridge.kills.append(body["token"])
             time.sleep(self.bridge.kill_delay)
@@ -253,8 +288,13 @@ def _bridge(
     exec_fault: str = "",
     ping_fault: str = "",
     stop_on_exec: threading.Event | None = None,
+    stop_on_ping: threading.Event | None = None,
+    exec_reply: dict[str, Any] | None = None,
+    exec_status: int = 200,
 ) -> Iterator[tuple[_Bridge, ExecBridge]]:
-    server = _Bridge(exec_delay, kill_delay, exec_fault, ping_fault, stop_on_exec)
+    server = _Bridge(
+        exec_delay, kill_delay, exec_fault, ping_fault, stop_on_exec, stop_on_ping,
+        exec_reply, exec_status)
     thread = threading.Thread(target=server.serve_forever, name="test-bridge", daemon=True)
     thread.start()
     try:
@@ -267,14 +307,13 @@ def _bridge(
 
 
 def test_stop_returns_within_kill_wait_even_when_the_kill_handler_is_slow() -> None:
-    with _bridge(exec_delay=30, kill_delay=6) as (server, bridge):
-        bridge.stop_event = threading.Event()
-        threading.Timer(0.3, bridge.stop_event.set).start()
-        started = time.monotonic()
+    stop = threading.Event()
+    with _bridge(exec_delay=30, kill_delay=6, stop_on_exec=stop) as (server, bridge):
+        bridge.stop_event = stop
         out = bridge.Bash("sleep 30", "stopped command", timeout_seconds=30)
-        elapsed = time.monotonic() - started
+        elapsed = time.monotonic() - server.exec_at  # since the Stop
         assert out.startswith(STOPPED_MESSAGE), out
-        assert elapsed < 0.3 + _KILL_WAIT_S + 1.0, f"Stop took {elapsed:.1f}s"
+        assert elapsed < _KILL_WAIT_S + 1.0, f"Stop took {elapsed:.1f}s"
         # The kill was still posted (the server receives it while sleeping).
         deadline = time.monotonic() + 2
         while not server.kills and time.monotonic() < deadline:
@@ -436,6 +475,212 @@ def test_an_exit_code_that_is_no_integer_is_an_invalid_reply_that_kills_the_comm
         assert server.kills == server.tokens == [server.tokens[0]]
 
 
+@pytest.mark.parametrize(
+    ("reply", "status", "result"),
+    [
+        ({"output": "x"}, 200, None),  # no exit code: not the ``null`` of a timeout
+        ({"exit_code": False, "output": "x"}, 200, None),  # a boolean is no exit status
+        ({"exit_code": 0, "output": {}}, 200, None),  # an output that is no text
+        ({"exit_code": 0, "output": "looks valid"}, 502, None),  # an HTTP error's body
+        ({"exit_code": None, "output": "partial"}, 200, (None, "partial")),  # a timeout
+    ],
+)
+def test_an_exec_reply_is_the_wire_protocols_or_an_error_that_kills_the_command(
+    reply: dict[str, Any], status: int, result: tuple[int | None, str] | None,
+) -> None:
+    """Audit 2026-12-13 S4-6: a reply without an exit code read as a timeout, ``false`` as
+    success, any output was made a string and an HTTP error's body was taken for a reply;
+    none was followed by the kill an invalid reply gets."""
+    with _bridge(exec_reply=reply, exec_status=status) as (server, bridge):
+        if result is None:
+            with pytest.raises(KISSError):
+                bridge_exec(bridge.url, "echo hi", 30)
+            assert server.kills == server.tokens == [server.tokens[0]]
+        else:
+            assert bridge_exec(bridge.url, "echo hi", 30) == result
+            assert server.kills == []
+
+
+def _request_ended(token: str, timeout: float) -> bool:
+    """Whether the ``/exec`` request of *token*, for a command of *timeout* seconds, ends in 2 s.
+
+    Its thread and its deadline timer, that is.
+    """
+    interval = timeout + _REPLY_MARGIN_S
+    deadline = time.monotonic() + 2.0
+    while any(
+        thread.name == f"exec-bridge-{token[:8]}"
+        or (isinstance(thread, threading.Timer) and thread.interval == interval)
+        for thread in threading.enumerate()
+    ):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def test_a_stopped_call_ends_its_request_with_it() -> None:
+    """Audit 2026-12-13 S4-4: a call given up before the reply leaves no request behind.
+
+    A Stop posted the kill and returned, but nothing ended the request
+    the call had made: its thread, its socket and its deadline timer
+    stayed until the bridge completed a reply nobody read, at most the
+    command's timeout and a minute (here the bridge never completes it).
+    """
+    cancel = threading.Event()
+    with _bridge(exec_fault="trickle", stop_on_exec=cancel) as (server, bridge):
+        assert bridge_exec(bridge.url, "sleep 30", 1800, cancel) == (-1, STOPPED_MESSAGE)
+        assert server.kills == server.tokens == [server.tokens[0]]
+        assert _request_ended(server.tokens[0], 1800), "the request outlived the stopped call"
+        assert server.peer_gone.wait(2), "the request's socket outlived the stopped call"
+
+
+def test_a_stop_raised_as_the_cleanup_ends_the_request_leaves_it_ended() -> None:
+    """Review of S4-4: the call's cleanup ends the request on the task's thread, which a Stop
+    can be injected into.  Raised where ``expired.set()`` had taken the event's lock, it
+    skipped the socket's shutdown and left that lock held: the request went on, and its
+    timer, which ends it through the same lock, never would.  The cleanup is a step the
+    Stop waits for."""
+    cancel = threading.Event()
+    with _bridge(exec_fault="trickle", stop_on_exec=cancel) as (server, bridge):
+        hook = stop_as_it_takes_its_lock(threading.Event.set, _Expiry.shut_down, bridge_exec)
+        stopped: list[bool] = []
+        caller = threading.Thread(
+            target=_call_until_stopped, daemon=True,
+            args=(partial(bridge_exec, bridge.url, "sleep 30", 1800, cancel), stopped, hook))
+        caller.start()
+        caller.join(_KILL_WAIT_S + 10.0)
+        assert stopped == [True], "the Stop did not end the call"
+        assert _request_ended(server.tokens[0], 1800), "the request outlived the stopped call"
+        assert server.peer_gone.wait(2), "the request's socket outlived the stopped call"
+
+
+def _exec_token(earlier: list[threading.Thread]) -> str:
+    """Return the token, as its thread's name has it, of the ``/exec`` request begun since.
+
+    Since the threads *earlier* were listed, that is.
+    """
+    [name] = [
+        thread.name for thread in threading.enumerate()
+        if thread not in earlier and re.fullmatch("exec-bridge-[0-9a-f]{8}", thread.name)
+    ]
+    return name.removeprefix("exec-bridge-")
+
+
+def _stop_once_under_way(url: str, under_way: threading.Event) -> str:
+    """Run ``bridge_exec`` on *url* and stop it once *under_way* is set; return its token.
+
+    The call returns stopped and its request has ended, both while what holds the request
+    (a resolver, a peer that answers no connect) still does.
+    """
+    cancel = threading.Event()
+    results: list[tuple[int | None, str]] = []
+    runner = threading.Thread(target=_exec_through, args=(url, results, cancel), daemon=True)
+    earlier = threading.enumerate()
+    runner.start()
+    assert under_way.wait(5), "the request never got that far"
+    token = _exec_token(earlier)
+    cancel.set()
+    runner.join(_KILL_WAIT_S + 3.0)
+    assert results == [(-1, STOPPED_MESSAGE)], results
+    assert _request_ended(token, 0.01), "the request outlived the stopped call"
+    return token
+
+
+def _set_at_entry(entered: threading.Event, frame_locals: dict[str, Any]) -> bool:
+    """``Pause`` matcher that holds nothing: *entered* is set at the function's first call."""
+    entered.set()
+    return False
+
+
+def test_a_call_stopped_while_its_host_is_looked_up_ends_its_request_with_it() -> None:
+    """Review of S4-4: a request with no socket yet was only flagged as given up, and its
+    wait for the name's lookup read no flag: its thread and its timer stayed for the whole
+    deadline, or for as long as the resolver hung.  Left is the lookup, shared by every
+    request for the name.  Review 2 of S4 (RR2): no kill is posted for the command that
+    was never sent, since the bridge server keeps the token of such a kill for good."""
+    with _bridge() as (server, _):
+        with Pause(socket.getaddrinfo.__code__, _is_a_name_lookup) as resolver:
+            token = _stop_once_under_way(f"http://localhost:{server.server_port}", resolver.paused)
+            assert not _thread_alive(f"exec-bridge-kill-{token}")
+        assert server.commands == [] and server.kills == []
+
+
+def test_a_call_stopped_while_its_connect_is_unanswered_ends_its_request_with_it() -> None:
+    """Review of S4-4: a blocking connect to a peer that answers nothing went on for the
+    time the request had left (or until the kernel gave up) after the call was stopped."""
+    with _silent_listeners(_LOOPBACKS[:1]) as port:
+        dialling = threading.Event()
+        with Pause(_dial.__code__, partial(_set_at_entry, dialling)):
+            _stop_once_under_way(f"http://127.0.0.1:{port}", dialling)
+
+
+def _any_call(frame_locals: dict[str, Any]) -> bool:
+    """``Pause`` matcher: the first call of the function."""
+    return True
+
+
+def test_a_request_given_up_before_its_connect_is_never_sent() -> None:
+    """Audit 2026-12-13 S4-4: the request thread held where it dials, the call is stopped.
+
+    The request has no socket to shut down yet: once it has one it must
+    send nothing, or the bridge starts a command for a call that is over.
+    Review 2 of S4 (RR1): giving the request up and its thread's decision
+    to send are one step, taken before any kill.  A dial let go while the
+    stopped call still waited for its kill's reply sent the command; the
+    dial is let go here as soon as the call has acted on the Stop (it has
+    returned or, before the fix, its kill has reached the bridge).
+    """
+    with _bridge(kill_delay=1.0) as (server, bridge):
+        cancel = threading.Event()
+        results: list[tuple[int | None, str]] = []
+        runner = threading.Thread(
+            target=_exec_through, args=(bridge.url, results, cancel), daemon=True)
+        earlier = threading.enumerate()
+        with Pause(_dial.__code__, _any_call) as dial:
+            runner.start()
+            assert dial.paused.wait(5), "the request never dialled"
+            token = _exec_token(earlier)
+            cancel.set()
+            acted = time.monotonic() + _KILL_WAIT_S + 3.0
+            while runner.is_alive() and not server.kills and time.monotonic() < acted:
+                time.sleep(0.01)
+        runner.join(_KILL_WAIT_S + 3.0)
+        assert results == [(-1, STOPPED_MESSAGE)], results
+        assert _request_ended(token, 0.01), "the request outlived the stopped call"
+        assert server.commands == [] and server.kills == []
+
+
+def test_a_stop_during_the_start_asks_nothing_more_of_the_environment() -> None:
+    """Audit 2026-12-13 S4-5: entering the bridge ignored the task's Stop and ``pwd``'s status.
+
+    The bridge had no stop event until the agent built its tools, after
+    the start, and the start passed none to its ``pwd``: a task stopped
+    as the bridge answered the ping still ran the command, and waited a
+    silent one out.  A ``pwd`` that failed named the working directory.
+    """
+    stop, previous = threading.Event(), get_thread_stop_event()
+    set_thread_stop_event(stop)  # as the daemon binds a task's Stop to the task's thread
+    try:
+        with _bridge(stop_on_ping=stop) as (server, bridge):
+            with pytest.raises(KeyboardInterrupt, match="Agent stop requested"), bridge:
+                pass
+            assert server.commands == []
+    finally:
+        set_thread_stop_event(previous)
+    halt = threading.Event()
+    with _bridge(exec_delay=30, stop_on_exec=halt) as (server, bridge):
+        bridge.stop_event = halt
+        with pytest.raises(KeyboardInterrupt, match="Agent stop requested"), bridge:
+            pass
+        assert time.monotonic() - server.exec_at < _KILL_WAIT_S + 1.0  # since the Stop
+        assert server.commands == ["pwd"] and server.kills == server.tokens
+    with _bridge(exec_reply={"exit_code": 1, "output": "/failed\n"}) as (_, bridge), bridge:
+        assert bridge.workdir is None
+    with _bridge(exec_reply={"exit_code": 0, "output": "/work\n"}) as (_, bridge), bridge:
+        assert bridge.workdir == "/work"
+
+
 def test_run_commands_parallel_reports_an_unreachable_bridge_as_not_run() -> None:
     report = ExecBridge("exec:http://127.0.0.1:9").run_commands_parallel('["true"]')
     assert report.startswith("1 commands: 0 succeeded, 1 failed, 0 timed out."), report
@@ -464,8 +709,8 @@ def test_an_ipv6_bridge_url_dials_its_host_on_the_default_port_unless_it_names_o
     dialled: list[tuple[str, int]] = []
 
     def record(frame: FrameType, event: str, arg: object) -> None:
-        if event == "call" and frame.f_code is socket.create_connection.__code__:
-            dialled.append(frame.f_locals["address"])
+        if event == "call" and frame.f_code is _dial.__code__:
+            dialled.append(frame.f_locals["info"][4][:2])
 
     profiler = sys.getprofile()
     sys.setprofile(record)
@@ -500,6 +745,8 @@ def test_a_stop_raised_at_the_back_edge_of_the_wait_loop_kills_the_command() -> 
             sys.settrace(tracer)
         assert raised, "the wait never went round its loop"
         assert server.kills == server.tokens == [server.tokens[0]]
+        # ...and ends the request it had made (audit 2026-12-13, S4-4).
+        assert _request_ended(server.tokens[0], 30), "the request outlived the stopped call"
 
 
 def _is_the_deadline_timer(frame_locals: dict[str, Any]) -> bool:
@@ -741,17 +988,22 @@ def test_a_stop_as_a_helper_thread_starts_strands_no_thread(
         assert set(server.kills) == set(server.tokens)
 
 
-@contextmanager
-def _silent_listeners() -> Iterator[int]:
-    """Listen on one port of ``127.0.0.1`` and ``::1`` with full backlogs; yield the port.
+_LOOPBACKS = ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1"))
 
-    A connect to either gets no answer.  The test is skipped where
-    ``localhost`` does not name both addresses, or the kernel answers a
+
+@contextmanager
+def _silent_listeners(
+    loopbacks: tuple[tuple[socket.AddressFamily, str], ...] = _LOOPBACKS,
+) -> Iterator[int]:
+    """Listen on one port of each of *loopbacks* with full backlogs; yield the port.
+
+    A connect to any of them gets no answer.  The test is skipped where
+    ``localhost`` does not name them all, or the kernel answers a
     connect to a full backlog.
     """
     with ExitStack() as opened:
         port = 0
-        for family, address in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+        for family, address in loopbacks:
             listener = opened.enter_context(socket.socket(family))
             try:
                 listener.bind((address, port))
@@ -769,8 +1021,8 @@ def _silent_listeners() -> Iterator[int]:
             pytest.skip("a connect to a full backlog is answered here")
         named = {info[4][0] for info in socket.getaddrinfo(
             "localhost", port, type=socket.SOCK_STREAM)}
-        if not {"127.0.0.1", "::1"} <= named:
-            pytest.skip("localhost does not name both loopback addresses")
+        if not {address for _, address in loopbacks} <= named:
+            pytest.skip("localhost does not name every loopback address listened on")
         yield port
 
 

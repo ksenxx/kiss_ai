@@ -140,11 +140,17 @@ _REAP_MAX_INSPECT_FAILURES = 60
 
 #: How long a timed-out or stopped command waits for the reaper's first
 #: kill sweep before returning: long enough that the command is normally
-#: dead when the caller gets its result (one ``exec_run``, under a
-#: hundred milliseconds on an idle daemon, over a second on a busy one),
-#: short enough that a daemon withholding the sweep's stream cannot hold
-#: the task thread.  The sweep itself continues on the reaper thread.
+#: dead when the caller gets its result (one exec, under a hundred
+#: milliseconds on an idle daemon, over a second on a busy one), short
+#: enough that a daemon slow to run the sweep cannot hold the task
+#: thread.  The sweep itself continues on the reaper thread.
 _KILL_WAIT_S = 2.0
+
+#: Longest wait for one kill sweep to run to its end
+#: (:meth:`DockerManager._kill_exec`); one still running then (its
+#: container frozen under it) counts as one that did not, and is the
+#: one the reaper's next call waits for.
+_KILL_SWEEP_S = 10.0
 
 #: Longest silence :meth:`DockerManager.close` accepts from its sweep of
 #: the shared volume, which prints a line every 5 s while its ``find``
@@ -511,8 +517,10 @@ def _run_until[RunResult: tuple[Any, ...]](
     The ``until`` loop of the container ``Bash`` tools: a wait for a file,
     a port or a log line is one tool call however long it takes, instead
     of a ``sleep N; grep`` turn per poll.  Each run gets the time left of
-    the deadline and no run starts after it; a run killed at the deadline
-    ends the loop with its timeout result.  Without a match the call
+    the deadline and no run starts after it (the time left is taken once
+    the wait before the run has ended: a late wake-up ends it past the
+    deadline); a run killed at the deadline ends the loop with its
+    timeout result.  Without a match the call
     lasts the whole *timeout_seconds*, whatever the interval.  The output
     is searched in a child process, as the host ``Bash`` searches its own
     (:func:`~kiss.agents.sorcar.useful_tools._searched`), that gets the time
@@ -545,10 +553,11 @@ def _run_until[RunResult: tuple[Any, ...]](
     interval = max(MIN_POLL_SECONDS, float(poll_seconds))
     started = time.monotonic()
     end = started + timeout_seconds
+    remaining = timeout_seconds
     runs = 0
     while True:
         runs += 1
-        result = run(timeout_seconds if runs == 1 else end - time.monotonic())
+        result = run(remaining)
         exit_code, output = result[0], result[1]
         dropped = result[2] if len(result) > 2 else 0
         if dropped:
@@ -567,7 +576,8 @@ def _run_until[RunResult: tuple[Any, ...]](
         # Sleep one interval, or what is left of the deadline (then no further run).
         stopped = tool_interrupt.wait_interruptible(cancel or threading.Event(),
                                                     min(interval, remaining))
-        if stopped or remaining <= interval:
+        remaining = end - time.monotonic()
+        if stopped or remaining <= 0:
             break
     return result, (
         f"[until {until!r}: not matched after {runs} runs and {time.monotonic() - started:.1f} s "
@@ -979,12 +989,16 @@ def _rewrite_instead(
 
 #: Prints the byte size of ``{path}`` and, when it is at most ``{max}``
 #: bytes, its base64 on a second line (:func:`fetched_bytes` decodes both).
-#: POSIX tools only: ``base64`` reads its standard input everywhere, while
-#: GNU's ``-w0`` (no line wrapping) is rejected by the BSD one of macOS,
-#: so the wrapping is taken out with ``tr``.
+#: The file is opened again for that line and may be longer by then (a
+#: log that grows, a file replaced): one byte more than the size printed
+#: is the most that is encoded, which tells :func:`fetched_bytes` as much
+#: as the megabytes that followed it.
+#: Tools every environment has: ``base64`` reads its standard input
+#: everywhere, while GNU's ``-w0`` (no line wrapping) is rejected by the
+#: BSD one of macOS, so the wrapping is taken out with ``tr``.
 _FETCH_SCRIPT = (
     "size=$(wc -c < {path}) && echo \"$size\" && [ \"$size\" -le {max} ]"
-    " && base64 < {path} | tr -d '\\n'"
+    " && head -c \"$((size + 1))\" < {path} | base64 | tr -d '\\n'"
 )
 #: A line of the fetch's output that is (part of) the base64 payload.
 _BASE64_LINE = re.compile(r"[A-Za-z0-9+/=]+")
@@ -1301,7 +1315,16 @@ class _ExecRun:
         goes on, at the same interval, until one did
         (:meth:`DockerManager._kill_exec`).  Retiring after a refused
         one left the children of an exited shell to run on once the
-        container was unpaused.
+        container was unpaused.  A sweep still running when its wait
+        ends is the run's one sweep until it has ended: each round
+        waits for it again and starts no other beside it (one more
+        every round piled up in a container whose sweeps did not end),
+        and it is that last sweep only when it was started after the
+        exec had finished.  News of the exec is the exception: a round
+        that finds it started, or finished, since that sweep began
+        leaves the sweep to itself and starts one that acts on the news
+        (two more at most in a run), so a sweep that hung before a late
+        start does not keep the started command running.
 
         Args:
             swept: Set once the first sweep has run (at once when another
@@ -1310,12 +1333,14 @@ class _ExecRun:
         if not self.reaper_claim.acquire(blocking=False):
             swept.set()
             return
+        unfinished: list[str] = []  # the sweep still running when its wait ended, if any
         try:
-            self.manager._kill_exec(self.token, self.container)
+            self.manager._kill_exec(self.token, self.container, unfinished)
         finally:
             swept.set()
         interval = _REAP_POLL_INTERVAL_S
         failures = 0
+        known = 0  # the exec as the newest sweep began: 0 not started, 1 running, 2 finished
         while not self.start_refused:
             try:
                 info = self.manager.client.api.exec_inspect(self.exec_id)
@@ -1329,9 +1354,13 @@ class _ExecRun:
                 if failures >= _REAP_MAX_INSPECT_FAILURES:
                     return
                 info = {}
-            if info.get("Pid"):
-                killed = self.manager._kill_exec(self.token, self.container)
-                if killed and not info.get("Running"):
+            seen = (1 if info.get("Running") else 2) if info.get("Pid") else 0
+            if unfinished or seen:
+                if seen > known:
+                    unfinished.clear()  # the sweep in flight began before this news
+                if not unfinished:
+                    known = seen
+                if self.manager._kill_exec(self.token, self.container, unfinished) and known == 2:
                     return  # the exec itself is finished; its tree is swept
             time.sleep(interval)
             interval = min(interval * 2, _REAP_POLL_MAX_INTERVAL_S)
@@ -2163,7 +2192,12 @@ class DockerManager:
         if stop is not None:
             raise stop
 
-    def _kill_exec(self, token: str, container: Container) -> bool:
+    def _kill_exec(
+        self,
+        token: str,
+        container: Container,
+        unfinished: list[str] | None = None,
+    ) -> bool:
         """Kill the container-side processes of a timed-out exec.
 
         Without this the hung command keeps running (and holding the
@@ -2173,11 +2207,29 @@ class DockerManager:
         tree.  ``exec_inspect``'s ``Pid`` is deliberately not used: it is
         a *host*-namespace pid and means nothing inside the container.
 
+        The sweep is an exec nobody attaches to, asked for its exit code
+        until it has one (:data:`_KILL_SWEEP_S` at most).  Read to the
+        end of its stream, as the SDK reads an attached exec (without a
+        timeout), it held the reaper for as long as the transport
+        withheld that end: the reaper never got to watch for the start
+        of its own exec, and one the daemon delayed past the sweep ran
+        on.  A sweep still running at that deadline is not left behind
+        for another: it stays in *unfinished*, and the next call waits
+        for it instead of starting one.  So does a sweep whose start
+        failed (noted before the daemon is asked, since the daemon may
+        have started it and the answer been lost): the next call starts
+        that same sweep if it is not running, and creates no other.
+
         Args:
             token: The unique tag given to the exec's environment.
             container: The container the exec was created in (the
                 reaper passes its run's own, which outlives a ``close()``
                 of an attached manager).
+            unfinished: The caller's own list for the calls it makes for
+                *token*, empty at first: it holds the sweep (its exec
+                id) a call left unstarted or running, until a later call
+                has seen that sweep end.  A call without one forgets
+                such a sweep.
 
         Returns:
             Whether nothing of the tree is left: the sweep ran to its
@@ -2185,11 +2237,34 @@ class DockerManager:
             stopped or removed).  ``False`` when the sweep did not run
             to its end in a container that still runs (the daemon
             refuses an exec into a paused container, the connection was
-            lost, the sweep's shell failed): the caller sweeps again.
+            lost, the sweep's shell failed or is still running): the
+            caller sweeps again.
         """
+        if unfinished is None:
+            unfinished = []
         try:
-            if container.exec_run(["/bin/sh", "-c", kill_tagged_tree_script(token)]).exit_code == 0:
+            api = self.client.api
+            if not unfinished:
+                sweep = api.exec_create(
+                    container.id,
+                    ["/bin/sh", "-c", kill_tagged_tree_script(token)],
+                    stdout=False,
+                    stderr=False,
+                )
+                unfinished.append(sweep["Id"])
+            deadline = time.monotonic() + _KILL_SWEEP_S
+            while (info := api.exec_inspect(unfinished[0]))["ExitCode"] is None:
+                if not info["Running"]:
+                    api.exec_start(unfinished[0], detach=True)
+                    continue
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"the kill sweep is still running after {_KILL_SWEEP_S} s")
+                time.sleep(0.05)
+            unfinished.clear()
+            if info["ExitCode"] == 0:
                 return True
+        except docker.errors.NotFound:  # type: ignore[attr-defined]
+            unfinished.clear()  # the sweep's container is gone, or the record of one long ended
         except Exception:
             logger.debug("could not kill timed-out exec", exc_info=True)
         try:

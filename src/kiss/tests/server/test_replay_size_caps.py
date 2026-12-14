@@ -231,13 +231,11 @@ class OversizedRowTest(unittest.TestCase):
     def test_metadata_only_load_reads_no_events(self) -> None:
         task_id, chat_id = th._add_task("meta only")
         self._insert_raw_row(task_id, json.dumps({"type": "prompt", "text": "p"}))
-        row = th._load_latest_chat_events_by_chat_id(chat_id, with_events=False)
+        row = th._load_latest_chat_events_by_chat_id(chat_id)
         assert row is not None
         self.assertEqual(row["task_id"], task_id)
         self.assertEqual(row["events"], [])
-        self.assertEqual(
-            th._load_subagent_rows_by_parent_task_id(task_id, with_events=False), [],
-        )
+        self.assertEqual(th._load_subagent_rows_by_parent_task_id(task_id), [])
 
 
 class BoundReplayEventsTest(unittest.TestCase):

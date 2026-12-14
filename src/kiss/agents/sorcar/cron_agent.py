@@ -6,9 +6,12 @@
 
 Mirrors the Hermes agent's cron design in the simplest possible form:
 
-- Jobs live in a single JSON file (``$KISS_HOME/cron/jobs.json``) — no
-  database.  Atomic writes and an ``flock`` guard make concurrent
-  ticks and tool calls safe.
+- Jobs live in one table, ``cron``, of the history database
+  (``$KISS_HOME/history.db``): one row per job, the job record as
+  JSON.  A save replaces the rows in one transaction and an ``flock``
+  guard (``cron/jobs.lock``) makes concurrent ticks and tool calls
+  safe.  The ``cron/jobs.json`` of an earlier release is imported
+  once and kept beside its old place as ``jobs.json.imported-<time>``.
 - The natural-language part is done by the LLM: the :func:`cron_job`
   tool accepts only four normalized schedule forms (interval, 5-field
   cron expression, one-shot duration, one-shot ISO timestamp) and the
@@ -43,17 +46,20 @@ Mirrors the Hermes agent's cron design in the simplest possible form:
   :mod:`kiss.agents.sorcar.cron_prompt_sea` through the same
   ``run_agent`` tool a chat task uses for any ``.py`` SEA
   (:func:`kiss.agents.sorcar.agent_dispatch.make_run_agent_tool`): the
-  job's prompt is the task, and its model, budget and ``work_dir`` are
-  the tool's arguments — a job that must work inside a specific project
+  job's prompt is the task, and its model and ``work_dir`` are the
+  tool's arguments — a job that must work inside a specific project
   names that directory, otherwise the run's scratch directory
-  (:func:`_run_prompt_job`).  A prompt that is a slash command with
-  text (``/recommendations now``) runs that SEA directly instead, as
-  the chat does.
-- An always-on channel gateway (README §19) is a scheduled COMMAND
-  job — the channel CLI's poll tick, e.g. ``kiss-telegram
-  --channel=-100123 --pairing`` — never a prompt job: a tick that
-  finds no messages costs no tokens.  :func:`gateway_command` builds
-  that command deterministically from the channel and chat names.
+  (:func:`_run_prompt_job`).  A job that names no model runs on the
+  default model of Settings, every run gets the default budget of
+  Settings, and a run has no time limit.  A prompt that is a slash
+  command with text (``/recommendations now``) runs that SEA directly
+  instead, as the chat does.
+- An always-on channel gateway (README §19) is best scheduled as a
+  COMMAND job — the channel CLI's poll tick, e.g. ``kiss-telegram
+  --channel=-100123 --pairing`` — rather than as a prompt job: a tick
+  that finds no messages costs no tokens.  :func:`gateway_command`
+  builds that command deterministically from the channel and chat
+  names.
 - Delivery targets are looked up dynamically: any module named
   ``kiss.agents.third_party_agents.<channel>.<channel>_sea`` with a
   ``_make_backend()`` factory can receive results (``telegram:123``,
@@ -77,6 +83,7 @@ import asyncio
 import contextlib
 import functools
 import importlib
+import io
 import json
 import logging
 import math
@@ -86,6 +93,7 @@ import selectors
 import shlex
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import sysconfig
@@ -93,16 +101,18 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import Counter
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from importlib.metadata import entry_points
 from pathlib import Path
-from typing import Any
-from zoneinfo import ZoneInfo
+from typing import IO, Any
 
 import yaml
 
 from kiss.agents.seas.base.base_sea import ChannelSea
-from kiss.agents.sorcar.history_columns import CRON_TASK_MARKER
+from kiss.agents.sorcar import persistence
+from kiss.agents.sorcar.history_columns import CRON_TASK_MARKER, has_table
 from kiss.agents.sorcar.useful_tools import _popen_kwargs
 from kiss.core import guest
 from kiss.core.config import machine_home
@@ -110,6 +120,7 @@ from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.locked import locked_call
 from kiss.core.processes import (
     SIGKILL,
+    child_environ,
     exited_unreaped,
     kill_env_marked,
     kill_process_group,
@@ -117,12 +128,16 @@ from kiss.core.processes import (
     start_process_group,
 )
 from kiss.core.tool_interrupt import call_without_injection, inject_async_exception
-from kiss.core.utils import atomic_write_text, read_bytes_waiting_for_writer
+from kiss.core.utils import (
+    atomic_write_text,
+    read_bytes_waiting_for_writer,
+    replace_waiting_for_readers,
+)
 
 logger = logging.getLogger(__name__)
 
 COMMAND_TIMEOUT_SECONDS = 600.0
-PROMPT_TIMEOUT_SECONDS = 3600.0
+"""Seconds a command job may run unless it names its own ``timeout``; a prompt job has no limit."""
 
 _running_lock = threading.RLock()
 _running: dict[str, threading.Thread] = {}
@@ -179,25 +194,22 @@ _INTERVAL_RE = re.compile(r"^every\s+(\d+)\s*(s|m|h|d)$")
 
 _CRON_BOUNDS = ((0, 59), (0, 23), (1, 31), (1, 12), (0, 7))
 
-SCHEDULE_TZ = ZoneInfo("America/Los_Angeles")
-"""Time zone of every schedule time: Pacific time (PDT, or PST in winter).
-
-Cron expressions and offset-less ISO timestamps are evaluated in it, and
-job listings and run logs show their times in it, whatever the time
-zone of the machine running the scheduler.
-"""
-
 
 def format_schedule_time(timestamp: float) -> str:
     """Return *timestamp* (epoch seconds) as schedule time, e.g. ``2026-09-27 05:00:00 PDT``.
+
+    Schedule time is the local time of the machine running the
+    scheduler: cron expressions and ISO timestamps without an offset are
+    evaluated in it (:func:`compute_next_run`), and job listings and run
+    logs show their times in it.
 
     Args:
         timestamp: The time in epoch seconds.
 
     Returns:
-        The date and time in :data:`SCHEDULE_TZ` with the zone abbreviation.
+        The local date and time with the zone abbreviation.
     """
-    return datetime.fromtimestamp(timestamp, SCHEDULE_TZ).strftime("%Y-%m-%d %H:%M:%S %Z")
+    return datetime.fromtimestamp(timestamp).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
 
 
 def _cron_dir() -> Path:
@@ -205,9 +217,13 @@ def _cron_dir() -> Path:
     return machine_home() / "cron"
 
 
-def _jobs_path() -> Path:
-    """Return the path of the JSON job store."""
-    return _cron_dir() / "jobs.json"
+def _legacy_jobs_path(home: Path | None = None) -> Path:
+    """Return the JSON file in which releases before the ``cron`` table kept the jobs.
+
+    Args:
+        home: The KISS home the file belongs to; this home when ``None``.
+    """
+    return (machine_home() if home is None else home) / "cron" / "jobs.json"
 
 
 def _output_dir() -> Path:
@@ -256,26 +272,37 @@ def _is_silent(summary: str) -> bool:
     return re.sub(r"<[^<>]+>", "", summary).strip() in _SILENCE_TOKENS
 
 
-def _jobs_lock(blocking: bool) -> Any:
-    """Return a context manager holding the inter-process lock of the job store.
+@contextlib.contextmanager
+def _jobs_lock(blocking: bool) -> Iterator[bool]:
+    """Hold the inter-process lock of the job store for the block.
 
     The same lock serializes the scheduler's tick (non-blocking: an
     overlapping tick skips) and the tool's read-modify-write
     (blocking: the tool waits for a running tick to finish), so a job
     edit can never be overwritten by a stale in-memory save.  The lock
     is :func:`kiss.core.file_lock.exclusive_file_lock`, which owns
-    the cross-platform (fcntl/msvcrt/no-op) mechanics.
+    the cross-platform (fcntl/msvcrt/no-op) mechanics, on
+    ``cron/jobs.lock``.  The jobs are rows of the history database, but
+    its write lock cannot stand in for this one: it is every writer's
+    of the database, so a tick could not tell a tick that is selecting
+    from a task that is saving an event.
+
+    Every change of the store is made under this lock, so the job file
+    an earlier release left is imported as soon as it is held
+    (:func:`_import_legacy_jobs`): no change is made ahead of the import.
 
     Args:
         blocking: Whether to wait for the lock (tool path) or give up
             immediately when it is held (tick path).
 
-    Returns:
-        A context manager yielding ``True`` while the lock is held, or
-        ``False`` when *blocking* is ``False`` and another process
-        holds it.
+    Yields:
+        ``True`` while the lock is held, or ``False`` when *blocking*
+        is ``False`` and another process holds it.
     """
-    return exclusive_file_lock(_jobs_path().with_suffix(".lock"), blocking=blocking)
+    with exclusive_file_lock(_cron_dir() / "jobs.lock", blocking=blocking) as held:
+        if held:
+            _import_legacy_jobs()
+        yield held
 
 
 def _job_run_lock(job_id: str) -> Any:
@@ -302,8 +329,206 @@ def _job_run_lock(job_id: str) -> Any:
     return exclusive_file_lock(_locks_dir() / f"{job_id}.lock", blocking=False)
 
 
-def load_jobs(strict: bool = False, path: Path | None = None) -> list[dict[str, Any]]:
-    """Load all cron jobs from the JSON store.
+_SELECT_JOBS = "SELECT job FROM cron ORDER BY rowid"
+
+
+def _jobs_of(entries: list[Any]) -> list[dict[str, Any]]:
+    """Return the entries of a stored job list that are jobs: objects with an ``id``."""
+    return [job for job in entries if isinstance(job, dict) and job.get("id")]
+
+
+def _tell_apart(jobs: list[dict[str, Any]]) -> None:
+    """Give every job of *jobs*, the jobs of a whole store, an id of its own, in place.
+
+    Every step that names a job (its run lock, a run's outcome, pause,
+    remove) takes an id for one job.  A later job under an id already
+    listed (a job file edited by hand) is therefore listed as
+    ``<id>-2``, ``<id>-3``, …, whichever no job of the store has: the
+    same id on every read of the store, and the one the first save
+    stores it under.  Until that save it is stored under the id it was
+    filed with, and by that id the import counts the jobs the table has
+    (:func:`_unimported`): told apart within the job file alone, the
+    file's second job under an id took a name a job of the table may
+    have, and counted as imported.  (A file of such jobs put back by
+    hand after that save adds them again: the table then has one row
+    under the file's id.)
+    """
+    taken = {job["id"] for job in jobs if isinstance(job["id"], str)}
+    listed: set[str] = set()
+    for job in jobs:
+        job_id = job["id"]
+        if not isinstance(job_id, str):
+            continue  # no id a step can name: the tick disables the job
+        if job_id in listed:
+            number = 2
+            while f"{job_id}-{number}" in taken:
+                number += 1
+            job_id = job["id"] = f"{job_id}-{number}"
+            taken.add(job_id)
+        listed.add(job_id)
+
+
+def _new_job_id(jobs: list[dict[str, Any]]) -> str:
+    """Return an id for a new job that no job of *jobs* has (the caller holds the store lock)."""
+    taken = {str(job["id"]) for job in jobs}
+    while (job_id := uuid.uuid4().hex[:8]) in taken:
+        pass
+    return job_id
+
+
+def _legacy_jobs(path: Path) -> list[dict[str, Any]] | None:
+    """Return the jobs in the job file an earlier release left at *path*.
+
+    Args:
+        path: The file (:func:`_legacy_jobs_path`).
+
+    Returns:
+        The entries of the file that are jobs (:func:`_jobs_of`), or
+        ``None`` when there is no such file.
+
+    Raises:
+        OSError: The file is there but cannot be read.
+        ValueError: The file is not a JSON list.
+    """
+    try:
+        data = json.loads(read_bytes_waiting_for_writer(path).decode("utf-8"))
+    except FileNotFoundError:
+        return None
+    except ValueError:
+        data = None
+    if not isinstance(data, list):
+        raise ValueError(
+            f"{path}, the job file an earlier release left, is not a JSON list"
+            " (repair it or move it away)"
+        )
+    return _jobs_of(data)
+
+
+def _table_jobs(home: Path | None) -> list[dict[str, Any]]:
+    """Return the jobs in the ``cron`` table of a home's history database, in list order.
+
+    Args:
+        home: ``None`` for this home, read through the process's own
+            connection.  Another home's database
+            (:func:`adopt_previous_home_jobs`) is read through a
+            read-only connection of its own; one that is not there, or
+            is from before the table, holds no jobs.
+
+    Raises:
+        sqlite3.Error: The database cannot be read.
+        ValueError: A row does not hold JSON.
+    """
+    if home is None:
+        db = persistence._get_db()
+        with persistence._rw_lock.read_lock():
+            rows = db.execute(_SELECT_JOBS).fetchall()
+    else:
+        database = home / "history.db"
+        if not database.is_file():
+            return []
+        uri = f"{database.absolute().as_uri()}?mode=ro"
+        timeout = persistence._BUSY_TIMEOUT_MS / 1000
+        with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=timeout)) as db:
+            rows = db.execute(_SELECT_JOBS).fetchall() if has_table(db, "cron") else []
+    return _jobs_of([json.loads(row[0]) for row in rows])
+
+
+def _id_key(job: dict[str, Any]) -> str:
+    """Return the id of *job* as the JSON it is stored as: ``7`` is not the id ``"7"``."""
+    return json.dumps(job["id"], sort_keys=True)
+
+
+def _unimported(
+    legacy: list[dict[str, Any]], stored: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Return the jobs of a job file an earlier release left that the ``cron`` table lacks.
+
+    A row of the table stands for the file's first job of its id that
+    no other row stands for.  So the jobs of an import that committed
+    and then could not move the file are counted once, the table's
+    record of a job wins over the file's, and a second job under one
+    id (a hand edit) that the table has no row for is not lost.  An id
+    is compared as it is stored in the job (:func:`_id_key`): the
+    malformed job ``7`` of the table, a number, does not stand for the
+    file's job ``"7"``, which the table's index column cannot tell from
+    it.
+
+    Args:
+        legacy: The file's jobs, in file order.
+        stored: The table's jobs.
+
+    Returns:
+        The jobs of *legacy* to append to the table's, in file order.
+    """
+    rows = Counter(_id_key(job) for job in stored)
+    lacking = []
+    for job in legacy:
+        key = _id_key(job)
+        if rows[key]:
+            rows[key] -= 1
+        else:
+            lacking.append(job)
+    return lacking
+
+
+def _import_legacy_jobs() -> None:
+    """Move the jobs of the job file an earlier release left into the ``cron`` table.
+
+    The caller holds the store lock.  The file's jobs that the table
+    lacks (:func:`_unimported`) are appended to it in one transaction,
+    and only once it has committed is the file moved aside, to
+    ``jobs.json.imported-<UTC time>`` beside it: kept, and never read
+    again.  So the import happens once however many processes start
+    together, and a crash between the two steps costs nothing: the next
+    call finds the jobs in the table and only moves the file.  A file
+    that cannot be read or is not a JSON list is left exactly as it is,
+    with none of it imported: :func:`load_jobs` reports the store as
+    damaged until the user repairs the file or moves it away.  So is
+    the file beside a table with a row that is no JSON, which nothing
+    of the file can be counted against.
+
+    Raises:
+        sqlite3.Error: The jobs could not be written to the table (the
+            file stays for the next call).
+        OSError: The file could not be moved aside once imported; the
+            next call tries again.
+    """
+    path = _legacy_jobs_path()
+    try:
+        jobs = _legacy_jobs(path)
+    except (OSError, ValueError):
+        return
+    if jobs is None:
+        return
+    db = persistence._get_db()
+    # Jobs carry prompts and commands: the database is made private
+    # before it holds them, as the file was (mode 0600).
+    persistence._make_db_private()
+    with persistence._rw_lock.write_lock(), persistence._immediate_txn(db):
+        try:
+            stored = _jobs_of([json.loads(row[0]) for row in db.execute(_SELECT_JOBS).fetchall()])
+        except ValueError:
+            return  # a damaged table, which load_jobs reports: the file stays
+        db.executemany(
+            "INSERT INTO cron (id, job) VALUES (?, ?)",
+            [(str(job["id"]), json.dumps(job)) for job in _unimported(jobs, stored)],
+        )
+    kept = path.with_name(f"{path.name}.imported-{datetime.now(UTC):%Y%m%dT%H%M%S.%fZ}")
+    replace_waiting_for_readers(path, kept)
+    logger.info(
+        "kiss-cron: imported the %d job(s) of %s into history.db; the file is kept as %s",
+        len(jobs), path, kept,
+    )
+
+
+def load_jobs(strict: bool = False, home: Path | None = None) -> list[dict[str, Any]]:
+    """Load all cron jobs from the ``cron`` table of the history database.
+
+    The jobs of a job file an earlier release left that is not imported
+    yet (:func:`_import_legacy_jobs`: a reader ahead of the first change
+    of the store, or another home's store) follow the table's, so no
+    reader misses them.  A file that is there but cannot be read makes
+    the store damaged as a whole, as it did when the file was the store.
 
     A gateway command job stored with a channel delivery target (by a
     version without :func:`_gateway_delivery`) is returned with
@@ -311,37 +536,42 @@ def load_jobs(strict: bool = False, path: Path | None = None) -> list[dict[str, 
     all see the normalised job; the next save persists it.
 
     Args:
-        strict: Raise instead of returning ``[]`` for a store that exists
-            but is damaged.  Every read-modify-write caller passes it:
-            saving what a damaged store reads as would replace the user's
-            schedules with the one job being saved.
-        path: The store to read; this home's (:func:`_jobs_path`) when
+        strict: Raise instead of returning ``[]`` for a damaged store.
+            Every read-modify-write caller passes it: saving what a
+            damaged store reads as would replace the user's schedules
+            with the one job being saved.
+        home: The KISS home whose store is read; this home's when
             ``None``.  :func:`adopt_previous_home_jobs` reads another
             home's store with it.
 
     Returns:
-        The list of job dicts; an empty list when the store does not
-        exist, or (``strict`` off) is unreadable or not a JSON list.
+        The list of job dicts in store order; an empty list when the
+        store holds no job, or (``strict`` off) is damaged.
 
     Raises:
-        ValueError: ``strict`` and the store exists but is unreadable or
-            not a JSON list (the message says which).
+        ValueError: ``strict`` and the database or the job file of an
+            earlier release cannot be read, or that file is not a JSON
+            list (the message says which).
     """
+    path = _legacy_jobs_path(home)
     try:
-        data = json.loads(read_bytes_waiting_for_writer(path or _jobs_path()).decode("utf-8"))
-    except FileNotFoundError:
-        return []
-    except OSError as exc:
+        # The file before the table: an import commits its rows before it
+        # moves the file away, so a reader in between finds every job in
+        # one of the two.
+        legacy = _legacy_jobs(path)
+        jobs = _table_jobs(home)
+        if legacy is not None and not path.exists():
+            # Imported since it was read: the table is the whole store now,
+            # and a job of the file may have been removed from it already.
+            legacy = None
+            jobs = _table_jobs(home)
+    except (OSError, sqlite3.Error, ValueError) as exc:
         if strict:
             raise ValueError(f"the cron job store cannot be read: {exc}") from exc
         return []
-    except ValueError:
-        data = None
-    if not isinstance(data, list):
-        if strict:
-            raise ValueError("the cron job store is not a JSON list")
-        return []
-    jobs = [job for job in data if isinstance(job, dict) and job.get("id")]
+    # What the import would append.
+    jobs += _unimported(legacy or [], jobs)
+    _tell_apart(jobs)
     for job in jobs:
         job["deliver"] = _gateway_delivery(
             str(job.get("command", "")), str(job.get("deliver", "local"))
@@ -350,17 +580,31 @@ def load_jobs(strict: bool = False, path: Path | None = None) -> list[dict[str, 
 
 
 def save_jobs(jobs: list[dict[str, Any]]) -> None:
-    """Atomically persist the full job list to the JSON store.
+    """Replace the jobs in the ``cron`` table with *jobs*, in one transaction.
 
-    Staged in a sibling temp file and renamed over the store, so readers
-    never observe a partially written file.
+    Readers see the table as it was or as it is now, never in between,
+    and its rows keep the order of the list.
+
+    Every change of a store in use is made under the store lock
+    (:func:`_jobs_lock`), which imports the job file of an earlier
+    release first.  Called outside it, this replaces the table only: a
+    job file not imported yet keeps its jobs.
 
     Args:
-        jobs: The complete list of job dicts to write.
+        jobs: The complete list of job dicts to store.
+
+    Raises:
+        sqlite3.Error: The jobs could not be written; the table is as
+            it was.
     """
+    rows = [(str(job["id"]), json.dumps(job)) for job in jobs]
+    db = persistence._get_db()
     # Jobs carry prompts and commands: private on every save, as the
-    # ``mkstemp``-staged file it replaced always was.
-    atomic_write_text(_jobs_path(), json.dumps(jobs, indent=2), mode=0o600)
+    # job file of earlier releases was (mode 0600).
+    persistence._make_db_private()
+    with persistence._rw_lock.write_lock(), persistence._immediate_txn(db):
+        db.execute("DELETE FROM cron")
+        db.executemany("INSERT INTO cron (id, job) VALUES (?, ?)", rows)
 
 
 def _parse_cron_field(field: str, low: int, high: int) -> set[int] | None:
@@ -448,7 +692,7 @@ def _cron_date_matches(
         fields: Fields from :func:`_parse_cron_expr`.
         dom_star: Whether the day-of-month field was written as ``*``.
         dow_star: Whether the day-of-week field was written as ``*``.
-        dt: The schedule-time datetime whose date to test.
+        dt: The local datetime whose date to test.
 
     Returns:
         ``True`` when the month and day rules all match.
@@ -484,9 +728,9 @@ def compute_next_run(schedule: str, now: float) -> float | None:
 
     - Interval: ``"every 30m"``, ``"every 2h"`` (units ``s m h d``).
     - Cron: standard 5-field expression, e.g. ``"0 9 * * 1-5"``,
-      evaluated in Pacific time (:data:`SCHEDULE_TZ`).
+      evaluated in the local time of this machine.
     - One-shot duration: ``"30m"``, ``"1d"`` (relative to *now*).
-    - One-shot ISO 8601 timestamp: ``"2026-01-15T14:00:00"`` (Pacific
+    - One-shot ISO 8601 timestamp: ``"2026-01-15T14:00:00"`` (local
       time unless an offset is given).
 
     Args:
@@ -504,9 +748,10 @@ def compute_next_run(schedule: str, now: float) -> float | None:
             (an interval or duration whose count no float holds included).
 
     Note:
-        Cron times use Pacific wall-clock time: around a DST transition a run
-        can shift by up to an hour (a time skipped by spring-forward
-        fires an hour late; the repeated fall-back hour fires once).
+        Cron times use local wall-clock time: around a DST transition a run
+        can shift by up to an hour.  Of a job's times in the hour that
+        spring-forward skips, the first fires an hour late and the later
+        ones are skipped that day; the repeated fall-back hour fires once.
     """
     text = schedule.strip()
     unsupported = (
@@ -527,7 +772,8 @@ def compute_next_run(schedule: str, now: float) -> float | None:
     if parsed is not None:
         fields, dom_star, dow_star = parsed
         minute_set, hour_set = fields[0], fields[1]
-        dt = datetime.fromtimestamp(now, SCHEDULE_TZ).replace(second=0, microsecond=0)
+        # A datetime without a time zone is local time, DST rules included.
+        dt = datetime.fromtimestamp(now).replace(second=0, microsecond=0)
         dt += timedelta(minutes=1)
         for _ in range(CRON_SCAN_DAYS):
             if _cron_date_matches(fields, dom_star, dow_star, dt):
@@ -539,15 +785,12 @@ def compute_next_run(schedule: str, now: float) -> float | None:
                         return dt.timestamp()
                     dt += timedelta(minutes=1)
             else:
-                dt = datetime(dt.year, dt.month, dt.day, tzinfo=SCHEDULE_TZ) + timedelta(days=1)
+                dt = datetime(dt.year, dt.month, dt.day) + timedelta(days=1)
         return None
     try:
-        when = datetime.fromisoformat(text)
-    except ValueError:
+        ts = datetime.fromisoformat(text).timestamp()
+    except (ValueError, OverflowError, OSError):  # no timestamp, or one no local time holds
         raise ValueError(unsupported) from None
-    if when.tzinfo is None:
-        when = when.replace(tzinfo=SCHEDULE_TZ)
-    ts = when.timestamp()
     return ts if ts > now else None
 
 
@@ -582,7 +825,9 @@ def _deliver_to_channel(channel: str, chat: str, text: str) -> str:
     backend: Any = None
     try:
         backend = factory()
-        connect = getattr(backend, "connect", None)
+        # A backend whose connect() also starts receiving (LINE's webhook
+        # listener) has a way to get ready for sending alone.
+        connect = getattr(backend, "_prepare_delivery", None) or getattr(backend, "connect", None)
         if callable(connect) and connect() is False:
             return f"error: {target}: backend connect failed"
         channel_id = backend.find_channel(chat) or chat
@@ -627,26 +872,6 @@ def _deliver(job: dict[str, Any], text: str) -> list[str]:
         channel, _, chat = target.partition(":")
         notes.append(_deliver_to_channel(channel.strip(), chat.strip(), text))
     return notes
-
-
-FAILURE_BACKOFF_BASE_SECONDS = 3600.0
-FAILURE_BACKOFF_MAX_SECONDS = 86400.0
-
-
-def failure_backoff_seconds(streak: int) -> float:
-    """Return how long a job backs off after *streak* identical failures in a row.
-
-    The first repeat waits an hour, every further one doubles it, up to
-    a day: 1h, 2h, 4h ... 24h.  A streak of 0 (no repeat) backs off
-    nothing.
-
-    Args:
-        streak: The number of consecutive repeats of one failure.
-    """
-    if streak <= 0:
-        return 0.0
-    doublings = min(streak - 1, 64)  # capped: 2 ** 1024 does not convert to a float
-    return min(FAILURE_BACKOFF_BASE_SECONDS * 2.0**doublings, FAILURE_BACKOFF_MAX_SECONDS)
 
 
 def _same_failure(job: dict[str, Any], text: str | None) -> bool:
@@ -720,7 +945,7 @@ def connector_problem(prompt: str, in_chat: bool = False) -> str | None:
     Returns:
         ``None`` when every named connector is active (or none is
         named), else the message — the same text on every repeat, so
-        the identical-failure back-off applies.
+        it is delivered once (see :func:`_execute_job`).
     """
     lowered = prompt.lower()
     if in_chat or CONNECTOR_AUTH_WORDS.search(lowered):
@@ -737,8 +962,8 @@ def connector_problem(prompt: str, in_chat: bool = False) -> str | None:
         state = "not connected" if not status else f"in state {status}"
         return (
             f"{label} is {state}: this scheduled job cannot run until it is reconnected. "
-            f"Open the Connectors panel (or /{sea} authenticate) to reconnect; the job retries "
-            "with growing back-off until the connection is active."
+            f"Open the Connectors panel (or /{sea} authenticate) to reconnect; the job tries "
+            "again at each scheduled time and reports this once."
         )
     return None
 
@@ -824,8 +1049,7 @@ PROMPT_PREAMBLE = (
     # The first sentence is CRON_TASK_MARKER: the history migration
     # (history_columns.backfill_is_cron) recognises a prompt job's row by
     # it, so reword the rest of the preamble freely but keep that one.
-    CRON_TASK_MARKER + " " + UNATTENDED_MARKER + " "
-    "Do not create, modify, or remove scheduled jobs during this run. Your "
+    CRON_TASK_MARKER + " " + UNATTENDED_MARKER + " Your "
     "final summary is delivered verbatim to the job's delivery targets; "
     "reply with exactly [SILENT] if there is nothing worth reporting — "
     "never a bare acknowledgement such as 'OK' or 'tick-OK' — and never "
@@ -979,36 +1203,26 @@ def _run_outcome(summary: str, success: bool) -> tuple[str, str | None]:
     return "error", ("Task failed" if silent else summary)
 
 
-def _job_timeout(job: dict[str, Any]) -> float:
-    """Return the per-run timeout of *job* in seconds.
+def _command_timeout(job: dict[str, Any]) -> float:
+    """Return the seconds a run of the command job *job* may take.
 
     Args:
         job: The job dict (uses the optional ``timeout`` field; ``0`` or
-            missing means the default of the job's kind,
-            :data:`COMMAND_TIMEOUT_SECONDS` or
-            :data:`PROMPT_TIMEOUT_SECONDS`).
+            missing means :data:`COMMAND_TIMEOUT_SECONDS`).
 
-    Returns:
-        The timeout in seconds.
+    Raises:
+        ValueError: The stored ``timeout`` is one no create accepts
+            (:func:`_parse_timeout`): it would bound nothing.
     """
-    default = (
-        COMMAND_TIMEOUT_SECONDS if str(job.get("command", "")).strip() else PROMPT_TIMEOUT_SECONDS
-    )
-    return float(job.get("timeout") or 0.0) or default
-
-
-def _job_budget(job: dict[str, Any]) -> float | None:
-    """Return the per-run USD budget of *job* (``max_budget``); ``None`` is the daemon default."""
-    raw_budget = job.get("max_budget")
-    return float(raw_budget) if raw_budget else None
+    return _parse_timeout(str(job.get("timeout") or "")) or COMMAND_TIMEOUT_SECONDS
 
 
 class UnresolvedRunError(TimeoutError):
     """A prompt job's run ended while its daemon task may still be running.
 
-    Raised by :func:`_run_prompt_job` for a timeout whose stop the
-    daemon never confirmed or a daemon connection lost while the task
-    ran; the message is the complete error to record.
+    Raised by :func:`_run_prompt_job` for an interrupted run whose stop
+    the daemon never confirmed or a daemon connection lost while the
+    task ran; the message is the complete error to record.
 
     Attributes:
         task_id: The daemon's ``task_history`` row id of the task, which
@@ -1022,9 +1236,7 @@ class UnresolvedRunError(TimeoutError):
         self.task_id = task_id
 
 
-def _run_in_chat_job(
-    job: dict[str, Any], prompt: str, run_dir: Path, timeout: float,
-) -> tuple[str, str | None]:
+def _run_in_chat_job(job: dict[str, Any], prompt: str, run_dir: Path) -> tuple[str, str | None]:
     """Run an ``in_chat`` prompt job as a message typed in a new chat.
 
     The prompt goes to the daemon verbatim (no unattended preamble, no
@@ -1033,14 +1245,14 @@ def _run_in_chat_job(
     :func:`kiss.agents.sorcar.daemon_client.run` creates one, which the
     ``tabs_state`` broadcast opens on every surface) is the new chat:
     it shows the run and the user answers in it.  The job's
-    ``model_name``, ``max_budget`` and *run_dir* are the run's;
-    *timeout* stops it.
+    ``model_name`` (empty: the default model of Settings) and *run_dir*
+    are the run's; its budget is the default of Settings and it runs
+    until it ends.
 
     Args:
-        job: The job dict (uses ``model_name``, ``max_budget``).
+        job: The job dict (uses ``model_name``).
         prompt: The job's prompt.
         run_dir: The task's working directory (see :func:`_job_work_dir`).
-        timeout: The run's bound in seconds.
 
     Returns:
         ``(status, summary)`` as :func:`_run_prompt_job`; the run's
@@ -1048,9 +1260,9 @@ def _run_in_chat_job(
         output file by the caller.
 
     Raises:
-        UnresolvedRunError: When the run timed out or was interrupted
-            and the daemon never confirmed the stop, or lost its
-            connection (see :func:`_run_prompt_job`).
+        UnresolvedRunError: When the run was interrupted and the daemon
+            never confirmed the stop, or lost its connection (see
+            :func:`_run_prompt_job`).
     """
     from kiss.agents.sorcar import daemon_client
 
@@ -1066,24 +1278,12 @@ def _run_in_chat_job(
             prompt,
             work_dir=str(run_dir),
             model=str(job.get("model_name") or ""),
-            max_budget=_job_budget(job),
-            timeout=timeout,
-            stop_on_timeout=True,
+            timeout=None,
             endpoint_file=daemon_endpoint_file(),
             # The prompt runs verbatim (no preamble), so the row is
             # marked as a cron run explicitly.
             cron_job=True,
         )
-    except daemon_client.StopUnconfirmedTimeoutError as exc:
-        raise UnresolvedRunError(
-            f"in-chat job timed out after {timeout:g}s; the stop was not confirmed, "
-            f"so the task MAY STILL BE RUNNING (and spending) on the daemon: {exc}",
-            exc.result.task_id,
-        ) from exc
-    except daemon_client.StoppedOnTimeoutError:
-        # The daemon confirmed the stop: a plain failed run, like a
-        # prompt job's confirmed stop (nothing is left running).
-        return "error", f"in-chat job timed out after {timeout:g}s and was stopped"
     except daemon_client.ConnectionLostError as exc:
         # The task may still be running in the chat's directory: the
         # TimeoutError _execute_job records for a prompt job's lost
@@ -1112,7 +1312,7 @@ def _run_in_chat_job(
 
 
 def _run_prompt_job(
-    job: dict[str, Any], scratch_dir: Path, run_dir: Path, timeout: float,
+    job: dict[str, Any], scratch_dir: Path, run_dir: Path,
 ) -> tuple[str, str | None]:
     """Run an LLM cron job in a fresh daemon session.
 
@@ -1122,20 +1322,21 @@ def _run_prompt_job(
     daemon named stays readable when the run ends with an error)
     exactly as a chat task launches any SEA: the task text is
     the Hermes-style preamble followed by the job's prompt, and the
-    job's ``model`` and ``max_budget`` (``""`` / ``None`` mean "daemon
-    default") travel as the tool's arguments; *run_dir* travels as the
+    job's ``model`` travels as the tool's argument: the model the user
+    named for the job, or ``""`` for the default model of Settings.  No
+    budget travels, so the run gets the default budget of Settings;
+    *run_dir* travels as the
     ``work_dir`` option only when the job names one — *scratch_dir* is
     already the tool's default, and an explicit value would clash with
     a SEA that locks its work directory (a channel's ``/slack …``).  A
     prompt that is a slash command with text
     (``/recommendations now``, see
     :func:`kiss.agents.sorcar.sea_commands.slash_command_task`) runs
-    that SEA instead, on the preamble plus the trailing text, without a
-    classifier (as the generic prompt SEA runs).
+    that SEA instead, on the preamble plus the trailing text.
     Mirrors Hermes: every run gets a brand-new session (no history),
-    with a preamble marking the run as unattended and forbidding
-    further scheduling; a ``[SILENT]`` (or empty) summary suppresses
-    delivery.
+    with a preamble marking the run as unattended; a ``[SILENT]`` (or
+    empty) summary suppresses delivery.  The run has no time limit: it
+    is waited for until it ends or the wait is interrupted.
 
     The run has no parent task (the tool is built without a parent
     agent), so the daemon treats it as a top-level task: no reviewer
@@ -1143,28 +1344,23 @@ def _run_prompt_job(
 
     Args:
         job: The job dict (uses ``id``, ``name``, ``prompt``,
-            ``model_name``, ``max_budget``).
+            ``model_name``).
         scratch_dir: The run's private scratch directory (created by
             :func:`_execute_job`), where the SEA lives.
         run_dir: The task's working directory: the job's ``work_dir``
             (a prompt that must run inside a specific project) or
             *scratch_dir*; see :func:`_job_work_dir`.
-        timeout: The run's bound in seconds (see :func:`_job_timeout`).
 
     Returns:
         ``(status, summary)`` where status is ``"ok"``, ``"error"`` or
         ``"silent"`` (summary ``None`` — nothing to deliver).  Failures
-        to reach the daemon, SEA errors and a confirmed
-        timeout come back as ``"error"`` with the ``run_agent`` error
-        text.  ``run_agent``'s ``timeout`` bounds the call only and hands
-        back the still-running sub-task as a job; an unattended run has
-        nobody to collect it later, so this function kills it.
+        to reach the daemon and SEA errors come back as ``"error"`` with
+        the ``run_agent`` error text.
 
     Raises:
         UnresolvedRunError: When the task may still be running: the run
-            timed out or was interrupted and the daemon never confirmed
-            the stop, or the connection to the daemon failed while the
-            task ran.  The
+            was interrupted and the daemon never confirmed the stop, or
+            the connection to the daemon failed while the task ran.  The
             caller must keep *scratch_dir*; the message is the complete
             error to record and the error names the task when the
             daemon did.
@@ -1186,7 +1382,7 @@ def _run_prompt_job(
 
     prompt = str(job.get("prompt", ""))
     if job.get("in_chat"):
-        return _run_in_chat_job(job, prompt, run_dir, timeout)
+        return _run_in_chat_job(job, prompt, run_dir)
     # A prompt that is a slash command (``/recommendations now``) runs
     # that SEA directly, as the chat does, with the preamble on its
     # text; any other prompt runs the generic cron prompt SEA.
@@ -1199,47 +1395,28 @@ def _run_prompt_job(
     options: dict[str, Any] = {}
     if run_dir != scratch_dir:
         options["work_dir"] = str(run_dir)
-    if command is not None:
-        options["auto_classify"] = False
-    budget = _job_budget(job)
     plan = plan_run_agent(
         str(scratch_dir), task, agent=str(sea_path), model=str(job.get("model_name") or ""),
-        max_budget="" if budget is None else str(budget), timeout=str(timeout),
         options=json.dumps(options),
     )
     if isinstance(plan, str):
         return "error", plan
+    # The scheduler waits for the run without a bound, so none is
+    # recorded as the run's timeout (the plan holds ``run_agent``'s).
+    plan["timeout"] = None
     # The job itself, not the ``run_agent`` tool's text: a run that ends
     # with an error (a lost connection) keeps the task id the daemon
     # named on the job, where the text never carries it.
     run = new_agent_job(plan["name"], plan, None)
     try:
         launch_agent_job(run)
-        if join_agent_job(run, run.timeout):
-            reply = run.result
-        else:
-            # The timeout bounds the wait only; an unattended run has
-            # nobody to collect the still-running sub-task, so it is stopped.
-            reply = kill_agent_job(run)
-            bound = f"the scheduled task did not finish within {timeout:g}s"
-            if not run.finished or may_still_run(run.outcome, name):
-                raise UnresolvedRunError(
-                    f"prompt job timed out after {timeout:g}s; the stop was not "
-                    f"confirmed, so the task may still be running in {run_dir} (its "
-                    f"scratch directory {scratch_dir} is kept): Error: {bound}; a stop "
-                    f"was requested but the daemon never confirmed it, so the task MAY "
-                    f"STILL BE RUNNING (and spending) on the daemon.",
-                    run.task_id,
-                )
-            if isinstance(run.outcome, str):  # stopped (a finished one falls through)
-                return "error", f"Error: {bound}; {reply.removeprefix('Error: ')}"
-    except UnresolvedRunError:
-        raise
+        join_agent_job(run, None)
+        reply = run.result
     except BaseException as exc:
-        # The wait or the kill was interrupted (a Stop, Ctrl-C under the
-        # CLI, whose exit would abandon the job's thread before it sent
-        # the stop): the sub-task is stopped and its end awaited, bounded,
-        # before the caller removes the scratch directory it runs in.
+        # The wait was interrupted (a Stop, Ctrl-C under the CLI, whose
+        # exit would abandon the job's thread before it sent the stop):
+        # the sub-task is stopped and its end awaited, bounded, before
+        # the caller removes the scratch directory it runs in.
         reply = kill_agent_job(run)
         if run.thread.is_alive() or may_still_run(run.outcome, name):
             raise UnresolvedRunError(
@@ -1534,7 +1711,13 @@ _STOP_POLL_SECONDS = 0.1
 _EXIT_POLL_SECONDS = 0.01
 
 
-def _communicate(proc: subprocess.Popen, timeout: float) -> tuple[str, str]:
+#: Bytes of a command's stdout, and of its stderr, held in memory while it
+#: runs; what is written past them waits in a temporary file
+#: (:func:`_communicate`).
+_SPOOL_BYTES = 1 << 20
+
+
+def _communicate(proc: subprocess.Popen, timeout: float) -> tuple[IO[str], IO[str]]:
     """Read *proc*'s output until its pipes close and it has exited, in short slices.
 
     As ``proc.communicate(timeout=timeout)``, with two differences.  A
@@ -1554,12 +1737,18 @@ def _communicate(proc: subprocess.Popen, timeout: float) -> tuple[str, str]:
     selector for pipes, so ``communicate`` it is there, a slice's
     ``TimeoutExpired`` retried while the budget lasts.
 
+    The output is spooled (:data:`_SPOOL_BYTES`), not collected in
+    memory: the stderr of a command that succeeds is never read, and a
+    build's log of any length costs the scheduler's process no more
+    than the spool.
+
     Args:
         proc: The running command, its pipes in text mode.
         timeout: Seconds the command may run.
 
     Returns:
-        The command's ``(stdout, stderr)``.
+        The command's ``(stdout, stderr)`` as text files to read from
+        their start, the caller's to close.
 
     Raises:
         subprocess.TimeoutExpired: The command outlived *timeout*.
@@ -1569,12 +1758,16 @@ def _communicate(proc: subprocess.Popen, timeout: float) -> tuple[str, str]:
         while True:
             remaining = deadline - time.monotonic()
             try:
-                return proc.communicate(timeout=min(_STOP_POLL_SECONDS, max(remaining, 0.0)))
+                out, err = proc.communicate(timeout=min(_STOP_POLL_SECONDS, max(remaining, 0.0)))
+                return io.StringIO(out), io.StringIO(err)
             except subprocess.TimeoutExpired:
                 if remaining <= _STOP_POLL_SECONDS:
                     raise
-    output: dict[Any, list[bytes]] = {proc.stdout: [], proc.stderr: []}
-    with selectors.DefaultSelector() as reading:
+    with contextlib.ExitStack() as spools, selectors.DefaultSelector() as reading:
+        output: dict[Any, Any] = {
+            pipe: spools.enter_context(tempfile.SpooledTemporaryFile(max_size=_SPOOL_BYTES))
+            for pipe in (proc.stdout, proc.stderr)
+        }
         for pipe in output:
             reading.register(pipe, selectors.EVENT_READ)
         while reading.get_map() or not exited_unreaped(proc):
@@ -1585,14 +1778,16 @@ def _communicate(proc: subprocess.Popen, timeout: float) -> tuple[str, str]:
             poll = _STOP_POLL_SECONDS if reading.get_map() else _EXIT_POLL_SECONDS
             for key, _ in reading.select(min(remaining, poll)):
                 chunk = os.read(key.fd, 32768)
-                output[key.fileobj].append(chunk)
+                output[key.fileobj].write(chunk)
                 if not chunk:
                     reading.unregister(key.fileobj)
+        spools.pop_all()  # the caller's from here: closed above on a timeout or a Stop
     texts = []
-    for pipe, chunks in output.items():
+    for pipe, spool in output.items():
         pipe.close()
-        text = b"".join(chunks).decode(pipe.encoding, pipe.errors)
-        texts.append(text.replace("\r\n", "\n").replace("\r", "\n"))  # as text mode reads it
+        spool.seek(0)
+        # Decoded, and its newlines translated, as the pipe's text mode reads it.
+        texts.append(io.TextIOWrapper(spool, encoding=pipe.encoding, errors=pipe.errors))
     return texts[0], texts[1]
 
 
@@ -1636,7 +1831,7 @@ def _run_command_job(
         run_dir: The command's working directory (see
             :func:`_job_work_dir`).
         timeout: Maximum runtime in seconds before the command's
-            process tree is killed (see :func:`_job_timeout`).
+            process tree is killed (see :func:`_command_timeout`).
 
     Returns:
         ``(status, text)``: ``("silent", None)`` when the command
@@ -1672,7 +1867,7 @@ def _run_command_job(
                 errors="replace",
                 cwd=str(run_dir),
                 env={
-                    **os.environ,
+                    **child_environ(),
                     "PATH": _command_path(),
                     "KISS_HOME": str(machine_home()),
                     CRON_JOB_ENV: "1",
@@ -1709,10 +1904,11 @@ def _run_command_job(
         raise
     # The shell has exited: reaped here, past the handlers that signal its group by its pid.
     proc.wait()
-    output = stdout.strip()
-    if proc.returncode != 0:
-        detail = (output + "\n" + stderr.strip()).strip()
-        return "error", f"command exited {proc.returncode}: {detail}"
+    with stdout, stderr:
+        output = stdout.read().strip()
+        if proc.returncode != 0:
+            detail = (output + "\n" + stderr.read().strip()).strip()
+            return "error", f"command exited {proc.returncode}: {detail}"
     if not output:
         return "silent", None
     return "ok", output
@@ -1740,12 +1936,13 @@ def _execute_job(job: dict[str, Any]) -> None:
     :func:`_job_work_dir`) — so jobs running concurrently never share
     one; the directory is removed when the run ends, whatever the
     outcome, so stale run directories never accumulate.  The one
-    exception is a prompt job whose task may still be running (a
-    timeout whose stop the daemon never confirmed, a daemon connection
-    lost while the task ran): the task may still use the directory, so
-    it is kept and its path reported, and the task's row id is kept in
-    it and on the job as ``running_task_id`` so that the job is not
-    launched again while that task runs (:func:`_claimed_task_id`).
+    exception is a prompt job whose task may still be running (an
+    interrupted run whose stop the daemon never confirmed, a daemon
+    connection lost while the task ran): the task may still use the
+    directory, so it is kept and its path reported, and the task's row
+    id is kept in it and on the job as ``running_task_id`` so that the
+    job is not launched again while that task runs
+    (:func:`_claimed_task_id`).
 
     Never raises: failures are recorded in the job's ``last_status`` /
     ``last_summary`` fields (a damaged store is logged and left as it
@@ -1772,13 +1969,13 @@ def _execute_job(job: dict[str, Any]) -> None:
     try:
         # Inside the try: a scratch directory that cannot be created (a
         # file in the way of the runs directory, a read-only or full
-        # disk), a malformed stored timeout, or an in_chat directory
-        # that cannot be created, is recorded as the run's error like
-        # any other failure (and the scratch directory still removed).
+        # disk), a command job's malformed stored timeout, or an in_chat
+        # directory that cannot be created, is recorded as the run's
+        # error like any other failure (and the scratch directory still
+        # removed).
         _runs_dir().mkdir(parents=True, exist_ok=True)
         work_dir = Path(tempfile.mkdtemp(prefix=f"{job['id']}-", dir=_runs_dir()))
         run_dir = _job_work_dir(job, work_dir)
-        timeout = _job_timeout(job)
         problem = (
             None
             if is_command
@@ -1787,14 +1984,13 @@ def _execute_job(job: dict[str, Any]) -> None:
         if problem is not None:
             status, text = "error", problem
         elif is_command:
-            status, text = _run_command_job(job, run_dir, timeout)
+            status, text = _run_command_job(job, run_dir, _command_timeout(job))
         else:
-            status, text = _run_prompt_job(job, work_dir, run_dir, timeout)
+            status, text = _run_prompt_job(job, work_dir, run_dir)
     except UnresolvedRunError as e:
         # Raised only by _run_prompt_job when its task may still be
-        # running (a confirmed-stop timeout is reported as an ordinary
-        # error, and so is any other ``TimeoutError``, below): the
-        # scratch directory is kept, as the error says.
+        # running (any other ``TimeoutError`` is an ordinary error,
+        # below): the scratch directory is kept, as the error says.
         keep_work_dir = True
         running_task_id = e.task_id
         status, text = "error", str(e)
@@ -1814,13 +2010,11 @@ def _execute_job(job: dict[str, Any]) -> None:
     notes: list[str] = []
     repeated = status != "ok" and _same_failure(job, text)
     streak = int(job.get("failure_streak") or 0) + 1 if repeated else 0
-    backoff = failure_backoff_seconds(streak)
     if repeated:
         # The run failed the same way as the last one (an expired
         # connector, a dead host): the user has the message already,
-        # so it is not delivered again and the job backs off.
-        notes = [f"repeat of the previous failure ({streak}): not delivered again, "
-                 f"next run postponed by {timedelta(seconds=backoff)}"]
+        # so it is not delivered again.  The job keeps its schedule.
+        notes = [f"repeat of the previous failure ({streak}): not delivered again"]
         logger.warning("Cron job %s: %s", job["id"], notes[0])
     elif text is not None:
         try:
@@ -1870,10 +2064,6 @@ def _execute_job(job: dict[str, Any]) -> None:
                     # a result a target did not get: the retry must
                     # report the same news again, not only what is newer.
                     stored["covered_until"] = started
-                if backoff and stored.get("enabled") and stored.get("next_run_at"):
-                    stored["next_run_at"] = max(
-                        float(stored["next_run_at"]), time.time() + backoff
-                    )
                 if delivered and stored.get("until_delivered"):
                     # A "notify me when ..." poll has done its job.
                     stored["enabled"] = False
@@ -1902,11 +2092,12 @@ def _claimed_task_id(job: dict[str, Any]) -> str:
             task_ids.append((run_dir / f"{job['id']}{_CLAIM_SUFFIX}").read_text("utf-8"))
     if not any(task_ids):
         return ""
-    # Lazy: the history database is not opened for ``kiss-cron --list``.
-    from kiss.agents.sorcar.persistence import task_end_ms, task_start_ms
-
     for task_id in task_ids:
-        if task_id and task_start_ms(task_id) and not task_end_ms(task_id):
+        if (
+            task_id
+            and persistence.task_start_ms(task_id)
+            and not persistence.task_end_ms(task_id)
+        ):
             return task_id
     return ""
 
@@ -1955,7 +2146,9 @@ def _disable_malformed(job: dict[str, Any], error: Exception) -> None:
     job["last_summary"] = f"disabled: malformed job: {error}"
 
 
-def tick(now: float | None = None, wait: bool = True) -> int:
+def tick(
+    now: float | None = None, wait: bool = True, stop: threading.Event | None = None,
+) -> int:
     """Run one scheduler pass: launch every due job.
 
     Takes a non-blocking ``flock`` on the job store (a tick that finds
@@ -1995,6 +2188,11 @@ def tick(now: float | None = None, wait: bool = True) -> int:
         wait: Whether to block until every launched job has finished
             (the ``kiss-cron --tick`` CLI).  The scheduler loop passes
             ``False`` so a long job never delays the next tick.
+        stop: The stop event of the scheduler this is a pass of.  Once
+            it is set the pass claims and starts nothing: the stop of a
+            scheduler waits a bounded time for the pass it finds at work
+            (:func:`stop_scheduler_thread`), and a pass that a stalled
+            read holds for longer is nobody's to stop afterwards.
 
     Returns:
         The number of jobs launched (``0`` when another tick holds the
@@ -2011,12 +2209,20 @@ def tick(now: float | None = None, wait: bool = True) -> int:
         due = []
         changed = False
         for job in jobs:
-            if not job.get("enabled") or job["id"] in running or _claimed_task_id(job):
+            if not job.get("enabled"):
                 continue
-            if job.pop("running_task_id", None):
-                changed = True
             try:
+                if not isinstance(job["id"], str):
+                    # No step can name it: the run lock of ``7`` is that of ``"7"``.
+                    raise TypeError(f"id {job['id']!r} is not text")
+                if job["id"] in running or _claimed_task_id(job):
+                    continue
+                if job.pop("running_task_id", None):
+                    changed = True
                 overdue = now - float(job["next_run_at"])
+                if not math.isfinite(overdue):
+                    # NaN is neither early nor late: it would run now.
+                    raise ValueError(f"next_run_at {job['next_run_at']!r} is no time")
                 if overdue < 0 or _running_elsewhere(job["id"]):
                     continue
                 next_run = (
@@ -2025,7 +2231,6 @@ def tick(now: float | None = None, wait: bool = True) -> int:
                     else compute_next_run(str(job["schedule"]), now)
                 )
                 if overdue > MISSED_RUN_GRACE_SECONDS and not job.get("one_shot"):
-                    # timedelta(int(inf)) raises OverflowError: handled below.
                     logger.warning(
                         "kiss-cron: skipping the run of %r (%s) due %s ago, past "
                         "the %s grace window; next run at %s",
@@ -2057,7 +2262,7 @@ def tick(now: float | None = None, wait: bool = True) -> int:
         # claimed (the occurrence stays due for the next scheduler) or
         # started.
         with _running_lock:
-            if _host_stopping():
+            if _host_stopping() or (stop is not None and stop.is_set()):
                 return 0
             if changed:
                 save_jobs(jobs)
@@ -2095,7 +2300,7 @@ def run_scheduler(
     """
     while not stop_event.is_set():
         try:
-            ran = tick(wait=False)
+            ran = tick(wait=False, stop=stop_event)
             if ran:
                 logger.info("kiss-cron: launched %d job(s)", ran)
         except Exception as e:
@@ -2188,29 +2393,25 @@ def start_scheduler_thread(
 
 DEFAULT_JOBS: list[dict[str, str]] = [
     {
-        "name": "Recommendations: twenty suggested tasks from your recent work and apps",
+        "name": "Recommendations: fifty suggested tasks from your recent work and apps",
         "prompt": "/recommendations now",
         "schedule": "0 */6 * * *",
         "deliver": "none",
-        "max_budget": "2",
-        "timeout": "900",
     },
     {
         "name": "Good morning: greeting, your recommendations, and what to do today",
         "prompt": "/good_morning now",
         "schedule": "0 8 * * *",
         "deliver": "none",
-        "max_budget": "0.5",
-        "timeout": "300",
         "in_chat": "true",
     },
 ]
 """The jobs every installation gets, by :func:`seed_default_jobs`.
 
 The recommendations job runs the ``/recommendations`` SEA every six
-hours (Pacific time); its result is the sidebar's RECOMMENDATIONS
+hours (local time); its result is the sidebar's RECOMMENDATIONS
 subpanel, not a chat message, so it delivers nowhere.  The morning job
-runs ``/good_morning`` at 8:00 Pacific time in a new chat every surface
+runs ``/good_morning`` at 8:00 local time in a new chat every surface
 opens (``in_chat``): a greeting, the recommendations the last 6-hourly
 run stored, and the question what to do today, which the user answers
 in that chat.
@@ -2220,6 +2421,9 @@ in that chat.
 FORMER_DEFAULT_NAMES: dict[str, str] = {
     "Recommendations: five suggested tasks from the last 24 hours": DEFAULT_JOBS[0]["name"],
     "Recommendations: ten suggested tasks from your recent work and apps": DEFAULT_JOBS[0]["name"],
+    "Recommendations: twenty suggested tasks from your recent work and apps": (
+        DEFAULT_JOBS[0]["name"]
+    ),
 }
 """Earlier names of the default jobs, by the name they carry now.
 
@@ -2258,12 +2462,15 @@ def seed_default_jobs() -> list[str]:
     that finds another at work, a second daemon starting on this home,
     leaves the defaults to it.
     Never raises: a store that cannot be read, parsed, locked or written
-    is left as it is and the defaults wait for a later start.
+    is left as it is and the defaults wait for a later start, as they do
+    where the record cannot be written (it is written once before any
+    job is created: a default seeded without its record would come back
+    after the user removed it).
 
     Returns:
         The names of the jobs seeded on this call (empty when every
         default was seeded before, another seeder is at work, or the
-        store is not writable).
+        store or the record is not writable).
     """
     done: list[str] = []
     try:
@@ -2287,6 +2494,12 @@ def seed_default_jobs() -> list[str]:
             # job stands under a default's name is decided by ``seed`` under
             # the store lock, so a job created meanwhile is never doubled.
             load_jobs(strict=True)
+            # The record first, as it stands: the jobs are rows of the
+            # database and the record is a file, so where the file cannot
+            # be written nothing is seeded.  A default seeded without its
+            # record would be seeded again after the user removed it.
+            _cron_dir().mkdir(parents=True, exist_ok=True)
+            atomic_write_text(_seeded_defaults_path(), json.dumps(sorted(seeded), indent=2))
             for spec in pending:
                 result = _create_or_ensure(
                     "seed",
@@ -2296,10 +2509,9 @@ def seed_default_jobs() -> list[str]:
                     schedule=spec["schedule"],
                     deliver=spec.get("deliver", "none"),
                     model_name="",
-                    max_budget=spec.get("max_budget", ""),
                     until_delivered=False,
                     work_dir="",
-                    timeout=spec.get("timeout", ""),
+                    timeout="",
                     in_chat=spec.get("in_chat", "") == "true",
                 )
                 if "error" in result:
@@ -2308,7 +2520,6 @@ def seed_default_jobs() -> list[str]:
                     )
                     continue
                 done.append(spec["name"])
-            _cron_dir().mkdir(parents=True, exist_ok=True)
             atomic_write_text(
                 _seeded_defaults_path(), json.dumps(sorted(seeded | set(done)), indent=2),
             )
@@ -2335,10 +2546,12 @@ def _daemon_home_marker() -> Path | None:
 def adopt_previous_home_jobs(now: float | None = None) -> list[str]:
     """Carry the jobs of the home the previous daemon ran from into this one.
 
-    Each brand keeps its own store (``$KISS_HOME/cron/jobs.json`` of
-    the stock home and of every ``~/.<brand>`` home) and only the
-    running daemon's store ticks, so a reinstall or deploy that moves
-    the daemon to another home (a brand install, an ``rsorcar`` deploy)
+    Each brand keeps its own store (the ``cron`` table of the
+    ``history.db`` of the stock home and of every ``~/.<brand>`` home,
+    or the ``cron/jobs.json`` of a home no release with the table has
+    run from yet: :func:`load_jobs` reads both) and only the running
+    daemon's store ticks, so a reinstall or deploy that moves the
+    daemon to another home (a brand install, an ``rsorcar`` deploy)
     would silently stop every job scheduled in the old one.  Called by
     the kiss-web daemon on startup, before :func:`seed_default_jobs`:
     records this home in :func:`_daemon_home_marker` and, when the
@@ -2372,14 +2585,13 @@ def adopt_previous_home_jobs(now: float | None = None) -> list[str]:
         atomic_write_text(marker, f"{home}\n")
         if not previous or Path(previous) == home:
             return []
-        old_jobs = load_jobs(path=Path(previous) / "cron" / "jobs.json")
+        old_jobs = load_jobs(home=Path(previous))
         if not old_jobs:
             return []
         now = time.time() if now is None else now
         with _jobs_lock(blocking=True):
             jobs = load_jobs(strict=True)
             names = {_current_default_name(str(j.get("name"))) for j in jobs}
-            ids = {j["id"] for j in jobs}
             for job in old_jobs:
                 name = str(job.get("name"))
                 if _current_default_name(name) in names:
@@ -2390,11 +2602,10 @@ def adopt_previous_home_jobs(now: float | None = None) -> list[str]:
                         job["next_run_at"] = compute_next_run(str(job.get("schedule", "")), now)
                     except (ValueError, OverflowError) as e:
                         _disable_malformed(job, e)
-                if job["id"] in ids:
-                    job["id"] = uuid.uuid4().hex[:8]
+                if any(stored["id"] == job["id"] for stored in jobs):
+                    job["id"] = _new_job_id(jobs)
                 jobs.append(job)
                 names.add(_current_default_name(name))
-                ids.add(job["id"])
                 adopted.append(name)
             if adopted:
                 save_jobs(jobs)
@@ -2458,10 +2669,11 @@ def _job_view(job: dict[str, Any]) -> dict[str, Any]:
         job: The stored job dict.
 
     Returns:
-        A dict with the job's key fields and its times in Pacific time
+        A dict with the job's key fields and its times in local time
         (as stored when one cannot be rendered — a malformed job's, a
         next run past the calendar's end — so the listing shows the
-        job instead of failing).
+        job instead of failing).  The ``timeout`` is a command job's
+        only: a prompt job has no time limit.
     """
     view = {
         key: job.get(key)
@@ -2474,9 +2686,11 @@ def _job_view(job: dict[str, Any]) -> dict[str, Any]:
     }
     if job.get("in_chat"):
         view["in_chat"] = True
-    for key in ("work_dir", "timeout", "model_name"):
+    for key in ("work_dir", "model_name"):
         if job.get(key):
             view[key] = job[key]
+    if job.get("timeout") and job.get("command"):
+        view["timeout"] = job["timeout"]
     for key in ("next_run_at", "last_run_at"):
         if job.get(key):
             try:
@@ -2570,10 +2784,43 @@ def _release_run(running: dict[str, threading.Thread], job_id: str, me: threadin
 
 
 class _RunThread(threading.Thread):
-    """A run thread this process launched (:func:`_launch`), its to stop (:func:`_stop_runs`)."""
+    """A run thread this process launched (:func:`_launch`), its to stop (:func:`_stop_runs`).
+
+    A Stop is raised in the thread only while it executes its job:
+    :attr:`stoppable` is set and read under :attr:`stop_lock`, so a
+    thread that has ended, whose id may be another thread's by then, is
+    never the target.  A Stop that comes before the thread got that far
+    is left in :attr:`stop`, for the thread to raise itself.
+    """
+
+    def __init__(self, job: dict[str, Any], handoff: dict[str, contextlib.ExitStack]) -> None:
+        """Create the thread that runs *job* under the run lock in *handoff*."""
+        super().__init__(
+            target=_run_locked, args=(job, handoff, self),
+            name=f"kiss-cron-job-{job['id']}", daemon=True,
+        )
+        self.stop_lock = threading.RLock()
+        self.stoppable = False
+        self.stop: type[KeyboardInterrupt] | None = None
+
+    def begin_run(self) -> None:
+        """Under :attr:`stop_lock`: become stoppable, or raise the Stop left for this thread."""
+        if self.stop is not None:
+            raise self.stop
+        self.stoppable = True
+
+    def send_stop(self, stop: type[KeyboardInterrupt]) -> None:
+        """Under :attr:`stop_lock`: raise *stop* in the run, once, or leave it for a run to come."""
+        if self.stoppable:
+            self.stoppable = False
+            inject_async_exception(self.ident or 0, stop)
+        else:
+            self.stop = stop
 
 
-def _run_locked(job: dict[str, Any], handoff: dict[str, contextlib.ExitStack]) -> None:
+def _run_locked(
+    job: dict[str, Any], handoff: dict[str, contextlib.ExitStack], me: _RunThread,
+) -> None:
     """Execute *job* under the run lock taken out of *handoff*, given up when the run is over.
 
     The lock leaves *handoff* in one step, taken by this thread or
@@ -2584,12 +2831,19 @@ def _run_locked(job: dict[str, Any], handoff: dict[str, contextlib.ExitStack]) -
     Args:
         job: The stored job record to execute.
         handoff: Holds the job's run lock (:func:`_job_run_lock`) as ``"run_lock"``.
+        me: The thread this runs on, stoppable while the job executes.
     """
     run_lock = handoff.pop("run_lock", None)
     if run_lock is not None:
         with run_lock:
             try:
-                _execute_job(job)
+                try:
+                    locked_call(me.stop_lock, me.begin_run)
+                    _execute_job(job)
+                finally:
+                    # Waits for a stop that is raising its Stop here (this
+                    # thread is alive until then), then takes no other.
+                    locked_call(me.stop_lock, setattr, me, "stoppable", False)
             except _HostStopping:  # the thread ends here: no traceback in the host's log
                 logger.info("Cron job %s stopped: its host is exiting", job["id"])
 
@@ -2615,10 +2869,7 @@ def _launch(job: dict[str, Any]) -> threading.Thread | None:
     """
     run_lock = contextlib.ExitStack()
     handoff = {"run_lock": run_lock}
-    thread = _RunThread(
-        target=_run_locked, args=(job, handoff),
-        name=f"kiss-cron-job-{job['id']}", daemon=True,
-    )
+    thread = _RunThread(job, handoff)
     started = False
     try:
         if run_lock.enter_context(_job_run_lock(job["id"])) and _claim_run(
@@ -2749,7 +3000,7 @@ def apply_job_action(
         prompt, command = (what, "") if kind == "prompt" else ("", what)
         result = _create_or_ensure(
             "create", name.strip(), prompt, command, schedule.strip(),
-            "local", "", "", False, "", "",
+            "local", "", False, "", "",
         )
         return str(result.get("error") or "")
     with _jobs_lock(blocking=True):
@@ -2789,14 +3040,13 @@ def _find_duplicate(
     Two jobs are duplicates when they run the same ``prompt`` or
     ``command`` in the same ``work_dir`` on the same ``schedule`` with
     the same ``deliver`` targets (the same prompt scheduled for two
-    different projects is two jobs).  The name, model and budget are
-    ignored: the LLM picks
-    those freely, and the user asked for the same thing to be scheduled
-    only once.  Jobs that have finished for good (a one-shot that
-    already ran or an ``until_delivered`` poll that fired, i.e.
-    ``next_run_at`` is ``None``) are not duplicates: recreating them
-    is how a user schedules the same thing again.  Paused jobs still
-    count, so the caller can suggest resuming instead of adding a copy.
+    different projects is two jobs).  The name and model are ignored:
+    the user asked for the same thing to be scheduled only once.  Jobs
+    that have finished for good (a one-shot that already ran or an
+    ``until_delivered`` poll that fired, i.e. ``next_run_at`` is
+    ``None``) are not duplicates: recreating them is how a user
+    schedules the same thing again.  Paused jobs still count, so the
+    caller can suggest resuming instead of adding a copy.
 
     Args:
         jobs: The stored jobs (already loaded under the store lock).
@@ -2816,15 +3066,15 @@ def _find_duplicate(
     return None
 
 
-def _parse_amount(option: str, text: str) -> float:
-    """Parse the optional ``max_budget`` or ``timeout`` of a new job.
+def _parse_timeout(text: str) -> float:
+    """Parse the optional ``timeout`` of a new command job.
 
     Args:
-        option: The option's name, for the error message.
-        text: The value as passed; empty means ``0`` (the default).
+        text: The value as passed; empty means ``0`` (the default,
+            :data:`COMMAND_TIMEOUT_SECONDS`).
 
     Returns:
-        The number, ``0.0`` for an empty *text*.
+        The seconds, ``0.0`` for an empty *text*.
 
     Raises:
         ValueError: With the message for the user when *text* is not a
@@ -2833,9 +3083,9 @@ def _parse_amount(option: str, text: str) -> float:
     try:
         number = float(text) if text.strip() else 0.0
     except ValueError:
-        raise ValueError(f"{option} {text!r} is not a number") from None
+        raise ValueError(f"timeout {text!r} is not a number") from None
     if not (number >= 0 and math.isfinite(number)):
-        raise ValueError(f"{option} {text!r} must be a positive number")
+        raise ValueError(f"timeout {text!r} must be a finite number of at least 0")
     return number
 
 
@@ -2847,7 +3097,6 @@ def _create_or_ensure(
     schedule: str,
     deliver: str,
     model_name: str,
-    max_budget: str,
     until_delivered: bool,
     work_dir: str,
     timeout: str,
@@ -2874,14 +3123,6 @@ def _create_or_ensure(
         return {"error": f"{action} requires name and schedule"}
     if bool(prompt.strip()) == bool(command.strip()):
         return {"error": f"{action} requires exactly one of prompt or command"}
-    if _describes_gateway(prompt):
-        return {
-            "error": "a messaging gateway is never a prompt job: an LLM "
-            "session on every tick costs money and posts status chatter "
-            "such as 'tick-OK' into the chat.  Call gateway_command(channel, "
-            "chat) and schedule its result as a command job with "
-            "deliver='none'."
-        }
     note = ""
     if _gateway_delivery(command, deliver) != deliver:
         note = (
@@ -2894,10 +3135,11 @@ def _create_or_ensure(
     if isinstance(next_run, str):
         return {"error": next_run}
     try:
-        budget = _parse_amount("max_budget", max_budget)
-        timeout_seconds = _parse_amount("timeout", timeout)
+        timeout_seconds = _parse_timeout(timeout)
     except ValueError as e:
         return {"error": str(e)}
+    if timeout_seconds and prompt.strip():
+        return {"error": "timeout is a command job's: a prompt job has no time limit"}
     run_dir = ""
     if work_dir.strip():
         try:
@@ -2910,14 +3152,13 @@ def _create_or_ensure(
             return {"error": f"work_dir {work_dir!r} is not a directory"}
     created_at = time.time()
     job = {
-        "id": uuid.uuid4().hex[:8],
+        "id": "",  # given under the store lock, where no stored job has it
         "name": name,
         "prompt": prompt.strip(),
         "command": command.strip(),
         "schedule": schedule.strip(),
         "deliver": deliver.strip() or "local",
         "model_name": model_name.strip(),
-        "max_budget": budget,
         "work_dir": run_dir,
         "timeout": timeout_seconds,
         "enabled": True,
@@ -2969,6 +3210,7 @@ def _create_or_ensure(
                 f"and delivery targets; {hint}",
                 "existing": _job_view(duplicate),
             }
+        job["id"] = _new_job_id(jobs)
         jobs.append(job)
         save_jobs(jobs)
     result: dict[str, Any] = {"created": _job_view(job)}
@@ -2986,13 +3228,12 @@ def cron_job(
     schedule: str = "",
     deliver: str = "local",
     model_name: str = "",
-    max_budget: str = "",
     until_delivered: bool = False,
     work_dir: str = "",
     timeout: str = "",
     in_chat: bool = False,
 ) -> str:
-    """Manage scheduled automations (cron jobs) stored in a local JSON file.
+    """Manage scheduled automations (cron jobs) stored in the local history database.
 
     Translate the user's natural-language request (e.g. "every weekday
     at 9am", "in 30 minutes", "every 2 hours") into one of the four
@@ -3013,7 +3254,7 @@ def cron_job(
       an enabled one is left as it is (``exists``), a paused one is
       resumed (``resumed``); only when there is none is the job created.
       Atomic under the store lock, for a job that code re-registers on
-      every trigger (autorouter's weekly ``/rsi7d``).
+      every trigger.
     - ``list``: list all jobs with their next/last run times.
     - ``remove`` / ``pause`` / ``resume``: manage the job named by
       ``job_id``.
@@ -3031,14 +3272,14 @@ def cron_job(
     job disables itself after its first successfully delivered
     non-silent result (also when triggered by ``run_now``) instead of
     repeating the same news on every tick.  An always-on gateway for a
-    messaging channel is likewise a ``command`` job: build the command
-    with the ``gateway_command`` tool first, then schedule it here
-    (typically ``"every 2m"``) — never as a ``prompt`` job: ``create``
-    refuses a prompt that describes a gateway tick, and a gateway
-    command is always stored with ``deliver`` ``none`` so its ticks
-    never post status into the chat.  A ``prompt`` that is a slash
-    command with text (``/recommendations now``) runs that SEA directly
-    on every tick, as the chat does.
+    messaging channel is likewise best a ``command`` job: build the
+    command with the ``gateway_command`` tool first, then schedule it
+    here (typically ``"every 2m"``); as a ``prompt`` job it would start
+    an LLM session on every tick.  A gateway command is always stored
+    with ``deliver`` ``none`` so its ticks never post status into the
+    chat.  A ``prompt`` that is a slash command with text
+    (``/recommendations now``) runs that SEA directly on every tick, as
+    the chat does.
 
     Jobs due at the same time run concurrently, each in its own scratch
     directory that is removed when the run ends; a job whose previous
@@ -3047,20 +3288,21 @@ def cron_job(
     /home/me/proj every night and fix them") names that directory as
     ``work_dir``; in a git repository the run isolates its edits in a
     worktree and merges them back with its own ``create_worktree`` /
-    ``commit_and_merge`` tools, exactly like a chat task.  Long runs
-    need a larger ``timeout``: a run is
-    stopped once it exceeds it (default 3600 s for a prompt job,
-    600 s for a command).
+    ``commit_and_merge`` tools, exactly like a chat task.  A prompt job
+    runs until it finishes, on the default budget of Settings (a
+    ``/command`` prompt on the budget that command sets for itself); a
+    command is stopped once it exceeds its ``timeout`` (600 s unless
+    the job names another).
 
-    Schedule forms (all times are Pacific time, PDT/PST, never UTC or the
-    machine's time zone):
+    Schedule forms (a time is read in the local time of this machine:
+    do not convert it to UTC):
 
     - Repeating interval: ``"every 30m"``, ``"every 2h"``
       (units ``s``, ``m``, ``h``, ``d``).
     - Repeating cron: standard 5-field expression, e.g. ``"0 9 * * 1-5"``
-      for 9:00 PDT on weekdays.
+      for 9:00 on weekdays.
     - One-shot delay: ``"30m"``, ``"1d"`` (runs once, that far from now).
-    - One-shot timestamp: ISO 8601, e.g. ``"2026-01-15T14:00"`` (Pacific
+    - One-shot timestamp: ISO 8601, e.g. ``"2026-01-15T14:00"`` (local
       time unless it carries an offset).
 
     Delivery (``deliver``): comma-separated targets.  ``local`` (default)
@@ -3087,17 +3329,19 @@ def cron_job(
         schedule: Schedule string in one of the four forms above (create).
         deliver: Comma-separated delivery targets (create; default
             ``local``).
-        model_name: LLM model override for prompt jobs (create; empty
-            uses the default model).
-        max_budget: Per-run USD budget override for prompt jobs, as a
-            string like ``"2.5"`` (create; empty uses the default).
+        model_name: LLM model of a prompt job, only when the user names
+            one for it (create; empty, the usual case, runs the job on
+            the default model of Settings, or on the model a
+            ``/command`` prompt's SEA sets for itself).
         until_delivered: Disable the job after its first non-silent
             delivery (create; for "notify me when ..." polls).
         work_dir: Existing directory the run works in — the command's
             working directory or the prompt session's work directory
             (create; empty uses a private scratch directory).
-        timeout: Per-run timeout in seconds, as a string like
-            ``"21600"`` (create; empty uses the default).
+        timeout: Seconds a command job may run, as a string like
+            ``"1800"`` (create; empty or ``"0"`` is 600).  A value
+            above zero is refused for a prompt job, which has no time
+            limit.
         in_chat: Run the prompt as a message typed in a new chat
             instead of unattended (create; a greeting or a question the
             user answers in that chat, e.g. the morning
@@ -3117,7 +3361,7 @@ def cron_job(
     if action in ("create", "ensure"):
         return _dump(_create_or_ensure(
             action, name, prompt, command, schedule, deliver, model_name,
-            max_budget, until_delivered, work_dir, timeout, in_chat,
+            until_delivered, work_dir, timeout, in_chat,
         ))
 
     if action == "list":
@@ -3203,35 +3447,6 @@ def _channel_cli_name(channel: str) -> str:
         if entry.value == target:
             return entry.name
     return f"kiss-{channel}"
-
-
-_GATEWAY_PROMPT_WORDS = (
-    re.compile(r"\bgateway\b", re.IGNORECASE),
-    re.compile(r"\b(tick|ticks|heartbeat|heartbeats|pairing)\b", re.IGNORECASE),
-    re.compile(r"\b(chat|channel|messages?|dm|dms|room|group)\b", re.IGNORECASE),
-)
-"""Word groups that together identify a prompt as a messaging-gateway tick."""
-
-
-def _describes_gateway(prompt: str) -> bool:
-    """Return whether *prompt* asks an LLM run to act as a messaging gateway.
-
-    A prompt that speaks of a *gateway*, of its *tick* (heartbeat,
-    pairing) and of a *chat* (channel, messages, room, group) is the one
-    failure mode the cron agent is told to avoid: scheduled as a prompt
-    job it starts a paid session on every tick and that session posts
-    status chatter (``tick-OK``, ``gateway heartbeat``) into the chat it
-    is supposed to serve.  All three word groups are required so an
-    ordinary job about an API gateway's health or heartbeat passes.
-
-    Args:
-        prompt: The prompt of a job to create (empty for a command job).
-
-    Returns:
-        ``True`` when the job must be refused in favour of
-        :func:`gateway_command`.
-    """
-    return all(words.search(prompt) for words in _GATEWAY_PROMPT_WORDS)
 
 
 _VARIABLE = r"\$\w+(?!\w)|\$\{\w+\}"
@@ -3524,9 +3739,14 @@ CRON_DISPATCH_PREAMBLE = (
     "cron_job tool for managing scheduled automations — use it directly "
     "and immediately, without exploring any source code.  Translate the "
     "user's natural-language schedule into one of the tool's four "
-    "supported schedule forms yourself.  All schedule times are Pacific "
-    "time (PDT): write \"9am\" as hour 9 and convert times the user gives "
-    "in another zone to Pacific, never to UTC.  For polls and checks (\"is X "
+    "supported schedule forms yourself.  All schedule times are the local "
+    "time of this machine: write \"9am\" as hour 9 and convert times the "
+    "user gives in another zone to this machine's local time (do not "
+    "assume UTC).  Pass "
+    "model_name only when the user names a model for the job: a job "
+    "without one runs on the default model of Settings (a /command "
+    "prompt on the model that command sets for itself, if any).  For polls and "
+    "checks (\"is X "
     "released?\", \"is the site up?\") create a no-LLM command job (curl/"
     "grep pipeline that prints only when there is news) rather than a "
     "prompt job, and pass until_delivered=True when the user wants to be "
@@ -3535,14 +3755,17 @@ CRON_DISPATCH_PREAMBLE = (
     "channel eng every 2 minutes\") FIRST call gateway_command(channel, "
     "chat, pairing) to convert the request into the channel CLI's tick "
     "command, THEN schedule that exact string as a command job (default "
-    "schedule \"every 2m\", deliver \"none\"); never schedule a gateway "
-    "as a prompt job — it would burn tokens on every tick.  A job that "
+    "schedule \"every 2m\", deliver \"none\"); a gateway scheduled as a "
+    "prompt job burns tokens on every tick, so schedule one that way only "
+    "when the user explicitly asks for a prompt job.  A job that "
     "must work inside a specific project (\"run the tests in "
     "/home/me/proj nightly and fix them\") gets that directory as "
     "work_dir (in a git repository the run commits and merges its own "
-    "changes with its create_worktree / commit_and_merge tools), and "
-    "give long runs a larger timeout (seconds; default 3600 for a "
-    "prompt job).  create "
+    "changes with its create_worktree / commit_and_merge tools).  A "
+    "prompt job has no time limit and no budget of its own (every run "
+    "gets the default budget of Settings, a /command prompt the budget "
+    "that command sets for itself, if any); timeout is for command jobs "
+    "(seconds; default 600).  create "
     "refuses a job whose prompt/command, schedule and delivery match an "
     "existing scheduled or paused job: report that to the user instead "
     "of retrying under a different name.  Never call run_agent here: it "
@@ -3585,7 +3808,7 @@ class CronAgentSea(ChannelSea):
     def settings(self, settings: dict[str, Any]) -> dict[str, Any]:
         """Configure a cron-management session: a channel in the cron work directory.
 
-        A ``ChannelSea``: no git lifecycle (managing the JSON job store needs
+        A ``ChannelSea``: no git lifecycle (managing the job store needs
         none), nothing inherited from the calling task, the channel
         preamble in the system prompt.  Classification is off: unattended
         scheduled automations should not spend a classifier round trip.
@@ -3601,7 +3824,7 @@ def cron_work_dir() -> str:
     """Return the work directory of cron-management sessions.
 
     A ``run_agent(agent="cron", ...)`` session manages the job store
-    under ``$KISS_HOME/cron`` and never touches the calling project, so it
+    of this KISS home and never touches the calling project, so it
     runs in ``$KISS_HOME/cron/work``.  Scheduled runs do not share it:
     each gets a private directory under ``$KISS_HOME/cron/runs`` (see
     :func:`_execute_job`).
@@ -3651,7 +3874,7 @@ def _stop_runs(stop: type[KeyboardInterrupt] = KeyboardInterrupt) -> None:
             if isinstance(thread, _RunThread) and thread.is_alive()
         ]
     for thread in threads:
-        inject_async_exception(thread.ident or 0, stop)
+        locked_call(thread.stop_lock, thread.send_stop, stop)
     deadline = time.monotonic() + _STOP_RUNS_GRACE_SECONDS
     for thread in threads:
         thread.join(max(0.0, deadline - time.monotonic()))
@@ -3674,8 +3897,10 @@ def main() -> None:
     parser.add_argument("--prompt", default="", help="LLM task for --create")
     parser.add_argument("--command", default="", help="Shell command for --create")
     parser.add_argument("--deliver", default="local", help="Delivery targets")
-    parser.add_argument("-m", "--model", default="", help="Model for prompt jobs")
-    parser.add_argument("-b", "--budget", default="", help="Per-run USD budget")
+    parser.add_argument(
+        "-m", "--model", default="",
+        help="Model of a prompt job (default: the default model of Settings)",
+    )
     parser.add_argument(
         "--until-delivered", action="store_true",
         help="Disable the job after its first non-silent delivery",
@@ -3685,7 +3910,8 @@ def main() -> None:
         help="Directory the run works in (default: a private scratch directory)",
     )
     parser.add_argument(
-        "--timeout", default="", metavar="SECONDS", help="Per-run timeout",
+        "--timeout", default="", metavar="SECONDS",
+        help="Seconds a --command job may run (default 600); a prompt job has no time limit",
     )
     parser.add_argument("--remove", default="", metavar="ID", help="Remove a job")
     parser.add_argument("--pause", default="", metavar="ID", help="Pause a job")
@@ -3720,7 +3946,6 @@ def main() -> None:
                 schedule=args.schedule,
                 deliver=args.deliver,
                 model_name=args.model,
-                max_budget=args.budget,
                 until_delivered=args.until_delivered,
                 work_dir=args.work_dir,
                 timeout=args.timeout,

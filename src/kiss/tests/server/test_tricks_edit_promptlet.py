@@ -468,6 +468,10 @@ class TestEditTrickCommand(_TricksHome):
         )
         self.assertNotIn("connId", made_list)
         self.assertEqual(made_list["tricks"][1], "Second, edited.")
+        # Each list says that such results are sent: a page then takes no
+        # list, which may follow another window's edit, for its answer.
+        self.assertIs(made_list["trickResults"], True)
+        self.assertIs(resync["trickResults"], True)
         # The refusal is the result's: no ``error`` event besides.
         self.assertEqual(
             refused,

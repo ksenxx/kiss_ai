@@ -310,15 +310,17 @@ def _unfolded_twice() -> Transcript:
 
 
 def _typed() -> Transcript:
-    """Messages typed into the run: one the agent read, one the user deleted after a summary
-    had moved it below itself, one deleted at once; loaded while a fourth still waits, with
-    its Force and Delete buttons."""
+    """Messages typed into the run, three of them reworded while they waited: one the agent
+    read, one the user deleted after a summary had moved it below itself, one deleted at once;
+    loaded while a fourth still waits, with its Edit, Force and Delete buttons."""
     typed = {"type": "prompt", "steer": True, "queued": True}
+    edited = {"type": "steer_edited", "steer": True}
     so_far: list[dict[str, Any]] = [
         _SETTINGS,
         {"type": "prompt", "text": "Sort the files."},
         *_thoughts("Look first."),
         {**typed, "text": "by date", "promptIds": ["p-1"]},
+        {**edited, "text": "by date, newest first", "promptIds": ["p-1"]},
         _call("Bash", command="ls", description="look"),
         _done("Bash", "a.txt"),
         {"type": "steer_settled", "steer": True, "promptIds": ["p-1"]},
@@ -326,6 +328,7 @@ def _typed() -> Transcript:
         {**typed, "text": "no, by size", "promptIds": ["p-2"]},
         _call("summary", description="- looked"),
         _done("summary"),
+        {**edited, "text": "by size", "promptIds": ["p-2"]},
         {"type": "steer_settled", "steer": True, "promptIds": ["p-2"], "deleted": True},
         *_thoughts("Sorting."),
         {**typed, "text": "and by name", "promptIds": ["p-3"]},
@@ -333,6 +336,7 @@ def _typed() -> Transcript:
         _call("Bash", command="sort", description="sort"),
         _done("Bash", "sorted"),
         {**typed, "text": "thanks", "promptIds": ["p-4"]},
+        {**edited, "text": "thank you", "promptIds": ["p-4"]},
     ]
     rest = [
         _call("summary", description="- sorted"),

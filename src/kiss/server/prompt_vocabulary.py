@@ -267,6 +267,10 @@ class _Source:
     with the number of rows they tell rows added later (a larger rowid)
     from rows that went away (fewer rows up to the mark, or another row
     at it: SQLite gives the rowid of a deleted last row to the next).
+    Where a row can become another user's as it is (*changes_hands*),
+    a user may get one row for each row they lose up to the mark, which
+    leaves all three as they were: the rowids counted are kept too
+    (``_listed``) and compared with the user's rows of now.
 
     Args:
         table: The table's name.
@@ -276,9 +280,19 @@ class _Source:
         own: The filter that keeps the rows of the user the index is
             for, over the table's ``user`` column
             (``access.own_rows_sql``).
+        changes_hands: Whether a row's ``user`` is ever written again.
     """
 
-    def __init__(self, table: str, key: str, text: str, where: str, own: _RowFilter) -> None:
+    def __init__(
+        self, table: str, key: str, text: str, where: str, own: _RowFilter,
+        changes_hands: bool = False,
+    ) -> None:
+        # Unfiltered, a row is the user's whoever typed it last: nothing to list.
+        self._listing = (
+            f"SELECT rowid FROM {table} WHERE {where} {own[0]} AND rowid <= ?"
+            if changes_hands and own[0] else ""
+        )
+        self._listed: set[int] = set()
         where = f"{where} {own[0]}"
         self._own = tuple(own[1])
         self._census = (
@@ -310,14 +324,21 @@ class _Source:
             sqlite3.Error: The table could not be read; the counts are
                 left as they were.
         """
+        listed: set[int] = set()
         with _rw_lock.read_lock():
             total, fresh, mark_key = db.execute(
                 self._census, (*self._own, *self._own, self._mark, *self._own, self._mark),
             ).fetchone()
-        intact = total - fresh == self._rows and mark_key == self._mark_key
+            if self._listing:
+                listed.update(r for (r,) in db.execute(self._listing, (*self._own, self._mark)))
+        intact = (
+            total - fresh == self._rows and mark_key == self._mark_key and listed == self._listed
+        )
         if intact and not fresh:
             return {}
         rows, mark, key = (self._rows, self._mark, self._mark_key) if intact else (0, 0, None)
+        if not intact:
+            listed.clear()
         found: Counter[str] = Counter()
         remembered: dict[str, tuple[str, ...]] = {}
         with closing(_batches(db, self._read, (*self._own, mark))) as batches:
@@ -327,6 +348,8 @@ class _Source:
                     if rowid > mark:
                         mark, key = rowid, row_key
                 rows += len(batch)
+                if self._listing:
+                    listed.update(rowid for rowid, _, _ in batch)
         change = found if intact else _difference(found, self._counts)
         # Entry by entry, so that the counts keep the strings they hold
         # and the index, which shares them, holds each entry once.
@@ -336,7 +359,7 @@ class _Source:
                 self._counts[entry] = count
             else:
                 del self._counts[entry]
-        self._rows, self._mark, self._mark_key = rows, mark, key
+        self._rows, self._mark, self._mark_key, self._listed = rows, mark, key, listed
         return change
 
 
@@ -348,7 +371,10 @@ def _new_sources(own: _RowFilter) -> tuple[_Source, ...]:
     """
     return (
         _Source("task_history", key="id", text="task", where=NOT_SUBAGENT, own=own),
-        _Source("steer_inputs", key="text", text="text", where="TRUE", own=own),
+        # A message typed again is the row of whoever typed it last.
+        _Source(
+            "steer_inputs", key="text", text="text", where="TRUE", own=own, changes_hands=True,
+        ),
     )
 
 
@@ -566,7 +592,9 @@ def _vocabulary(viewer: access.Viewer) -> PromptVocabulary:
     """Return the index of *viewer*'s own prompts, made at their first request."""
     user = "" if viewer.owner else viewer.user
     with _VOCABULARIES_LOCK:
-        return _VOCABULARIES.setdefault(user, PromptVocabulary())
+        if user not in _VOCABULARIES:
+            _VOCABULARIES[user] = PromptVocabulary()
+        return _VOCABULARIES[user]
 
 
 def vocabulary_matches(query: str, limit: int, viewer: access.Viewer | None = None) -> list[str]:

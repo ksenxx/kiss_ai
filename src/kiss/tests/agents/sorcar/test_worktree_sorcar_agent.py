@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -31,9 +32,12 @@ from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.git_worktree import (
     GitWorktreeOps,
     _git,
+    repo_lock,
 )
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
+from kiss.core.locked import locked_call
 from kiss.tests.agents.third_party_agents.recording_daemon import RecordingDaemon
+from kiss.tests.conftest import posix_only
 
 
 def _redirect_db(tmpdir: str) -> tuple:
@@ -481,4 +485,262 @@ def test_commit_and_merge_is_refused_once_while_a_sub_agent_job_is_live(
         daemon.close()
 
 
+def test_a_worktree_made_on_a_retry_guards_the_checkout_the_failed_attempt_left_open(
+    tmp_path: Path,
+) -> None:
+    """A repository whose worktree could not be made is edited in place, until a retry makes it.
 
+    The checkout is not the work dir's own, so no tool remaps a path of
+    it: a ``Write`` the guard let through would land in the user's
+    checkout, beside the worktree the task was told to edit.
+    """
+    repo = _make_repo(tmp_path / "second-repo")
+    readme = {"file_path": str(repo / "README.md")}
+    agent = SorcarAgent("test-retried-worktree")
+    agent.work_dir = str(tmp_path)
+    agent._run_tool_names = frozenset({"create_worktree"})
+    try:
+        subprocess.run(
+            ["git", "-C", str(repo), "checkout", "--detach"], capture_output=True, check=True
+        )
+        assert agent.create_worktree(str(repo)).startswith("No worktree could be created")
+        assert agent._guard_tool_call("Write", readme) is None
+        subprocess.run(["git", "-C", str(repo), "checkout", "-"], capture_output=True, check=True)
+        assert agent.create_worktree(str(repo)).startswith("Created worktree")
+        wt = agent._wt
+        assert wt is not None
+        for tool in ("Write", "Edit"):
+            refusal = agent._guard_tool_call(tool, readme)
+            assert refusal is not None, f"{tool} of the checkout passed"
+            assert f"{tool} {wt.wt_dir / 'README.md'} instead" in refusal
+        assert agent._guard_tool_call("Write", {"file_path": str(wt.wt_dir / "README.md")}) is None
+    finally:
+        if agent._wt_pending:
+            agent.discard()
+
+
+@posix_only("a folder's mode keeps its owner from making a file in it")
+def test_a_repository_whose_git_dir_takes_no_lock_file_is_edited_in_place(tmp_path: Path) -> None:
+    """Nothing is run on a git dir that takes no lock file, and that is no error of the task.
+
+    A read-only mount of ``.git`` is one: the worktree's setup ran there
+    unlocked, and is refused now; the task edits the files in place as before.
+    """
+    repo = _make_repo(tmp_path / "read-only-git")
+    agent = SorcarAgent("test-unwritable-git-dir")
+    agent.work_dir = str(tmp_path)
+    agent._run_tool_names = frozenset({"create_worktree"})
+    (repo / ".git").chmod(0o555)
+    try:
+        if os.access(repo / ".git", os.W_OK):
+            pytest.skip("this user (root) writes a folder of any mode")
+        assert agent.create_worktree(str(repo)).startswith("No worktree could be created")
+    finally:
+        (repo / ".git").chmod(0o755)
+    assert agent._guard_tool_call("Write", {"file_path": str(repo / "README.md")}) is None
+    assert not (repo / ".kiss-worktrees").exists()
+
+
+class _MergeBehindRepoLock(threading.Thread):
+    """Runs ``commit_and_merge`` and says when it first asks for the repository's lock."""
+
+    def __init__(self, agent: SorcarAgent, lock: object) -> None:
+        super().__init__(name="merge-behind-repo-lock", daemon=True)
+        self.agent = agent
+        self.lock = lock
+        self.asked_for_lock = threading.Event()
+        self.outcome: object = None
+
+    def _trace(self, frame: FrameType, event: str, arg: object) -> None:
+        if frame.f_code is locked_call.__code__ and frame.f_locals["lock"] is self.lock:
+            self.asked_for_lock.set()
+
+    def run(self) -> None:
+        sys.settrace(self._trace)
+        try:
+            self.outcome = self.agent.commit_and_merge()
+        except Exception as exc:
+            self.outcome = exc
+        finally:
+            sys.settrace(None)
+
+
+def test_a_write_made_while_the_merge_waits_for_the_repository_lock_is_merged(
+    tmp_path: Path,
+) -> None:
+    """The worktree is found clean under the repository's lock, not before the wait for it.
+
+    Another tab's merge can hold the lock for minutes.  A file a
+    background job of the task wrote into the worktree meanwhile was
+    deleted with it, on no branch, and the merge reported success: the
+    worktree had been found clean before the wait.  Here the lock is
+    held until the merge asks for it, the file is written, and the
+    merge must carry it.
+    """
+    repo = _make_repo(tmp_path / "repo")
+    agent = SorcarAgent("test-write-during-lock-wait")
+    agent.work_dir = str(repo)
+    try:
+        assert agent.create_worktree().startswith("Created worktree")
+        wt = agent._wt
+        assert wt is not None
+        lock = repo_lock(repo)
+        merge = _MergeBehindRepoLock(agent, lock)
+        with lock:
+            merge.start()
+            assert merge.asked_for_lock.wait(60), merge.outcome
+            (wt.wt_dir / "late.txt").write_text("late")
+        merge.join(120)
+        assert not merge.is_alive()
+        assert "Successfully merged" in str(merge.outcome), merge.outcome
+        assert (repo / "late.txt").read_text() == "late"
+        assert agent._wt is None and not wt.wt_dir.exists()
+    finally:
+        if agent._wt_pending:
+            agent.discard()
+
+
+def test_a_file_written_as_the_worktree_is_removed_is_merged(tmp_path: Path) -> None:
+    """A finished task's worktree is removed without force: git refuses one written to since.
+
+    Bash and the editors take no lock, so a file can land between the
+    ``git status`` that finds the worktree clean and its removal, which
+    forced it out: the file was deleted, on no branch, and the merge
+    reported success (review S13-R1).  Here it is written as git is
+    called to remove the worktree.
+    """
+    repo = _make_repo(tmp_path / "repo")
+    agent = SorcarAgent("test-write-at-removal")
+    agent.work_dir = str(repo)
+
+    def write_at_removal(frame: FrameType, event: str, arg: object) -> None:
+        if event == "call" and frame.f_code is _git.__code__:
+            if {"worktree", "remove"} <= set(frame.f_locals["args"]):
+                sys.setprofile(None)
+                (Path(agent.work_dir) / "late.txt").write_text("late")
+
+    try:
+        assert agent.create_worktree().startswith("Created worktree")
+        wt = agent._wt
+        assert wt is not None and Path(agent.work_dir) == wt.wt_dir
+        sys.setprofile(write_at_removal)
+        try:
+            outcome = agent.commit_and_merge()
+        finally:
+            sys.setprofile(None)
+        assert "Successfully merged" in outcome, outcome
+        assert (repo / "late.txt").read_text() == "late"
+        assert agent._wt is None and not wt.wt_dir.exists()
+    finally:
+        if agent._wt_pending:
+            agent.discard()
+
+
+def test_a_worktree_git_refuses_to_remove_is_kept_and_not_merged(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A worktree git will not remove (a locked one) stays, and the merge waits for it.
+
+    The removal went on to ``--force --force`` and a delete by hand, and
+    the merge reported success whatever came of them (review S13-R1).
+    """
+    repo = _make_repo(tmp_path / "repo")
+    agent = SorcarAgent("test-refused-removal")
+    agent.work_dir = str(repo)
+    try:
+        assert agent.create_worktree().startswith("Created worktree")
+        wt = agent._wt
+        assert wt is not None
+        (wt.wt_dir / "work.txt").write_text("work")
+        assert _git("worktree", "lock", str(wt.wt_dir), cwd=repo).returncode == 0
+        with caplog.at_level("WARNING"):
+            outcome = agent.commit_and_merge()
+        assert f"The worktree is preserved at: {wt.wt_dir}" in outcome, outcome
+        assert "cannot remove a locked working tree" in caplog.text
+        # The work is committed: the reply names the refused removal, not a
+        # commit to make again (review S13-RR2).
+        assert "git refused to remove its worktree" in outcome, outcome
+        assert "git add -A" not in outcome and "committing" not in outcome, outcome
+        assert (wt.wt_dir / "work.txt").read_text() == "work"
+        assert not (repo / "work.txt").exists()
+        # Unlocked, it goes and its work is merged.
+        assert _git("worktree", "unlock", str(wt.wt_dir), cwd=repo).returncode == 0
+        outcome = agent.commit_and_merge()
+        assert "Successfully merged" in outcome, outcome
+        assert (repo / "work.txt").read_text() == "work" and not wt.wt_dir.exists()
+        # So does the notice of a worktree kept for review.
+        assert agent.create_worktree().startswith("Created worktree")
+        kept = agent._wt
+        assert kept is not None
+        (kept.wt_dir / "more.txt").write_text("more")
+        assert _git("worktree", "lock", str(kept.wt_dir), cwd=repo).returncode == 0
+        agent._preserve_one_for_review(kept)
+        notice = agent._merge_conflict_warning or ""
+        assert "was committed to branch" in notice, notice
+        assert "cannot remove a locked working tree" in notice, notice
+        assert "uncommitted changes" not in notice, notice
+    finally:
+        if agent._wt_pending:
+            agent.discard()
+
+
+def test_a_worktree_with_its_submodules_checked_out_is_removed(tmp_path: Path) -> None:
+    """Git removes a worktree with submodules only by force: a clean one still goes.
+
+    Force looks for no late file, so one written right after the
+    worktree was found clean for that removal was deleted, on no branch
+    (review S13-RR1).  The worktree is moved aside and looked at again
+    instead; a leftover of an interrupted removal in the way keeps it.
+    """
+    repo = _make_repo(tmp_path / "repo")
+    allow = ("-c", "protocol.file.allow=always")
+    added = _git(*allow, "submodule", "add", str(_make_repo(tmp_path / "lib")), "lib", cwd=repo)
+    assert added.returncode == 0, added.stderr
+    assert _git("commit", "-m", "a submodule", cwd=repo).returncode == 0
+    agent = SorcarAgent("test-submodule-worktree")
+    agent.work_dir = str(repo)
+
+    def write_late(frame: FrameType, event: str, arg: object) -> None:
+        caller = frame.f_back
+        if when == "as git is asked to remove it":
+            hit = event == "call" and frame.f_code is _git.__code__
+            hit = hit and {"worktree", "remove"} <= set(frame.f_locals["args"])
+        else:
+            hit = (
+                event == "return"
+                and arg == ""
+                and frame.f_code is GitWorktreeOps.status_porcelain.__code__
+                and caller is not None
+                and caller.f_code.co_name in ("remove_clean", "_remove_moved_aside")
+            )
+        if hit:
+            sys.setprofile(None)
+            (Path(agent.work_dir) / "late.txt").write_text(when)
+
+    try:
+        for when in ("as git is asked to remove it", "after it was found clean"):
+            assert agent.create_worktree().startswith("Created worktree")
+            wt = agent._wt
+            assert wt is not None
+            checked_out = _git(*allow, "submodule", "update", "--init", cwd=wt.wt_dir)
+            assert checked_out.returncode == 0 and (wt.wt_dir / "lib" / "README.md").exists()
+            (wt.wt_dir / "work.txt").write_text(when)
+            stale = wt.wt_dir.with_name(f"{wt.wt_dir.name}.removing")
+            stale.mkdir()
+            (stale / "kept").write_text("kept")
+            outcome = agent.commit_and_merge()
+            assert "git refused to remove its worktree" in outcome, outcome
+            assert (wt.wt_dir / "work.txt").exists() and (stale / "kept").exists()
+            shutil.rmtree(stale)
+            sys.setprofile(write_late)
+            try:
+                outcome = agent.commit_and_merge()
+            finally:
+                sys.setprofile(None)
+            assert "Successfully merged" in outcome, outcome
+            assert (repo / "work.txt").read_text() == when and not wt.wt_dir.exists()
+            assert (repo / "late.txt").read_text() == when
+            assert not list(wt.wt_dir.parent.glob("*.removing"))
+    finally:
+        if agent._wt_pending:
+            agent.discard()

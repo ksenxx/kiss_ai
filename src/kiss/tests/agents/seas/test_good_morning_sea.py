@@ -23,7 +23,7 @@ from pathlib import Path
 from kiss.agents.seas.good_morning import good_morning_sea as sea
 from kiss.agents.seas.good_morning.good_morning_sea import GoodMorningSea
 from kiss.agents.sorcar import sea_commands
-from kiss.tests.agents.seas.conftest import run_sea
+from kiss.tests.agents.seas.conftest import persist_task, run_sea
 from kiss.tests.agents.seas.sea_contract import (
     assert_worker_contract,
     system_message,
@@ -45,7 +45,7 @@ FIVE = [
 
 
 def test_sea_methods_and_prompt_follow_the_contract() -> None:
-    """The SEA pins its run: the reader tool, no built-in tools, 50 cents."""
+    """The SEA pins its run: the reader tool, no built-in tools, no budget of its own."""
     agent = GoodMorningSea()
     assert agent.system_prompt("ASSEMBLED") == sea.SYSTEM_PROMPT
     assert "stored_recommendations" in sea.SYSTEM_PROMPT
@@ -56,12 +56,14 @@ def test_sea_methods_and_prompt_follow_the_contract() -> None:
     assert_worker_contract(
         sea,
         agent,
-        {"tool_profile": "none", "max_budget": 0.5, "timeout": 300, "locked": ["tool_profile"]},
+        {"tool_profile": "none", "timeout": 300, "locked": ["tool_profile"]},
     )
     assert "never generated on the fly" in agent.description()
 
 
-def test_stored_recommendations_reads_the_file_only(recommendations_path: Path) -> None:
+def test_stored_recommendations_reads_the_file_only(
+    empty_history: None, recommendations_path: Path,
+) -> None:
     """The tool reports the stored suggestions and their age; never more."""
     path = recommendations_path
     assert sea.stored_recommendations() == "No recommendations stored yet."
@@ -73,10 +75,23 @@ def test_stored_recommendations_reads_the_file_only(recommendations_path: Path) 
     assert sea.stored_recommendations().startswith("Suggested 5 hours ago:\n1. ")
     path.write_text(json.dumps({"generatedAt": time.time() - 61, "tasks": FIVE[:1]}))
     assert sea.stored_recommendations().startswith("Suggested 1 minute ago:\n1. ")
+    # A suggestion the user ran since, or is running, is no longer greeted with.
+    path.write_text(json.dumps({"generatedAt": time.time() - 61, "tasks": FIVE}))
+    persist_task(FIVE[0], result="done", success=True)
+    persist_task(FIVE[2])
+    lines = sea.stored_recommendations().splitlines()
+    assert lines[1:] == [f"1. {FIVE[1]}", f"2. {FIVE[3]}", f"3. {FIVE[4]}"]
+    persist_task(FIVE[1], result="", success=False)
+    persist_task(FIVE[3], result="done", success=True)
+    persist_task(FIVE[4], result="done", success=True)
+    assert sea.stored_recommendations() == (
+        "The user already ran every stored recommendation."
+    )
+    assert "the user already ran all of them" in sea.SYSTEM_PROMPT
 
 
 def test_agent_greets_with_the_stored_suggestions(
-    tmp_path: Path, recommendations_path: Path,
+    tmp_path: Path, empty_history: None, recommendations_path: Path,
 ) -> None:
     """With the SEA's configuration the model gets only stored_recommendations and finish.
 

@@ -189,11 +189,14 @@ def _settle(page) -> None:
     page.wait_for_timeout(400)
 
 
-def _show_section(page, section_id: str) -> None:
-    """Expand the Explorer / Source Control section of the task-info
-    panel if it is collapsed (an expanded one is live already)."""
-    if page.locator(f"#{section_id}.collapsed").count():
-        page.click(f"#{section_id} .meta-section-toggle")
+def _show_view(page, view: str) -> None:
+    """Bring the workspace view *view* (``explorer`` or ``scm``) of the
+    task-info panel on show: expand the Explorer · Source Control
+    section if it is collapsed (an expanded one is live already) and
+    pick the view's tab."""
+    if page.locator("#meta-explorer.collapsed").count():
+        page.click("#meta-explorer .meta-section-toggle")
+    page.click(f"#meta-{view}-tab")
 
 
 def _hide_panel(page) -> None:
@@ -234,14 +237,14 @@ def _panel_click(locator, **kwargs) -> None:
 
 def _open_explorer(page):
     _show_panel(page)
-    _show_section(page, "meta-explorer")
+    _show_view(page, "explorer")
     page.wait_for_selector(".explorer-row.is-file", timeout=15000)
     _settle(page)
 
 
 def _open_scm(page):
     _show_panel(page)
-    _show_section(page, "meta-scm")
+    _show_view(page, "scm")
     page.wait_for_selector("#scm-graph .scm-commit", timeout=15000)
     _settle(page)
 
@@ -1429,10 +1432,41 @@ def test_graph_file_diff_without_monaco_is_a_unified_diff(browser, harness, work
         context.close()
 
 
+# The open folder picker in the flow of the chat pane: its box, the
+# chat header's, the transcript's, the composer's and the pane's; its
+# role and name; what would make it a dialog over the page; and whether
+# the transcript is what lies under its own middle.
+_PICKER_PLACE_JS = """
+() => {
+  const box = (id) => {
+    const r = document.getElementById(id).getBoundingClientRect();
+    return {top: r.top, bottom: r.bottom, left: r.left, right: r.right};
+  };
+  const picker = document.getElementById('folder-picker');
+  const output = document.getElementById('output');
+  const out = box('output');
+  const x = (out.left + out.right) / 2;
+  const y = (out.top + out.bottom) / 2;
+  return {
+    picker: box('folder-picker'), header: box('chat-header'), output: out,
+    composer: box('input-area'), pane: box('app'),
+    role: picker.getAttribute('role'),
+    name: document.getElementById(picker.getAttribute('aria-labelledby')).textContent,
+    position: getComputedStyle(picker).position,
+    modal: document.querySelectorAll('[aria-modal]').length,
+    middle: [x, y],
+    transcriptAtMiddle: output.contains(document.elementFromPoint(x, y)),
+  };
+}
+"""
+
+
 def test_folder_picker_changes_the_workspace(browser, harness, worktree):
     """The header's "Choose ..." picks the folder of the chat on screen.
 
-    The Explorer and Source Control follow the chat's folder.  The
+    The picker is no dialog over the page: it opens in the chat pane,
+    between the chat header and the transcript, and the page beside it
+    stays in use.  The Explorer and Source Control follow the chat's folder.  The
     daemon keeps the folder with the chat's tab and records it among
     the recent ones (``pickWorkDir``): its own working directory, the
     default of every other chat, stays where it was (no ``setWorkDir``,
@@ -1450,6 +1484,27 @@ def test_folder_picker_changes_the_workspace(browser, harness, worktree):
             f"{json.dumps(str(harness.work_dir.resolve()))}",
             timeout=15000,
         )
+        # A region named by its title, in the flow of the chat pane:
+        # under the chat header, over the transcript, with nothing modal
+        # in the page.  The transcript keeps most of its room and takes
+        # a click, which leaves the picker open.
+        shown = page.evaluate(_PICKER_PLACE_JS)
+        assert (shown["role"], shown["name"], shown["position"], shown["modal"]) == (
+            "region", "Open Folder as Working Directory", "static", 0,
+        )
+        assert shown["header"]["bottom"] <= shown["picker"]["top"] + 1
+        assert shown["picker"]["bottom"] <= shown["output"]["top"] + 1
+        assert shown["pane"]["left"] <= shown["picker"]["left"]
+        assert shown["picker"]["right"] <= shown["pane"]["right"]
+        assert shown["output"]["bottom"] - shown["output"]["top"] > 200
+        assert shown["transcriptAtMiddle"]
+        page.evaluate(
+            "() => document.getElementById('output').addEventListener("
+            "'click', () => { document.body.dataset.transcriptClicked = '1'; }, {once: true})"
+        )
+        page.mouse.click(*shown["middle"])
+        assert page.evaluate("document.body.dataset.transcriptClicked") == "1"
+        assert page.locator("#folder-picker").is_visible()
         # Only folders are listed; a click highlights one (its path goes
         # into the box), a double-click steps into it.
         page.wait_for_selector("#folder-picker .folder-picker-item", timeout=15000)
@@ -1521,16 +1576,21 @@ def test_folder_picker_changes_the_workspace(browser, harness, worktree):
         assert wait_for(lambda: plain in [row["path"] for row in recent_work_dirs()])
         assert harness.server._agent_server.work_dir == repo
         assert page.eval_on_selector("#chat-workdir", "el => el.value") == plain
-        _show_section(page, "meta-scm")
+        _show_view(page, "scm")
         page.wait_for_function(
             "document.getElementById('scm-changes').innerText.includes('Not a git repository')",
             timeout=15000,
         )
-        # Escape closes a reopened picker without changing anything.
-        _show_section(page, "meta-explorer")
+        # An Escape beside a reopened picker leaves it open; one in it
+        # closes it without changing anything and hands the keyboard
+        # back to the drop-down that opened it.
+        _show_view(page, "explorer")
         _open_workdir_picker(page)
-        page.keyboard.press("Escape")
+        page.press("#task-input", "Escape")
+        assert page.locator("#folder-picker").is_visible()
+        page.press("#folder-picker .folder-picker-input", "Escape")
         page.wait_for_selector("#folder-picker", state="hidden")
+        assert page.evaluate("document.activeElement.id") == "chat-workdir"
         assert page.eval_on_selector("#chat-workdir", "el => el.value") == plain
         assert [f["workDir"] for f in _sent(frames, "pickWorkDir")] == [plain]
         # Highlighting a folder in the list and pressing Select picks it:
@@ -1576,6 +1636,21 @@ def test_folder_picker_changes_the_workspace(browser, harness, worktree):
         assert not _sent(frames, "setWorkDir")
         assert not _sent(frames, "saveConfig")
         assert harness.server._agent_server.work_dir == repo
+        # The composer's Save button opens the picker for the prompt,
+        # between the transcript and the composer.  Closed after the
+        # composer was emptied, which takes its Save button away, it
+        # hands the keyboard to the composer.
+        page.fill("#task-input", "a prompt to keep")
+        page.click("#input-save-btn")
+        page.wait_for_selector("#folder-picker:not([hidden])", timeout=15000)
+        saving = page.evaluate(_PICKER_PLACE_JS)
+        assert (saving["name"], saving["position"], saving["modal"]) == ("Save Prompt", "static", 0)
+        assert saving["output"]["bottom"] <= saving["picker"]["top"] + 1
+        assert saving["picker"]["bottom"] <= saving["composer"]["top"] + 1
+        page.fill("#task-input", "")
+        page.press("#folder-picker .folder-picker-file-name", "Escape")
+        page.wait_for_selector("#folder-picker", state="hidden")
+        assert page.evaluate("document.activeElement.id") == "task-input"
     finally:
         context.close()
 

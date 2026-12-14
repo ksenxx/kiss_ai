@@ -36,8 +36,9 @@ measures between the two clocks, as a conflict it names and leaves to a
 person: so it does a restore made that soon after its merge.)
 
 A merge can be undone from its first write on: it records the page it is
-about to write before it writes it, and a restore waits for a merge of
-its memory that is being committed (:func:`_merge_lock`).
+about to write before it writes it and each member before it deletes it,
+and a restore waits for a merge of its memory that is being committed
+(:func:`_merge_lock`).
 """
 
 import hashlib
@@ -74,6 +75,9 @@ CONSOLIDATION = "consolidation"
 # leading dot keeps it out of page names and domain-memory names.
 ARCHIVE_DIR = ".archive"
 RECORD_FILE = "merge.json"
+# In the archive folder of a merge: the members it deleted, each moved there
+# by the delete itself (see ``_removed``).
+REMOVED_DIR = "removed"
 # In the archive: the families examined and not merged, with the reason.
 LEFT_ALONE_FILE = "left-alone.json"
 
@@ -303,6 +307,11 @@ def _merge_lock(memory: MemoryDir) -> AbstractContextManager[bool]:
     return exclusive_file_lock(Path(f"{memory.root}.merge.lock"), timeout=MUTATION_LOCK_TIMEOUT)
 
 
+def _save(folder: Path, record: dict[str, Any]) -> None:
+    """Write *record* as the record of the merge archived in *folder*."""
+    atomic_write_text(folder / RECORD_FILE, json.dumps(record, indent=2), create_mode=0o666)
+
+
 def _undated(raw: str) -> str:
     """Return a SHA-256 of page text *raw* that is the same at any ``updated`` time.
 
@@ -358,6 +367,7 @@ def commit(
         time = datetime.now(UTC)
         folder = _archive_dir(memory) / f"{time:%Y%m%dT%H%M%SZ}-{family.target.name}"
         folder.mkdir(parents=True)
+        (folder / REMOVED_DIR).mkdir()
         names = [page.name for page in family.pages]
         for page in family.pages:
             atomic_write_text(folder / f"{page.name}.md", page.raw, create_mode=0o666)
@@ -370,7 +380,7 @@ def commit(
             # the write and the record of it leaves a merge restore can undo.
             "draft": _undated(draft.raw),
         }
-        atomic_write_text(folder / RECORD_FILE, json.dumps(record, indent=2), create_mode=0o666)
+        _save(folder, record)
         try:
             # The draft with its frontmatter: a page that had no ``uuid`` or
             # ``created`` takes the draft's, not others this write would make.
@@ -385,18 +395,37 @@ def commit(
             raise
         # What restore may replace: the page as long as it is this text.
         record["written"] = hashlib.sha256(merged.raw.encode("utf-8")).hexdigest()
-        atomic_write_text(folder / RECORD_FILE, json.dumps(record, indent=2), create_mode=0o666)
-        deleted, kept = [], []
+        _save(folder, record)
+        deleted: list[str] = []
+        kept: list[str] = []
         for page in family.pages[:-1]:
+            # The delete moves the member into the archive, under the lock no
+            # other task deletes it in: the moved page is the receipt of this
+            # merge's deletion, and no Stop parts the two.  A member another
+            # task deleted (or changed), before or after a Stop, is not this
+            # merge's to restore.
+            receipt = folder / REMOVED_DIR / f"{page.name}.md"
             try:
-                memory.delete(page.name, expected=page.raw)
+                memory.delete(page.name, expected=page.raw, moved_to=receipt)
             except (FileNotFoundError, PageChangedError):
                 kept.append(page.name)
             else:
                 deleted.append(page.name)
-        record["deleted"] = deleted
-        atomic_write_text(folder / RECORD_FILE, json.dumps(record, indent=2), create_mode=0o666)
         return Merge(folder.name, merged, deleted, kept)
+
+
+def _removed(folder: Path, record: dict[str, Any]) -> list[str]:
+    """Return the members the merge of *record* deleted, oldest first.
+
+    Those it moved into ``removed/`` of its archive *folder*.  A merge of an
+    earlier version has no such folder: its record lists them (the last may
+    be one it was about to delete), or lists none when it was interrupted,
+    which stands for every member.
+    """
+    receipts = folder / REMOVED_DIR
+    if receipts.is_dir():
+        return [name for name in record["members"][:-1] if (receipts / f"{name}.md").is_file()]
+    return list(record.get("deleted", record["members"][:-1]))
 
 
 def merges(memory: MemoryDir) -> list[dict[str, Any]]:
@@ -408,13 +437,23 @@ def merges(memory: MemoryDir) -> list[dict[str, Any]]:
     ``updated`` time), ``written`` (the SHA-256 of the merged page as
     written; absent when the merge was interrupted before it had recorded
     its write),
-    ``deleted`` (the members the merge deleted; absent when the merge was
-    interrupted before it had deleted them all) and, once undone,
-    ``restored``.
+    ``deleted`` (the members the merge deleted, read from its archive; in
+    the record of an earlier version the last of them may be one an
+    interrupted merge was about to delete, and the key is absent when that
+    version was interrupted before it had recorded any) and,
+    once undone, ``restored``.  A merge that is being committed is listed
+    from its first record on; one withdrawn since the archive was listed
+    (its write failed, so nothing was merged) is left out.
     """
     records = []
     for file in sorted(_archive_dir(memory).glob(f"*/{RECORD_FILE}"), reverse=True):
-        records.append({"id": file.parent.name} | json.loads(file.read_text(encoding="utf-8")))
+        try:
+            record = json.loads(file.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        if (file.parent / REMOVED_DIR).is_dir():
+            record["deleted"] = _removed(file.parent, record)
+        records.append({"id": file.parent.name} | record)
     return records
 
 
@@ -442,7 +481,8 @@ def restore(memory: MemoryDir, merge_id: str) -> tuple[list[str], dict[str, str]
     and nothing written since the merge is touched: a deleted page comes
     back only where no page of its name exists, and the merged page gives
     way to the page it replaced only while it is, byte for byte, what the
-    merge wrote (a line added to it by hand is in no archive).  After a
+    merge wrote (a line added to it by hand is in no archive, and deleted
+    since, it stays deleted).  After a
     merge that was stopped before it had recorded what it wrote, that is
     the page the merge had set out to write, whatever its ``updated`` time.
     A merge of the memory that is being committed is waited for.
@@ -467,12 +507,15 @@ def restore(memory: MemoryDir, merge_id: str) -> tuple[list[str], dict[str, str]
         restored: list[str] = []
         skipped: dict[str, str] = {}
         # Members come oldest first, the target last.
-        for name in [*record.get("deleted", record["members"][:-1]), record["target"]]:
+        for name in [*_removed(folder, record), record["target"]]:
             frontmatter, body = split_frontmatter(read_page_text(folder / f"{name}.md"))
             current = _read_existing(memory, [name])
             stored = current[0].raw if current else ""
-            merged = name == record["target"] and _wrote(record, stored)
-            if stored and not merged:
+            target = name == record["target"]
+            if target and not stored:
+                skipped[name] = "the page was deleted since the merge"
+                continue
+            if stored and not (target and _wrote(record, stored)):
                 skipped[name] = "a page of this name exists that the merge did not write"
                 continue
             # Every key the page had, and none of the merged page's: an empty
@@ -488,7 +531,5 @@ def restore(memory: MemoryDir, merge_id: str) -> tuple[list[str], dict[str, str]
                 restored.append(name)
         if restored:
             record["restored"] = f"{datetime.now(UTC):%Y-%m-%dT%H:%M:%SZ}"
-            atomic_write_text(
-                folder / RECORD_FILE, json.dumps(record, indent=2), create_mode=0o666
-            )
+            _save(folder, record)
     return restored, skipped

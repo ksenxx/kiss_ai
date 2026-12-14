@@ -69,6 +69,7 @@ from kiss.agents.seas.base.base_sea import BaseSea
 from kiss.agents.seas.write_paper.write_paper_sea import (
     _GATES,
     _duplicated_sentences,
+    _failed_gates,
     _hits,
     _section,
 )
@@ -639,8 +640,7 @@ def check_review(review_path: str, word_limit: int = DEFAULT_WORD_LIMIT) -> str:
         if any(ord(c) > 127 for c in line)
     ]
     lines += _section("non-ASCII lines", non_ascii, -1, "plain ASCII unless quoting the paper")
-    failed = sum(line.endswith(" FAIL") or " FAIL; " in line for line in lines)
-    lines.append(f"summary: {failed} gate(s) failed")
+    lines.append(f"summary: {_failed_gates(lines[1:])} gate(s) failed")
     return "\n".join(lines)
 
 

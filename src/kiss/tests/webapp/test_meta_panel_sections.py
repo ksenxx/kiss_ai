@@ -11,9 +11,9 @@ the list of the task's properties, and the sections after it.  Each
 one is collapsible from its header chevron, scrolls inside its share
 of the panel, and the separator between two of them
 (``.meta-section-resizer``) drags the boundary.
-These checks need a layout engine, so they run the real remote webapp
-page (``_build_html()`` plus the real media assets) in headless
-Chromium and measure:
+These checks need a layout engine, so they run the released remote
+webapp page (``_build_html()`` as a release runs it, plus the released
+media assets) in headless Chromium and measure:
 
 * the task's progress is the first thing in the Task Info body, the
   list right under it, and the body scrolls the two as one; its
@@ -52,6 +52,9 @@ import functools
 import http.server
 import json
 import math
+import os
+import subprocess
+import sys
 import threading
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -63,7 +66,7 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from kiss.agents.sorcar.task_metadata import ALL_TAGS
 from kiss.agents.third_party_agents import auth_status
-from kiss.server.web_server import MEDIA_DIR, _build_html
+from kiss.server.web_server import MEDIA_DIR
 from kiss.tests.conftest import (
     PageServer,
     goto_retrying_network_change,
@@ -153,13 +156,12 @@ _GEOMETRY_JS = """
   const info = document.getElementById('meta-section-info-body');
   const extra = document.getElementById('meta-extra-body');
   const extraRect = extra ? extra.getBoundingClientRect() : {height: 0, bottom: 0};
-  // Task Info and the added panels only: the workspace (Explorer,
-  // Source Control) and global (Schedule, Users, Skills, Connectors,
-  // Spend, Recommendations) sections (hidden by _open_page unless
-  // asked for) are measured separately.
+  // Task Info and the added panels only: the workspace (Explorer ·
+  // Source Control) and global (Machines, Skills · Extensions · Plugins,
+  // Connectors · Schedule · Spend, Recommendations) sections (hidden
+  // by _open_page unless asked for) are measured separately.
   const isGlobal = el =>
-    el && ['meta-explorer', 'meta-scm', 'meta-schedule', 'meta-users',
-           'meta-skills', 'meta-apps', 'meta-spend',
+    el && ['meta-explorer', 'meta-users', 'meta-skills', 'meta-apps',
            'meta-recommendations'].includes(el.id);
   const resizers = Array.from(
     document.querySelectorAll('#meta-panel > .meta-section-resizer'))
@@ -220,15 +222,34 @@ def _serve(directory: Path) -> Iterator[str]:
         thread.join(timeout=5)
 
 
-@pytest.fixture(scope="module")
-def remote_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
-    """Serve the real remote HTML page plus the real media assets.
+# What a child Python runs to print the remote HTML page it builds.
+_PRINT_PAGE = (
+    "import sys; from kiss.server.web_server import _build_html; "
+    "sys.stdout.buffer.write(_build_html().encode('utf-8'))"
+)
+
+
+def _released_html() -> str:
+    """Return the remote HTML page as a release builds it.
+
+    The installation these tests run in may hold more than a release
+    does, and its ``_build_html()`` then builds a page with more in it.
+    A child process told to run as a release does
+    (``KISS_SINGULARITY=0``) builds the released page in every
+    installation."""
+    child = subprocess.run(
+        [sys.executable, "-c", _PRINT_PAGE],
+        env=dict(os.environ, KISS_SINGULARITY="0"), stdout=subprocess.PIPE, check=True,
+    )
+    return child.stdout.decode("utf-8")
+
+
+def _write_pages(root: Path, html: str) -> None:
+    """Write the remote page *html* into *root* as ``index.html``.
 
     ``two.html`` and ``three.html`` beside it are the same page with
     one and two sections appended after the page's own (see
     ``two_sections_url`` and ``three_sections_url``)."""
-    root = tmp_path_factory.mktemp("remote-webapp")
-    html = _build_html()
     (root / "index.html").write_text(html, encoding="utf-8")
     marker = '<div id="meta-footer"'
     assert marker in html
@@ -237,6 +258,14 @@ def remote_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
     (root / "three.html").write_text(
         html.replace(marker, extra + more + marker), encoding="utf-8"
     )
+
+
+@pytest.fixture(scope="module")
+def remote_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
+    """Serve the released remote HTML page plus the released media
+    assets, each file as it is."""
+    root = tmp_path_factory.mktemp("remote-webapp")
+    _write_pages(root, _released_html())
     (root / "media").symlink_to(MEDIA_DIR, target_is_directory=True)
     yield from _serve(root)
 
@@ -264,26 +293,38 @@ def browser() -> Iterator[Browser]:
             chromium.close()
 
 
-# Takes the workspace (Explorer, Source Control) and global (Schedule,
-# Users, Skills, Connectors, Spend) sections out of the stack (the
-# `hidden` attribute; the panel watches it and re-applies the layout),
-# leaving Task Info and the panels a test page adds, which these
-# geometry tests measure: the page itself keeps Recommendations hidden
-# while it has no task.
+# Takes the workspace (Explorer · Source Control) and global (Machines,
+# Skills · Extensions · Plugins, Connectors · Schedule · Spend)
+# sections out of the stack (the `hidden` attribute; the panel watches
+# it and re-applies the layout), leaving Task Info and the panels a
+# test page adds, which these geometry tests measure: the page itself
+# keeps Recommendations hidden while it has no task.
 _HIDE_WORKSPACE_SECTIONS_JS = """
 () => {
   document.getElementById('meta-explorer').hidden = true;
-  document.getElementById('meta-scm').hidden = true;
 }
 """
 
 _HIDE_GLOBAL_SECTIONS_JS = """
 () => {
-  for (const id of ['meta-explorer', 'meta-scm', 'meta-schedule', 'meta-users',
-                    'meta-skills', 'meta-apps', 'meta-spend'])
+  for (const id of ['meta-explorer', 'meta-users', 'meta-skills', 'meta-apps'])
     document.getElementById(id).hidden = true;
 }
 """
+
+
+# Resolves once two frames have been painted: every ResizeObserver of
+# the page has then seen the layout the caller left.
+_TWO_FRAMES_JS = "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))"
+
+
+def _pick_tab(page: Page, tab_id: str) -> None:
+    """Pick the tab *tab_id* of a tabbed section (Connectors · Schedule ·
+    Spend: ``meta-apps-tab``, ``meta-schedule-tab``, ``meta-spend-tab``),
+    which shows the tab's pane in the place of the one on show."""
+    page.click(f"#{tab_id}")
+    pane = page.get_attribute(f"#{tab_id}", "aria-controls")
+    page.wait_for_selector(f"#{pane}:not([hidden])", state="attached")
 
 
 def _open_page(
@@ -298,12 +339,12 @@ def _open_page(
 ) -> Page:
     """Open the remote page at the given viewport with post recording.
 
-    The workspace sections (Explorer, Source Control) are always hidden:
-    they browse a daemon this page has none of.  Unless
-    ``global_sections``, the Schedule, Users, Skills, Connectors and
-    Spend sections are hidden too (Recommendations hides itself while
-    it has no task), so only Task Info and the panels the page adds
-    share the panel.
+    The workspace section (Explorer · Source Control) is always hidden:
+    it browses a daemon this page has none of.  Unless
+    ``global_sections``, the Machines, Skills · Extensions · Plugins and
+    Connectors · Schedule · Spend sections are hidden too
+    (Recommendations hides itself while it has no task), so only Task
+    Info and the panels the page adds share the panel.
     ``storage`` entries land in localStorage before the page's scripts
     run, the way a previous visit would have left them.  The profile
     has already seen the running version unless ``fresh_profile``: the
@@ -368,12 +409,18 @@ def _start_running_task(page: Page) -> dict[str, Any]:
     reporting ``daemonStatus connected:false`` on every failed attempt
     and main.js holds its pollers back while the daemon is down.  The
     connected report and the ``status`` are dispatched in ONE evaluate
-    so no shim report can land between them."""
+    so no shim report can land between them.
+
+    A phone-sized window starts a task in compact mode, where the Live
+    card of the transcript tells the progress and asks for it; the
+    reader takes the task out of the mode first, so the panel does."""
     poll = page.evaluate(
         """() => {
           const deliver = data =>
             window.dispatchEvent(new MessageEvent('message', {data}));
           deliver({type: 'daemonStatus', connected: true});
+          const compact = document.getElementById('compact-btn');
+          if (compact.getAttribute('aria-checked') === 'true') compact.click();
           deliver({type: 'status', running: true});
           return window.__posted.filter(m => m.type === 'getTaskUpdate').pop() || null;
         }"""
@@ -535,13 +582,15 @@ def test_a_fresh_profile_shows_only_the_pinned_recommendations(
         # Without a task the section is not on screen.
         assert page.locator("#meta-recommendations").is_hidden()
         _deliver(page, _TWO_TASKS)
-        fresh = page.evaluate(_OPEN_SECTIONS_JS, "meta-spend")
+        fresh = page.evaluate(_OPEN_SECTIONS_JS, "meta-apps")
         assert fresh["open"] == ["meta-recommendations"], fresh
         # The section's name, on the chevron that folds it, and the task
-        # on show are all its text, and its controls are that chevron
-        # and the two step buttons: no position counter, no status line.
+        # on show are all its text, and its controls are that chevron,
+        # the button that fills the window with the section and the two
+        # step buttons: no position counter, no status line.
         assert [fresh["buttons"], fresh["text"], fresh["stored"]] == [
-            ["Recommendations", "Previous recommendation", "Next recommendation"],
+            ["Recommendations", "Expand Recommendations",
+             "Previous recommendation", "Next recommendation"],
             ["Recommendations", "Fix the parser"], None,
         ], fresh
         assert page.evaluate("localStorage.getItem('kiss-meta-sections-version')")
@@ -565,20 +614,22 @@ def test_a_fresh_profile_shows_only_the_pinned_recommendations(
         assert fresh["gapBelow"] == pytest.approx(0, abs=0.5), fresh
         assert fresh["freeAbove"] > 300, fresh
         assert fresh["share"] == pytest.approx(fresh["bodyHeight"] + fresh["freeAbove"], abs=0.5)
-        # With Spend out of the panel the separator over the card is
-        # the one of Connectors, and the free height is over that one.
-        page.evaluate("document.getElementById('meta-spend').hidden = true")
+        # With Connectors · Schedule · Spend out of the panel the
+        # separator over the card is the one of Skills · Extensions ·
+        # Plugins, and the free height is over that one.
+        page.evaluate("document.getElementById('meta-apps').hidden = true")
         _deliver(page, _TWO_TASKS)
-        moved = page.evaluate(_OPEN_SECTIONS_JS, "meta-apps")
+        moved = page.evaluate(_OPEN_SECTIONS_JS, "meta-skills")
         assert [moved["headerGap"], moved["gapBelow"]] == pytest.approx([2, 0], abs=0.5), moved
         assert moved["freeAbove"] > 300, moved
-        page.evaluate("document.getElementById('meta-spend').hidden = false")
+        page.evaluate("document.getElementById('meta-apps').hidden = false")
         _deliver(page, _TWO_TASKS)
         # The user opens Task Info: it fills the panel down to the
         # card, which stays right over the strip, its separator as far
-        # under the Spend header as any other is under its own ...
+        # under the header of Connectors · Schedule · Spend as any
+        # other is under its own ...
         _toggle(page, "meta-section-info")
-        opened = page.evaluate(_OPEN_SECTIONS_JS, "meta-spend")
+        opened = page.evaluate(_OPEN_SECTIONS_JS, "meta-apps")
         assert opened["open"] == ["meta-section-info", "meta-recommendations"], opened
         assert opened["bodyHeight"] == pytest.approx(fresh["bodyHeight"], abs=0.5), opened
         assert [opened["headerGap"], opened["gapBelow"]] == pytest.approx([2, 0], abs=0.5), opened
@@ -590,7 +641,7 @@ def test_a_fresh_profile_shows_only_the_pinned_recommendations(
         # is over a separator's, and Task Info takes the card's room
         # (the card and the 4px over it, less those 6px).
         _toggle(page, "meta-recommendations")
-        folded = page.evaluate(_OPEN_SECTIONS_JS, "meta-spend")
+        folded = page.evaluate(_OPEN_SECTIONS_JS, "meta-apps")
         assert [folded["open"], folded["stored"]] == [["meta-section-info"], "1"], folded
         assert [folded["bodyHeight"], folded["text"]] == [0, ["Recommendations"]], folded
         assert folded["headerOverStrip"] == pytest.approx(6, abs=0.5), folded
@@ -779,19 +830,19 @@ def test_recommendations_show_one_card_at_a_time_and_the_next_every_30_seconds(
         assert look()["composer"] == short
         # A task taller than a third of the window (33vh of 900px) is
         # cut there and scrolls, though the folded panel has more room.
-        # In a 600px window an equal share is less than its third once
-        # Task Info, open above the card, has the other share: the
+        # In a 500px window an equal share is less than its third (165px)
+        # once Task Info, open above the card, has the other share: the
         # task is cut at the share.  The next card shows from its top.
         _deliver(page, {"type": "recommendations", "generatedAt": 1, "tasks": [words, more]})
         capped = look()
         assert capped["scrolls"] and not capped["panelOverflows"], capped
         assert capped["share"] > 297, capped
         assert capped["bodyHeight"] == pytest.approx(297, abs=0.5), capped
-        page.set_viewport_size({"width": 1400, "height": 600})
+        page.set_viewport_size({"width": 1400, "height": 500})
         _toggle(page, "meta-section-info")
         cut = look()
         assert cut["scrolls"] and not cut["panelOverflows"], cut
-        assert cut["share"] < 198, cut
+        assert cut["share"] < 165, cut
         assert cut["bodyHeight"] == pytest.approx(cut["share"], abs=0.5), cut
         assert cut["infoHeight"] == pytest.approx(cut["share"], abs=0.5), cut
         scroll_top = "document.getElementById('meta-recommendations-list').scrollTop"
@@ -806,7 +857,7 @@ def test_recommendations_show_one_card_at_a_time_and_the_next_every_30_seconds(
 
 
 # The task's progress inside the Task Info body: where the section's
-# header, the refresh button in it, the body, the progress and its
+# header, the refresh and expand buttons in it, the body, the progress and its
 # parts and the list under it lie (null for one that has no box),
 # whether the body scrolls, the headers the panel shows and how many
 # separators it draws.
@@ -823,6 +874,7 @@ _PROGRESS_JS = """
   return {
     header: box('#meta-section-info > .meta-section-hdr'),
     refresh: box('#meta-info-refresh'),
+    expand: box('#meta-section-info > .meta-section-hdr > .kiss-expand-btn'),
     body: box('#meta-section-info-body'),
     progress: box('#meta-info'),
     status: box('#meta-info-status'),
@@ -875,8 +927,10 @@ def test_the_task_progress_sits_over_the_list_in_the_task_info_body(
         # the list under its lower edge.
         assert geo["body"]["bottom"] == pytest.approx(geo["sectionsBottom"], abs=2), geo
         assert geo["scrolls"] and geo["list"]["top"] > geo["body"]["bottom"], geo
-        # The refresh button ends the header row.
-        assert geo["refresh"]["right"] == pytest.approx(geo["header"]["right"], abs=1), geo
+        # The refresh button is the last of the header row but for the
+        # button that fills the window with the section, which ends it.
+        assert geo["expand"]["right"] == pytest.approx(geo["header"]["right"], abs=1), geo
+        assert 0 <= geo["expand"]["left"] - geo["refresh"]["right"] <= 12, geo
         assert geo["header"]["top"] <= geo["refresh"]["top"], geo
         assert geo["refresh"]["bottom"] <= geo["header"]["bottom"], geo
 
@@ -1267,16 +1321,6 @@ _APPS = [
 ]
 
 
-# Two users of the machine, as the daemon reports them: the page's own,
-# its owner, and one who is away.
-_USERS: dict[str, object] = {
-    "type": "users", "me": "ann@example.org", "isOwner": True, "chat": True,
-    "users": [
-        {"email": "ann@example.org", "owner": True, "online": True, "lastLogin": 1764800000},
-        {"email": "bob@example.org", "owner": False, "online": False, "lastLogin": 1764800100},
-    ],
-}
-
 # The Skills section's three replies: the skills the agent can use
 # (`skills`), a search of the registry (`skillSearch`: one skill to add,
 # one already there) and a check that asks for a person's review
@@ -1391,12 +1435,25 @@ _SPEND_GEOMETRY_JS = """
 """
 
 
+# The Spend heatmap shows its latest week at the right edge of its
+# viewport, the weeks before it scrolled out to the left.
+_SPEND_PINNED_JS = """
+() => {
+  const v = document.querySelector('.spend-viewport');
+  return v.clientWidth > 0 && v.scrollLeft > 0
+    && Math.abs(v.scrollWidth - v.clientWidth - v.scrollLeft) <= 1;
+}
+"""
+
+
 def test_spend_heatmap_fills_the_panel_pinned_to_the_latest_week(
     browser: Browser, remote_url: str
 ) -> None:
     """The Spend heatmap lays its week columns out to the panel's width,
     reaches back to the oldest day, scrolls with its pagers and tells
-    the hovered day's cost."""
+    the hovered day's cost.  The report arrives while the Spend pane is
+    behind the Connectors tab: the heatmap is fitted when its tab is
+    picked, and comes back showing the weeks it was left on."""
     page = _open_page(browser, remote_url, 1200, height=900, global_sections=True)
     try:
         page.wait_for_selector("body.remote-desktop", state="attached")
@@ -1404,6 +1461,8 @@ def test_spend_heatmap_fills_the_panel_pinned_to_the_latest_week(
         _deliver(page, {"type": "appsStatus", "apps": _APPS, "checkedAt": 1})
         report = _spend_report()
         _deliver(page, report)
+        _pick_tab(page, "meta-spend-tab")
+        page.wait_for_function(_SPEND_PINNED_JS)
         geo = page.evaluate(_SPEND_GEOMETRY_JS)
         assert geo["total"] == "All time \u00b7 $12.10 \u00b7 300K tok \u00b7 3 tasks"
         assert (geo["cellWidth"], geo["cellHeight"]) == (11, 11), geo
@@ -1480,7 +1539,7 @@ def test_spend_heatmap_fills_the_panel_pinned_to_the_latest_week(
         for days_ago in (0, 1, 2, 3, 6, 5, 4, 200, 0):
             cell = page.locator(f'.spend-cell[data-spend-date="{_day_key(days_ago)}"]')
             # The oldest cell is scrolled out of the viewport: bring it
-            # in.  With six sections sharing the panel the Spend body
+            # in.  With three sections sharing the panel the Spend body
             # scrolls vertically too, which moves the graph: measure it
             # again where the scroll left it.
             cell.scroll_into_view_if_needed()
@@ -1550,6 +1609,19 @@ def test_spend_heatmap_fills_the_panel_pinned_to_the_latest_week(
         # A fresh reply redraws where the user left off (the oldest week).
         _deliver(page, report)
         assert page.evaluate("() => document.querySelector('.spend-viewport').scrollLeft") == 0
+        # So does the pane when its tab is picked again: behind another
+        # tab the heatmap has no width to be scrolled in.  One pager
+        # click on from the oldest week, here.
+        page.locator(".spend-nav.right").click()
+        scroll_left = "() => document.querySelector('.spend-viewport').scrollLeft"
+        left_on = page.evaluate(scroll_left)
+        assert left_on > 0
+        _pick_tab(page, "meta-apps-tab")
+        assert page.locator("#meta-spend-graph").is_hidden()
+        _pick_tab(page, "meta-spend-tab")
+        page.wait_for_function(
+            "left => document.querySelector('.spend-viewport').scrollLeft === left", arg=left_on,
+        )
     finally:
         page.close()
 
@@ -1580,6 +1652,12 @@ def test_spend_heatmap_draws_only_the_columns_the_viewport_fits(
         report["days"] = [d for d in report["days"] if d["date"] == _day_key(0)]
         report["daysByModel"] = {_day_key(0): report["daysByModel"][_day_key(0)]}
         _deliver(page, report)
+        # Drawn behind the Connectors tab, where it has no width, the
+        # heatmap has the 98-day minimum.  Picking its tab gives it its
+        # width, and the graph's ResizeObserver, which runs before the
+        # next frame is painted, fits the columns to it.
+        _pick_tab(page, "meta-spend-tab")
+        page.evaluate(_TWO_FRAMES_JS)
         geo = page.evaluate(_SPEND_GEOMETRY_JS)
         fits = (geo["viewportWidth"] + 3) // 14
         assert fits >= 15, ("setup: the widened panel fits more than the minimum", geo)
@@ -1592,13 +1670,13 @@ def test_spend_heatmap_draws_only_the_columns_the_viewport_fits(
 
 
 # The element that has the keyboard focus: its class, whether it is in
-# the Spend section, and its computed opacity.
+# the Connectors · Schedule · Spend section, and its computed opacity.
 _ACTIVE_ELEMENT_JS = """
 () => {
   const a = document.activeElement;
   return {
     cls: a.className,
-    inSpend: document.getElementById('meta-spend').contains(a),
+    inSpend: document.getElementById('meta-apps').contains(a),
     opacity: getComputedStyle(a).opacity,
   };
 }
@@ -1606,9 +1684,11 @@ _ACTIVE_ELEMENT_JS = """
 
 
 def _spend_tab_order(page: Page) -> list[dict[str, Any]]:
-    """Tab from the Spend header's refresh button until the focus leaves
-    the section; the elements focused on the way.  A pager's opacity is
-    read once its reveal transition has had time to settle."""
+    """Tab from the header's Spend refresh button until the focus leaves
+    the section, which shows the Spend pane; the elements focused on
+    the way (the picked tab of the strip, then what the pane holds).  A
+    pager's opacity is read once its reveal transition has had time to
+    settle."""
     page.focus("#meta-spend-refresh")
     order: list[dict[str, Any]] = []
     for _ in range(8):
@@ -1657,6 +1737,8 @@ def test_spend_pagers_are_keyboard_reachable_only_when_available(
         _deliver(page, {"type": "appsStatus", "apps": _APPS, "checkedAt": 1})
         report = _spend_report()
         _deliver(page, report)
+        _pick_tab(page, "meta-spend-tab")
+        page.wait_for_function(_SPEND_PINNED_JS)
         page.mouse.move(1, 1)
         # Pinned to the latest week: Earlier is available, Later is not.
         order = _spend_tab_order(page)
@@ -1688,10 +1770,8 @@ _GLOBAL_GEOMETRY_JS = """
     sectionsBottom: rect('meta-footer').top,
     scheduleTop: rect('meta-schedule-body').top,
     scheduleHeight: rect('meta-schedule-body').height,
-    usersTop: rect('meta-users-body').top,
-    usersHeight: rect('meta-users-body').height,
-    users: Array.from(document.querySelectorAll(
-      '#meta-users-list .sidebar-panel-name')).map(e => e.textContent),
+    machinesTop: rect('meta-machines-pane').top,
+    machinesHeight: rect('meta-machines-pane').height,
     skillsTop: rect('meta-skills-body').top,
     skillsHeight: rect('meta-skills-body').height,
     skills: Array.from(document.querySelectorAll(
@@ -1735,7 +1815,7 @@ def test_schedule_and_apps_sections_fill_scroll_and_launch_a_connect_task(
         posted = page.evaluate("() => window.__posted.map(m => m.type)")
         assert posted.count("getCronJobs") == 1 and posted.count("getAppsStatus") == 1
         assert posted.count("getSpendReport") == 1 and posted.count("getMachines") == 1
-        assert posted.count("getSkills") == 1 and posted.count("getUsers") == 1
+        assert posted.count("getSkills") == 1
         _deliver(page, {
             "type": "cronJobs",
             "jobs": [{
@@ -1746,39 +1826,50 @@ def test_schedule_and_apps_sections_fill_scroll_and_launch_a_connect_task(
             }],
         })
         _deliver(page, {"type": "appsStatus", "apps": _APPS, "checkedAt": "2026-09-26T11:00:00"})
-        _deliver(page, _USERS)
         _deliver(page, _SKILLS)
         _deliver(page, _spend_report())
         _deliver(page, _TWO_TASKS)
         geo = page.evaluate(_GLOBAL_GEOMETRY_JS)
-        # No running task: Task Info, Schedule, Users, Skills
-        # Extensions Plugins, Connectors (the Apps section's header),
-        # Spend and, last, the pinned Recommendations are on screen
-        # under their headers.
+        # No running task: Task Info, Machines, Skills · Extensions ·
+        # Plugins, Connectors · Schedule · Spend (the Apps section) and,
+        # last, the pinned Recommendations are on screen under their
+        # headers.
         assert geo["headers"] == [
-            "Task Info", "Schedule", "Users", "Skills · Extensions · Plugins", "Connectors",
-            "Spend", "Recommendations",
+            "Task Info", "Machines", "Skills · Extensions · Plugins",
+            "Connectors · Schedule · Spend", "Recommendations",
         ], geo
-        # The six bodies that share are equally tall and Apps scrolls;
-        # the pinned Recommendations body, last, is its card (cut at an
-        # equal share on this crowded panel), right over the strip.
-        assert geo["scheduleTop"] < geo["usersTop"] < geo["skillsTop"] < geo["appsTop"], geo
-        assert geo["scheduleHeight"] == pytest.approx(geo["appsHeight"], abs=1), geo
-        assert geo["usersHeight"] == pytest.approx(geo["appsHeight"], abs=1), geo
+        # The four bodies that share are equally tall (of the Apps
+        # section's three, the one of the tab that is picked: the
+        # Connectors grid) and Apps scrolls; the pinned Recommendations
+        # body, last, is its card (cut at an equal share on this
+        # crowded panel), right over the strip.
+        assert geo["machinesTop"] < geo["skillsTop"] < geo["appsTop"], geo
+        assert [geo["scheduleHeight"], geo["spendHeight"]] == [0, 0], geo
+        assert geo["machinesHeight"] == pytest.approx(geo["appsHeight"], abs=1), geo
         assert geo["skillsHeight"] == pytest.approx(geo["appsHeight"], abs=1), geo
         assert geo["skills"] == ["pdf", "web-design"], geo
         assert geo["skillsStatus"] == "2 skills available"
         assert geo["infoHeight"] == pytest.approx(geo["appsHeight"], abs=1), geo
-        assert geo["spendHeight"] == pytest.approx(geo["appsHeight"], abs=1), geo
         assert 0 < geo["recommendationsHeight"] <= geo["share"] + 0.5 <= geo["appsHeight"] + 1, geo
         assert geo["recommendations"] == ["Fix the parser", "Run the tests"], geo
-        assert geo["users"] == ["ann@example.org", "bob@example.org"], geo
-        assert geo["spendBottom"] < geo["recommendationsBottom"], geo
+        assert geo["appsBottom"] < geo["recommendationsBottom"], geo
         assert geo["recommendationsBottom"] == pytest.approx(geo["sectionsBottom"], abs=1), geo
         assert geo["appsScrolls"], geo
         assert geo["appsStatus"] == "1 of 40 connected"
         assert geo["firstApp"] == "app07", "connected apps are listed first"
-        assert geo["buttons"] == 40, "every app is a button: a connected one asks what to do"
+        assert geo["buttons"] == 40, "every app is a button: it opens the window of its accounts"
+        # The Schedule and the Spend body take that share in turn, each
+        # when its tab is picked, in the place the grid had.
+        for tab, body in (("schedule", "scheduleHeight"), ("spend", "spendHeight")):
+            _pick_tab(page, f"meta-{tab}-tab")
+            picked = page.evaluate(_GLOBAL_GEOMETRY_JS)
+            assert picked["appsHeight"] == 0, (tab, picked)
+            assert picked[body] == pytest.approx(picked["machinesHeight"], abs=1), (tab, picked)
+            assert picked[body] > 0 and picked["headers"] == geo["headers"], (tab, picked)
+            assert picked["recommendationsBottom"] == pytest.approx(
+                geo["sectionsBottom"], abs=1,
+            ), (tab, picked)
+        _pick_tab(page, "meta-apps-tab")
 
         # The static server never completes the websocket handshake, so
         # the page believes the daemon is down (sends are held back).
@@ -1806,18 +1897,19 @@ def test_schedule_and_apps_sections_fill_scroll_and_launch_a_connect_task(
         assert posted.count("getCronJobs") == 1 and posted.count("getAppsStatus") == 1
         assert posted.count("getSpendReport") == 1 and posted.count("getMachines") == 1
         assert posted.count("getRecommendations") == 1 and posted.count("getSkills") == 1
-        assert posted.count("getUsers") == 1
 
-        # Clicking an app that is not connected submits a connect task
-        # in a NEW chat, which takes the screen; the idle chat left
-        # behind (no task, no draft) is retired, so the open-tab records
-        # end up with the new root chat in place of the old one.
+        # "Add account" in the window of an app that is not connected
+        # submits a connect task in a NEW chat, which takes the screen
+        # (these apps are as a daemon older than accounts reports them:
+        # one account each, so no name is asked for); the idle chat
+        # left behind (no task, no draft) is retired, so the open-tab
+        # records end up with the new root chat in place of the old one.
         tabs_before = page.evaluate("() => window._testApi.openTabs()")
         chat_before = page.evaluate("() => window._testApi.getActiveTabId()")
         assert [t["id"] for t in tabs_before] == [chat_before], tabs_before
         # The shim keeps retrying the websocket and reports the daemon
         # down again after every failed attempt (sendMessage then holds
-        # the prompt back), so the "connected" report and the click run
+        # the prompt back), so the "connected" report and the clicks run
         # in one JS turn where no retry can interleave.
         submit = page.evaluate(
             """() => {
@@ -1825,6 +1917,7 @@ def test_schedule_and_apps_sections_fill_scroll_and_launch_a_connect_task(
                 data: {type: 'daemonStatus', connected: true},
               }));
               document.querySelector('.app-tile[data-app="slack"] button').click();
+              document.querySelector('.app-accounts-add').click();
               return window.__posted.filter(m => m.type === 'submit').pop() || null;
             }"""
         )
@@ -1978,8 +2071,9 @@ def test_every_connector_is_a_logo_in_colour_when_connected_and_grey_when_not(
 # The Connectors grid's boxes: how many tiles the first row holds, a
 # cell's width, whether every cell has one size, every logo is square
 # and the cells of a row touch, how far the row's first and last logos
-# are from the section header's ends (its title and its refresh
-# button), and whether the grid overflows sideways.
+# are from the section header's ends (its title and its last button,
+# the one that fills the window with the section), and whether the
+# grid overflows sideways.
 _APP_GRID_JS = """
 () => {
   const list = document.getElementById('meta-apps-list');
@@ -1995,7 +2089,8 @@ _APP_GRID_JS = """
     touching: cells.every(
       (cell, i) => i % perRow === 0 || Math.abs(cell.left - cells[i - 1].right) < 0.5),
     left: logos[0].left - box(document.querySelector('#meta-apps .meta-section-toggle')).left,
-    right: box(document.getElementById('meta-apps-refresh')).right - logos[perRow - 1].right,
+    right: box(document.querySelector('#meta-apps > .meta-section-hdr > .kiss-expand-btn')).right
+      - logos[perRow - 1].right,
     overflows: list.scrollWidth > list.clientWidth,
   };
 }
@@ -2005,6 +2100,77 @@ _DRAWER_OPEN_JS = (
     "() => Math.abs(document.getElementById('meta-panel')"
     ".getBoundingClientRect().right - innerWidth) < 1"
 )
+
+# The boxes of the Connectors grid's tiles and of the window of an
+# app's accounts (null when none is open), in the grid's own
+# coordinates (a scroll and a drawer that is still sliding in move none
+# of them), and whether the grid overflows sideways.
+_APP_BOXES_JS = """
+() => {
+  const list = document.getElementById('meta-apps-list');
+  const origin = list.getBoundingClientRect();
+  const rect = el => {
+    const r = el.getBoundingClientRect();
+    const x = -origin.left;
+    const y = list.scrollTop - origin.top;
+    return {left: r.left + x, right: r.right + x, top: r.top + y, bottom: r.bottom + y};
+  };
+  const pane = list.querySelector('.app-accounts');
+  return {
+    tiles: Array.from(list.querySelectorAll('.app-tile'), rect),
+    window: pane && rect(pane),
+    overflows: list.scrollWidth > list.clientWidth,
+  };
+}
+"""
+
+# Whether the open window of an app's accounts fits: `out` names what
+# of it sticks out of its box sideways or is cut short on its line,
+# `cut` is how much the panel, which does not scroll, cuts off, in the
+# whole pixels a browser counts, and `gap` how far from the panel's
+# bottom edge the bottom strip ends, in hundredths of a pixel: half a
+# pixel of the strip under the edge is nothing to `cut`.
+_APP_WINDOW_FIT_JS = """
+() => {
+  const panel = document.getElementById('meta-panel');
+  const strip = document.getElementById('meta-footer');
+  const gap = panel.getBoundingClientRect().bottom - strip.getBoundingClientRect().bottom;
+  const pane = document.querySelector('#meta-apps-list .app-accounts-window');
+  const box = pane.getBoundingClientRect();
+  const out = [];
+  for (const el of pane.querySelectorAll('button, span, input, div, li, label')) {
+    if (!el.getClientRects().length) continue;
+    const b = el.getBoundingClientRect();
+    if (b.left < box.left - 0.5 || b.right > box.right + 0.5 ||
+        (el.tagName !== 'INPUT' && el.scrollWidth > el.clientWidth + 1))
+      out.push((el.textContent || el.getAttribute('aria-label')).slice(0, 30));
+  }
+  return {out, cut: panel.scrollHeight - panel.clientHeight, gap: Math.round(100 * gap) / 100};
+}
+"""
+
+
+def _apps_with_accounts(accounts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """``_APPS`` as a daemon that knows of accounts reports them: the
+    connected app, whose tile is the grid's first, has *accounts*."""
+    return [
+        {**app, "gateway": True, "oneAccount": "",
+         "accounts": accounts if app["authenticated"] else []}
+        for app in _APPS
+    ]
+
+
+def _app_window(page: Page) -> Locator:
+    """The window of an app's accounts: its box in the Connectors grid."""
+    return page.locator("#meta-apps-list > .app-accounts")
+
+
+def _press(target: Locator, touch: bool) -> None:
+    """Tap *target* with a finger, or click it with the mouse."""
+    if touch:
+        target.tap()
+    else:
+        target.click()
 
 
 @pytest.mark.parametrize(
@@ -2018,9 +2184,14 @@ def test_the_connectors_grid_fills_the_panel_column_with_square_tiles(
 ) -> None:
     """The Connectors tiles are equal cells that touch, each a square
     logo, as many to a row as the panel's column fits: the row starts
-    under the section's title and ends under its refresh button, and
+    under the section's title and ends under its header's last button, and
     nothing overflows sideways, in a panel dragged narrow too.  A
-    finger's tile is larger than a mouse's."""
+    finger's tile is larger than a mouse's.  The window of an app's
+    accounts is a box of the grid under its tile's row; nothing sticks
+    out of it, and the panel cuts none of it off: with more accounts
+    than the panel has room for, the grid's body scrolls to the rest,
+    and the bottom strip still ends at the panel's edge, in a panel
+    whose rows are not whole pixels tall too."""
     storage = {"kiss-meta-w": str(panel_width)} if panel_width else None
     page = _open_page(
         browser, remote_url, width, global_sections=True, storage=storage, touch=touch,
@@ -2037,41 +2208,98 @@ def test_the_connectors_grid_fills_the_panel_column_with_square_tiles(
         assert not grid["overflows"], grid
         assert grid["perRow"] >= per_row and cell <= grid["cell"] < 1.5 * cell, grid
 
-        # The question about the connected app, whose tile is the first, is
-        # asked in the grid: a box under the first row and as wide as the
-        # grid.  The row's tiles stay where they are, the rows after it move
-        # down by one height, and nothing overflows sideways.
+        # The window of the accounts of the connected app, whose tile is
+        # the first, opens in the grid: a box under the first row and as
+        # wide as the grid.  The row's tiles stay where they are, the rows
+        # after it move down by one height, and nothing overflows
+        # sideways.  One account takes tasks from two chats, the other
+        # has the longest name a machine accepts.
+        two: list[dict[str, Any]] = [
+            {"name": "default", "channel": {"chats": ["#general", "#eng"], "error": ""}},
+            {"name": "the_longest_name_a_machine_takes", "channel": None},
+        ]
+        _deliver(page, {"type": "appsStatus", "apps": _apps_with_accounts(two), "checkedAt": 2})
         before = page.evaluate(_APP_BOXES_JS)["tiles"]
-        first = page.locator(".app-tile").first
-        _ask_with_the_daemon_up(page, first.tap if touch else first.click)
-        asked = page.evaluate(_APP_BOXES_JS)
-        ask, after = asked["ask"], asked["tiles"]
+        _press(page.locator(".app-tile").first, touch)
+        opened = page.evaluate(_APP_BOXES_JS)
+        pane, after = opened["window"], opened["tiles"]
         row = grid["perRow"]
         lefts, tops = ([tile[side] for tile in before] for side in ("left", "top"))
         assert [tile["left"] for tile in after] == pytest.approx(lefts, abs=0.5)
         assert [tile["top"] for tile in after[:row]] == pytest.approx(tops[:row], abs=0.5)
         moved = [now["top"] - was for was, now in zip(tops[row:], after[row:], strict=True)]
         assert moved == pytest.approx([moved[0]] * len(moved), abs=0.5), moved
-        assert moved[0] >= ask["bottom"] - ask["top"] > 0, (moved, ask)
-        assert before[0]["bottom"] - 0.5 <= ask["top"], asked
-        assert ask["bottom"] <= after[row]["top"] + 0.5, asked
-        assert after[0]["left"] - 0.5 <= ask["left"], asked
-        assert ask["right"] <= after[row - 1]["right"] + 0.5, asked
-        assert not asked["overflows"], asked
+        assert moved[0] >= pane["bottom"] - pane["top"] > 0, (moved, pane)
+        assert before[0]["bottom"] - 0.5 <= pane["top"], opened
+        assert pane["bottom"] <= after[row]["top"] + 0.5, opened
+        assert after[0]["left"] - 0.5 <= pane["left"], opened
+        assert pane["right"] <= after[row - 1]["right"] + 0.5, opened
+        assert not opened["overflows"], opened
         assert page.locator(".kiss-notification").count() == 0
+
+        # Nothing sticks out of the window and the panel cuts nothing
+        # off: as it opened, with the question of an account's trash,
+        # and with the form that adds an account.
+        window = _app_window(page)
+        fits = {"out": [], "cut": 0, "gap": 0}
+        assert page.evaluate(_APP_WINDOW_FIT_JS) == fits
+        _press(window.locator(".sidebar-item-delete").first, touch)
+        assert page.evaluate(_APP_WINDOW_FIT_JS) == fits
+        _press(window.locator(".app-accounts-add"), touch)
+        assert page.evaluate(_APP_WINDOW_FIT_JS) == fits
+
+        # More accounts than the panel has room for: the grid's body
+        # scrolls to the rest of the window, and stays where it was
+        # scrolled to when the viewport gets shorter; the last account
+        # can be reached.
+        many = [{"name": f"account_{i:02d}", "channel": None} for i in range(12)]
+        _deliver(page, {"type": "appsStatus", "apps": _apps_with_accounts(many), "checkedAt": 3})
+        assert page.evaluate(_APP_WINDOW_FIT_JS) == fits
+        body = page.locator("#meta-apps-list")
+        assert body.evaluate("list => list.scrollHeight - list.clientHeight") > 120
+        body.evaluate("list => { list.scrollTop = 120; }")
+        page.set_viewport_size({"width": width, "height": 600})
+        page.evaluate(_TWO_FRAMES_JS)
+        assert page.evaluate(_APP_WINDOW_FIT_JS) == fits
+        assert body.evaluate("list => list.scrollTop") == 120
+        last = window.locator(".app-account").last
+        _press(last.locator(".sidebar-item-delete"), touch)
+        asking = ["Use for tasks", "Delete", "Cancel"]
+        assert last.locator("button:visible").all_text_contents() == asking
+
+        # Rows that are not whole pixels tall, as the fonts of Windows
+        # make them and a margin does here: the body gets what the panel
+        # has to the fraction of a pixel.  Sized in the whole pixels of
+        # the panel's scrollHeight it left up to half a pixel of the
+        # strip cut off, and the equal share measured from that grew
+        # the half into more.
+        page.add_style_tag(content="#meta-apps-tabs { margin-bottom: 6.3px; }")
+        _deliver(page, {"type": "appsStatus", "apps": _apps_with_accounts(many), "checkedAt": 4})
+        assert page.evaluate(_APP_WINDOW_FIT_JS) == fits
     finally:
         page.close()
 
 
-# Two connected apps, two that are not (one of them without a logo) and
-# one whose check failed.  The grid shows GitHub, WhatsApp, IRC,
-# Matrix, Slack.
+# Why an app has one account on a machine: a sentence like the one
+# WhatsApp's agent has.
+_ONE_PHONE = "WhatsApp has one account on this machine: its bridge is paired with one phone."
+
+# Two connected apps (GitHub with two accounts and no gateway mode,
+# WhatsApp with the one account it can have), two that are not (one of
+# them without a logo) and one whose check failed.  The grid shows
+# GitHub, WhatsApp, IRC, Matrix, Slack.
 _FEW_APPS: list[dict[str, Any]] = [
-    {"name": "slack", "label": "Slack", "authenticated": False, "error": ""},
-    {"name": "whatsapp", "label": "WhatsApp", "authenticated": True, "error": ""},
-    {"name": "matrix", "label": "Matrix", "authenticated": None, "error": "TimeoutError: slow"},
-    {"name": "github", "label": "GitHub", "authenticated": True, "error": ""},
-    {"name": "irc", "label": "IRC", "authenticated": False, "error": ""},
+    {"name": "slack", "label": "Slack", "authenticated": False, "error": "", "gateway": True,
+     "oneAccount": "", "accounts": []},
+    {"name": "whatsapp", "label": "WhatsApp", "authenticated": True, "error": "", "gateway": True,
+     "oneAccount": _ONE_PHONE, "accounts": [{"name": "default", "channel": None}]},
+    {"name": "matrix", "label": "Matrix", "authenticated": None, "error": "TimeoutError: slow",
+     "gateway": True, "oneAccount": "", "accounts": []},
+    {"name": "github", "label": "GitHub", "authenticated": True, "error": "", "gateway": False,
+     "oneAccount": "",
+     "accounts": [{"name": "default", "channel": None}, {"name": "work", "channel": None}]},
+    {"name": "irc", "label": "IRC", "authenticated": False, "error": "", "gateway": True,
+     "oneAccount": "", "accounts": []},
 ]
 
 # The outline around the logo of the app with the given name, and the
@@ -2094,15 +2322,17 @@ def _connect_submits(page: Page) -> list[dict[str, Any]]:
 
 
 def _connect_with_the_daemon_up(page: Page, activate: Callable[[], None]) -> dict[str, Any]:
-    """Activate a connector tile while the page believes the daemon is up.
+    """Launch a task from the window of an app's accounts while the
+    page believes the daemon is up.
 
     The shim reports the daemon down after every failed attempt to
     reach it, and the page holds a prompt back while it is down.  A
     report that lands between the ``connected`` delivered here and the
-    activation leaves the tile as it was, so both are done again.
+    activation leaves the window as it was, so both are done again.
 
     Args:
-        activate: Presses or taps the tile.
+        activate: Presses or taps the control that launches the task
+            ("Add account", the Add of its form).
 
     Returns:
         The one prompt the activation submitted.
@@ -2117,54 +2347,52 @@ def _connect_with_the_daemon_up(page: Page, activate: Callable[[], None]) -> dic
     return submit
 
 
-# The boxes of the Connectors grid's tiles and of the question about an
-# app (null when nothing is asked), in the grid's own coordinates (a
-# scroll and a drawer that is still sliding in move none of them), and
-# whether the grid overflows sideways.
-_APP_BOXES_JS = """
+# The window of an app's accounts as it reads (null when none is open):
+# its title; of each account its name, the line under it and its
+# buttons that show (their text, else their label, and whether one is
+# disabled); the line that tells there is none; whether "Add account"
+# shows; why the app has one account; and of the form that adds one
+# its field's value, its hint and whether its Add is disabled.
+_APP_WINDOW_JS = """
 () => {
-  const list = document.getElementById('meta-apps-list');
-  const origin = list.getBoundingClientRect();
-  const rect = el => {
-    const r = el.getBoundingClientRect();
-    const x = -origin.left;
-    const y = list.scrollTop - origin.top;
-    return {left: r.left + x, right: r.right + x, top: r.top + y, bottom: r.bottom + y};
-  };
-  const ask = list.querySelector('.app-ask');
+  const pane = document.querySelector('#meta-apps-list > .app-accounts');
+  if (!pane) return null;
+  const shown = el => el.getClientRects().length > 0;
+  const text = el => (shown(el) ? el.textContent : null);
+  const form = pane.querySelector('form');
   return {
-    tiles: Array.from(list.querySelectorAll('.app-tile'), rect),
-    ask: ask && rect(ask),
-    overflows: list.scrollWidth > list.clientWidth,
+    title: pane.querySelector('.app-accounts-title').textContent,
+    rows: Array.from(pane.querySelectorAll('.app-account'), row => [
+      row.dataset.rowKey,
+      (row.querySelector('.sidebar-panel-sub') || {textContent: ''}).textContent,
+      Array.from(row.querySelectorAll('button')).filter(shown).map(
+        b => (b.textContent || b.getAttribute('aria-label')) + (b.disabled ? ' (disabled)' : '')),
+    ]),
+    empty: text(pane.querySelector('.app-accounts-empty')),
+    add: shown(pane.querySelector('.app-accounts-add')),
+    reason: text(pane.querySelector('.app-accounts-reason')),
+    form: form && [
+      form.elements.account.value,
+      form.querySelector('.app-account-hint').textContent,
+      form.querySelector('.sidebar-inline-form-save').disabled,
+    ],
   };
 }
 """
 
-
-def _ask_with_the_daemon_up(page: Page, activate: Callable[[], None]) -> Locator:
-    """Activate a connected tile while the page believes the daemon is up.
-
-    The page asks nothing while the daemon is away, whose buttons could
-    do nothing (see :func:`_connect_with_the_daemon_up`), so the report
-    and the activation are done again until the question is on screen.
-
-    Args:
-        activate: Presses or taps the tile.
-
-    Returns:
-        The question about the app: its box in the Connectors grid.
-    """
-    question = page.locator("#meta-apps-list > .app-ask")
-    for _ in range(3):
-        _deliver(page, {"type": "daemonStatus", "connected": True})
-        activate()
-        if question.count():
-            break
-    assert question.count() == 1
-    return question
+# The accessible name of the control that has the keyboard.
+_FOCUSED_LABEL_JS = "() => document.activeElement.getAttribute('aria-label')"
 
 
-def test_a_connector_is_named_by_the_pointer_and_the_keyboard_and_connects_on_enter(
+# The app whose tile has the keyboard, ringed (false when another
+# control has it).
+_FOCUSED_TILE_JS = (
+    "() => document.activeElement.matches('.app-tile-main:focus-visible') && "
+    "document.activeElement.parentElement.dataset.app"
+)
+
+
+def test_a_connector_is_named_by_the_pointer_and_the_keyboard_and_enter_opens_its_accounts(
     browser: Browser, remote_url: str
 ) -> None:
     """A tile shows no name, so the status line says it: the name and
@@ -2172,14 +2400,19 @@ def test_a_connector_is_named_by_the_pointer_and_the_keyboard_and_connects_on_en
     focused, else the count.  The text keeps to the line it has, so the
     grid stays where the pointer is.  Tab reaches every tile, ringed, a
     connected app's too (its logo is all it shows of the app); Enter
-    asks what to do with a connected app, the safe answer focused, and
-    Escape takes the question back; Enter on the question's Disconnect
-    gives the focus back to the tile, and the line tells of the action
-    and of what went wrong with it all the same, the refresh button
-    turning until the action is answered, whatever a regular check
-    answers meanwhile; Enter connects the
-    focused app that is not connected, whose tile then pulses in the
-    working colour, unless the user asked for less motion."""
+    opens the window of the app's accounts, a named group whose close
+    button gets the keyboard, and Escape closes it and gives the focus
+    back to the tile.  In the window Tab goes over an account's
+    buttons, each named with the account and the app; Enter on the
+    trash asks Delete or Cancel, the safe answer focused; Enter on
+    Delete disconnects that account, and the line tells of the action
+    and of what went wrong with it, the refresh button turning and the
+    account's buttons disabled until the action is answered, whatever
+    a regular check answers meanwhile.  Enter on "Add account" asks the
+    account's name, and Enter in that form launches the task that
+    connects it: the account is listed as being connected and the tile
+    pulses in the working colour, unless the user asked for less
+    motion."""
     page = _open_page(browser, remote_url, 1200, global_sections=True)
     try:
         page.wait_for_selector("body.remote-desktop", state="attached")
@@ -2187,7 +2420,7 @@ def test_a_connector_is_named_by_the_pointer_and_the_keyboard_and_connects_on_en
         status = page.locator("#meta-apps-status")
         slack = page.locator('.app-tile[data-app="slack"]')
         count = "2 of 5 connected"
-        off = ": not connected. Click to connect in a new task"
+        off = ": not connected. Click to add an account"
         assert status.text_content() == count
         line, tile = status.bounding_box(), slack.bounding_box()
         assert line is not None and tile is not None
@@ -2198,51 +2431,75 @@ def test_a_connector_is_named_by_the_pointer_and_the_keyboard_and_connects_on_en
         # The text is longer than the panel is wide: it is cut, on its line.
         assert status.evaluate("line => line.scrollWidth > line.clientWidth")
         assert status.bounding_box() == line and slack.bounding_box() == tile
-        on = ": connected. Click to disconnect"
+        github = "GitHub: 2 accounts connected. Click to manage its accounts"
+        whatsapp = "WhatsApp: connected. Click to manage its accounts"
         page.locator('.app-tile[data-app="github"]').hover()
-        assert status.text_content() == "GitHub" + on
+        assert status.text_content() == github
         page.locator("#task-input").hover()
         assert status.text_content() == count
 
-        # Tab stops at the connected apps first.
-        page.locator("#meta-apps-refresh").focus()
-        for name, label in (("github", "GitHub"), ("whatsapp", "WhatsApp")):
+        # From the picked tab of the strip, Tab stops at the connected
+        # apps first.
+        page.locator("#meta-apps-tab").focus()
+        for name, text in (("github", github), ("whatsapp", whatsapp)):
             page.keyboard.press("Tab")
-            assert page.evaluate("() => document.activeElement.parentElement.dataset.app") == name
+            assert page.evaluate(_FOCUSED_TILE_JS) == name
             assert page.evaluate(_APP_LOGO_JS, name)[:2] == ["solid", "1px"]
-            assert status.text_content() == label + on
-        # Enter asks what to do with a connected app and launches nothing:
-        # Cancel has the focus, and Escape gives it back to the tile.
-        question = _ask_with_the_daemon_up(page, functools.partial(page.keyboard.press, "Enter"))
-        assert question.locator("button").all_text_contents() == ["Disconnect", "Cancel"]
-        assert page.evaluate("() => document.activeElement.textContent") == "Cancel"
+            assert status.text_content() == text
+        # Enter opens the window of the app's accounts and launches
+        # nothing: its close button has the focus, and Escape closes the
+        # window and gives the focus back to the tile.  WhatsApp has the
+        # one account it can have: the window says why none can be added.
+        page.keyboard.press("Enter")
+        trash = "Delete the account default of WhatsApp"
+        assert page.evaluate(_APP_WINDOW_JS) == {
+            "title": "WhatsApp accounts", "rows": [["default", "", ["Use for tasks", trash]]],
+            "empty": None, "add": False, "reason": _ONE_PHONE, "form": None,
+        }
+        assert page.get_by_role("group", name="WhatsApp accounts").count() == 1
+        assert page.evaluate(_FOCUSED_LABEL_JS) == "Close WhatsApp accounts"
+        assert page.evaluate(_APP_LOGO_JS, "whatsapp")[:2] == ["solid", "2px"]
+        assert status.text_content() == count
         page.keyboard.press("Escape")
-        question.wait_for(state="detached")
-        assert page.evaluate(
-            "() => document.activeElement.parentElement.dataset.app"
-        ) == "whatsapp"
-        assert _connect_submits(page) == []
-        # Enter on Disconnect: the tile has the keyboard's focus again,
-        # which the line would name; it says what is under way instead,
-        # then what the daemon answered, in the error colour.  The action
-        # is followed until that answer: no report of the shim, which has
-        # no daemon to reach, may end it meanwhile.
-        _hold_the_daemon_up(page)
-        _ask_with_the_daemon_up(page, functools.partial(page.keyboard.press, "Enter"))
+        assert _app_window(page).count() == 0
+        assert page.evaluate(_FOCUSED_TILE_JS) == "whatsapp"
+        # Escape closes it from the tile too, a Shift+Tab back from the
+        # close button.
+        page.keyboard.press("Enter")
         page.keyboard.press("Shift+Tab")
-        assert page.evaluate("() => document.activeElement.textContent") == "Disconnect"
+        assert page.evaluate(_FOCUSED_TILE_JS) == "whatsapp"
+        page.keyboard.press("Escape")
+        assert _app_window(page).count() == 0
+        assert page.evaluate(_FOCUSED_TILE_JS) == "whatsapp"
+        assert _connect_submits(page) == []
+        # In the window Tab goes over the account's buttons.  Enter on
+        # its trash asks: Cancel has the focus.  Enter on Delete: the
+        # line says what is under way, then what the daemon answered, in
+        # the error colour.  The action is followed until that answer:
+        # no report of the shim, which has no daemon to reach, may end
+        # it meanwhile.
+        _hold_the_daemon_up(page)
+        page.keyboard.press("Enter")
+        page.keyboard.press("Tab")
+        assert page.evaluate(_FOCUSED_LABEL_JS) == "Use the account default of WhatsApp for tasks"
+        page.keyboard.press("Tab")
+        assert page.evaluate(_FOCUSED_LABEL_JS) == trash
+        page.keyboard.press("Enter")
+        assert page.evaluate(_FOCUSED_LABEL_JS) == "Keep the account default of WhatsApp"
+        page.keyboard.press("Shift+Tab")
+        assert page.evaluate(_FOCUSED_LABEL_JS) == trash
         page.keyboard.press("Enter")
         sent: list[dict[str, Any]] = page.evaluate(
             "() => window.__posted.filter(m => m.type === 'appAction')"
         )
-        assert [(m["action"], m["app"]) for m in sent] == [("disconnect", "whatsapp")]
-        assert page.evaluate(
-            "() => document.activeElement.matches('.app-tile-main:focus-visible') && "
-            "document.activeElement.parentElement.dataset.app"
-        ) == "whatsapp"
+        assert sent == [
+            {"type": "appAction", "action": "disconnect", "app": "whatsapp", "account": "default"},
+        ]
+        busy = ["default", "", ["Use for tasks (disabled)", "Delete (disabled)", "Cancel"]]
+        assert page.evaluate(_APP_WINDOW_JS)["rows"] == [busy]
         assert status.text_content() == "Disconnecting WhatsApp\u2026"
-        # A regular check that answers meanwhile leaves the line and
-        # the turning refresh button to the action.
+        # A regular check that answers meanwhile leaves the line, the
+        # turning refresh button and the account's row to the action.
         turning = (
             "() => getComputedStyle("
             "document.querySelector('#meta-apps-refresh svg')).animationName"
@@ -2250,16 +2507,25 @@ def test_a_connector_is_named_by_the_pointer_and_the_keyboard_and_connects_on_en
         _deliver(page, {"type": "appsStatus", "apps": _FEW_APPS, "checkedAt": 2})
         assert status.text_content() == "Disconnecting WhatsApp\u2026"
         assert page.evaluate(turning) != "none"
-        kept = "WhatsApp still shows as connected after the disconnect."
+        assert page.evaluate(_APP_WINDOW_JS)["rows"] == [busy]
+        kept = 'The account "default" of WhatsApp still shows as connected after the disconnect.'
         _deliver(page, {
             "type": "appsStatus", "apps": _FEW_APPS, "action": "disconnect",
-            "app": "whatsapp", "error": kept,
+            "app": "whatsapp", "account": "default", "error": kept,
         })
         assert status.text_content() == kept
         assert status.evaluate("line => line.classList.contains('is-error')")
         assert page.evaluate(turning) == "none"
+        # Delete can be pressed again.  Escape takes the question back,
+        # and a second one closes the window.
+        asking = ["default", "", ["Use for tasks", "Delete", "Cancel"]]
+        assert page.evaluate(_APP_WINDOW_JS)["rows"] == [asking]
+        page.keyboard.press("Escape")
+        assert page.evaluate(_FOCUSED_LABEL_JS) == trash
+        page.keyboard.press("Escape")
+        assert _app_window(page).count() == 0
         page.keyboard.press("Tab")
-        assert page.evaluate("() => document.activeElement.parentElement.dataset.app") == "irc"
+        assert page.evaluate(_FOCUSED_TILE_JS) == "irc"
         assert page.evaluate(_APP_LOGO_JS, "irc")[:2] == ["solid", "1px"]
         assert status.text_content() == "IRC" + off
         # The pointer's tile comes first; the keyboard's is back once it leaves.
@@ -2269,17 +2535,46 @@ def test_a_connector_is_named_by_the_pointer_and_the_keyboard_and_connects_on_en
         assert status.text_content() == "IRC" + off
         page.keyboard.press("Tab")
         assert status.text_content() == (
-            "Matrix: status unknown (TimeoutError: slow). Click to connect in a new task"
+            "Matrix: status unknown (TimeoutError: slow). Click to add an account"
         )
 
+        # The window of an app with no account says so (here: why its
+        # accounts are not known) and offers to add one.  Enter on "Add
+        # account" asks the account's name, `default` while no account
+        # has it; what is typed is told as the name it makes, and Enter
+        # launches the task that connects that account.
+        page.keyboard.press("Enter")
+        page.keyboard.press("Tab")
+        assert page.evaluate(_FOCUSED_LABEL_JS) == "Add a Matrix account"
+        page.keyboard.press("Enter")
+        assert page.evaluate(_APP_WINDOW_JS) == {
+            "title": "Matrix accounts", "rows": [],
+            "empty": "The accounts could not be checked (TimeoutError: slow).",
+            "add": False, "reason": None,
+            "form": ["default", 'It will be called "default".', False],
+        }
+        assert page.evaluate(_FOCUSED_LABEL_JS) == "Name of the new Matrix account"
+        page.keyboard.type("Work Bot")
+        named = ["Work Bot", 'It will be called "work_bot".', False]
+        assert page.evaluate(_APP_WINDOW_JS)["form"] == named
         submit = _connect_with_the_daemon_up(page, functools.partial(page.keyboard.press, "Enter"))
-        assert submit["prompt"].startswith('Connect my Matrix app: authenticate the "matrix"')
+        assert submit["prompt"].startswith(
+            'Connect the account "work_bot" of my Matrix app: authenticate the "matrix" '
+            'third-party agent (run_agent with agent "matrix" and options '
+            '{"workspace": "work_bot"}).'
+        )
+        assert page.evaluate(_APP_WINDOW_JS) == {
+            "title": "Matrix accounts",
+            "rows": [["work_bot", "A task is connecting this account\u2026", []]],
+            "empty": None, "add": True, "reason": None, "form": None,
+        }
+        # The tile says so too, and stays a button: its window is where
+        # the task's account is.
+        connecting = "A task is connecting Matrix. Click to add an account"
         matrix = page.locator('.app-tile[data-app="matrix"] button')
-        assert matrix.is_disabled()
-        assert matrix.get_attribute("aria-label") == "A task is connecting Matrix"
-        # The disabled tile is named like any other.
+        assert matrix.is_enabled() and matrix.get_attribute("aria-label") == connecting
         page.locator('.app-tile[data-app="matrix"]').hover()
-        assert status.text_content() == "A task is connecting Matrix"
+        assert status.text_content() == connecting
         assert page.evaluate(_APP_LOGO_JS, "matrix")[2] == "blink-pending"
         page.emulate_media(reduced_motion="reduce")
         assert page.evaluate(_APP_LOGO_JS, "matrix")[2] == "none"
@@ -2287,93 +2582,126 @@ def test_a_connector_is_named_by_the_pointer_and_the_keyboard_and_connects_on_en
         page.close()
 
 
-def test_on_a_phone_a_tap_names_a_connector_and_a_second_tap_connects_it(
+def test_on_a_phone_a_tap_opens_the_window_of_a_connectors_accounts(
     browser: Browser, remote_url: str
 ) -> None:
-    """A finger cannot hover, so a logo it does not know would cost a
-    task to find out: the first tap on a tile only selects it, ringed,
-    and the status line names it; a tap on another tile selects that
-    one, a tap elsewhere none; the second tap on the selected tile
-    connects its app.  A connected app costs nothing to ask about: its
-    first tap asks what to do with it, in a box of the grid under the
-    app's row that the screen holds, and the tap on the badge of an app
-    that takes tasks asks whether to stop its channel."""
-    page = _open_page(browser, remote_url, 390, 844, global_sections=True, touch=True)
+    """A finger cannot hover and a tile shows no name: a tap opens the
+    window of the app's accounts, which names the app and launches
+    nothing; its tile is ringed, a tap on another tile moves the window
+    there, and the status line names no tile for a finger.  The window
+    is in the grid, under the row of its app's tile and inside the
+    screen.  The phone is a short one (667px), where the grid's share
+    of the drawer is too short for a row of tiles and the window under
+    it: the grid's body is as tall as the two while the window is open
+    and has its share again once it is closed.  An account's trash
+    asks Delete or Cancel.  The logo of an app that takes tasks carries
+    a badge, and "Stop channel" in the window says so to the daemon.
+    "Add account" asks the account's name, and its Add launches the
+    task that connects it."""
+    page = _open_page(browser, remote_url, 390, 667, global_sections=True, touch=True)
     try:
         page.locator("#meta-drawer-btn").tap()
         page.wait_for_function(_DRAWER_OPEN_JS)
         _deliver(page, {"type": "appsStatus", "apps": _FEW_APPS, "checkedAt": 1})
         status = page.locator("#meta-apps-status")
         slack = page.locator('.app-tile[data-app="slack"]')
-
-        slack.tap()
-        assert status.text_content() == "Slack is not connected. Tap again to connect."
-        assert page.evaluate(_APP_LOGO_JS, "slack")[:2] == ["solid", "2px"]
         github = page.locator('.app-tile[data-app="github"]')
         body = page.locator("#meta-apps-list")
+        window = _app_window(page)
+        count = "2 of 5 connected"
         share = body.bounding_box()
-        question = _ask_with_the_daemon_up(page, github.tap)
-        assert status.text_content() == "GitHub: connected"
+
+        slack.tap()
+        assert page.evaluate(_APP_WINDOW_JS) == {
+            "title": "Slack accounts", "rows": [], "empty": "No account is connected yet.",
+            "add": True, "reason": None, "form": None,
+        }
+        assert status.text_content() == count
+        assert page.evaluate(_APP_LOGO_JS, "slack")[:2] == ["solid", "2px"]
+        github.tap()
+        assert page.evaluate(_APP_WINDOW_JS)["rows"] == [
+            ["default", "", ["Delete the account default of GitHub"]],
+            ["work", "", ["Delete the account work of GitHub"]],
+        ]
+        assert status.text_content() == count
         assert page.evaluate(_APP_LOGO_JS, "slack")[0] == "none"
         assert page.evaluate(_APP_LOGO_JS, "github")[:2] == ["solid", "2px"]
-        # The question is in the Connectors subpanel, under the row of the
-        # app's tile and inside the screen; no notification asks it.  The
+        # The window is in the Connectors subpanel, under the row of the
+        # app's tile and inside the screen; no notification shows it.  The
         # subpanel's body, a share of the drawer too short for the two, is
-        # as tall as they are while it asks: both are in view.
-        box, tile, grid = question.bounding_box(), github.bounding_box(), body.bounding_box()
+        # as tall as they are while it is open: both are in view.
+        box, tile, grid = window.bounding_box(), github.bounding_box(), body.bounding_box()
         assert box is not None and tile is not None and grid is not None and share is not None
         assert box["x"] >= 0 and box["x"] + box["width"] <= 390, box
         assert box["y"] >= tile["y"] + tile["height"], (box, tile)
         assert share["height"] < tile["height"] + box["height"], (share, tile, box)
         assert tile["y"] >= grid["y"] - 0.5, (tile, grid)
         assert box["y"] + box["height"] <= grid["y"] + grid["height"] + 0.5, (box, grid)
-        assert question.locator(".app-ask-title").text_content() == "GitHub"
-        assert question.locator(".app-ask-message").text_content() == (
-            "GitHub is connected. Disconnect it?"
-        )
         assert page.locator(".kiss-notification").count() == 0
-        question.locator("button", has_text="Cancel").tap()
-        question.wait_for(state="detached")
+        # The trash of an account asks, and Cancel takes the question
+        # back; the close button closes the window.
+        work = window.locator('.app-account[data-row-key="work"]')
+        work.locator(".sidebar-item-delete").tap()
+        assert work.locator("button:visible").all_text_contents() == ["Delete", "Cancel"]
+        work.locator(".sidebar-confirm-no").tap()
+        assert work.locator("button:visible").count() == 1
+        window.locator(".app-accounts-close").tap()
+        assert window.count() == 0
         assert body.bounding_box() == pytest.approx(share, abs=0.5), "the body has its share again"
-        status.tap()
-        assert status.text_content() == "2 of 5 connected"
         assert page.evaluate(_APP_LOGO_JS, "github")[0] == "none"
 
-        # An app that takes tasks carries a badge on its corner; a tap on
-        # it asks whether to stop the channel, and Stop channel says so
-        # to the daemon.
-        channel = {"gateway": True, "channel": {"chats": ["#eng"], "error": ""}}
-        apps = [{**app, **channel} if app["name"] == "whatsapp" else app for app in _FEW_APPS]
+        # The logo of an app with an account that takes tasks carries a
+        # badge on its corner; "Stop channel" on that account's row says
+        # so to the daemon.  The action is followed until its answer (see
+        # _hold_the_daemon_up).
+        taking = [{"name": "default", "channel": {"chats": ["#eng"], "error": ""}}]
+        apps = [
+            {**app, "accounts": taking} if app["name"] == "whatsapp" else app for app in _FEW_APPS
+        ]
         _deliver(page, {"type": "appsStatus", "apps": apps, "checkedAt": 2})
         whatsapp = page.locator('.app-tile[data-app="whatsapp"]')
         tile, badge = whatsapp.bounding_box(), whatsapp.locator(".app-channel-badge").bounding_box()
         assert tile is not None and badge is not None
         assert badge["x"] + badge["width"] / 2 > tile["x"] + tile["width"] / 2
         assert badge["y"] + badge["height"] / 2 < tile["y"] + tile["height"] / 2
-        sent: list[dict[str, Any]] = []
-        for _ in range(3):
-            question = _ask_with_the_daemon_up(page, whatsapp.tap)
-            assert question.locator("button").all_text_contents() == ["Stop channel", "Cancel"]
-            _deliver(page, {"type": "daemonStatus", "connected": True})
-            question.locator("button", has_text="Stop channel").tap()
-            sent = page.evaluate("() => window.__posted.filter(m => m.type === 'appAction')")
-            if sent:
-                break
-        assert [(m["action"], m["app"]) for m in sent] == [("stopChannel", "whatsapp")]
+        whatsapp.tap()
+        trash = "Delete the account default of WhatsApp"
+        assert page.evaluate(_APP_WINDOW_JS)["rows"] == [
+            ["default", "takes tasks from #eng", ["Stop channel", trash]],
+        ]
+        _hold_the_daemon_up(page)
+        window.locator(".app-account-channel").tap()
+        sent: list[dict[str, Any]] = page.evaluate(
+            "() => window.__posted.filter(m => m.type === 'appAction')"
+        )
+        assert sent == [
+            {"type": "appAction", "action": "stopChannel", "app": "whatsapp", "account": "default"},
+        ]
         assert status.text_content() == "Stopping the task channel of WhatsApp\u2026"
-        # The daemon's answer: the channel is gone, and the badge with it.
+        # The daemon's answer: the channel is gone, and the badge with
+        # it; the account can be set up for tasks again.
         _deliver(page, {
             "type": "appsStatus", "apps": _FEW_APPS, "action": "stopChannel",
-            "app": "whatsapp", "error": "",
+            "app": "whatsapp", "account": "default", "error": "",
         })
         assert whatsapp.locator(".app-channel-badge").count() == 0
-        assert status.text_content() == "2 of 5 connected"
+        assert status.text_content() == count
+        assert page.evaluate(_APP_WINDOW_JS)["rows"] == [["default", "", ["Use for tasks", trash]]]
 
+        # "Add account" asks the account's name, `default` while no
+        # account has it, and the form's Add launches the task that
+        # connects it.
         slack.tap()
-        assert _connect_submits(page) == [], "no tap so far was a second one on a tile"
-
-        submit = _connect_with_the_daemon_up(page, slack.tap)
+        assert _connect_submits(page) == [], "no tap on a tile launches a task"
+        window.locator(".app-accounts-add").tap()
+        assert page.evaluate(_APP_WINDOW_JS)["form"] == [
+            "default", 'It will be called "default".', False,
+        ]
+        submit = _connect_with_the_daemon_up(page, window.locator(".sidebar-inline-form-save").tap)
         assert submit["prompt"].startswith('Connect my Slack app: authenticate the "slack"')
+        assert page.evaluate(_APP_WINDOW_JS)["rows"] == [
+            ["default", "A task is connecting this account\u2026", []],
+        ]
     finally:
         page.close()
 
@@ -2405,15 +2733,15 @@ def _touch(page: Page, target: Locator) -> None:
     assert page.evaluate("() => window.__nextClick")
 
 
-def test_a_finger_on_a_laptops_touch_screen_names_a_connector_before_it_connects_it(
+def test_a_finger_on_a_laptops_touch_screen_opens_a_connectors_accounts_and_launches_nothing(
     browser: Browser, remote_url: str
 ) -> None:
-    """Review 2026-11-29: the two taps were asked of a page whose primary
-    pointer cannot hover, so on a laptop with a touch screen the first
-    touch of a grey logo launched its task.  The finger's tap goes by
-    the tap, not by the page's mouse: the first names the app, also on
-    the tile the mouse rests on, and the second connects it; the mouse
-    still connects with one click."""
+    """Review 2026-11-29: on a laptop with a touch screen the first
+    touch of a grey logo launched its task.  No touch of a tile
+    launches a task: a finger's tap opens the window of the app's
+    accounts, which names the app, as a mouse's click does, and a
+    second one closes it.  Only the mouse names a tile in the status
+    line, by being over it."""
     page = _open_page(browser, remote_url, 1200, global_sections=True)
     try:
         page.wait_for_selector("body.remote-desktop", state="attached")
@@ -2422,27 +2750,22 @@ def test_a_finger_on_a_laptops_touch_screen_names_a_connector_before_it_connects
         status = page.locator("#meta-apps-status")
         slack = page.locator('.app-tile[data-app="slack"]')
         irc = page.locator('.app-tile[data-app="irc"]')
-        tapped = "Slack is not connected. Tap again to connect."
-        touch_slack = functools.partial(_touch, page, slack)
 
-        touch_slack()
-        assert status.text_content() == tapped
+        _touch(page, slack)
+        assert page.evaluate(_APP_WINDOW_JS)["title"] == "Slack accounts"
+        assert status.text_content() == "2 of 5 connected"
         assert page.evaluate(_APP_LOGO_JS, "slack")[:2] == ["solid", "2px"]
-        # The mouse over the tile takes the pointing over; a tap there is a first one.
+        # The mouse over the tile names it; a tap there closes the window.
         slack.hover()
-        assert status.text_content() == "Slack: not connected. Click to connect in a new task"
-        assert page.evaluate(_APP_LOGO_JS, "slack")[0] == "none"
-        touch_slack()
-        assert status.text_content() == tapped
-        assert _connect_submits(page) == [], "no tap so far was a second one on a tile"
-
-        submit = _connect_with_the_daemon_up(page, touch_slack)
-        assert submit["prompt"].startswith('Connect my Slack app: authenticate the "slack"')
-        # The mouse names a tile by being over it: its one click connects.
+        assert status.text_content() == "Slack: not connected. Click to add an account"
+        _touch(page, slack)
+        assert _app_window(page).count() == 0
+        # The mouse opens a window with one click too.
         irc.hover()
-        assert status.text_content() == "IRC: not connected. Click to connect in a new task"
-        submit = _connect_with_the_daemon_up(page, irc.click)
-        assert submit["prompt"].startswith('Connect my IRC app: authenticate the "irc"')
+        assert status.text_content() == "IRC: not connected. Click to add an account"
+        irc.click()
+        assert page.evaluate(_APP_WINDOW_JS)["title"] == "IRC accounts"
+        assert _connect_submits(page) == [], "opening a window launches no task"
     finally:
         page.close()
 
@@ -2485,100 +2808,6 @@ def test_a_folded_skills_section_hides_its_search_row(browser: Browser, remote_u
         _toggle(page, "meta-skills")
         page.fill("#meta-skills-query", "pdf")
         assert page.evaluate(_SKILLS_CHROME_JS)["search"] is True
-    finally:
-        page.close()
-
-
-# The unread total in the Users header (whether it is on screen, its
-# text, its accessible name and its box), the box of the header's +
-# (null while it is not on screen), the boxes of the Users and Schedule
-# headers and of the refresh button of each, the unread counts the rows
-# show, and the title the header's toggle shows.
-_USERS_UNREAD_JS = """
-() => {
-  const box = el => {
-    const r = el.getBoundingClientRect();
-    return {
-      top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height,
-    };
-  };
-  const header = id => box(document.querySelector('#' + id + ' > .meta-section-hdr'));
-  const total = document.getElementById('meta-users-unread');
-  const add = document.getElementById('meta-users-add');
-  return {
-    shown: total.getClientRects().length > 0,
-    text: total.textContent,
-    label: total.getAttribute('aria-label'),
-    total: box(total),
-    add: add.getClientRects().length > 0 ? box(add) : null,
-    users: header('meta-users'),
-    schedule: header('meta-schedule'),
-    reload: box(document.getElementById('meta-users-refresh')),
-    refresh: box(document.getElementById('meta-schedule-refresh')),
-    rows: Array.from(document.querySelectorAll('#meta-users-list .user-unread'))
-      .filter(e => e.getClientRects().length > 0).map(e => e.textContent),
-    title: document.querySelector('#meta-users .meta-section-toggle').textContent,
-  };
-}
-"""
-
-
-def test_the_folded_users_header_counts_the_unread_messages(
-    browser: Browser, remote_url: str
-) -> None:
-    """A folded Users section cannot show its rows' unread counts, so
-    its header shows their total: a pill of the size of a header's
-    refresh button, which leaves the header as tall as the others.
-    The header's own refresh button is where the other headers have
-    theirs; the + of an owner stands before it, and the pill before
-    both.  Unfolded, the rows say it and the header does not repeat it;
-    with nothing unread there is no pill."""
-    page = _open_page(browser, remote_url, 1200, height=700, global_sections=True)
-    try:
-        page.wait_for_selector("body.remote-desktop", state="attached")
-        _deliver(page, _USERS)
-        _deliver(page, {
-            "type": "userChatConversations",
-            "conversations": [
-                {"conversation": 7, "peer": "bob@example.org", "unread": 3, "last": None},
-            ],
-        })
-        unfolded = page.evaluate(_USERS_UNREAD_JS)
-        assert unfolded["rows"] == ["3"] and not unfolded["shown"], unfolded
-        _toggle(page, "meta-users")
-        folded = page.evaluate(_USERS_UNREAD_JS)
-        assert folded["rows"] == [] and folded["shown"], folded
-        assert (folded["text"], folded["label"], folded["title"]) == (
-            "3", "3 unread", "Users",
-        ), folded
-        total, users, refresh = folded["total"], folded["users"], folded["refresh"]
-        assert users["height"] == pytest.approx(folded["schedule"]["height"], abs=0.5), folded
-        assert users["top"] <= total["top"] + 0.5, folded
-        assert total["bottom"] <= users["bottom"] + 0.5, folded
-        # The refresh button is where the other headers have theirs; the owner's + is
-        # before it, and the pill before the +.
-        add, reload = folded["add"], folded["reload"]
-        assert reload["right"] == pytest.approx(refresh["right"], abs=0.5), folded
-        assert reload["width"] == pytest.approx(refresh["width"], abs=0.5), folded
-        assert add["right"] <= reload["left"], folded
-        assert add["width"] == pytest.approx(refresh["width"], abs=0.5), folded
-        assert total["right"] <= add["left"], folded
-        # A circle around one digit, as large as a refresh button.
-        assert total["height"] == pytest.approx(refresh["height"], abs=0.5), folded
-        assert total["width"] == pytest.approx(refresh["width"], abs=0.5), folded
-        # A user who is not the owner has no +: the pill has its place, before the
-        # refresh button.
-        _deliver(page, {**_USERS, "isOwner": False})
-        guest = page.evaluate(_USERS_UNREAD_JS)
-        assert guest["add"] is None and guest["shown"], guest
-        assert guest["reload"]["right"] == pytest.approx(refresh["right"], abs=0.5), guest
-        assert guest["total"]["right"] == pytest.approx(add["right"], abs=0.5), guest
-        assert guest["users"]["height"] == pytest.approx(users["height"], abs=0.5), guest
-        # Everything is read: the pill goes and the header is as tall as before.
-        _deliver(page, {"type": "userChatConversations", "conversations": []})
-        read = page.evaluate(_USERS_UNREAD_JS)
-        assert not read["shown"], read
-        assert read["users"]["height"] == pytest.approx(users["height"], abs=0.5), read
     finally:
         page.close()
 
@@ -2630,20 +2859,22 @@ def test_a_skill_to_review_offers_add_anyway_and_cancel_side_by_side(
         page.close()
 
 
-# The example line of the section with the given id: whether it shows,
-# its text, how many lines its command takes, whether it is cut, the
-# edges met going down the section (the header's bottom, the status
-# line's top, the body's top, the line's bottom, the list's top), how
-# far under the body's top the line and the first row start, the
-# command's outline with the room left over it under the body's top
-# edge, and what the message box and the keyboard hold.
+# The example line of the pane with the given id, the one on show of
+# its tabbed section: whether it shows, its text, how many lines its
+# command takes, whether it is cut, the edges met going down the
+# section (the header's bottom, the status line's top, the body's top,
+# the line's bottom, the list's top), how far under the body's top the
+# line and the first row start, the command's outline with the room
+# left over it under the body's top edge, and what the message box and
+# the keyboard hold.
 _EXAMPLE_JS = """
 id => {
-  const section = document.getElementById(id);
-  const body = section.querySelector('.meta-section-body');
+  const pane = document.getElementById(id);
+  const section = pane.closest('.meta-section');
+  const body = pane.querySelector('.meta-section-body');
   const line = body.firstElementChild;
   const row = body.querySelector('li');
-  const top = sel => section.querySelector(sel).getBoundingClientRect().top;
+  const top = sel => pane.querySelector(sel).getBoundingClientRect().top;
   const box = line.getBoundingClientRect();
   const cmd = line.querySelector('.meta-example-cmd');
   const ring = getComputedStyle(cmd);
@@ -2669,27 +2900,28 @@ id => {
 def test_the_example_line_wraps_folds_with_its_section_and_inserts_its_command(
     browser: Browser, remote_url: str
 ) -> None:
-    """Schedule shows an example of its slash command as the first
-    line of its body, under the status line and over the list: it
+    """The Schedule tab shows an example of its slash command as the
+    first line of its body, under the status line and over the list: it
     scrolls away with the rows, and a body with no more than a row's
     room shows its rows instead.  A command too long for the panel
     wraps instead of being cut.  A click on the command, or Enter on
-    it, puts it in the message box; folding the section takes the line
-    away."""
+    it, puts it in the message box; folding the tab's section
+    (Connectors · Schedule · Spend) takes the line away."""
     cron = "/cron every weekday at 9am summarize my unread email"
     # The panel of a 1400px window has 247px for a line: not enough for
     # the Schedule line (380px to 400px), which takes two.
     width = 1400
     page = _open_page(browser, remote_url, width, global_sections=True)
 
-    def example(section_id: str) -> dict[str, Any]:
-        return cast(dict[str, Any], page.evaluate(_EXAMPLE_JS, section_id))
+    def example() -> dict[str, Any]:
+        return cast(dict[str, Any], page.evaluate(_EXAMPLE_JS, "meta-schedule-pane"))
 
     try:
         page.wait_for_selector("body.remote-desktop", state="attached")
+        _pick_tab(page, "meta-schedule-tab")
         # Before the daemon answers, the status line reads that it is
         # loading.
-        shown = example("meta-schedule")
+        shown = example()
         assert [shown["shown"], shown["text"]] == [True, "Example: " + cron], shown
         assert [shown["lines"], shown["cut"]] == [2, False], shown
         assert shown["order"] == sorted(shown["order"]) and shown["order"][0] > 0, shown
@@ -2697,34 +2929,34 @@ def test_the_example_line_wraps_folds_with_its_section_and_inserts_its_command(
         # More jobs than the Schedule body shows: the line scrolls out
         # of it with the rows, and back.
         _deliver(page, _cron_jobs(12))
-        height = example("meta-schedule")["order"][3] - example("meta-schedule")["order"][2]
+        height = example()["order"][3] - example()["order"][2]
         scroll_top = "document.getElementById('meta-schedule-body').scrollTop"
         scrolled = page.evaluate(f"{scroll_top} = 1e6, {scroll_top}")
         assert scrolled > height > 0, (scrolled, height)
-        assert example("meta-schedule")["offset"] == pytest.approx(-scrolled, abs=0.5)
+        assert example()["offset"] == pytest.approx(-scrolled, abs=0.5)
         page.evaluate(f"{scroll_top} = 0")
         # A window so short that a body has no more than a row's room:
         # the line gives that room to the rows, and a tall window brings
         # it back.
         page.set_viewport_size({"width": width, "height": 500})
-        page.locator("#meta-schedule .meta-section-example").wait_for(state="hidden")
-        assert example("meta-schedule")["rowOffset"] == pytest.approx(0, abs=0.5)
+        page.locator("#meta-schedule-pane .meta-section-example").wait_for(state="hidden")
+        assert example()["rowOffset"] == pytest.approx(0, abs=0.5)
         page.set_viewport_size({"width": width, "height": 900})
-        page.locator("#meta-schedule .meta-section-example").wait_for(state="visible")
-        assert example("meta-schedule")["rowOffset"] > height
-        page.click("#meta-schedule .meta-example-cmd")
-        clicked = example("meta-schedule")
+        page.locator("#meta-schedule-pane .meta-section-example").wait_for(state="visible")
+        assert example()["rowOffset"] > height
+        page.click("#meta-schedule-pane .meta-example-cmd")
+        clicked = example()
         assert [clicked["composer"], clicked["focused"]] == [cron, "task-input"], clicked
         page.fill("#task-input", "")
-        page.focus("#meta-schedule .meta-example-cmd")
+        page.focus("#meta-schedule-pane .meta-example-cmd")
         # The keyboard's ring is drawn outside the command's box: the
         # line keeps room for it under the body's top edge, which clips.
-        ring = example("meta-schedule")["ring"]
+        ring = example()["ring"]
         assert ring[0] == "solid" and ring[1] >= 0, ring
         page.keyboard.press("Enter")
-        assert example("meta-schedule")["composer"] == cron
-        _toggle(page, "meta-schedule")
-        assert example("meta-schedule")["shown"] is False
+        assert example()["composer"] == cron
+        _toggle(page, "meta-apps")
+        assert example()["shown"] is False
     finally:
         page.close()
 
@@ -2737,26 +2969,36 @@ _SURFACES = {
     "remote mobile drawer": (500, "document.getElementById('meta-drawer-btn').click();"),
 }
 
-# The heights of the six bodies that share the panel, then that of
-# the pinned Recommendations body.
+# The heights of the four bodies that share the panel, the last of
+# them the body with the given id (that of the pane which Connectors ·
+# Schedule · Spend shows), then that of the pinned Recommendations
+# body.
 _BODY_HEIGHTS_JS = """
-() => ['meta-section-info-body', 'meta-schedule-body', 'meta-users-body',
-       'meta-skills-body', 'meta-apps-list', 'meta-spend-body',
-       'meta-recommendations-list']
+shown => ['meta-section-info-body', 'meta-machines-pane', 'meta-skills-body', shown,
+          'meta-recommendations-list']
   .map(id => document.getElementById(id).getBoundingClientRect().height)
 """
+
+# The tabs of Connectors · Schedule · Spend, each with its pane's body.
+_APPS_TABS = [
+    ("meta-apps-tab", "meta-apps-list"),
+    ("meta-schedule-tab", "meta-schedule-body"),
+    ("meta-spend-tab", "meta-spend-body"),
+]
 
 
 @pytest.mark.parametrize("surface", list(_SURFACES))
 def test_every_surface_gives_the_expanded_sections_equal_heights(
     browser: Browser, remote_url: str, surface: str
 ) -> None:
-    """All seven sections expanded: the bodies of the six that fold
-    are equally tall by default on every surface, whatever their
-    content, and the pinned Recommendations body is its card.  Dragging
-    the Schedule / Users boundary moves only that boundary: the
-    body above it keeps its height, the four below that share
-    absorb the loss between them, and the card keeps its height."""
+    """All five sections of this page expanded (it has no workspace to
+    browse): the bodies of the four that fold are equally tall by
+    default on every surface, whatever their content and whichever tab
+    Connectors · Schedule · Spend shows, and the pinned Recommendations
+    body is its card.  Dragging the Machines / Skills boundary moves
+    only that boundary: the body above Machines keeps its height, the
+    two below that boundary absorb the loss between them, and the card
+    keeps its height."""
     width, setup = _SURFACES[surface]
     page = _open_page(browser, remote_url, width, height=900, global_sections=True)
     try:
@@ -2767,7 +3009,6 @@ def test_every_surface_gives_the_expanded_sections_equal_heights(
             " return r.width > 0 && Math.abs(r.right - innerWidth) < 1; }"
         )
         _deliver(page, {"type": "cronJobs", "jobs": []})
-        _deliver(page, _USERS)
         _deliver(page, _SKILLS)
         _deliver(page, {"type": "appsStatus", "apps": _APPS, "checkedAt": 1})
         _deliver(page, _spend_report())
@@ -2775,12 +3016,17 @@ def test_every_surface_gives_the_expanded_sections_equal_heights(
         # A long task update, so Task Info has more than its share to
         # show.
         _show_task_update(page, _LONG_REPORT)
-        *heights, card = page.evaluate(_BODY_HEIGHTS_JS)
-        assert min(heights) > 40, heights
-        assert max(heights) - min(heights) <= 1, heights
-        assert 20 < card < min(heights), (card, heights)
+        for tab, body in _APPS_TABS:
+            _pick_tab(page, tab)
+            *heights, card = page.evaluate(_BODY_HEIGHTS_JS, body)
+            assert min(heights) > 40, (tab, heights)
+            assert max(heights) - min(heights) <= 1, (tab, heights)
+            assert 20 < card < min(heights), (tab, card, heights)
+        # The last tab stays picked for the drag.
+        shown = _APPS_TABS[-1][1]
+        *heights, card = page.evaluate(_BODY_HEIGHTS_JS, shown)
 
-        resizer = page.locator("#meta-schedule + .meta-section-resizer")
+        resizer = page.locator("#meta-users + .meta-section-resizer")
         box = resizer.bounding_box()
         assert box is not None
         x = box["x"] + box["width"] / 2
@@ -2789,7 +3035,7 @@ def test_every_surface_gives_the_expanded_sections_equal_heights(
         page.mouse.down()
         page.mouse.move(x, y + 30, steps=6)
         page.mouse.up()
-        *dragged, dragged_card = page.evaluate(_BODY_HEIGHTS_JS)
+        *dragged, dragged_card = page.evaluate(_BODY_HEIGHTS_JS, shown)
         assert dragged_card == card, (card, dragged_card)
         assert dragged[0] == pytest.approx(heights[0], abs=1), (heights, dragged)
         assert dragged[1] == pytest.approx(heights[1] + 30, abs=2), (heights, dragged)
@@ -2839,9 +3085,8 @@ _FONTS_JS = """
       '#meta-list .meta-item', '#meta-list .meta-label', '#meta-list .meta-value',
       '#meta-info-status', '#meta-info-content', '#meta-info-content p',
       '#meta-info-content li', '#meta-info-content td',
-      '#meta-schedule .meta-section-example', '#meta-schedule .meta-example-cmd',
-      '#meta-schedule-list .sidebar-panel-name', '#meta-users-list .sidebar-panel-name',
-      '#meta-users-list .user-you',
+      '#meta-schedule-pane .meta-section-example', '#meta-schedule-pane .meta-example-cmd',
+      '#meta-schedule-list .sidebar-panel-name',
       '#meta-skills-status', '#meta-skills-list .sidebar-panel-name',
       '#meta-skills-results a.sidebar-panel-name',
       '#meta-apps-status',
@@ -2849,7 +3094,7 @@ _FONTS_JS = """
       '#meta-recommendations-list .sidebar-panel-name',
     ]),
     details: fonts([
-      '.sidebar-panel-sub', '.sidebar-panel-badge', '.user-unread', '.spend-models-title',
+      '.sidebar-panel-sub', '.sidebar-panel-badge', '.spend-models-title',
       '.sidebar-inline-form-label',
       '#meta-skills-found-title', '.skills-clear', '.skill-state', '.skill-verdict-message',
       '.skill-severity', '.skill-finding-text', '.skill-finding-where', '.skill-add-anyway',
@@ -2929,17 +3174,9 @@ def shown_panel_fonts(page: Page, row_selector: str, label_selector: str) -> str
 
 
 def _deliver_global_sections(page: Page) -> None:
-    """Fill Schedule, Users (one of them with unread messages), Skills
-    (with a search and a skill whose check asks for a review), Apps,
-    Spend and Recommendations."""
+    """Fill Schedule, Skills (with a search and a skill whose check
+    asks for a review), Apps, Spend and Recommendations."""
     _deliver(page, _cron_jobs(2))
-    _deliver(page, _USERS)
-    _deliver(page, {
-        "type": "userChatConversations",
-        "conversations": [
-            {"conversation": 7, "peer": "bob@example.org", "unread": 3, "last": None},
-        ],
-    })
     _deliver(page, _SKILLS)
     _search_skills(page)
     _deliver(page, _SKILL_REVIEW)
@@ -2967,7 +3204,7 @@ def test_the_panel_text_is_set_like_the_chats_sidebar(
 ) -> None:
     """The task-info panel has the Chats sidebar's two fonts and no
     other.  A row's text (a Task Info row, the status line and report
-    of the task's progress, the name of a job, a user or a model, a
+    of the task's progress, the name of a job or a model, a
     recommendation, a skill, a section's status line or its example
     line) has the font of a chat's summary: the same family, size,
     weight, style and line height.
@@ -2986,16 +3223,23 @@ def test_the_panel_text_is_set_like_the_chats_sidebar(
         page.evaluate(f"() => {{ {setup} }}")
         page.evaluate(_LIST_ONE_CHAT_JS)
         _deliver_global_sections(page)
-        # A job's editor is the panel's one inline form.
-        page.locator(".sched-row button[aria-label='Edit the job']").first.click()
         # Every section is expanded until a task starts; the task then
-        # folds all but Task Info, which it fills.
-        idle = shown_panel_fonts(page, _CHAT_SUMMARY, _DAY_LABEL)
+        # folds all but Task Info, which it fills.  Connectors ·
+        # Schedule · Spend shows one pane at a time: the panel's texts
+        # are checked behind each of its tabs, the Schedule's with a
+        # job's editor open, the panel's one inline form.
+        behind_tabs = [shown_panel_fonts(page, _CHAT_SUMMARY, _DAY_LABEL)]
+        _pick_tab(page, "meta-schedule-tab")
+        page.locator(".sched-row button[aria-label='Edit the job']").first.click()
+        behind_tabs.append(shown_panel_fonts(page, _CHAT_SUMMARY, _DAY_LABEL))
+        _pick_tab(page, "meta-spend-tab")
+        behind_tabs.append(shown_panel_fonts(page, _CHAT_SUMMARY, _DAY_LABEL))
+        idle = " ".join(behind_tabs)
         for name in (
             "sidebar-panel-name", "sidebar-panel-sub", "app-monogram", "spend-model-name",
             "sidebar-inline-form-label", "skill-state review", "skill-state added",
             "skill-severity medium", "skill-finding-where", "skill-add-anyway", "skill-cancel",
-            "meta-section-example", "meta-example-cmd", "user-you", "user-unread",
+            "meta-section-example", "meta-example-cmd", "meta-tab",
         ):
             assert name in idle, (name, idle)
         # The recommendation on show was among the texts checked.
@@ -3159,23 +3403,26 @@ selectors => selectors.map(selector => {
 """
 
 _CHAT_ROW = "#history-list .history-chat-header"
-_BOXED_ROWS = [".sched-row", ".user-row", ".skill-row", ".skill-found-row"]
+_BOXED_ROWS = [".sched-row", ".skill-row", ".skill-found-row"]
 
 
 @pytest.mark.parametrize("surface", list(_SURFACES))
 def test_a_panel_row_is_boxed_like_a_chat_row(
     browser: Browser, remote_url: str, surface: str
 ) -> None:
-    """A Schedule, Users or Skills row is a chat row's box: its
+    """A Schedule or Skills row is a chat row's box: its
     corner, its vertical padding, and a fill that ends as far inside the
     panel as a chat row's fill does inside the Chats sidebar (a model row
     of Spend, a denser list, has the fill's reach).  The fill reaches out of
     the panel's column while the row's content stays in it: a job's name
     starts where the section header does.  A body spans the panel, so a
     list that overflows scrolls at the panel's edge, and its rows are as
-    wide as the rows of a list that does not overflow."""
+    wide as the rows of a list that does not overflow.  The rows of a
+    pane of Connectors · Schedule · Spend are measured behind its tab,
+    in a window short enough (600px) for the 40 connectors to overflow
+    their body on either surface."""
     width, setup = _SURFACES[surface]
-    page = _open_page(browser, remote_url, width, global_sections=True)
+    page = _open_page(browser, remote_url, width, height=600, global_sections=True)
     try:
         page.evaluate(f"() => {{ {setup} }}")
         page.evaluate(_LIST_ONE_CHAT_JS)
@@ -3183,22 +3430,26 @@ def test_a_panel_row_is_boxed_like_a_chat_row(
         chat = panel_insets(page, "sidebar", [_CHAT_ROW])[_CHAT_ROW]
         assert min(chat) > 0, chat
         name = ".sched-row .sidebar-panel-name"
-        header, apps = "#meta-schedule .meta-section-hdr", "#meta-apps-list"
+        header, apps = "#meta-apps .meta-section-hdr", "#meta-apps-list"
         insets = panel_insets(
-            page, "meta-panel", [*_BOXED_ROWS, ".spend-model-row", header, name, apps],
+            page, "meta-panel", [".skill-row", ".skill-found-row", header, apps],
         )
-        for selector in (*_BOXED_ROWS, ".spend-model-row"):
-            assert insets[selector] == pytest.approx(chat, abs=0.5), (selector, insets)
-        shapes = page.evaluate(_SHAPES_JS, [_CHAT_ROW, *_BOXED_ROWS])
-        assert shapes.count(shapes[0]) == len(shapes), shapes
-        assert insets[header][0] > chat[0], insets
-        assert insets[name][0] == pytest.approx(insets[header][0], abs=0.5), insets
         # The 40 apps overflow their body, which scrolls at the panel's edges.
         assert page.evaluate(
             "() => { const list = document.getElementById('meta-apps-list');"
             " return list.scrollHeight > list.clientHeight; }"
         )
         assert insets[apps] == pytest.approx([0, 0], abs=0.5), insets
+        _pick_tab(page, "meta-schedule-tab")
+        insets |= panel_insets(page, "meta-panel", [".sched-row", name])
+        _pick_tab(page, "meta-spend-tab")
+        insets |= panel_insets(page, "meta-panel", [".spend-model-row"])
+        for selector in (*_BOXED_ROWS, ".spend-model-row"):
+            assert insets[selector] == pytest.approx(chat, abs=0.5), (selector, insets)
+        shapes = page.evaluate(_SHAPES_JS, [_CHAT_ROW, *_BOXED_ROWS])
+        assert shapes.count(shapes[0]) == len(shapes), shapes
+        assert insets[header][0] > chat[0], insets
+        assert insets[name][0] == pytest.approx(insets[header][0], abs=0.5), insets
     finally:
         page.close()
 
@@ -3215,11 +3466,9 @@ _MINIMUM_GEOMETRY_JS = """
     share,
     minimum: Math.min(5 * rem, share / 2),
     infoHeight: rect('meta-section-info-body').height,
-    scheduleHeight: rect('meta-schedule-body').height,
-    usersHeight: rect('meta-users-body').height,
+    machinesHeight: rect('meta-machines-pane').height,
     skillsHeight: rect('meta-skills-body').height,
-    appsHeight: rect('meta-apps-list').height,
-    spendHeight: rect('meta-spend-body').height,
+    scheduleHeight: rect('meta-schedule-body').height,
     recommendationsHeight: rect('meta-recommendations-list').height,
     scheduleScrolls: list.scrollHeight > list.clientHeight + 1,
     firstRowInside: row !== null
@@ -3230,7 +3479,7 @@ _MINIMUM_GEOMETRY_JS = """
     // how far above the panel's bottom edge the bottom strip ends.
     overflow: panel.scrollHeight - panel.clientHeight,
     stripGap: panel.getBoundingClientRect().bottom - rect('meta-footer').bottom,
-    // The shown sections' headers (the hidden workspace sections have
+    // The shown sections' headers (the hidden workspace section has
     // none on screen).
     headerBottoms: Array.from(document.querySelectorAll(
         '#meta-panel > .meta-section:not([hidden]) > .meta-section-hdr'))
@@ -3255,88 +3504,93 @@ def _cron_jobs(count: int) -> dict[str, object]:
     }
 
 
-def test_a_persisted_drag_cannot_hide_the_schedule_section(
+def test_a_persisted_drag_cannot_hide_the_schedule(
     browser: Browser, remote_url: str
 ) -> None:
-    """The report behind this test: the Schedule header stood over an
-    empty body on every page load and "showed no scheduled tasks".  The
-    Task Info separator had once been dragged far down; that height
-    persists, and a middle body used to have no minimum, so the dragged
-    body took its whole share.  Every expanded body now keeps half of an
-    equal share (at most 5rem): the jobs stay on screen and scroll, the
+    """The report behind this test: the Schedule, then a section of its
+    own, stood as a header over an empty body on every page load and
+    "showed no scheduled tasks".  The Task Info separator had once been
+    dragged far down; that height persists, and a body under it used
+    to have no minimum, so the dragged body took its whole share.
+    Every expanded body now keeps half of an equal share (at most
+    5rem): the jobs (the Schedule is the tab of Connectors · Schedule ·
+    Spend that this visitor left picked) stay on screen and scroll, the
     dragged body yields instead, and because the minimum follows the
     panel's height a short window never makes the panel itself
     overflow.  A double-click on the separator still restores the equal
     shares.
 
     The short window is also where the example lines of Schedule and
-    of the Machines section (since removed) once cost the panel its
-    bottom strip: as rows of their own (61px together) they left the
-    bodies nothing, the panel overflowed and the strip was clipped.
-    An example line lies in its body now, and a body down to its
-    minimum shows its rows instead."""
+    of the Machines section once cost the panel its bottom strip: as
+    rows of their own (61px together) they left the bodies nothing,
+    the panel overflowed and the strip was clipped.  An example line
+    lies in its body now, and a body down to its minimum shows its
+    rows instead."""
     page = _open_page(
         browser,
         remote_url,
         1200,
         height=1300,
         global_sections=True,
-        storage={"kiss-meta-section-h:meta-section-info": "2000"},
+        storage={
+            "kiss-meta-section-h:meta-section-info": "2000",
+            "kiss-meta-section-tab:meta-apps": "meta-schedule-tab",
+        },
     )
     try:
         page.wait_for_selector("body.remote-desktop", state="attached")
         _deliver(page, _cron_jobs(12))
-        _deliver(page, _USERS)
         _deliver(page, _SKILLS)
-        _deliver(page, {"type": "appsStatus", "apps": _APPS, "checkedAt": "2026-09-26T11:00:00"})
+        apps_status: dict[str, object] = {
+            "type": "appsStatus", "apps": _APPS, "checkedAt": "2026-09-26T11:00:00",
+        }
+        _deliver(page, apps_status)
         _deliver(page, _spend_report())
         geo = page.evaluate(_MINIMUM_GEOMETRY_JS)
-        # Six equal shares of a 1300px panel (the six bodies that fold;
-        # Recommendations, with no task, is hidden): over 130px each,
-        # so the minimum, half a share, is the 5rem cap, taller than a
-        # Schedule row whose detail line wraps once (as it does on this
-        # 240px panel).
+        # Four equal shares of a 1300px panel (the four bodies that
+        # fold; Recommendations, with no task, is hidden): over 130px
+        # each, so the minimum, half a share, is the 5rem cap, taller
+        # than a Schedule row whose detail line wraps once (as it does
+        # on this 240px panel).
         assert geo["share"] > 130, geo
         assert geo["minimum"] == pytest.approx(65, abs=0.5), geo
-        # Schedule, Users, Skills, Apps and Spend each keep the
-        # minimum and Recommendations, with nothing to show, takes no
-        # room; Task Info has the rest, far less than the 2000px it
-        # asked for.
-        for key in (
-            "scheduleHeight", "usersHeight", "skillsHeight", "appsHeight", "spendHeight",
-        ):
+        # Machines, Skills and the Schedule each keep the minimum and
+        # Recommendations, with nothing to show, takes no room; Task
+        # Info has the rest, far less than the 2000px it asked for.
+        for key in ("machinesHeight", "skillsHeight", "scheduleHeight"):
             assert geo[key] == pytest.approx(geo["minimum"], abs=1), (key, geo)
         assert geo["recommendationsHeight"] == 0, geo
         assert geo["infoHeight"] == pytest.approx(
-            6 * geo["share"] - 5 * geo["minimum"], abs=2,
+            4 * geo["share"] - 3 * geo["minimum"], abs=2,
         ), geo
         assert geo["firstRowInside"] is True and geo["scheduleScrolls"] is True, geo
         assert geo["panelOverflows"] is False, geo
 
         # Measuring the share touches nothing: a scrolled body keeps its
-        # position through the sidebar's periodic refresh.
+        # position through the sidebar's periodic refresh (here of the
+        # Connectors, a pane behind the Schedule's).
         page.evaluate(
-            "() => { const l = document.getElementById('meta-apps-list');"
+            "() => { const l = document.getElementById('meta-schedule-body');"
             " l.scrollTop = l.scrollHeight; }"
         )
-        scrolled = page.evaluate("() => document.getElementById('meta-apps-list').scrollTop")
+        scrolled = page.evaluate("() => document.getElementById('meta-schedule-body').scrollTop")
         assert scrolled > 0
-        _deliver(page, _cron_jobs(12))
+        _deliver(page, apps_status)
         assert page.evaluate(
-            "() => document.getElementById('meta-apps-list').scrollTop"
+            "() => document.getElementById('meta-schedule-body').scrollTop"
         ) == scrolled
 
         # A much shorter window: the share and the minimums shrink with
         # it (ResizeObserver), every header stays on screen, the bodies
         # still show something, and the panel still does not overflow.
-        # 500px: the parts that do not shrink (six header rows, the
-        # status lines, the Skills search row, the separators and the
-        # tools footer, about 320px in all) leave the bodies about
-        # 30px each, never none.
+        # 500px: the parts that do not shrink (four header rows, two
+        # tab strips, the status lines, the Skills search row, the
+        # separators and the tools footer, about 340px in all) leave
+        # the bodies about 40px each, never none.
         page.set_viewport_size({"width": 1200, "height": 500})
         page.wait_for_function(
             "() => parseFloat(getComputedStyle(document.getElementById('meta-panel'))"
-            ".getPropertyValue('--meta-body-share')) < 60"
+            ".getPropertyValue('--meta-body-share')) < 100"
         )
         short = page.evaluate(_MINIMUM_GEOMETRY_JS)
         assert 0 < short["minimum"] < geo["minimum"], short
@@ -3346,19 +3600,19 @@ def test_a_persisted_drag_cannot_hide_the_schedule_section(
         assert all(bottom <= 500 for bottom in short["headerBottoms"]), short
 
         # A task update with a long error then shows in the Task Info
-        # body, where it scrolls, and its refresh button makes that
-        # header row 2px taller on this short panel: the share is
-        # measured after the button shows, so the minimums shrink to
-        # fit and the panel still does not overflow.
+        # body, where it scrolls, and its refresh button comes into
+        # that header row, which is as tall as its expand button
+        # already: the row, the share and the minimums stay as they
+        # are, and the panel still does not overflow.
         _show_task_update(page, _LONG_REPORT, error="task-update agent failed: " + "x" * 800)
         crowded = page.evaluate(_MINIMUM_GEOMETRY_JS)
-        assert len(crowded["headerBottoms"]) == 6, crowded
-        assert 0 < crowded["minimum"] < short["minimum"], (short, crowded)
+        assert len(crowded["headerBottoms"]) == 4, crowded
+        assert crowded["minimum"] == pytest.approx(short["minimum"], abs=0.5), (short, crowded)
         assert crowded["panelOverflows"] is False, crowded
         assert crowded["overflow"] == 0 and abs(crowded["stripGap"]) <= 0.5, crowded
         assert all(bottom <= 500 for bottom in crowded["headerBottoms"]), crowded
         # Two recommendations on top of that (their card comes on
-        # show, a seventh section), the fullest this panel gets: the
+        # show, a fifth section), the fullest this panel gets: the
         # bodies still have a share and the strip still ends, whole, at
         # the panel's bottom edge.
         _deliver(page, _TWO_TASKS)
@@ -3371,13 +3625,13 @@ def test_a_persisted_drag_cannot_hide_the_schedule_section(
         # Double-clicking the separator forgets the dragged height:
         # the bodies have equal parts of the panel again, a share each
         # (Recommendations, without a task again, is hidden).
-        # (The share with six sections in 1000px is about 113px: the
-        # tall window is back once it is above the short window's
-        # 60px.)
+        # (The share with four sections in 1000px is about 180px: the
+        # tall window is back once it is above 100px, which the short
+        # window's 55px is well under.)
         page.set_viewport_size({"width": 1200, "height": 1000})
         page.wait_for_function(
             "() => parseFloat(getComputedStyle(document.getElementById('meta-panel'))"
-            ".getPropertyValue('--meta-body-share')) > 60"
+            ".getPropertyValue('--meta-body-share')) > 100"
         )
         _section_resizer(page).dblclick()
         reset = page.evaluate(_MINIMUM_GEOMETRY_JS)

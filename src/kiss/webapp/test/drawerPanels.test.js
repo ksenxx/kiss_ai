@@ -5,9 +5,12 @@
 
 // End-to-end tests for the composer drawer in the remote web app.
 //
-// The composer opens reachable, and its textbox folds away only on a
-// phone while a task is running, where the transcript needs the room.
-// Collapsing never hides the button bar (#input-footer) below the textbox.
+// The composer opens reachable.  #input-drawer-btn, the round twin of
+// Send at the left end of the button bar, folds all of it away but
+// itself, and brings it back; that choice holds across reloads.  By
+// itself the textbox folds away only on a phone while a task is
+// running, where the transcript needs the room: that fold keeps the
+// button bar (#input-footer) below the textbox.
 // (The task's text is no longer a fixed drawer above the transcript: it
 // opens the transcript as a regular event panel, see
 // taskPanelExpandFullText.test.js.)
@@ -21,6 +24,7 @@ const {
   readyTabId,
   byId,
   click: clickEl,
+  clickTab,
   captureTimers,
   fireCapturedTimers,
   loadRemoteCss,
@@ -114,43 +118,107 @@ function assertBtnState(win, id, expanded) {
     want.test(label),
     `#${id} aria-label must start with "${expanded ? 'Collapse' : 'Expand'}" (got "${label}")`,
   );
+  assert.strictEqual(
+    btn.dataset.tooltip,
+    label,
+    `#${id} tooltip must say what its name says`,
+  );
 }
 
-function assertInputDrawer(win, collapsed, why) {
+// How the composer stands: all of it on show; folded by a phone while
+// a task runs, which keeps the button bar; folded by the user's press
+// on #input-drawer-btn, which leaves that button alone to bring the
+// rest back.
+const OPEN = 'open';
+const PHONE_FOLD = 'folded by the phone';
+const USER_FOLD = 'folded by the user';
+
+/** The ids of the children of #`id` that are displayed, in order. */
+function shownChildren(win, id) {
+  return Array.from(win.document.getElementById(id).children)
+    .filter(child => win.getComputedStyle(child).display !== 'none')
+    .map(child => child.id);
+}
+
+/** The composer stands as `state` says: OPEN, PHONE_FOLD or USER_FOLD. */
+function assertInputDrawer(win, state, why) {
+  const classes = win.document.getElementById('input-area').classList;
   assert.strictEqual(
-    win.document
-      .getElementById('input-area')
-      .classList.contains('drawer-collapsed'),
-    collapsed,
-    `input drawer must ${collapsed ? '' : 'NOT '}be collapsed: ${why}`,
+    classes.contains('drawer-collapsed'),
+    state !== OPEN,
+    `input drawer must be ${state}: ${why}`,
   );
-  assertBtnState(win, 'input-drawer-btn', !collapsed);
-  // Collapsing folds away the text area but never the button bar
-  // (#input-footer) below it.
+  // Only the user's own fold takes the button bar along.
+  assert.strictEqual(
+    classes.contains('drawer-folded'),
+    state === USER_FOLD,
+    `input drawer must be ${state}: ${why}`,
+  );
+  assertBtnState(win, 'input-drawer-btn', state === OPEN);
   const wrapDisplay = cs(win, 'input-wrap').display;
-  if (collapsed) {
-    assert.strictEqual(
-      wrapDisplay,
-      'none',
-      `the text area must be hidden: ${why}`,
-    );
-  } else {
+  if (state === OPEN) {
     assert.notStrictEqual(
       wrapDisplay,
       'none',
       `the text area must be visible: ${why}`,
     );
+  } else {
+    assert.strictEqual(
+      wrapDisplay,
+      'none',
+      `the text area must be hidden: ${why}`,
+    );
   }
-  assert.notStrictEqual(
-    cs(win, 'input-container').display,
-    'none',
-    `the composer container must stay visible: ${why}`,
+  // The button stays in every state, with what holds it: it folds the
+  // composer away, or brings it back.
+  const chain = ['input-area', 'input-container', 'input-footer'].map(id =>
+    shownChildren(win, id),
   );
-  assert.notStrictEqual(
-    cs(win, 'input-footer').display,
-    'none',
-    `the button bar below the text area must stay visible: ${why}`,
-  );
+  const bar = shownChildren(win, 'footer-tools');
+  assert.strictEqual(bar[0], 'input-drawer-btn', `the button stays: ${why}`);
+  if (state === USER_FOLD) {
+    assert.deepStrictEqual(
+      chain.concat([bar]),
+      [
+        ['input-container'],
+        ['input-footer'],
+        ['footer-tools'],
+        ['input-drawer-btn'],
+      ],
+      `only the button must stay of the composer: ${why}`,
+    );
+  } else {
+    assert.ok(chain[0].includes('input-container'), why);
+    assert.deepStrictEqual(
+      chain[2],
+      ['footer-tools', 'input-actions'],
+      `the button bar below the text area must stay visible: ${why}`,
+    );
+    assert.ok(
+      bar.includes('new-chat-btn') && bar.includes('more-menu-wrap'),
+      `the button bar must keep its buttons: ${why}`,
+    );
+  }
+}
+
+/**
+ * What the stylesheets of the page declare for `prop` in the rules
+ * whose selector ends in `target` ('#send-btn', '#send-btn:hover'):
+ * the value of the last of them that sets it.  jsdom resolves no
+ * var() of a shorthand and computes neither a hover nor a
+ * pseudo-element, so what such a rule says is read from the parsed
+ * rule.  A selector that contains `skip` is left out.
+ */
+function declared(win, target, prop, skip = null) {
+  let value = '';
+  for (const sheet of win.document.styleSheets) {
+    for (const rule of sheet.cssRules) {
+      const names = (rule.selectorText || '').split(',').map(s => s.trim());
+      if (!names.some(name => name.endsWith(target) && !(skip && name.includes(skip)))) continue;
+      value = rule.style.getPropertyValue(prop) || value;
+    }
+  }
+  return value;
 }
 
 // The shipped defaults: no task drawer, composer reachable.
@@ -161,9 +229,10 @@ function testDefaults() {
 
   const inputBtn = d.getElementById('input-drawer-btn');
   assert.ok(inputBtn, '#input-drawer-btn must exist');
-  assert.ok(
-    d.getElementById('input-area').contains(inputBtn),
-    'input drawer toggle must live inside #input-area',
+  assert.strictEqual(
+    d.getElementById('footer-tools').firstElementChild,
+    inputBtn,
+    'the button leads the button bar, at the far end from Send',
   );
   assert.strictEqual(
     inputBtn.getAttribute('aria-controls'),
@@ -176,7 +245,7 @@ function testDefaults() {
     'no fixed task panel (and no task drawer) sits above the transcript',
   );
 
-  assertInputDrawer(win, false, 'the composer opens reachable');
+  assertInputDrawer(win, OPEN, 'the composer opens reachable');
   assert.strictEqual(
     cs(win, 'output').flexGrow,
     '1',
@@ -197,7 +266,7 @@ function testInputDrawerToggle() {
   area.insertBefore(bar, area.firstChild);
 
   click(win, 'input-drawer-btn');
-  assertInputDrawer(win, true, 'clicking the handle collapses the composer');
+  assertInputDrawer(win, USER_FOLD, 'a press on the button folds the composer');
   assert.strictEqual(
     cs(win, 'autocomplete').display,
     'none',
@@ -210,11 +279,6 @@ function testInputDrawerToggle() {
     'collapsed input drawer must hide action bars inserted into ' +
       '#input-area even with inline display styles',
   );
-  assert.notStrictEqual(
-    cs(win, 'input-drawer-btn').display,
-    'none',
-    'the drawer handle itself must stay visible to re-open the drawer',
-  );
   assert.strictEqual(
     cs(win, 'output').flexGrow,
     '1',
@@ -222,7 +286,7 @@ function testInputDrawerToggle() {
   );
 
   click(win, 'input-drawer-btn');
-  assertInputDrawer(win, false, 'clicking the handle again expands it');
+  assertInputDrawer(win, OPEN, 'a second press brings the composer back');
   assert.strictEqual(
     cs(win, 'fake-merge-bar').display,
     'flex',
@@ -242,7 +306,7 @@ function testPersistenceAcrossReopen() {
   showTaskPanel(wv2.win, wv2.posted);
   assertInputDrawer(
     wv2.win,
-    true,
+    USER_FOLD,
     'a re-opened page restores the composer the user collapsed',
   );
 
@@ -252,10 +316,37 @@ function testPersistenceAcrossReopen() {
   const wv3 = makePage({initialState: wv2.getState()});
   assertInputDrawer(
     wv3.win,
-    false,
+    OPEN,
     'a re-opened page restores the re-expanded composer',
   );
   wv3.win.close();
+}
+
+// The fold is the page's, as the drawer preferences have always been:
+// one pair of flags, which persistTabState keeps in the session
+// storage of the browser tab.  Every chat tab of the page shows the
+// composer as the last press left it.
+function testFoldHoldsOnEveryChatTab() {
+  const {win, posted} = makePage();
+  const first = readyTabId(posted);
+  showTaskPanel(win, posted);
+  send(win, {
+    type: 'tabs_state',
+    tabs: [
+      {tabId: first, chatId: 'chat-drawer', title: 'a'},
+      {tabId: 'tab-other', chatId: 'chat-other', title: 'b'},
+    ],
+  });
+
+  click(win, 'input-drawer-btn');
+  assertInputDrawer(win, USER_FOLD, 'folded on the first chat');
+  clickTab(win, 'tab-other');
+  assertInputDrawer(win, USER_FOLD, 'the second chat shows the fold too');
+  click(win, 'input-drawer-btn');
+  assertInputDrawer(win, OPEN, 'brought back on the second chat');
+  clickTab(win, first);
+  assertInputDrawer(win, OPEN, 'the first chat has the composer back too');
+  win.close();
 }
 
 function testDrawerStateSurvivesTaskChurn() {
@@ -275,19 +366,77 @@ function testDrawerStateSurvivesTaskChurn() {
 
   assertInputDrawer(
     win,
-    true,
+    USER_FOLD,
     'status/task churn must not re-open the composer the user closed',
   );
   win.close();
 }
 
-function testDrawerButtonsBigEnough() {
-  const {win} = makePage();
-  const inputBtn = cs(win, 'input-drawer-btn');
+// While the text box shows, the button is a small handle on the top
+// edge of the composer box.  In the button bar (the composer folded)
+// it is the round twin of Send: the rules of Send's size, shape,
+// colours and hover name it too, so the two look alike, and on a phone
+// a finger gets 40px of it.
+function testDrawerButtonIsTheTwinOfSend() {
+  const {win} = makePage({userAgent: UA_IPHONE});
+  const handle = cs(win, 'input-drawer-btn');
+  assert.deepStrictEqual(
+    [handle.position, handle.top, handle.width, handle.height, handle.borderRadius],
+    ['absolute', '0px', '44px', '20px', '999px'],
+    'over an open composer the button is a pill on its top edge',
+  );
+  click(win, 'input-drawer-btn');
+  assertInputDrawer(win, USER_FOLD, 'folded to measure the button in the bar');
+  const twin = cs(win, 'input-drawer-btn');
+  const sendBtn = cs(win, 'send-btn');
+  assert.deepStrictEqual(
+    [twin.width, twin.height, twin.borderRadius],
+    ['36px', '36px', '50%'],
+    'the button is a 36px disc',
+  );
+  for (const prop of [
+    'width',
+    'height',
+    'border-radius',
+    'border-top-style',
+    'display',
+    'align-items',
+    'justify-content',
+    'flex-shrink',
+    'cursor',
+    'color',
+    'background-color',
+    'transition',
+  ]) {
+    assert.strictEqual(
+      twin.getPropertyValue(prop),
+      sendBtn.getPropertyValue(prop),
+      `the button must have the ${prop} of Send`,
+    );
+  }
+  // The ground of the two, at rest and under the pointer.
+  for (const state of ['', ':hover']) {
+    const ground = declared(win, '#send-btn' + state, 'background');
+    assert.ok(ground, `Send has a ground of its own${state}`);
+    assert.strictEqual(
+      declared(win, '#input-drawer-btn' + state, 'background', ':not(.drawer-collapsed)'),
+      ground,
+      `the button must have the ground of Send${state}`,
+    );
+  }
+  // On a phone the button carries a box 2px wider than itself on
+  // every side, which takes the finger: 40px of a 36px button.
   assert.ok(
-    parseFloat(inputBtn.width) >= 24 && parseFloat(inputBtn.height) >= 24,
-    'input drawer handle must be at least 24x24px ' +
-      `(got ${inputBtn.width} x ${inputBtn.height})`,
+    win.document.querySelector('body.remote-mobile #input-drawer-btn'),
+    "the page is a phone's",
+  );
+  const target = '#input-drawer-btn::after';
+  assert.strictEqual(twin.position, 'relative');
+  assert.strictEqual(declared(win, target, 'position'), 'absolute');
+  assert.strictEqual(
+    parseFloat(twin.height) - 2 * parseFloat(declared(win, target, 'inset', ':not(.drawer-collapsed)')),
+    40,
+    'a finger gets 40px of the button',
   );
   win.close();
 }
@@ -369,7 +518,7 @@ function testMobileRemoteIdleShowsComposer() {
       d.body.classList.contains('remote-mobile'),
       `${name}: the body is marked as a phone's`,
     );
-    assertInputDrawer(win, false, `${name}: nothing is running, so type away`);
+    assertInputDrawer(win, OPEN, `${name}: nothing is running, so type away`);
     const container = d.getElementById('input-container');
     assert.ok(
       container.contains(d.getElementById('task-input')),
@@ -403,13 +552,13 @@ function testMobileRemoteIdleShowsComposer() {
 function testMobileRemoteFollowsRunningState() {
   const {win, posted} = makePage({userAgent: UA_IPHONE});
   showTaskPanel(win, posted);
-  assertInputDrawer(win, false, 'idle phone shows the composer');
+  assertInputDrawer(win, OPEN, 'idle phone shows the composer');
 
   setRunning(win, posted, true);
-  assertInputDrawer(win, true, 'a running task folds the phone composer');
+  assertInputDrawer(win, PHONE_FOLD, 'a running task folds a phone composer');
 
   setRunning(win, posted, false);
-  assertInputDrawer(win, false, 'the finished task hands the composer back');
+  assertInputDrawer(win, OPEN, 'the finished task hands the composer back');
   win.close();
 }
 
@@ -417,7 +566,7 @@ function testMobileRemoteFollowsRunningState() {
 // snapshot opens the tab and the replayed `status` reports it running.
 function testMobileRemoteRunningSnapshotFoldsComposer() {
   const {win} = makePage({userAgent: UA_ANDROID});
-  assertInputDrawer(win, false, 'nothing running yet');
+  assertInputDrawer(win, OPEN, 'nothing running yet');
   send(win, {
     type: 'tabs_state',
     tabs: [
@@ -425,29 +574,28 @@ function testMobileRemoteRunningSnapshotFoldsComposer() {
     ],
   });
   send(win, {type: 'status', running: true, tabId: 'tab-live', startTs: 1000});
-  assertInputDrawer(win, true, 'the launch replay says a task is running');
+  assertInputDrawer(win, PHONE_FOLD, 'the launch replay says a task runs');
   win.close();
 }
 
 function testDesktopRemoteDefaults() {
   const {win, posted} = makePage({userAgent: UA_DESKTOP});
   showTaskPanel(win, posted);
-  assertInputDrawer(win, false, 'desktop remote: the composer is reachable');
+  assertInputDrawer(win, OPEN, 'desktop remote: the composer is reachable');
   setRunning(win, posted, true);
   assertInputDrawer(
     win,
-    false,
+    OPEN,
     'a desktop screen fits both, so a running task keeps the composer',
   );
   assert.ok(
     !win.document.body.classList.contains('remote-mobile'),
     "a desktop body is not marked as a phone's",
   );
-  // "+" unfolds the textbox on a phone only: a desktop keeps the fold
-  // the user made.
-  click(win, 'input-drawer-btn');
+  // "+" works the fold on a phone only: a desktop composer stays as it
+  // stands.
   click(win, 'new-chat-btn');
-  assertInputDrawer(win, true, 'desktop: + keeps the hand-folded composer');
+  assertInputDrawer(win, OPEN, 'desktop: + leaves the composer alone');
   win.close();
 }
 
@@ -459,7 +607,7 @@ function testUserAgentDataMobileRemote() {
   setRunning(wvMobile.win, wvMobile.posted, true);
   assertInputDrawer(
     wvMobile.win,
-    true,
+    PHONE_FOLD,
     'userAgentData.mobile=true is a phone: fold the running composer',
   );
   wvMobile.win.close();
@@ -471,7 +619,7 @@ function testUserAgentDataMobileRemote() {
   setRunning(wvDesktop.win, wvDesktop.posted, true);
   assertInputDrawer(
     wvDesktop.win,
-    false,
+    OPEN,
     'userAgentData.mobile=false keeps the composer while running',
   );
   wvDesktop.win.close();
@@ -485,7 +633,7 @@ function testIpadMasqueradeRemote() {
   setRunning(wvIpad.win, wvIpad.posted, true);
   assertInputDrawer(
     wvIpad.win,
-    true,
+    PHONE_FOLD,
     'Macintosh UA with a multi-touch screen is an iPad',
   );
   wvIpad.win.close();
@@ -497,7 +645,7 @@ function testIpadMasqueradeRemote() {
   setRunning(wvMac.win, wvMac.posted, true);
   assertInputDrawer(
     wvMac.win,
-    false,
+    OPEN,
     'Macintosh UA without touch is a real Mac',
   );
   wvMac.win.close();
@@ -507,29 +655,33 @@ function testMobileUserChoicePersists() {
   const wv1 = makePage({userAgent: UA_IPHONE});
   showTaskPanel(wv1.win, wv1.posted);
   click(wv1.win, 'input-drawer-btn');
-  assertInputDrawer(wv1.win, true, 'the user folded the composer away');
+  assertInputDrawer(wv1.win, USER_FOLD, 'the user folded the composer away');
   setRunning(wv1.win, wv1.posted, false);
   assertInputDrawer(
     wv1.win,
-    true,
+    USER_FOLD,
     'an idle phone must not undo the fold the user asked for',
   );
   wv1.win.close();
 
   const wv2 = makePage({userAgent: UA_IPHONE, initialState: wv1.getState()});
   showTaskPanel(wv2.win, wv2.posted);
-  assertInputDrawer(wv2.win, true, 'a reload restores the user-folded drawer');
+  assertInputDrawer(
+    wv2.win,
+    USER_FOLD,
+    'a reload restores the user-folded drawer',
+  );
   setRunning(wv2.win, wv2.posted, false);
   assertInputDrawer(
     wv2.win,
-    true,
+    USER_FOLD,
     'an idle phone must not undo the restored fold either',
   );
   click(wv2.win, 'input-drawer-btn');
   setRunning(wv2.win, wv2.posted, true);
   assertInputDrawer(
     wv2.win,
-    false,
+    OPEN,
     'a running task must not fold a composer the user opened by hand',
   );
   wv2.win.close();
@@ -548,7 +700,7 @@ function testLegacyStateDoesNotResurrectFoldedComposer() {
     const wv = makePage({userAgent: ua, initialState: folded});
     assertInputDrawer(
       wv.win,
-      false,
+      OPEN,
       'a legacy blob must not resurrect a folded composer',
     );
     wv.win.close();
@@ -557,7 +709,7 @@ function testLegacyStateDoesNotResurrectFoldedComposer() {
       userAgent: ua,
       initialState: {...folded, drawersVersion: 2},
     });
-    assertInputDrawer(wvV2.win, false, 'a v2 blob cannot fold the composer');
+    assertInputDrawer(wvV2.win, OPEN, 'a v2 blob cannot fold the composer');
     wvV2.win.close();
   }
 
@@ -567,7 +719,7 @@ function testLegacyStateDoesNotResurrectFoldedComposer() {
   });
   assertInputDrawer(
     wvNew.win,
-    true,
+    USER_FOLD,
     'a current blob that records the click restores the folded composer',
   );
   wvNew.win.close();
@@ -583,7 +735,7 @@ function testMalformedStateGracefulBoot() {
     );
     assertInputDrawer(
       win,
-      false,
+      OPEN,
       `a ${JSON.stringify(bad)} blob falls back to a reachable composer`,
     );
     win.close();
@@ -696,22 +848,28 @@ function testMobileRemoteNeverFocusesComposerByCode() {
   }
 }
 
-// "+" on a phone opens the new chat with its textbox unfolded and focused,
-// whether a running task or the user's own tap on the handle folded it,
-// and later news of the task running elsewhere does not fold it again.
+// "+" on a phone opens the new chat with its textbox unfolded and focused
+// when a running task folded it, and later news of the task running
+// elsewhere does not fold it again.  The user's own fold takes "+" away
+// with the rest of the button bar; a composer the user brought back by
+// hand holds until "+", which hands the fold back to the running state.
 function testMobileNewChatUnfoldsAndFocusesComposer() {
   const {win, posted, getState} = makePage({userAgent: UA_IPHONE});
   const d = win.document;
   const inp = d.getElementById('task-input');
   showTaskPanel(win, posted);
   setRunning(win, posted, true);
-  assertInputDrawer(win, true, 'the running task folds the phone composer');
+  assertInputDrawer(
+    win,
+    PHONE_FOLD,
+    'the running task folds the phone composer',
+  );
 
   inp.blur();
   click(win, 'new-chat-btn');
   const newTab = win._testApi.getActiveTabId();
   assert.notStrictEqual(newTab, readyTabId(posted), '+ opens a new chat');
-  assertInputDrawer(win, false, '+ unfolds the textbox of the new chat');
+  assertInputDrawer(win, OPEN, '+ unfolds the textbox of the new chat');
   assert.strictEqual(d.activeElement, inp, '+ focuses the textbox');
 
   send(win, {
@@ -725,31 +883,47 @@ function testMobileNewChatUnfoldsAndFocusesComposer() {
   send(win, {type: 'status', running: true, tabId: 'tab-other', startTs: 5});
   assertInputDrawer(
     win,
-    false,
+    OPEN,
     'a task running in another chat leaves the new chat textbox open',
   );
 
   // Back on the running chat the phone folds the composer again.
   win._testApi.switchToTab('tab-other');
   send(win, {type: 'status', running: true, tabId: 'tab-other', startTs: 5});
-  assertInputDrawer(win, true, 'a running chat on screen folds it again');
+  assertInputDrawer(win, PHONE_FOLD, 'a running chat on screen folds it again');
 
-  // A fold the user made by hand gives way to "+" as well.
+  // The button brings the composer back, and a second press folds it
+  // the user's way: "+" goes with the rest of the button bar.
   click(win, 'input-drawer-btn');
   click(win, 'input-drawer-btn');
-  assertInputDrawer(win, true, 'the user folded the composer by hand');
+  assertInputDrawer(win, USER_FOLD, 'the user folded the composer by hand');
+  // Brought back by hand, the composer holds while the task runs.
+  click(win, 'input-drawer-btn');
+  send(win, {type: 'status', running: true, tabId: 'tab-other', startTs: 5});
+  assertInputDrawer(win, OPEN, 'the user brought the composer back by hand');
   inp.blur();
   click(win, 'new-chat-btn');
-  assertInputDrawer(win, false, '+ unfolds a hand-folded textbox');
-  assert.strictEqual(d.activeElement, inp, '+ focuses the hand-folded one');
+  assertInputDrawer(win, OPEN, '+ keeps the textbox of the new chat');
+  assert.strictEqual(d.activeElement, inp, '+ focuses the textbox again');
+  // "+" also ended the hold of that hand-made choice, for a reload
+  // too: a task that runs in the chat on screen folds the composer.
   const reopened = makePage({userAgent: UA_IPHONE, initialState: getState()});
-  assertInputDrawer(reopened.win, false, 'a reload keeps what + unfolded');
+  showTaskPanel(reopened.win, reopened.posted);
+  setRunning(reopened.win, reopened.posted, true);
+  assertInputDrawer(
+    reopened.win,
+    PHONE_FOLD,
+    'a reload keeps the fold handed back to the running state',
+  );
   reopened.win.close();
-  // "+" also ended the hold of that hand-made choice: back on the
-  // running chat the phone folds the composer once more.
+  // Back on the running chat the phone folds the composer once more.
   win._testApi.switchToTab('tab-other');
   send(win, {type: 'status', running: true, tabId: 'tab-other', startTs: 5});
-  assertInputDrawer(win, true, '+ handed the fold back to the running state');
+  assertInputDrawer(
+    win,
+    PHONE_FOLD,
+    '+ handed the fold back to the running state',
+  );
   win.close();
 }
 
@@ -758,8 +932,9 @@ async function runTests() {
     testDefaults,
     testInputDrawerToggle,
     testPersistenceAcrossReopen,
+    testFoldHoldsOnEveryChatTab,
     testDrawerStateSurvivesTaskChurn,
-    testDrawerButtonsBigEnough,
+    testDrawerButtonIsTheTwinOfSend,
     testDrawerButtonsLoseFocusAfterClick,
     testRemoteCollapsedPadding,
     testMissingDrawerButtonsGracefulBoot,

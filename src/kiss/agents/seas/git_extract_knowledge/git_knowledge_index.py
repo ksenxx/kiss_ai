@@ -31,7 +31,9 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import io
 import json
+import os
 import re
 import subprocess
 import tempfile
@@ -41,13 +43,24 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import IO
+from typing import IO, Any
 
 from kiss.agents.seas.git_extract_knowledge.git_knowledge_store import KINDS, Block, KnowledgeStore
 from kiss.core.config import kiss_home
+from kiss.core.file_lock import exclusive_file_lock
+from kiss.core.processes import _pipe_readable, kill_process_tree, start_process_group
+from kiss.core.utils import rmtree_force
 
 GIT_TIMEOUT = 3600
-"""Seconds one git command may run (clone and log over a huge history included)."""
+"""Seconds one git command may run (clone and log over a huge history included), and the
+longest wait for another process indexing the same store or syncing the same checkout."""
+
+POLL_SECONDS = 0.1
+"""Longest single wait on a streaming git command's output (see :class:`_DeadlinePipe`)."""
+
+SNAPSHOT_ATTEMPTS = 3
+"""Times :func:`index_repo` reads the state of the repository until nothing of it moved
+meanwhile."""
 
 CHUNK_LINES = 80
 """Lines per ``chunk`` block."""
@@ -141,9 +154,11 @@ _PATTERNS: dict[str, list[tuple[re.Pattern[str], str]]] = {
             r"protocol|extension)\s+(?P<name>\w+)"
         ), ""),
         (re.compile(r"^\s*(?:[\w@]+\s+)*(?P<kind>fun|def|func)\s+(?P<name>\w+)"), ""),
+        # A visibility keyword, a type and the name before the first ``(``.  One greedy
+        # run between single spaces: the lazy type between two ``\s+`` this replaces
+        # matched the same lines, in cubic time on a long run of spaces.
         (re.compile(
-            r"^\s+(?:public|private|protected)\s+(?:static\s+)?(?:final\s+)?(?:synchronized\s+)?"
-            r"[\w<>\[\],.?\s]+?\s+(?P<name>\w+)\s*\("
+            r"^\s+(?:public|private|protected)\s[\w<>\[\],.?\s]+\s(?P<name>\w+)\s*\("
         ), "method"),
     ],
     "c": [
@@ -161,8 +176,7 @@ _PATTERNS: dict[str, list[tuple[re.Pattern[str], str]]] = {
     ), "")],
     "shell": [(re.compile(r"^\s*(?:function\s+)?(?P<name>[\w-]+)\s*\(\)\s*\{?"), "function")],
     "lua": [(re.compile(r"^\s*(?:local\s+)?function\s+(?P<name>[\w.:]+)"), "function")],
-    "markdown": [(re.compile(r"^#{1,6}\s+(?P<name>.+?)\s*#*\s*$"), "heading")],
-}
+}  # Markdown headings are found by :func:`heading_name`.
 
 _FAMILIES = {
     "Python": "python", "JavaScript": "js", "TypeScript": "js", "Vue": "js", "Svelte": "js",
@@ -242,15 +256,15 @@ def now_iso() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def run_git(repo: Path, *args: str, check: bool = True) -> str:
-    """Run one git command in *repo* and return its stdout.
+def run_git(repo: Path, *args: str, check: bool = True, stdin: str | None = None) -> str:
+    """Run one git command in *repo*, with *stdin* as its input if given, and return its stdout.
 
     Raises:
         KnowledgeError: When git fails and *check* is true, or times out.
     """
     try:
         result = subprocess.run(
-            ["git", "-C", str(repo), *args], capture_output=True, text=True,
+            ["git", "-C", str(repo), *args], capture_output=True, text=True, input=stdin,
             errors="backslashreplace", timeout=GIT_TIMEOUT, check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -273,22 +287,94 @@ def checkouts_dir() -> Path:
     return kiss_home() / "knowledge" / "checkouts"
 
 
-def checkout_dir(url: str) -> Path:
-    """The checkout directory of *url*: its repository name, or, when another
-    URL already owns a checkout of that name, the name plus a hash of the URL.
-
-    The plain name is preferred because it is also the memory slug, so the
-    memory matches the one a user's own clone of the repository attaches.
-    """
+def _checkout_name(url: str) -> str:
+    """The repository name of *url*, as a directory name of letters, digits, ``_``, ``.``
+    and ``-`` only."""
     name = re.sub(r"\.git$", "", url.rstrip("/").rsplit("/", 1)[-1].rsplit(":", 1)[-1])
-    name = re.sub(r"[^\w.-]+", "-", name) or "repo"
-    plain = checkouts_dir() / name
-    if not (plain / ".git").exists():
-        return plain
-    origin = run_git(plain, "remote", "get-url", "origin", check=False).strip()
-    if origin == url:
-        return plain
-    return checkouts_dir() / f"{name}-{hashlib.sha1(url.encode()).hexdigest()[:8]}"
+    return re.sub(r"[^\w.-]+", "-", name) or "repo"
+
+
+def _clone(url: str, dest: Path) -> None:
+    """Clone *url* to *dest*, whose lock the caller holds.
+
+    The clone is made beside its place and moved there once complete, so an
+    interrupted one is never taken for a checkout; what a killed one left is
+    cleared first, its read-only files too: git writes its objects read-only, and
+    Windows deletes no such file as it is, so that every later clone found the
+    directory not empty and failed.  The unfinished clone has a ``~`` in its name,
+    which no checkout has (:func:`_checkout_name`): at ``<name>.cloning`` it took the
+    place of the checkout of a repository of that name, which the next clone of
+    ``<name>`` deleted.
+    """
+    staging = dest.with_name(f"{dest.name}~cloning")
+    # What cannot be cleared fails the clone, which says so in git's words.
+    with contextlib.suppress(OSError):
+        rmtree_force(staging)
+    run_git(dest.parent, "clone", "--quiet", url, str(staging))
+    try:
+        os.replace(staging, dest)
+    except OSError as exc:
+        raise KnowledgeError(f"cannot move the clone of {url} to {dest}: {exc}") from exc
+
+
+@contextlib.contextmanager
+def _checkout_lock(dest: Path) -> Iterator[None]:
+    """Hold the lock of the URL checkout *dest* for the block, across processes.
+
+    A sync looks at the checkout and changes it under the lock, and a run reads its
+    state under it (:func:`_snapshot`).
+
+    Raises:
+        KnowledgeError: When another process holds it for :data:`GIT_TIMEOUT` seconds.
+    """
+    with contextlib.ExitStack() as held:
+        try:
+            # ``~``: the lock is no checkout's name either (see :func:`_clone`).
+            held.enter_context(
+                exclusive_file_lock(dest.with_name(f"{dest.name}~lock"), timeout=GIT_TIMEOUT)
+            )
+        except TimeoutError as exc:
+            raise KnowledgeError(
+                f"another process is still cloning or fetching into {dest}: {exc}"
+            ) from exc
+        yield
+
+
+def _sync_checkout(url: str) -> Path:
+    """Clone *url* under :func:`checkouts_dir`, or bring its checkout up to the remote.
+
+    The checkout is the directory of the repository's name (also the memory slug,
+    so the memory matches the one a user's own clone attaches) or, when that one
+    is the checkout of another URL, the name plus a hash of the URL.  Each of the
+    two is looked at and changed under its own lock, across processes, and fetched
+    into only when its origin is *url*: two URLs of one name both saw no checkout
+    yet and took the plain directory, and the hashed one was never checked, so a
+    run fetched into the clone of another repository and returned it.
+
+    Raises:
+        KnowledgeError: When git fails, both directories are checkouts of other
+            repositories, or another process holds a lock for :data:`GIT_TIMEOUT`
+            seconds.
+    """
+    name = _checkout_name(url)
+    names = [name, f"{name}-{hashlib.sha1(url.encode()).hexdigest()[:8]}"]
+    for dest in (checkouts_dir() / candidate for candidate in names):
+        with _checkout_lock(dest):
+            if not (dest / ".git").exists():
+                _clone(url, dest)
+                return dest.resolve()
+            # The URL as cloned: ``git remote get-url`` answers with ``url.<base>.insteadOf``
+            # applied, which is not *url*, and the URL's own checkout passed for another's.
+            origin = run_git(dest, "config", "--get", "remote.origin.url", check=False)
+            if origin.strip() == url:
+                run_git(dest, "fetch", "--quiet", "--prune", "origin")
+                run_git(dest, "remote", "set-head", "origin", "--auto")
+                run_git(dest, "reset", "--quiet", "--hard", "refs/remotes/origin/HEAD")
+                return dest.resolve()
+    raise KnowledgeError(
+        f"{' and '.join(names)} in {checkouts_dir()} are checkouts of other repositories "
+        f"than {url}"
+    )
 
 
 def resolve_repo(spec: str) -> Path:
@@ -307,15 +393,7 @@ def resolve_repo(spec: str) -> Path:
     """
     spec = spec.strip()
     if is_url(spec):
-        dest = checkout_dir(spec)
-        if not (dest / ".git").exists():
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            run_git(dest.parent, "clone", "--quiet", spec, str(dest))
-        else:
-            run_git(dest, "fetch", "--quiet", "--prune", "origin")
-            run_git(dest, "remote", "set-head", "origin", "--auto")
-            run_git(dest, "reset", "--quiet", "--hard", "refs/remotes/origin/HEAD")
-        return dest.resolve()
+        return _sync_checkout(spec)
     path = Path(spec).expanduser()
     if not path.is_absolute():
         raise KnowledgeError(
@@ -330,19 +408,32 @@ def resolve_repo(spec: str) -> Path:
     return Path(top).resolve()
 
 
+def memory_domains(repo: Path) -> dict[str, str]:
+    """The domain memory every Sorcar run inside *repo* attaches, as ``{slug: description}``
+    (``sorcar_agent._repo_memory_domains``).
+
+    Raises:
+        KnowledgeError: When *repo* is not a git work tree (any more: a checkout
+            resolved earlier in the process may have been moved or deleted).
+    """
+    from kiss.agents.sorcar.sorcar_agent import _repo_memory_domains
+
+    domains = _repo_memory_domains(str(repo)) if repo.is_dir() else {}
+    if not domains:
+        raise KnowledgeError(f"{repo} is not a git work tree")
+    return domains
+
+
 def memory_location(repo: Path) -> tuple[str, Path]:
     """Return ``(slug, directory)`` of the repository's domain memory.
 
     The directory is the one every Sorcar run inside *repo* attaches as
-    its domain memory (``sorcar_agent._repo_memory_domains``), under the
+    its domain memory (:func:`memory_domains`), under the
     configured memory root (``sorcar_agent._memory_settings``).
     """
-    from kiss.agents.sorcar.sorcar_agent import _memory_settings, _repo_memory_domains
+    from kiss.agents.sorcar.sorcar_agent import _memory_settings
 
-    domains = _repo_memory_domains(str(repo))
-    if not domains:
-        raise KnowledgeError(f"{repo} is not a git work tree")
-    slug = next(iter(domains))
+    slug = next(iter(memory_domains(repo)))
     return slug, _memory_settings()[1] / slug
 
 
@@ -380,14 +471,36 @@ def split_lines(text: str) -> list[str]:
     return lines
 
 
+def heading_name(line: str) -> str | None:
+    """The text of the Markdown heading *line* (``## Title ##`` gives ``Title``), or None.
+
+    Exactly what ``^#{1,6}\\s+(?P<name>.+?)\\s*#*\\s*$`` captured, in linear time: that
+    pattern took cubic time on a heading holding a long run of spaces, which stalled
+    the indexing of a file for hours.
+    """
+    rest = line.lstrip("#")
+    body = rest.lstrip()
+    if not 1 <= len(line) - len(rest) <= 6 or body == rest:
+        return None
+    if not body:  # nothing but whitespace: the pattern named the heading by its last character
+        return rest[-1] if len(rest) > 1 else None
+    return body.rstrip().rstrip("#").rstrip() or body[0]
+
+
 def find_symbols(lines: list[str], language: str) -> list[tuple[int, str, str]]:
     """Return ``(line_number, kind, name)`` for every definition line.
 
     Line numbers are 1-based.  Languages without patterns yield nothing.
     """
-    patterns = _PATTERNS.get(_FAMILIES.get(language, ""), [])
+    family = _FAMILIES.get(language, "")
+    patterns = _PATTERNS.get(family, [])
     found: list[tuple[int, str, str]] = []
     for number, line in enumerate(lines, start=1):
+        if family == "markdown":
+            heading = heading_name(line)
+            if heading is not None and heading not in _KEYWORDS:
+                found.append((number, "heading", heading))
+            continue
         for pattern, default_kind in patterns:
             match = pattern.match(line)
             if not match:
@@ -518,29 +631,136 @@ def ls_files(repo: Path) -> dict[str, str]:
     return files
 
 
-def read_blobs(repo: Path, blobs: Iterable[str]) -> Iterator[tuple[str, bytes]]:
-    """Yield ``(blob, content)`` for every requested blob via one ``git cat-file --batch``."""
-    proc = subprocess.Popen(
-        ["git", "-C", str(repo), "cat-file", "--batch"],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-    )
-    assert proc.stdin is not None and proc.stdout is not None
-    try:
-        for blob in blobs:
-            proc.stdin.write(blob.encode() + b"\n")
-            proc.stdin.flush()
-            header = proc.stdout.readline().split()
-            if len(header) != 3:  # "<sha> missing"
-                continue
+class _DeadlinePipe(io.RawIOBase):
+    """The output pipe of a streaming git command, read against the command's deadline.
+
+    Every read first waits for bytes in slices of :data:`POLL_SECONDS`: a blocking
+    read of a git that stalled (a partial clone fetching a blob, a helper keeping
+    the pipe open) never returned, and held back a Stop injected into the reader.
+    The clock is read before every read, not only when no bytes wait: a git that
+    kept writing was read for as long as it liked.
+    """
+
+    def __init__(self, pipe: IO[bytes], deadline: float) -> None:
+        self._pipe = pipe
+        self._deadline = deadline
+
+    def readable(self) -> bool:
+        """Return True: the pipe is read-only."""
+        return True
+
+    def readinto(self, buffer: Any, /) -> int:
+        """Read into *buffer* once bytes arrive or the pipe ends (0).
+
+        Raises:
+            TimeoutError: When the deadline passes first.
+        """
+        while True:
+            remaining = self._deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            if _pipe_readable(self._pipe, min(remaining, POLL_SECONDS)):
+                return self._pipe.readinto(buffer) or 0  # type: ignore[attr-defined]
+
+
+@contextlib.contextmanager
+def _git_stream(
+    repo: Path, what: str, lines: list[str], timeout: float, *args: str,
+) -> Iterator[IO[bytes]]:
+    """Run ``git <args>`` with *lines* on its stdin and yield its output stream.
+
+    The command gets *timeout* seconds in all, the block's reading of its output
+    included: a block that ends after the deadline fails as one that reads after it
+    does, also when git has exited by then.  It runs in a process group of its
+    own, which is killed when the block ends before git was seen to exit (the
+    deadline, an error, a Stop), and it is reaped on every exit.  The group is
+    killed before git is asked for its exit status: a git that had died was reaped
+    by the asking, and what it had started lived on with the pipe.
+
+    Args:
+        repo: The repository git runs in.
+        what: The git sub-command, for error messages.
+        lines: The lines git reads from its stdin.
+        timeout: Seconds until the deadline.
+        *args: The git arguments.
+
+    Raises:
+        KnowledgeError: When git cannot be started, is not done by the deadline, or
+            exits non-zero (raised as the block ends).
+    """
+    deadline = time.monotonic() + timeout
+    # Made before the spawn, which runs inside the ``try``: a Stop raised as the
+    # spawning call returns finds the child in hand (see ``start_process_group``).
+    proc: subprocess.Popen[bytes] = object.__new__(subprocess.Popen)
+    # Files, not pipes: nothing can block on git's input, and its messages cannot
+    # fill a pipe nobody reads.
+    with tempfile.TemporaryFile() as stdin, tempfile.TemporaryFile() as stderr:
+        stdin.write("".join(f"{line}\n" for line in lines).encode())
+        stdin.seek(0)
+        try:
+            try:
+                start_process_group(
+                    proc, ["git", "-C", str(repo), *args], stdin=stdin,
+                    stdout=subprocess.PIPE, stderr=stderr, bufsize=0,
+                )
+            except OSError as exc:
+                raise KnowledgeError(f"git {what} failed in {repo}: {exc}") from exc
+            assert proc.stdout is not None
+            yield io.BufferedReader(_DeadlinePipe(proc.stdout, deadline), 1 << 20)
+            while True:  # in slices: a Stop is raised between two of them
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    status = proc.wait(min(POLL_SECONDS, remaining))
+                    break
+        except TimeoutError as exc:  # the deadline passed before the output or the exit
+            raise KnowledgeError(f"git {what} was not done within {timeout} seconds") from exc
+        finally:
+            if getattr(proc, "pid", None) is not None:  # git was started
+                if proc.returncode is None:  # not reaped: the group is still git's
+                    kill_process_tree(proc)
+                assert proc.stdout is not None  # opened as a pipe before git was started
+                proc.stdout.close()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=60)
+        if status != 0:
+            stderr.seek(0)
+            message = stderr.read().decode(errors="replace").strip()
+            raise KnowledgeError(f"git {what} failed: {message or f'exit {status}'}")
+
+
+def read_blobs(
+    repo: Path, blobs: Iterable[str], timeout: float = GIT_TIMEOUT,
+) -> Iterator[tuple[str, bytes]]:
+    """Yield ``(blob, content)`` for every requested blob via one ``git cat-file --batch``.
+
+    Args:
+        repo: The repository.
+        blobs: The blob hashes.
+        timeout: Seconds git may run in all.
+
+    Raises:
+        KnowledgeError: When an answer is not the requested blob in full (a stream
+            cut short was stored as the whole file; an object git has not, or one
+            that is no blob, was left out of an index that then called itself
+            complete), or git fails or runs past *timeout*.
+    """
+    wanted = list(blobs)
+    if not wanted:
+        return
+    with _git_stream(repo, "cat-file", wanted, timeout, "cat-file", "--batch") as stdout:
+        for blob in wanted:
+            header = stdout.readline().split()
+            asked = [blob.encode(), b"blob"]
+            if len(header) != 3 or header[:2] != asked or not header[2].isdigit():
+                answer = b" ".join(header).decode(errors="replace")
+                raise KnowledgeError(f"git cat-file has no blob {blob} in {repo}: {answer!r}")
             size = int(header[2])
-            data = proc.stdout.read(size)
-            proc.stdout.read(1)  # trailing newline
+            data = stdout.read(size)
+            if len(data) != size or stdout.read(1) != b"\n":
+                raise KnowledgeError(f"git cat-file ended inside blob {blob}")
             yield blob, data
-    finally:
-        with contextlib.suppress(OSError):
-            proc.stdin.close()
-        proc.stdout.close()
-        proc.wait(timeout=60)
 
 
 def indexed_file_blocks(
@@ -664,34 +884,33 @@ def _segments(stream: IO[bytes]) -> Iterator[bytes]:
         yield b"".join(parts)
 
 
-def iter_commits(repo: Path, shas: list[str]) -> Iterator[Commit]:
+def iter_commits(repo: Path, shas: list[str], timeout: float = GIT_TIMEOUT) -> Iterator[Commit]:
     """Stream the given commits, in the given order, with numstat and first-parent patches.
 
+    A commit is yielded once git has written the next one, the last one once git has
+    exited with status 0: a record cut short by a failing git is never yielded (it
+    was stored as a completely indexed commit, which no later run looked at again).
+
+    Args:
+        repo: The repository.
+        shas: The commit hashes.
+        timeout: Seconds git may run in all.
+
     Raises:
-        KnowledgeError: When git exits non-zero (the whole stream was consumed first).
+        KnowledgeError: When git fails or runs past *timeout*.
     """
     if not shas:
         return
-    stdin = tempfile.TemporaryFile()
-    stdin.write("".join(f"{sha}\n" for sha in shas).encode())
-    stdin.seek(0)
-    stderr_file = tempfile.TemporaryFile()  # a pipe could fill up and block git
-    proc = subprocess.Popen(
-        [
-            "git", "-C", str(repo), "-c", "core.quotePath=false", "-c", "log.showRoot=true",
-            "log", "--stdin", "--no-walk=unsorted", "--no-color", "--no-renames", "--numstat",
-            "-p", "-U1", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/",
-            "--diff-merges=first-parent", f"--format={_LOG_FORMAT}",
-        ],
-        stdin=stdin, stdout=subprocess.PIPE, stderr=stderr_file,
-    )
-    stdin.close()
-    assert proc.stdout is not None
     commit: Commit | None = None
     diff_parts: list[bytes] = []
     diff_size = 0
-    try:
-        for segment in _segments(proc.stdout):
+    with _git_stream(
+        repo, "log", shas, timeout, "-c", "core.quotePath=false", "-c", "log.showRoot=true",
+        "log", "--stdin", "--no-walk=unsorted", "--no-color", "--no-renames", "--numstat",
+        "-p", "-U1", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/",
+        "--diff-merges=first-parent", f"--format={_LOG_FORMAT}",
+    ) as stdout:
+        for segment in _segments(stdout):
             if _HEADER_RE.match(segment):
                 if commit is not None:
                     _parse_diff(commit, _decode_diff(diff_parts))
@@ -704,17 +923,9 @@ def iter_commits(repo: Path, shas: list[str]) -> Iterator[Commit]:
                 if diff_size < MAX_RECORD_BYTES:
                     diff_parts.append(segment)  # the diff, or its continuation after a NUL byte
                     diff_size += len(segment)
-        if commit is not None:
-            _parse_diff(commit, _decode_diff(diff_parts))
-            yield commit
-    finally:
-        proc.stdout.close()
-        status = proc.wait(timeout=60)
-        stderr_file.seek(0)
-        stderr = stderr_file.read().decode(errors="replace")
-        stderr_file.close()
-    if status != 0:
-        raise KnowledgeError(f"git log failed: {stderr.strip()}")
+    if commit is not None:
+        _parse_diff(commit, _decode_diff(diff_parts))
+        yield commit
 
 
 def commit_blocks(commit: Commit) -> list[Block]:
@@ -788,20 +999,69 @@ def history_blocks(
         yield from commit_blocks(commit)
 
 
+def _with_refs(text: str, refs: str) -> str:
+    """The text of a ``commit`` block with *refs* as its ``refs:`` line (none when empty),
+    the fifth line where :func:`commit_blocks` puts it."""
+    lines = text.split("\n")
+    if lines[4:5] and lines[4].startswith("refs: "):
+        del lines[4]
+    return "\n".join(lines[:4] + ([f"refs: {refs}"] if refs else []) + lines[4:])
+
+
+def _decorations(tips: str) -> dict[str, str]:
+    """``{commit: the refs naming it}`` of *tips*, git's listing of the tip of every ref
+    (:data:`_TIPS_FORMAT`)."""
+    lines = (line.partition("\x1f") for line in tips.split("\n") if line)
+    return {sha: names for sha, _, names in lines}
+
+
+def refresh_decorations(store: KnowledgeStore, refs: dict[str, str], stamp: str) -> None:
+    """Rewrite the ``commit`` blocks whose ``refs:`` line is not what *refs* says.
+
+    A commit is indexed once, with the refs that named it then: every former HEAD
+    kept its ``HEAD -> main``, and a moved branch or tag stayed on its old commit too.
+
+    Args:
+        store: The block store.
+        refs: The tip of every ref to the refs naming it (:func:`_decorations`).
+        stamp: ISO timestamp recorded on every rewritten block.
+    """
+    blocks = {block.key: block for block in store.iter_blocks("commit", containing="\nrefs: ")}
+    for sha, names in refs.items():
+        block = store.get(f"commit:{sha}") if names else None
+        if block is not None:
+            blocks[block.key] = block
+    stale = [
+        Block("commit", block.key, block.title, text, "", block.sha)
+        for block in blocks.values()
+        if (text := _with_refs(block.text, refs.get(block.sha, ""))) != block.text
+    ]
+    store.upsert(stale, stamp)
+
+
 # ----- refs, authors, directories, repo ---------------------------------------
 
 
-def ref_blocks(repo: Path) -> list[Block]:
-    """Build one ``tag`` block per tag and one ``branch`` block per local or remote branch."""
+_TIPS_FORMAT = "--format=%H%x1f%D"
+"""``git log --all --no-walk`` with it: the tip of every ref and the refs naming it."""
+
+# Six NUL-separated fields per ref (NUL cannot occur in a message, unlike
+# every other separator byte); git ends each record with a newline.
+_REFS_FORMAT = (
+    "--format=%(refname)%00%(objectname)%00%(*objectname)%00%(creatordate:iso-strict)"
+    "%00%(contents:subject)%00%(contents:body)%00"
+)
+"""``git for-each-ref`` with it: what :func:`ref_blocks` reads."""
+
+_AUTHORS_FORMAT = "--format=%ae%x1f%an%x1f%aI"
+"""``git log`` with it: what :func:`author_blocks` reads."""
+
+
+def ref_blocks(refs: str) -> list[Block]:
+    """Build one ``tag`` block per tag and one ``branch`` block per local or remote branch
+    of *refs*, git's listing of them (:data:`_REFS_FORMAT`)."""
     blocks = []
-    # Six NUL-separated fields per ref (NUL cannot occur in a message, unlike
-    # every other separator byte); git ends each record with a newline.
-    out = run_git(
-        repo, "for-each-ref", "refs/tags", "refs/heads", "refs/remotes",
-        "--format=%(refname)%00%(objectname)%00%(*objectname)%00%(creatordate:iso-strict)"
-        "%00%(contents:subject)%00%(contents:body)%00",
-    )
-    fields = out.split("\0")
+    fields = refs.split("\0")
     for start in range(0, len(fields) - 1, 6):
         refname, obj, target, date, subject, body = fields[start:start + 6]
         refname = refname.lstrip("\n")  # the previous record's terminator
@@ -821,8 +1081,11 @@ def ref_blocks(repo: Path) -> list[Block]:
     return blocks
 
 
-def author_blocks(repo: Path) -> tuple[list[Block], int, str, str]:
+def author_blocks(log: str) -> tuple[list[Block], int, str, str]:
     """Build one ``author`` block per contributor email over every ref's history.
+
+    Args:
+        log: git's log of every ref's history (:data:`_AUTHORS_FORMAT`), newest first.
 
     Returns:
         ``(blocks, commit_count, first_date, last_date)``.
@@ -830,7 +1093,7 @@ def author_blocks(repo: Path) -> tuple[list[Block], int, str, str]:
     stats: dict[str, _Author] = {}
     total = 0
     first = last = ""
-    for line in run_git(repo, "log", "--all", "--format=%ae%x1f%an%x1f%aI").splitlines():
+    for line in log.splitlines():
         email, name, date = line.split("\x1f")
         total += 1
         last = last or date
@@ -893,24 +1156,26 @@ def readme_heads(repo: Path, files: dict[str, str]) -> dict[str, str]:
         for path, blob in sorted(files.items())
         if path.rsplit("/", 1)[-1].lower().startswith("readme")
     }
-    by_blob = {blob: directory for directory, blob in candidates.items()}
-    heads = {}
-    for blob, data in read_blobs(repo, list(by_blob)):
+    heads = {}  # by blob: READMEs with the same content share one
+    for blob, data in read_blobs(repo, list(dict.fromkeys(candidates.values()))):
         if not is_binary(data):
             text = data.decode("utf-8", errors="replace")
-            heads[by_blob[blob]] = "\n".join(_cut(line) for line in text.splitlines()[:HEAD_LINES])
-    return heads
+            heads[blob] = "\n".join(_cut(line) for line in text.splitlines()[:HEAD_LINES])
+    return {directory: heads[blob] for directory, blob in candidates.items() if blob in heads}
 
 
 def repo_block(
-    repo: Path, head: str, files: dict[str, str], languages: dict[str, int],
-    top_dirs: list[tuple[str, int]], commits: int, first: str, last: str,
+    repo: Path, head: str, branch: str, files: dict[str, str], languages: dict[str, int],
+    top_dirs: list[tuple[str, int]], commits: int, on_head: int, first: str, last: str,
     tags: list[str], authors: int,
 ) -> Block:
-    """Build the single ``repo`` block summarizing the repository."""
+    """Build the single ``repo`` block summarizing the repository.
+
+    *on_head* is the number of commits in HEAD's history as the run read it: counted
+    again here, after a ``git fetch --unshallow`` meanwhile, it was more than *commits*,
+    the commits on all refs.
+    """
     remote = run_git(repo, "remote", "get-url", "origin", check=False).strip()
-    branch = run_git(repo, "rev-parse", "--abbrev-ref", "HEAD", check=False).strip()
-    on_head = run_git(repo, "rev-list", "--count", "HEAD").strip()
     lines = [
         f"repository {repo.name}",
         f"path: {repo}",
@@ -954,14 +1219,15 @@ def pending_touches(store: KnowledgeStore) -> list[str]:
     return [path for path in pending if isinstance(path, str)]
 
 
-def last_touch_of(repo: Path, path: str) -> tuple[str, str] | None:
-    """``(sha, date)`` of the newest commit in HEAD's history touching *path*, if any.
+def last_touch_of(repo: Path, path: str, head: str = "HEAD") -> tuple[str, str] | None:
+    """``(sha, date)`` of the newest commit in the history of *head* touching *path*, if any.
 
     HEAD's history, not every ref: the checked-out content is HEAD's, and
-    another branch may have touched the file more recently.
+    another branch may have touched the file more recently.  A run passes the
+    HEAD commit it indexes, which a checkout meanwhile does not change.
     """
     out = run_git(
-        repo, "--literal-pathspecs", "log", "HEAD", "-1", "--format=%H%x1f%aI", "--", path,
+        repo, "--literal-pathspecs", "log", head, "-1", "--format=%H%x1f%aI", "--", path,
     ).strip()
     if not out:
         return None
@@ -987,20 +1253,134 @@ def index_repo(repo: Path, store: KnowledgeStore) -> IndexReport:
     ``file`` block, changes before the ``commit`` block), so an interrupted
     run leaves no object that looks complete but is not.
 
+    One run at a time per store, across processes (the tool, the daily job and
+    every worktree of a repository share one store): two runs interleaved their
+    deletes and writes into a store that held blocks of both checkouts, which no
+    later run repaired.
+
     Args:
         repo: Root of a local checkout (:func:`resolve_repo`).
         store: The repository's block store.
 
     Raises:
-        KnowledgeError: When the repository has no commits or git fails.
+        KnowledgeError: When the repository has no commits, git fails, the repository
+            keeps moving, or another run holds the store, or a sync the checkout of a
+            URL, for :data:`GIT_TIMEOUT` seconds.
     """
-    started = time.monotonic()
-    stamp = now_iso()
+    with index_lock(store):
+        return index_locked(repo, store)
+
+
+def index_lock_path(store: KnowledgeStore) -> Path:
+    """The lock file an :func:`index_repo` run holds on *store*."""
+    return store.path.with_name(store.path.name + ".index.lock")
+
+
+@contextlib.contextmanager
+def index_lock(store: KnowledgeStore, timeout: float = GIT_TIMEOUT) -> Iterator[None]:
+    """Hold the index lock of *store* for the block.
+
+    A run holds it from its first read of the store until what it tells of the
+    index is written (the tool's lookup page included), and a lookup while it
+    reads: between two batches of a run a re-indexed file has no blocks, and the
+    counts are not those of the HEAD the store names.
+
+    Args:
+        store: The block store.
+        timeout: Seconds to wait for the lock.
+
+    Raises:
+        KnowledgeError: When another run holds the lock for *timeout* seconds.
+    """
+    with contextlib.ExitStack() as held:
+        try:
+            held.enter_context(exclusive_file_lock(index_lock_path(store), timeout=timeout))
+        except TimeoutError as exc:
+            raise KnowledgeError(f"another run is still indexing into {store.path}: {exc}") from exc
+        yield
+
+
+@dataclass
+class _State:
+    """What git says of a repository that a checkout, a commit or a fetch changes."""
+
+    head: str
+    """The HEAD commit."""
+    branch: str
+    """The branch HEAD is on (``HEAD`` when detached)."""
+    tips: str
+    """The tip of every ref and the refs naming it (:data:`_TIPS_FORMAT`)."""
+    refs: str
+    """The tags and branches (:data:`_REFS_FORMAT`)."""
+    shallow: set[str]
+    """The boundary commits of a shallow clone."""
+    files: dict[str, str]
+    """The staged files, path to blob."""
+
+
+def _state(repo: Path) -> _State:
+    """Read the :class:`_State` of *repo*.
+
+    Raises:
+        KnowledgeError: When the repository has no commits yet.
+    """
     head = run_git(repo, "rev-parse", "--verify", "HEAD", check=False).strip()
     if not head:
         raise KnowledgeError(f"{repo} has no commits yet")
-    all_shas = run_git(repo, "rev-list", "--all", "--topo-order").split()  # children first
-    on_head = set(run_git(repo, "rev-list", "HEAD").split())
+    return _State(
+        head=head,
+        branch=run_git(repo, "rev-parse", "--abbrev-ref", "HEAD", check=False).strip(),
+        tips=run_git(repo, "log", "--all", "--no-walk", _TIPS_FORMAT),
+        refs=run_git(
+            repo, "for-each-ref", "refs/tags", "refs/heads", "refs/remotes", _REFS_FORMAT,
+        ),
+        shallow=shallow_boundary(repo),
+        files=ls_files(repo),
+    )
+
+
+def _snapshot(repo: Path) -> tuple[_State, list[str], set[str], str]:
+    """Return ``(state, every commit, HEAD's history, the authors' log)`` of one moment.
+
+    Everything a run reads of the repository that can change is read here, between
+    two readings of the state that agree, and the histories are those of the tips
+    in the state, not of the refs as they are when asked.  A run read HEAD, the
+    files, the branch, the refs and the authors one after the other, each as it
+    was then: a checkout in between (the user's, or the reset of a URL checkout)
+    paired the old HEAD with the files or the branch of the new one, and a branch
+    fetched meanwhile was listed without its commits.
+
+    The checkout of a URL is read under its lock: the reset of a sync in another
+    process writes the staged files before it moves HEAD, and two readings in between
+    agreed on the new files under the old HEAD.
+    """
+    managed = repo.parent == checkouts_dir().resolve()
+    with _checkout_lock(repo) if managed else contextlib.nullcontext():
+        for _ in range(SNAPSHOT_ATTEMPTS):
+            state = _state(repo)
+            tips = "".join(f"{sha}\n" for sha in _decorations(state.tips))
+            all_shas = run_git(repo, "rev-list", "--topo-order", "--stdin", stdin=tips).split()
+            on_head = set(run_git(repo, "rev-list", state.head).split())
+            authors = run_git(repo, "log", "--stdin", _AUTHORS_FORMAT, stdin=tips)
+            if _state(repo) == state:
+                return state, all_shas, on_head, authors  # ``all_shas``: children first
+    raise KnowledgeError(
+        f"{repo} keeps moving (its HEAD, refs or staged files); index it again when the "
+        "checkout is at rest"
+    )
+
+
+def index_locked(repo: Path, store: KnowledgeStore) -> IndexReport:
+    """:func:`index_repo` for a caller that holds :func:`index_lock` on *store* itself."""
+    started = time.monotonic()
+    stamp = now_iso()
+    state, all_shas, on_head, authors_log = _snapshot(repo)
+    head, files, shallow = state.head, state.files, state.shallow
+    # Cleared by the run's last write.  A run that failed or died between a delete and
+    # the blocks written in its place left the store without them under the HEAD of the
+    # run before, and the lookups answered from it as from a whole index.
+    store.set_meta(unfinished=stamp)
+    store.delete_orphans()  # what a run that died left of files and commits now gone
     stored = {key[len("commit:"):] for key in store.keys("commit")}
     # One commit in common means the same repository (a shallow clone shares
     # its few commits with the complete history; a rewritten history keeps
@@ -1014,21 +1394,23 @@ def index_repo(repo: Path, store: KnowledgeStore) -> IndexReport:
         stored = set()
     previous = store.get_meta("head")
     mode = "incremental" if same_repo else "full"
-    files = ls_files(repo)
     known = store.file_shas()
     changed = {path for path, blob in files.items() if known.get(path) != blob}
     removed = sorted(path for path in known if path not in files)
 
-    shallow = shallow_boundary(repo)
-    unshallowed = set(store.get_meta("shallow").split()) - shallow  # boundary moved: re-index
-    stale = sorted(stored.difference(all_shas) | (unshallowed & stored))
+    # A commit that stopped being a boundary got its parents, and one that became
+    # one is a root from now on (no parents, a patch against nothing): both are
+    # indexed again.
+    reshaped = set(store.get_meta("shallow").split()) ^ shallow
+    stale = sorted(stored.difference(all_shas) | (reshaped & stored))
     changed.update(path for path in store.paths_of_shas(stale) if path in files)
     store.delete_shas(stale)
 
     last_touch: dict[str, tuple[str, str]] = {}
     subjects: list[str] = []
-    new = [sha for sha in all_shas if sha not in stored or sha in unshallowed]
+    new = [sha for sha in all_shas if sha not in stored or sha in reshaped]
     store.upsert(history_blocks(iter_commits(repo, new), on_head, last_touch, subjects), stamp)
+    refresh_decorations(store, _decorations(state.tips), stamp)
     # Per-file ``git log -1`` lookups, at most MAX_LAST_TOUCH_LOOKUPS per run,
     # for the files whose "last commit" the new-commit stream cannot settle:
     # changed files it did not attribute (a checkout of another branch
@@ -1037,21 +1419,26 @@ def index_repo(repo: Path, store: KnowledgeStore) -> IndexReport:
     # ``fetch --unshallow`` or a re-indexed former boundary commit — the
     # newest commit touching the file may be one indexed long ago); files a
     # new HEAD commit touched although their blob is what the store has
-    # (edited and reverted between two runs, a mode-only change); and the
-    # files a previous run had no budget left for.  The paths left over are
-    # kept in the ``pending_touch`` meta and drained by the next runs.
+    # (edited and reverted between two runs, a mode-only change); files
+    # touched by a commit that is in only one of the previous and the new
+    # HEAD's histories (HEAD moved to another branch that holds the same
+    # blob, last changed by another commit); and the files a previous run
+    # had no budget left for.  The paths left over are kept in the
+    # ``pending_touch`` meta and drained by the next runs.
     old_history = (
         set(run_git(repo, "rev-list", previous, check=False).split())
         if previous and mode == "incremental" else set()
     )
     doubtful = {path for path, (sha, _) in last_touch.items() if sha in old_history}
+    moved = store.paths_of_shas(old_history ^ on_head) if old_history else set()
     queue = list(dict.fromkeys(
         [path for path in sorted(changed) if path not in last_touch or path in doubtful]
         + [path for path in sorted(last_touch) if path in files and path not in changed]
+        + [path for path in sorted(moved) if path in files and path not in last_touch]
         + [path for path in pending_touches(store) if path in files],
     ))
     for path in queue[:MAX_LAST_TOUCH_LOOKUPS]:
-        touch = last_touch_of(repo, path)
+        touch = last_touch_of(repo, path, head)
         if touch:
             last_touch[path] = touch
             changed.add(path)  # a no-op for a path already changed
@@ -1061,9 +1448,9 @@ def index_repo(repo: Path, store: KnowledgeStore) -> IndexReport:
 
     for kind in ("tag", "branch", "author", "dir"):
         store.delete(kind=kind)
-    refs = ref_blocks(repo)
+    refs = ref_blocks(state.refs)
     store.upsert(refs, stamp)
-    authors, commit_count, first, last = author_blocks(repo)
+    authors, commit_count, first, last = author_blocks(authors_log)
     store.upsert(authors, stamp)
     store.upsert(dir_blocks(files, readme_heads(repo, files)), stamp)
 
@@ -1073,12 +1460,12 @@ def index_repo(repo: Path, store: KnowledgeStore) -> IndexReport:
     languages_sorted = dict(languages.most_common())
     dirs_sorted = top_dirs.most_common()
     store.upsert([repo_block(
-        repo, head, files, languages_sorted, dirs_sorted, commit_count, first, last, tags,
-        len(authors),
+        repo, head, state.branch, files, languages_sorted, dirs_sorted, commit_count,
+        len(on_head), first, last, tags, len(authors),
     )], stamp)
     store.set_meta(
         head=head, indexed_at=stamp, repo=str(repo), previous_head=previous, mode=mode,
-        shallow=" ".join(sorted(shallow)),
+        shallow=" ".join(sorted(shallow)), unfinished="",
     )
     slug, memory_dir = memory_location(repo)
     return IndexReport(

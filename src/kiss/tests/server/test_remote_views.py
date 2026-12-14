@@ -22,9 +22,8 @@ announced, the ``retired`` checks of the commands that follow an open
 (an open meeting a stream closed as idle just too late is covered), the
 machine answering two opens in reverse order (it runs a connection's
 commands in order, and nothing real holds one page's attach while
-another's completes), a machine older than the ``openId`` echo (the
-oldest-opener fallback of ``_take_opener``), and
-an SSH-registered machine (no password on the frames).  The pages a
+another's completes), and a machine older than the ``openId`` echo (the
+oldest-opener fallback of ``_take_opener``).  The pages a
 chat tab's binding brings here (the stream's ``browserList``) are
 covered by :mod:`kiss.tests.server.test_remote_bound_tab_browser_pages`.
 """
@@ -541,6 +540,21 @@ class RemoteViewsTest(TwoClientHarness):
             ("terminalError", "box: the machine registry changed, try again"),
         )
         self.assertEqual(views._streams, {})
+
+    def test_the_first_stream_to_an_entry_of_an_older_version_is_kept(self) -> None:
+        """An entry without a key gets its key at the dial of its first stream: the open is served.
+
+        The registry then holds the entry as that dial enrolled it,
+        which is the machine of the stream: nothing changed under it.
+        """
+        [box] = mach.load_machines()
+        mach.save_machines([mach.Machine(name="box", url=box.url, password="pw-remote")])
+
+        opened = self._open_terminal(self.a, "term-old")
+
+        [enrolled] = mach.load_machines()
+        self.assertEqual((opened["machine"], enrolled.key), ("box", box.key))
+        self.assertEqual(self._views()._streams["box"].machine, enrolled)
 
     # -- browser -------------------------------------------------------------
 

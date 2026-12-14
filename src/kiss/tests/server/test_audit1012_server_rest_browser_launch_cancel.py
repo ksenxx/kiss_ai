@@ -29,6 +29,9 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import os
+import signal
+import sys
 import time
 from typing import Any
 
@@ -56,8 +59,10 @@ def _suspended_in(task: asyncio.Task[Any], name: str) -> bool:
     return False
 
 
-def _launch_cancelled_in_mask(service: Any) -> bool:
+def _launch_cancelled_in_mask(service: Any, stalled: bool) -> bool:
     """Start one real launch and cancel it inside the user-agent mask.
+
+    With *stalled* the launch's driver is stopped (``SIGSTOP``) first, for good.
 
     Returns:
         True when the cancellation landed inside ``_mask_headless_user_agent``;
@@ -83,7 +88,13 @@ def _launch_cancelled_in_mask(service: Any) -> bool:
             ),
             None,
         )
-        if task is not None and _suspended_in(task, "_mask_headless_user_agent"):
+        # The launch waits for its steps in a task of their own (``_within``).
+        if task is not None and any(
+            _suspended_in(step, "_mask_headless_user_agent") for step in asyncio.all_tasks(loop)
+        ):
+            if stalled:
+                driver = service._playwright._impl_obj._connection._transport._proc.pid
+                os.kill(driver, signal.SIGSTOP)
             loop.call_soon_threadsafe(task.cancel)
             with pytest.raises(concurrent.futures.CancelledError):
                 future.result(30)
@@ -93,16 +104,26 @@ def _launch_cancelled_in_mask(service: Any) -> bool:
 
 
 @pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+@pytest.mark.parametrize(
+    "stalled",
+    [False, pytest.param(True, marks=pytest.mark.skipif(sys.platform == "win32", reason="POSIX"))],
+)
 def test_an_open_cancelled_in_the_user_agent_mask_stops_the_driver_and_frees_the_profile(
-    daemon: Any, page_server: str
+    daemon: Any, page_server: str, stalled: bool
 ) -> None:
+    """The abandoned launch leaves no driver, one that answers no more (*stalled*) included.
+
+    Such a driver's stop was waited for and then given up: it stayed,
+    with the browser it had launched and the profile that browser held.
+    It is killed now, and the browser exits with it.
+    """
     server, printer = daemon
     service = server.browser_tabs
     drivers_before = _driver_processes()
 
     caught = False
     for _attempt in range(5):
-        if _launch_cancelled_in_mask(service):
+        if _launch_cancelled_in_mask(service, stalled):
             caught = True
             break
         # The mask window was missed: drop this browser and try again.

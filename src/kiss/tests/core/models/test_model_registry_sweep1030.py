@@ -285,6 +285,7 @@ def test_a_custom_model_deleted_or_renamed_after_start_is_gone_at_once(tmp_path:
 
 _RUNNING = "gpt-fx19c-running"
 _GATEWAY = "openai/gpt-fx19c-listed"
+_ROUTER = "fx19c-router-xhigh"
 
 _ENDPOINT_SERVER = """
 import json
@@ -460,12 +461,17 @@ def test_a_model_that_is_running_keeps_its_prices_when_its_registration_goes(
 
 
 _DELETE_AS_THE_MODEL_IS_BUILT = _ENDPOINT_SERVER + """
-registry.write_text(entry, encoding="utf-8")
+loaded = %r
+if loaded:
+    registry.write_text(entry, encoding="utf-8")
 
 from kiss.core.kiss_agent import KISSAgent
 from kiss.core.kiss_error import KISSError
 from kiss.core.models import model_info as mi
 from kiss.core.models.model import Model
+
+if not loaded:
+    registry.write_text(entry, encoding="utf-8")
 
 step = %s
 deleted = []
@@ -497,6 +503,7 @@ server.shutdown()
 print(json.dumps({
     "deleted_as_built": deleted,
     "sent": sent,
+    "effort": agent.model.model_config.get("reasoning_effort"),
     "run": ran,
     "registered": registered,
     "name_now": mi.calculate_cost(name, 10, 5),
@@ -507,8 +514,11 @@ print(json.dumps({
 @pytest.mark.parametrize(
     "step", ["mi._read_my_models", "Model.__init__"], ids=["registry-read", "adapter-built"]
 )
+@pytest.mark.parametrize(
+    ("name", "loaded"), [(_GATEWAY, True), (_ROUTER, False)], ids=["gateway", "router-added-later"]
+)
 def test_a_model_is_billed_by_the_entry_its_route_was_chosen_by(
-    tmp_path: Path, step: str
+    tmp_path: Path, name: str, loaded: bool, step: str
 ) -> None:
     """The entry that routes a model to its gateway is the one its answers are billed by.
 
@@ -519,17 +529,26 @@ def test_a_model_is_billed_by_the_entry_its_route_was_chosen_by(
     as it has read the registry or once the adapter is constructed: the
     request still goes to the gateway under the gateway's id, and is
     billed at the gateway's prices, not at the listed model's.
+
+    ``fx19c-router-xhigh`` is a router's own id, registered after start
+    with an effort; the catalog lists ``fx19c-router``, so once the entry
+    is deleted the name reads as that model's ``-xhigh`` alias.  The
+    adapter read the registry again for the id it sends and for its
+    effort: the request reached the router as ``fx19c-router``, without
+    the effort, at the prices of the entry that named neither.
     """
     home = tmp_path / "kiss_home"
     home.mkdir()
     catalog = tmp_path / "MODEL_INFO.json"
-    catalog.write_text(json.dumps({_GATEWAY.removeprefix("openai/"): _GOOD}), encoding="utf-8")
-    entry = {**_GOOD, "input_price_per_1M": 99, "output_price_per_1M": 99}
-    code = _DELETE_AS_THE_MODEL_IS_BUILT % (_GATEWAY, entry, step)
+    listed = [_GATEWAY.removeprefix("openai/"), _ROUTER.removesuffix("-xhigh")]
+    catalog.write_text(json.dumps(dict.fromkeys(listed, _GOOD)), encoding="utf-8")
+    entry = {**_GOOD, "input_price_per_1M": 99, "output_price_per_1M": 99, "thinking": "high"}
+    code = _DELETE_AS_THE_MODEL_IS_BUILT % (name, entry, loaded, step)
     result = _run(code, home, {"KISS_MODEL_INFO_PATH": str(catalog), "OPENAI_API_KEY": "k"})
     assert result == {
         "deleted_as_built": [True],
-        "sent": [_GATEWAY],
+        "sent": [name],
+        "effort": "high",
         "run": ["done", 15, pytest.approx(0.001485)],
         "registered": pytest.approx(0.001485),
         "name_now": pytest.approx(3e-05),
@@ -566,17 +585,145 @@ print(json.dumps([read(older), read(newer), read(name)]))
 """
 
 
-def test_a_price_edit_reaches_the_models_built_after_it(tmp_path: Path) -> None:
+@pytest.mark.parametrize("loaded", [True, False], ids=["loaded-at-start", "added-later"])
+def test_a_price_edit_reaches_the_models_built_after_it(tmp_path: Path, loaded: bool) -> None:
     """A model keeps the entry it was built with; the name and later models follow the edit.
 
-    The model is one added after start: an entry loaded at start is the
-    one in force until the next start, edited or not, as before.
+    A custom model loaded at start follows it too (it stayed as loaded
+    until the next start): only an entry of the bundled catalog,
+    overridden by the registry or not, is the one loaded at start.
     """
-    home = _home_with_registry(tmp_path, {})
     entry = {**_GOOD, "cache_read_price_per_1M": 0.3, "cache_write_price_per_1M": 3}
+    home = _home_with_registry(
+        tmp_path, {"fx19c-edited": {**entry, "endpoint": _ENDPOINT}} if loaded else {}
+    )
     rest = [8192, pytest.approx(0.3 / 1.5), pytest.approx(10)]
     edited = [2.5, 8192, pytest.approx(0.3 / 2.5), pytest.approx(10)]
     assert _run(_PRICE_EDIT % (_ENDPOINT, entry), home) == [[1.5, *rest], edited, edited]
+
+
+_STARTED_WITH = {
+    "fx19c-reused": {**_GOOD, "thinking": "low", "endpoint": "http://127.0.0.1:9/old/v1"},
+    "fx19c-renamed": {
+        "context_length": 4096,
+        "input_price_per_1M": 20,
+        "output_price_per_1M": 40,
+        "thinking": "high",
+        "use_responses_api": True,
+        "endpoint": "http://127.0.0.1:9/renamed/v1",
+    },
+    "fx19c-base": {**_GOOD, "endpoint": "http://127.0.0.1:9/base/v1"},
+    "fx19c-base-xhigh": {**_GOOD, "thinking": "high", "endpoint": "http://127.0.0.1:9/own/v1"},
+}
+
+_A_NAME_GIVEN_TO_ANOTHER_MODEL = """
+import json
+from kiss.core.models import model_info as mi
+
+reused, own_id = "fx19c-reused", "fx19c-base-xhigh"
+
+
+def build(name):
+    return mi.model(name, model_config=mi.custom_model_config(name))
+
+
+def read(model):
+    return [
+        type(model).__name__, model.base_url, model._api_model_name,
+        model.model_config.get("reasoning_effort"),
+        mi.calculate_cost(model, 1_000_000, 0), mi.get_max_context_length(model),
+    ]
+
+
+result = {}
+if %r:
+    older = build(reused)
+    # The settings panel: a delete, a rename onto the deleted name, a delete.
+    assert mi.delete_custom_model(reused) is None
+    new_endpoint = "http://127.0.0.1:9/new/v1"
+    assert mi.save_custom_model(reused, new_endpoint, original_name="fx19c-renamed") is None
+    assert mi.delete_custom_model(own_id) is None
+    result["older"] = read(older)
+result["now"] = [
+    read(build(reused)), mi.calculate_cost(reused, 1_000_000, 0),
+    mi.is_known_model(own_id), read(build(own_id)),
+]
+print(json.dumps(result))
+"""
+
+
+def test_a_deleted_name_given_to_another_model_is_that_model_at_once(tmp_path: Path) -> None:
+    """A name the settings panel registers anew is the new model now, as after a restart.
+
+    Four custom models are loaded at start.  One is deleted and its name
+    given to another (a rename onto it, to a new endpoint); a router's
+    own ``-xhigh`` id is deleted, which leaves the name as the alias of
+    its base.  The loaded entry answered for a name while the registry
+    held any entry under it: a model built for the reused name called
+    the new endpoint on the old model's transport, at its prices, context
+    length and effort, and the deleted id had no endpoint, yet was sent
+    as itself with its effort.  Both now read as a fresh process reads
+    them; a model built before the edits is still the one it was built as.
+    """
+    home = _home_with_registry(tmp_path, _STARTED_WITH)
+    daemon = _run(_A_NAME_GIVEN_TO_ANOTHER_MODEL % True, home)
+    old = "http://127.0.0.1:9/old/v1"
+    assert daemon.pop("older") == ["OpenAICompatibleModel", old, "fx19c-reused", "low", 1.5, 8192]
+    new = "http://127.0.0.1:9/new/v1"
+    base = "http://127.0.0.1:9/base/v1"
+    assert daemon == {
+        "now": [
+            ["OpenAICompatibleModel2", new, "fx19c-reused", "high", 20, 4096],
+            20,
+            True,
+            ["OpenAICompatibleModel", base, "fx19c-base", None, 1.5, 8192],
+        ]
+    }
+    assert _run(_A_NAME_GIVEN_TO_ANOTHER_MODEL % False, home) == daemon
+
+
+_AN_ALIAS_UNDER_A_LITERALS_NAME = """
+import json
+from kiss.core.models import model_info as mi
+
+
+def read(name):
+    model = mi.model(name, model_config=mi.custom_model_config(name))
+    return [model.info.alias_of, model._api_model_name, model.model_config.get("reasoning_effort")]
+
+
+if %r:
+    # The settings panel: a delete and a rename of an alias onto the deleted
+    # name, and a rename of another alias to a name that is new.
+    endpoint = "http://127.0.0.1:9/alias/v1"
+    assert mi.delete_custom_model("fx20-gw-high") is None
+    assert mi.save_custom_model("fx20-gw-high", endpoint, original_name="fx20-one-high") is None
+    assert mi.save_custom_model("fx20-new-low", endpoint, original_name="fx20-two-low") is None
+print(json.dumps({"sent": [read("fx20-gw-high"), read("fx20-new-low")]}))
+"""
+
+
+def test_an_alias_given_a_literals_name_or_a_new_name_is_sent_as_its_base(tmp_path: Path) -> None:
+    """Round 2 (C6-R2): a name is an alias while the registry holds the marker under it.
+
+    Only an entry that was loaded as an alias was looked up in the
+    registry: a marked alias renamed onto the name of a literal model
+    loaded at start, or to a name that is new, was sent under its own
+    name until the restart, with the alias's effort, while its metadata
+    already named the base.  Both are sent as the base at once, as a
+    fresh process sends them.
+    """
+    alias = {**_GOOD, "alias_of": "fx20-base", "endpoint": "http://127.0.0.1:9/alias/v1"}
+    home = _home_with_registry(tmp_path, {
+        "fx20-base": {**_GOOD, "endpoint": "http://127.0.0.1:9/base/v1"},
+        "fx20-gw-high": {**_GOOD, "endpoint": "http://127.0.0.1:9/gw/v1"},
+        "fx20-one-high": {**alias, "thinking": "high"},
+        "fx20-two-low": {**alias, "thinking": "low"},
+    })
+    daemon = _run(_AN_ALIAS_UNDER_A_LITERALS_NAME % True, home)
+    sent = [["fx20-base", "fx20-base", "high"], ["fx20-base", "fx20-base", "low"]]
+    assert daemon == {"sent": sent}
+    assert _run(_AN_ALIAS_UNDER_A_LITERALS_NAME % False, home) == daemon
 
 
 # One bundled model per capability a settings-panel save must keep: the

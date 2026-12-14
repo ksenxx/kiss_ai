@@ -30,6 +30,13 @@
 //   shows once it has content (the `visible` class, and with it the
 //   refresh button in the section's header) and leaves when emptied,
 //   and the stack is the same either way;
+// * a tabbed section (Explorer · Source Control, Skills · Extensions ·
+//   Plugins, Connectors · Schedule · Spend) shows the pane of the tab
+//   picked in its strip, by a click or from the keyboard, with what
+//   else in the section is that pane's alone; the pick persists, a
+//   pane comes back scrolled as it was left, and the body of the
+//   pane on show is the one the section's share and its separator
+//   size;
 // * the resizer's keyboard, double-click and pointer paths, and a
 //   window whose localStorage is unavailable (opaque origin), where
 //   every choice lasts for the page only.
@@ -37,374 +44,38 @@
 // Geometry (pixel heights, scrolling) needs a layout engine and is
 // covered by tests/webapp/test_meta_panel_sections.py; here the resize
 // arithmetic runs on bodies given a height (layOutSectionBodies).
+//
+// The stack itself (the sections a page starts with, what it restores
+// at boot, the paths of a separator, the bodies a drag pins) is in
+// metaPanelSectionsStack.test.js.
 
 'use strict';
 
 const assert = require('assert');
-const {
-  makePage: makeChatPage,
-  send,
-  click,
-  stubRaf,
-  fakeMatchMedia,
-  flushMicrotasks,
-} = require('./simplify2_harness');
+const {send, click, flushMicrotasks} = require('./simplify2_harness');
 const {makeRunner, key} = require('./ui_antipattern_harness');
 const {pointer} = require('./panel_resize_helpers');
+const {
+  pages,
+  makePage,
+  el,
+  toggleOf,
+  resizerAfter,
+  sections,
+  foldable,
+  assertExpanded,
+  bodyLayout,
+  assertResizer,
+  showTaskUpdate,
+  startOnChat,
+  hideGlobalSections,
+  tabsOf,
+  assertTabPicked,
+} = require('./metaPanelSections_helpers');
 
 const {test, report} = makeRunner();
 
-// A third panel, added the way chat.html documents it: one more
-// section (header with a toggle, a body) plus its resizer.
-const EXTRA_SECTION =
-  '<section class="meta-section" id="meta-section-extra">' +
-  '<div class="sidebar-hdr meta-section-hdr">' +
-  '<button type="button" class="meta-section-toggle" aria-expanded="true" ' +
-  'aria-controls="meta-extra-body"><span>Extra</span></button></div>' +
-  '<div id="meta-extra-body" class="meta-section-body"><p>extra</p></div>' +
-  '</section>' +
-  '<div class="meta-section-resizer" role="separator" aria-orientation="horizontal" ' +
-  'aria-label="Resize the Extra section" tabindex="0"></div>';
-
-const pages = [];
-
-/**
- * Lay out the section bodies, which jsdom does not: a body that shares
- * the panel is *height* px tall and a dragged one as tall as its fixed
- * flex-basis, as in a panel with room for both.  Every other element
- * keeps jsdom's empty geometry.
- */
-function layOutSectionBodies(win, height) {
-  const proto = win.Element.prototype;
-  const jsdomRect = proto.getBoundingClientRect;
-  proto.getBoundingClientRect = function () {
-    if (!this.classList.contains('meta-section-body'))
-      return jsdomRect.call(this);
-    const h =
-      this.style.flexGrow === '0' ? parseFloat(this.style.flexBasis) : height;
-    return {top: 0, bottom: h, height: h, left: 0, right: 300, width: 300};
-  };
-}
-
-/**
- * Boot a chat page.  *storage* pre-seeds localStorage before main.js
- * runs (so a stored collapse state or height is restored at boot);
- * `url: null` opens an OPAQUE origin, where jsdom's localStorage throws
- * SecurityError exactly as a browser's does; *extraSection* adds a
- * third section the way chat.html documents it; *bodyHeight* lays the
- * section bodies out that tall (layOutSectionBodies) instead of
- * leaving them jsdom's 0px.
- */
-function makePage(opts) {
-  const {
-    storage = {},
-    url = 'https://localhost/',
-    extraSection = false,
-    tips = undefined,
-    bodyHeight = 0,
-  } = opts || {};
-  // jsdom has no ResizeObserver: record the observers so a test can
-  // fire a panel resize by hand.
-  const observers = [];
-  function beforeScripts(win) {
-    pages.push(win);
-    if (extraSection)
-      win.document
-        .getElementById('meta-resizer')
-        .insertAdjacentHTML('beforebegin', EXTRA_SECTION);
-    if (url) {
-      for (const [k, v] of Object.entries(storage))
-        win.localStorage.setItem(k, v);
-    }
-    stubRaf(win);
-    win.ResizeObserver = class {
-      constructor(fn) {
-        this.fn = fn;
-        observers.push(this);
-      }
-      observe(target) {
-        this.target = target;
-      }
-    };
-    fakeMatchMedia(win, true);
-    if (bodyHeight) layOutSectionBodies(win, bodyHeight);
-    // The page embeds the daemon's tips bootstrap (with the running
-    // version) before main.js runs; *tips* stands in for it.
-    if (tips !== undefined) win.__TIPS__ = tips;
-  }
-  const {win, posted} = makeChatPage({
-    bodyClass: 'remote-chat',
-    url,
-    beforeScripts,
-    extraScripts: ['marked.min.js'],
-    sourceUrl: 'metasections-main.js',
-  });
-  return {win, posted, observers};
-}
-
-function el(win, id) {
-  return win.document.getElementById(id);
-}
-
-function toggleOf(section) {
-  return section.querySelector('.meta-section-toggle');
-}
-
-/** The .meta-section-resizer right after *section*. */
-function resizerAfter(section) {
-  const r = section.nextElementSibling;
-  assert.ok(r && r.classList.contains('meta-section-resizer'));
-  return r;
-}
-
-function sections(win) {
-  return Array.from(
-    win.document.querySelectorAll('#meta-panel > .meta-section'),
-  );
-}
-
-/** The sections that fold together: every one but the pinned Recommendations. */
-function foldable(win) {
-  return sections(win).filter(
-    s => !s.classList.contains('meta-section-pinned'),
-  );
-}
-
-/** A section's state: its class and, where it has a toggle, what that says. */
-function assertExpanded(section, expanded) {
-  assert.strictEqual(
-    section.classList.contains('collapsed'),
-    !expanded,
-    section.id + ' collapsed class',
-  );
-  const toggle = toggleOf(section);
-  if (toggle)
-    assert.strictEqual(
-      toggle.getAttribute('aria-expanded'),
-      expanded ? 'true' : 'false',
-      section.id + ' aria-expanded',
-    );
-}
-
-/**
- * A body's layout from its inline flex: 'equal' (an equal share,
- * flex-grow 1, basis 0) or '<px>' (a dragged height).
- */
-function bodyLayout(body) {
-  if (body.style.flexGrow === '1') {
-    assert.strictEqual(body.style.flexBasis, '0px');
-    return 'equal';
-  }
-  assert.strictEqual(body.style.flexGrow, '0');
-  return body.style.flexBasis;
-}
-
-function assertResizer(r, state) {
-  const actual = r.hidden
-    ? 'hidden'
-    : r.classList.contains('static')
-      ? 'static'
-      : 'handle';
-  assert.strictEqual(actual, state, r.getAttribute('aria-label') + ' state');
-  assert.strictEqual(
-    r.getAttribute('aria-disabled'),
-    state === 'handle' ? 'false' : 'true',
-  );
-  assert.strictEqual(r.tabIndex, state === 'handle' ? 0 : -1);
-}
-
-/** Show *html* as the progress of the page's running task. */
-function showTaskUpdate(wv, html) {
-  const win = wv.win;
-  send(win, {type: 'configData', config: {}, apiKeys: {}});
-  send(win, {type: 'status', running: true});
-  const poll = wv.posted.filter(m => m.type === 'getTaskUpdate').pop();
-  assert.ok(poll, 'a getTaskUpdate poll must have fired');
-  send(win, {
-    type: 'taskUpdate',
-    tabId: poll.tabId,
-    token: poll.token,
-    taskId: 'task-1',
-    exists: true,
-    sig: 'sig-1',
-    content: html,
-    error: '',
-    running: false,
-    cost: 0,
-    updatedAt: 0,
-  });
-}
-
-/**
- * Register chat tab *tabId* (its status known, so the next running
- * status counts as a start) and start a task in it, the way the daemon
- * does for a prompt the user submits.
- */
-function startOnChat(win, tabId) {
-  send(win, {
-    type: 'tabs_state',
-    tabs: [{tabId, chatId: 'chat-' + tabId, title: tabId, workDir: '/ws'}],
-  });
-  send(win, {type: 'task_events', tabId, task: 'the task', events: []});
-  send(win, {type: 'status', running: true, tabId, startTs: 1});
-}
-
-/**
- * Take the workspace (Explorer, Source Control) and global (Schedule,
- * Users, Skills · Extensions · Plugins, Connectors, Spend) sections out
- * of the stack (the `hidden` attribute, which the page watches to
- * re-apply the layout), leaving only Task Info: the page itself keeps
- * Recommendations hidden while it has no task.
- */
-async function hideGlobalSections(win) {
-  for (const id of [
-    'meta-explorer',
-    'meta-scm',
-    'meta-schedule',
-    'meta-users',
-    'meta-skills',
-    'meta-apps',
-    'meta-spend',
-  ])
-    el(win, id).hidden = true;
-  await flushMicrotasks();
-}
-
 async function main() {
-  await test('remote webapp: every section starts expanded, the Recommendations one hidden', () => {
-    const {win} = makePage();
-    const [
-      info,
-      explorer,
-      scm,
-      schedule,
-      users,
-      skills,
-      apps,
-      spend,
-      recommendations,
-    ] = sections(win);
-    assert.strictEqual(info.id, 'meta-section-info');
-    assert.strictEqual(explorer.id, 'meta-explorer');
-    assert.strictEqual(scm.id, 'meta-scm');
-    assert.strictEqual(schedule.id, 'meta-schedule');
-    assert.strictEqual(users.id, 'meta-users');
-    assert.strictEqual(skills.id, 'meta-skills');
-    assert.strictEqual(apps.id, 'meta-apps');
-    assert.strictEqual(spend.id, 'meta-spend');
-    assert.strictEqual(recommendations.id, 'meta-recommendations');
-    assert.strictEqual(toggleOf(info).textContent, 'Task Info');
-    assert.strictEqual(toggleOf(explorer).textContent, 'Explorer');
-    // The header count (uncommitted files) is empty until a git status.
-    assert.strictEqual(toggleOf(scm).textContent, 'Source Control');
-    assert.strictEqual(toggleOf(schedule).textContent, 'Schedule');
-    assert.strictEqual(toggleOf(users).textContent, 'Users');
-    // The section keeps the id it had when it was headed "Skills".
-    assert.strictEqual(
-      toggleOf(skills).textContent,
-      'Skills · Extensions · Plugins',
-    );
-    // The section keeps the id it had when it was headed "Apps".
-    assert.strictEqual(toggleOf(apps).textContent, 'Connectors');
-    assert.strictEqual(apps.getAttribute('aria-label'), 'Connectors');
-    assert.strictEqual(
-      resizerAfter(apps).getAttribute('aria-label'),
-      'Resize the Connectors section',
-    );
-    assert.strictEqual(toggleOf(spend).textContent, 'Spend');
-    // Recommendations is pinned to the strip: its chevron is the first
-    // control of the section (its top left) and names the body it
-    // folds.  The section is hidden until it has a task to show.
-    assert.strictEqual(toggleOf(recommendations).textContent, 'Recommendations');
-    assert.strictEqual(
-      recommendations.firstElementChild.firstElementChild,
-      toggleOf(recommendations),
-    );
-    for (const control of [
-      toggleOf(recommendations),
-      resizerAfter(recommendations),
-    ])
-      assert.strictEqual(
-        control.getAttribute('aria-controls'),
-        'meta-recommendations-body',
-      );
-    assert.strictEqual(recommendations.hidden, true, 'no task: hidden');
-    assert.strictEqual(users.hidden, false, 'Users is always there');
-    assert.deepStrictEqual(foldable(win), sections(win).slice(0, -1));
-    for (const section of sections(win)) assertExpanded(section, true);
-    // The task's progress is no section of its own: it is the first
-    // thing in the Task Info body, over the list of the task's
-    // properties, and its refresh button is in that section's header.
-    // Without a task neither shows.
-    const infoBody = el(win, 'meta-section-info-body');
-    const progress = el(win, 'meta-info');
-    const refresh = el(win, 'meta-info-refresh');
-    assert.deepStrictEqual(
-      Array.from(infoBody.children, child => child.id),
-      ['meta-info', 'meta-list'],
-    );
-    assert.deepStrictEqual(
-      Array.from(progress.children, child => child.id),
-      ['meta-info-status', 'meta-info-eta', 'meta-info-content'],
-    );
-    assert.strictEqual(refresh.parentElement, info.firstElementChild);
-    assert.ok(!progress.classList.contains('visible'), 'no task: no progress');
-    assert.strictEqual(refresh.hidden, true, 'no task: no refresh button');
-    // The workspace sections (Explorer, Source Control) are shown.
-    assert.strictEqual(explorer.hidden, false, 'Explorer shown');
-    assert.strictEqual(scm.hidden, false, 'Source Control shown');
-    // Nothing is dragged: every expanded body that folds takes an
-    // equal share.  The pinned body is sized by main.css alone.
-    assert.strictEqual(bodyLayout(infoBody), 'equal');
-    // The Schedule and Users bodies scroll a list (Schedule's under an
-    // example line): the toggle and the separator name the body.
-    for (const section of [schedule, users]) {
-      const body = el(win, section.id + '-body');
-      assert.strictEqual(body.lastElementChild.id, section.id + '-list');
-      for (const control of [toggleOf(section), resizerAfter(section)])
-        assert.strictEqual(control.getAttribute('aria-controls'), body.id);
-      assert.strictEqual(bodyLayout(body), 'equal');
-    }
-    // The Skills · Extensions · Plugins body scrolls under its tab strip
-    // and its search row, which keep their own height.
-    assert.strictEqual(
-      toggleOf(skills).getAttribute('aria-controls'),
-      'meta-skills-body',
-    );
-    assert.strictEqual(bodyLayout(el(win, 'meta-skills-body')), 'equal');
-    assert.strictEqual(bodyLayout(el(win, 'meta-apps-list')), 'equal');
-    assert.strictEqual(bodyLayout(el(win, 'meta-spend-body')), 'equal');
-    assert.strictEqual(el(win, 'meta-recommendations-body').style.flex, '');
-    assertResizer(resizerAfter(info), 'handle');
-    assertResizer(resizerAfter(schedule), 'handle');
-    assertResizer(resizerAfter(users), 'handle');
-    assertResizer(resizerAfter(skills), 'handle');
-    assertResizer(resizerAfter(apps), 'handle');
-    // Nothing shown follows Spend while Recommendations has no task.
-    assertResizer(resizerAfter(spend), 'hidden');
-    assertResizer(resizerAfter(recommendations), 'hidden');
-    // A task brings the pinned section on show: Spend, the last that
-    // shares, has no handle under it, and no separator follows
-    // Recommendations, the last shown section.
-    send(win, {
-      type: 'recommendations',
-      generatedAt: 1,
-      tasks: ['Fix the parser'],
-    });
-    assert.strictEqual(recommendations.hidden, false);
-    assert.strictEqual(el(win, 'meta-recommendations-body').style.flex, '');
-    assertResizer(resizerAfter(spend), 'static');
-    assertResizer(resizerAfter(recommendations), 'hidden');
-    // Bodies are the scrolling parts: the Task Info one scrolls the
-    // progress and the list as one.
-    assert.deepStrictEqual(
-      Array.from(info.querySelectorAll('.meta-section-body')),
-      [infoBody],
-    );
-    for (const control of [toggleOf(info), resizerAfter(info)])
-      assert.strictEqual(control.getAttribute('aria-controls'), infoBody.id);
-  });
-
   await test('remote webapp: the chevron collapses; re-expanding folds every other section, persisting the choices', () => {
     const {win} = makePage();
     const stored = id =>
@@ -433,8 +104,8 @@ async function main() {
     // Nothing that shares follows Task Info: its separator is static.
     assertResizer(resizerAfter(info), 'static');
     assert.strictEqual(bodyLayout(el(win, 'meta-section-info-body')), 'equal');
-    // Opening Connectors folds Task Info in turn; a click on the open
-    // Connectors just folds it.
+    // Opening Connectors · Schedule · Spend folds Task Info in turn; a
+    // click on the open section just folds it.
     const apps = el(win, 'meta-apps');
     click(win, toggleOf(apps));
     assertExpanded(apps, true);
@@ -465,40 +136,6 @@ async function main() {
     assertExpanded(info, true);
   });
 
-  await test('remote webapp: a stored collapse state and height are restored at boot', () => {
-    const {win} = makePage({
-      storage: {
-        'kiss-meta-section-collapsed:meta-explorer': '1',
-        'kiss-meta-section-h:meta-section-info': '123',
-        'kiss-meta-section-h:meta-explorer': 'junk',
-      },
-    });
-    const [info, explorer] = sections(win);
-    assertExpanded(info, true);
-    assertExpanded(explorer, false);
-    // Task Info is not the last expanded section (Schedule, Connectors
-    // and Spend follow), so its stored height applies.
-    assert.strictEqual(bodyLayout(el(win, 'meta-section-info-body')), '123px');
-    assert.strictEqual(bodyLayout(el(win, 'meta-apps-list')), 'equal');
-    assert.strictEqual(bodyLayout(el(win, 'meta-spend-body')), 'equal');
-    // The collapsed Explorer section, opened by a click, folds Task
-    // Info (one section at a time) and keeps an equal share ('junk'
-    // is no stored height).
-    click(win, toggleOf(explorer));
-    assertExpanded(explorer, true);
-    assertExpanded(info, false);
-    assert.strictEqual(bodyLayout(el(win, 'explorer-tree')), 'equal');
-    assertResizer(resizerAfter(info), 'static');
-    // A static separator ignores a double-click: the stored height stays.
-    resizerAfter(info).dispatchEvent(
-      new win.MouseEvent('dblclick', {bubbles: true}),
-    );
-    assert.strictEqual(
-      win.localStorage.getItem('kiss-meta-section-h:meta-section-info'),
-      '123',
-    );
-  });
-
   await test('remote webapp: a task start expands Task Info and collapses the rest', () => {
     // The user's arrangement before the start: Task Info folded,
     // every other section open.
@@ -510,14 +147,15 @@ async function main() {
     const [info, ...others] = foldable(win);
     assertExpanded(info, false);
     for (const section of others) assertExpanded(section, true);
-    const schedule = el(win, 'meta-schedule');
-    assertResizer(resizerAfter(schedule), 'handle');
+    const users = el(win, 'meta-users');
+    assertResizer(resizerAfter(users), 'handle');
     // The page arranges the panel when the daemon's running status
     // starts a task in the chat tab on screen.
     startOnChat(win, 'a1');
     assertExpanded(info, true);
-    // The separators follow: nothing is expanded below Schedule now.
-    assertResizer(resizerAfter(schedule), 'static');
+    // The separators follow: nothing is expanded below the section
+    // under Task Info now.
+    assertResizer(resizerAfter(users), 'static');
     for (const section of others) {
       assertExpanded(section, false);
       assert.strictEqual(
@@ -536,8 +174,8 @@ async function main() {
       );
     }
     // The arrangement is a starting point: the user unfolds Connectors
-    // again (which folds Task Info), and a repeated running status
-    // (not a start) keeps it.
+    // · Schedule · Spend again (which folds Task Info), and a repeated
+    // running status (not a start) keeps it.
     const apps = el(win, 'meta-apps');
     click(win, toggleOf(apps));
     assertExpanded(apps, true);
@@ -573,103 +211,10 @@ async function main() {
     assertResizer(resizerAfter(info), 'hidden');
   });
 
-  await test('remote webapp: arrow keys, double-click and pointer drag on the separator', async () => {
-    // Each sharing body is laid out 200px tall, so a move shows.
-    const wv = makePage({bodyHeight: 200});
-    const win = wv.win;
-    const [info] = sections(win);
-    await hideGlobalSections(win);
-    const r = resizerAfter(info);
-    const body = el(win, 'meta-section-info-body');
-    const HK = 'kiss-meta-section-h:meta-section-info';
-
-    // Hidden / static separators ignore every input.
-    key(win, r, 'ArrowDown');
-    pointer(win, r, 'pointerdown');
-    pointer(win, r, 'pointermove', {clientY: 40});
-    pointer(win, r, 'pointerup');
-    r.dispatchEvent(new win.MouseEvent('dblclick', {bubbles: true}));
-    assert.strictEqual(win.localStorage.getItem(HK), null);
-
-    // Spend back under Task Info: the separator between the two is a
-    // handle.
-    el(win, 'meta-spend').hidden = false;
-    await flushMicrotasks();
-    assertResizer(r, 'handle');
-
-    // Arrow keys move the boundary by 16px, fixing the height, and
-    // persist it (it can take the 200px of the body below at most);
-    // other keys are ignored.  (key() returns false when the page
-    // consumed the key.)
-    assert.strictEqual(key(win, r, 'Tab'), true, 'Tab keeps its default');
-    assert.strictEqual(win.localStorage.getItem(HK), null);
-    assert.strictEqual(
-      key(win, r, 'ArrowDown'),
-      false,
-      'the arrow is consumed',
-    );
-    assert.strictEqual(win.localStorage.getItem(HK), '216');
-    assert.strictEqual(bodyLayout(body), '216px');
-    // The last expanded body below a dragged one still fills.
-    assert.strictEqual(bodyLayout(el(win, 'meta-spend-body')), 'equal');
-    assert.strictEqual(r.getAttribute('aria-valuenow'), '216');
-    assert.strictEqual(r.getAttribute('aria-valuemax'), '400');
-    assert.strictEqual(key(win, r, 'ArrowUp'), false, 'the arrow is consumed');
-    assert.strictEqual(win.localStorage.getItem(HK), '200');
-    assert.strictEqual(bodyLayout(body), '200px');
-    assert.strictEqual(r.getAttribute('aria-valuenow'), '200');
-
-    // Double-click restores the equal share.
-    r.dispatchEvent(new win.MouseEvent('dblclick', {bubbles: true}));
-    assert.strictEqual(win.localStorage.getItem(HK), null);
-    assert.strictEqual(bodyLayout(body), 'equal');
-
-    // A pointer drag: the body class marks the drag, moves resize,
-    // release ends it; a move without a press does nothing.
-    pointer(win, r, 'pointermove', {clientY: 40});
-    assert.strictEqual(bodyLayout(body), 'equal');
-    pointer(win, r, 'pointerdown', {button: 2});
-    assert.ok(
-      !win.document.body.classList.contains('meta-section-resizing'),
-      'right button ignored',
-    );
-    // jsdom has no pointer capture: record what the page asks for.
-    const captured = [];
-    r.setPointerCapture = id => captured.push(id);
-    const press = pointer(win, r, 'pointerdown', {pointerId: 7, clientY: 100});
-    assert.ok(press.defaultPrevented, 'the press is consumed');
-    assert.deepStrictEqual(captured, [7], 'the drag captures its pointer');
-    assert.ok(win.document.body.classList.contains('meta-section-resizing'));
-    // 40px down from the press: the body is 40px taller.
-    pointer(win, r, 'pointermove', {clientY: 140});
-    assert.strictEqual(bodyLayout(body), '240px');
-    assert.strictEqual(r.getAttribute('aria-valuenow'), '240');
-    // The drag is clamped: going down at the 400px the two bodies have
-    // between them, going up at 0px.
-    pointer(win, r, 'pointermove', {clientY: 1000});
-    assert.strictEqual(bodyLayout(body), '400px');
-    pointer(win, r, 'pointermove', {clientY: -1000});
-    assert.strictEqual(bodyLayout(body), '0px');
-    // Released 40px below the press: that height is the one kept.
-    pointer(win, r, 'pointermove', {clientY: 140});
-    pointer(win, r, 'pointerup');
-    assert.ok(!win.document.body.classList.contains('meta-section-resizing'));
-    pointer(win, r, 'pointerup');
-    assert.strictEqual(win.localStorage.getItem(HK), '240');
-    // pointercancel ends a drag too.
-    pointer(win, r, 'pointerdown');
-    pointer(win, r, 'pointercancel');
-    assert.ok(!win.document.body.classList.contains('meta-section-resizing'));
-    // A move after the drag ended resizes nothing.
-    r.dispatchEvent(new win.MouseEvent('dblclick', {bubbles: true}));
-    pointer(win, r, 'pointermove', {clientY: 40});
-    assert.strictEqual(bodyLayout(body), 'equal');
-  });
-
   await test('a third section added per the chat.html recipe joins the stack; `hidden` removes it', async () => {
     const {win} = makePage({extraSection: true});
     await hideGlobalSections(win);
-    const [info, explorer, , , , , , , , extra] = sections(win);
+    const [info, explorer, , , , , extra] = sections(win);
     assert.strictEqual(extra.id, 'meta-section-extra');
     assertExpanded(extra, true);
     // Task Info and Extra are shown, sharing equally.
@@ -714,68 +259,6 @@ async function main() {
     assertResizer(resizerAfter(explorer), 'static');
   });
 
-  await test('a drag pins the expanded bodies above the moved boundary, and only those', () => {
-    const HK = 'kiss-meta-section-h:';
-    // No task: Task Info, Schedule, Connectors and Spend share the panel
-    // equally, each body laid out 200px tall.
-    let win = makePage({bodyHeight: 200}).win;
-    let schedule = el(win, 'meta-schedule');
-    const r = resizerAfter(schedule);
-    assertResizer(r, 'handle');
-    // Dragging the boundary under Schedule 40px down pins Task Info at
-    // the height it has and fixes Schedule 40px taller; Connectors keeps
-    // its share and Spend, last, fills.  A hidden section above
-    // (Source Control here) is not pinned.
-    el(win, 'meta-scm').hidden = true;
-    pointer(win, r, 'pointerdown');
-    pointer(win, r, 'pointermove', {clientY: 40});
-    pointer(win, r, 'pointerup');
-    assert.strictEqual(
-      win.localStorage.getItem(HK + 'meta-section-info'),
-      '200',
-    );
-    assert.strictEqual(win.localStorage.getItem(HK + 'meta-schedule'), '240');
-    assert.strictEqual(win.localStorage.getItem(HK + 'meta-scm'), null);
-    assert.strictEqual(bodyLayout(el(win, 'meta-section-info-body')), '200px');
-    assert.strictEqual(bodyLayout(el(win, 'meta-schedule-body')), '240px');
-    assert.strictEqual(bodyLayout(el(win, 'meta-apps-list')), 'equal');
-    assert.strictEqual(bodyLayout(el(win, 'meta-spend-body')), 'equal');
-    // Double-click returns Schedule to an equal share; the pinned Task
-    // Info keeps its height.
-    r.dispatchEvent(new win.MouseEvent('dblclick', {bubbles: true}));
-    assert.strictEqual(bodyLayout(el(win, 'meta-schedule-body')), 'equal');
-    assert.strictEqual(bodyLayout(el(win, 'meta-section-info-body')), '200px');
-
-    // A body above that already has a dragged height keeps it (jsdom
-    // has no layout: every rect is 0, so Schedule's clamp lands on 0).
-    win = makePage({
-      storage: {[HK + 'meta-section-info']: '123'},
-    }).win;
-    schedule = el(win, 'meta-schedule');
-    key(win, resizerAfter(schedule), 'ArrowDown');
-    assert.strictEqual(
-      win.localStorage.getItem(HK + 'meta-section-info'),
-      '123',
-    );
-    assert.strictEqual(win.localStorage.getItem(HK + 'meta-schedule'), '0');
-
-    // A collapsed body above is not pinned either.
-    win = makePage().win;
-    schedule = el(win, 'meta-schedule');
-    click(win, toggleOf(el(win, 'meta-section-info')));
-    key(win, resizerAfter(schedule), 'ArrowDown');
-    assert.strictEqual(
-      win.localStorage.getItem(HK + 'meta-section-info'),
-      null,
-    );
-    assert.strictEqual(win.localStorage.getItem(HK + 'meta-schedule'), '0');
-    assert.strictEqual(bodyLayout(el(win, 'meta-spend-body')), 'equal');
-    // Collapsing the dragged body leaves nothing dragged above the last:
-    // it returns to a plain share.
-    click(win, toggleOf(schedule));
-    assert.strictEqual(bodyLayout(el(win, 'meta-spend-body')), 'equal');
-  });
-
   await test('opaque origin (no localStorage): sections still work, choices last for the page', () => {
     const wv = makePage({url: null});
     const win = wv.win;
@@ -783,7 +266,8 @@ async function main() {
       () => win.localStorage,
       'jsdom must refuse localStorage on an opaque origin',
     );
-    const [info, explorer] = sections(win);
+    const info = el(win, 'meta-section-info');
+    const explorer = el(win, 'meta-explorer');
     assertExpanded(info, true);
     assertExpanded(explorer, true);
     // Every section starts expanded, so the separator under Task Info
@@ -803,6 +287,151 @@ async function main() {
     click(win, toggleOf(info));
     assertExpanded(info, true);
     assertExpanded(explorer, false);
+    // A tab is picked without storage too, the first one until then.
+    const [explorerTab, scmTab] = tabsOf(explorer);
+    assertTabPicked(win, explorerTab);
+    click(win, scmTab);
+    assertTabPicked(win, scmTab);
+  });
+
+  // ---- Tabbed sections ----
+  const TK = 'kiss-meta-section-tab:';
+
+  await test('a tabbed section: a click on a tab shows its pane, scrolled as it was left, with what else is that pane\u2019s; the pick persists', () => {
+    const {win} = makePage();
+    const apps = el(win, 'meta-apps');
+    const [connectors, schedule] = tabsOf(apps);
+    const connectorsBody = el(win, 'meta-apps-list');
+    const scheduleBody = el(win, 'meta-schedule-body');
+    assert.strictEqual(win.localStorage.getItem(TK + 'meta-apps'), null);
+    connectorsBody.scrollTop = 12;
+    click(win, schedule);
+    // (A browser drops the scroll offset of a body that leaves the
+    // layout; jsdom, which lays nothing out, keeps it: dropped by
+    // hand, here and below.)
+    connectorsBody.scrollTop = 0;
+    assertTabPicked(win, schedule);
+    assert.strictEqual(
+      win.localStorage.getItem(TK + 'meta-apps'),
+      'meta-schedule-tab',
+    );
+    // The body of the pane on show takes the section's share.
+    assert.strictEqual(bodyLayout(scheduleBody), 'equal');
+    assert.strictEqual(scheduleBody.scrollTop, 0, 'not looked at yet: its top');
+    // The other tabbed sections keep their own pick.
+    assertTabPicked(win, el(win, 'meta-explorer-tab'));
+    assertTabPicked(win, el(win, 'meta-skills-tab'));
+    assert.strictEqual(win.localStorage.getItem(TK + 'meta-explorer'), null);
+    // Each pane comes back as it was left.
+    scheduleBody.scrollTop = 30;
+    click(win, connectors);
+    scheduleBody.scrollTop = 0;
+    assertTabPicked(win, connectors);
+    assert.strictEqual(connectorsBody.scrollTop, 12);
+    assert.strictEqual(win.localStorage.getItem(TK + 'meta-apps'), 'meta-apps-tab');
+    click(win, schedule);
+    assert.strictEqual(scheduleBody.scrollTop, 30);
+    // A click on the picked tab leaves it as it is.
+    click(win, schedule);
+    assertTabPicked(win, schedule);
+    assert.strictEqual(scheduleBody.scrollTop, 30);
+    // A folded section keeps its pick, and opens on it.
+    click(win, toggleOf(apps));
+    assertExpanded(apps, false);
+    assertTabPicked(win, schedule);
+    click(win, toggleOf(apps));
+    assertTabPicked(win, schedule);
+    assert.strictEqual(bodyLayout(scheduleBody), 'equal');
+  });
+
+  await test('a tabbed section: the tab picked when the page was last open is picked at boot; a stored id that is no tab of the section is not', () => {
+    const {win} = makePage({
+      storage: {
+        [TK + 'meta-explorer']: 'meta-scm-tab',
+        [TK + 'meta-skills']: 'meta-plugins-tab',
+        // A tab of another section's strip.
+        [TK + 'meta-apps']: 'meta-scm-tab',
+      },
+    });
+    assertTabPicked(win, el(win, 'meta-scm-tab'));
+    assertTabPicked(win, el(win, 'meta-plugins-tab'));
+    assertTabPicked(win, el(win, 'meta-apps-tab'));
+    // The body of the pane the page opened on takes the section's
+    // share; the other pane's has had none yet.
+    assert.strictEqual(bodyLayout(el(win, 'scm-body')), 'equal');
+    assert.strictEqual(el(win, 'explorer-tree').style.flex, '');
+  });
+
+  await test('a tabbed section: the arrow keys walk the tabs around the ends, Home and End jump to them, and the tab reached is picked and takes the keyboard', () => {
+    const {win} = makePage();
+    const tabs = tabsOf(el(win, 'meta-apps'));
+    // A key pressed on the tab that has the keyboard: whether the
+    // strip took it (it then keeps the browser from acting on it).
+    const press = (name, extra) =>
+      !key(win, win.document.activeElement, name, extra);
+    tabs[0].focus();
+    for (const [name, to] of [
+      ['ArrowRight', 1],
+      ['ArrowRight', 2],
+      ['ArrowRight', 0],
+      ['ArrowLeft', 2],
+      ['ArrowLeft', 1],
+      ['Home', 0],
+      ['End', 2],
+    ]) {
+      assert.ok(press(name), name + ' is the strip\u2019s');
+      assert.strictEqual(win.document.activeElement, tabs[to], name);
+      assertTabPicked(win, tabs[to]);
+    }
+    assert.strictEqual(
+      win.localStorage.getItem(TK + 'meta-apps'),
+      'meta-spend-tab',
+      'a pick from the keyboard persists too',
+    );
+    // Any other key, and an arrow that is a browser shortcut, are not.
+    for (const [name, extra] of [
+      ['Enter'],
+      ['ArrowLeft', {altKey: true}],
+      ['ArrowRight', {ctrlKey: true}],
+      ['Home', {metaKey: true}],
+    ]) {
+      assert.ok(!press(name, extra), name + ' is left alone');
+      assertTabPicked(win, tabs[2]);
+    }
+  });
+
+  await test('a tabbed section: its separator sizes the body of the pane on show, at the height that is the section\u2019s whichever tab is picked', () => {
+    // Each sharing body is laid out 200px tall, so a move shows.
+    const {win} = makePage({bodyHeight: 200});
+    const r = resizerAfter(el(win, 'meta-explorer'));
+    const HK = 'kiss-meta-section-h:meta-explorer';
+    const tree = el(win, 'explorer-tree');
+    const scmBody = el(win, 'scm-body');
+    assertResizer(r, 'handle');
+    key(win, r, 'ArrowDown');
+    assert.strictEqual(win.localStorage.getItem(HK), '216');
+    assert.strictEqual(bodyLayout(tree), '216px');
+    // The body of the Source Control pane takes the height over with
+    // the tab, and is the one the separator moves from then on, by
+    // the keyboard and by a drag.
+    click(win, el(win, 'meta-scm-tab'));
+    assert.strictEqual(bodyLayout(scmBody), '216px');
+    key(win, r, 'ArrowDown');
+    assert.strictEqual(win.localStorage.getItem(HK), '232');
+    assert.strictEqual(bodyLayout(scmBody), '232px');
+    assert.strictEqual(r.getAttribute('aria-valuenow'), '232');
+    pointer(win, r, 'pointerdown', {clientY: 100});
+    pointer(win, r, 'pointermove', {clientY: 110});
+    pointer(win, r, 'pointerup');
+    assert.strictEqual(win.localStorage.getItem(HK), '242');
+    assert.strictEqual(bodyLayout(scmBody), '242px');
+    // A double-click returns the section to an equal share, for the
+    // pane on show and for the other one once it is.
+    r.dispatchEvent(new win.MouseEvent('dblclick', {bubbles: true}));
+    assert.strictEqual(win.localStorage.getItem(HK), null);
+    assert.strictEqual(bodyLayout(scmBody), 'equal');
+    click(win, el(win, 'meta-explorer-tab'));
+    assert.strictEqual(bodyLayout(tree), 'equal');
   });
 
   // ---- First load after an install or an update ----
@@ -817,7 +446,7 @@ async function main() {
   function assertFreshLayout(win) {
     for (const section of sections(win))
       assertExpanded(section, section.id === RECS);
-    assertResizer(resizerAfter(el(win, 'meta-schedule')), 'static');
+    assertResizer(resizerAfter(el(win, 'meta-users')), 'static');
   }
 
   await test('remote webapp: the first load of a version folds every section but the pinned Recommendations, whatever was stored', () => {
@@ -832,7 +461,7 @@ async function main() {
     // The reset persists like clicks on the chevrons.
     assert.strictEqual(win.localStorage.getItem(CK + RECS), null);
     assert.strictEqual(win.localStorage.getItem(CK + 'meta-section-info'), '1');
-    assert.strictEqual(win.localStorage.getItem(CK + 'meta-spend'), '1');
+    assert.strictEqual(win.localStorage.getItem(CK + 'meta-apps'), '1');
     // The user opens Task Info (Recommendations stays under it) ...
     click(win, toggleOf(el(win, 'meta-section-info')));
     assertExpanded(el(win, 'meta-section-info'), true);
@@ -848,7 +477,7 @@ async function main() {
       tips: {tips: [], show: false, version: '2026.10.1'},
     }).win;
     assertExpanded(el(win, 'meta-section-info'), true);
-    assertExpanded(el(win, 'meta-spend'), false);
+    assertExpanded(el(win, 'meta-apps'), false);
     // An update: the fresh layout again, once, a Recommendations the
     // user folded meanwhile open again.
     kept[CK + RECS] = '1';
@@ -861,27 +490,27 @@ async function main() {
   });
 
   await test('no version (an empty bootstrap version, or none at all): nothing is reset', () => {
-    // A folded Spend and a folded Recommendations: both are the
-    // user's choices, and both are kept.
-    const storage = {[CK + 'meta-spend']: '1', [CK + RECS]: '1'};
+    // A folded Connectors · Schedule · Spend and a folded
+    // Recommendations: both are the user's choices, and both are kept.
+    const storage = {[CK + 'meta-apps']: '1', [CK + RECS]: '1'};
     let win = makePage({
       storage,
       tips: {tips: [], show: false, version: ''},
     }).win;
-    assertExpanded(el(win, 'meta-spend'), false);
+    assertExpanded(el(win, 'meta-apps'), false);
     assertExpanded(el(win, 'meta-section-info'), true);
     assertExpanded(el(win, RECS), false);
     assert.strictEqual(win.localStorage.getItem(CK + RECS), '1');
     assert.strictEqual(win.localStorage.getItem(VK), null);
     win = makePage({storage}).win;
-    assertExpanded(el(win, 'meta-spend'), false);
+    assertExpanded(el(win, 'meta-apps'), false);
     assert.strictEqual(win.localStorage.getItem(VK), null);
   });
 
   await test('a page booted without a version learns it from tipsData and resets once', () => {
     {
       const win = makePage({
-        storage: {[CK + 'meta-spend']: '1'},
+        storage: {[CK + 'meta-apps']: '1'},
         tips: {tips: [], show: false, version: ''},
       }).win;
       assertExpanded(el(win, 'meta-section-info'), true);
@@ -895,18 +524,18 @@ async function main() {
       assert.strictEqual(win.localStorage.getItem(VK), '2026.10.1');
       // The user's later choice survives the tipsData a reconnect
       // re-sends.
-      click(win, toggleOf(el(win, 'meta-spend')));
-      assertExpanded(el(win, 'meta-spend'), true);
+      click(win, toggleOf(el(win, 'meta-apps')));
+      assertExpanded(el(win, 'meta-apps'), true);
       send(win, {
         type: 'tipsData',
         tips: [],
         show: false,
         version: '2026.10.1',
       });
-      assertExpanded(el(win, 'meta-spend'), true);
+      assertExpanded(el(win, 'meta-apps'), true);
       // A tipsData without a version string changes nothing.
       send(win, {type: 'tipsData', tips: [], show: false});
-      assertExpanded(el(win, 'meta-spend'), true);
+      assertExpanded(el(win, 'meta-apps'), true);
     }
   });
 
@@ -916,12 +545,12 @@ async function main() {
       tips: {tips: [], show: false, version: '2026.10.1'},
     }).win;
     assertFreshLayout(win);
-    click(win, toggleOf(el(win, 'meta-spend')));
-    assertExpanded(el(win, 'meta-spend'), true);
+    click(win, toggleOf(el(win, 'meta-apps')));
+    assertExpanded(el(win, 'meta-apps'), true);
     // The page itself remembers the version: the tipsData of the
     // connect (and of every reconnect) leaves its choices alone.
     send(win, {type: 'tipsData', tips: [], show: false, version: '2026.10.1'});
-    assertExpanded(el(win, 'meta-spend'), true);
+    assertExpanded(el(win, 'meta-apps'), true);
     // A new version (the daemon updated under an open page) resets.
     send(win, {type: 'tipsData', tips: [], show: false, version: '2026.10.2'});
     assertFreshLayout(win);

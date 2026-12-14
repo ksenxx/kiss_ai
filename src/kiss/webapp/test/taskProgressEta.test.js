@@ -49,7 +49,10 @@ const NOON = new Date(2026, 0, 15, 12, 0, 0).getTime();
  * Boot a remote page whose visible tab runs a task, at NOON on the
  * page's clock.  `desktop` (default true) is the (min-width: 900px)
  * media query: false boots the phone layout with its task-info drawer
- * open.  `page.now` is what the page's Date.now() returns.
+ * open and its task out of compact mode, in which a phone-sized window
+ * starts one (the Live card of the transcript then tells the progress,
+ * compactMode.test.js).  `page.now` is what the page's Date.now()
+ * returns.
  */
 function runningPage(opts) {
   const {desktop = true} = opts || {};
@@ -68,7 +71,10 @@ function runningPage(opts) {
   const page = {win, posted, clock, now: NOON};
   win.Date.now = () => page.now;
   send(win, {type: 'configData', config: {work_dir: '/cfg/dir'}, apiKeys: {}});
-  if (!desktop) click(win, win.document.getElementById('meta-drawer-btn'));
+  if (!desktop) {
+    click(win, win.document.getElementById('compact-btn'));
+    click(win, win.document.getElementById('meta-drawer-btn'));
+  }
   send(win, {type: 'status', running: true});
   return page;
 }

@@ -15,15 +15,23 @@ index report and the page write really flow through tool results.
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import errno
 import io
 import os
 import re
 import shlex
 import shutil
+import signal
+import socket
+import sqlite3
 import subprocess
 import sys
-from collections.abc import Iterator
+import threading
+import time
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -45,11 +53,13 @@ from kiss.agents.seas.git_extract_knowledge.git_knowledge_store import (
     query_tokens,
 )
 from kiss.agents.sorcar import sea_commands
-from kiss.agents.sorcar.cron_agent import SCHEDULE_TZ, compute_next_run, cron_job, load_jobs
+from kiss.agents.sorcar.cron_agent import compute_next_run, cron_job, load_jobs, save_jobs
 from kiss.agents.sorcar.sea_apply import apply_sea
 from kiss.core.config import kiss_home
+from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.memoryfield.pages import MemoryDir
 from kiss.core.tool_verdict import ALLOW
+from kiss.core.utils import rmtree_force
 from kiss.tests.agents.seas.conftest import git, run_sea
 from kiss.tests.agents.seas.sea_contract import (
     assert_worker_contract,
@@ -57,6 +67,7 @@ from kiss.tests.agents.seas.sea_contract import (
     tool_names,
     tool_results,
 )
+from kiss.tests.agents.seas.test_recommendations_sea import _wait_until_asking_for
 from kiss.tests.agents.sorcar.local_model_server import (
     finish_body,
     tool_call_body,
@@ -120,11 +131,22 @@ def _make_repo(root: Path, name: str = "ledger") -> Path:
     return repo
 
 
+def _remove(tree: Path) -> None:
+    """Remove the directory *tree*, its read-only files too; what cannot be removed stays.
+
+    Git writes the objects of a clone read-only and Windows deletes no read-only file:
+    a plain ``rmtree`` left the checkout of a URL there, and the next test that resolved
+    a repository of its name got the directory named after the hash of its URL.
+    """
+    with contextlib.suppress(OSError):
+        rmtree_force(tree)
+
+
 def _forget(slug: str) -> None:
     """Drop the memory and the URL-spec checkout of repository *slug*: both are keyed by
     name in the session home, so earlier tests of the process share them."""
     shutil.rmtree(kiss_home() / "memories" / slug, ignore_errors=True)
-    shutil.rmtree(kiss_home() / "knowledge" / "checkouts" / slug, ignore_errors=True)
+    _remove(kiss_home() / "knowledge" / "checkouts" / slug)
 
 
 @pytest.fixture(autouse=True)
@@ -142,7 +164,7 @@ def _leave_no_repository_memory_behind() -> Iterator[None]:
         created = set(os.listdir(root)) - kept if root.is_dir() else set()
         for entry in (root / name for name in created):
             if entry.is_dir():
-                shutil.rmtree(entry, ignore_errors=True)
+                _remove(entry)
             else:  # the ``<slug>.lock`` beside a memory
                 entry.unlink(missing_ok=True)
 
@@ -286,7 +308,7 @@ def test_full_index_builds_every_block_kind_and_the_lookup_page(repo: Path) -> N
     command = f"{shlex.quote(sys.executable)} -m {sea.MODULE} search {shlex.quote(str(repo))}"
     assert command in lookup.body
     assert str(store.path) in lookup.body and head[:12] in lookup.body
-    assert "04:00 America/Los_Angeles" in lookup.body
+    assert "at 04:00, local time of the machine" in lookup.body
     # The lookup page itself is mirrored as a note block.
     assert store.get(f"note:{sea.LOOKUP_PAGE}") is not None
     assert "curated pages mirrored as note blocks: 1" in report
@@ -708,6 +730,8 @@ def test_search_tokenizes_queries_filters_kinds_and_paths(repo: Path) -> None:
     assert ranked == ["chunk:src/x.py:1", "change:cafebabe:src/y.py", "change:deadbeef:src/x.py"]
     only_changes = [h.block.key for h in store.search("quorum", k=3, kinds=["change"])]
     assert only_changes == ["change:cafebabe:src/y.py", "change:deadbeef:src/x.py"]
+    # The kinds may be a one-shot iterable: they filter the any-word pass as well.
+    assert _keys(store.search("quorum zzzqqq", k=3, kinds=iter(["change"]))) == only_changes
     store.delete(key="change:deadbeef:src/x.py")
     store.delete(key="chunk:src/x.py:1")
     store.delete(key="change:cafebabe:src/y.py")
@@ -760,23 +784,28 @@ def test_pages_are_written_to_the_domain_memory_and_mirrored(repo: Path) -> None
     assert sea.delete_knowledge_page(str(repo), "domain-glossary").startswith("Deleted")
     assert store.get("note:domain-glossary") is None
     assert sea.delete_knowledge_page(str(repo), "domain-glossary").startswith("Error")
+    # A name given with its ``.md`` is the same page, mirrored under the same note key.
+    written = sea.write_knowledge_page(str(repo), "guide.md", "# Guide\n\nGUIDEFACT")
+    assert written.startswith("Wrote")
+    assert store.keys("note") == ["note:guide", f"note:{sea.LOOKUP_PAGE}"]
+    assert sea.delete_knowledge_page(str(repo), "guide.md").startswith("Deleted")
+    assert store.keys("note") == [f"note:{sea.LOOKUP_PAGE}"]
 
 
-def test_daily_schedule_is_four_in_the_morning_pacific() -> None:
-    """The cron scheduler, fed the expression, fires at 04:00 Pacific, summer or winter.
+def test_daily_schedule_is_four_in_the_morning_local_time() -> None:
+    """The cron scheduler, fed the expression, fires at 04:00 local time, summer or winter.
 
-    The scheduler evaluates cron expressions in America/Los_Angeles whatever
-    the machine's clock (``cron_agent.SCHEDULE_TZ``), so the expression names
-    the Pacific hour directly; converting it to the machine's local time
-    (an earlier version) made a UTC daemon run the job at 11:00 Pacific.
+    The scheduler evaluates cron expressions in the local time of the
+    machine it runs on (``cron_agent.compute_next_run``), so the
+    expression names the hour directly and follows daylight saving.
     """
-    assert sea.daily_update_schedule() == f"0 {sea.DAILY_UPDATE_HOUR_PACIFIC} * * *"
+    assert sea.daily_update_schedule() == f"0 {sea.DAILY_UPDATE_HOUR} * * *"
     for stamp in ("2026-07-15T12:00:00+00:00", "2026-01-15T12:00:00+00:00"):
         now = datetime.fromisoformat(stamp).timestamp()
         next_run = compute_next_run(sea.daily_update_schedule(), now)
         assert next_run is not None
-        fired = datetime.fromtimestamp(next_run, SCHEDULE_TZ)
-        assert (fired.hour, fired.minute) == (sea.DAILY_UPDATE_HOUR_PACIFIC, 0), stamp
+        fired = datetime.fromtimestamp(next_run)  # no zone: the machine's local time
+        assert (fired.hour, fired.minute) == (sea.DAILY_UPDATE_HOUR, 0), stamp
         assert 0 < next_run - now <= 24 * 3600
 
 
@@ -801,8 +830,9 @@ def test_schedule_daily_update_registers_one_cron_job(repo: Path) -> None:
         job = jobs[0]
         assert job["schedule"] == sea.daily_update_schedule() == "0 4 * * *"
         assert job["model_name"] == sea.DAILY_UPDATE_MODEL == "claude-fable-5-1"
-        assert job["max_budget"] == 2.5 + sea.DAILY_UPDATE_RELAY_BUDGET_USD
-        assert job["timeout"] == sea.DAILY_UPDATE_TIMEOUT_SECONDS
+        # The cron job has no budget or time limit of its own: the
+        # nested run's travel in the prompt.
+        assert "max_budget" not in job and job["timeout"] == 0.0
         assert job["enabled"] is True and job["one_shot"] is False and job["deliver"] == "local"
         assert f"agent      = {str(_SEA_PATH)!r}" in job["prompt"]
         assert f"task       = {f'update {repo}'!r}" in job["prompt"]
@@ -812,7 +842,7 @@ def test_schedule_daily_update_registers_one_cron_job(repo: Path) -> None:
         assert "model_name" not in job["prompt"]
         again = sea.schedule_daily_update(str(repo), max_budget=2.5)
         assert again.startswith(f"Already scheduled: job {job_id} ({name})")
-        assert "Pacific time" in again
+        assert "local time" in again
         assert len([job for job in load_jobs() if job["name"] == name]) == 1
         # An outdated job for the same repository (another budget here; an
         # older schedule or prompt likewise) is replaced, not duplicated.
@@ -829,8 +859,6 @@ def test_schedule_daily_update_registers_one_cron_job(repo: Path) -> None:
                 "create",
                 name=name,
                 schedule="0 11 * * *",
-                max_budget="5",
-                timeout="300",
                 prompt=(
                     "Call the run_agent tool IMMEDIATELY, as your very first action, with "
                     f"these arguments and no others:\n  agent   = {str(_SEA_PATH)!r}\n"
@@ -844,31 +872,25 @@ def test_schedule_daily_update_registers_one_cron_job(repo: Path) -> None:
             f"Removed outdated job(s) {old['created']['id']}.\nAlready scheduled: job {job_id}"
         )
         assert [job["id"] for job in load_jobs() if job["name"] == name] == [job_id]
-        assert jobs[0]["max_budget"] == (
-            sea.DAILY_UPDATE_BUDGET_USD + sea.DAILY_UPDATE_RELAY_BUDGET_USD
-        )
         assert f"max_budget = {str(sea.DAILY_UPDATE_BUDGET_USD)!r}" in jobs[0]["prompt"]
         # The unrelated job is untouched.
         assert [job for job in load_jobs() if job["name"] == "unrelated"]
-        # Same prompt, schedule, model and budget but a short timeout: outdated too.
-        current = [job for job in load_jobs() if job["id"] == job_id][0]
-        cron_job("remove", job_id=job_id)
-        short = yaml.safe_load(
-            cron_job(
-                "create",
-                name=name,
-                schedule=current["schedule"],
-                prompt=current["prompt"],
-                model_name=current["model_name"],
-                max_budget=str(current["max_budget"]),
-                timeout="300",
-            )
-        )
-        assert "created" in short, short
-        renewed = sea.schedule_daily_update(str(repo))
-        assert renewed.startswith(f"Removed outdated job(s) {short['created']['id']}.\ncreated:")
-        jobs = [job for job in load_jobs() if job["name"] == name]
-        assert len(jobs) == 1 and jobs[0]["timeout"] == sea.DAILY_UPDATE_TIMEOUT_SECONDS
+        # A job an older version stored with a budget and a timeout of its
+        # own (no run reads them any more) is up to date when its prompt,
+        # schedule and model are: it is kept, not replaced.
+        stored_jobs = load_jobs()
+        for stored in stored_jobs:
+            if stored["id"] == job_id:
+                stored.update(max_budget=27.0, timeout=300.0)
+        save_jobs(stored_jobs)
+        kept = sea.schedule_daily_update(str(repo))
+        assert kept.startswith(f"Already scheduled: job {job_id} ({name})")
+        assert [job["id"] for job in load_jobs() if job["name"] == name] == [job_id]
+        # A paused job is reported as paused, not as scheduled to run.
+        cron_job("pause", job_id=job_id)
+        paused = sea.schedule_daily_update(str(repo))
+        assert paused.startswith(f"Paused: job {job_id} ({name})") and "'resume'" in paused
+        assert [job["id"] for job in load_jobs() if job["name"] == name] == [job_id]
     finally:
         _remove_cron_jobs_named(name, "unrelated")
 
@@ -995,7 +1017,9 @@ def test_git_failures_and_odd_inputs_are_reported(
     assert list(index.iter_commits(repo, [])) == []
     with pytest.raises(index.KnowledgeError, match="unexpected git log record"):
         index._parse_header("garbage")
-    assert list(index.read_blobs(repo, ["0" * 40])) == []  # a missing blob is skipped
+    for name in ("0" * 40, git(repo, "rev-parse", "HEAD")):  # no such object; a commit
+        with pytest.raises(index.KnowledgeError, match=f"has no blob {name}"):
+            list(index.read_blobs(repo, [name]))
     # An empty commit has neither numstat nor patch: one commit block, no change blocks.
     header = "\x1f".join(
         [
@@ -1023,6 +1047,8 @@ def test_git_failures_and_odd_inputs_are_reported(
     monkeypatch.setenv("PATH", str(tmp_path))
     with pytest.raises(index.KnowledgeError, match="failed in"):
         index.run_git(repo, "status")
+    with pytest.raises(index.KnowledgeError, match="git cat-file failed in"):
+        list(index.read_blobs(repo, ["0" * 40]))
 
 
 def test_submodule_gitlinks_are_not_files(tmp_path: Path) -> None:
@@ -1093,13 +1119,22 @@ def test_symbols_are_found_across_language_families() -> None:
             [(1, "function", "tick"), (2, "function", "M.start")],
         ),
         "Markdown": (
-            "# Title\ntext\n## Part ##\n",
-            [(1, "heading", "Title"), (3, "heading", "Part")],
+            "# Title\ntext\n## Part ##\n# \n#  \n",  # blank headings: as the pattern named them
+            [(1, "heading", "Title"), (3, "heading", "Part"), (5, "heading", " ")],
         ),
         "JSON": ('{"def": 1}\n', []),
     }
     for language, (source, expected) in cases.items():
         assert index.find_symbols(source.splitlines(), language) == expected, language
+    # A long run of spaces is matched in linear time: in a heading or before an aligned
+    # Java member it took cubic time, which stalled the indexing of one file for hours.
+    pad = " " * 1500
+    started = time.monotonic()
+    headings = index.find_symbols([f"## x{pad}y", f"## x{pad}y ##", f"#x{pad}y"], "Markdown")
+    assert headings == [(1, "heading", f"x{pad}y"), (2, "heading", f"x{pad}y")]
+    members = [f"    public {pad}int x;", f"    public {pad}int size() {{"]
+    assert index.find_symbols(members, "Java") == [(2, "method", "size")]
+    assert time.monotonic() - started < 5
     assert index.language_of("a/Dockerfile") == "Dockerfile"
     assert index.language_of("x.PY") == "Python"
     assert index.language_of("weird.zzz") == ""
@@ -1438,9 +1473,22 @@ def test_interrupted_run_is_repaired_and_shallowing_keeps_the_store(tmp_path: Pa
     git(tmp_path, "clone", "-q", "--depth", "1", origin.as_uri(), str(shallow))
     report = index.index_repo(shallow, store)  # same slug, same store
     assert report.mode == "incremental" and report.files_removed == 0
-    assert report.commits_removed == 2 and report.commits_indexed == 0  # HEAD is kept as is
-    assert report.files_indexed == 6  # the files the dropped commits touched are re-attributed
+    # HEAD is the root of the shallow history: indexed again, it has no parents and
+    # every file as its change, as in a store built from the shallow clone alone.
+    assert report.commits_removed == 3 and report.commits_indexed == 1
+    assert report.files_indexed == 7  # every file is the root commit's now
     assert store.counts()["file"] == 7 and store.counts()["commit"] == 1
+    fresh = KnowledgeStore(tmp_path / "fresh.sqlite3")
+    index.index_repo(shallow, fresh)
+    boundary = store.get(f"commit:{head}")
+    assert boundary is not None and "parents: (root commit)" in boundary.text
+    assert boundary == fresh.get(f"commit:{head}") and len(store.keys("change")) == 7
+    assert list(store.iter_blocks("change")) == list(fresh.iter_blocks("change"))
+    git(shallow, "fetch", "-q", "--unshallow")
+    assert index.index_repo(shallow, store).commits_indexed == 3  # with its parents again
+    deepened = store.get(f"commit:{head}")
+    parent = git(shallow, "rev-parse", "HEAD~1")
+    assert deepened is not None and f"parents: {parent}" in deepened.text
 
 
 def test_giant_files_and_diffs_are_flagged_not_dropped(tmp_path: Path) -> None:
@@ -1469,3 +1517,715 @@ def test_giant_files_and_diffs_are_flagged_not_dropped(tmp_path: Path) -> None:
         dropped = store.get(f"change:{sha}:{path}")
         assert dropped is not None and "ZFACT" not in dropped.text  # recorded, patch cut
     assert store.get(f"change:{sha}#2:dump.txt") is not None  # the kept 64 MB are searchable
+
+
+# ----- runs that stall, fail midway or overlap ---------------------------------
+#
+# Branches no test runs, because no real repository produces them on demand: giving
+# up the wait for another process's lock (``GIT_TIMEOUT`` is an hour, ``LOCK_TIMEOUT``
+# and the store's ``INIT_LOCK_TIMEOUT`` a minute, and the constants are not patched),
+# a git process that cannot be created (a missing executable fails in the child),
+# a git that has written everything and is still running a moment later, a finished
+# clone that cannot be moved to its place, a page deleted between the listing and the
+# reading of one mirror run, and an outdated daily job that was listed and then cannot
+# be removed.
+
+
+def _closed_by_peer(conn: socket.socket) -> bool:
+    """Whether the other end of *conn* hangs up within 30 seconds: its process is gone."""
+    with conn:
+        conn.settimeout(30)
+        try:
+            while conn.recv(4096):
+                pass
+        except TimeoutError:
+            return False
+        except ConnectionError:
+            pass
+    return True
+
+
+def _drain(stream: Iterator[Any], ended_by: list[BaseException]) -> None:
+    """Consume *stream* on a thread, keeping the exception that ended it."""
+    try:
+        list(stream)
+    except BaseException as exc:  # noqa: BLE001 - the injected Stop is a KeyboardInterrupt
+        ended_by.append(exc)
+
+
+def test_a_stalled_git_stream_ends_at_its_deadline_or_a_stop(tmp_path: Path) -> None:
+    """A git that stops answering is killed with its children at the deadline or a Stop.
+
+    The repository is a partial clone whose remote accepts the connection and never
+    replies: ``git cat-file`` and ``git log -p`` wait for the fetch of a missing blob,
+    and the blocking read of their output never returned.
+    """
+    origin = _make_repo(tmp_path, "stalled-origin")
+    git(origin, "config", "uploadpack.allowFilter", "true")
+    clone = tmp_path / "stalled"
+    git(tmp_path, "clone", "-q", "--filter=blob:none", "--no-checkout", origin.as_uri(), str(clone))
+    head = git(origin, "rev-parse", "HEAD")
+    blob = git(origin, "rev-parse", "HEAD:README.md")
+    with socket.socket() as silent:
+        silent.bind(("127.0.0.1", 0))
+        silent.listen()
+        silent.settimeout(30)
+        git(clone, "remote", "set-url", "origin", f"git://127.0.0.1:{silent.getsockname()[1]}/x")
+        stalled = [
+            index.read_blobs(clone, [blob], timeout=1),
+            index.iter_commits(clone, [head], timeout=1),
+        ]
+        for stream in stalled:
+            with pytest.raises(index.KnowledgeError, match="was not done within 1 seconds"):
+                list(stream)
+            assert _closed_by_peer(silent.accept()[0])  # the fetch git had started is dead too
+        # A Stop, an exception injected into the task thread, gets through between two polls.
+        ended_by: list[BaseException] = []
+        reader = threading.Thread(target=_drain, args=(index.read_blobs(clone, [blob]), ended_by))
+        reader.start()
+        fetch = silent.accept()[0]  # git waits for the remote now
+        ctypes.pythonapi.PyThreadState_SetAsyncExc(
+            ctypes.c_ulong(reader.ident or 0), ctypes.py_object(KeyboardInterrupt)
+        )
+        reader.join(30)
+        assert not reader.is_alive() and isinstance(ended_by[0], KeyboardInterrupt)
+        assert _closed_by_peer(fetch)
+        if not IS_WINDOWS:  # no ``pgrep`` there, and no kill of git alone
+            # A git that had died was reaped by the question whether it still ran, and its
+            # group was not killed after that: the fetch kept the pipe and lived on.
+            stream = index.read_blobs(clone, [blob], timeout=3)
+            reader = threading.Thread(target=_drain, args=(stream, ended_by))
+            reader.start()
+            fetch = silent.accept()[0]
+            children = ["pgrep", "-P", str(os.getpid()), "-f", "cat-file --batch"]
+            leader = subprocess.run(children, capture_output=True, text=True, check=True)
+            os.kill(int(leader.stdout), signal.SIGKILL)
+            reader.join(30)
+            assert not reader.is_alive() and isinstance(ended_by[1], index.KnowledgeError)
+            assert _closed_by_peer(fetch)
+
+
+def test_a_git_stream_cut_short_is_an_error_not_a_complete_object(tmp_path: Path) -> None:
+    """A blob git stops writing halfway was stored as the whole file, and the last commit
+    of a log that failed as a complete commit: no later run looked at either again."""
+    _forget("cut")
+    repo = _init(tmp_path, "cut")
+    (repo / "keep.txt").write_text("k\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "base")
+    store = _store(repo)
+    index.index_repo(repo, store)
+    lines = "".join(f"line {i} {i * 7919 % 1000}\n" for i in range(20000))
+    (repo / "staged.txt").write_text(lines + "TAILFACT\n")
+    git(repo, "add", "staged.txt")
+    blob = git(repo, "rev-parse", ":staged.txt")
+    damaged = repo / ".git" / "objects" / blob[:2] / blob[2:]
+    whole = damaged.read_bytes()
+    damaged.chmod(0o644)
+    damaged.write_bytes(whole[: len(whole) // 2])  # git writes the blob's head, then fails
+    with pytest.raises(index.KnowledgeError, match="git cat-file ended inside blob"):
+        index.index_repo(repo, store)
+    assert store.get("file:staged.txt") is None
+    # A staged blob git has not is answered "missing", with status 0: the file was left
+    # out of a run that then reported it as indexed.
+    damaged.unlink()
+    with pytest.raises(index.KnowledgeError, match=f"has no blob {blob}"):
+        index.index_repo(repo, store)
+    assert store.get("file:staged.txt") is None
+    damaged.write_bytes(whole)
+    assert index.index_repo(repo, store).changed_paths == ["staged.txt"]
+    assert _keys(store.search("TAILFACT", kinds=["chunk"])) != []
+
+    git(repo, "commit", "-q", "-m", "adds staged")
+    added = git(repo, "rev-parse", "HEAD")
+    (repo / "keep.txt").write_text("k2\n")
+    git(repo, "commit", "-q", "-am", "touches keep")
+    later = git(repo, "rev-parse", "HEAD")
+    damaged.write_bytes(whole[: len(whole) // 2])  # git writes the commit's header, then fails
+    seen = []
+    with pytest.raises(index.KnowledgeError, match="git log failed"):
+        for commit in index.iter_commits(repo, [later, added]):
+            seen.append(commit.sha)
+    assert seen == [later]
+    damaged.write_bytes(whole)
+    assert [commit.sha for commit in index.iter_commits(repo, [later, added])] == [later, added]
+
+
+def test_what_an_interrupted_run_left_goes_with_its_file_or_commit(tmp_path: Path) -> None:
+    """Chunks, symbols and changes are written before the block that marks their file or
+    commit complete: left by a run that died in between, they stayed for good once the
+    file was deleted or the commit dropped, as no later run knew of them."""
+    _forget("orphans")
+    repo = _make_repo(tmp_path, "orphans")
+    store = _store(repo)
+    index.index_repo(repo, store)
+    head = git(repo, "rev-parse", "HEAD")
+    # What such a run leaves: the children are there, the markers are not.
+    assert store.delete(key="file:src/pkg/bank.py") == 1
+    assert store.delete(key=f"commit:{head}") == 1
+    git(repo, "reset", "-q", "--hard", "HEAD~1")  # the commit is dropped
+    git(repo, "rm", "-q", "src/pkg/bank.py")  # and the file deleted
+    git(repo, "commit", "-q", "-m", "drop the bank")
+    index.index_repo(repo, store)
+    children = store.keys("chunk") + store.keys("symbol") + store.keys("change")
+    assert not [key for key in children if ":src/pkg/bank.py:" in key or f":{head}:" in key]
+    assert store.search("withdraw", kinds=["symbol", "chunk"]) == []
+    assert store.get("chunk:README.md:1") is not None  # the children of kept files stay
+
+
+def _collect(call: Callable[[], Any], results: list[Any]) -> None:
+    results.append(call())
+
+
+def _result_once_unlocked(lock: Path, call: Callable[[], Any], watched: Callable[[], Any]) -> Any:
+    """The result of *call*, started on a thread while this one holds the lock file *lock*
+    as another process doing the same work would: it must come to wait for that lock,
+    having changed nothing of what *watched* reports."""
+    results: list[Any] = []
+    worker = threading.Thread(target=_collect, args=(call, results))
+    before = watched()
+    with exclusive_file_lock(lock):
+        worker.start()
+        _wait_until_asking_for(worker, lock)
+        assert watched() == before
+    worker.join(120)
+    assert not worker.is_alive()
+    return results[0]
+
+
+def test_runs_sharing_a_store_take_turns(repo: Path) -> None:
+    """One index run, one change of the note mirror and one schedule change at a time, across
+    processes: interleaved, two index runs left blocks of both checkouts in the store, a
+    mirror put back the note of a page deleted meanwhile, and two schedule calls with
+    different budgets created two daily jobs."""
+    store = _store(repo)
+    report = _result_once_unlocked(
+        index.index_lock_path(store), partial(index.index_repo, repo, store), store.counts
+    )
+    assert report.head == git(repo, "rev-parse", "HEAD") == store.get_meta("head")
+    # Two runs at once, of two checkouts: the store holds the files of the last one alone.
+    linked = repo.parent / "linked"
+    git(repo, "worktree", "add", "-q", "--detach", str(linked), "HEAD~1")
+    outcomes: list[list[Any]] = [[], []]
+    runs = [
+        threading.Thread(  # daemon: a run that hangs fails the test, and the process can end
+            target=_collect, args=(partial(index.index_repo, checkout, store), outcome),
+            daemon=True,
+        )
+        for checkout, outcome in zip((repo, linked), outcomes)
+    ]
+    for run in runs:
+        run.start()
+    deadline = time.monotonic() + 120
+    for run in runs:
+        run.join(max(0.0, deadline - time.monotonic()))
+    assert not [run for run in runs if run.is_alive()]
+    reports = [outcome[0] for outcome in outcomes]
+    assert reports[0].head != reports[1].head and store.get_meta("head") in (
+        reports[0].head, reports[1].head
+    )
+    last = repo if store.get_meta("head") == reports[0].head else linked
+    assert store.file_shas() == index.ls_files(last)
+    chunked = {key.split(":")[1] for key in store.keys("chunk")}
+    assert ("docs/notes.txt" in chunked) == (last == repo)
+    lock, notes = sea.notes_lock_path(store.path), partial(store.keys, "note")
+    write = partial(sea.write_knowledge_page, str(repo), "guide", "# Guide\n\nGUIDEFACT")
+    assert _result_once_unlocked(lock, write, notes).startswith("Wrote")
+    mirror = partial(sea.sync_note_blocks, _memory_dir(repo), store)
+    assert _result_once_unlocked(lock, mirror, notes) == 1 and notes() == ["note:guide"]
+    delete = partial(sea.delete_knowledge_page, str(repo), "guide")
+    assert _result_once_unlocked(lock, delete, notes).startswith("Deleted") and notes() == []
+    name = sea.JOB_NAME_PREFIX + "ledger"
+    try:
+        schedule = partial(sea.schedule_daily_update, str(repo))
+        lock = kiss_home() / "knowledge" / "schedule.lock"
+        created = _result_once_unlocked(lock, schedule, load_jobs)
+        assert yaml.safe_load(created)["created"]["name"] == name
+    finally:
+        _remove_cron_jobs_named(name)
+
+
+@posix_only("a page is made unreadable with chmod")
+def test_a_mirror_that_cannot_read_a_page_keeps_the_previous_notes(repo: Path) -> None:
+    """The notes are replaced in one transaction once every page was read: a mirror run
+    used to delete them first, so one that failed left the store without any."""
+    assert sea.write_knowledge_page(str(repo), "guide", "# Guide\n\nGUIDEFACT").startswith("Wrote")
+    store = _store(repo)
+    page = _memory_dir(repo) / "guide.md"
+    page.chmod(0)
+    try:
+        if os.access(page, os.R_OK):
+            pytest.skip("this user (root) reads the page whatever its mode")
+        with pytest.raises(PermissionError):
+            sea.sync_note_blocks(_memory_dir(repo), store)
+    finally:
+        page.chmod(0o644)
+    assert store.keys("note") == ["note:guide"]
+
+
+def test_first_opens_of_one_store_at_once_all_succeed(tmp_path: Path) -> None:
+    """Openers creating one store raced for its switch to WAL, which the busy timeout does
+    not cover: all but one could fail at once with "database is locked"."""
+    for attempt in range(10):
+        path = tmp_path / f"store{attempt}" / "knowledge.sqlite3"
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            stores = list(pool.map(KnowledgeStore, [path] * 8))
+        assert stores[0].upsert([Block("note", "note:x", "x", "x")], "t") == 1
+        assert stores[7].keys("note") == ["note:x"]
+
+
+def test_two_remotes_of_one_name_resolved_at_once_get_their_own_checkouts(tmp_path: Path) -> None:
+    """Both saw no checkout yet and took the plain directory: the second fetched into the
+    first one's clone and returned the wrong repository.  A clone is staged beside its
+    place, so what a killed one left is cleared, not taken for a checkout."""
+    _forget("twin")
+    urls = []
+    for side in ("left", "right"):
+        origin = _init(tmp_path / side, "twin")
+        (origin / "side.txt").write_text(f"{side}\n")
+        git(origin, "add", "-A")
+        git(origin, "commit", "-q", "-m", side)
+        urls.append(origin.as_uri())
+    leftover = kiss_home() / "knowledge" / "checkouts" / "twin~cloning"
+    (leftover / "junk").mkdir(parents=True)
+    # read-only, as git writes the objects of a clone: Windows deletes no such file as it is
+    (leftover / "junk" / "pack").touch(0o444)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        checkouts = list(pool.map(index.resolve_repo, urls * 2))
+    assert checkouts[:2] == checkouts[2:] and checkouts[0] != checkouts[1]
+    for url, checkout, side in zip(urls, checkouts, ("left", "right")):
+        assert git(checkout, "remote", "get-url", "origin") == url
+        assert (checkout / "side.txt").read_text() == f"{side}\n"
+    assert not leftover.exists()
+
+
+def _origin(root: Path, name: str, side: str) -> str:
+    """The URL of a new repository *name* under *root* whose ``side.txt`` says *side*."""
+    origin = _init(root, name)
+    (origin / "side.txt").write_text(f"{side}\n")
+    git(origin, "add", "-A")
+    git(origin, "commit", "-q", "-m", side)
+    return origin.as_uri()
+
+
+def test_a_checkout_is_not_deleted_or_reset_for_another_url(tmp_path: Path) -> None:
+    """The clone of ``twin`` was staged at ``twin.cloning``, where the checkout of a
+    repository of that name was deleted for it; and the directory named after the hash
+    of a URL was fetched into and reset although another repository had been cloned there."""
+    _forget("twin")
+    _forget("twin.cloning")
+    staged = index.resolve_repo(_origin(tmp_path / "staged", "twin.cloning", "staged"))
+    (staged / "kept").write_text("untracked\n")
+    first = index.resolve_repo(_origin(tmp_path / "first", "twin", "first"))
+    assert (first.name, staged.name) == ("twin", "twin.cloning")
+    assert (staged / "kept").exists() and (staged / "side.txt").read_text() == "staged\n"
+    second = _origin(tmp_path / "second", "twin", "second")
+    hashed = index.resolve_repo(second)  # ``twin`` is the first one's: ``twin-<hash>``
+    assert (hashed / "side.txt").read_text() == "second\n"
+    rmtree_force(hashed)  # the objects of a clone are read-only
+    third = _origin(tmp_path / "third", hashed.name, "third")  # a repository of that very name
+    assert index.resolve_repo(third) == hashed
+    with pytest.raises(index.KnowledgeError, match="are checkouts of other repositories"):
+        index.resolve_repo(second)
+    assert git(hashed, "remote", "get-url", "origin") == third
+    assert (hashed / "side.txt").read_text() == "third\n"
+
+
+def test_a_url_git_rewrites_keeps_its_one_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``git remote get-url`` answers with ``url.<base>.insteadOf`` applied, not with the
+    URL the checkout was cloned from: the checkout was taken for another repository's, so
+    the second call cloned a second one and the third refused both."""
+    _forget("alias")
+    real = _origin(tmp_path / "real", "alias", "aliased")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{real.removesuffix('alias')}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "demo://")
+    checkouts = [index.resolve_repo("demo://alias") for _ in range(3)]
+    assert [checkout.name for checkout in checkouts] == ["alias"] * 3
+    assert (checkouts[0] / "side.txt").read_text() == "aliased\n"
+
+
+def test_a_run_writes_its_lookup_page_before_the_next_run_indexes(repo: Path) -> None:
+    """A run holds the store until its lookup page and the note of it are written: having
+    let go after the indexing, it wrote them after those of a later run, and they named
+    the older HEAD and checkout from then on."""
+    linked = repo.parent / "linked"
+    git(repo, "worktree", "add", "-q", "--detach", str(linked), "HEAD~1")
+    store, memory_dir = _store(repo), _memory_dir(repo)
+    # The lock is beside the root as the memory resolved it.  macOS's temporary directory
+    # is reached through a symlink (``/var``): ``<memory_dir>.lock`` is another name of
+    # that file there, and no run is seen asking for a lock by that name.
+    pages_lock = Path(f"{MemoryDir(memory_dir).root}.lock")
+    older = threading.Thread(target=sea.index_repo, args=(str(linked),))
+    newer = threading.Thread(target=sea.index_repo, args=(str(repo),))
+    with exclusive_file_lock(pages_lock):  # no page is written meanwhile
+        older.start()
+        _wait_until_asking_for(older, pages_lock)  # it has indexed, and has its page to write
+        newer.start()
+        _wait_until_asking_for(newer, index.index_lock_path(store))
+    for run in (older, newer):
+        run.join(120)
+        assert not run.is_alive()
+    head = git(repo, "rev-parse", "HEAD")
+    page = MemoryDir(memory_dir).read(sea.LOOKUP_PAGE)
+    assert store.get_meta("head") == head and f"Last indexed {head[:12]}" in page.body
+    assert f"The memory of the repository `{repo}`" in page.body
+    note = store.get(f"note:{sea.LOOKUP_PAGE}")
+    assert note is not None and note.text == page.raw
+
+
+def test_lookups_wait_for_a_run_that_is_indexing(repo: Path) -> None:
+    """Between two batches of a run a re-indexed file has no blocks, and the counts are
+    not those of the HEAD the store names: a lookup read the store as it was then."""
+    assert "mode: full" in sea.index_repo(str(repo))
+    store = _store(repo)
+    lookups = [
+        partial(sea.knowledge_read, str(repo), "file:README.md"),
+        partial(sea.knowledge_search, str(repo), "ledger"),
+        partial(sea.knowledge_status, str(repo)),
+    ]
+    answers = [
+        _result_once_unlocked(index.index_lock_path(store), lookup, store.counts)
+        for lookup in lookups
+    ]
+    assert answers[0].startswith("file:README.md\n") and answers[1].startswith("1. ")
+    assert f"last indexed HEAD: {git(repo, 'rev-parse', 'HEAD')} at " in answers[2]
+
+
+def test_lookups_tell_of_a_run_that_did_not_finish(repo: Path) -> None:
+    """A run deletes the blocks of a changed file before it reads the new content: one that
+    failed there left the lookups answering from a store without the file, as from a whole
+    index of the HEAD it names."""
+    assert "mode: full" in sea.index_repo(str(repo))
+    lookups = [
+        partial(sea.knowledge_read, str(repo), "file:README.md"),
+        partial(sea.knowledge_search, str(repo), "ledger"),
+        partial(sea.knowledge_status, str(repo)),
+    ]
+    (repo / "README.md").write_text("# Bank Ledger\n\nNEWFACT\n")
+    git(repo, "add", "README.md")
+    blob = git(repo, "rev-parse", ":README.md")
+    lost = repo / ".git" / "objects" / blob[:2] / blob[2:]
+    content = lost.read_bytes()
+    lost.chmod(0o644)  # git writes its objects read-only, and Windows deletes no such file
+    lost.unlink()  # git has not the staged content: the run fails once the old blocks are gone
+    assert sea.index_repo(str(repo)).startswith("Error: git cat-file has no blob")
+    answers = [lookup() for lookup in lookups]
+    assert answers[0].startswith("No block with key 'file:README.md'.")
+    assert all("did not finish" in answer and "index_repo again" in answer for answer in answers)
+    lost.write_bytes(content)
+    assert "changed files:\n  README.md" in sea.index_repo(str(repo))
+    answers = [lookup() for lookup in lookups]
+    assert answers[0].startswith("file:README.md\n") and "NEWFACT" in answers[0]
+    assert not [answer for answer in answers if "did not finish" in answer]
+
+
+def _open_when_read(pipe: Path) -> int:
+    """Open the named pipe *pipe* for writing once a process has opened it to read."""
+    deadline = time.monotonic() + 60
+    while True:
+        try:
+            return os.open(pipe, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as exc:  # ENXIO: nothing reads it yet
+            assert exc.errno == errno.ENXIO and time.monotonic() < deadline, "nothing read it"
+            time.sleep(0.01)
+
+
+@posix_only("the reset is held by a git hook that reads a named pipe")
+def test_a_run_waits_for_the_reset_of_its_url_checkout(tmp_path: Path) -> None:
+    """``git reset --hard`` writes the index before it moves HEAD: a run that read the
+    checkout of a URL in between, while another process brought it up to the remote,
+    stored the files of the new commit under the old HEAD."""
+    _forget("held")
+    origin = _init(tmp_path, "held")
+    (origin / "a.txt").write_text("OLDFACT\n")
+    git(origin, "add", "-A")
+    git(origin, "commit", "-q", "-m", "old")
+    checkout = index.resolve_repo(origin.as_uri())
+    store = _store(checkout)
+    index.index_repo(checkout, store)
+    (origin / "a.txt").write_text("NEWFACT\n")
+    git(origin, "commit", "-q", "-am", "new")
+    gate = tmp_path / "gate"
+    os.mkfifo(gate)
+    hook = checkout / ".git" / "hooks" / "reference-transaction"
+    hook.write_text(  # waits at the pipe before the branch moves, the last step of the reset
+        '#!/bin/sh\n[ "$1" = prepared ] && grep -q -e " refs/heads/main$" -e " HEAD$" && '
+        f"cat {shlex.quote(str(gate))}\nexit 0\n"
+    )
+    hook.chmod(0o755)
+    reports: list[Any] = []
+    run = partial(index.index_repo, checkout, store)
+    threads = [
+        threading.Thread(target=index.resolve_repo, args=(origin.as_uri(),), daemon=True),
+        threading.Thread(target=_collect, args=(run, reports), daemon=True),
+    ]
+    threads[0].start()
+    held = _open_when_read(gate)  # the reset has written the index and has HEAD to move
+    try:
+        threads[1].start()
+        _wait_until_asking_for(threads[1], checkout.with_name("held~lock"))
+    finally:
+        gate.unlink()  # a later call of the hook finds no pipe to wait at
+        os.close(held)
+    for thread in threads:
+        thread.join(60)
+        assert not thread.is_alive()
+    head = git(origin, "rev-parse", "HEAD")
+    block = store.get("file:a.txt")
+    assert reports[0].head == head == store.get_meta("head")
+    assert block is not None and "NEWFACT" in block.text
+
+
+def _wait_until_in(thread: threading.Thread, *functions: Callable[..., Any]) -> None:
+    """Return once *thread* is in a call of one of *functions*."""
+    codes = [function.__code__ for function in functions]
+    deadline = time.monotonic() + 30
+    while True:
+        frame = sys._current_frames().get(thread.ident or 0)
+        while frame is not None and frame.f_code not in codes:
+            frame = frame.f_back
+        if frame is not None:
+            return
+        assert time.monotonic() < deadline, "the thread never got there"
+        time.sleep(0.01)
+
+
+def test_an_unshallow_during_a_run_is_not_counted_into_its_summary(tmp_path: Path) -> None:
+    """The summary counted HEAD's history anew at the end of a run: after a ``git fetch
+    --unshallow`` once the run had read the repository it said "1 on all refs, 3 on HEAD"."""
+    _forget("deepened")
+    origin = _make_repo(tmp_path, "origin")
+    shallow = tmp_path / "deepened"
+    git(tmp_path, "clone", "-q", "--depth", "1", origin.as_uri(), str(shallow))
+    store = _store(shallow)
+    reports: list[Any] = []
+    run = threading.Thread(
+        target=_collect, args=(partial(index.index_repo, shallow, store), reports), daemon=True,
+    )
+    with contextlib.closing(sqlite3.connect(store.path)) as writer:
+        writer.execute("BEGIN IMMEDIATE")  # the run waits at its first write to the store,
+        run.start()  # which follows its reading of the repository
+        _wait_until_in(run, KnowledgeStore.set_meta, KnowledgeStore.delete_orphans)
+        git(shallow, "fetch", "-q", "--unshallow")
+        writer.rollback()
+    run.join(120)
+    assert not run.is_alive() and reports[0].commits_indexed == 1
+    summary = store.get("repo")
+    assert summary is not None and "commits: 1 on all refs, 1 on HEAD" in summary.text
+    # The next run indexes the history revealed, and the former boundary commit again.
+    assert index.index_repo(shallow, store).commits_indexed == 3
+    summary = store.get("repo")
+    assert summary is not None and "commits: 3 on all refs, 3 on HEAD" in summary.text
+
+
+def test_a_git_that_keeps_writing_ends_at_its_deadline_too(tmp_path: Path) -> None:
+    """The clock was read only when no bytes waited in the pipe: a git with more to write
+    than its reader had taken was read to the end, however long after the deadline.  And
+    it was not read at the end of the stream: a git that had exited passed, however late
+    its reader came back for the exit status."""
+    repo = _init(tmp_path, "flood")
+    for number in range(2):
+        (repo / f"big{number}.bin").write_bytes(bytes([65 + number]) * (4 << 20))
+    git(repo, "add", "-A")
+    blobs = list(index.ls_files(repo).values())
+    # The first git waits for its reader with the pipe full, the second has nothing left
+    # to write.
+    streams = [index.read_blobs(repo, wanted, timeout=2) for wanted in (blobs, blobs[:1])]
+    for stream in streams:
+        assert len(next(stream)[1]) == 4 << 20
+    time.sleep(2)
+    for stream in streams:
+        with pytest.raises(index.KnowledgeError, match="git cat-file was not done within 2 s"):
+            next(stream)
+
+
+def _answer_worktree_head(
+    pipe: Path, sha: str, moves: list[tuple[str, bytes]], repo: Path, done: threading.Event
+) -> None:
+    """Answer every read of *pipe*, the HEAD of a linked worktree of *repo*, with *sha*.
+
+    git reads that HEAD in every command that walks all refs, and waits there until
+    this thread opens the pipe.  Before each of the first ``len(moves)`` answers the
+    next ``(HEAD, index)`` of *moves* is checked out, by its effect on the two files:
+    the waiting command, the ``rev-list --all`` a run starts right after it has read
+    HEAD, resumes with HEAD moved.
+    """
+    while not done.is_set():
+        fd = os.open(pipe, os.O_WRONLY)  # returns once a git command opens the pipe to read it
+        try:
+            if moves:
+                head, staged = moves.pop(0)
+                (repo / ".git" / "index").write_bytes(staged)
+                (repo / ".git" / "HEAD").write_text(head)
+            with contextlib.suppress(BrokenPipeError):
+                os.write(fd, f"{sha}\n".encode())
+        finally:
+            os.close(fd)
+        time.sleep(0.02)  # the reader sees the end and closes: the next open is another read
+
+
+@posix_only("a git command is held at a named pipe")
+def test_a_checkout_during_a_run_is_read_again_not_indexed_as_a_mix(tmp_path: Path) -> None:
+    """A checkout between the reading of HEAD and the listing of the staged files made a
+    run report the old HEAD with the files of the new one.  The run reads HEAD again
+    after the files and starts over when it moved, and gives up when it keeps moving."""
+    _forget("flip")
+    repo = _init(tmp_path, "flip")
+    (repo / "a.py").write_text("MAINFACT = 1\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "main")
+    main = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-qb", "other")
+    (repo / "a.py").write_text("OTHERFACT = 2\n")
+    git(repo, "commit", "-q", "-am", "other")
+    changed = git(repo, "rev-parse", "HEAD")
+    spin = []  # more commits of the same content, for a HEAD that keeps moving
+    for number in range(20):
+        git(repo, "commit", "-q", "--allow-empty", "-m", f"spin {number}")
+        spin.append(git(repo, "rev-parse", "HEAD"))
+    other_index = (repo / ".git" / "index").read_bytes()
+    git(repo, "checkout", "-q", "main")
+    main_index = (repo / ".git" / "index").read_bytes()
+    git(repo, "worktree", "add", "-q", "--detach", str(tmp_path / "flip-linked"))
+    pipe = repo / ".git" / "worktrees" / "flip-linked" / "HEAD"
+    pipe.unlink()
+    os.mkfifo(pipe)
+    moves = [("ref: refs/heads/other\n", other_index)]
+    done = threading.Event()
+    feeder = threading.Thread(target=_answer_worktree_head, args=(pipe, main, moves, repo, done))
+    feeder.start()
+    try:
+        store = _store(repo)
+        report = index.index_repo(repo, store)
+        if moves:
+            pytest.skip("this git does not read the HEAD of a linked worktree from a named pipe")
+        assert report.head == spin[-1] == store.get_meta("head")
+        block = store.get("file:a.py")
+        assert block is not None and "OTHERFACT" in block.text
+        assert f"last commit: {changed[:12]}" in block.text
+        moves.extend((f"{sha}\n", other_index) for sha in spin[:-1])
+        with pytest.raises(index.KnowledgeError, match="keeps moving"):
+            index.index_repo(repo, store)
+        moves.clear()
+        assert index.index_repo(repo, store).head == git(repo, "rev-parse", "HEAD")
+        # A checkout once the run has HEAD and the files, when the second command that
+        # walks all refs asks: the run went on to read the branch and the refs as they
+        # were by then, and stored them beside the old HEAD.
+        (repo / ".git" / "index").write_bytes(main_index)
+        (repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+        stay = ("ref: refs/heads/main\n", main_index)
+        moves.extend([stay] * 8)
+        git(repo, "log", "--all", "--no-walk", "--format=%H")
+        asked = 8 - len(moves)  # the times one such command reads the linked worktree's HEAD
+        moves[:] = [stay] * asked + [("ref: refs/heads/other\n", other_index)]
+        report = index.index_repo(repo, store)
+        summary = store.get("repo")
+        assert not moves and report.head == spin[-1] == store.get_meta("head")
+        assert summary is not None and f"branch: other\nHEAD: {spin[-1]}\n" in summary.text
+    finally:
+        done.set()
+        reader = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)  # lets the feeder's open return
+        feeder.join(30)
+        os.close(reader)
+
+
+def _refs_line(store: KnowledgeStore, sha: str) -> str:
+    """The refs the commit block of *sha* names ("" when it has no ``refs:`` line)."""
+    block = store.get(f"commit:{sha}")
+    assert block is not None
+    return block.text.split("\n")[4].removeprefix("message:").removeprefix("refs: ")
+
+
+def test_a_branch_switch_updates_last_commits_and_the_refs_of_commits(tmp_path: Path) -> None:
+    """A switch to a branch holding the same file content, last changed by another commit,
+    left the file with the old branch's commit, as its blob had not changed; and a commit
+    block kept the refs of the day it was indexed: every former HEAD its ``HEAD ->``."""
+    _forget("switch")
+    repo = _init(tmp_path, "switch")
+    (repo / "a.py").write_text("FACT = 1\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "base")
+    git(repo, "tag", "seen")
+    git(repo, "checkout", "-qb", "feature")
+    (repo / "a.py").write_text("FACT = 2\n")
+    git(repo, "commit", "-q", "-am", "change")
+    git(repo, "tag", "passing")
+    (repo / "a.py").write_text("FACT = 1\n")
+    git(repo, "commit", "-q", "-am", "revert")
+    commits = git(repo, "rev-list", "HEAD").split()  # revert, change, base
+    store = _store(repo)
+    for branch in ("main", "feature", "main"):
+        git(repo, "checkout", "-q", branch)
+        if branch == "feature":
+            git(repo, "tag", "-f", "seen")  # moved from base to the revert
+            git(repo, "tag", "-d", "passing")  # the change commit has no ref any more
+        report = index.index_repo(repo, store)
+        touched = git(repo, "log", "-1", "--format=%H", "--", "a.py")
+        block = store.get("file:a.py")
+        assert block is not None and f"last commit: {touched[:12]}" in block.text, branch
+        assert report.changed_paths == ["a.py"], branch  # the same blob, attributed again
+        for sha in commits:
+            assert _refs_line(store, sha) == git(repo, "log", "-1", "--format=%D", sha), branch
+    refs = [_refs_line(store, sha) for sha in commits]
+    assert "tag: seen" in refs[0] and refs[1:] == ["", "HEAD -> main"]
+    # A ref that git is told not to show any more leaves the line of its commit too.
+    git(repo, "tag", "only", commits[1])
+    index.index_repo(repo, store)
+    assert _refs_line(store, commits[1]) == "tag: only"
+    git(repo, "config", "log.excludeDecoration", "refs/tags/*")
+    index.index_repo(repo, store)
+    assert [_refs_line(store, sha) for sha in commits] == ["feature", "", "HEAD -> main"]
+
+
+def test_directories_sharing_a_readme_text_each_show_it(tmp_path: Path) -> None:
+    """READMEs of the same content share one blob, which only the last directory got."""
+    _forget("twins")
+    repo = _init(tmp_path, "twins")
+    for directory in ("a", "b"):
+        (repo / directory).mkdir()
+        (repo / directory / "README.md").write_text("# Shared\n\nSAMEFACT applies here.\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "twins")
+    store = _store(repo)
+    index.index_repo(repo, store)
+    for directory in ("a", "b"):
+        block = store.get(f"dir:{directory}")
+        assert block is not None and "SAMEFACT applies here." in block.text, directory
+
+
+def test_lookups_before_the_first_index_run_create_no_store(repo: Path) -> None:
+    """A search or read of an unindexed repository left an empty store behind, which
+    ``knowledge_status`` reported as an index with a blank HEAD and date."""
+    assert sea.knowledge_search(str(repo), "ledger") == "No blocks match 'ledger'."
+    assert sea.knowledge_read(str(repo), "repo") == "No block with key 'repo'."
+    assert sea.delete_knowledge_page(str(repo), "nope").startswith("Error")
+    assert not index.store_path(repo).exists()
+    assert sea.knowledge_status(str(repo)).startswith("No memory yet")
+    # A page written before the first index run has its note: the status says what is missing.
+    assert sea.write_knowledge_page(str(repo), "early", "# Early\n\nEARLYFACT").startswith("Wrote")
+    status = sea.knowledge_status(str(repo))
+    assert "last indexed HEAD: (not indexed yet: run index_repo)" in status
+    assert "blocks: 1 (note 1)" in status
+
+
+def test_tools_report_a_checkout_that_is_gone(tmp_path: Path) -> None:
+    """A repository resolved earlier in the process and removed since is an error: the
+    page tools raised ``StopIteration`` for it."""
+    _forget("vanishing")
+    repo = _init(tmp_path, "vanishing")
+    assert not sea.list_knowledge_pages(str(repo)).startswith("Error")  # resolved from now on
+    shutil.rmtree(repo)
+    results = [
+        sea.list_knowledge_pages(str(repo)),
+        sea.read_knowledge_page(str(repo), "overview"),
+        sea.search_knowledge_pages(str(repo), "q"),
+        sea.write_knowledge_page(str(repo), "overview", "x"),
+        sea.delete_knowledge_page(str(repo), "overview"),
+        sea.knowledge_status(str(repo)),
+        sea.schedule_daily_update(str(repo)),
+    ]
+    for result in results:
+        assert result == f"Error: {repo} is not a git work tree", result

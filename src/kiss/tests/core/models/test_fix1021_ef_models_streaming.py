@@ -115,28 +115,22 @@ class TestGeminiAlwaysStreams:
 class TestAnthropicInitializeClosesTheReplacedClient:
     """F-F3: a rebuilt SDK client must not leak the previous connection pool."""
 
-    def test_changed_workspace_closes_the_old_client(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """A new workspace id rebuilds the client and closes the old one."""
-        from kiss.core.config import DEFAULT_CONFIG
-
-        monkeypatch.setattr(DEFAULT_CONFIG, "ANTHROPIC_WORKSPACE_ID", "wrkspc_one")
+    def test_changed_api_key_closes_the_old_client(self) -> None:
+        """A new API key rebuilds the client and closes the old one."""
         model = AnthropicModel("claude-under-test", api_key="key-1")
         model.initialize("first run")
         old = model.client
         assert old is not None and not old.is_closed()
 
-        monkeypatch.setattr(DEFAULT_CONFIG, "ANTHROPIC_WORKSPACE_ID", "wrkspc_two")
+        model.api_key = "key-2"
         model.initialize("second run")
 
         assert model.client is not old
         assert old.is_closed()
         assert not model.client.is_closed()
 
-    def test_unchanged_inputs_keep_the_open_client(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_unchanged_inputs_keep_the_open_client(self) -> None:
         """Same inputs: the client is reused and stays open."""
-        from kiss.core.config import DEFAULT_CONFIG
-
-        monkeypatch.setattr(DEFAULT_CONFIG, "ANTHROPIC_WORKSPACE_ID", "wrkspc_one")
         model = AnthropicModel("claude-under-test", api_key="key-1")
         model.initialize("first run")
         client = model.client

@@ -60,6 +60,7 @@ the one recorded when it was saved.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import html
 import json
@@ -72,6 +73,8 @@ import tarfile
 import threading
 import time
 import uuid
+import weakref
+from collections import deque
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
@@ -107,12 +110,19 @@ from kiss.agents.sorcar.shell_guards import (
     INSTALL_TIMEOUT_SECONDS,
     destructive_pattern,
 )
-from kiss.core import utils
+from kiss.core import tool_interrupt, utils
 from kiss.core.event_sink import adopt_thread_context, thread_context
 from kiss.core.kiss_error import BudgetExceededError, KISSError, StepLimitExceededError
 
-#: Harness instances by config path (see :meth:`ContainerHarness.shared`).
-_HARNESSES: dict[str, ContainerHarness] = {}
+#: Harness instances by config path (see :meth:`ContainerHarness.shared`), held
+#: weakly: a harness is kept by the trial SEAs that use it and, for a while,
+#: by :data:`_RECENT_HARNESSES`; a trial that is over then leaves none behind
+#: (its file snapshots, script outputs and histories).
+_HARNESSES: weakref.WeakValueDictionary[str, ContainerHarness] = weakref.WeakValueDictionary()
+#: The harnesses asked for last, held for a trial whose SEA is loaded again
+#: after the one that used the harness is gone.
+MAX_IDLE_HARNESSES = 16
+_RECENT_HARNESSES: deque[ContainerHarness] = deque(maxlen=MAX_IDLE_HARNESSES)
 _REGISTRY_LOCK = threading.Lock()
 
 #: The system prompt of an unattended, containerised engineering task.  It
@@ -500,6 +510,14 @@ BLIND_VERIFIER_PATH = "/tmp/kiss-blind-verify.sh"
 #: Steps and budget share the blind verifier's agent gets.
 BLIND_VERIFIER_STEPS = 40
 BLIND_VERIFIER_BUDGET_FRACTION = 0.1
+#: Seconds the check's author gets, its retry included (``blind_author_deadline``
+#: in the trial config).  Steps and budget do
+#: not bound a model call or a command that never ends, and the first gated
+#: finish waits for the author: past this it is stopped and there is no check.
+BLIND_AUTHOR_DEADLINE = 1800
+#: Seconds the stages of a gate get to end once their wait is given up (a Stop
+#: injected into the waiting thread): a stopped script's tree is killed first.
+STAGE_DRAIN_SECONDS = 90
 #: Share of the verifier timeout the author is told its script may take (the gate
 #: runs the script at every finish, so a check written to the full timeout
 #: would spend the whole timeout on each one).
@@ -636,11 +654,13 @@ UNATTENDED_TOOL_VERDICTS = {
 #: Lists every process in the container as ``pid ppid starttime cmdline`` from
 #: /proc alone (``ps`` is missing from many task images); the start time (stat
 #: field 22) tells a reused pid from the process that had it.  ``KISS_PS=1``
-#: tags the snapshot's own shell so it and its children can be dropped.
+#: tags the snapshot's own shell so it and its children can be dropped.  A
+#: process is one line: the line breaks of its name and of its command line
+#: are read as spaces (read line by line, a name with one made no record).
 PROCESS_LIST_COMMAND = (
     "KISS_PS=1; for d in /proc/[0-9]*; do p=${d#/proc/}; "
-    "s=$(sed 's/.*) //' \"$d/stat\" 2>/dev/null | cut -d' ' -f2,20); "
-    "c=$(tr '\\0' ' ' < \"$d/cmdline\" 2>/dev/null | head -c 200); "
+    "s=$(tr '\\n' ' ' 2>/dev/null < \"$d/stat\" | sed 's/.*) //' | cut -d' ' -f2,20); "
+    "c=$(tr '\\0\\n' '  ' 2>/dev/null < \"$d/cmdline\" | head -c 200); "
     "[ -n \"$c\" ] && [ -n \"$s\" ] && printf '%s %s %s\\n' \"$p\" \"$s\" \"$c\"; done; true"
 )
 #: Shell commands that try to stop a process; the survivors note is repeated
@@ -648,12 +668,22 @@ PROCESS_LIST_COMMAND = (
 KILL_COMMANDS = re.compile(r"\b(?:kill|pkill|killall|fuser|pgrep)\b|\bstop\b")
 #: Regular files under the workdir as ``size mtime path`` (``.git``, bytecode
 #: and caches excluded).  The listing is capped so a huge tree just switches
-#: the input-file notes off instead of slowing every turn.
+#: the input-file notes off instead of slowing every turn.  The listing is a
+#: pipeline, whose status is ``head``'s: :data:`FILE_LIST_END` follows the
+#: files only when ``find`` itself succeeded, and a listing without it (a
+#: missing workdir, a ``find`` without ``-printf``, one cut at the cap) is
+#: not a listing.  A path with a newline in it would read as two records:
+#: it is listed as :data:`FILE_NAME_SPLIT` instead, which is no record, so
+#: such a tree is not tracked rather than tracked under names it has not.
 MAX_TRACKED_FILES = 40_000
+FILE_LIST_END = "KISS_FILES_LISTED"
+FILE_NAME_SPLIT = "KISS_NAME_SPLIT"
 FILE_LIST_COMMAND = (
-    "find {workdir} -xdev \\( -name .git -o -name __pycache__ -o -name .pytest_cache "
+    "{{ find {workdir} -xdev \\( -name .git -o -name __pycache__ -o -name .pytest_cache "
     "-o -name node_modules -o -name .tox -o -name .mypy_cache \\) -prune -o -type f "
-    "! -name '*.pyc' -printf '%s %T@ %p\\n' 2>/dev/null | head -n " + str(MAX_TRACKED_FILES + 1)
+    "! -name '*.pyc' \\( -path '*\n*' -printf '" + FILE_NAME_SPLIT + "\\n' -o "
+    "-printf '%s %T@ %p\\n' \\) 2>/dev/null && echo " + FILE_LIST_END + "; }} "
+    "| head -n " + str(MAX_TRACKED_FILES + 2)
 )
 #: Longest ``ls -la`` shown with the task statement.
 MAX_LISTING_LINES = 60
@@ -734,8 +764,10 @@ class ContainerHarness:
         Args:
             config_path: Absolute path of the trial's JSON config.
         """
-        cfg = json.loads(Path(config_path).read_text())
-        self.config_mtime_ns = Path(config_path).stat().st_mtime_ns
+        #: The config file as it was read (:func:`config_state`): what :meth:`shared`
+        #: compares, so the harness of one config never stands for another.
+        self.config_state = config_state(config_path)
+        cfg = json.loads(self.config_state[1])
         self.container: str = cfg["container"]
         self.workdir: str = cfg.get("workdir", "/")
         self.task_prompt: str = cfg["prompt"]
@@ -793,6 +825,11 @@ class ContainerHarness:
         self.changes = 0
         self.verifier_passed_at: int | None = None
         self.verifier_passed_snapshot: dict[str, tuple[str, str]] | None = None
+        #: The verifier's text at that run: the run passed for that script only.
+        self.verifier_passed_script = ""
+        #: The verifier's text and the files under the workdir, read before the
+        #: agent's latest run of the verifier was started (:meth:`before_shell`).
+        self.verifier_inputs: tuple[str | None, dict[str, tuple[str, str]] | None] | None = None
         #: Model of the independent reading of the statement (``""``: none;
         #: config ``reading_check``, ``other`` for a model of another family
         #: than the trial's, and no reading at all when none is configured:
@@ -816,8 +853,14 @@ class ContainerHarness:
         self.blind_written = False
         self.blind_retried = False
         #: The author's thread, started at the first model call so the check is
-        #: ready before the first finish instead of written inside it.
+        #: ready before the first finish instead of written inside it, and its
+        #: stop event: set by the run's Stop, at the author's deadline (seconds,
+        #: config ``blind_author_deadline``) and where the harness itself ends
+        #: the run (:meth:`stop_blind_author`).
         self.blind_thread: threading.Thread | None = None
+        self.blind_stop = threading.Event()
+        self.blind_author_deadline = float(
+            cfg.get("blind_author_deadline", BLIND_AUTHOR_DEADLINE))
         #: Refused rounds of the gate so far and the cap (config ``max_gate_rounds``).
         self.gate_rounds = 0
         self.max_gate_rounds = int(cfg.get("max_gate_rounds", MAX_GATE_ROUNDS))
@@ -871,24 +914,19 @@ class ContainerHarness:
         self.shell_path = "bash"
         self.host_shell: Path | None = (self.host_shell_path if self.host_shell_path.is_file()
                                         else None)
-        #: Inventory for a context restart: files read, commands and their exit codes.
-        self.files_read: dict[str, None] = {}
-        self.commands_run: list[tuple[str, str]] = []
         #: The tool calls since the last model call, in order: ``(tool name, args,
         #: changes so far)``, ``refused`` for a call the hook refused, so the turn's
         #: results pair with the right calls (:meth:`record_exit_codes`).
         self.turn_commands: list[tuple[str, dict[str, Any], int]] = []
-        #: Wall-clock start (the first model call), for the gate's elapsed time.
-        self.started: float | None = None
         self.destructive = destructive_pattern(self.workdir)
         #: ``(path, content before the edit)`` of the edits made since the last model call.
         self.pending_edits: list[tuple[str, str]] = []
         #: Test files already pointed out to the model.
         self.shown_tests: set[str] = set()
-        #: Turn of the last edit (a test-context note is only shown for edits that landed).
-        self.last_edit_turn = 0
+        #: Whether a shell tool ran since the last model call.
+        self.shell_ran = False
         #: Process listing taken before the first shell call of the current turn
-        #: (``None`` when no shell tool ran since the last model call).
+        #: (``None`` when no shell tool ran since the last model call, or the listing failed).
         self.processes_before: dict[tuple[int, str], tuple[int, str]] | None = None
         #: The shell commands of the current turn, in order (the log a survivor
         #: writes is read off their redirections).
@@ -905,7 +943,7 @@ class ContainerHarness:
         #: Shell notes that found no tool result to attach to; retried on the next model call.
         self.pending_notes: list[str] = []
         #: ``path -> (size, mtime)`` of the workdir's files when the run started
-        #: (``None`` until the first model call; empty when tracking is off).
+        #: (``None`` until the first model call, and after it when the listing failed).
         self.file_baseline: dict[str, tuple[str, str]] | None = None
         #: Pre-existing files the agent edited with Edit/Write or that were already reported.
         self.owned_files: set[str] = set()
@@ -934,16 +972,24 @@ class ContainerHarness:
         The daemon imports a self-contained SEA more than once per run; every
         import must see the same turn counter, so instances are cached per
         config path.  A config file rewritten since the cached instance was
-        built (a rerun of the same trial directory) replaces the stale instance.
+        built (a rerun of the same trial directory) replaces the stale
+        instance: one with another modification time or another text, so a
+        rewrite within the file system's time stamp granularity, or one that
+        landed between the instance's read and its time stamp, counts too.
+        The instance lives as long as a caller holds it, and while it is one
+        of the :data:`MAX_IDLE_HARNESSES` asked for last.
 
         Args:
             config_path: Absolute path of the trial's JSON config.
         """
         with _REGISTRY_LOCK:
             harness = _HARNESSES.get(config_path)
-            if harness is None or harness.config_mtime_ns != Path(config_path).stat().st_mtime_ns:
+            if harness is None or harness.config_state != config_state(config_path):
                 harness = cls(config_path)
                 _HARNESSES[config_path] = harness
+            with contextlib.suppress(ValueError):
+                _RECENT_HARNESSES.remove(harness)
+            _RECENT_HARNESSES.append(harness)
             return harness
 
     # ---- what the generated trial SEA's methods return ---------------------
@@ -1063,20 +1109,18 @@ class ContainerHarness:
         with self._lock:
             self.turns += 1
             turn = self.turns
-            if self.started is None:
-                self.started = time.time()
-        if self.file_baseline is None:  # first model call: the workdir as the task provided it
+        if turn == 1:  # first model call: the workdir as the task provided it
             try:
                 self.shell_path = (self.shell("command -v bash") or "").strip() or "bash"
                 digest = self.host_digest(self.shell_path, save=self.host_shell_path)
                 self.host_shell = self.host_shell_path if digest else None
                 self._log({"event": "shell_baseline", "turn": turn, "path": self.shell_path,
                            "sha256": digest})
-                self.file_baseline = self.file_snapshot() or {}
+                # a listing that failed stays unknown: nothing is "created since" it
+                self.file_baseline = self.file_snapshot()
             except Exception as error:
                 self._log({"event": "hook_error", "turn": turn, "hook": "llm_call",
                            "error": repr(error)})
-                self.file_baseline = {}
             self.start_blind_author()
         if new_messages:
             try:
@@ -1118,6 +1162,7 @@ class ContainerHarness:
             from kiss.core.kiss_error import BudgetExceededError
 
             self._log({"event": "container_gone", "turn": turn})
+            self.stop_blind_author()
             raise BudgetExceededError(f"Container {self.container} no longer exists; run ended.")
         return new_messages
 
@@ -1162,15 +1207,10 @@ class ContainerHarness:
                    "args": _jsonable(args), "blocked": verdict is not None})
         if verdict is None and name in ("Edit", "Write", "Bash", "run_commands_parallel"):
             self.track_change(name, args)
-        if verdict is None and name == "Read" and isinstance(args.get("file_path"), str):
-            with self._lock:
-                self.files_read[posixpath.normpath(posixpath.join(self.workdir,
-                                                                  args["file_path"]))] = None
         with self._lock:  # a refused call still gets a result (the refusal), so it is listed
             self.turn_commands.append((name if verdict is None else "refused", args,
                                        self.changes))
         if name in ("Edit", "Write") and verdict is None and isinstance(args.get("file_path"), str):
-            self.last_edit_turn = self.turns
             path = posixpath.normpath(posixpath.join(self.workdir, args["file_path"]))
             resolved = (self.container_exec(["readlink", "-f", path]) or "").strip()
             with self._lock:
@@ -1194,19 +1234,27 @@ class ContainerHarness:
     def before_shell(self, args: dict[str, Any]) -> None:
         """Remember the process table before the turn's first shell call; note kill attempts.
 
+        Before a run of the agent's verifier, the script and the files it is
+        about to check are read too (:attr:`verifier_inputs`): its pass is
+        the pass of those (:meth:`record_exit_codes`).
+
         Args:
             args: Arguments of the ``Bash`` or ``run_commands_parallel`` call.
         """
         commands = shell_commands(args)  # decoded: a kill may start any line of a command
+        if any(verifier_decides(c, self.workdir, VERIFIER_PATH) for c in commands):
+            inputs = (self.read_container_file(VERIFIER_PATH), self.file_snapshot())
+            with self._lock:
+                self.verifier_inputs = inputs
         with self._lock:
-            take = self.processes_before is None
+            take, self.shell_ran = not self.shell_ran, True
             self.kill_attempted = self.kill_attempted or any(
                 KILL_COMMANDS.search(c) for c in commands)
             self.turn_shell_commands.extend(commands)
         if take:
             snapshot = self.process_snapshot()
-            with self._lock:
-                if self.processes_before is None:
+            if snapshot is not None:
+                with self._lock:
                     self.processes_before = snapshot
                     # Adopt children born since the last snapshot now, while their
                     # tracked parent is still there to link them.
@@ -1221,29 +1269,37 @@ class ContainerHarness:
         process survives.  The input-files note names pre-existing files under
         the workdir that the calls modified or deleted (files the agent edited
         with Edit/Write are its own and are skipped).
+
+        A process listing that failed (before or after the calls) is not an
+        empty process table: the turn then gets no survivors note, adopts
+        nothing and keeps the processes it tracks.
         """
         with self._lock:
+            ran, self.shell_ran = self.shell_ran, False
             before, self.processes_before = self.processes_before, None
             kill_attempted, self.kill_attempted = self.kill_attempted, False
             commands, self.turn_shell_commands = self.turn_shell_commands, []
-        if before is None:
+        if not ran:
             return []
         notes: list[str] = []
         after = self.process_snapshot()
-        with self._lock:
-            # Children of a process already reported (a build's compiler
-            # steps, a server's workers) are tracked without a new note.
-            # The processes of a background job (a started job's shell, an
-            # adopted job's watcher, their children) are the registry's.
-            offspring = descendants(after, self.tracked_pids)
-            jobs_own = {key for key, (_, cmd) in after.items() if JOBS_DIR in cmd}
-            jobs_own |= descendants(after, jobs_own)
-            new = {key: info for key, info in after.items()
-                   if key not in before and key not in offspring and key not in self.tracked_pids
-                   and key not in jobs_own}
-            self.tracked_pids |= set(new) | offspring
-            self.tracked_pids &= set(after)
-            alive = {key: after[key] for key in sorted(self.tracked_pids)}
+        new: dict[tuple[int, str], tuple[int, str]] = {}
+        alive: dict[tuple[int, str], tuple[int, str]] = {}
+        if before is not None and after is not None:
+            with self._lock:
+                # Children of a process already reported (a build's compiler
+                # steps, a server's workers) are tracked without a new note.
+                # The processes of a background job (a started job's shell, an
+                # adopted job's watcher, their children) are the registry's.
+                offspring = descendants(after, self.tracked_pids)
+                jobs_own = {key for key, (_, cmd) in after.items() if JOBS_DIR in cmd}
+                jobs_own |= descendants(after, jobs_own)
+                new = {key: info for key, info in after.items()  # init is nobody's survivor
+                       if key not in before and key not in offspring and key[0] != 1
+                       and key not in self.tracked_pids and key not in jobs_own}
+                self.tracked_pids |= set(new) | offspring
+                self.tracked_pids &= set(after)
+                alive = {key: after[key] for key in sorted(self.tracked_pids)}
         if new:
             notes.append(self.survivors_note(new, commands))
         elif kill_attempted and alive:
@@ -1266,7 +1322,8 @@ class ContainerHarness:
         as a background job, with the log its command redirected its output
         to (:func:`command_logs`), and listed as ``left running as job <id>
         (<command>, log <path>)``; a survivor the registry could not adopt
-        (it exited meanwhile) is listed as before.  Adopted jobs are recorded
+        (it exited meanwhile, or its pid is another process's by now) is
+        listed as before.  Adopted jobs are recorded
         in :attr:`background_jobs` so a later ``bash_job`` wait on them
         reports an exit code the gate can read.
 
@@ -1284,7 +1341,8 @@ class ContainerHarness:
         for key, (ppid, cmdline) in sorted(new.items()):
             line = ""
             if self.jobs is not None:
-                job_id, line = self.jobs.adopt(key[0], cmdline, survivor_log(cmdline, logs))
+                job_id, line = self.jobs.adopt(
+                    key[0], cmdline, survivor_log(cmdline, logs), key[1])
                 if job_id is None:
                     self._log({"event": "adopt_failed", "turn": self.turns, "pid": key[0],
                                "error": line})
@@ -1298,18 +1356,27 @@ class ContainerHarness:
             items[MAX_LISTED_SURVIVORS:] = [f"and {len(items) - MAX_LISTED_SURVIVORS} more"]
         return SURVIVORS_NOTE.format(procs="; ".join(items)) + (ADOPTED_HINT if adopted else "")
 
-    def process_snapshot(self) -> dict[tuple[int, str], tuple[int, str]]:
+    def process_snapshot(self) -> dict[tuple[int, str], tuple[int, str]] | None:
         """``(pid, start time) -> (ppid, cmdline)`` of every process in the container.
 
-        The snapshot's own shell is left out.
+        The snapshot's own shell is left out.  ``None`` when the listing could
+        not be run or does not hold its own shell (it ends in ``true``: where
+        ``sed``, ``cut``, ``tr`` or ``head`` is missing it lists nothing and
+        succeeds), which says nothing about the processes.
         """
-        out = self.container_exec(["sh", "-c", PROCESS_LIST_COMMAND]) or ""
+        out = self.container_exec(["sh", "-c", PROCESS_LIST_COMMAND])
+        if out is None:
+            return None
         procs: dict[tuple[int, str], tuple[int, str]] = {}
-        for line in out.splitlines():
+        for line in out.split("\n"):
             parts = line.split(" ", 3)
             if len(parts) == 4 and parts[0].isdigit() and parts[1].isdigit() and parts[2].isdigit():
                 procs[(int(parts[0]), parts[2])] = (int(parts[1]), parts[3].strip())
+            elif line:  # a live process without its record would be "new" once it has one
+                return None
         helper = {pid for (pid, _), (_, cmd) in procs.items() if "KISS_PS=1" in cmd}
+        if not helper:
+            return None
         grew = True
         while grew:
             children = {pid for (pid, _), (ppid, _) in procs.items()
@@ -1322,20 +1389,26 @@ class ContainerHarness:
         """``path -> (size, mtime)`` of the regular files under the workdir.
 
         ``None`` (tracking unavailable) for the root workdir, an unreadable
-        container or more than :data:`MAX_TRACKED_FILES` files; an empty dict
-        when the workdir simply holds no files.
+        container, a listing ``find`` did not complete (:data:`FILE_LIST_END`),
+        a path with a newline in it (:data:`FILE_NAME_SPLIT`), a path that
+        is not UTF-8 (read with U+FFFD in it, as another such path may be) or
+        more than :data:`MAX_TRACKED_FILES` files; an empty dict when the
+        workdir simply holds no files.  A record ends at its newline alone:
+        the other characters ``str.splitlines`` breaks at are a name's own.
         """
         if self.workdir.rstrip("/") == "":
             return None
         out = self.container_exec(
-            ["sh", "-c", FILE_LIST_COMMAND.format(workdir=shlex.quote(self.workdir))])
-        if out is None:
+            ["sh", "-c", FILE_LIST_COMMAND.format(workdir=shlex.quote(self.workdir))]) or ""
+        lines = out.split("\n")
+        if lines[-2:] != [FILE_LIST_END, ""] or "\ufffd" in out:
             return None
         files: dict[str, tuple[str, str]] = {}
-        for line in out.splitlines():
+        for line in lines[:-2]:
             parts = line.split(" ", 2)
-            if len(parts) == 3:
-                files[parts[2]] = (parts[0], parts[1])
+            if len(parts) != 3:
+                return None
+            files[parts[2]] = (parts[0], parts[1])
         return files if len(files) <= MAX_TRACKED_FILES else None
 
     def changed_input_files(self) -> list[str]:
@@ -1361,6 +1434,7 @@ class ContainerHarness:
 
     def container_run(
         self, argv: list[str], timeout: float = 60, with_stderr: bool = False,
+        stop: threading.Event | None = None,
     ) -> tuple[int | None, bytes] | None:
         """Run *argv* in the trial environment: ``(exit code, output)``, ``None`` if it cannot run.
 
@@ -1371,6 +1445,9 @@ class ContainerHarness:
         :func:`kiss.agents.sorcar.docker_manager.kill_tagged_tree_script`;
         the exec bridge does the same on its side), so a verifier that hangs
         does not keep running, and modifying the work, after the verdict.
+        A set *stop* ends the command the same way (a Docker exec is not
+        even started on one set before the call; the bridge reports ``-1``),
+        and so does an interrupt injected into the calling thread.
 
         A Docker trial returns stdout, plus stderr when *with_stderr* is set
         (verifier runs, whose tracebacks are on stderr); a bridged trial
@@ -1379,28 +1456,45 @@ class ContainerHarness:
         if self.bridged:
             command = " ".join(shlex.quote(a) for a in argv)
             try:
-                code, output = bridge_exec(self.container[len(BRIDGE_PREFIX):], command, timeout)
+                code, text = bridge_exec(
+                    self.container[len(BRIDGE_PREFIX):], command, timeout, stop)
             except Exception:
                 return None
-            return code, output.encode("utf-8", errors="replace")
+            return code, text.encode("utf-8", errors="replace")
+        if stop is not None and stop.is_set():
+            return None, b""
         token = uuid.uuid4().hex
+        end = time.monotonic() + timeout
         try:
-            completed = subprocess.run(
+            run = subprocess.Popen(
                 ["docker", "exec", "-e", f"{_EXEC_TOKEN_VAR}={token}", self.container, *argv],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT if with_stderr else subprocess.DEVNULL,
-                timeout=timeout,
             )
-        except subprocess.TimeoutExpired as expired:
-            kill = ["docker", "exec", self.container, "sh", "-c", kill_tagged_tree_script(token)]
-            try:
-                subprocess.run(kill, capture_output=True, timeout=60)
-            except (subprocess.TimeoutExpired, OSError):
-                pass
-            return None, bytes(expired.stdout or b"")
         except (OSError, ValueError):
             return None
-        return completed.returncode, completed.stdout
+        finished = False
+        with run:
+            try:
+                while True:  # with a stop event the wait is sliced, so the Stop is seen
+                    wait = max(end - time.monotonic(), 0.0)
+                    try:
+                        output, _ = run.communicate(
+                            timeout=wait if stop is None else min(wait, STOP_POLL_SECONDS))
+                        finished = True
+                        return run.returncode, output
+                    except subprocess.TimeoutExpired as expired:
+                        if time.monotonic() >= end or (stop is not None and stop.is_set()):
+                            return None, bytes(expired.stdout or b"")
+            finally:
+                if not finished:  # the deadline, the Stop or an interrupt: its tree goes too
+                    run.kill()
+                    kill = ["docker", "exec", self.container, "sh", "-c",
+                            kill_tagged_tree_script(token)]
+                    try:
+                        subprocess.run(kill, capture_output=True, timeout=60)
+                    except (subprocess.TimeoutExpired, OSError):
+                        pass
 
     def container_exec(self, argv: list[str], timeout: float = 60) -> str | None:
         """stdout of *argv* run in the trial container; ``None`` on failure or timeout."""
@@ -1430,21 +1524,23 @@ class ContainerHarness:
 
         Returns:
             The hex digest; ``None`` on a bridged trial, for a missing path
-            or when the copy fails.
+            or when the copy fails (a directory for *save* that cannot be
+            made included).
         """
         if self.bridged:
             return None
         try:
+            if save is not None:
+                save.parent.mkdir(parents=True, exist_ok=True)
             copy = subprocess.Popen(["docker", "cp", "-L", f"{self.container}:{path}", "-"],
                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         except OSError:
             return None
+        assert copy.stdout is not None  # a pipe
         digest, found = hashlib.sha256(), False
         deadline = threading.Timer(timeout, copy.kill)  # a stalled copy must not hold the gate
-        deadline.start()
-        if save is not None:
-            save.parent.mkdir(parents=True, exist_ok=True)
         try:
+            deadline.start()
             with tarfile.open(fileobj=copy.stdout, mode="r|") as stream, \
                     open(save or os.devnull, "wb") as target:
                 for member in stream:
@@ -1458,11 +1554,12 @@ class ContainerHarness:
             copy.wait()  # bounded by the timer
         except (tarfile.TarError, OSError):
             found = False
-        finally:
+        finally:  # whatever failed, the timer's start included: no timer, copy or pipe stays
             deadline.cancel()
             if copy.poll() is None:
                 copy.kill()
                 copy.wait()
+            copy.stdout.close()
         complete = found and copy.returncode == 0
         if save is not None:
             if complete:
@@ -1548,6 +1645,7 @@ class ContainerHarness:
         if not args:
             if self.implicit_finish_vetoed:
                 self._log({"event": "implicit_finish", "turn": self.turns})
+                self.stop_blind_author()
                 return None
             self.implicit_finish_vetoed = True
             return IMPLICIT_FINISH_VERDICT
@@ -1604,13 +1702,16 @@ class ContainerHarness:
         it: a finish that changed nothing is judged on the review's findings
         by :meth:`unanswered_verdict` instead, without a model call,
         whatever refused the previous round (a clean review is not paid for
-        twice because the evidence or the summary was wrong).
+        twice because the evidence or the summary was wrong).  Files that
+        cannot be listed now are not files known unchanged: they get the
+        review.
         """
         if not (self.reviewer and self.review_possible()
                 and self.read_container_file(VERIFIER_PATH) is not None):
             return False
         if self.review_snapshot is not None:
-            return bool(self.changed_since(self.review_snapshot))
+            current = self.file_snapshot()
+            return current is None or bool(changed_paths(self.review_snapshot, current))
         return True
 
     def run_stages(self, args: dict[str, Any], review: bool) -> dict[str, str | None]:
@@ -1623,47 +1724,102 @@ class ContainerHarness:
         every failed stage so the next round fixes all of them.  Each stage
         is recorded as a ``gate_stage`` event (:meth:`gate_stage`) with its
         duration and outcome; a stage that raises is a failed stage, not a
-        failed trial.
+        failed trial.  Whether the refusal cap (:data:`MAX_VERIFIER_REFUSALS`)
+        ends the two checks is decided here, once for the round: each check
+        reading the count for itself, the second saw or missed the refusal
+        the first had just counted, and the same finish got one verdict or two.
 
         Args:
             args: Arguments of the ``finish`` call.
             review: Whether the review stage runs.
         """
-        stages: dict[str, Callable[[], str | None]] = {"verifier": self.verifier_verdict}
+        capped = self.verifier_refusals >= MAX_VERIFIER_REFUSALS
+        stages: dict[str, Callable[[], str | None]] = {
+            "verifier": partial(self.verifier_verdict, capped)}
         if self.blind_verifier:
-            stages["blind"] = self.blind_verdict
+            stages["blind"] = partial(self.blind_verdict, capped)
         if review:
             stages["review"] = partial(self.review_verdict, args)
-        from kiss.core import stop_signal
-
         verdicts: dict[str, str | None] = {"blind": None}
-        seconds: dict[str, float] = {}
-        stop = stop_signal.get_thread_stop_event()  # the run's Stop reaches every stage
         # a review that could not run is no verdict (a check that did not happen
         # is never a refusal); a check that could not run is one
-        threads = [threading.Thread(target=self.run_stage, name=f"gate-{name}", daemon=True,
-                                    args=(name, stage, verdicts, seconds,
-                                          self.failed_review if name == "review" else
-                                          failed_stage, stop))
-                   for name, stage in stages.items()]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            while thread.is_alive():  # short slices: an injected Stop lands between them
-                thread.join(STOP_POLL_SECONDS)
-        # past the refusal cap the two checks do not run (:attr:`checks_passed` is false)
-        skipped = self.verifier_refusals >= MAX_VERIFIER_REFUSALS and not self.checks_passed
+        seconds = self.run_at_once("gate", verdicts, {
+            name: (stage, self.failed_review if name == "review" else failed_stage)
+            for name, stage in stages.items()})
         for name in stages:
             fields = self.stage_fields.pop(name, {})
+            # past the refusal cap a check does not run, except the verifier's
+            # reuse of the agent's own passing run
+            skipped = capped and name != "review" and "reused" not in fields
             outcome = ("fail" if verdicts[name] is not None else
                        "error" if "error" in fields else
-                       "skipped" if skipped and name != "review" else "pass")
+                       "skipped" if skipped else "pass")
             self.gate_stage(name, seconds[name], outcome, **fields)
         return verdicts
 
+    def run_at_once(
+        self, prefix: str, results: dict[str, Any],
+        stages: dict[str, tuple[Callable[[], Any], Callable[[Exception], Any]]],
+    ) -> dict[str, float]:
+        """Run *stages* on threads of their own, wait for them and return each one's seconds.
+
+        The run's Stop (the calling thread's stop event) is every stage's,
+        a success claim's as a give-up's, and the wait is sliced so a Stop
+        injected into the calling thread lands.  A run stopped before a
+        stage starts shows that stage the Stop from its first statement.
+        Once the stages have ended,
+        a stopped run raises ``KeyboardInterrupt``, as a model call does,
+        instead of reading what they left as verdicts.  A wait that is
+        unwound (the injected Stop) stops the stages too and gives them
+        :data:`STAGE_DRAIN_SECONDS` to end, so that none is still at work
+        in the container when the run goes on to its end.  A stage whose
+        thread cannot be started (the process is out of threads) is a
+        stage that raised: the others still run and are waited for.
+
+        Args:
+            prefix: Names the threads (``<prefix>-<stage>``).
+            results: Where each stage's result goes, by name.
+            stages: By name, the stage and what makes the result of a stage
+                that raised, from its error.
+        """
+        from kiss.core import stop_signal
+
+        seconds: dict[str, float] = {}
+        run_stop = stop_signal.get_thread_stop_event()
+        stop = threading.Event()  # the stages' stop: the run's Stop, or this wait unwound
+        threads: list[threading.Thread] = []
+        try:
+            for name, (stage, failure) in stages.items():
+                if run_stop is not None and run_stop.is_set():
+                    stop.set()
+                threads.append(threading.Thread(
+                    target=self.run_stage, name=f"{prefix}-{name}", daemon=True,
+                    args=(name, stage, results, seconds, failure, stop)))
+                try:  # a Stop injected meanwhile is raised once the thread is started
+                    tool_interrupt.call_without_injection(threads[-1].start)
+                except RuntimeError as error:
+                    self._log({"event": "hook_error", "turn": self.turns,
+                               "hook": f"{prefix}:{name}", "error": repr(error)})
+                    results[name], seconds[name] = failure(error), 0.0
+            for thread in threads:
+                while thread.is_alive():  # short slices: an injected Stop lands between them
+                    if run_stop is not None and run_stop.is_set():
+                        stop.set()
+                    thread.join(STOP_POLL_SECONDS)
+        except BaseException:
+            stop.set()
+            end = time.monotonic() + STAGE_DRAIN_SECONDS
+            for thread in threads:
+                if thread.ident is not None:  # started
+                    thread.join(max(end - time.monotonic(), 0))
+            raise
+        if run_stop is not None and run_stop.is_set():
+            raise KeyboardInterrupt("the run was stopped during the finish checks")
+        return seconds
+
     def run_stage(self, name: str, stage: Callable[[], Any], results: dict[str, Any],
                   seconds: dict[str, float], failure: Callable[[Exception], Any],
-                  stop: threading.Event | None = None) -> None:
+                  stop: threading.Event | None) -> None:
         """Run one gate stage (a thread's body): its result into *results*, its time into *seconds*.
 
         Args:
@@ -1672,8 +1828,9 @@ class ContainerHarness:
             results: Where the stage's result goes, by name.
             seconds: Where the stage's duration goes, by name.
             failure: Makes the result of a stage that raised, from the error.
-            stop: The calling thread's stop event, bound as this thread's so
-                the run's Stop ends a model call or a script the stage makes.
+            stop: The gate's stop event (:meth:`run_at_once`), bound as this
+                thread's so the run's Stop ends a model call or a script the
+                stage makes.
         """
         from kiss.core import stop_signal
 
@@ -1804,15 +1961,8 @@ class ContainerHarness:
             check that could not run.
         """
         runs: dict[str, tuple[str, int | None, str]] = {}
-        seconds: dict[str, float] = {}
-        threads = [threading.Thread(target=self.run_stage, name=f"giveup-{name}", daemon=True,
-                                    args=(name, check, runs, seconds, failed_check))
-                   for name, check in (("verifier", self.verifier_run),
-                                       ("blind", self.blind_run))]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
+        seconds = self.run_at_once("giveup", runs, {
+            "verifier": (self.verifier_run, failed_check), "blind": (self.blind_run, failed_check)})
         states = {name: check_state(*runs[name]) for name in ("verifier", "blind")}
         for name, state in states.items():
             outcome = state if state in ("pass", "missing") else "fail"
@@ -1824,18 +1974,21 @@ class ContainerHarness:
         """Whether another review may run (neither the review nor the failed-review cap is hit)."""
         return self.reviews < self.max_reviews and self.failed_reviews < MAX_FAILED_REVIEWS
 
-    def verifier_verdict(self) -> str | None:
+    def verifier_verdict(self, capped: bool) -> str | None:
         """Run the agent's own verifier; the verdict when it is missing, failing or too slow.
 
-        At most :data:`MAX_VERIFIER_REFUSALS` refusals per trial, so a verifier
+        No run once the trial's refusals reached :data:`MAX_VERIFIER_REFUSALS`
+        before this round (*capped*, :meth:`run_stages`), so a verifier
         the agent cannot make pass does not trap the run; a finish let through
         that way is not a verified one (:attr:`checks_passed`).  The script
         is read once and that text is run (:meth:`run_script`), so what the
         reviewer sees is what ran (:attr:`last_verifier_run`).  The agent's
         own run of the script is reused when it passed and nothing changed
         since (:attr:`verifier_passed_at`, set by :meth:`record_exit_codes`,
-        and the files under the workdir as they were then,
-        :attr:`verifier_passed_snapshot`): the exit code it showed is what
+        and the files under the workdir and the script as they were then,
+        :attr:`verifier_passed_snapshot` and :attr:`verifier_passed_script`,
+        both read before that run and unchanged at its result,
+        :attr:`verifier_inputs`): the exit code it showed is what
         a run now would show, and a third of the gated finishes came right
         after such a run.  Such a run also stands past the refusal cap: it
         asks for no run of the script.  The gate's own last run stands
@@ -1844,16 +1997,15 @@ class ContainerHarness:
         (:data:`REUSED_NOTE`).
         """
         if (self.verifier_passed_at == self.changes and self.verifier_passed_snapshot is not None
-                and self.file_snapshot() == self.verifier_passed_snapshot):
-            script = self.read_container_file(VERIFIER_PATH)
-            if script:
-                self.last_verifier_run = (script, 0,
-                                          "(passed when you ran it; nothing changed since)")
-                self._log({"event": "verifier", "turn": self.turns, "exit_code": 0,
-                           "reused": True})
-                self.stage_fields["verifier"] = {"reused": True}
-                return None
-        if self.verifier_refusals >= MAX_VERIFIER_REFUSALS:
+                and self.file_snapshot() == self.verifier_passed_snapshot
+                and self.read_container_file(VERIFIER_PATH) == self.verifier_passed_script):
+            self.last_verifier_run = (self.verifier_passed_script, 0,
+                                      "(passed when you ran it; nothing changed since)")
+            self._log({"event": "verifier", "turn": self.turns, "exit_code": 0,
+                       "reused": True})
+            self.stage_fields["verifier"] = {"reused": True}
+            return None
+        if capped:
             self.checks_passed = False
             return None
         script, code, text = self.verifier_run()
@@ -1949,12 +2101,17 @@ class ContainerHarness:
                                  "\n".join(output.splitlines()[:VERDICT_LINES]))
 
     def count_refusal(self) -> None:
-        """Count a verifier or blind-check refusal (the stages run on threads of their own)."""
+        """Count a verifier or blind-check refusal (the stages run on threads of their own).
+
+        The count stops at :data:`MAX_VERIFIER_REFUSALS`: the round that
+        reaches the cap runs both checks, and both may refuse.
+        """
         with self._lock:
-            self.verifier_refusals += 1
+            self.verifier_refusals = min(self.verifier_refusals + 1, MAX_VERIFIER_REFUSALS)
 
     def review_call(self, label: str, model: str, prompt: str, event: str = "review",
-                    lowered: bool = False) -> tuple[str, str, float, int, dict[str, Any]]:
+                    lowered: bool = False, spent: tuple[float, int] = (0.0, 0),
+                    ) -> tuple[str, str, float, int, dict[str, Any]]:
         """One non-agentic call of *model* at the provider's default effort, with a deadline.
 
         The call runs on the calling thread under a stop event of its own
@@ -1977,6 +2134,9 @@ class ContainerHarness:
             event: The side-agent event the caller logs the call under
                 (:data:`SIDE_AGENT_EVENTS`), for the spend of a stopped call.
             lowered: Whether this is the retry of a failed attempt, at low effort.
+            spent: ``(USD, tokens)`` of the failed attempt this call retries:
+                the caller holds them until the retry returns, so the
+                record of a stopped retry carries them too.
 
         Returns:
             ``(answer, error, cost, tokens, last_call)``: the answer (``""``
@@ -2004,8 +2164,8 @@ class ContainerHarness:
             if not deadline.is_set() or (previous is not None and previous.is_set()):
                 # a Stop of the run (or a real interrupt), not the deadline
                 self._log({"event": event, "turn": self.turns, "model": model, "error": "stopped",
-                           "failed": True, "cost_usd": agent.budget_used,
-                           "tokens": agent.total_tokens_used})
+                           "failed": True, "cost_usd": spent[0] + agent.budget_used,
+                           "tokens": spent[1] + agent.total_tokens_used})
                 raise
             error = f"no answer within {REVIEW_DEADLINE} s"
         finally:
@@ -2040,14 +2200,24 @@ class ContainerHarness:
         counts under :data:`MAX_FAILED_REVIEWS`, past which no review is
         asked for again.  Each ``NOT DONE`` finding is kept
         (:attr:`open_findings`) for the next finish to answer, and the
-        verdict with the claim it judged for :meth:`reused_review`.
+        verdict with the claim it judged for :meth:`reused_review`, on the
+        files as they were listed before anything was collected for the
+        prompt (:attr:`review_snapshot`, the listing the file report is built
+        from): a file changed while the reviewer
+        read (the checks run beside it, and so may the agent's jobs) is a
+        change since the review, not a part of what it judged.
 
         Args:
             args: Arguments of the ``finish`` call.
         """
-
-        _script, code, output = self.last_verifier_run
+        # The listing the file report is built from and the verdict is kept for.
+        # With no baseline to compare it with, the reviewer is shown no file and
+        # the verdict is kept for no tree.
+        seen = self.file_snapshot() if self.file_baseline is not None else None
+        ran, code, output = self.last_verifier_run
         script = self.read_container_file(VERIFIER_PATH) or ""
+        if script != ran:  # replaced or removed since that run: its result is not this script's
+            code, output = None, ""
         _blind, blind_code, blind_output = self.last_blind_run
         blind_script = self.blind_script_ready()
         previous, scope = "", ""
@@ -2064,7 +2234,8 @@ class ContainerHarness:
             blind_output=blind_output[-4000:] or "(not run yet)",
             evidence=self.evidence_report(args),
             previous=previous, scope=scope, workdir=self.workdir,
-            files=self.changed_files_report(self.review_snapshot if self.open_findings else None),
+            files=self.changed_files_report(
+                seen, self.review_snapshot if self.open_findings else None),
         )
         answer, error, cost, tokens, last_call = self.review_call("Finish reviewer",
                                                                   self.reviewer, prompt)
@@ -2072,7 +2243,7 @@ class ContainerHarness:
         if retryable_review_failure(answer, error):
             retried = error or "empty answer"
             answer, error, more_cost, more_tokens, last_call = self.review_call(
-                "Finish reviewer", self.reviewer, prompt, lowered=True)
+                "Finish reviewer", self.reviewer, prompt, lowered=True, spent=(cost, tokens))
             cost, tokens = cost + more_cost, tokens + more_tokens
         findings = review_findings(answer)
         failed = bool(error or not REVIEW_VERDICT_LINE.search(answer))
@@ -2093,7 +2264,7 @@ class ContainerHarness:
             self.stage_fields["review"]["error"] = (
                 error or ("empty answer" if not answer.strip() else "no verdict"))[:500]
             return None
-        self.review_snapshot = self.file_snapshot()
+        self.review_snapshot = seen
         self.open_findings = numbered_items(findings)
         self.review_claim = claim_text(args)
         self.review_result = REVIEW_VERDICT.format(findings=findings) if findings else None
@@ -2165,7 +2336,7 @@ class ContainerHarness:
             return None
         return UNANSWERED_VERDICT.format(findings="\n".join(unanswered))
 
-    def blind_verdict(self) -> str | None:
+    def blind_verdict(self, capped: bool) -> str | None:
         """Run the independent check; the verdict when it fails.
 
         The check is written once per trial by a second agent
@@ -2176,14 +2347,14 @@ class ContainerHarness:
         :data:`BLIND_VERIFIER_PATH` is the agent's to read and run, and is
         rewritten before each run so that an edit or deletion there changes
         nothing.  Refusals share :data:`MAX_VERIFIER_REFUSALS` with the
-        agent's own verifier, so a check that misreads the statement cannot
-        trap the run; the disagreement is the agent's to resolve with
-        evidence.  No check (no ``blind_verifier`` model, or an author that
-        produced nothing) means no verdict.
+        agent's own verifier (*capped*, :meth:`run_stages`), so a check that
+        misreads the statement cannot trap the run; the disagreement is the
+        agent's to resolve with evidence.  No check (no ``blind_verifier``
+        model, or an author that produced nothing) means no verdict.
         """
         if not self.blind_verifier:
             return None
-        if self.verifier_refusals >= MAX_VERIFIER_REFUSALS:
+        if capped:
             self.checks_passed = False
             return None
         script, code, text = self.blind_run()
@@ -2218,31 +2389,61 @@ class ContainerHarness:
         engineer works instead of inside the first gated finish, which
         waited for it (:meth:`blind_script_ready`).  The author's records
         reach the trial's event log through the printer bound to the
-        calling thread (:mod:`kiss.core.event_sink`).
-        """
-        if not self.blind_verifier or self.blind_written:
-            return
-        self.blind_written = True
-        self.blind_thread = threading.Thread(
-            target=self.author_blind_verifier, args=(thread_context(),),
-            name="blind-author", daemon=True)
-        self.blind_thread.start()
+        calling thread (:mod:`kiss.core.event_sink`), and the run's Stop
+        ends the author with the run (:mod:`kiss.core.stop_signal`), as
+        does an end the harness itself makes (:meth:`stop_blind_author`).
 
-    def author_blind_verifier(self, context: Any) -> None:
+        The launch is decided and published under the lock, the started
+        thread first: the review and the independent check of a finish
+        before any model call both ask (:meth:`blind_script_ready`), and
+        the one that found the launch decided but no thread yet took it
+        for an author that had delivered nothing.  A thread that could
+        not start publishes nothing, so the next caller tries again.
+        """
+        if not self.blind_verifier:
+            return
+        from kiss.core import stop_signal
+
+        with self._lock:
+            if self.blind_written:
+                return
+            thread = threading.Thread(
+                target=self.author_blind_verifier,
+                args=(thread_context(), stop_signal.get_thread_stop_event()),
+                name="blind-author", daemon=True)
+            thread.start()
+            self.blind_thread = thread
+            self.blind_written = True
+
+    def author_blind_verifier(self, context: Any, stop: threading.Event | None) -> None:
         """Write the check (the author thread's body) and record the stage, with its retry.
 
         Args:
             context: The calling thread's printer and task binding
                 (:func:`kiss.core.event_sink.thread_context`), so the stage's
                 record is filed under the trial's task like the gate's own.
+            stop: The calling thread's stop event, bound as this thread's so
+                the run's Stop ends the author's model call or command; so do
+                the author's deadline (:attr:`blind_author_deadline`) and the
+                harness (:attr:`blind_stop`).
         """
+        from kiss.core import stop_signal
+
         adopt_thread_context(context)
+        stop_signal.set_thread_stop_event(stop)
+        done = threading.Event()
         started = time.time()
         try:
+            stop_signal.set_thread_stop_event(
+                call_stop_event(self.blind_author_deadline, done, self.blind_stop))
             self.write_blind_verifier()
         except Exception as error:
             self._log({"event": "hook_error", "turn": self.turns, "hook": "blind_author",
                        "error": repr(error)})
+        except BaseException:  # stopped with the run or at the deadline: no check
+            pass
+        finally:
+            done.set()
         self.gate_stage("blind_author", time.time() - started,
                         "pass" if self.blind_script else "missing", retried=self.blind_retried,
                         **self.stage_fields.pop("blind_author", {}))
@@ -2251,12 +2452,37 @@ class ContainerHarness:
         """The independent check's script once its author has delivered it; ``""`` for none.
 
         Starts the author when it has not run yet (a finish before any model
-        call) and waits for its thread.
+        call) and waits for its thread, in slices: a caller whose own stop
+        event is set meanwhile (a stage of a gate that was stopped or given
+        up, :meth:`run_at_once`) gives the wait up with
+        ``KeyboardInterrupt``, as a stopped model call does, and so neither
+        writes the script nor asks for a review afterwards.
         """
+        from kiss.core import stop_signal
+
         self.start_blind_author()
-        if self.blind_thread is not None:
-            self.blind_thread.join()
+        thread = self.blind_thread
+        while thread is not None and thread.is_alive():
+            if stop_signal.stop_requested():
+                raise KeyboardInterrupt("stopped while waiting for the independent check")
+            thread.join(STOP_POLL_SECONDS)
         return self.blind_script
+
+    def stop_blind_author(self) -> None:
+        """Stop the independent check's author and wait for its last record.
+
+        Called where the harness itself ends the run: a second text-only
+        finish, a hand-off the restart budget denies
+        (:meth:`restart_denied`) and a container that is gone.  Nothing sets
+        the run's Stop there, and the author worked on in the container
+        until its deadline, its spend logged after the runner had added up
+        the trial's.  The wait is :data:`STAGE_DRAIN_SECONDS` at most; a
+        gate that is refused or given up stops no author: the run goes on
+        and its next finish needs the check.
+        """
+        self.blind_stop.set()
+        if self.blind_thread is not None:
+            self.blind_thread.join(STAGE_DRAIN_SECONDS)
 
     def write_blind_verifier(self) -> None:
         """Have the ``blind_verifier`` model write the independent check into the container.
@@ -2318,9 +2544,11 @@ class ContainerHarness:
 
             Args:
                 command: The shell command.
-                timeout_seconds: Seconds before the command is killed.
+                timeout_seconds: Seconds before the command is killed (at most the
+                    gate's verifier timeout).
             """
-            result = harness.run_script(command, "bash", timeout_seconds)
+            result = harness.run_script(
+                command, "bash", min(timeout_seconds, harness.verifier_timeout))
             if result is None:
                 return "Error: the command could not run"
             code, out = result
@@ -2352,12 +2580,16 @@ class ContainerHarness:
             # failed at the last step (the count is advanced before the step runs)
             error = repr(failure)
             exhausted = isinstance(failure, BudgetExceededError | StepLimitExceededError)
-        script = written[-1] if written else ""
-        self._log({"event": "blind_verifier_written", "turn": self.turns,
-                   "model": model, "retry": retry,
-                   "script": script[:8000], "error": error, "exhausted": exhausted,
-                   "steps": agent.step_count, "last_call": dict(agent.last_call_usage or {}),
-                   "cost_usd": agent.budget_used, "tokens": agent.total_tokens_used})
+        except BaseException:  # the run's Stop: what the author spent is still the trial's
+            error = "stopped"
+            raise
+        finally:
+            script = written[-1] if written else ""
+            self._log({"event": "blind_verifier_written", "turn": self.turns,
+                       "model": model, "retry": retry,
+                       "script": script[:8000], "error": error, "exhausted": exhausted,
+                       "steps": agent.step_count, "last_call": dict(agent.last_call_usage or {}),
+                       "cost_usd": agent.budget_used, "tokens": agent.total_tokens_used})
         return (script, not script and (not error or exhausted), agent.budget_used)
 
     def track_change(self, name: str, args: dict[str, Any]) -> None:
@@ -2553,7 +2785,7 @@ class ContainerHarness:
         return f"Restored {self.workdir} from checkpoint {name!r}."
 
     def save_checkpoint(self, name: str, verified: bool = False) -> str:
-        """Archive the workdir as ``{CHECKPOINT_DIR}/<name>.tar``; log a ``checkpoint`` event.
+        """Archive the workdir (:func:`checkpoint_archive`); log a ``checkpoint`` event.
 
         The archive stays in the container, so its SHA-256 (:meth:`digest_of`,
         read through the Docker daemon where possible) is recorded here and
@@ -2562,37 +2794,55 @@ class ContainerHarness:
         checkpoint also keeps host-side copies of the verifier scripts that
         passed (:meth:`saved_check_path`), so :func:`submit_best_checkpoint`
         re-runs the checks the checkpoint passed, not whatever scripts the
-        agent left in the container later.
+        agent left in the container later.  The event is what the runner
+        goes by, and names what belongs to it: the archive by its digest and
+        each copy by its SHA-256 (``checks``).  Only once it is written are
+        the copies written and the name's earlier archives removed, so a
+        save that ends before it leaves the earlier checkpoint whole, its
+        archive and its checks.  A copy that then could not be written
+        leaves an earlier checkpoint's in its place, which is not this
+        one's: the runner takes it for a check the tree fails.
 
         Args:
             name: The checkpoint's label.
             verified: Whether the finish checks had just passed (the runner
                 restores the newest such checkpoint when the run ends badly).
         """
-        archive = f"{CHECKPOINT_DIR}/{name}.tar"
-        wd, tar = shlex.quote(self.workdir), shlex.quote(archive)
+        staged = f"{CHECKPOINT_DIR}/{name}.tar.tmp"
+        wd = shlex.quote(self.workdir)
         command = (f"mkdir -p {shlex.quote(CHECKPOINT_DIR)} && mb=$(du -sm {wd} | cut -f1)"
                    f" && [ \"$mb\" -le {MAX_CHECKPOINT_MB} ] || {{ echo \"too large: ${{mb}} MB\"; "
-                   f"exit 3; }}; tar -C {wd} -cf {tar}.tmp . && "
-                   f"mv {tar}.tmp {tar}")
+                   f"exit 3; }}; tar -C {wd} -cf {shlex.quote(staged)} .")
         result = self.container_run(["sh", "-c", command], timeout=600, with_stderr=True)
         code = None if result is None else result[0]
         detail = "" if result is None else result[1].decode("utf-8", errors="replace")[-500:]
-        digest = (self.digest_of(archive) if code == 0 else None) or ""
+        digest = (self.digest_of(staged) if code == 0 else None) or ""
         if code == 0 and not digest:
             code, detail = 6, "no digest of the archive"
-        self._log({"event": "checkpoint", "turn": self.turns, "name": name, "verified": verified,
-                   "exit_code": code, "detail": detail, "sha256": digest})
+        archive = checkpoint_archive(name, digest)
+        if code == 0 and self.container_exec(["mv", staged, archive]) is None:
+            code, detail = 7, "the archive could not be given its name"
+        copies: dict[Path, str] = {}
+        if code == 0 and verified:
+            copies = {self.saved_check_path(name, path): script
+                      for path, script in ((VERIFIER_PATH, self.last_verifier_run[0]),
+                                           (BLIND_VERIFIER_PATH, self.blind_script))}
+        logged = self._log({
+            "event": "checkpoint", "turn": self.turns, "name": name, "verified": verified,
+            "exit_code": code, "detail": detail, "sha256": digest,
+            "checks": {copy.name: hashlib.sha256(script.encode()).hexdigest()
+                       for copy, script in copies.items()}})
         if code != 0:
             return f"Error: checkpoint {name!r} not saved: {detail.strip() or 'tar failed'}"
-        if verified:
-            for path, script in ((VERIFIER_PATH, self.last_verifier_run[0]),
-                                 (BLIND_VERIFIER_PATH, self.blind_script)):
+        if logged:  # the runner now goes by this event: the earlier one's checks and archives go
+            for copy, script in copies.items():
                 try:
-                    self.saved_check_path(name, path).write_text(script, encoding="utf-8")
+                    utils.atomic_write_text(copy, script)
                 except OSError as error:  # the host copy is for the runner; the trial goes on
                     self._log({"event": "hook_error", "turn": self.turns, "hook": "checkpoint",
                                "error": repr(error)})
+            self.container_exec(["find", CHECKPOINT_DIR, "-name", f"{name}.*.tar", "!", "-name",
+                                 posixpath.basename(archive), "-exec", "rm", "-f", "{}", "+"])
         with self._lock:
             self.checkpoint_digests[name] = digest
             if name not in self.checkpoints:
@@ -2630,6 +2880,11 @@ class ContainerHarness:
         start, runs the shell at :attr:`shell_path`; so does a run whose copy
         into the container fails, logged as a ``shell_copy_failed`` event.
 
+        The calling thread's stop event (:mod:`kiss.core.stop_signal`) ends
+        the script: a run that was stopped starts none, the tree of one in
+        flight is killed, and the Stop is raised as ``KeyboardInterrupt``, as
+        a model call raises it, instead of returning a result.
+
         Args:
             script: The script's text.
             name: The path the script is known by (``$0``).
@@ -2638,6 +2893,9 @@ class ContainerHarness:
         Returns:
             As :meth:`container_run` with stderr included.
         """
+        from kiss.core import stop_signal
+
+        stop = stop_signal.get_thread_stop_event()
         shell = self.shell_path
         copied = False
         if self.host_shell is not None:
@@ -2652,22 +2910,32 @@ class ContainerHarness:
                 shell = private
             else:
                 self._log({"event": "shell_copy_failed", "turn": self.turns, "path": private})
-        result = self.container_run([shell, "-c", script, name], timeout=timeout, with_stderr=True)
-        if copied:
-            self.container_run(["rm", "-f", shell])
+        try:
+            result = self.container_run([shell, "-c", script, name], timeout, True, stop)
+        finally:
+            if copied:
+                self.container_run(["rm", "-f", shell])
+        if stop is not None and stop.is_set():
+            raise KeyboardInterrupt("the run was stopped during a script")
         return result
 
-    def restore_checkpoint(self, name: str) -> str:
+    def restore_checkpoint(self, name: str, legacy: bool = False) -> str:
         """Replace the workdir's content with the checkpoint *name*; ``""`` or an error.
 
         The archive is extracted only when its SHA-256 (:meth:`digest_of`)
         is the one recorded at the save (:attr:`checkpoint_digests`); an
         archive that was replaced or deleted in the container restores
         nothing.
+
+        Args:
+            name: The checkpoint's label.
+            legacy: Whether the checkpoint was saved before archives were
+                named by their digest: its archive is ``<name>.tar``.
         """
         if self.workdir.rstrip("/") in ("", "/"):
             return "Error: the working directory is the root; nothing is restored."
-        archive = f"{CHECKPOINT_DIR}/{name}.tar"
+        archive = (f"{CHECKPOINT_DIR}/{name}.tar" if legacy else
+                   checkpoint_archive(name, self.checkpoint_digests.get(name, "")))
         wd = shlex.quote(self.workdir)
         current = self.digest_of(archive)
         code: int | None
@@ -2700,9 +2968,11 @@ class ContainerHarness:
         that no edit, shell command or restore follows in the turn (the
         results are read after the whole turn, so a later call could have
         changed what the run checked) sets :attr:`verifier_passed_at` to the
-        change count of its call and :attr:`verifier_passed_snapshot` to the
-        files as they are now: the gate reuses that run while neither
-        changes (:meth:`verifier_verdict`).  A run of the verifier that
+        change count of its call, :attr:`verifier_passed_snapshot` to the
+        files and :attr:`verifier_passed_script` to the script as they are
+        now, when they are what was read before the run
+        (:attr:`verifier_inputs`): the gate reuses that run while none of
+        the three changes (:meth:`verifier_verdict`).  A run of the verifier that
         ends as a background job (its ``bash_job`` report shows the exit)
         records its verdict too (:attr:`last_verdict`, for the hand-off and
         the restart budget), but is never reused by the gate: the tree may
@@ -2720,12 +2990,11 @@ class ContainerHarness:
             return
         last_change = max((at for at, (name, _args, _changes) in enumerate(calls)
                            if name not in READ_ONLY_TOOLS), default=-1)
+        passed_at: int | None = None
         for at, ((name, args, changes), text) in enumerate(zip(calls, results, strict=True)):
             with self._lock:
                 for command, code in result_exit_codes(
                         name, args, text, self.background_jobs, container=True):
-                    self.commands_run.append((command, code))
-                    del self.commands_run[:-INVENTORY_COMMANDS]
                     self.exit_codes[command.strip()] = code
                     decides = (name in ("Bash", "bash_job")
                                and not writes_files({"command": command})
@@ -2738,8 +3007,16 @@ class ContainerHarness:
                         self.last_verdict = (code, time.time(), self.turns, "agent",
                                              "\n".join(output.splitlines()[:VERDICT_LINES]))
                     if decides and name == "Bash" and code == "0" and at == last_change:
-                        self.verifier_passed_at = changes
-                        self.verifier_passed_snapshot = self.file_snapshot()
+                        passed_at = changes
+        if passed_at is not None:  # read outside the lock: two commands in the container
+            script, files = self.read_container_file(VERIFIER_PATH), self.file_snapshot()
+            with self._lock:
+                # the pass of the script and the files read before the run: one that
+                # changed while it ran, or before its result came, did not pass
+                if script and self.verifier_inputs == (script, files):
+                    self.verifier_passed_at = passed_at
+                    self.verifier_passed_script = script
+                    self.verifier_passed_snapshot = files
 
     def inventory(self) -> str:
         """The state block appended to a continuation session's first message, in a fixed form.
@@ -2827,8 +3104,9 @@ class ContainerHarness:
         hand-off comes with no new edit (:attr:`changes` as at the previous
         restart) and no change of the verifier's verdict since it
         (:attr:`last_verdict`): the run ends with the state as the caveat
-        (:meth:`restart_caveat`), and the trajectory records
-        ``restart_budget``.
+        (:meth:`restart_caveat`), the trajectory records
+        ``restart_budget``, and the independent check's author is stopped
+        (:meth:`stop_blind_author`).
         """
         with self._lock:
             verdict = self.last_verdict[0] if self.last_verdict else None
@@ -2842,23 +3120,12 @@ class ContainerHarness:
         if denied:
             self._log({"event": "restart_budget", "turn": self.turns, "restarts": restarts,
                        "changes": self.changes, "verdict": verdict})
+            self.stop_blind_author()
         return denied
 
     def restart_caveat(self, state: str) -> str:
         """The caveat of a run the restart budget ended: why, and the state block *state*."""
         return RESTART_BUDGET_CAVEAT.format(restarts=self.restarts, state=html.escape(state))
-
-    def changed_since(self, baseline: dict[str, tuple[str, str]]) -> list[str]:
-        """The files created, modified or deleted under the workdir since *baseline*.
-
-        Args:
-            baseline: An earlier :meth:`file_snapshot`.
-
-        Returns:
-            The changed paths, sorted; empty when the current snapshot is unavailable.
-        """
-        current = self.file_snapshot()
-        return [] if current is None else changed_paths(baseline, current)
 
     def write_container_file(self, path: str, content: str) -> bool:
         """Write *content* to *path* in the trial environment; whether it succeeded."""
@@ -2874,19 +3141,22 @@ class ContainerHarness:
             return False
         return completed.returncode == 0
 
-    def changed_files_report(self, since: dict[str, tuple[str, str]] | None = None) -> str:
+    def changed_files_report(self, current: dict[str, tuple[str, str]] | None,
+                             since: dict[str, tuple[str, str]] | None = None) -> str:
         """The files created, modified or deleted under the workdir since the run started.
 
         Each listed with its content (text files up to
         :data:`REVIEW_ONE_FILE_BYTES`, :data:`REVIEW_FILE_BYTES` in total);
-        ``(no file tracking)`` when the baseline is unavailable.
+        ``(no file tracking)`` when the baseline or the listing is unavailable.
 
         Args:
+            current: The :meth:`file_snapshot` to report (``None``: it failed).
+                The caller's, so that what a review is shown and what its
+                verdict is kept for are one listing.
             since: An earlier :meth:`file_snapshot` to diff against instead
                 of the run's baseline (a re-review's scope).
         """
         baseline = self.file_baseline if since is None else since
-        current = self.file_snapshot()
         if baseline is None or current is None:
             return "(no file tracking)"
         changed = changed_paths(baseline, current)
@@ -3024,20 +3294,23 @@ class ContainerHarness:
             return None
         return data.decode("utf-8", errors="replace")
 
-    def _log(self, record: dict[str, Any]) -> None:
+    def _log(self, record: dict[str, Any]) -> bool:
+        """Append *record* to the trajectory; whether the line was written."""
         record["ts"] = time.time()
         line = json.dumps(record, ensure_ascii=False, default=str)
         try:
             with self._lock:
                 self.trajectory_path.parent.mkdir(parents=True, exist_ok=True)
-                with self.trajectory_path.open("a", encoding="utf-8") as fh:
+                # a lone surrogate (a provider's broken escape) is written as its
+                # JSON escape, which reads back as the same string
+                with self.trajectory_path.open("a", encoding="utf-8",
+                                               errors="backslashreplace") as fh:
                     fh.write(line + "\n")
         except OSError:  # a lost log line must not end the trial
-            pass
+            return False
+        return True
 
 
-#: Entries of the restart inventory.
-INVENTORY_COMMANDS = 40
 #: Tool calls that change no file under the workdir (``refused`` is the
 #: record of a call the hook refused): a verifier run followed in its turn
 #: only by these is still what the gate would see (:meth:`ContainerHarness.record_exit_codes`).
@@ -3183,13 +3456,19 @@ def review_usage(trajectory_path: Path, since: int = 0) -> tuple[float, int]:
 
 
 def trajectory_events(trajectory_path: Path, since: int = 0) -> list[dict[str, Any]]:
-    """The JSON records of *trajectory_path* from byte offset *since* (unreadable lines skipped)."""
+    """The JSON records of *trajectory_path* from byte offset *since* (unreadable lines skipped).
+
+    A record ends at its LF: the other characters ``str.splitlines`` breaks at
+    (U+2028, U+2029, U+0085, ...) are text inside a record's strings.
+    """
     try:
-        lines = trajectory_path.read_bytes()[since:].decode("utf-8", errors="replace").splitlines()
+        with trajectory_path.open("rb") as fh:
+            fh.seek(since)
+            data = fh.read()
     except OSError:
         return []
     events = []
-    for line in lines:
+    for line in data.decode("utf-8", errors="replace").split("\n"):
         try:
             record = json.loads(line)
         except ValueError:
@@ -3209,13 +3488,23 @@ def ended_unchecked(trajectory_path: Path, since: int = 0) -> bool:
     return any(e.get("event") in ("implicit_finish", "unverified_finish") for e in events)
 
 
+def checkpoint_archive(name: str, digest: str) -> str:
+    """The container path of the archive with the SHA-256 *digest* of the checkpoint *name*."""
+    return f"{CHECKPOINT_DIR}/{name}.{digest}.tar"
+
+
 def submit_best_checkpoint(config_path: Path, since: int = 0) -> str:
     """Restore the trial's last verified checkpoint when the run ended without an accepted finish.
 
     Called by the trial runner after the run.  When the trajectory holds a
     ``verified`` checkpoint and the current work tree fails the checks that
     the checkpoint passed (the host copies of the agent's verifier and of
-    the independent check, whichever exist, run with :meth:`run_script`),
+    the independent check, run with :meth:`run_script`; an empty copy is a
+    check the trial did not have, a missing one or one with other bytes
+    than the checkpoint's event recorded a check that could not be saved
+    and so one the tree cannot be shown to pass; an event of before the
+    copies' digests, without ``checks``, has its copies run as they are and
+    its archive under the label alone),
     the workdir is restored to the checkpoint, provided the archive still
     has the digest the checkpoint event recorded; a work tree that still
     passes is left alone, and so is a trial without a verified checkpoint.
@@ -3244,36 +3533,61 @@ def submit_best_checkpoint(config_path: Path, since: int = 0) -> str:
     baseline = next((e for e in events if e.get("event") == "shell_baseline"), {})
     harness.shell_path = str(baseline.get("path") or harness.shell_path)
     failed_check = ""
+    legacy = "checks" not in verified[-1]
+    checks = verified[-1].get("checks") or {}
     for path in (VERIFIER_PATH, BLIND_VERIFIER_PATH):
         saved = harness.saved_check_path(VERIFIED_CHECKPOINT, path)
-        script = saved.read_text(encoding="utf-8") if saved.is_file() else ""
-        if not script.strip():
-            continue
-        result = harness.run_script(script, path, harness.verifier_timeout)
-        if result is None or result[0] != 0:
-            failed_check = str(saved)
-            break
+        data = saved.read_bytes() if saved.is_file() else b""
+        if legacy or hashlib.sha256(data).hexdigest() == checks.get(saved.name):
+            script = data.decode("utf-8", errors="replace")
+            if not script.strip():
+                continue
+            result = harness.run_script(script, path, harness.verifier_timeout)
+            if result is not None and result[0] == 0:
+                continue
+        failed_check = str(saved)
+        break
     if not failed_check:
         harness._log({"event": "submit", "restored": False, "failed_check": "",
                       "killed_jobs": killed})
         return "kept"
-    error = harness.restore_checkpoint(VERIFIED_CHECKPOINT)
+    error = harness.restore_checkpoint(VERIFIED_CHECKPOINT, legacy)
     harness._log({"event": "submit", "restored": not error, "failed_check": failed_check,
                   "error": error, "killed_jobs": killed})
     return "restored" if not error else "kept"
 
 
+def config_state(config_path: str) -> tuple[int, str]:
+    """The modification time (ns) and the text of the trial config at *config_path*.
+
+    Both are the one open file's: a config replaced between two looks at
+    the path (:func:`write_trial_sea`) would pair one file's time with the
+    other's text.  On Windows the open of a config that is being
+    replaced fails for an instant, which is waited out
+    (:func:`kiss.core.utils.read_waiting_for_writer`).
+    """
+    return utils.read_waiting_for_writer(Path(config_path), _stamp_and_text)
+
+
+def _stamp_and_text(path: Path) -> tuple[int, str]:
+    """The modification time (ns) and the text of the file opened at *path*."""
+    with open(path) as file:
+        return os.fstat(file.fileno()).st_mtime_ns, file.read()
+
+
 _DOCKER_CLIENT: Any = None
+_DOCKER_CLIENT_LOCK = threading.Lock()
 
 
 def _docker_client() -> Any:
-    """The process-wide Docker client (created on first use)."""
+    """The process-wide Docker client (created on first use, once for trials that ask at once)."""
     global _DOCKER_CLIENT
-    if _DOCKER_CLIENT is None:
-        import docker
+    with _DOCKER_CLIENT_LOCK:
+        if _DOCKER_CLIENT is None:
+            import docker
 
-        _DOCKER_CLIENT = docker.from_env()
-    return _DOCKER_CLIENT
+            _DOCKER_CLIENT = docker.from_env()
+        return _DOCKER_CLIENT
 
 
 def descendants(
@@ -3507,11 +3821,13 @@ SEA_TEMPLATE = '''"""Generated per-trial SEA; see kiss.agents.seas.coding.coding
 from kiss.agents.seas.base.base_sea import Verdict, WorkerSea
 from kiss.agents.seas.coding.coding_sea import ContainerHarness
 
-_harness = ContainerHarness.shared({config_path!r})
-
 
 class TrialSea(WorkerSea):
     """One coding-benchmark trial, run by the shared ContainerHarness."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._harness = ContainerHarness.shared({config_path!r})
 
     def description(self) -> str:
         return (
@@ -3522,28 +3838,32 @@ class TrialSea(WorkerSea):
         )
 
     def prompt(self, task: str) -> str:
-        return _harness.prompt(task)
+        return self._harness.prompt(task)
 
     def system_prompt(self, system_prompt: str) -> str:
-        return _harness.system_prompt()
+        return self._harness.system_prompt()
 
     def settings(self, settings: dict) -> dict:
-        return settings | _harness.settings()
+        return settings | self._harness.settings()
 
     def tools(self, tools: list) -> list:
         self.has_summary_tool = False
-        return _harness.tools(tools)
+        return self._harness.tools(tools)
 
     def llm_call_hook(self, new_messages: list) -> list:
-        return _harness.on_llm_call(new_messages)
+        return self._harness.on_llm_call(new_messages)
 
     def tool_call_hook(self, name: str, args: dict) -> Verdict:
-        return _harness.on_tool_call(name, args)
+        return self._harness.on_tool_call(name, args)
 '''
 
 
 def write_trial_sea(trial_dir: Path, config: dict[str, Any]) -> Path:
     """Write ``config.json`` and the generated SEA file for one trial.
+
+    Each file is published whole (the config first, which the SEA reads): a
+    daemon that loads a trial directory while it is rewritten reads the
+    earlier trial's files or this one's, never an empty one.
 
     Args:
         trial_dir: Directory that receives ``config.json``, ``sea.py`` and
@@ -3560,7 +3880,8 @@ def write_trial_sea(trial_dir: Path, config: dict[str, Any]) -> Path:
     config.setdefault("trajectory", str(trial_dir / "trajectory.jsonl"))
     config.setdefault("work_dir", str(trial_dir))
     config_path = trial_dir / "config.json"
-    config_path.write_text(json.dumps(config, indent=1))
+    utils.atomic_write_text(config_path, json.dumps(config, indent=1), create_mode=0o666)
     sea_path = trial_dir / "sea.py"
-    sea_path.write_text(SEA_TEMPLATE.format(config_path=str(config_path)))
+    utils.atomic_write_text(
+        sea_path, SEA_TEMPLATE.format(config_path=str(config_path)), create_mode=0o666)
     return sea_path

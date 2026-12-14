@@ -21,7 +21,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 import requests
 
-from kiss.agents.third_party_agents import _device_auth, _oauth_apps
+from kiss.agents.third_party_agents import _device_auth, _oauth_apps, auth_status
 from kiss.agents.third_party_agents._device_auth import ConsentSession
 from kiss.agents.third_party_agents.slack.slack_sea import (
     _USER_SCOPES,
@@ -31,7 +31,7 @@ from kiss.agents.third_party_agents.slack.slack_sea import (
     _load_config,
     _make_backend,
 )
-from kiss.tests.agents.third_party_agents.muse_test_utils import auth_tools
+from kiss.tests.agents.third_party_agents.muse_test_utils import auth_tools, tools_by_name
 from kiss.tests.agents.third_party_agents.recording_http import recording_server
 from kiss.tests.agents.third_party_agents.slack_oauth_test_utils import (
     CLIENT_ID,
@@ -107,6 +107,14 @@ def test_authorize_url_requests_user_scopes_with_pkce(
     assert json.loads(tools["finish_slack_auth"]())["status"] == "pending"
     assert "cleared" in tools["clear_slack_auth"]()
     assert "authenticate_slack()" in json.loads(tools["finish_slack_auth"]())["error"]
+
+    # The disconnect of a workspace ends its sign-in under way as well: finished afterwards,
+    # it would bring the workspace back.
+    work = tools_by_name(SlackAgent(workspace="work"))
+    start_sign_in(work, oauth)
+    assert json.loads(work["finish_slack_auth"]())["status"] == "pending"
+    assert auth_status.disconnect_channel("slack", "work") == ""
+    assert "authenticate_slack()" in json.loads(work["finish_slack_auth"]())["error"]
 
 
 def test_sign_in_stores_rotating_user_token_and_refreshes(

@@ -164,6 +164,7 @@ class CdpRelay:
 
         Raises:
             OSError: No local port can be listened on.
+            RuntimeError: No thread can be started to serve it.
         """
         self._browser_url = browser_url
         self._zoom = zoom
@@ -181,17 +182,28 @@ class CdpRelay:
         self._unanswered: dict[tuple[ServerConnection, str, int], str] = {}
         self._settling: dict[str, concurrent.futures.Future[None]] = {}
         self._path = f"/devtools/browser/{uuid.uuid4()}"
-        listener = socket.create_server(("127.0.0.1", 0))
-        self.url = f"ws://127.0.0.1:{listener.getsockname()[1]}{self._path}"
-        self._loop = asyncio.new_event_loop()
-        self._closing = asyncio.Event()
-        self._thread = threading.Thread(
-            target=self._loop.run_until_complete,
-            args=(self._serve(listener),),
-            name="kiss-cdp-relay",
-            daemon=True,
-        )
-        self._thread.start()
+        # Bound and listening here, so the relay's thread has only to watch
+        # the socket: that fails only where the kernel is out of memory
+        # or of epoll watches, and there the loop made below, which
+        # watches a socket of its own, fails first, in this call.
+        # A relay that cannot be made leaves nothing behind: the socket, the
+        # loop and the coroutine are the thread's only once it has started.
+        with contextlib.ExitStack() as unmade:
+            listener = unmade.enter_context(socket.create_server(("127.0.0.1", 0)))
+            self.url = f"ws://127.0.0.1:{listener.getsockname()[1]}{self._path}"
+            self._loop = asyncio.new_event_loop()
+            unmade.callback(self._loop.close)
+            self._closing = asyncio.Event()
+            serving = self._serve(listener)
+            unmade.callback(serving.close)
+            self._thread = threading.Thread(
+                target=self._loop.run_until_complete,
+                args=(serving,),
+                name="kiss-cdp-relay",
+                daemon=True,
+            )
+            self._thread.start()
+            unmade.pop_all()
 
     async def _serve(self, listener: socket.socket) -> None:
         """Serve the agents that connect to *listener* until :meth:`close`."""
@@ -204,13 +216,17 @@ class CdpRelay:
             compression=None,
             ping_interval=None,
             close_timeout=_CLOSE_TIMEOUT,
-        ):
+        ) as server:
             await self._closing.wait()
             # A hold that waits for answers would outlast the loop, and a
             # connection that waits for a hold to end could not close.
             self._answered(set(self._unanswered))
             for target_id in list(self._held):
                 self._release(target_id)
+            # Nor could that of an agent that reads no more: its close
+            # waits for the agent to take what it was sent before.
+            for agent in server.connections:
+                self._loop.call_later(_CLOSE_TIMEOUT, agent.transport.abort)
 
     async def close(self) -> None:
         """Drop the agents' connections, stop listening and end the relay's thread."""
@@ -303,17 +319,27 @@ class CdpRelay:
         # Of this agent: the page (its target id) each session is attached to.
         sessions: dict[str, str] = {}
         captures: set[asyncio.Task[None]] = set()
-        pumps = [
+        # The last ends when the agent's connection closes (the agent
+        # left, or the relay closes): a pump that waits for the browser
+        # to take a message does not hear that.
+        tasks = [
             asyncio.ensure_future(self._to_browser(agent, browser, sessions, captures)),
             asyncio.ensure_future(self._to_agent(browser, agent, sessions)),
+            asyncio.ensure_future(agent.wait_closed()),
         ]
         try:
-            await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         finally:
-            for task in (*pumps, *captures):
+            for task in (*tasks, *captures):
                 task.cancel()
             self._answered({command for command in self._unanswered if command[0] is agent})
-            await browser.close()
+            try:
+                async with asyncio.timeout(_CLOSE_TIMEOUT):
+                    await browser.close()
+            except TimeoutError:
+                # A browser that reads no more: the close waits for it
+                # to take what was sent before.
+                browser.transport.abort()
 
     async def _to_agent(
         self, browser: ClientConnection, agent: ServerConnection, sessions: dict[str, str]

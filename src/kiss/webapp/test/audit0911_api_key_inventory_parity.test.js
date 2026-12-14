@@ -28,7 +28,6 @@ const KEYS = [
   'GEMINI_API_KEY',
   'OPENAI_API_KEY',
   'ANTHROPIC_API_KEY',
-  'ANTHROPIC_WORKSPACE_ID',
   'OPENROUTER_API_KEY',
   'AWS_BEARER_TOKEN_BEDROCK',
   'AWS_ACCESS_KEY_ID',
@@ -54,7 +53,6 @@ function main() {
   ).map(label => label.textContent.trim());
   assert.deepStrictEqual(labels, [
     'Anthropic API Key',
-    'Anthropic Workspace ID (identity-linked keys only)',
     'OpenAI API Key',
     'Gemini API Key',
     'OpenRouter API Key',

@@ -27,6 +27,7 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     ChannelConfig,
     ToolMethodBackend,
     channel_main,
+    dump_bounded,
 )
 from kiss.core.brand import HOME_DIR
 from kiss.core.config import kiss_home
@@ -45,7 +46,7 @@ class PhoneSea(ChannelSea):
             f"(configured by device IP under ~/{HOME_DIR}/third_party_agents/phone) to send and "
             "read "
             "SMS, make and end calls, read the call log and list, dismiss or reply to "
-            "notifications; use `run_agent(agent=\"phone\", task=...)` or the `kiss-phone` CLI."
+            'notifications; use `run_agent(agent="phone", task=...)` or the `kiss-phone` CLI.'
         )
 
     def tools(self, tools: list[Any]) -> list[Any]:
@@ -77,14 +78,30 @@ class PhoneControlChannelBackend(ToolMethodBackend):
             headers["X-API-Key"] = self._api_key
         return headers
 
+    def _use_device(self, cfg: dict[str, str]) -> None:
+        """Point the backend at the device a phone config names."""
+        self._device_url = f"http://{cfg['device_ip']}:{cfg.get('device_port', 8080)}"
+        self._api_key = cfg.get("api_key", "")
+
+    def _get_json(self, path: str, params: dict[str, Any] | None = None) -> Any:
+        """GET a companion app endpoint and return its decoded JSON answer.
+
+        Raises:
+            RuntimeError: If the app answers anything but 200: the body
+                of an error is not the data that was asked for.
+        """
+        resp = requests.get(self._url(path), headers=self._headers(), params=params, timeout=10)
+        if resp.status_code != 200:
+            raise RuntimeError(f"Phone API error: HTTP {resp.status_code}")
+        return resp.json()
+
     def connect(self) -> bool:
         """Connect to phone companion app."""
         cfg = _config.load()
         if not cfg:  # pragma: no branch
             self._connection_info = "No phone config found."
             return False
-        self._device_url = f"http://{cfg['device_ip']}:{cfg.get('device_port', 8080)}"
-        self._api_key = cfg.get("api_key", "")
+        self._use_device(cfg)
         try:
             resp = requests.get(self._url("/api/device/info"), headers=self._headers(), timeout=5)
             if resp.status_code == 200:  # pragma: no branch
@@ -106,11 +123,9 @@ class PhoneControlChannelBackend(ToolMethodBackend):
         (the cursor still advances past them); when empty, all are returned.
         """
         try:
-            params: dict[str, Any] = {"since": oldest or self._last_msg_id, "limit": limit}
-            resp = requests.get(
-                self._url("/api/sms/messages"), headers=self._headers(), params=params, timeout=10
+            data = self._get_json(
+                "/api/sms/messages", {"since": oldest or self._last_msg_id, "limit": limit}
             )
-            data = resp.json()
             messages: list[dict[str, Any]] = []
             new_oldest = oldest
             for msg in data.get("messages", []):  # pragma: no branch
@@ -119,12 +134,15 @@ class PhoneControlChannelBackend(ToolMethodBackend):
                 sender = msg.get("from", "")
                 if channel_id and sender != channel_id:
                     continue
+                msg_id = str(msg.get("id", ""))
                 messages.append(
                     {
                         "ts": ts,
+                        # The SMS's own id: two SMS of one instant get a chat each.
+                        "thread_ts": msg_id or ts,
                         "user": sender,
                         "text": msg.get("body", ""),
-                        "id": str(msg.get("id", "")),
+                        "id": msg_id,
                     }
                 )
             if new_oldest:  # pragma: no branch
@@ -134,13 +152,20 @@ class PhoneControlChannelBackend(ToolMethodBackend):
             return [], oldest
 
     def send_message(self, channel_id: str, text: str, thread_ts: str = "") -> None:
-        """Send an SMS."""
-        requests.post(
+        """Send an SMS.
+
+        Raises:
+            RuntimeError: If the companion app does not accept it, so the
+                gateway retries the reply instead of taking it for sent.
+        """
+        resp = requests.post(
             self._url("/api/sms/send"),
             headers=self._headers(),
             json={"to": channel_id, "body": text},
             timeout=30,
         )
+        if resp.status_code != 200:
+            raise RuntimeError(f"Phone API error: HTTP {resp.status_code}")
 
     def send_sms(self, to: str, text: str) -> str:
         """Send an SMS message.
@@ -153,13 +178,8 @@ class PhoneControlChannelBackend(ToolMethodBackend):
             JSON string with ok status.
         """
         try:
-            resp = requests.post(
-                self._url("/api/sms/send"),
-                headers=self._headers(),
-                json={"to": to, "body": text},
-                timeout=30,
-            )
-            return json.dumps({"ok": resp.status_code == 200})
+            self.send_message(to, text)
+            return json.dumps({"ok": True})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -205,15 +225,8 @@ class PhoneControlChannelBackend(ToolMethodBackend):
             JSON string with conversation list.
         """
         try:
-            resp = requests.get(
-                self._url("/api/sms/conversations"),
-                headers=self._headers(),
-                params={"limit": limit},
-                timeout=10,
-            )
-            data = resp.json()
-            convos = data.get("conversations", [])
-            return json.dumps({"ok": True, "conversations": convos}, indent=2)[:8000]
+            data = self._get_json("/api/sms/conversations", {"limit": limit})
+            return dump_bounded({"ok": True, "conversations": data.get("conversations", [])})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -228,14 +241,8 @@ class PhoneControlChannelBackend(ToolMethodBackend):
             JSON string with message list.
         """
         try:
-            resp = requests.get(
-                self._url(f"/api/sms/thread/{thread_id}"),
-                headers=self._headers(),
-                params={"limit": limit},
-                timeout=10,
-            )
-            data = resp.json()
-            return json.dumps({"ok": True, "messages": data.get("messages", [])}, indent=2)[:8000]
+            data = self._get_json(f"/api/sms/thread/{thread_id}", {"limit": limit})
+            return dump_bounded({"ok": True, "messages": data.get("messages", [])})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -249,14 +256,8 @@ class PhoneControlChannelBackend(ToolMethodBackend):
             JSON string with call list.
         """
         try:
-            resp = requests.get(
-                self._url("/api/call/log"),
-                headers=self._headers(),
-                params={"limit": limit},
-                timeout=10,
-            )
-            data = resp.json()
-            return json.dumps({"ok": True, "calls": data.get("calls", [])}, indent=2)[:8000]
+            data = self._get_json("/api/call/log", {"limit": limit})
+            return dump_bounded({"ok": True, "calls": data.get("calls", [])})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -267,8 +268,7 @@ class PhoneControlChannelBackend(ToolMethodBackend):
             JSON string with device info (model, battery, etc).
         """
         try:
-            resp = requests.get(self._url("/api/device/info"), headers=self._headers(), timeout=10)
-            return json.dumps({"ok": True, "device": resp.json()}, indent=2)[:8000]
+            return dump_bounded({"ok": True, "device": self._get_json("/api/device/info")})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -279,12 +279,8 @@ class PhoneControlChannelBackend(ToolMethodBackend):
             JSON string with notification list.
         """
         try:
-            resp = requests.get(
-                self._url("/api/notifications"), headers=self._headers(), timeout=10
-            )
-            data = resp.json()
-            notifs = data.get("notifications", [])
-            return json.dumps({"ok": True, "notifications": notifs}, indent=2)[:8000]
+            data = self._get_json("/api/notifications")
+            return dump_bounded({"ok": True, "notifications": data.get("notifications", [])})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -337,8 +333,7 @@ class PhoneControlAgent(BaseChannelAgent):
         self._backend = PhoneControlChannelBackend()
         cfg = _config.load()
         if cfg:  # pragma: no branch
-            self._backend._device_url = f"http://{cfg['device_ip']}:{cfg.get('device_port', 8080)}"
-            self._backend._api_key = cfg.get("api_key", "")
+            self._backend._use_device(cfg)
 
     def _is_authenticated(self) -> bool:
         """Return True if the backend is authenticated."""
@@ -382,22 +377,23 @@ class PhoneControlAgent(BaseChannelAgent):
             """
             if not device_ip.strip():  # pragma: no branch
                 return "device_ip cannot be empty."
-            agent._backend._device_url = f"http://{device_ip.strip()}:{device_port}"
-            agent._backend._api_key = api_key.strip()
+            cfg = {
+                "device_ip": device_ip.strip(),
+                "device_port": str(device_port),
+                "api_key": api_key.strip(),
+            }
+            # The device is tried on a backend of its own: the agent keeps
+            # the device it has until the new one answered and is saved.
+            probe = PhoneControlChannelBackend()
+            probe._use_device(cfg)
             try:
-                result = json.loads(agent._backend.get_device_info())
-                if result.get("ok"):  # pragma: no branch
-                    _config.save(
-                        {
-                            "device_ip": device_ip.strip(),
-                            "device_port": str(device_port),
-                            "api_key": api_key.strip(),
-                        }
-                    )
-                    return json.dumps({"ok": True, "message": "Phone control configured."})
-                return json.dumps({"ok": False, "error": "Could not connect to device."})
+                if not json.loads(probe.get_device_info()).get("ok"):
+                    return json.dumps({"ok": False, "error": "Could not connect to device."})
+                _config.save(cfg)
             except Exception as e:
                 return json.dumps({"ok": False, "error": str(e)})
+            agent._backend._use_device(cfg)
+            return json.dumps({"ok": True, "message": "Phone control configured."})
 
         def clear_phone_auth() -> str:
             """Clear the stored phone configuration.
@@ -420,8 +416,7 @@ def _make_backend() -> PhoneControlChannelBackend:
     if not cfg:  # pragma: no branch
         print("Not configured. Run: kiss-phone -t 'authenticate'")
         sys.exit(1)
-    backend._device_url = f"http://{cfg['device_ip']}:{cfg.get('device_port', 8080)}"
-    backend._api_key = cfg.get("api_key", "")
+    backend._use_device(cfg)
     return backend
 
 

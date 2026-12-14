@@ -92,6 +92,31 @@ class TalkSynthesisAgent(KISSAgent):
         """Skip trajectory persistence for per-utterance TTS runs."""
 
 
+def _synthesis_usage(agent: KISSAgent, model: str) -> dict[str, Any]:
+    """Return the ``usage_out`` record of *agent*'s synthesis run on *model*.
+
+    The totals are the sums of the parts of ONE usage snapshot
+    (``KISSAgent.spend_by_model``), so the record never pairs a total
+    with a split that does not explain it.  A run that stayed on *model*
+    has one part, exactly the agent's totals.
+
+    Args:
+        agent: The synthesis agent, after its run returned or raised.
+        model: The model the run was started on.
+
+    Returns:
+        ``model``, ``budget_used`` (USD), ``total_tokens_used`` and
+        ``by_model``, the ``(model, usd, tokens)`` parts.
+    """
+    parts = agent.spend_by_model(model)
+    return {
+        "model": model,
+        "budget_used": float(sum(cost for _, cost, _ in parts)),
+        "total_tokens_used": int(sum(tokens for _, _, tokens in parts)),
+        "by_model": parts,
+    }
+
+
 def synthesize_talk_audio(
     text: str,
     language: str = "",
@@ -113,12 +138,17 @@ def synthesize_talk_audio(
         voice: OpenAI built-in voice name.
         usage_out: Optional dict that receives the synthesis agent's
             spend (``budget_used`` USD and ``total_tokens_used``, with
-            the ``model`` it ran on) so the
+            the ``model`` it was run on, and ``by_model``, that spend
+            as ``(model, usd, tokens)`` parts by the model that made
+            it: a synthesis *model* refuses on content policy is asked
+            once more of the refusal fallback model of the settings) so the
             CALLER can attribute it to its own task accounting.  The
             synthesis agent is a throwaway; without this, its spend
             (audio output bills $64/M tokens on gpt-audio-1.5) would
             silently vanish from the reported per-task cost.  Filled
-            even when synthesis fails after the API call spent money.
+            even when synthesis fails after the API call spent money,
+            and with ONE store: a Stop leaves the dict as it was or with
+            the whole record, never with totals that lack their split.
 
     Returns:
         ``(audio_b64, mime)`` — base64-encoded MP3 bytes and its MIME
@@ -152,9 +182,9 @@ def synthesize_talk_audio(
             )
         finally:
             if usage_out is not None:
-                usage_out["model"] = model
-                usage_out["budget_used"] = float(agent.budget_used or 0.0)
-                usage_out["total_tokens_used"] = int(agent.total_tokens_used or 0)
+                # ONE store (see ``usage_out``): the caller charges the
+                # totals and files their parts by model from one record.
+                usage_out.update(_synthesis_usage(agent, model))
         data = getattr(agent.model, "last_audio_data", None)
         if not data:
             return None

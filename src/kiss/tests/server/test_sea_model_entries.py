@@ -42,17 +42,16 @@ from typing import Any
 
 import pytest
 
+from kiss.agents.seas import tier_routing
 from kiss.agents.seas.autorouter import autorouter_sea
-from kiss.agents.seas.autorouter.autorouter_sea import orchestrator_model
 from kiss.agents.seas.bestrouter import bestrouter_sea
 from kiss.agents.seas.brautorouter import brautorouter_sea
 from kiss.agents.seas.brbestrouter import brbestrouter_sea
 from kiss.agents.seas.ccxbestrouter import ccxbestrouter_sea
-from kiss.agents.seas.ksrouter import ksrouter_sea
 from kiss.agents.seas.orbestrouter import orbestrouter_sea
 from kiss.agents.seas.sh import sh_sea
 from kiss.agents.sorcar import local_endpoint, sea_commands
-from kiss.agents.sorcar.cron_agent import load_jobs, save_jobs
+from kiss.agents.sorcar.cron_agent import save_jobs
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 from kiss.core.config import kiss_home
 from kiss.core.kiss_agent import KISSAgent
@@ -75,14 +74,28 @@ AUTOROUTER_MARKER = "## Model routing protocol (autorouter)"
 """Heading of ``autorouter_sea.SYSTEM_PROMPT``."""
 BESTROUTER_MARKER = "## Model routing protocol (bestrouter)"
 """Heading of ``bestrouter_sea.SYSTEM_PROMPT``."""
+RELEASED_ROUTERS = [
+    AUTOROUTER, BESTROUTER, "brautorouter", "brbestrouter", "ccxbestrouter", "orbestrouter",
+]
+"""The routers of a release, in the picker's order."""
+
+
+def released(names: list[str]) -> list[str]:
+    """Return the commands of *names* that a release ships, in the order given.
+
+    An installation with the private package has routers of its own in
+    the picker; they are tested with that package.
+    """
+    shipped = sea_commands.bundled_commands(private=False)
+    return [name for name in names if name in shipped]
 
 
 def test_orchestrator_model_is_runnable_whenever_the_picker_offers_autorouter() -> None:
     """First runnable frontier candidate, else the picker's best runnable model."""
-    name = orchestrator_model()
+    name = autorouter_sea.ROUTER.orchestrator_model()
     assert name in MODEL_INFO, name
     runnable = set(get_available_models())
-    tiers = autorouter_sea.tiers_by_cost(autorouter_sea.MODELS)
+    tiers = tier_routing.tiers_by_cost(autorouter_sea.MODELS)
     frontier = [n for n, _note in tiers["frontier"] if n in runnable]
     ranked = ranked_function_calling_models()
     if frontier:
@@ -91,19 +104,27 @@ def test_orchestrator_model_is_runnable_whenever_the_picker_offers_autorouter() 
         assert name == ranked[0]
     if ranked:  # the picker offers the routers exactly when this list is non-empty
         assert name in runnable, name
+    # A router none of whose candidates is priced has no frontier pick of its own.
+    unlisted = tier_routing.TierRouter("x", (("no-such-model", "note"),))
+    assert unlisted.orchestrator_model() == (ranked[0] if ranked else get_default_model())
+    # A frontier candidate without a credential is passed over for the next one that has it
+    # (an installation with every provider's key, or with none, cannot show that).
+    idle = [m for m in MODEL_INFO if tier_routing.model_tier(m) == "frontier" and m not in runnable]
+    if idle and frontier:
+        passing = tier_routing.TierRouter("x", ((idle[0], "no key"), (frontier[0], "a key")))
+        assert passing.orchestrator_model() == frontier[0]
 
 
 def test_bundled_routers_are_the_model_picker_seas() -> None:
-    """The seven bundled routers register; no other bundled or third-party SEA does."""
+    """The six released routers register; no other released or third-party SEA does."""
     reset_sea_registry()
     seas = sea_commands.model_seas()
-    assert seas == {
+    assert {name: seas[name] for name in released(list(seas))} == {
         AUTOROUTER: Path(autorouter_sea.__file__).resolve(),
         BESTROUTER: Path(bestrouter_sea.__file__).resolve(),
         "brautorouter": Path(brautorouter_sea.__file__).resolve(),
         "brbestrouter": Path(brbestrouter_sea.__file__).resolve(),
         "ccxbestrouter": Path(ccxbestrouter_sea.__file__).resolve(),
-        "ksrouter": Path(ksrouter_sea.__file__).resolve(),
         "orbestrouter": Path(orbestrouter_sea.__file__).resolve(),
     }
     assert sea_commands.model_sea("sh") is None
@@ -125,7 +146,7 @@ def test_bestrouter_protocol_names_its_models_literally() -> None:
     }
     assert bestrouter_sea.SIMPLE_MODEL == "claude-opus-5-5-medium"
     assert bestrouter_sea.PRIMARY_MODEL == "claude-fable-5-2-xhigh"
-    assert bestrouter_sea.REVIEW_MODEL == "gpt-6-astra-high"
+    assert bestrouter_sea.REVIEW_MODEL == "gpt-6.3-astra-high"
     assert bestrouter_sea.WRITER_MODEL == "gemini-4-neon-high"
     protocol = bestrouter_sea.SYSTEM_PROMPT
     assert sea.system_prompt("BASE") == "BASE\n\n" + protocol
@@ -139,12 +160,12 @@ def test_bestrouter_protocol_names_its_models_literally() -> None:
         "development and analysis.",
         "Call `set_model(\"gemini-4-neon-high\")` before you write the final "
         "summary.",
-        "Use gpt-6-astra-high through `run_agent(model=\"gpt-6-astra-high\", "
+        "Use gpt-6.3-astra-high through `run_agent(model=\"gpt-6.3-astra-high\", "
         "tool_profile=\"review\", wait=\"false\")` for a thorough read-only review and "
         "debugging of the work of 'claude-fable-5-2-xhigh' and "
         "'gemini-4-neon-high',",
         'on one line: {"file": "src/x.py", "line": 12,',
-        "Use at most 75% of the task budget in gpt-6-astra-high,",
+        "Use at most 75% of the task budget in gpt-6.3-astra-high,",
         "ask the model not to invent new problems",
         "Use the model names literally without hallucinating new model names.",
     ):
@@ -169,8 +190,8 @@ def test_bestrouter_protocol_names_its_models_literally() -> None:
     assert sea.prompt("the task") == "the task"
 
 
-class SeaModelEntriesTest(DaemonRunApiHarness):
-    """Picker entries and run rewriting of the ``autorouter`` / ``bestrouter`` picks."""
+class SeaModelHarness(DaemonRunApiHarness):
+    """A daemon whose runs record the model and prompts they were handed; no tests of its own."""
 
     def setUp(self) -> None:
         # The model endpoint every ``_run`` names; cleanups follow ``tearDown``, so it
@@ -179,7 +200,7 @@ class SeaModelEntriesTest(DaemonRunApiHarness):
         self.addCleanup(self.model_server.stop)
         super().setUp()
         reset_sea_registry()
-        # Every ``autorouter`` pick schedules a cron job in the test ``$KISS_HOME``:
+        # The hook of a picked router may schedule a cron job in the test ``$KISS_HOME``:
         # start each test from an empty store and leave none behind.
         save_jobs([])
         self.addCleanup(save_jobs, [])
@@ -271,17 +292,31 @@ class SeaModelEntriesTest(DaemonRunApiHarness):
         self.addCleanup((home / "SEAS.md").unlink, missing_ok=True)
         sea_commands.refresh_registry()
 
+    def _send(self, cmd: dict[str, Any], done: Callable[[], bool]) -> None:
+        """Send one raw command over the local endpoint and wait until *done()* holds."""
+        ws = local_endpoint.connect(Path(self.endpoint_file), open_timeout=10)
+        try:
+            ws.send(json.dumps(cmd))
+            deadline = time.monotonic() + 10
+            while not done() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert done(), cmd
+        finally:
+            ws.close()
+
+
+class SeaModelEntriesTest(SeaModelHarness):
+    """Picker entries and run rewriting of the ``autorouter`` / ``bestrouter`` picks."""
+
     def test_picker_lists_the_routers_first_with_a_cost_label(self) -> None:
-        """The seven entries head the list, in one vendor group, with a label not a price."""
+        """The router entries head the list, in one vendor group, with a label not a price."""
         event = self._models_event()
         assert event["models"], "precondition: at least one runnable model"
         names = [m["name"] for m in event["models"]]
-        assert names[:7] == [
-            AUTOROUTER, BESTROUTER, "brautorouter", "brbestrouter", "ccxbestrouter",
-            "ksrouter", "orbestrouter",
-        ], names[:9]
-        for entry in event["models"][:7]:
-            assert entry["vendor"] == "Router"
+        routers = [m for m in event["models"] if m["vendor"] == "Router"]
+        assert names[: len(routers)] == [m["name"] for m in routers], names[:9]
+        assert released(names[: len(routers)]) == RELEASED_ROUTERS, names[:9]
+        for entry in routers:
             assert entry["inp"] == 0 and entry["out"] == 0
             assert isinstance(entry["cost_label"], str) and entry["cost_label"]
         assert names.count(AUTOROUTER) == 1 and names.count(BESTROUTER) == 1
@@ -528,7 +563,7 @@ class Sea(BaseSea):
 
     def test_persisted_router_pick_is_not_a_model_for_direct_runs(self) -> None:
         """Outside the daemon, a router stored as the default model counts as no default."""
-        real = orchestrator_model()
+        real = autorouter_sea.ROUTER.orchestrator_model()
         for key in ("last_model", "default_model"):
             for pick in (AUTOROUTER, BESTROUTER):
                 save_config({key: pick})
@@ -561,34 +596,11 @@ class Sea(BaseSea):
 
     def test_other_models_are_left_untouched(self) -> None:
         """A real model name is neither rewritten nor given a SEA."""
-        model = orchestrator_model()
+        model = autorouter_sea.ROUTER.orchestrator_model()
         run = self._run("say hello", model=model)
         assert run["model_name"] == model
         assert AUTOROUTER_MARKER not in run["system_prompt"]
         assert BESTROUTER_MARKER not in run["system_prompt"]
-
-    def test_autorouter_pick_schedules_the_weekly_rsi7d_job_once(self) -> None:
-        """Every run picked on ``autorouter`` makes sure one enabled weekly job exists.
-
-        The first pick creates it in the real cron store of ``$KISS_HOME``;
-        the second finds it enabled and leaves the store alone.  The test
-        repo is not a KISS checkout, so the job runs in a scratch directory.
-        """
-        with self.assertLogs("kiss.sea_commands", level="INFO") as logs:
-            self._run("say hello", model=AUTOROUTER)
-        assert any("picked as model: created:" in line for line in logs.output), logs.output
-        (job,) = load_jobs()
-        assert job["name"] == autorouter_sea.RSI7D_JOB_NAME
-        assert job["enabled"] is True
-        assert job["schedule"] == autorouter_sea.RSI7D_JOB_SCHEDULE
-        assert job["work_dir"] == "" and "use_worktree" not in job
-        assert f"task         = {autorouter_sea.RSI7D_TASK!r}" in job["prompt"]
-        with self.assertLogs("kiss.sea_commands", level="INFO") as logs:
-            self._run("say hello again", model=AUTOROUTER)
-        assert any(
-            "picked as model: exists:" in line and job["id"] in line for line in logs.output
-        ), logs.output
-        assert load_jobs() == [job]
 
     def test_picked_sea_hook_runs_once_with_the_work_dir_and_never_fails_the_run(self) -> None:
         """``on_picked_as_model(work_dir)`` fires once per picked run; a raising hook is logged.
@@ -618,7 +630,8 @@ class Sea(BaseSea):
         assert calls.read_text(encoding="utf-8") == f"{self.repo}\n"
         assert any(f"picked as model: hook ran in {self.repo}" in line for line in logs.output)
         # Dispatched as an explicit SEA on a real model: not a pick, no hook.
-        self._run("say hello", model=orchestrator_model(), sea_path=str(hooked))
+        model = autorouter_sea.ROUTER.orchestrator_model()
+        self._run("say hello", model=model, sea_path=str(hooked))
         assert calls.read_text(encoding="utf-8") == f"{self.repo}\n"
         with self.assertLogs("kiss.sea_commands", level="WARNING") as logs:
             run = self._run("say hello", model="badhook")
@@ -626,29 +639,21 @@ class Sea(BaseSea):
         assert any("on_picked_as_model() failed" in line for line in logs.output), logs.output
         assert any("hook exploded" in line for line in logs.output), logs.output
 
-    def _send(self, cmd: dict[str, Any], done: Callable[[], bool]) -> None:
-        """Send one raw command over the local endpoint and wait until *done()* holds."""
-        ws = local_endpoint.connect(Path(self.endpoint_file), open_timeout=10)
-        try:
-            ws.send(json.dumps(cmd))
-            deadline = time.monotonic() + 10
-            while not done() and time.monotonic() < deadline:
-                time.sleep(0.02)
-            assert done(), cmd
-        finally:
-            ws.close()
-
-    def test_selecting_autorouter_in_the_picker_schedules_the_weekly_job_without_a_task(
-        self,
-    ) -> None:
+    def test_selecting_a_picker_sea_fires_its_hook_without_a_task(self) -> None:
         """A ``selectModel`` pick alone fires the hook with the tab's work dir; a real model
-        does not.
-
-        The test repo is not a KISS checkout, so the scheduled job has no work dir.
-        """
+        does not."""
+        calls = Path(self.tmpdir) / "hook_calls.txt"
+        self._write_user_sea(
+            "hooked",
+            "    def register_as_model(self):\n        return True\n\n"
+            "    def on_picked_as_model(self, work_dir):\n"
+            f"        with open({str(calls)!r}, 'a') as f:\n"
+            "            f.write(work_dir + '\\n')\n",
+        )
+        self._register_user_seas()
         vs = self.server._agent_server
         tab_id = f"pick-{uuid.uuid4().hex}"
-        real = orchestrator_model()
+        real = autorouter_sea.ROUTER.orchestrator_model()
         self._send(
             {"type": "openTab", "tabId": tab_id, "title": "t", "workDir": self.repo},
             lambda: vs.tab_registry.has_tab(tab_id),
@@ -658,15 +663,13 @@ class Sea(BaseSea):
             lambda: vs.tab_registry.picks(tab_id)[1] == real,
         )
         time.sleep(0.5)
-        assert load_jobs() == []
+        assert not calls.exists()
         self._send(
-            {"type": "selectModel", "tabId": tab_id, "model": AUTOROUTER},
-            lambda: bool(load_jobs()),
+            {"type": "selectModel", "tabId": tab_id, "model": "hooked"},
+            lambda: calls.is_file() and calls.read_text(encoding="utf-8").endswith("\n"),
         )
-        (job,) = load_jobs()
-        assert job["name"] == autorouter_sea.RSI7D_JOB_NAME and job["enabled"] is True
-        assert job["work_dir"] == autorouter_sea.kiss_checkout(self.repo) == ""
-        assert vs.tab_registry.picks(tab_id)[1] == AUTOROUTER
+        assert calls.read_text(encoding="utf-8") == f"{self.repo}\n"
+        assert vs.tab_registry.picks(tab_id)[1] == "hooked"
 
     def test_blocking_hook_is_abandoned_and_the_run_goes_on(self) -> None:
         """A hook that never returns holds the run for the timeout only, then is logged."""
@@ -689,14 +692,18 @@ class Sea(BaseSea):
         assert time.monotonic() - started < 30
         assert any("still running after 0 s" in line for line in logs.output), logs.output
 
-    def _listed(self) -> list[str]:
-        """The names the picker lists, with the checks of this test's scripts still alive after."""
-        names = [m["name"] for m in self._models_event()["models"]]
-        self.checks = [
+    def _checks(self) -> list[threading.Thread]:
+        """The checks of this test's scripts that are still alive."""
+        return [
             thread for thread in threading.enumerate()
             if isinstance(thread, sea_commands._ModelCheck)
             and Path(self.tmpdir).resolve() in thread.sea_path.parents
         ]
+
+    def _listed(self) -> list[str]:
+        """The names the picker lists, with the checks of this test's scripts still alive after."""
+        names = [m["name"] for m in self._models_event()["models"]]
+        self.checks = self._checks()
         return names
 
     def test_blocking_registration_is_abandoned_and_the_picker_lists_the_rest(self) -> None:
@@ -773,6 +780,54 @@ class Sea(BaseSea):
         assert {line.split("SEA ", 1)[1].splitlines()[0] for line in logs.output} == {
             f"{cut_sea}: register_as_model() failed"
         }
+
+    def _refused(self, model: str) -> float:
+        """Run a task on *model*, which the daemon must refuse as no model; the seconds it took."""
+        started = time.monotonic()
+        result = sorcar.run(
+            "say hello", work_dir=self.repo, endpoint_file=self.endpoint_file, timeout=60,
+            model_config=self.model_server.model_config, model=model,
+        )
+        assert result.success is False, result
+        assert f'No model available under the name "{model}"' in result.text, result
+        return time.monotonic() - started
+
+    def test_a_run_naming_a_picker_that_does_not_answer_is_not_held_by_it(self) -> None:
+        """A run asks the check a listing shares whether its model is a picker, not the script.
+
+        Review S10-R1: the run's own thread ran ``register_as_model()`` of a script no listing
+        had decided yet (the first lookup, or the first after an edit): for as long as the
+        method took, and deaf to the run's Stop where the method waits outside Python.  The
+        run waits for the script's check instead, for its timeout at most, and is then
+        refused, its model being none the daemon knows; the next run neither waits again nor
+        starts a second check; once the method has answered, a run goes through the SEA.
+        """
+        answer = Path(self.tmpdir) / "answer"
+        stuck_sea = self._write_user_sea(
+            "stuckpick",
+            "    def register_as_model(self):\n"
+            "        import os, time\n"
+            "        deadline = time.monotonic() + 30\n"
+            f"        while not os.path.exists({str(answer)!r}) and time.monotonic() < deadline:\n"
+            "            time.sleep(0.02)\n"
+            "        return True\n",
+        )
+        self._register_user_seas()
+        original = sea_commands.MODEL_CHECK_TIMEOUT_SECONDS
+        sea_commands.MODEL_CHECK_TIMEOUT_SECONDS = 0.5
+        self.addCleanup(setattr, sea_commands, "MODEL_CHECK_TIMEOUT_SECONDS", original)
+        with self.assertLogs("kiss.sea_commands", level="WARNING") as logs:
+            assert self._refused("stuckpick") < 20  # the method itself takes 30 s
+        assert [line.split("SEA ", 1)[1] for line in logs.output] == [
+            f"{stuck_sea}: register_as_model() still running after 0 s; not offered as a model"
+        ] * len(logs.output)
+        (stuck,) = self._checks()  # the method is still running, on the check's thread
+        sea_commands.MODEL_CHECK_TIMEOUT_SECONDS = 20.0  # what a second wait would take
+        assert self._refused("stuckpick") < 15
+        assert self._checks() == [stuck]
+        answer.touch()
+        stuck.join(10)
+        assert self._run("say hello", model="stuckpick")["model_name"] == get_default_model()
 
     def test_a_repaired_script_is_listed_while_the_import_of_its_old_text_is_stuck(self) -> None:
         """A script repaired while the import of its old text does not return is listed.

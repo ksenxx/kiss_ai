@@ -16,10 +16,18 @@ every later ``subprocess`` spawn in that process failed with
 
 These tests run the helpers and then prove the process is intact: the
 soft limit is back where it started and a child process can be spawned.
+
+``no_descriptor_left`` does the same for ``RLIMIT_NOFILE``.  It used to
+be a limit of 0 in each test that needed it, which made ``poll()`` fail
+with ``EINVAL`` in every thread of the process: a test's own HTTP server
+died in ``serve_forever`` when the block outlasted its poll interval.
 """
 
 from __future__ import annotations
 
+import errno
+import os
+import select
 import subprocess
 import sys
 
@@ -27,6 +35,7 @@ import pytest
 
 from kiss.tests.conftest import (
     is_root,
+    no_descriptor_left,
     nproc_limit_lowered_to_one,
     posix_only,
     thread_start_can_be_starved,
@@ -69,6 +78,27 @@ def test_lowering_block_restores_when_body_raises() -> None:
         raise RuntimeError("boom")
     soft_after, hard_after = _nproc_limits()
     assert soft_after == min(soft_before, hard_after)
+
+
+def test_no_descriptor_left_refuses_a_new_descriptor_and_spares_poll() -> None:
+    """Inside the block a new descriptor is refused, yet a thread that polls goes on."""
+    import resource
+
+    soft_before, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+    read_end, write_end = os.pipe()
+    try:
+        with no_descriptor_left():
+            with pytest.raises(OSError) as refused:
+                os.open(os.devnull, os.O_RDONLY)
+            assert refused.value.errno == errno.EMFILE
+            poller = select.poll()
+            poller.register(read_end, select.POLLIN)
+            assert poller.poll(0) == []
+    finally:
+        os.close(read_end)
+        os.close(write_end)
+    assert resource.getrlimit(resource.RLIMIT_NOFILE)[0] == soft_before
+    os.close(os.open(os.devnull, os.O_RDONLY))
 
 
 def test_probe_never_poisons_the_process() -> None:

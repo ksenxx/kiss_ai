@@ -10,10 +10,16 @@ The registry tools run against a real remote daemon in its own process
 :class:`ChatSorcarAgent` ReAct loop against the scripted local
 chat-completions server with the SEA's configuration, so the tool's
 text really flows into the finish summary.
+
+What ``machine_remove`` answers while another process holds the
+registry for its whole timeout is tested beside the lock's other
+waiter, in ``sorcar/test_machines_registry_sweep1030.py``: the wait
+takes a minute, which the suite pays for once.
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -21,8 +27,9 @@ import pytest
 
 from kiss.agents.seas.machine import machine_sea as sea
 from kiss.agents.seas.machine.machine_sea import MachineSea
+from kiss.agents.sorcar import machine_channel, sea_commands
 from kiss.agents.sorcar import machines as mach
-from kiss.agents.sorcar import sea_commands
+from kiss.server.web_server import _get_local_ips
 from kiss.tests.agents.seas.conftest import run_sea
 from kiss.tests.agents.seas.sea_contract import (
     assert_worker_contract,
@@ -61,44 +68,83 @@ def sshd(remote: RemoteDaemon, tmp_path_factory: pytest.TempPathFactory) -> Iter
     server.stop()
 
 
+def _key(daemon: RemoteDaemon) -> str:
+    """The public key *daemon* signs its links with, read from its own home.
+
+    The daemon makes its keys when the first machine dials it: there is
+    nothing to read before a machine was added.
+    """
+    return machine_channel.encoded((daemon.home / "keys" / "machine.sig.pub").read_bytes())
+
+
+def _own_line() -> str:
+    """The line ``machine_list`` starts with: this machine's name and its key's fingerprint."""
+    return f"This machine: {mach.local_machine_name()}  key {mach.own_fingerprint()}"
+
+
 def test_sea_methods_follow_the_contract() -> None:
-    """A worker with no built-in tools, the three registry tools, a $1 budget."""
+    """A worker with no built-in tools, the four registry tools, a $1 budget."""
     agent = MachineSea()
     assert_worker_contract(
         sea, agent, {"tool_profile": "none", "locked": ["tool_profile"], "max_budget": 1.0}
     )
     assert agent.system_prompt("ASSEMBLED") == sea.SYSTEM_PROMPT
-    assert agent.tools([]) == [sea.machine_add, sea.machine_remove, sea.machine_list]
-    assert agent.tools([print]) == [print, sea.machine_add, sea.machine_remove, sea.machine_list]
+    registry_tools = [sea.machine_add, sea.machine_remove, sea.machine_rename, sea.machine_list]
+    assert agent.tools([]) == registry_tools
+    assert agent.tools([print]) == [print, *registry_tools]
     assert "/machine add user@host" in agent.description()
-    assert "/machine add <name> <https://host:port> <password>" in agent.description()
+    assert "/machine add <name> <https://url> <password>" in agent.description()
+    assert "/machine rename <name> <new name>" in agent.description()
+    assert "`rename <name> <new name>`" in sea.SYSTEM_PROMPT
 
 
 def test_tools_add_list_and_remove_against_a_real_daemon(remote: RemoteDaemon) -> None:
     """The tools report what they did; a failed add stores nothing."""
-    assert sea.machine_list() == "No remote machine is registered."
+    assert sea.machine_list() == f"{_own_line()}\nNo remote machine is registered."
     assert sea.machine_add("box", remote.url, "nope") == (
         f"Not registered: box ({remote.url}) rejected the password"
     )
     assert mach.load_machines() == []
-    assert sea.machine_add("box", f"127.0.0.1:{remote.port}", "pw") == (
-        f"Registered machine 'box' at {remote.url}."
+    added = sea.machine_add("box", f"127.0.0.1:{remote.port}", "pw")
+    fingerprint = mach.key_fingerprint(_key(remote))
+    assert added == f"Added box: dialled at {remote.url}, key {fingerprint}."
+    assert mach.load_machines() == [mach.Machine("box", remote.url, key=_key(remote))]
+    assert sea.machine_list() == (
+        f"{_own_line()}\nbox  {remote.url}  key {fingerprint}  reachable"
     )
-    assert sea.machine_list() == f"box  {remote.url}  reachable"
+    # A rename is this machine's alone: the entry keeps its address and its key.
+    assert sea.machine_rename("other", "lab") == (
+        "Not renamed: No machine named 'other' is registered"
+    )
+    assert sea.machine_rename("box", "not a name").startswith(
+        "Not renamed: Invalid machine name 'not a name'"
+    )
+    assert sea.machine_rename("box", "box") == "Machine 'box' is called that already."
+    assert mach.load_machines() == [mach.Machine("box", remote.url, key=_key(remote))]
+    assert sea.machine_rename("box", "lab") == "Machine 'box' is now called 'lab'."
+    assert mach.load_machines() == [mach.Machine("lab", remote.url, key=_key(remote))]
+    assert sea.machine_list() == (
+        f"{_own_line()}\nlab  {remote.url}  key {fingerprint}  reachable"
+    )
     assert sea.machine_remove("other") == "No machine named 'other' is registered."
-    assert sea.machine_remove("box") == "Removed machine 'box'."
+    assert sea.machine_remove("lab") == "Removed machine 'lab'."
     assert mach.load_machines() == []
 
 
 def test_tools_add_an_ssh_machine_without_a_password(
     remote: RemoteDaemon, sshd: SshServer,
 ) -> None:
-    """``add user@host`` enrolls this daemon over SSH; the host names the machine."""
-    assert sea.machine_add("", sshd.login) == (
-        f"Registered machine '127.0.0.1' at ssh {sshd.login} ({remote.url})."
+    """``add user@host`` exchanges the machines' keys over SSH; the host names the machine."""
+    added = sea.machine_add("", sshd.login)
+    fingerprint = mach.key_fingerprint(_key(remote))
+    assert added == f"Added 127.0.0.1: dialled at {remote.url}, key {fingerprint}."
+    assert mach.load_machines() == [
+        mach.Machine("127.0.0.1", remote.url, ssh=sshd.login, key=_key(remote)),
+    ]
+    assert sea.machine_list() == (
+        f"{_own_line()}\n"
+        f"127.0.0.1  ssh {sshd.login} ({remote.url})  key {fingerprint}  reachable"
     )
-    assert mach.load_machines() == [mach.Machine("127.0.0.1", remote.url, ssh=sshd.login)]
-    assert sea.machine_list() == f"127.0.0.1  ssh {sshd.login} ({remote.url})  reachable"
     rows = mach.fetch_history(mach.load_machines()[0], "", "", 10).rows
     assert [r["title"] for r in rows] == ["remote work"]
     mach.close_links()
@@ -109,12 +155,47 @@ def test_tools_add_an_ssh_machine_without_a_password(
     assert mach.load_machines() == []
 
 
+def test_a_machine_that_is_added_and_cannot_be_dialled_is_not_called_unregistered(
+    remote: RemoteDaemon, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The daemon took the enrolment over ssh and listens where this machine cannot dial it.
+
+    ``machine_add`` says that the machine is added, not that it is not
+    registered; ``machine_remove`` says that the machine, which does
+    not answer, could not be told.
+    """
+    addresses = sorted(_get_local_ips())
+    if not SSHD or not addresses:
+        pytest.skip("no sshd on this host, or no LAN address")
+    server = start_sshd(tmp_path, remote.home, host=addresses[0])
+    monkeypatch.setenv(mach.SSH_CONFIG_ENV, str(server.config))
+    try:
+        added = sea.machine_add("far", server.login)
+        removed = sea.machine_remove("far")
+    finally:
+        server.stop()
+
+    url = f"https://{addresses[0]}:{remote.port}"
+    assert added.startswith(
+        f"far is added, but its daemon answered the enrolment and cannot be dialled at {url} ("
+    )
+    assert re.fullmatch(
+        r"Removed machine 'far' from this machine only\. It could not be told \(.+\), so it "
+        r"still has this machine registered: remove this machine there as well\.",
+        removed,
+    ), removed
+
+
 def test_agent_lists_the_machines_and_finishes_with_the_text(
     remote: RemoteDaemon, tmp_path: Path,
 ) -> None:
     """With the SEA's configuration the model gets only finish and the registry tools."""
-    mach.add_machine("box", remote.url, "pw")
-    expected = f"<p>box  {remote.url}  reachable</p>"
+    mach.add_and_introduce("box", remote.url, "pw")
+    listed = (
+        f"{_own_line()}\n"
+        f"box  {remote.url}  key {mach.key_fingerprint(_key(remote))}  reachable"
+    )
+    expected = f"<p>{listed}</p>"
     script = [
         tool_call_body("machine_list", {}, prompt_tokens=300),
         finish_body(expected, prompt_tokens=400),
@@ -128,20 +209,22 @@ def test_agent_lists_the_machines_and_finishes_with_the_text(
     assert len(agentic) == 2
     for request in agentic:
         names = tool_names(request)
-        assert names == {"finish", "machine_add", "machine_remove", "machine_list"}, names
+        assert names == {
+            "finish", "machine_add", "machine_remove", "machine_rename", "machine_list",
+        }, names
         system = system_message(request)
         assert system.startswith(sea.SYSTEM_PROMPT)
     results = tool_results(agentic[1])
     assert len(results) == 1
     # The tool result is followed by the step/usage footer the agent appends.
-    assert results[0].startswith(f"box  {remote.url}  reachable\n")
+    assert results[0].startswith(f"{listed}\n")
 
 
 def test_agent_adds_an_ssh_machine_from_the_short_request(
     remote: RemoteDaemon, sshd: SshServer, tmp_path: Path,
 ) -> None:
     """``add user@host`` reaches ``machine_add`` with an empty name and no password."""
-    expected = f"<p>Registered machine '127.0.0.1' at ssh {sshd.login} ({remote.url}).</p>"
+    expected = "<p>Added 127.0.0.1.</p>"
     script = [
         tool_call_body(
             "machine_add", {"name": "", "address": sshd.login, "password": ""},
@@ -153,8 +236,11 @@ def test_agent_adds_an_ssh_machine_from_the_short_request(
     assert run.tools_hook is not None and run.system_prompt_hook is not None
     parsed, agentic = run_sea(run, script, tmp_path, max_steps=4)
     assert parsed["success"] is True and parsed["summary"] == expected
-    assert mach.load_machines() == [mach.Machine("127.0.0.1", remote.url, ssh=sshd.login)]
+    assert mach.load_machines() == [
+        mach.Machine("127.0.0.1", remote.url, ssh=sshd.login, key=_key(remote)),
+    ]
     results = tool_results(agentic[1])
     assert results[0].startswith(
-        f"Registered machine '127.0.0.1' at ssh {sshd.login} ({remote.url}).\n"
+        f"Added 127.0.0.1: dialled at {remote.url}, "
+        f"key {mach.key_fingerprint(_key(remote))}.\n"
     )

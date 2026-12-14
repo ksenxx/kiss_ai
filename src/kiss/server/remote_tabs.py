@@ -97,14 +97,15 @@ import json
 import logging
 import threading
 import uuid
+from dataclasses import replace
 from typing import Any
 
 from kiss.agents.sorcar.machines import Machine, MachineError
 from kiss.agents.sorcar.persistence import _record_steer_input, _task_user
 from kiss.server.json_printer import named_tab
 from kiss.server.machine_stream import DROPPED_FIELDS, MachineStream
-from kiss.server.remote_views import RemoteViews, registered_machine
-from kiss.server.task_runner import _MAX_PROMPT_ID_CHARS
+from kiss.server.remote_views import RemoteViews, registered_machine, registered_name
+from kiss.server.task_runner import _MAX_PROMPT_ID_CHARS, _client_task_id_of
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +118,7 @@ FORWARDED_COMMANDS = frozenset(
         "appendUserMessage",
         "interruptTool",
         "deleteSteerMessage",
+        "editSteerMessage",
         "forceSteerMessage",
         "worktreeAction",
         "getAdjacentTask",
@@ -153,7 +155,7 @@ text and a ``userAnswer`` an answer, not prompt history.
 """
 
 ROUTED_COMMANDS = FORWARDED_COMMANDS | {"closeTab", "newChat", "resumeSession"}
-"""The commands :meth:`RemoteTabs.route` looks at.
+"""The commands :meth:`RemoteTabs.route` looks at (``ServerApi.routed``).
 
 ``ready`` goes to :meth:`RemoteTabs.replay_bindings` and :meth:`RemoteTabs.replay_to`.
 """
@@ -255,9 +257,25 @@ class RemoteTab(MachineStream):
             Held too while a ``submit`` or ``run`` drops the pin and is
             sent (:meth:`RemoteTabs.route`): the task takes the pin off
             the machine's tab, and a replay of the pin sent after it
-            would put it back there alone.
+            would put it back there alone.  And while the resume that
+            joined a sub-agent tab to the stream is sent
+            (:meth:`RemoteTabs._resume`).
+            Each of them is sent only while the tab is the stream's
+            (:meth:`has`), and the ``closeTab`` of a tab that left it
+            is sent under it too (:meth:`RemoteTabs._unbind`): what was
+            being sent reaches the machine before the close, and
+            nothing after it, which would open the tab there again.
             Taken while holding no other lock, never by the relay
             thread.
+        titled_by: The command the root tab is titled after: the
+            ``submit``, ``run`` or click's ``resumeSession`` that bound
+            it last (:meth:`RemoteTabs._publish`).  A click that
+            another command followed before it was sent is not sent
+            (:meth:`RemoteTabs._resume`): the tab would show its chat
+            under the title of the other.
+        run_token: The token of the API client's ``run`` that bound the
+            root tab last (``""``: a page's command did): the run that
+            client's ``closeTab`` names (:meth:`RemoteTabs._unbind`).
         displaced_titles: By tab (the root tab or a sub-agent tab the
             stream relays), what the latest forwarded ``submit`` of
             that tab did to the registry: the id the submit was
@@ -321,8 +339,8 @@ class RemoteTab(MachineStream):
         """Connect to *machine* and start relaying its frames for *tab_id*, a tab of *user*.
 
         Raises:
-            MachineError: When the machine is unreachable or rejects the
-                password.
+            MachineError: When the machine is unreachable or refuses the
+                link.
         """
         self.tab_id = tab_id
         self.user = user
@@ -342,6 +360,8 @@ class RemoteTab(MachineStream):
         self.chat_id = ""
         self.shown_task_id = ""
         self.navigation = threading.Lock()
+        self.titled_by: dict[str, Any] | None = None
+        self.run_token = ""
         self.displaced_titles: dict[str, tuple[str, str, int]] = {}
         self.earlier_titles: dict[str, list[tuple[str, str]]] = {}
         self.replay_sinks: dict[str, str] = {}
@@ -394,6 +414,10 @@ class RemoteTab(MachineStream):
         if asker_id:
             self.asker_replay_ids[replay_id] = asker_id
         cmd["replayId"] = replay_id
+
+    def has(self, tab_id: str) -> bool:
+        """Whether the stream is in service and *tab_id* one of its tabs (under ``lock``)."""
+        return not self.retired and tab_id in self.tab_ids
 
     def name_view(self, resume: dict[str, Any]) -> bool:
         """Make the ``resumeSession`` *resume* one of what the root tab shows.
@@ -674,7 +698,13 @@ class RemoteTabs:
         (the machine's chat is replayed into the tab); one of a
         sub-agent task joins its tab to the stream; ``resumeSession``
         of anything else, ``newChat`` and ``closeTab`` unbind the tab
-        and are still handled here.
+        and are still handled here.  Not a ``closeTab`` sent again (its
+        page never saw the answer): that close was decided when it came
+        first (:meth:`~kiss.server.tab_registry.TabRegistry.close_tab`),
+        and a machine the tab was bound to since, on another surface,
+        is not its to leave.  Nor is the tab an API client's to close
+        once another command took it from the client's run: that
+        ``closeTab`` is consumed (:meth:`_unbind`).
 
         Returns:
             True when the command was consumed (forwarded, or refused
@@ -688,9 +718,15 @@ class RemoteTabs:
             return False
         if name == "resumeSession":
             return self._resume(tab_id, str(cmd.get("taskId", "") or ""), conn_id, cmd)
-        if name in ("closeTab", "newChat"):
-            self._unbind(tab_id, forward_close=name == "closeTab")
+        if name == "newChat":
+            self._unbind(tab_id)
             return False
+        if name == "closeTab":
+            ack = cmd.get("ack")
+            return not self._unbind(
+                tab_id, forward_close=True, run_token=_client_task_id_of(cmd),
+                ack=ack if isinstance(ack, str) else "",
+            )
         if name in BINDING_COMMANDS:
             machine_name = str(cmd.get("machine", "") or "")
             if not machine_name:
@@ -741,9 +777,13 @@ class RemoteTabs:
         # The pin is dropped and the task sent as one step
         # (:attr:`RemoteTab.navigation`): a replay that read the pin
         # before is sent before the task, whose run takes the pin off
-        # the machine's tab too, never after it.
+        # the machine's tab too, never after it.  A tab that left the
+        # stream since its bind (another page closed it) sends nothing:
+        # the task would open it on the machine again.
         with tab.navigation:
             with tab.lock:
+                if not tab.has(tab_id):
+                    return True
                 # The new task becomes the chat's latest: no pin to replay.
                 tab.shown_task_id = ""
             self._forward(tab, tab_id, cmd)
@@ -814,7 +854,11 @@ class RemoteTabs:
         announced it, gives up that tab alone
         (:meth:`_take_off`), and a stream the remote dropped meanwhile
         (its relay thread ran :meth:`dropped` before this registration)
-        refuses the run instead of binding.  An unbind landing after the
+        refuses the run instead of binding.  The new stream relays
+        nothing until that is decided
+        (:attr:`~kiss.server.machine_stream.MachineStream.registered`):
+        the machine sends the tab's frames to every stream dialled for
+        it, and one that is not kept relays none.  An unbind landing after the
         registration stands the bind down at its publication
         (:meth:`_publish`), and a command's unbind that landed since
         this command's dispatch began (:meth:`expect_bind`) before it
@@ -827,6 +871,16 @@ class RemoteTabs:
         already on the machine goes on without the warm-up.
         """
         machine = registered_machine(machine_name)
+        # The machine the sender meant (``machineId``: its key, or its
+        # address): the name may be another machine's since it was read.
+        meant = str(cmd.get("machineId", "") or "")
+        if machine is not None and meant and meant not in (machine.key, machine.address()):
+            self._backend._agent_server._refuse_run(
+                tab_id,
+                f"{machine_name} names another machine than when the task was sent",
+                cmd=cmd,
+            )
+            return None
         if machine is None:
             self._backend._agent_server._refuse_run(
                 tab_id,
@@ -890,7 +944,8 @@ class RemoteTabs:
                 with self._lock:
                     stood_down = self._closing or self._unbinds.get(tab_id, 0) != unbinds
                     winner = self._own(tab_id)
-                    if winner is not None and winner.machine == machine:
+                    # The machine as dialled: an older version's entry got its key at that dial.
+                    if winner is not None and winner.machine == tab.machine:
                         same = winner
                     elif not stood_down:
                         with tab.lock:
@@ -910,6 +965,12 @@ class RemoteTabs:
                             displaced, orphans = self._take_off(tab_id)
                             self._tabs[tab_id] = tab
                             self._views.bind(tab_id, machine.name)
+                    if self._tabs.get(tab_id) is not tab:
+                        with tab.lock:
+                            tab.retired = True
+                    # Decided: the frames the machine sent it meanwhile are
+                    # relayed by the stream that has the tab, this one or not.
+                    tab.registered.set()
                 if displaced is not None:
                     self._end_stream(displaced, orphans)
                 if stood_down or same is not None or lost:
@@ -921,11 +982,17 @@ class RemoteTabs:
                 if same is not None:
                     tab = same
                 announce = same is None
+                if announce:
+                    self._renamed_meanwhile(tab_id, tab)
             # Registered before the binding is announced: a local client's
             # delivery is narrowed to the tabs it can show.  A sub-agent
             # run (``parentTaskId``) gets no top-level tab, as one running
             # here does not: the surfaces open its nested tab under the
             # caller on the relayed ``new_tab``.
+            with self._lock:
+                # Whose tab it is from here on, to an API client's close of it.
+                binds = cmd.get("type") in BINDING_COMMANDS
+                tab.run_token = _client_task_id_of(cmd) if binds else ""
             if not cmd.get("parentTaskId") and not self._publish(tab_id, tab, cmd, title):
                 return None
             if announce:
@@ -944,9 +1011,31 @@ class RemoteTabs:
         # The run is forwarded only once the machine's pages are watched
         # (a stream that could not be opened for an earlier bind is
         # tried again): the page its agent opens for the user must not
-        # slip by before the stream is subscribed.
-        self._views.open_for(machine.name)
+        # slip by before the stream is subscribed.  Under the name the
+        # machine has by now (:meth:`_renamed_meanwhile`).
+        self._views.open_for(tab.machine.name)
         return tab
+
+    def _renamed_meanwhile(self, tab_id: str, tab: RemoteTab) -> None:
+        """Call the machine of the stream just bound to *tab_id* what the registry calls it now.
+
+        The bind dialled outside the lock with the registration it read
+        first, and :meth:`rename_machine` visits the tabs registered so
+        far: a rename that landed in between missed this one.  The
+        registry is written before that visit, so the look here, after
+        the tab is registered, misses no rename: one written later
+        finds the tab.  Nobody is told here: the bind announces the
+        tab's machine next.  Blocking: it reads the registry.
+        """
+        dialled = tab.machine
+        name = registered_name(dialled)
+        if name == dialled.name:
+            return
+        with self._lock:
+            # Unless it was unbound, or the rename found it after all, meanwhile.
+            if self._tabs.get(tab_id) is tab and tab.machine.name == dialled.name:
+                tab.machine = replace(tab.machine, name=name)
+                self._views.bind(tab_id, name)
 
     def _own(self, tab_id: str) -> RemoteTab | None:
         """Return the stream *tab_id* is bound by, under the lock.
@@ -1127,25 +1216,61 @@ class RemoteTabs:
         self._announce(tab.tab_id, None)
         self._views.release(tab.machine.name)
 
-    def _unbind(self, tab_id: str, forward_close: bool = False) -> None:
+    def _unbind(
+        self, tab_id: str, forward_close: bool = False, run_token: str = "", ack: str = "",
+    ) -> bool:
         """Take *tab_id* off its stream: a bound tab's stream ends, a sub-agent tab leaves it.
 
-        With *forward_close* the remote daemon closes the tab too.
+        With *forward_close* the remote daemon closes the tab too: told
+        after what the stream was sending for the tab, the last it is
+        sent for it (:attr:`RemoteTab.navigation`).
         Either way every client is told the tab is on no machine any
         more, before what the tab shows next (a task of this machine).
+
+        *run_token* names the run of the API client whose close this is
+        (``daemon_client.run`` closes its tab once its run is over).
+        The tab is that run's until another command binds it
+        (:attr:`RemoteTab.run_token`) or starts to (:meth:`expect_bind`,
+        ``_connecting``): from then on the close leaves the tab, its
+        stream and the binds of it alone, as it leaves a run started
+        since in a tab of this machine alone
+        (``AgentServer._close_tab``).  The machine is told the run too,
+        and decides the same way.
+
+        *ack* is the token of a page's ``closeTab``.  One decided before
+        (:meth:`~kiss.server.tab_registry.TabRegistry.close_decided`)
+        unbinds nothing, and that is read in the critical section that
+        unbinds: a delivery that waited for the lock while another one
+        closed the tab leaves a binding made since alone.
+
+        Returns:
+            False when the tab was left to the command that took it.
         """
+        close = {"type": "closeTab", "tabId": tab_id}
         with self._lock:
+            if ack and self._backend._agent_server.tab_registry.close_decided(tab_id, ack):
+                return True
             tab = self._tabs.get(tab_id)
+            if run_token:
+                close["taskId"] = run_token
+                with self._expected_lock:
+                    binding = tab_id in self._connecting or tab_id in self._expected.values()
+                if binding or (
+                    tab is not None and (tab.tab_id != tab_id or tab.run_token != run_token)
+                ):
+                    return False
             ended, orphans = self._detach(tab_id, closed=forward_close)
         if forward_close and tab is not None:
-            try:
-                tab.send({"type": "closeTab", "tabId": tab_id})
-            except MachineError:
-                pass
+            with tab.navigation:
+                try:
+                    tab.send(close)
+                except MachineError:
+                    pass
         if ended is not None:
             self._end_stream(ended, orphans)
         elif tab is not None:
             self._announce(tab_id, None)
+        return True
 
     def _displace_locked(self, tab: RemoteTab) -> list[tuple[RemoteTab, list[str], int]]:
         """Under the lock: take the user's other tabs showing *tab*'s chat off their streams.
@@ -1248,6 +1373,7 @@ class RemoteTabs:
         with self._lock:
             if self._tabs.get(tab_id) is not tab:
                 return False
+            tab.titled_by = cmd
             old_title = self._registry_title(tab_id)
             with registry._lock:  # the stamp found and the one given: one step
                 before = registry.generation(tab_id)
@@ -1279,6 +1405,7 @@ class RemoteTabs:
                     tab.earlier_titles[tab_id] = [*earlier, latest[:2]]
                 tab.displaced_titles[tab_id] = (prompt_id, old_title, generation)
         if changed:
+            registry.flush()  # with the locks free (:meth:`TabRegistry.flush`)
             server._publish_tabs_state()
         return True
 
@@ -1353,6 +1480,7 @@ class RemoteTabs:
                 tab.displaced_titles[tab_id] = (*earlier.pop(), stamp)
                 tab.earlier_titles[tab_id] = earlier
         if restored:
+            registry.flush()  # with the locks free (:meth:`TabRegistry.flush`)
             server._publish_tabs_state()
 
     def settle_titles(self, tab: RemoteTab, tab_id: str, prompt_ids: list[Any]) -> None:
@@ -1519,17 +1647,26 @@ class RemoteTabs:
         for the chat it showed: a machine's chat that is another one
         drops them, as a local chat does in the registry itself (the
         entry of a bound tab names no chat, so the registry cannot
-        tell).
+        tell).  A click overtaken between its bind and its turn to be
+        sent changes nothing: its tab left the stream (closed, or
+        showing a chat of this machine, whose picks stay), or another
+        command titled the tab since (:attr:`RemoteTab.titled_by`).
         """
         machine_name = str(cmd.get("machine", "") or "")
         if machine_name:
             tab = self._bind(tab_id, machine_name, cmd, str(cmd.get("title", "") or ""))
             if tab is None:
                 return True
+            server = self._backend._agent_server
             # Recorded and sent as one step (:attr:`RemoteTab.navigation`):
             # the machine's tab ends on the chat recorded last.
             with tab.navigation:
                 with self._lock:
+                    if self._tabs.get(tab_id) is not tab or tab.titled_by is not cmd:
+                        # Overtaken since its bind: the tab left the stream
+                        # (closed, or showing a chat of this machine), or
+                        # is titled after a later click or task.
+                        return True
                     with tab.lock:
                         # The tab shows this chat, at this task, from here on
                         # (a later ``ready`` replays those); taken from the
@@ -1546,9 +1683,14 @@ class RemoteTabs:
                     # that claims it, so two resumes of the chat racing
                     # each other leave exactly one tab.
                     displaced = self._displace_locked(tab)
+                    # While the tab is the stream's: what is picked in it
+                    # later is picked for the chat it shows then.
+                    unpicked = another_chat and server.tab_registry.pick(
+                        tab_id, work_dir="", model="", save=False,
+                    )
                 self._close_displaced(displaced)
-                server = self._backend._agent_server
-                if another_chat and server.tab_registry.pick(tab_id, work_dir="", model=""):
+                if unpicked:
+                    server.tab_registry.flush()  # with the router's lock free
                     server._publish_tabs_state()
                 self._forward(tab, tab_id, cmd)
             return True
@@ -1615,8 +1757,6 @@ class RemoteTabs:
                     tab.tab_ids.add(tab_id)
                     tab.task_ids.add(task_id)
                     tab.announced.pop(task_id, None)
-                    if conn_id:
-                        tab.stamp_replay(cmd, conn_id)
                     # The tab is the stream's machine's from here on (a
                     # sub-agent tab joining its parent's stream, or a
                     # root tab moved to another): told before its
@@ -1645,7 +1785,18 @@ class RemoteTabs:
                 # chat's transcript, as a bound tab's unbinding is.
                 self._announce(tab_id, None)
             return False
-        self._forward(tab, tab_id, cmd)
+        # Sent as a step of the stream's (:attr:`RemoteTab.navigation`),
+        # while the tab is still on it: the machine was told to close a
+        # tab that another page closed since it joined, and this resume
+        # would open it there again.  Its answer is routed only once it
+        # is sent: no machine ends the replay of a resume it never got.
+        with tab.navigation:
+            with tab.lock:
+                if not tab.has(tab_id):
+                    return True
+                if conn_id:
+                    tab.stamp_replay(cmd, conn_id)
+            self._forward(tab, tab_id, cmd)
         return True
 
     def _fetch(self, tab: RemoteTab, tab_id: str, conn_id: str, cmd: dict[str, Any]) -> None:
@@ -1662,11 +1813,14 @@ class RemoteTabs:
         when taken for a resume of a local chat.  A reconnecting API
         caller's (``recovery``) names its run, for which the machine
         publishes nothing: sent as it is while the tab shows the run's
-        chat.  A tab that shows no chat yet, or no longer the caller's,
-        has nothing to send: the fetch changes nothing.
+        chat.  A tab that left the stream meanwhile, shows no chat yet,
+        or no longer the caller's, has nothing to send: the fetch
+        changes nothing.
         """
         with tab.navigation:
             with tab.lock:
+                if not tab.has(tab_id):
+                    return
                 if tab_id == tab.tab_id:
                     if cmd.get("recovery"):
                         if str(cmd.get("chatId") or cmd.get("id") or "") != tab.chat_id:
@@ -1821,10 +1975,11 @@ class RemoteTabs:
             # What the tab shows is read and its replay sent as one step
             # (:attr:`RemoteTab.navigation`): the machine takes the replay
             # as navigation, and one sent after a click it predates would
-            # switch the machine's tab back to the chat the click left.
+            # switch the machine's tab back to the chat the click left;
+            # one sent after the tab's close would open it there again.
             with tab.navigation:
                 with tab.lock:
-                    if not tab.name_view(resume):
+                    if not tab.has(tab_id) or not tab.name_view(resume):
                         continue
                     tab.stamp_replay(resume, conn_id)
                 try:
@@ -1863,6 +2018,25 @@ class RemoteTabs:
     def _tell_machine(self, tab_id: str, machine_name: str) -> None:
         """Tell the clients of *tab_id*'s user that the tab is on *machine_name* (``""``: none)."""
         self.deliver("", _tab_machine_frame(tab_id, machine_name), tab_id)
+
+    def rename_machine(self, name: str, new_name: str) -> None:
+        """The registered machine *name* is called *new_name* now: its tabs stay bound to it.
+
+        Every stream to the machine carries the registration under its
+        new name, so the next command of a tab (which names the machine
+        as the registry does) finds the tab bound to it and keeps the
+        stream (:meth:`_bind`), and the clients of each of its tabs are
+        told the binding's new name.  The views follow
+        (:meth:`RemoteViews.rename_machine`).
+        """
+        with self._lock:
+            # A stream is listed under the id of each of its tabs.
+            tab_ids = [tab_id for tab_id, tab in self._tabs.items() if tab.machine.name == name]
+            for tab_id in tab_ids:
+                tab = self._tabs[tab_id]
+                tab.machine = replace(tab.machine, name=new_name)
+                self._tell_machine(tab_id, new_name)
+        self._views.rename_machine(name, new_name)
 
     def deliver(self, tab_id: str, text: str, about: str = "") -> None:
         """Send one frame of the remote daemon, stamped with *tab_id*, to every client.

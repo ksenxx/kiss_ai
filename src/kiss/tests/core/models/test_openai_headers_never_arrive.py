@@ -470,6 +470,28 @@ class TestChatCompletionsHeadersNeverArrive:
         model.initialize("Say something.")
         _assert_trickling_header_is_cut_then_the_instance_recovers(model, stop)
 
+    def test_a_trickling_header_of_a_request_sent_once_is_cut_after_one_attempt(self) -> None:
+        """The opening deadline of a request sent once has no retry (nor its backoff) in it.
+
+        Its client makes no second attempt (``Model.send_once``), so the
+        header gets one stall timeout, not the two and a half seconds of
+        a request the SDK would send again.
+        """
+        model = OpenAICompatibleModel(
+            _MODEL,
+            base_url="http://127.0.0.1:9/v1",
+            api_key="test-key",
+            model_config={"stream_stall_timeout": _STALL_TIMEOUT},
+            token_callback=lambda _t: None,
+        )
+        model.send_once = True
+        model.initialize("Say something.")
+        with _TricklingHeaderServer() as server:
+            model.base_url = server.base_url
+            error, elapsed = _run_with_deadline(model.generate)
+        _assert_stalled(error, elapsed)
+        assert elapsed < 2 * _STALL_TIMEOUT + 0.5, f"waited {elapsed:.2f}s for a retry never made"
+
     def test_non_streaming_call_keeps_the_long_client_timeout(self) -> None:
         """Without a token callback the stall timeout must not apply.
 

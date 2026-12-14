@@ -37,10 +37,14 @@
 # probe rsorcar feeds to ``bash -s`` against the fake remote HOME and the scp
 # stub records what it is asked to copy, so the test sees this machine's keys
 # travel to a remote without any (tests 1 and 10) and stay home when the
-# remote already has keys of its own — in ~/.kiss/api_keys.env (test 8), in
-# its ~/.bashrc or fish config (test 12) — even from a machine without any
-# key of its own (test 9); a key store the probe cannot read stops the
-# deploy (test 13).
+# remote already has keys of its own — in ~/.kiss/api_keys.env (test 8),
+# sealed by its daemon (test 8b: the real kiss.core.key_store seals the fake
+# home's store; test 8c: sealed and not printable there, which keeps them
+# too), in its ~/.bashrc or fish config (test 12) — even from a
+# machine without any key of its own (test 9); a key store the probe cannot
+# read stops the deploy (test 13).  A key store this machine keeps sealed is
+# read through its bin/kiss-keys and travels as the plain file (test 14); one
+# that cannot be printed stops the deploy before a key file is copied (test 15).
 set -e
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -180,11 +184,13 @@ case "\$cmd" in
     *) [ -t 0 ] || cat >/dev/null; exit 0 ;;
 esac
 EOF
-    # scp stub: copies nothing, records what rsorcar asked it to copy.
+    # scp stub: copies nothing, records what rsorcar asked it to copy, and
+    # keeps the key store it is handed where a test can read it.
     cat > "$fix/bin/scp" <<SCP
 #!/bin/bash
 while [[ "\${1:-}" == -* ]]; do shift; done
 printf '%s\n' "\$*" >> "$fix/scp-args.txt"
+[[ "\$1" != */api_keys.env ]] || cp "\$1" "$fix/shipped-keys.env"
 exit 0
 SCP
     printf '#!/bin/bash\nprintf 200\n' > "$fix/bin/curl"
@@ -201,6 +207,17 @@ run_rsorcar() {
     SORCAR_NO_BROWSER=1 SORCAR_SKIP_GITHUB_AUTH="${SORCAR_SKIP_GITHUB_AUTH:-1}" \
     SORCAR_PASSWORD="$FAKE_PW" \
         bash "$rsorcar" user@fakehost 2>&1
+}
+
+# Seal $2 as the key store of the KISS home $1, as the kiss-web daemon does:
+# api_keys.env becomes the loader and bin/kiss-keys prints the text.  The seal
+# needs the project's Python: pytest hands over its own, a run by hand takes
+# the checkout's.
+seal_keys() {
+    chmod 700 "$1"
+    PYTHONPATH="$REPO_ROOT/src" "${KISS_TEST_PYTHON:-$REPO_ROOT/.venv/bin/python}" -c \
+        'import sys; from pathlib import Path; from kiss.core import key_store; key_store.write(Path(sys.argv[1]), sys.argv[2])' \
+        "$1" "$2" || fail "could not seal the key store of $1 (set KISS_TEST_PYTHON to the project's Python)"
 }
 
 # --- Test 0: a remote still holding ~/.kiss/sorcar.db gets it renamed ---------
@@ -548,6 +565,42 @@ $OUT"
 finished || fail "the deploy did not finish"
 pass "a remote that already has API keys keeps them; this machine's are not copied"
 
+# --- Test 8b: ... also once its daemon has sealed them --------------------------
+# The remote's api_keys.env is then the loader, which holds no key: the probe
+# counts what the remote's own bin/kiss-keys prints.
+make_env "$WORK/hassealed"
+populate_checkout "$WORK/hassealed/checkout" 0 "$WORK/hassealed"
+seal_keys "$WORK/hassealed/rhome/.kiss" $'export REMOTE_API_KEY=r\nexport REMOTE_TOKEN=t'
+OUT=$(run_rsorcar "$WORK/hassealed" "$WORK/hassealed/checkout/rsorcar") || fail "rsorcar failed against a remote with sealed keys:
+$OUT"
+echo "$OUT" | grep -q "user@fakehost already has API keys (2 found)" \
+    || fail "the remote's sealed keys were not found:
+$OUT"
+echo "$OUT" | grep -q "Copying API keys" && fail "this machine's keys were copied over the remote's sealed ones"
+finished || fail "the deploy did not finish"
+pass "a remote whose daemon has sealed its API keys keeps them; this machine's are not copied"
+
+# --- Test 8c: ... and when the remote cannot print what it has sealed ------------
+# The program that prints the sealed keys is gone (as it is in effect when the
+# Python environment it runs was removed).  The remote still has a key store
+# of its own: nothing is copied, and the deploy goes on to the install, which
+# is what repairs such a remote.
+rm "$WORK/hassealed/rhome/.kiss/bin/kiss-keys"
+: > "$WORK/hassealed/scp-args.txt"
+OUT=$(run_rsorcar "$WORK/hassealed" "$WORK/hassealed/checkout/rsorcar") || fail "rsorcar stopped at a remote that cannot print its sealed keys:
+$OUT"
+echo "$OUT" | grep -q "user@fakehost keeps its API keys sealed and did not print them" \
+    || fail "no warning for a remote that cannot print its sealed keys:
+$OUT"
+echo "$OUT" | grep -qF "the keys sealed in $WORK/hassealed/rhome/.kiss/api_keys.env.kpq were not printed" \
+    || fail "the remote's own reason was not shown:
+$OUT"
+echo "$OUT" | grep -q "Copying API keys" && fail "this machine's keys were copied to a remote that keeps sealed ones"
+grep -qE 'api_keys\.env|\.zshrc' "$WORK/hassealed/scp-args.txt" \
+    && fail "a key file was handed to scp for a remote that keeps sealed keys: $(cat "$WORK/hassealed/scp-args.txt")"
+finished || fail "the deploy did not finish"
+pass "a remote that cannot print its sealed API keys keeps them, and the deploy goes on"
+
 # --- Test 9: ... even when this machine has no keys at all ---------------------
 # Local key discovery is skipped, so its "No API keys found" error cannot fire.
 make_env "$WORK/nolocal"
@@ -643,6 +696,55 @@ $OUT"
     finished && fail "the deploy went on although it had stopped"
     pass "a remote key store the probe cannot read stops the deploy"
 fi
+
+# --- Test 14: keys this machine keeps sealed are shipped --------------------------
+# The kiss-web daemon here has sealed the store, so api_keys.env is the
+# loader; a line written into that file since counts too, and beats the
+# sealed value of its variable.  What travels is the plain file, as before.
+make_env "$WORK/sealed"
+populate_checkout "$WORK/sealed/checkout" 0 "$WORK/sealed"
+seal_keys "$WORK/sealed/home/.kiss" $'export FAKE_API_KEY=sealed\nexport SEALED_TOKEN="s t"'
+echo 'export FAKE_API_KEY=plain' >> "$WORK/sealed/home/.kiss/api_keys.env"
+OUT=$(run_rsorcar "$WORK/sealed" "$WORK/sealed/checkout/rsorcar") || fail "rsorcar failed from a machine with a sealed key store:
+$OUT"
+echo "$OUT" | grep -q "Copying API keys (2 exported variables) to user@fakehost" \
+    || fail "the keys sealed on this machine were not copied:
+$OUT"
+[[ "$(cat "$WORK/sealed/shipped-keys.env")" == $'export FAKE_API_KEY=plain\nexport SEALED_TOKEN="s t"' ]] \
+    || fail "what was shipped is not the text of the sealed store: $(cat "$WORK/sealed/shipped-keys.env")"
+finished || fail "the deploy did not finish"
+pass "a key store sealed on this machine is shipped as the plain file, with the lines written beside the seal"
+
+# --- Test 15: a sealed store that cannot be printed stops the deploy ---------------
+# Its program is gone.  The rc file holds a key as well: shipped alone it
+# would pass for this machine's keys, so no key file is copied at all.
+make_env "$WORK/unprintable"
+populate_checkout "$WORK/unprintable/checkout" 0 "$WORK/unprintable"
+seal_keys "$WORK/unprintable/home/.kiss" 'export FAKE_API_KEY=sealed'
+rm "$WORK/unprintable/home/.kiss/bin/kiss-keys"
+echo 'export LOCAL_RC_TOKEN=t' > "$WORK/unprintable/home/.zshrc"
+if OUT=$(run_rsorcar "$WORK/unprintable" "$WORK/unprintable/checkout/rsorcar"); then
+    fail "rsorcar went on although this machine's sealed key store cannot be printed"
+fi
+{ echo "$OUT" | grep -qF "they are sealed in $WORK/unprintable/home/.kiss/api_keys.env.kpq" \
+    && echo "$OUT" | grep -qF "Run 'uv run kiss-keys export' in $WORK/unprintable/checkout"; } \
+    || fail "no clear error for a sealed key store that cannot be printed:
+$OUT"
+echo "$OUT" | grep -q "Copying API keys" && fail "keys were copied although the sealed store could not be printed"
+if [[ -e "$WORK/unprintable/scp-args.txt" ]] && grep -qE 'api_keys\.env|\.zshrc' "$WORK/unprintable/scp-args.txt"; then
+    fail "a key file was handed to scp although the sealed store could not be printed"
+fi
+finished && fail "the deploy went on although it had stopped"
+# The sealed file alone is a store too: with the loader and the rc file gone
+# the answer is the same one, not "No API keys found".
+rm "$WORK/unprintable/home/.kiss/api_keys.env" "$WORK/unprintable/home/.zshrc"
+if OUT=$(run_rsorcar "$WORK/unprintable" "$WORK/unprintable/checkout/rsorcar"); then
+    fail "rsorcar went on although the sealed file is all this machine has"
+fi
+echo "$OUT" | grep -q "Could not read this machine's API keys" \
+    || fail "a sealed file without its loader was not taken for a key store:
+$OUT"
+pass "a key store sealed on this machine that cannot be printed stops the deploy before a key file is copied"
 
 echo
 echo "ALL TESTS PASSED"

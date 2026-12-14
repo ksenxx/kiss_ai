@@ -11,7 +11,9 @@ Two stores travel.  The task history (``history.db``: ``task_history``,
 compressed, and a deleted task stays deleted everywhere.  The memory
 (``memories/``) is a directory of pages where the newest ``updated`` stamp
 wins and deletions travel as tombstones (``merge_memory_pages``); only the
-pages whose content hash differs travel (:mod:`memory_delta`).
+pages whose content hash differs travel (:mod:`memory_delta`), and a
+peer's copy of a page another peer holds in another version
+(:func:`memory_delta.contested`).
 
 Every machine is reached over one multiplexed ssh connection
 (:class:`SshPeer`) and the machines are worked on at once, in three
@@ -58,6 +60,7 @@ thread the stopped run no longer waits for.
 
 from __future__ import annotations
 
+import copy
 import io
 import json
 import shlex
@@ -182,7 +185,7 @@ def unfinished_tasks(delta_path: str, now: float) -> list[str]:
             ``events`` with the source's columns, only the rows about to travel).
         now: The source machine's clock, seconds since the epoch.
     """
-    conn = sqlite3.connect(f"file:{delta_path}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"{Path(delta_path).absolute().as_uri()}?mode=ro", uri=True)
     try:
         tables = _tables(conn)
         if "task_history" not in tables:
@@ -223,6 +226,20 @@ def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
     return {str(row[1]) for row in conn.execute(f'PRAGMA table_info("{table}")')}
 
 
+class PeerLocation(Location):
+    """A peer's history database, its host and its path given apart.
+
+    ``Location`` reads both out of one ``host:path`` text, which it
+    splits at the first colon: an IPv6 address has colons of its own.
+    """
+
+    def __init__(self, host: str, path: str) -> None:
+        """Name the database at *path* on *host*, the ``[user@]host`` ssh is given."""
+        self.spec = f"{host}:{path}"
+        self.host = host
+        self.path = path
+
+
 class LockedRunner(PeerRunner):
     """A peer's ``sync_db`` runner that takes a lock around merges into this machine's database."""
 
@@ -240,6 +257,27 @@ class LockedRunner(PeerRunner):
                 super().run(location, phase, args, inp, out)
         else:
             super().run(location, phase, args, inp, out)
+
+
+class _RunStop(threading.Event):
+    """The Stop of a run: set at the run's end, and once a Stop of the thread it runs on is.
+
+    The workers see neither the Stop of the task the run was called in
+    nor that of its tool call, and the thread of the run looks at them
+    once per slice of its wait.  A worker that asks this event, as it
+    starts and before each ssh, has their answer as of that moment.
+    """
+
+    def __init__(self) -> None:
+        """Only :meth:`set` stops the run until :meth:`PeerSync.run` names its thread's Stops."""
+        super().__init__()
+        self.callers: list[threading.Event] = []
+
+    def is_set(self) -> bool:
+        """Whether the run was stopped; a Stop of its thread found now is passed on to waiters."""
+        if not super().is_set() and any(stop.is_set() for stop in self.callers):
+            self.set()
+        return super().is_set()
 
 
 class PeerSync:
@@ -280,7 +318,7 @@ class PeerSync:
         self.daemon_ports: dict[str, int | None] = {}
         self.dry_run = dry_run
         self.lock = threading.Lock()
-        self.cancel = threading.Event()
+        self.cancel = _RunStop()
         self.control_dir = control_directory()
         self.reports: list[PeerReport] = []
         self.peers: list[tuple[SshPeer, PeerReport]] = []
@@ -311,14 +349,15 @@ class PeerSync:
 
     def remote_db(self, peer: SshPeer) -> Location:
         """A peer's history database."""
-        return Location(f"{peer.login}:{self.remote_homes[peer.name]}/{HISTORY_DB}")
+        return PeerLocation(peer.login, f"{self.remote_homes[peer.name]}/{HISTORY_DB}")
 
     def run(self) -> list[PeerReport]:
         """Sync every machine: connect to all, pull from all of them, then push the union to all.
 
         The Stop of the calling thread's task, or of the tool call it is
         in, stops the run (:attr:`cancel`).  Both are looked up here, on
-        the thread they belong to: the workers cannot see them.
+        the thread they belong to: the workers cannot see them, and ask
+        :attr:`cancel` instead.
 
         Returns:
             The per-machine reports; a machine that failed carries the error
@@ -328,7 +367,7 @@ class PeerSync:
         Raises:
             ToolCallInterrupted: When the tool call the run is in was stopped.
         """
-        stops = [
+        self.cancel.callers = [
             event
             for event in (
                 stop_signal.get_thread_stop_event(),
@@ -338,11 +377,11 @@ class PeerSync:
         ]
         pool = ThreadPoolExecutor(max_workers=max(1, len(self.peers)))
         try:
-            self._wave(pool, self.connect, stops)
+            self._wave(pool, self.connect)
             skews = [0.0] + [report.skew for _, report in self.peers if not report.error]
             self.tolerance = round(max(skews) - min(skews), 3)
-            self._wave(pool, self.pull, stops)
-            self._wave(pool, self.push, stops)
+            self._wave(pool, self.pull)
+            self._wave(pool, self.push)
         finally:
             # The run is over, however it ended: nothing of it starts from
             # here on, and a worker a Stop left behind is not waited for.
@@ -350,12 +389,14 @@ class PeerSync:
             # ended kept this thread in a wait no Stop reaches.
             self.cancel.set()
             pool.shutdown(wait=False, cancel_futures=True)
-            for peer, _ in self.peers:
-                peer.close()
+            # All at once: a master that does not answer keeps its close
+            # waiting for CLOSE_SECONDS, which one after another added up.
+            with ThreadPoolExecutor(max_workers=max(1, len(self.peers))) as closing:
+                list(closing.map(SshPeer.close, [peer for peer, _ in self.peers]))
             shutil.rmtree(self.control_dir, ignore_errors=True)
         return self.reports
 
-    def _wave(self, pool: ThreadPoolExecutor, wave: Any, stops: list[threading.Event]) -> None:
+    def _wave(self, pool: ThreadPoolExecutor, wave: Any) -> None:
         """Run *wave* for every peer not yet failed, all at once, to the last one's end or a Stop.
 
         The wait is taken in slices, between which a Stop is seen and an
@@ -364,48 +405,60 @@ class PeerSync:
         pool's or a future's lock, it left the lock held and a worker
         blocked on it for good.
 
-        A peer whose worker a Stop left running is reported as stopped.
+        A Stop keeps the workers of the wave that have not started from
+        starting anything (:meth:`_guarded`), whether it was pressed
+        before the wave or while its workers were handed out: the peers
+        are reported as stopped.  So is a peer whose worker a Stop left
+        running.  Each worker fills in a copy of its peer's report,
+        taken over once the worker has ended: one left running changes
+        nothing in the reports the run has returned by then.
 
         Raises:
             ToolCallInterrupted: When the tool call the run is in was stopped.
         """
         started = [(peer, report) for peer, report in self.peers if not report.error]
+        drafts = [copy.deepcopy(report) for _, report in started]
         futures = [
-            tool_interrupt.call_without_injection(pool.submit, self._guarded, wave, peer, report)
-            for peer, report in started
+            tool_interrupt.call_without_injection(pool.submit, self._guarded, wave, peer, draft)
+            for (peer, _), draft in zip(started, drafts, strict=True)
         ]
-        while not tool_interrupt.call_without_injection(self._ended, futures, stops):
+        while not tool_interrupt.call_without_injection(self._ended, futures):
             pass
-        for future, (peer, report) in zip(futures, started, strict=True):
+        for future, (peer, report), draft in zip(futures, started, drafts, strict=True):
             if future.done():
                 future.result()
+                vars(report).update(vars(draft))
             else:
                 report.error = f"{peer.name} ({peer.ssh}): stopped"
         # Closing the call before the raise keeps the forced interrupt out
         # of the cleanup the raise unwinds through.
         tool_interrupt.raise_if_interrupted()
 
-    def _ended(self, futures: list[Future[None]], stops: list[threading.Event]) -> bool:
+    def _ended(self, futures: list[Future[None]]) -> bool:
         """Wait for a wave's *futures*, one slice of the wait; whether the wave is over.
 
         The slice is :data:`POLL_SECONDS`, and the wave is over once all
-        are done, unless a Stop was asked for by now.  That sets
-        :attr:`cancel`, which kills the ssh commands the workers wait
-        for, and the slice is then the time those workers need to end
-        with them: their own slice of the wait, the kill and the reap.
+        are done, unless a Stop was asked for by now (:attr:`cancel`).
+        That kills the ssh commands the workers wait for, and the slice
+        is then the time those workers need to end with them: their own
+        slice of the wait, the kill and the reap.
         A worker still running after it merges into this machine's
         stores, which nothing ends: the wave is over without it.
         """
-        if any(stop.is_set() for stop in stops):
-            self.cancel.set()
+        if self.cancel.is_set():
             wait(futures, timeout=POLL_SECONDS + REAP_SECONDS)
             return True
         return not wait(futures, timeout=POLL_SECONDS).not_done
 
     def _guarded(self, wave: Any, peer: SshPeer, report: PeerReport) -> None:
-        """Run one wave for one peer, recording its time and any failure in the report."""
+        """Run one wave for one peer, recording its time and any failure in the report.
+
+        Nothing of the wave starts once the run was stopped.
+        """
         started = time.monotonic()
         try:
+            if self.cancel.is_set():
+                raise PeerError(f"{peer.name} ({peer.ssh}): stopped")
             wave(peer, report)
         except (PeerError, SyncError, OSError, ValueError) as exc:
             report.error = str(exc)
@@ -437,6 +490,16 @@ class PeerSync:
         now, alongside the pull: both are reads on the peer and ride the
         same connection, so the wave costs the longer of the two instead
         of their sum.
+
+        The pages pulled are the ones that differ from this machine's and
+        the ones another peer holds in another version: of two equal
+        copies the peer's may be the later written, which decides against
+        that third version (``merge_memory_pages.merge`` keeps the later
+        time), whichever peer is merged first.
+
+        Raises:
+            PeerError: When a command on the peer failed, or the run was
+                stopped: also while this merge waited for another's end.
         """
         theirs = self.remote_entries[peer.name]
         held = UnfinishedFilter(time.time() + report.skew)
@@ -447,15 +510,19 @@ class PeerSync:
             )
         listing.result()
         report.held_back_there = held.held
+        mine = memory_delta.fingerprints(self.local_memory)
+        others = [found for name, found in list(self.remote_entries.items()) if name != peer.name]
         wanted = sorted(
-            memory_delta.differing(memory_delta.fingerprints(self.local_memory), theirs)
-            & theirs.keys()
+            memory_delta.differing(mine, theirs) & theirs.keys()
+            | memory_delta.contested(theirs, others)
         )
         report.memory_pulled = {"entries": len(wanted)}
         if not wanted or self.dry_run:
             return
         stream = peer.run(self.memory_command(peer, "pack"), json.dumps(wanted).encode("utf-8"))
         with self.lock:
+            if self.cancel.is_set():  # as a history merge that waited here (LockedRunner)
+                raise PeerError(f"{peer.name} ({peer.ssh}): stopped")
             merged = memory_delta.unpack_and_merge(
                 io.BytesIO(stream), self.local_memory, self.tolerance
             )

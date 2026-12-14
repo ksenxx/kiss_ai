@@ -40,7 +40,7 @@ from kiss.agents.sorcar.persistence import (
     _save_task_result,
     _task_has_transcript_events,
     _task_user,
-    _write_event_batch,
+    _write_stub_transcript,
     task_end_ms,
     usage_totals_event,
 )
@@ -402,7 +402,7 @@ class ChatSorcarAgent(SorcarAgent):
         bare-path directive or ``AGENTS.md`` are added to the prompt the
         model sees.  A SEA's tool reads it through
         :func:`kiss.server.agent_state.current_agent` to parse options
-        out of its own task (rsi7d's scope).
+        out of its own task.
 
         Returns:
             The text, or ``""`` before this agent's first ``run``.
@@ -473,7 +473,7 @@ class ChatSorcarAgent(SorcarAgent):
                 commands that *prompt* and the chat's earlier tasks
                 loaded here name (:func:`named_commands_help`; also one
                 the history digest drops for size), so a task told to
-                "use /discover" knows what it does.  Only for a plain
+                "use /write_paper" knows what it does.  Only for a plain
                 task the user wrote: a SEA run or a sub-agent sees the
                 same chat and must not be sent after itself.
 
@@ -634,8 +634,8 @@ class ChatSorcarAgent(SorcarAgent):
     ) -> dict[str, object]:
         """Build the task-history "extra" payload for persistence.
 
-        Shared by the early save (at task start, from the run kwargs)
-        and the final save (at task end, from the live agent state).
+        Shared by the early save (at task start) and the final save (at
+        task end), both from the settings the run resolved.
         Includes the ``subagent`` marker when this agent is a parallel
         sub-agent.
 
@@ -735,9 +735,10 @@ class ChatSorcarAgent(SorcarAgent):
             is one, ``sea`` when the run executes a SEA, ``user`` when
             the run is for a signed-in user (:attr:`user`),
             the :attr:`run_config` keys (the ones
-            :func:`kiss.agents.sorcar.run_config.run_config_line` prints)
-            and ``summaries: False`` for a run made with the settings
-            panel's "Show/hide summaries" off.
+            :func:`kiss.agents.sorcar.run_config.run_config_line` prints),
+            ``summaries: False`` for a run made with the settings
+            panel's "Show/hide summaries" off and ``simple: True``
+            for a task the pre-run classifier called simple.
         """
         payload = self._build_extra_payload(model, work_dir, is_parallel, max_budget)
         del payload["version"]
@@ -760,10 +761,18 @@ class ChatSorcarAgent(SorcarAgent):
         if tool_profile == "review" and not self._tool_profile_name:
             payload["tool_profile_inferred"] = True
         # Such a run has no ``summary`` tool (``SorcarAgent.run``): the
-        # record tells a reader of the transcript (rsi7d's ``no_summary``
-        # signal) that its missing summaries are no mistake.
+        # record tells a reader of the transcript that its missing
+        # summaries are no mistake.
         if not DEFAULT_CONFIG.summaries:
             payload["summaries"] = False
+        # The pre-run classifier's verdict (``_classify_task_once``): the
+        # chat page takes a task into compact mode at its first progress
+        # report unless it is simple (``compactSwitchDue`` in
+        # ``media/main.js``).  A task that is complex, or that was not
+        # classified, carries no key.
+        classification = self._task_classification
+        if classification is not None and classification.is_simple:
+            payload["simple"] = True
         return payload
 
     def _persist_replay_events_if_missing(
@@ -797,7 +806,11 @@ class ChatSorcarAgent(SorcarAgent):
         the write leaves none of them or all of them, so the retry of
         the final save (``run``'s cleanup) either synthesizes them again
         or finds the complete transcript — never a prompt alone, which
-        it would take for a recorded transcript.
+        it would take for a recorded transcript.  A transcript the run
+        did record and the events journal still holds (its replay
+        deferred) is not in the database to be found: the batch is
+        written only where none has landed by then
+        (:func:`~kiss.agents.sorcar.persistence._write_stub_transcript`).
 
         Args:
             task_id: Stable ``task_history`` row id for this run.
@@ -840,7 +853,7 @@ class ChatSorcarAgent(SorcarAgent):
         if suggestion:
             events.append({"type": "followup_suggestion", "text": suggestion})
         origin, now = _current_db_path(), time.time()
-        _write_event_batch([(task_id, json.dumps(ev), now, origin) for ev in events])
+        _write_stub_transcript([(task_id, json.dumps(ev), now, origin) for ev in events])
 
     def _begin_run_usage_epoch(self) -> None:
         """Keep the usage epoch :meth:`run` started at row allocation.
@@ -1129,13 +1142,6 @@ class ChatSorcarAgent(SorcarAgent):
         run_printer = printer
         result_summary = ""
         parsed: dict[str, Any] | None = None
-        # Whether ``super().run`` was reached.  Until then every live
-        # setting the final save would read — ``_launch_model_name``,
-        # ``model_name``, ``_is_parallel`` — is either unset (fresh
-        # agent) or the PREVIOUS run's (reused agent), so the final save
-        # must fall back to this run's resolved settings.  (The usage
-        # ledger is already this run's: see ``reset_usage`` above.)
-        run_started = False
         # Whether the run returned normally (the cleanup re-raises a
         # Stop that landed in one of its own steps only then).
         completed = False
@@ -1231,7 +1237,6 @@ class ChatSorcarAgent(SorcarAgent):
                 broadcast, {"type": "task_settings", "settings": task_settings},
             )
 
-            run_started = True
             self._launch_owns_endpoint = owns_endpoint
             result = super().run(
                 model_name=resolved_model,
@@ -1357,33 +1362,23 @@ class ChatSorcarAgent(SorcarAgent):
                                     result=result_summary,
                                     success=verdict if isinstance(verdict, bool) else None,
                                 )
-                                # Once ``super().run`` started, the live
-                                # model settings are this run's (``_reset``
-                                # resolved them); before that point they
-                                # are unset or the previous run's, so the
-                                # row keeps this run's resolved settings.
-                                # Usage is always read from the ledger:
-                                # its epoch began right before the row was
-                                # allocated, so a task stopped during
-                                # setup still records any side-channel
-                                # spend banked into it.  The per-run
-                                # resolved work_dir and budget are used
-                                # either way: ``_reset`` sets the
-                                # attributes to exactly these values on
-                                # success, and ``self.work_dir`` /
-                                # ``self.max_budget`` would otherwise carry
-                                # a blank or the previous run's
-                                # directory/budget into this row.
-                                if run_started:
-                                    final_model = self._launch_model_name or resolved_model
-                                    final_is_parallel = self._is_parallel
-                                else:
-                                    final_model = resolved_model
-                                    final_is_parallel = run_is_parallel
+                                # The settings this run resolved, as in
+                                # the early save.  ``super().run`` sets
+                                # the agent's attributes to exactly
+                                # these values; until it has (a run
+                                # stopped during setup, or as the base
+                                # run starts) they are a blank or the
+                                # previous run's model, mode, directory
+                                # and budget, which would be carried
+                                # into this row.  Usage is read from the
+                                # ledger: its epoch began right before
+                                # the row was allocated, so a task
+                                # stopped during setup still records any
+                                # side-channel spend banked into it.
                                 extra_payload = self._build_extra_payload(
-                                    model=final_model,
+                                    model=resolved_model,
                                     work_dir=resolved_work_dir,
-                                    is_parallel=final_is_parallel,
+                                    is_parallel=run_is_parallel,
                                     max_budget=resolved_budget,
                                 )
                                 # One coherent triple (see usage_snapshot):

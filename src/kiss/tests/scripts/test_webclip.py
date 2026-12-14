@@ -20,19 +20,22 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
 
+import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.hazmat.primitives.serialization import pkcs7
-from cryptography.x509.oid import ExtendedKeyUsageOID
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from PIL import Image
 
 from kiss.core import tls_certs
 from kiss.scripts import webclip
 from kiss.tests.conftest import IS_WINDOWS, openssl_cli
+from kiss.tests.server.pause import Pause
 
 _OPENSSL = openssl_cli()
 
@@ -110,6 +113,8 @@ class WebClipScriptTest(unittest.TestCase):
         )
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("Signed by", done.stdout)
+        issuer = tls_certs.ca_common_name(self.tls / tls_certs.CA_CERT_FILE)
+        self.assertIn(f"issued by {issuer}\n", done.stdout)
         self.assertIn("Settings > Profile Downloaded > Install", done.stdout)
         profile = _verified_plist(out, self.tls / tls_certs.CA_CERT_FILE)
         self.assertEqual(profile["PayloadType"], "Configuration")
@@ -150,9 +155,14 @@ class WebClipScriptTest(unittest.TestCase):
         self.assertEqual(list(eku), [ExtendedKeyUsageOID.EMAIL_PROTECTION])
         if not IS_WINDOWS:  # NTFS has no mode bits
             self.assertEqual((self.tls / webclip.SIGNER_KEY_FILE).stat().st_mode & 0o777, 0o600)
-        # Same URL again: same identity in the plist, same signing certificate.
+        # Same URL again: same identity in the plist, same signing certificate.  The new
+        # profile replaces the file, so what a reader of the first one has open stays whole
+        # (written in place, two runs could leave their profiles interleaved in the file).
+        os.link(out, held := self.home / "held.mobileconfig")
+        first = out.read_bytes()
         done = _run(self.home, "--url", url, "--icon", str(self.icon), "--out", str(out))
         self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(held.read_bytes(), first)
         again = _verified_plist(out, self.tls / tls_certs.CA_CERT_FILE)
         (again_clip,) = again["PayloadContent"]
         self.assertEqual(
@@ -160,7 +170,9 @@ class WebClipScriptTest(unittest.TestCase):
             (profile["PayloadIdentifier"], profile["PayloadUUID"], clip["PayloadUUID"]),
         )
         self.assertEqual(self._signer().serial_number, signer.serial_number)
-        self.assertEqual(again["PayloadOrganization"], again_clip["Label"])  # both brand defaults
+        # The brand defaults: the full name as organization, the short name under the icon.
+        self.assertEqual(again["PayloadOrganization"], "KISS Sorcar")
+        self.assertEqual(again_clip["Label"], "Sorcar")
 
     def test_signing_identity_is_reissued_when_unusable(self) -> None:
         out = self.home / "clip.mobileconfig"
@@ -174,7 +186,7 @@ class WebClipScriptTest(unittest.TestCase):
         now = datetime.datetime.now(datetime.UTC)
         day = datetime.timedelta(days=1)
         signer = self._signer()
-        ec_cert, ec_key = tls_certs.ensure_local_client_pair(self.tls)
+        ec_cert, ec_key = tls_certs.ensure_local_tls_pair(self.tls)
         unusable = {
             "garbage key": (good_cert, b"not a key"),
             "ec key": (good_cert, _pem_key(ec.generate_private_key(ec.SECP256R1()))),
@@ -216,12 +228,16 @@ class WebClipScriptTest(unittest.TestCase):
         url_file.write_text('{"lan": ["https://10.0.0.5:8787"]}', encoding="utf-8")
         self.assertEqual(_run(self.home, *args).returncode, 0)
         self.assertEqual(_clip_url(out), "https://10.0.0.5:8787")
+        os.link(out, held := self.home / "held.mobileconfig")  # an unsigned one is replaced too
         url_file.write_text(
             '{"tunnel": "https://demo.trycloudflare.com", "lan": ["https://10.0.0.5:8787"]}',
             encoding="utf-8",
         )
         self.assertEqual(_run(self.home, *args).returncode, 0)
         self.assertEqual(_clip_url(out), "https://demo.trycloudflare.com")
+        self.assertEqual(_clip_url(held), "https://10.0.0.5:8787")
+        # The script waits for a URL file the daemon is replacing, which leaves the name
+        # absent for an instant on Windows only: no test on POSIX can open that gap.
 
     def test_unsigned_output_default_name_and_argument_errors(self) -> None:
         done = _run(self.home, "--url", "https://example.com", "--label", "My App", "--unsigned",
@@ -257,3 +273,82 @@ class WebClipScriptTest(unittest.TestCase):
         self.assertTrue((elsewhere / webclip.SIGNER_CERT_FILE).is_file())
         self.assertFalse(self.tls.exists())
         _verified_plist(signed, elsewhere / tls_certs.CA_CERT_FILE)
+
+
+def test_url_must_name_a_host_and_a_real_port(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A URL no phone can open is refused before anything is written (``main`` in this process).
+
+    An unclosed IPv6 bracket ended the script in a traceback; a URL without a host (or with
+    one of spaces), or with a port that is no number or no port, went into the profile as it was.
+    """
+    out = tmp_path / "clip.mobileconfig"
+    for url in (
+        "https://[",
+        "https://:1234/app",
+        "https://   :8443/app",
+        "https://exam ple.org/app",
+        "https://example.org:wrong/app",
+        "https://example.org:99999/app",
+        "https://example.org:0/app",
+    ):
+        with pytest.raises(SystemExit) as refused:
+            webclip.main(["--url", url, "--unsigned", "--out", str(out)])
+        assert refused.value.code == 2, url
+        assert "--url must be an http(s) URL" in capsys.readouterr().err, url
+    assert not out.exists()
+    url = "https://[::1]:8443/app?x=1"
+    assert webclip.main(["--url", url, "--unsigned", "--out", str(out)]) == 0
+    assert _clip_url(out) == url
+
+
+def _ca_pem(name: x509.NameAttribute) -> tuple[bytes, bytes]:
+    """Return a self-signed CA whose subject is *name* alone, as PEM certificate and key."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    subject = x509.Name([name])
+    now = datetime.datetime.now(datetime.UTC)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(days=1))
+        .not_valid_after(now + datetime.timedelta(days=400))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+        .sign(key, hashes.SHA256())
+    )
+    return cert.public_bytes(serialization.Encoding.PEM), _pem_key(key)
+
+
+def _every_call(frame_locals: dict) -> bool:
+    return True
+
+
+def test_install_note_names_the_ca_the_profile_was_signed_under(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The issuer printed is the CA in the signature, not the one in the directory by then.
+
+    ``main`` (in this process, held as it signs) has let go of the ``.tls.lock``; the daemon
+    replaces its CA, and the note, read from the file again, named that one.  A CA without
+    a common name is called what the trust prompt calls it.
+    """
+    tls, out, kept = tmp_path / "tls", tmp_path / "clip.mobileconfig", tmp_path / "ca.pem"
+    tls.mkdir()
+    cert, key = _ca_pem(x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Acme"))
+    (tls / tls_certs.CA_CERT_FILE).write_bytes(cert)
+    (tls / tls_certs.CA_KEY_FILE).write_bytes(key)
+    kept.write_bytes(cert)
+    argv = ["--url", "https://example.com", "--out", str(out), "--tls-dir", str(tls)]
+    signing = Pause(webclip.sign_profile.__code__, _every_call)
+    with ThreadPoolExecutor(max_workers=1) as pool, signing:
+        run = pool.submit(webclip.main, argv)
+        assert signing.paused.wait(60), "the profile was never signed"
+        replaced, _key = _ca_pem(x509.NameAttribute(NameOID.COMMON_NAME, "Replaced CA"))
+        (tls / tls_certs.CA_CERT_FILE).write_bytes(replaced)
+        signing.release()
+        assert run.result(timeout=60) == 0
+    assert f"issued by {tls_certs.ca_common_name(kept)}\n" in capsys.readouterr().out
+    assert _verified_plist(out, kept)["PayloadContent"][0]["URL"] == "https://example.com"

@@ -21,11 +21,12 @@ from __future__ import annotations
 import functools
 import threading
 from types import CodeType
+from typing import Any
 
 import pytest
 
 from kiss.agents.sorcar.web_use_tool import WebUseTool
-from kiss.core.tool_interrupt import ToolCallInterrupted
+from kiss.core.tool_interrupt import ToolCallInterrupted, inject_async_exception
 from kiss.server.browser_tab import BrowserTabService
 from kiss.tests.agents.sorcar.test_web_use_tool_attach_stop_wave2 import (  # noqa: F401
     _events,
@@ -63,3 +64,40 @@ def test_stop_while_adopting_the_page_closes_the_tab_it_opened(
     assert tool.go_to_url(f"{server}/inert").startswith("Page:")
     assert tool._live_tab in svc._pages and tool._live_tab != tab_id
     assert len({e["tab_id"] for e in _events(printer, "openBrowserTab")}) == 2
+
+
+def _stop_at_listening(fired: threading.Event, event: str, args: dict[str, Any]) -> bool:
+    """Pause matcher: deliver a Stop to the thread that starts to listen for *event*, once."""
+    if args.get("event") == event and not fired.is_set():
+        fired.set()
+        inject_async_exception(threading.get_ident(), ToolCallInterrupted)
+    return False
+
+
+@pytest.mark.parametrize("event", ["crash", "response"])
+def test_stop_while_a_tab_is_switched_to_leaves_it_to_be_adopted_whole(
+    tool: WebUseTool, server: str, event: str
+) -> None:
+    """A Stop landing while the tool starts to listen to a tab it switches to costs no listener.
+
+    The tab was the tool's page, and marked as listened to, before its
+    listeners were on it: adopting it again changed nothing, so its
+    requests stayed without their answers and its crash went unnoticed.
+    """
+    tool.go_to_url(f"{server}/inert")
+    other = tool._context.new_page()
+    other.goto(f"{server}/inert")
+    heard = ("crash", "request", "response", "requestfinished", "requestfailed")
+    before = [len(other._impl_obj.listeners(name)) for name in heard]  # Playwright's own
+    fired = threading.Event()
+    with (
+        Pause(type(other).on.__code__, functools.partial(_stop_at_listening, fired, event)),
+        pytest.raises(ToolCallInterrupted),
+    ):
+        tool.go_to_url("tab:1")
+    assert fired.is_set()
+    assert tool.go_to_url("tab:1").startswith("Page:")
+    assert tool._page is other
+    assert [len(other._impl_obj.listeners(name)) for name in heard] == [n + 1 for n in before]
+    tool.go_to_url(f"{server}/inert?again")
+    assert "GET 200" in tool.list_network_requests()

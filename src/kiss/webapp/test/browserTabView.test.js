@@ -15,8 +15,9 @@
 // screen (its device pixels per CSS pixel) goes with the size, and
 // again, once, when the window moves to a screen of another scale;
 // and touch: a tap is
-// a click, a gesture a second finger joined, a cancelled touch or one
-// the view was hidden under is not; a finger that goes down asks the
+// a click, a gesture a second finger joined (on the screen or beside
+// it), a cancelled touch or one the view was hidden or disposed under
+// is not; a finger that goes down asks the
 // daemon what a drag to the right would scroll, and only its answer
 // frees that drag for the phone layout's swipe back.  jsdom lays
 // nothing out and has no screen, so the screen's size is stubbed, and
@@ -365,6 +366,25 @@ async function testTwoFingerTouchIsNoClick() {
   view.setVisible(false);
   touch(win, screen, 'touchend', [], [one]);
   assert.deepStrictEqual(pointer(), [], 'a touch the view was hidden under');
+  // A second finger that lands beside the screen is not the screen's
+  // to hear of (a touch event goes to the element its finger went
+  // down on).  Whichever finger lifts first, the first was no tap.
+  const beside = view.el.querySelector('.browser-toolbar');
+  touch(win, screen, 'touchstart', [one]);
+  touch(win, beside, 'touchstart', [one, two], [two]);
+  touch(win, screen, 'touchend', [two], [one]);
+  touch(win, beside, 'touchend', [], [two]);
+  touch(win, screen, 'touchstart', [one]);
+  touch(win, beside, 'touchstart', [one, two], [two]);
+  touch(win, beside, 'touchend', [one], [two]);
+  touch(win, screen, 'touchend', [], [one]);
+  assert.deepStrictEqual(pointer(), [], 'a finger beside the screen joined');
+  // Nor is the lift of a finger that was down when the view was
+  // disposed: its screen hears of it still, removed from the page.
+  touch(win, screen, 'touchstart', [one]);
+  view.dispose();
+  touch(win, screen, 'touchend', [], [one]);
+  assert.deepStrictEqual(pointer(), [], 'a touch the view was disposed under');
 }
 
 // A finger that goes down on the screen asks the daemon what is under

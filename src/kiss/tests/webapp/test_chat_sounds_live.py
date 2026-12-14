@@ -25,10 +25,16 @@ that was only created (``new Audio(url)`` preloads the clip) logs its
 
 A second page opened to watch (tabs are the same on every surface, so
 it shows the same chat) sounds the next finish too, on its own player,
-and no "sent" clip: it sent nothing.  Last, the sounds muted through
-the first page's Settings checkbox (the "..." menu > Settings): no
-player there for the next task, while the watching page, unmuted,
-still sounds its finish.
+and no "sent" clip: it sent nothing.  Last, the first page's Settings
+boxes (the "..." menu > Settings > Sounds), one for each sound: with
+"Chat finished" unticked the next task still sounds "sent" there and
+makes no "received" player, while the watching page, unmuted, sounds
+its finish; with "Message sent" unticked too, the task after it makes
+no player there at all.
+
+The clips are soft: each one the daemon serves, decoded by the browser
+that plays it (Web Audio), stays under the ceiling the renderer's own
+test states (``test_make_chat_sounds.test_the_clips_are_soft``).
 
 The autoplay refusal itself (a ``play()`` rejected with
 ``NotAllowedError`` on a page without a gesture, sounded at the next
@@ -45,10 +51,10 @@ goes away (other jobs' Docker containers add and remove veth links
 all the time).  A navigation that dies that way is retried as the
 sync tests do with ``conftest.goto_retrying_network_change``; a
 clip download cut short that way is the page's own business: it
-fetches the "received" clip again on a fresh player
-(``startReceivePlayer``), so a finish may leave a second clip player
-that never started beside the one that played, and it drops the
-"sent" clip, which is then one that was made and never played
+fetches the "received" clip again on a fresh player (``playerFailed``
+in ``media/kissSounds.js``), so a finish may leave a second clip
+player that never started beside the one that played, and it drops
+the "sent" clip, which is then one that was made and never played
 (``MediaLog.cut_short``).
 """
 
@@ -63,10 +69,31 @@ from typing import Any
 from playwright.async_api import Browser, BrowserContext, Page, async_playwright
 from playwright.async_api import Error as PlaywrightError
 
+from kiss.tests.scripts.test_make_chat_sounds import LOUD_RMS
 from kiss.tests.server.test_remote_tabs import RemoteTabsHarness
 
 CLIP = "/media/chat-receive.mp3?v="
 SEND_CLIP = "/media/chat-send.mp3?v="
+
+# The peak and the RMS level of the clip at a URL, decoded by the browser.
+_CLIP_LEVEL_JS = """async (url) => {
+  const bytes = await (await fetch(url)).arrayBuffer();
+  const clip = await new OfflineAudioContext(1, 1, 44100).decodeAudioData(bytes);
+  const samples = clip.getChannelData(0);
+  let peak = 0;
+  let squares = 0;
+  for (const sample of samples) {
+    peak = Math.max(peak, Math.abs(sample));
+    squares += sample * sample;
+  }
+  return [peak, Math.sqrt(squares / samples.length)];
+}"""
+# What the browser keeps for the box "Message sent", for the box "Chat
+# finished" and for the one box there was for both.
+_KEPT_SOUNDS_JS = (
+    "['kissSendSound', 'kissFinishSound', 'kissVictorySound']"
+    ".map(key => localStorage.getItem(key))"
+)
 
 
 class MediaLog:
@@ -257,8 +284,9 @@ class TestChatSoundsLive(RemoteTabsHarness):
     async def test_typed_task_sounds_sent_and_its_finish_received(self) -> None:
         """Typed task on "box": one "sent" player and one "received" player,
         each played to its end under the browser's own autoplay policy;
-        a second surface sounds the finish too; muted in Settings, no
-        player on that page."""
+        a second surface sounds the finish too; a sound muted in
+        Settings makes no player of its clip on that page; and the
+        clips served are soft."""
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch(headless=True)
             try:
@@ -269,10 +297,21 @@ class TestChatSoundsLive(RemoteTabsHarness):
                 self.assertTrue(url.startswith(CLIP), url)
                 send_url = str(await page.evaluate("window.__VOICE__.chatSendAudioUrl"))
                 self.assertTrue(send_url.startswith(SEND_CLIP), send_url)
-                self.assertTrue(
-                    await page.evaluate("document.getElementById('cfg-chat-sounds').checked"),
-                    "the chat sounds are on by default",
+                self.assertEqual(
+                    await page.evaluate(
+                        "['cfg-send-sound', 'cfg-finish-sound']"
+                        ".map(id => document.getElementById(id).checked)"
+                    ),
+                    [True, True],
+                    "both chat sounds are on by default",
                 )
+                # The clips are soft: a peak under a quarter of full scale,
+                # an RMS level under half of what the clip had at first.
+                for clip_url, name in ((send_url, "send"), (url, "receive")):
+                    peak, rms = await page.evaluate(_CLIP_LEVEL_JS, clip_url)
+                    self.assertLess(peak, 0.25, clip_url)
+                    self.assertGreater(peak, 0.05, f"{clip_url}: no sound in it")
+                    self.assertLess(rms, LOUD_RMS[name] / 2, clip_url)
 
                 # 1. The typed task: the typing is the gesture the policy wants.
                 await self._type_task_for_box(page, tab, "Say hello")
@@ -294,22 +333,36 @@ class TestChatSoundsLive(RemoteTabsHarness):
                 self._assert_sounded(watch_log, 1, url)
                 self.assertEqual(watch_log.players_of(SEND_CLIP), [], watch_log.events)
 
-                # 3. Muted on the first page, the way the user does it:
-                #    "..." > Settings > the box.  Per page: the watcher
-                #    still sounds the finish.
+                # 3. The finish muted on the first page, the way the user
+                #    does it: "..." > Settings > Sounds > the box of that
+                #    sound.  The message still sounds there.  Per page:
+                #    the watcher still sounds the finish.
                 await page.click("#more-btn")
                 await page.click("#settings-btn")
-                await page.get_by_label("Play chat send/receive sounds", exact=True).uncheck()
-                self.assertEqual(
-                    await page.evaluate("localStorage.getItem('kissVictorySound')"), "off",
-                )
+                await page.click("#sounds-toggle")
+                await page.get_by_label("Chat finished", exact=True).uncheck()
+                self.assertEqual(await page.evaluate(_KEPT_SOUNDS_JS), [None, "off", None])
                 await page.click("#settings-panel-close")
                 muted_players = len(log.players_of(CLIP))
                 await self._type_task_for_box(page, tab, "Say hello a third time")
+                await log.wait_sent(3)
                 await watch_log.wait_played(2)
                 self._assert_sounded(watch_log, 2, url)
                 self.assertEqual(len(log.players_of(CLIP)), muted_players, "muted: no new player")
-                self._assert_sent(log, 2, send_url)
+                self._assert_sent(log, 3, send_url)
+
+                # 4. The message muted there too: the page makes no player.
+                await page.click("#more-btn")
+                await page.click("#settings-btn")
+                await page.click("#sounds-toggle")
+                await page.get_by_label("Message sent", exact=True).uncheck()
+                self.assertEqual(await page.evaluate(_KEPT_SOUNDS_JS), ["off", "off", None])
+                await page.click("#settings-panel-close")
+                await self._type_task_for_box(page, tab, "Say hello a fourth time")
+                await watch_log.wait_played(3)
+                self._assert_sounded(watch_log, 3, url)
+                self.assertEqual(len(log.players_of(CLIP)), muted_players, "still muted")
+                self._assert_sent(log, 3, send_url)
             finally:
                 await browser.close()
 

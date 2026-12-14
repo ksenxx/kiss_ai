@@ -7,7 +7,10 @@
 ``uv run impacted-tests`` prints one test path per line: every test
 module under ``src/kiss/tests`` that imports, directly or through other
 ``kiss`` modules, a changed source file (``git diff --name-only HEAD``
-plus untracked files, or the paths given on the command line).  A
+plus untracked files, or the paths given on the command line).  In a
+checkout that has the private features (``singularity/`` next to
+``src/``, :mod:`kiss.core.singularity`) their modules and the tests
+under ``singularity/tests`` are part of the same graph.  A
 changed test file is impacted by itself, and a changed ``conftest.py``
 impacts every test below its directory, which pytest loads it for
 without an import; one that imports a changed file impacts the tests
@@ -46,16 +49,41 @@ from collections import defaultdict, deque
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 
+from kiss.core.singularity import PACKAGE
 from kiss.scripts.durations import durations_path, load_durations
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 SRC = PROJECT_ROOT / "src"
 _SKIP_DIRS = frozenset({"__pycache__", "node_modules", ".git", "tmp"})
+_OURS = ("kiss", PACKAGE)
+"""What the names of the graph's modules start with: the released package and the private one."""
+
+
+def _base(path: Path, src: Path) -> Path | None:
+    """Return the folder *path*'s module is named from; None for a file of neither tree.
+
+    *src* for a file under it.  A file of the private package, the folder
+    ``singularity`` next to *src*, is named from the folder above:
+    ``singularity/a/b.py`` is ``singularity.a.b``.  A release has no such
+    folder: a path below it is of neither tree there, as it always was.
+    """
+    if path.is_relative_to(src):
+        return src
+    private = src.parent / PACKAGE
+    return src.parent if path.is_relative_to(private) and private.is_dir() else None
+
+
+def _tests_dirs(src: Path) -> tuple[Path, Path]:
+    """Return the two folders of the tests: of the released code and of the private features."""
+    return src / "kiss" / "tests", src.parent / PACKAGE / "tests"
 
 
 def _module_name(path: Path, src: Path = SRC) -> str:
-    """Return the dotted module name of *path* under *src* (``a.b`` for ``src/a/b/__init__.py``)."""
-    parts = path.relative_to(src).with_suffix("").parts
+    """Return the dotted module name of *path* under *src* (``a.b`` for ``src/a/b/__init__.py``).
+
+    A private file is named from the folder above *src* (:func:`_base`).
+    """
+    parts = path.relative_to(_base(path, src) or src).with_suffix("").parts
     if parts and parts[-1] == "__init__":
         parts = parts[:-1]
     return ".".join(parts)
@@ -71,16 +99,19 @@ def source_files(src: Path = SRC) -> list[Path]:
 
 
 def imported_modules(path: Path, src: Path = SRC) -> set[str]:
-    """Return the ``kiss`` module names *path* imports.
+    """Return the ``kiss`` and ``singularity`` module names *path* imports.
 
     ``from kiss.a import b`` yields both ``kiss.a`` and ``kiss.a.b``: the
     graph keeps whichever of the two is a module.  A relative import
     (``from ._helper import x``, ``from .. import y``) is resolved
-    against the file's own package.
+    against the file's own package.  A private module loaded through
+    :mod:`kiss.core.singularity` by a literal name is imported too
+    (:func:`_hooked`).
 
     Args:
         path: A Python source file.
-        src: The source root *path* lies under (default: the repository's ``src/``).
+        src: The source root *path* lies under (default: the repository's ``src/``),
+            or next to, for a file of the private package.
     """
     tree, package = _parse(path, src)
     return _imports(ast.walk(tree), package)
@@ -100,24 +131,58 @@ def _parse(path: Path, src: Path) -> tuple[ast.Module, tuple[str, ...]]:
         tree = ast.parse(_text(path))
     except (SyntaxError, ValueError):
         tree = ast.parse("")
-    return tree, path.parent.relative_to(src).parts if path.is_relative_to(src) else ()
+    base = _base(path, src)
+    return tree, path.parent.relative_to(base).parts if base else ()
+
+
+def _hooked(call: ast.Call, hooks: tuple[str, ...] = ("module", "takes_over")) -> str:
+    """Return the private module that *call* loads through ``kiss.core.singularity``, else ``""``.
+
+    Released code has no ``import`` of the private package.  It reaches
+    one of its modules by ``singularity.module("a.b")`` or
+    ``@singularity.takes_over("a.b")``: with a literal name that is an
+    import of ``singularity.a.b``.  Only calls of *hooks* count.
+    """
+    hook, name = call.func, call.args[0] if call.args else None
+    if not (isinstance(hook, ast.Attribute) and hook.attr in hooks):
+        return ""
+    if not (isinstance(name, ast.Constant) and isinstance(name.value, str)):
+        return ""
+    receiver = ast.unparse(hook.value).rpartition(".")[2]  # the hooks' module, however imported
+    return f"{PACKAGE}.{name.value}" if receiver == "singularity" else ""
+
+
+def _taken_over(path: Path, src: Path) -> set[str]:
+    """Return the private modules that answer for functions of the file *path*.
+
+    ``@singularity.takes_over("a.b")`` on a function of a released module
+    has ``singularity.a.b`` answer its calls: what the private module does,
+    the released one does to its callers.
+    """
+    calls = (node for node in ast.walk(_parse(path, src)[0]) if isinstance(node, ast.Call))
+    return {_hooked(call, ("takes_over",)) for call in calls} - {""}
 
 
 def _imports(nodes: Iterable[ast.AST], package: tuple[str, ...]) -> set[str]:
-    """Return the ``kiss`` names the import statements among *nodes* name in a file of *package*."""
+    """Return the names of :data:`_OURS` that *nodes* import in a file of *package*.
+
+    By an import statement, or through ``kiss.core.singularity`` (:func:`_hooked`).
+    """
     names: set[str] = set()
     for node in nodes:
         if isinstance(node, ast.Import):
-            names.update(alias.name for alias in node.names if alias.name.startswith("kiss"))
+            names.update(alias.name for alias in node.names if alias.name.startswith(_OURS))
         elif isinstance(node, ast.ImportFrom):
             if node.level:
                 base = ".".join(package[: len(package) - (node.level - 1)])
                 module = f"{base}.{node.module}" if node.module else base
             else:
                 module = node.module or ""
-            if module.startswith("kiss"):
+            if module.startswith(_OURS):
                 names.add(module)
                 names.update(f"{module}.{alias.name}" for alias in node.names)
+        elif isinstance(node, ast.Call) and (hooked := _hooked(node)):
+            names.add(hooked)
     return names
 
 
@@ -126,17 +191,29 @@ def _and_packages(names: set[str]) -> set[str]:
     return {name.rsplit(".", n)[0] for name in names for n in range(name.count(".") + 1)}
 
 
-def _reach(roots: Iterable[str], importers: dict[str, set[str]], depth: int) -> dict[str, int]:
-    """Return the modules within *depth* import hops of *roots* (``0``: no bound), by their hops."""
+def _reach(
+    roots: Iterable[str], importers: dict[str, set[str]], depth: int,
+    facades: dict[str, set[str]] | None = None,
+) -> dict[str, int]:
+    """Return the modules within *depth* import hops of *roots* (``0``: no bound), by their hops.
+
+    The *facades* of a private module, the released ones whose functions it answers for
+    (:func:`_taken_over`), are no hop from it: to their importers they are that module.
+    """
     hops = dict.fromkeys(roots, 0)
     queue = deque(hops)
     while queue:
         module = queue.popleft()
-        if depth and hops[module] >= depth:
+        far = hops[module]
+        for facade in (facades or {}).get(module, ()):
+            if hops.get(facade, far + 1) > far:
+                hops[facade] = far
+                queue.appendleft(facade)  # before the modules one hop further
+        if depth and far >= depth:
             continue
         for importer in importers.get(module, ()):
             if importer not in hops:
-                hops[importer] = hops[module] + 1
+                hops[importer] = far + 1
                 queue.append(importer)
     return hops
 
@@ -261,14 +338,26 @@ def impacted_tests(changed: list[Path], src: Path = SRC, depth: int = DEFAULT_DE
     does: a fixture requested by a computed name, by the ``usefixtures`` ini
     option or by a fixture of a ``pytest_plugins`` module is not seen.
 
+    The private package next to *src* (``singularity``, in a checkout that
+    has it) is a second tree of the same graph: its modules, its tests under
+    ``singularity/tests`` and their conftests, by the same rules.  A private
+    module that answers for the functions of a released one
+    (:func:`_taken_over`) is that one to its importers: the released module
+    is no hop from it, so its callers are as far from a change as they were
+    when it held the code itself.  A private conftest that takes the
+    fixtures of a released one over imports it, a hop like any other: a
+    module that only the released conftest imports is one hop further from
+    the private tests than from the released ones.
+
     Args:
         changed: Changed files (absolute, or relative to the repo root);
-            other files outside *src* or not ``.py`` are ignored.
+            other files outside *src* and the private package next to it,
+            or not ``.py``, are ignored.
         src: The source root to index (default: the repository's ``src/``).
         depth: Maximum import hops from a changed module to a test
             (:data:`DEFAULT_DEPTH`); ``0`` means no bound.
     """
-    files = source_files(src)
+    files = source_files(src) + source_files(src.parent / PACKAGE)
     by_module = {_module_name(f, src): f for f in files}
     # Every imported name is kept, module or not: a deleted module has
     # no file any more but its importers still name it, and they are the
@@ -284,22 +373,29 @@ def impacted_tests(changed: list[Path], src: Path = SRC, depth: int = DEFAULT_DE
         resolved = path.resolve() if path.is_absolute() else (src.parent / path).resolve()
         if resolved.name == "conftest.py":
             pending.append(("", resolved.parent))
-        if resolved.suffix == ".py" and resolved.is_relative_to(src):
+        if resolved.suffix == ".py" and _base(resolved, src):
             roots.append(_module_name(resolved, src))
-    hops = _reach(roots, importers, depth)
+    # To its callers a released module is the private one that answers for its functions.
+    # Only one that imports the private package at all, by a hook, has such a module.
+    facades: dict[str, set[str]] = defaultdict(set)
+    for module in importers.get(PACKAGE, ()):
+        if by_module[module].is_relative_to(src):
+            for private in _taken_over(by_module[module], src):
+                facades[private].add(module)
+    hops = _reach(roots, importers, depth, facades)
     near = {module for module, far in hops.items() if not depth or far + 2 <= depth}
-    # The conftests pytest loads for the tests: those under src and the repository's own.
+    # The conftests pytest loads for the tests: those of the two trees and the repository's own.
     conftests = [f for f in (*files, src.parent / "conftest.py") if f.name == "conftest.py"]
     units = [unit for conftest in conftests for unit in _units(conftest, src)]
     pending += [(a, d) for d, askers, _, imports in units if imports & near for a in askers]
     stood_for = _stood_for(pending, units, by_module, importers)
-    tests_dir = src / "kiss" / "tests"
+    tests_dirs = _tests_dirs(src)
     return sorted(
         test
         for module, test in by_module.items()
-        if test.is_relative_to(tests_dir)
-        and test.name.startswith("test_")
+        if test.name.startswith("test_")
         and (module in hops or module in stood_for)
+        and any(test.is_relative_to(tests_dir) for tests_dir in tests_dirs)
     )
 
 
@@ -307,7 +403,9 @@ def owned_tests(changed: list[Path], src: Path = SRC) -> list[Path]:
     """Return the test files among *changed* and those named for the modules in *changed*.
 
     No import hops: a changed ``src/kiss/a/b.py`` selects every
-    ``test_b.py`` and ``test_b_*.py`` under ``src/kiss/tests``, a changed
+    ``test_b.py`` and ``test_b_*.py`` under ``src/kiss/tests`` and, where
+    the checkout has the private features, under ``singularity/tests``,
+    as a changed ``singularity/a/b.py`` does; a changed
     test file selects itself, and a module with no test named for it
     selects none (named on stderr, so the change can get one).  The
     tests a sub-agent runs on the files it changed in a tree it shares
@@ -316,18 +414,19 @@ def owned_tests(changed: list[Path], src: Path = SRC) -> list[Path]:
 
     Args:
         changed: The files the caller changed (absolute, or relative to
-            the repo root); files outside *src* or not ``.py`` are ignored.
+            the repo root); files outside *src* and the private package
+            next to it, or not ``.py``, are ignored.
         src: The source root (default: the repository's ``src/``).
     """
-    tests_dir = src / "kiss" / "tests"
-    all_tests = [f for f in source_files(tests_dir) if f.name.startswith("test_")]
+    tests_dirs = _tests_dirs(src)
+    all_tests = [f for d in tests_dirs for f in source_files(d) if f.name.startswith("test_")]
     by_resolved = {f.resolve(): f for f in all_tests}
     owned: set[Path] = set()
     for path in changed:
         resolved = path.resolve() if path.is_absolute() else (src.parent / path).resolve()
-        if resolved.suffix != ".py" or not resolved.is_relative_to(src):
+        if resolved.suffix != ".py" or not _base(resolved, src):
             continue
-        if resolved.is_relative_to(tests_dir):
+        if any(resolved.is_relative_to(tests_dir) for tests_dir in tests_dirs):
             if resolved in by_resolved:
                 owned.add(by_resolved[resolved])
             continue
@@ -384,6 +483,17 @@ the round waiting on the split, open.  ``pyproject.toml`` keeps
 ``timeout = 0`` for a plain ``uv run pytest``."""
 
 
+def _sizes(tests: list[Path]) -> dict[Path, int]:
+    """Return the bytes of each of *tests* that is still there, every file looked at once."""
+    sizes: dict[Path, int] = {}
+    for test in tests:
+        try:
+            sizes[test] = test.stat().st_size
+        except OSError:  # a sibling removed it since it was selected
+            continue
+    return sizes
+
+
 def split_commands(
     tests: list[Path], splits: int, root: Path = PROJECT_ROOT,
     durations: dict[str, float] | None = None, timeout: int = DEFAULT_TEST_TIMEOUT_SECONDS,
@@ -393,8 +503,13 @@ def split_commands(
     A test file weighs the seconds *durations* records for it; one with
     no record weighs its size times the median seconds per byte of the
     recorded files (its size alone when nothing is recorded, as the
-    balance was before durations were kept).  The longest-weighing files
-    are placed first, each into the lightest split so far.  Paths are in
+    balance was before durations were kept; a file recorded as 0 s, or
+    empty, says nothing of that rate).  The longest-weighing files
+    are placed first, each into the lightest split so far, and of two as
+    light into the one with fewer files, so that files which weigh
+    nothing are spread too.  A file that a sibling removed since it was
+    selected is left out: pytest refuses a whole command over one
+    missing path.  Paths are in
     POSIX form and quoted as shell words: the commands run through the
     Bash tool, which is bash on Windows too, where a backslash would be
     eaten, and a space or a ``;`` in a path would end the argument.
@@ -408,16 +523,18 @@ def split_commands(
         timeout: The per-test ``--timeout`` of every command; ``0`` leaves it out.
     """
     known = durations or {}
-    seconds = {t: known.get(t.relative_to(root).as_posix()) for t in tests}
-    rates = [s / t.stat().st_size for t, s in seconds.items() if s is not None and t.stat().st_size]
+    sizes = _sizes(tests)
+    seconds = {t: known.get(t.relative_to(root).as_posix()) for t in sizes}
+    rates = [s / sizes[t] for t, s in seconds.items() if s and sizes[t]]
     rate = statistics.median(rates) if rates else 1.0
-    weights = {t: s if s is not None else t.stat().st_size * rate for t, s in seconds.items()}
-    buckets: list[list[Path]] = [[] for _ in range(max(1, min(splits, len(tests))))]
-    loads = [0.0] * len(buckets)
-    for test in sorted(tests, key=lambda t: (-weights[t], t)):
+    weights = {t: s if s is not None else sizes[t] * rate for t, s in seconds.items()}
+    buckets: list[list[Path]] = [[] for _ in range(max(1, min(splits, len(sizes))))]
+    # The seconds and the files of each split so far.
+    loads = [(0.0, 0)] * len(buckets)
+    for test in sorted(sizes, key=lambda t: (-weights[t], t)):
         index = loads.index(min(loads))
         buckets[index].append(test)
-        loads[index] += weights[test]
+        loads[index] = (loads[index][0] + weights[test], loads[index][1] + 1)
     flag = f"--timeout={timeout} " if timeout > 0 else ""
     return [
         f"uv run pytest -q -p no:cacheprovider {flag}"

@@ -28,6 +28,7 @@ from kiss.agents.sorcar.git_worktree import (
     GitWorktree,
     GitWorktreeOps,
     _git,
+    _own_index,
     _porcelain_entries,
     _reclaim_process_lock,
     repo_lock,
@@ -86,8 +87,31 @@ def _git_paths(cwd: str, command: str, *args: str) -> list[str] | None:
     return [path for path in result.stdout.split("\0") if path]
 
 
-def _stage_all(work_path: Path) -> tuple[str, str]:
+def _stage_all(work_path: Path, env: dict[str, str] | None = None) -> tuple[str, str]:
     """Run ``git add -A`` in *work_path* and identify the commit it would make.
+
+    Args:
+        work_path: The checkout whose files are staged.
+        env: The environment of a private index (:func:`_own_index`)
+            to stage in; ``None`` stages in the checkout's own.
+
+    Returns:
+        :func:`_staged_snapshot` of the index it leaves; ``("",
+        <reason>)`` when staging failed.
+    """
+    add_result = _git("add", "-A", cwd=str(work_path), env=env)
+    if add_result.returncode != 0:
+        return "", _git_error_line(add_result, "git add failed")
+    return _staged_snapshot(work_path, env)
+
+
+def _staged_snapshot(work_path: Path, env: dict[str, str] | None = None) -> tuple[str, str]:
+    """Identify the commit the index of *work_path* would make, staging nothing.
+
+    Args:
+        work_path: The checkout.
+        env: The environment of a private index to read instead of the
+            checkout's own.
 
     Returns:
         ``(snapshot, "")`` where *snapshot* is ``"<branch> <HEAD> <index
@@ -99,12 +123,9 @@ def _stage_all(work_path: Path) -> tuple[str, str]:
         handed to the LLM cannot tell that, as a change past its cap
         leaves it unchanged, and neither does a checkout of another
         branch at the same commit, which keeps parent and staged tree.
-        ``("", <reason>)`` when staging failed.
+        ``("", <reason>)`` when the index cannot be written as a tree.
     """
-    add_result = _git("add", "-A", cwd=str(work_path))
-    if add_result.returncode != 0:
-        return "", _git_error_line(add_result, "git add failed")
-    tree_result = _git("write-tree", cwd=str(work_path))
+    tree_result = _git("write-tree", cwd=str(work_path), env=env)
     if tree_result.returncode != 0:
         return "", _git_error_line(tree_result, "git write-tree failed")
     branch = _git("symbolic-ref", "-q", "HEAD", cwd=str(work_path)).stdout.strip()
@@ -137,6 +158,11 @@ def _pending_worktrees(agent: Any) -> list[GitWorktree]:
     """Every worktree pending on *agent* (``[]`` for no agent or a non-worktree one)."""
     worktrees = getattr(agent, "worktrees", None)
     return list(worktrees) if isinstance(worktrees, list) else []
+
+
+def _worktree_ref(wt: GitWorktree) -> dict[str, str]:
+    """How ``worktree_done`` names the pending *wt*, and a button of its bar names it back."""
+    return {"branch": wt.branch, "worktreeDir": str(wt.wt_dir)}
 
 
 COMMIT_TOAST = "manual-commit"
@@ -318,9 +344,13 @@ class _MergeFlowMixin:
             # other Sorcar process (a new task's worktree setup, Source
             # Control actions, Merge / Discard, an orphan reclaim).  The
             # message generation may take minutes, so they are held only
-            # around the git steps: stage + read the diff, then stage
-            # again + commit once the staged tree and parent are still
-            # the ones the message describes.
+            # around the git steps: stage + read the diff, then commit
+            # once the index, the parent and the files on disk are still
+            # the ones the message describes.  The files are staged
+            # again for that in a private index: a press refused for
+            # what changed meanwhile leaves the real one as its users
+            # have it by then (what another git user staged, an edit or
+            # a new file nobody staged).
             with repo_lock(repo), _reclaim_process_lock(repo):
                 snapshot, error = _stage_all(work_path)
                 # Only the index says "clean": a patch git cannot print
@@ -345,7 +375,13 @@ class _MergeFlowMixin:
                 self._commit_toast(tab_id, "info", "Auto-generating commit message…")
             msg = generate_commit_message_from_diff(diff_text)
             with repo_lock(repo), _reclaim_process_lock(repo):
-                staged, error = _stage_all(work_path)
+                with _own_index(work_path, snapshot.rpartition(" ")[2]) as env:
+                    staged, error = _stage_all(work_path, env)
+                # The real index is read last, right before the commit
+                # that reads it again: what another git user staged while
+                # the files were staged privately is refused, not committed.
+                if staged == snapshot:
+                    staged, error = _staged_snapshot(work_path)
                 if error:
                     error = "Staging failed: " + error
                 elif staged != snapshot:
@@ -552,9 +588,7 @@ class _MergeFlowMixin:
             "branch": wt_agent._wt_branch,
             "worktreeDir": str(wt_agent._wt_dir),
             "worktreeWorkDir": str(wt_agent._wt_work_dir),
-            "worktrees": [
-                {"branch": wt.branch, "worktreeDir": str(wt.wt_dir)} for wt, _files in listing
-            ],
+            "worktrees": [_worktree_ref(wt) for wt, _files in listing],
             "tabId": tab_id,
         })
         return True
@@ -600,9 +634,12 @@ class _MergeFlowMixin:
 
         Detects both committed changes on the worktree branch and
         uncommitted changes in the worktree working tree.  When the
-        worktree directory exists, runs ``git diff``, ``git diff
-        --cached`` and ``git ls-files --others`` inside it so that
-        uncommitted edits, staged-only edits and new files are
+        worktree directory exists, runs ``git diff`` of the base against
+        the disk, the index, ``HEAD`` and the task's branch, and ``git
+        ls-files --others``, inside it so that uncommitted edits,
+        staged-only edits, commits whose files were put back since,
+        commits the checkout has left (a discard deletes the branch
+        on record, wherever ``HEAD`` is by then) and new files are
         included.  Falls back to a branch-to-branch diff when the
         worktree has already been removed.
 
@@ -622,6 +659,7 @@ class _MergeFlowMixin:
         if not wt.original_branch:
             return None
         if wt.wt_dir.exists():
+            branch_ref = f"refs/heads/{wt.branch}"
             base_ref = self._resolve_base_ref(
                 str(wt.wt_dir), wt.baseline_commit, wt.original_branch,
             ) or wt.original_branch
@@ -633,8 +671,9 @@ class _MergeFlowMixin:
                 # as "no changes": the worktree may hold COMMITTED task
                 # work, and callers auto-discard the branch when this
                 # returns [].  Also list files from commits unique to
-                # this worktree so committed work is never mistaken for
-                # a clean worktree.
+                # this worktree (its checkout and its branch, which the
+                # checkout may have left) so committed work is never
+                # mistaken for a clean worktree.
                 # Both sides of a rename are listed, as by a
                 # ``diff --no-renames``.
                 status = _git("status", "--porcelain", "-z", cwd=str(wt.wt_dir))
@@ -648,7 +687,7 @@ class _MergeFlowMixin:
                 ]
                 unique = _git_paths(
                     str(wt.wt_dir), "log", "--pretty=format:", "--name-only", "--no-renames",
-                    "HEAD", "--not", f"--exclude={wt.branch}", "--branches",
+                    "HEAD", branch_ref, "--not", f"--exclude={wt.branch}", "--branches",
                 )
                 if unique is None:
                     return None
@@ -656,14 +695,17 @@ class _MergeFlowMixin:
             else:
                 # ``diff <base>`` compares the base with the files on
                 # disk: work that is only in the index (staged, the file
-                # then put back on disk) is invisible to it, and the
-                # worktree would be discarded as clean.
-                staged = _git_paths(
-                    str(wt.wt_dir), "diff", "--cached", "--name-only", "--no-renames", base_ref,
-                )
-                if staged is None:
-                    return None
-                files.extend(staged)
+                # then put back on disk) or only in the commits (the
+                # file then put back in the index too, or the checkout
+                # moved off the task's branch) is invisible to it, and
+                # the worktree would be discarded as clean.
+                for other in ("--cached", "HEAD", branch_ref):
+                    hidden = _git_paths(
+                        str(wt.wt_dir), "diff", "--name-only", "--no-renames", base_ref, other,
+                    )
+                    if hidden is None:
+                        return None
+                    files.extend(hidden)
             # A failed listing (a timeout walking a huge or hung tree)
             # is unknown, not "no new files": an empty answer here
             # discards the worktree.
@@ -736,8 +778,17 @@ class _MergeFlowMixin:
             }
         return None
 
-    def _handle_worktree_action(self, action: str, tab_id: str = "") -> dict[str, Any]:
+    def _handle_worktree_action(
+        self, action: str, tab_id: str = "", shown: list[Any] | None = None,
+    ) -> dict[str, Any]:
         """Execute a worktree merge/discard/do-nothing action.
+
+        The tab id alone does not say which task's bar was pressed: a
+        press can arrive after another surface settled the worktrees
+        its bar was shown for and a later task of the tab left its own
+        (the transport delivers a press made while the socket was
+        closing on the next connection).  A press that names what it
+        was shown for acts only while nothing else is pending.
 
         Args:
             action: One of ``"merge"``, ``"discard"`` or ``"nothing"``
@@ -748,11 +799,16 @@ class _MergeFlowMixin:
                 (:func:`~kiss.agents.sorcar.merge_conflict_resolver.resolve_merge_conflict`),
                 whose spend is added to the task's persisted usage.
             tab_id: The tab whose worktree to act on.
+            shown: The worktrees the pressed bar was shown for (the
+                ``worktrees`` of its ``worktree_done``); ``None`` from
+                a sender that names none (an older page, a script),
+                which acts on whatever is pending.
 
         Returns:
             Dict with ``success`` bool and ``message`` string; a
             failure the user can retry from the bar carries
-            ``retryable: True``.
+            ``retryable: True``, and the refusal of a press shown for
+            other worktrees than the pending ones ``stale: True``.
         """
         # The state is resolved, inspected and claimed in ONE locked
         # section: a ``closeTab`` (release the worktree) or a new
@@ -765,6 +821,19 @@ class _MergeFlowMixin:
             wt = state.agent
             if wt is None or not wt._wt_pending or wt._repo_root is None:
                 return {"success": False, "message": "No pending worktree changes to act on"}
+            if shown is not None and any(
+                _worktree_ref(w) not in shown for w in _pending_worktrees(wt)
+            ):
+                return {
+                    "success": False,
+                    "message": (
+                        "These are not the changes this button was shown for: another "
+                        "task has left its own on this tab since. Nothing was done; "
+                        "use the buttons shown now."
+                    ),
+                    "retryable": True,
+                    "stale": True,
+                }
             verb = {"merge": "merging", "discard": "discarding", "nothing": "detaching"}.get(
                 action,
             )

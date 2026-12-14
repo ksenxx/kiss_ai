@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import hashlib
 import json
 import os
 import secrets
@@ -49,7 +50,6 @@ import shutil
 import stat
 import string
 import sys
-import tempfile
 import time
 from collections.abc import Iterator
 from typing import IO, Any
@@ -135,8 +135,14 @@ def _unlock(lock_file: IO[str]) -> None:
 
 @contextlib.contextmanager
 def _locked(lock_path: str) -> Iterator[None]:
-    """Hold the exclusive lock on the file *lock_path*, created when missing, for the block."""
-    with open(lock_path, "w", encoding="utf-8") as lock_file:
+    """Hold the exclusive lock on the file *lock_path*, created when missing, for the block.
+
+    Raises:
+        OSError: The lock file cannot be opened.  A named pipe nobody reads
+            is one such: its open would wait for a reader that never comes,
+            before any lock is asked for, so it is not waited on.
+    """
+    with open(lock_path, "w", encoding="utf-8", opener=_open_without_waiting) as lock_file:
         _lock_exclusive(lock_file)
         try:
             yield
@@ -212,7 +218,9 @@ def _config_locks(path: str) -> Iterator[str]:
             beside = os.path.join(directory, ".config.lock")
             if os.path.realpath(beside) not in lock_paths:
                 os.makedirs(directory, exist_ok=True)
-                lock_file = locks.enter_context(open(beside, "w", encoding="utf-8"))
+                lock_file = locks.enter_context(
+                    open(beside, "w", encoding="utf-8", opener=_open_without_waiting)
+                )
                 if not _try_lock(lock_file):
                     continue
                 locks.callback(_unlock, lock_file)
@@ -285,6 +293,40 @@ def load_config(path: str) -> dict[str, Any]:
     return {}
 
 
+def _staging_path(target: str) -> str:
+    r"""Return a unique sibling name under which *target*'s new content is staged.
+
+    Every writer stages in a file of its own (a fixed name would let two
+    concurrent runs truncate and publish each other's half-written
+    JSON), named as the web app names the file it is about to publish
+    (``kiss.core.utils._staging_path``; keep the two in step): its
+    readers wait for a config.json that is gone for an instant inside a
+    Windows replace only while such a file stands beside it.
+
+    The name is ``.<name>-<32 hex digits>``, 16 of them a digest of the
+    target's name and 16 random.  The name before them is cut, at a
+    character, so that the whole fits the 255 bytes a file name may
+    have (the whole name plus 34 characters refused a link to a file
+    whose own name is legal but longer than 221 bytes) and, on Windows,
+    the 259 UTF-16 units a path may have; a folder too deep there for
+    the 35 units of the shortest such name gets the path in the
+    extended-length form (``\\?\``), which that limit does not apply to.
+    """
+    directory, name = os.path.split(target)
+    head = os.fsencode(name)[:221].decode("utf-8", "ignore")
+    if os.name == "nt":  # pragma: no cover — Windows-only branch
+        folder = os.path.abspath(directory).encode("utf-16-le", "surrogatepass")
+        room = max(259 - len(folder) // 2 - 35, 0)
+        head = head.encode("utf-16-le")[: 2 * room].decode("utf-16-le", "ignore")
+    digest = hashlib.sha256(os.fsencode(os.path.normcase(name))).hexdigest()[:16]
+    staged = os.path.join(directory, f".{head}-{digest}{os.urandom(8).hex()}")
+    if os.name == "nt":  # pragma: no cover — Windows-only branch
+        full = os.path.abspath(staged)
+        if len(full.encode("utf-16-le", "surrogatepass")) > 2 * 259 and full[:4] != "\\\\?\\":
+            staged = "\\\\?\\UNC" + full[1:] if full.startswith("\\\\") else "\\\\?\\" + full
+    return staged
+
+
 def configure(path: str, work_dir: str, password: str = "") -> str:
     """Set the password and work directory, keeping every other setting.
 
@@ -308,20 +350,16 @@ def configure(path: str, work_dir: str, password: str = "") -> str:
     # later replace silently discarding the earlier writer's changes.
     # The real file is what gets read, backed up and written.
     with _config_locks(path) as path:
-        directory = os.path.dirname(path) or "."
         config = load_config(path)
         configured = config.get("remote_password")
         chosen = password or (configured if isinstance(configured, str) else "")
         chosen = chosen or new_password()
         config["remote_password"] = chosen
         config["work_dir"] = work_dir
-        # mkstemp gives every writer its own staging file; a fixed
-        # name would let two concurrent runs truncate and publish
-        # each other's half-written JSON.  It is created readable by
-        # its owner only, as the file holding the password must be.
-        fd, temporary = tempfile.mkstemp(
-            prefix=os.path.basename(path) + ".sorcar-new-", dir=directory
-        )
+        # The staging file is created readable by its owner only, as
+        # the file holding the password must be.
+        temporary = _staging_path(path)
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 json.dump(config, handle, indent=2)

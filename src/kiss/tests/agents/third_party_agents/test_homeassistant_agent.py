@@ -29,7 +29,6 @@ from kiss.agents.third_party_agents.homeassistant.homeassistant_sea import (
     HomeAssistantChannelBackend,
     _config,
 )
-from kiss.core.brand import PRODUCT_NAME
 from kiss.tests.agents.third_party_agents.muse_test_utils import tools_by_name
 from kiss.tests.agents.third_party_agents.recording_http import (
     RecordingHandler,
@@ -139,16 +138,15 @@ def test_authenticate_persists_config_and_exposes_tools() -> None:
     checked = json.loads(tools["check_homeassistant_auth"]())
     assert checked == {"ok": True, "base_url": "http://ha.local:8123"}
 
-    names = {t.__name__ for t in agent._get_tools()}
-    assert {
+    assert {t.__name__ for t in agent._backend.get_tool_methods()} == {
         "ha_get_states",
         "ha_call_service",
         "ha_list_services",
         "ha_get_history",
         "ha_render_template",
         "ha_fire_event",
-    } <= names
-    assert "send_message" not in names  # channel protocol method, not an LLM tool
+    }
+    assert len(agent._get_tools()) == 9  # those and the auth trio
 
     cleared = tools["clear_homeassistant_auth"]()
     assert "cleared" in cleared.lower()
@@ -191,15 +189,6 @@ def test_connect_with_config_succeeds(ha_server) -> None:
     assert b._base_url == base_url
     assert b._token == _TOKEN
     assert base_url in b.connection_info
-
-
-def test_poll_messages_returns_empty(backend) -> None:
-    """poll_messages returns no messages: HA REST has no inbound stream."""
-    b, server = backend
-    messages, cursor = b.poll_messages("anything", "42", limit=5)
-    assert messages == []
-    assert cursor == "42"
-    assert server.requests == []  # no HTTP traffic
 
 
 def test_ha_get_states_all(backend) -> None:
@@ -346,23 +335,20 @@ def test_history_filter_entity_id_is_url_encoded(backend) -> None:
     assert req["query"]["filter_entity_id"] == ["light.a b"]
 
 
-def test_send_message_creates_persistent_notification(backend) -> None:
-    """send_message posts to persistent_notification/create with message and title."""
+def test_a_persistent_notification_is_a_service_call(backend) -> None:
+    """The agent notifies the user through ha_call_service, with no entity."""
     b, server = backend
-    b.send_message("Alerts", "Door left open")
+    notification = {"message": "Door left open", "title": "Alerts"}
+    result = json.loads(
+        b.ha_call_service("persistent_notification", "create", data_json=json.dumps(notification))
+    )
+    assert result["ok"] is True
     req = server.requests[-1]
     assert (req["method"], req["path"]) == (
         "POST",
         "/api/services/persistent_notification/create",
     )
-    assert req["body"] == {"message": "Door left open", "title": "Alerts"}
-
-
-def test_send_message_default_title(backend) -> None:
-    """send_message uses the 'KISS Sorcar' title when channel_id is empty."""
-    b, server = backend
-    b.send_message("", "hello", thread_ts="ignored")
-    assert server.requests[-1]["body"] == {"message": "hello", "title": PRODUCT_NAME}
+    assert req["body"] == notification
 
 
 def test_unauthorized_token_returns_ok_false(ha_server) -> None:
@@ -400,13 +386,3 @@ def test_connection_refused_returns_ok_false(refusing_port: int) -> None:
     result = json.loads(b.ha_get_states())
     assert result["ok"] is False
     assert result["error"]
-
-
-def test_send_message_raises_on_failure(ha_server) -> None:
-    """send_message raises RuntimeError on failure so ChannelRunner can retry."""
-    base_url = ha_server.base_url
-    b = HomeAssistantChannelBackend()
-    b._base_url = base_url
-    b._token = "wrong-token"
-    with pytest.raises(RuntimeError, match="401"):
-        b.send_message("Alerts", "text")

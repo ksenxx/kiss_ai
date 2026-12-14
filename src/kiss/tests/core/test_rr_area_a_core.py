@@ -31,6 +31,7 @@ from pathlib import Path
 import pytest
 
 import kiss.core.user_config as user_config
+from kiss.core import key_store
 from kiss.core.kiss_agent import _is_retryable_error
 from kiss.core.user_config import DEFAULTS, apply_config_to_env
 from kiss.tests.conftest import posix_only
@@ -188,9 +189,7 @@ class TestSaveApiKeyToShellCrossProcessRace:
                 _, stderr = proc.communicate(timeout=120)
                 assert proc.returncode == 0, stderr.decode()
 
-            store_text = (fake_home / ".kiss" / "api_keys.env").read_text(
-                encoding="utf-8",
-            )
+            store_text = key_store.read(fake_home / ".kiss")
             for key in keys:
                 assert f"export {key}=v{round_no}-{key}" in store_text, (
                     f"round {round_no}: key {key} was lost by a concurrent saver"
@@ -236,9 +235,7 @@ class TestSaveApiKeyToShellCrossProcessRace:
                 assert proc.returncode == 0, stderr.decode()
 
             for index, key in enumerate(keys):
-                store_text = (
-                    fake_home / f".kiss-{index}" / "api_keys.env"
-                ).read_text(encoding="utf-8")
+                store_text = key_store.read(fake_home / f".kiss-{index}")
                 assert f"export {key}=kh{round_no}-{key}" in store_text, (
                     f"round {round_no}: key {key} missing from its own store"
                 )
@@ -264,8 +261,8 @@ class TestSaveApiKeyToShellCrossProcessRace:
             check=False,
         )
         assert done.returncode == 0, done.stderr.decode()
-        store = fake_home / ".kiss" / "api_keys.env"
-        assert (store.stat().st_mode & 0o077) == 0
+        for store in ("api_keys.env.kpq", "api_keys.env"):
+            assert ((fake_home / ".kiss" / store).stat().st_mode & 0o077) == 0
         assert ((fake_home / ".bashrc").stat().st_mode & 0o077) == 0
 
     def test_in_process_threads_all_keys_survive(
@@ -298,8 +295,6 @@ class TestSaveApiKeyToShellCrossProcessRace:
         for thread in threads:
             thread.join(timeout=60)
 
-        store_text = (fake_home / ".kiss" / "api_keys.env").read_text(
-            encoding="utf-8",
-        )
+        store_text = key_store.read(fake_home / ".kiss")
         for key in keys:
             assert f"export {key}=tv-{key}" in store_text

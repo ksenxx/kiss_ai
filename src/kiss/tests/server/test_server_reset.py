@@ -237,6 +237,25 @@ class TestServerReset(IsolatedAsyncioTestCase):
         await asyncio.sleep(web_server_mod._SERVER_RESET_DELAY + 0.3)
         self.assertFalse(self._reset_fired.is_set(), "the cancelled reset fired")
 
+    async def test_server_reset_handled_while_stopping_arms_no_restart(self) -> None:
+        """A reset handled after the stop swept the timer arms no new one.
+
+        The stop cancels a pending restart first and then waits for the
+        daemon's loops with the connections still open.  A
+        ``serverReset`` handled meanwhile armed a timer that nothing
+        cancelled: it fired after the stop and sent ``SIGTERM`` to the
+        process of the embedder, which has no handler for it.  (The
+        timer of a start that fails: ``test_partial_setup_services_stop_wave2``.)
+        """
+        stop = asyncio.ensure_future(self.server.stop_async())
+        # Runs in the stop's first wait, as the handler of a command read just before.
+        reset = asyncio.ensure_future(self.server._handle_server_reset())
+        await asyncio.gather(stop, reset)
+        self.assertIsNone(self.server._server_reset_handle)
+        self.assertFalse(self.server._server_reset_flag_path().exists())
+        await asyncio.sleep(web_server_mod._SERVER_RESET_DELAY + 0.3)
+        self.assertFalse(self._reset_fired.is_set(), "a reset armed during the stop fired")
+
 
 class TestServerResetComplete(IsolatedAsyncioTestCase):
     """The post-restart "Server restart complete" broadcast.

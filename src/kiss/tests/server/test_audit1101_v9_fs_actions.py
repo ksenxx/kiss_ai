@@ -265,6 +265,90 @@ def test_cross_device_move_owns_source_cleanup(
             assert target.read_text() == "SOURCE"
 
 
+@pytest.mark.parametrize("overwrite", [False, True])
+@pytest.mark.parametrize("kind", ["file", "directory"])
+def test_cross_device_move_keeps_a_source_that_changed_since_it_was_copied(
+    tmp_path: Path,
+    kind: str,
+    overwrite: bool,
+) -> None:
+    """A source that is no longer what was copied is not deleted for the copy.
+
+    The move's own name for the source keeps a save by name out of what
+    it deletes, but not a writer that had the file open before the move:
+    what it appended once the file was copied went with the source, and
+    the move reported success.  Such a source gets its name back, and
+    the move fails beside the copy it made.
+    """
+    shared = Path("/dev/shm")
+    if not shared.is_dir() or shared.stat().st_dev == tmp_path.stat().st_dev:
+        pytest.skip("requires a second writable filesystem at /dev/shm")
+    src = tmp_path / "item"
+    _make_source(src, kind)
+    written = src / "payload" if kind == "directory" else src
+    appended = False
+
+    def writer(frame: Any, event: str, arg: Any) -> None:
+        nonlocal appended
+        copied = event == "return" and frame.f_code is fs_actions._copy_file.__code__
+        if copied and not appended:
+            appended = True
+            log.write("+EDIT")
+            log.flush()
+
+    held = tempfile.TemporaryDirectory(prefix="kiss-fs-actions-", dir=shared)
+    with open(written, "a") as log, held as folder:
+        target = Path(folder) / src.name
+        if overwrite:
+            target.write_text("OLD TARGET")
+        sys.setprofile(writer)
+        try:
+            result = fs_action("move", str(src), dest=folder, overwrite=overwrite)
+        finally:
+            sys.setprofile(None)
+        assert appended, "nothing was copied"
+        assert written.read_text() == "SOURCE+EDIT", result
+        assert f"retained entry at {src}" in result["error"], result
+        assert not list(tmp_path.glob(".kiss-move-*"))
+        assert _files(Path(folder)) == {
+            "item/payload" if kind == "directory" else "item": "SOURCE",
+        }
+
+
+def test_cross_device_move_gives_back_a_source_it_cannot_look_at_again(tmp_path: Path) -> None:
+    """A source that fails the look after the copy has changed, and gets its name back.
+
+    The look lists a folder and then asks about each entry.  One that a
+    program at work in the folder deleted in between failed the look
+    with the move, and the source stayed under the move's own name.
+    """
+    shared = Path("/dev/shm")
+    if not shared.is_dir() or shared.stat().st_dev == tmp_path.stat().st_dev:
+        pytest.skip("requires a second writable filesystem at /dev/shm")
+    src = tmp_path / "item"
+    _make_source(src, "directory")
+    listings = 0
+
+    def program(frame: Any, event: str, arg: Any) -> None:
+        nonlocal listings
+        if event == "c_return" and arg is os.listdir and frame.f_code.co_name == "_signature":
+            listings += 1
+            if listings == 2:  # the look after the copy
+                (claimed,) = tmp_path.glob(".kiss-move-*")
+                (claimed / "payload").unlink()
+
+    with tempfile.TemporaryDirectory(prefix="kiss-fs-actions-", dir=shared) as folder:
+        sys.setprofile(program)
+        try:
+            result = fs_action("move", str(src), dest=folder)
+        finally:
+            sys.setprofile(None)
+        assert listings == 2, "the source was not looked at after the copy"
+        assert f"retained entry at {src}" in result["error"], result
+        assert os.listdir(tmp_path) == ["item"] and os.listdir(src) == []
+        assert _files(Path(folder)) == {"item/payload": "SOURCE"}
+
+
 @pytest.mark.parametrize("source_stuck", [False, True])
 def test_cross_device_overwrite_cleans_or_names_the_source_when_the_old_entry_stays(
     tmp_path: Path, source_stuck: bool,
@@ -498,6 +582,47 @@ def test_copy_does_not_wait_on_a_pipe_put_in_place_of_a_file(
     assert after == {"ok": True, "path": str(dest / "next")}
 
 
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="Windows copies a file in one CopyFile2 call: the copy has no read to append after",
+)
+def test_copy_of_a_file_that_grows_as_it_is_read_ends_where_the_file_did(tmp_path: Path) -> None:
+    """A file a program appends to faster than it is read is copied as far as it went.
+
+    The copy read to the end of the file, so for as long as the program
+    wrote, with the mutation lock held and every later action behind it.
+    Here the program appends after each read of the copy (twenty times at
+    most: a copy that follows it would not end).  A file whose size is
+    not its length (``/proc/version`` says 0) is still read to its end.
+    """
+    src, dest = tmp_path / "growing.log", tmp_path / "dest"
+    src.write_text("SOURCE")
+    dest.mkdir()
+    appends = 0
+
+    def program(frame: Any, event: str, arg: Any) -> None:
+        nonlocal appends
+        if event == "c_return" and getattr(arg, "__name__", "") == "read" and appends < 20:
+            appends += 1
+            log.write("+MORE")
+            log.flush()
+
+    with open(src, "a") as log:
+        sys.setprofile(program)
+        try:
+            result = fs_action("copy", str(src), dest=str(dest))
+        finally:
+            sys.setprofile(None)
+    assert result == {"ok": True, "path": str(dest / src.name)}
+    assert 0 < appends < 20 and (dest / src.name).read_text() == "SOURCE"
+    if sys.platform == "linux":
+        assert fs_action("copy", "/proc/version", dest=str(dest)) == {
+            "ok": True,
+            "path": str(dest / "version"),
+        }
+        assert (dest / "version").read_text() == Path("/proc/version").read_text()
+
+
 #: A child interpreter whose kernel answers EINVAL to a rename with flags, as it does on
 #: NFS, 9p, CephFS and eCryptfs, and which then runs the tests named on its command line.
 #: The answer is a seccomp filter on ``renameat2``: A = the syscall number, then its flags.
@@ -546,9 +671,9 @@ def test_actions_work_where_rename_takes_no_flags() -> None:
 def test_move_out_of_a_folder_that_may_not_be_written_copies(tmp_path: Path) -> None:
     """A source whose folder refuses the rename is copied, and the refusal is reported.
 
-    Where the rename takes no flags (the test above) the hard link made
-    for it is taken back when the old name cannot be removed: the entry
-    must not be left under both names.
+    Where the rename takes no flags (the test above) such a folder lets
+    the entry be taken under no name of the rename's own, so no hard
+    link is made for it: the entry must not be left under two names.
     """
     if not os.geteuid():
         pytest.skip("requires a user bound by modes")
@@ -564,6 +689,75 @@ def test_move_out_of_a_folder_that_may_not_be_written_copies(tmp_path: Path) -> 
     assert "Permission denied" in result["error"], result
     assert (dest / "item").read_text() == src.read_text() == "SOURCE"
     assert src.stat().st_nlink == 1 and os.listdir(src.parent) == ["item"]
+
+
+@pytest.mark.parametrize("action", ["rename", "move", "replace"])
+def test_rename_through_a_hard_link_keeps_what_an_editor_saves_meanwhile(
+    tmp_path: Path,
+    action: str,
+) -> None:
+    """Where the rename takes no flags, what an editor saves during the rename is kept.
+
+    The entry got its new name as a hard link and then lost the old one
+    by name: the file an editor had renamed over the old name in between
+    (an atomic save) was deleted in its place, and the rename reported
+    success.  The entry is taken under a name of the rename's own first,
+    and that is the name it loses.  In the move the editor saves both
+    names as soon as the entry is taken: the entry has no name to go
+    to, stays under the rename's, which the error gives, and the
+    editor's file is not moved in its place.  A rename over an existing
+    entry (``replace``) has by then put that one aside too: neither has
+    a name to go back to, and the error gives both names, where it gave
+    the old entry's alone.  The editor acts only in
+    the child of ``test_actions_work_where_rename_takes_no_flags``:
+    elsewhere the rename is one step, which makes no link.
+    """
+    src, dest = tmp_path / "item", tmp_path / "dest"
+    dest.mkdir()
+    target = dest / "item" if action == "move" else tmp_path / "renamed"
+    src.write_text("SOURCE")
+    old = {}
+    if action == "replace":
+        target.write_text("OLD")
+    saved = False
+
+    def editor(frame: Any, event: str, arg: Any) -> None:
+        nonlocal saved
+        # The rename to the claim, not the one step Windows renames in: that one takes no claim.
+        taken = (
+            arg is os.rename
+            and frame.f_code is fs_actions._rename_noreplace.__code__
+            and "claim" in frame.f_locals
+        )
+        if event == "c_return" and (arg is os.link if action == "rename" else taken) and not saved:
+            saved = True
+            fresh = tmp_path / "fresh"
+            fresh.write_text("NEW EDITOR SAVE")
+            fresh.replace(src)
+            if action != "rename":
+                target.write_text("EDITOR")
+
+    sys.setprofile(editor)
+    try:
+        if action == "replace":
+            result = fs_action("rename", str(src), dest=str(target), overwrite=True)
+        else:
+            result = fs_action(action, str(src), dest=str(dest if action == "move" else target))
+    finally:
+        sys.setprofile(None)
+    name = target.relative_to(tmp_path).as_posix()
+    kept = {"item": "NEW EDITOR SAVE"} if saved else {}
+    if saved and action != "rename":
+        (retained,) = tmp_path.glob(".kiss-rename-*")
+        assert f"retained entry at {retained}: " in result["error"] and "exists" not in result
+        if action == "replace":
+            (backup,) = tmp_path.glob(".renamed.replaced-*")
+            assert f"retained entry at {backup}: " in result["error"]
+            old = {backup.name: "OLD"}
+        assert _files(tmp_path) == {**kept, **old, name: "EDITOR", retained.name: "SOURCE"}
+    else:
+        assert result == {"ok": True, "path": str(target)}
+        assert _files(tmp_path) == {**kept, name: "SOURCE"}
 
 
 @pytest.mark.parametrize(

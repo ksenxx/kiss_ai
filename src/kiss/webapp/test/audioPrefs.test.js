@@ -122,6 +122,7 @@ function storedElsewhere(win, key, value) {
   const event = new win.Event('storage');
   event.key = key;
   event.newValue = value;
+  event.storageArea = win.localStorage;
   win.dispatchEvent(event);
 }
 
@@ -496,6 +497,260 @@ async function main() {
     assert.strictEqual(entries(win, 'cfg-audio-speaker').length, 2);
     assert.ok(list.hidden);
     assert.ok(note.hidden);
+  });
+
+  await test('"Sounds" offers the same speaker as its output device, has the devices named too and says when the page is muted; a browser that cannot route sound says so instead of the list', async () => {
+    const page = makeVoicePage({
+      devices: UNNAMED,
+      extraScripts: ['audioPrefs.js'],
+      beforeScripts: win => installRoutedAudio(win),
+    });
+    windows.push(page.win);
+    const {win} = page;
+    await settle();
+    const list = byId(win, 'cfg-sounds-devices');
+    const note = byId(win, 'cfg-sounds-device-note');
+    assert.ok(!byId(win, 'cfg-sounds-device-field').hidden);
+    assert.ok(byId(win, 'cfg-sounds-device-fixed').hidden);
+    assert.deepStrictEqual(entries(win, 'cfg-sounds-device'), [['', 'System default']]);
+    // The browser names no device yet: the button of "Sounds" asks
+    // for the microphone as the one of "Voice and Speech" does, and
+    // both subpanels say what the browser answered.
+    assert.ok(!list.hidden);
+    list.click();
+    page.mic.calls[0].refuse('Permission denied');
+    await settle();
+    for (const said of [note, byId(win, 'cfg-audio-note')]) {
+      assert.ok(!said.hidden);
+      assert.ok(/Permission denied/.test(said.textContent), said.textContent);
+    }
+    list.click();
+    page.devices.splice(0, page.devices.length, ...DEVICES);
+    page.mic.calls[1].grant();
+    await settle();
+    assert.ok(list.hidden, 'nothing left to list');
+    assert.ok(note.hidden);
+    // The speakers alone, as "Voice and Speech" lists them.
+    assert.deepStrictEqual(entries(win, 'cfg-sounds-device'), [
+      ['', 'System default'],
+      ['spk-headset', 'Headset'],
+    ]);
+    assert.deepStrictEqual(
+      entries(win, 'cfg-sounds-device'),
+      entries(win, 'cfg-audio-speaker'),
+    );
+    // One choice, shown in both subpanels, whichever it is made in.
+    choose(win, 'cfg-sounds-device', 'spk-headset');
+    assert.strictEqual(win.localStorage.getItem(SPEAKER_KEY), 'spk-headset');
+    assert.strictEqual(byId(win, 'cfg-audio-speaker').value, 'spk-headset');
+    assert.strictEqual(win.KissAudio.speaker(), 'spk-headset');
+    choose(win, 'cfg-audio-speaker', '');
+    assert.strictEqual(byId(win, 'cfg-sounds-device').value, '');
+    assert.strictEqual(win.KissAudio.speaker(), '');
+    // Another page of the profile chooses the headset.
+    storedElsewhere(win, SPEAKER_KEY, 'spk-headset');
+    assert.strictEqual(byId(win, 'cfg-sounds-device').value, 'spk-headset');
+    // The headset is unplugged: the list is read again when "Sounds"
+    // is unfolded, and the choice stays, shown as not there.
+    page.devices.splice(0, page.devices.length, ...DEVICES.slice(0, 6));
+    byId(win, 'sounds-toggle').click();
+    await settle();
+    assert.deepStrictEqual(entries(win, 'cfg-sounds-device'), [
+      ['', 'System default'],
+      ['spk-headset', 'Previously chosen speaker (not listed)'],
+    ]);
+    // The note of the mute shows while the page is muted.
+    const muted = byId(win, 'cfg-sounds-muted');
+    assert.ok(muted.hidden);
+    byId(win, 'cfg-audio-mute').click();
+    assert.ok(!muted.hidden);
+    assert.ok(/Mute sounds and speech/.test(muted.textContent), muted.textContent);
+    storedElsewhere(win, MUTED_KEY, '0');
+    assert.ok(muted.hidden, 'unmuted by another page');
+    // Another page clears everything the browser kept: the default
+    // speaker and microphone again, and no mute.
+    choose(win, 'cfg-audio-mic', 'mic-usb');
+    byId(win, 'cfg-audio-mute').click();
+    win.localStorage.clear();
+    const cleared = storageArea =>
+      win.dispatchEvent(new win.StorageEvent('storage', {key: null, storageArea}));
+    cleared(win.localStorage);
+    assert.deepStrictEqual(
+      [win.KissAudio.speaker(), win.KissAudio.micId(), win.KissAudio.muted()],
+      ['', '', false],
+      'BUG - a choice outlived the storage it was kept in',
+    );
+    assert.strictEqual(byId(win, 'cfg-sounds-device').value, '');
+    assert.ok(muted.hidden);
+    // Review W1-RR4: a frame that clears its session storage clears
+    // no choice, not even one the full storage had no room to keep.
+    win.localStorage.setItem('filler', 'x'.repeat(4999000));
+    assert.throws(() => {
+      for (let n = 0; ; n++) win.localStorage.setItem('f' + n, 'x'.repeat(10));
+    });
+    choose(win, 'cfg-audio-mic', 'mic-usb');
+    assert.strictEqual(win.localStorage.getItem(MIC_KEY), null);
+    cleared(win.sessionStorage);
+    assert.strictEqual(win.KissAudio.micId(), 'mic-usb');
+    win.localStorage.clear();
+
+    // A browser that plays on the system's speaker only: "Sounds" says
+    // so where the list would be, and has no devices to have named.
+    const fixed = makeVoicePage({devices: UNNAMED, extraScripts: ['audioPrefs.js']});
+    windows.push(fixed.win);
+    await settle();
+    assert.ok(byId(fixed.win, 'cfg-sounds-device-field').hidden);
+    const says = byId(fixed.win, 'cfg-sounds-device-fixed');
+    assert.ok(!says.hidden);
+    assert.ok(/cannot play on an output device of your choice/.test(says.textContent));
+    assert.ok(byId(fixed.win, 'cfg-sounds-devices').hidden);
+    assert.ok(!byId(fixed.win, 'cfg-audio-devices').hidden, 'the microphones can be named');
+  });
+
+  // Audit 2026-12-13 (W1-8): a clip on its way to a speaker started
+  // there whatever the user did meanwhile.
+  await test('a clip waiting for its speaker follows a new choice of speaker, and a mute since lifted keeps it from starting', async () => {
+    const routing = [];
+    const {win} = makeAudioPage({
+      stored: {[SPEAKER_KEY]: 'spk-headset'},
+      route: () => new Promise((resolve, reject) => routing.push({resolve, reject})),
+    });
+    await settle();
+    const clip = () => {
+      const player = new win.Audio('clip');
+      const outcome = [];
+      win.KissAudio.play(player).then(
+        () => outcome.push('played'),
+        err => outcome.push(err.name),
+      );
+      return {player, outcome};
+    };
+    // Another speaker chosen while the first answers: the clip goes there.
+    const moved = clip();
+    win.KissAudio.setSpeaker('spk-other');
+    routing.shift().resolve();
+    await settle();
+    assert.deepStrictEqual(moved.player.calls, ['sink:spk-headset', 'sink:spk-other']);
+    routing.shift().resolve();
+    await settle();
+    assert.deepStrictEqual([moved.player.calls.slice(2), moved.outcome], [['play'], ['played']]);
+    // The first refuses meanwhile: the default speaker is not where it
+    // stays either.
+    const refused = clip();
+    win.KissAudio.setSpeaker('spk-headset');
+    routing.shift().reject(new Error('unplugged'));
+    await settle();
+    routing.shift().resolve();
+    await settle();
+    assert.deepStrictEqual(refused.player.calls, ['sink:spk-other', 'sink:', 'sink:spk-headset']);
+    routing.shift().resolve();
+    await settle();
+    assert.deepStrictEqual(refused.outcome, ['played']);
+    // Muted and unmuted while it waits: it was asked for before the mute.
+    const hushed = clip();
+    byId(win, 'cfg-audio-mute').click();
+    byId(win, 'cfg-audio-mute').click();
+    routing.shift().resolve();
+    await settle();
+    assert.deepStrictEqual(
+      [hushed.player.calls, hushed.outcome],
+      [['sink:spk-headset'], ['AbortError']],
+    );
+  });
+
+  // Audit 2026-12-13 (W1-9): a storage event waits in the queue of the
+  // page it is for, and what it carries can be older than a choice
+  // made on that page since.
+  await test('a choice of another page that comes after a newer one made here does not undo it', async () => {
+    const page = makeAudioPage();
+    const {win} = page;
+    await startPipeline(page);
+    // What another page stored under *key*, come late.
+    const late = (key, newValue) => {
+      const event = new win.Event('storage');
+      Object.assign(event, {key, newValue, storageArea: win.localStorage});
+      win.dispatchEvent(event);
+    };
+    // The microphone requests so far, and the state of each one's track.
+    const listening = () => [
+      page.mic.calls.length,
+      page.state.tracks.map(track => track.readyState),
+    ];
+    choose(win, 'cfg-audio-speaker', 'spk-headset');
+    late(SPEAKER_KEY, '');
+    choose(win, 'cfg-audio-mic', 'mic-usb');
+    await settle();
+    late(MIC_KEY, 'mic-builtin');
+    byId(win, 'cfg-audio-mute').click();
+    late(MUTED_KEY, '0');
+    await settle();
+    assert.deepStrictEqual(
+      [win.KissAudio.speaker(), win.KissAudio.micId(), win.KissAudio.muted()],
+      ['spk-headset', 'mic-usb', true],
+    );
+    assert.deepStrictEqual(
+      [byId(win, 'cfg-sounds-device').value, byId(win, 'cfg-audio-mic').value],
+      ['spk-headset', 'mic-usb'],
+    );
+    // The trigger did not start over on the microphone it listens on.
+    assert.deepStrictEqual(listening(), [2, ['ended', 'live']]);
+    // Another page stores a speaker, then a microphone.  The speaker's
+    // event finds that microphone in the storage already; the trigger
+    // moves to it at its own event, which is the one that tells of it.
+    win.localStorage.setItem(MIC_KEY, 'mic-builtin');
+    late(SPEAKER_KEY, 'spk-headset');
+    await settle();
+    assert.deepStrictEqual([win.KissAudio.micId(), listening()], ['mic-usb', [2, ['ended', 'live']]]);
+    late(MIC_KEY, 'mic-builtin');
+    await settle();
+    assert.deepStrictEqual(
+      [win.KissAudio.micId(), listening()],
+      ['mic-builtin', [3, ['ended', 'ended', 'live']]],
+    );
+  });
+
+  // Audit 2026-12-13 (W1-10): two readings of the devices, or two
+  // requests for the microphone, can be answered in the other order.
+  await test('an earlier reading of the devices or request for the microphone answered late changes nothing', async () => {
+    const page = makeVoicePage({devices: UNNAMED, extraScripts: ['audioPrefs.js']});
+    windows.push(page.win);
+    const {win} = page;
+    await settle();
+    const list = byId(win, 'cfg-audio-devices');
+    const note = byId(win, 'cfg-audio-note');
+    // The later request is granted, then the earlier one refused.
+    list.click();
+    list.click();
+    page.devices.splice(0, page.devices.length, ...DEVICES);
+    page.mic.calls[1].grant();
+    await settle();
+    page.mic.calls[0].refuse('Permission denied');
+    await settle();
+    assert.ok(note.hidden, note.textContent);
+    // The later is refused, then the earlier granted: its microphone
+    // is released all the same.
+    list.click();
+    list.click();
+    page.mic.calls[3].refuse('Permission denied');
+    await settle();
+    page.mic.calls[2].grant();
+    await settle();
+    assert.ok(/Permission denied/.test(note.textContent), note.textContent);
+    assert.deepStrictEqual(
+      page.state.tracks.map(track => track.readyState),
+      ['ended', 'ended'],
+    );
+    // Two readings, the later answered first.
+    const readings = [];
+    win.navigator.mediaDevices.enumerateDevices = () =>
+      new Promise(resolve => readings.push(resolve));
+    byId(win, 'sounds-toggle').click();
+    byId(win, 'sounds-toggle').click();
+    readings[1](DEVICES);
+    await settle();
+    readings[0]([]);
+    await settle();
+    assert.strictEqual(entries(win, 'cfg-audio-speaker').length, 2);
   });
 
   report('audioPrefs');

@@ -92,9 +92,13 @@ class WeComChannelBackend(ToolMethodBackend):
     def _post_payload(self, payload: dict[str, Any]) -> None:
         """POST a message payload to the group-robot webhook.
 
+        Only WeCom's own acknowledgement, a JSON object with the integer
+        ``errcode`` 0, means the message was posted: a 200 with any other
+        body (the page of a proxy in front of WeCom) is a failed send.
+
         Raises:
-            RuntimeError: If the HTTP request fails or WeCom returns a
-                non-zero ``errcode``.
+            RuntimeError: If the HTTP request fails, the response is not
+                a WeCom acknowledgement, or its ``errcode`` is not 0.
         """
         with self._send_lock:
             resp = requests.post(self._webhook_url, json=payload, timeout=30)
@@ -103,8 +107,11 @@ class WeComChannelBackend(ToolMethodBackend):
         try:
             data = resp.json()
         except ValueError:
-            data = {}
-        if isinstance(data, dict) and data.get("errcode", 0) != 0:
+            data = None
+        errcode = data.get("errcode") if isinstance(data, dict) else None
+        if type(errcode) is not int:  # ``false`` is not the number 0
+            raise RuntimeError("WeCom send failed: the response is not a WeCom acknowledgement")
+        if errcode != 0:
             raise RuntimeError(f"WeCom send failed: {data}")
 
     def poll_messages(

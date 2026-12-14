@@ -148,11 +148,11 @@ def test_timeout_holds_while_a_stray_descendant_keeps_stdout_open(holding_codex:
     assert codex_model._device_login is None
 
 
-# A CLI that floods stdout before the banner: the lines queue up faster
-# than the caller takes them, so at the deadline the queue is still full.
+# A CLI that floods stdout before the banner: more lines than are read
+# within the timeout, so at the deadline the banner is still to come.
 _NOISY_BANNER = """
 import sys, time
-sys.stdout.write("noise\\n" * 200000)
+sys.stdout.write("noise\\n" * 2000000)
 sys.stdout.write("   https://auth.openai.com/codex/device\\n   CODE-NOISY\\n")
 sys.stdout.flush()
 time.sleep(20)
@@ -185,8 +185,8 @@ def noisy_codex(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Pat
 
 def test_the_deadline_holds_while_stdout_has_queued_lines(noisy_codex: Path) -> None:
     """A prompt buried under more output than the timeout allows reading is not
-    published: the deadline is checked before every line, not only when the
-    queue runs dry, so a chatty CLI cannot hold the login lock past the timeout."""
+    published: the caller waits for the prompt until the deadline, however much
+    there is to read, so a chatty CLI cannot hold the login lock past the timeout."""
     started = time.monotonic()
     result = codex_model.codex_device_login(timeout=0.1)
     elapsed = time.monotonic() - started

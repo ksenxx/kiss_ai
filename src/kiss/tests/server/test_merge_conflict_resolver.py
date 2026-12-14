@@ -319,7 +319,7 @@ class TestResolveMergeConflictThroughMerge:
             ),
             (
                 _committing_runner_beside_an_editor,
-                "M  f.txt\nA  new-user-notes.txt\nM  user.txt",
+                "A  new-user-notes.txt\nM  user.txt",
                 ["new-user-notes.txt", "user.txt"],
             ),
             pytest.param(
@@ -335,7 +335,9 @@ class TestResolveMergeConflictThroughMerge:
 
         Nor does git take a FIFO for the content of a file.  The merge
         then stays in the files and the index, on the commit it began
-        on, and no save is lost."""
+        on, and no save is lost.  A save that is in the index by then
+        (the agent committed all there was) is no longer what the merge
+        wrote there: the merge is taken back around it."""
         (self.wt.wt_dir / "user.txt").unlink()
         assert GitWorktreeOps.commit_all(self.wt.wt_dir, "agent deletes user.txt")
         head = _git("rev-parse", "HEAD", cwd=self.repo).stdout.strip()

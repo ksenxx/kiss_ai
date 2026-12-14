@@ -42,7 +42,7 @@ from kiss.core.utils import (
     coerce_bool,
     default_route_ip,
     finish,
-    read_text_waiting_for_writer,
+    read_bytes_if_file,
     substitute_prompt_args,
 )
 
@@ -268,14 +268,16 @@ def _session_key(agent: Base) -> str:
 
 
 def _fold_helper_spend(agent: Base) -> None:
-    """Fold *agent*'s helper spend (``KISSAgent._bill_helper_usage``) before banking it.
+    """Fold *agent*'s helper spend (``KISSAgent._settle_helper_usage``) before banking it.
 
     ``KISSAgent.run`` folds it on every exit, but a stop can interrupt
     that fold; it bills each helper dollar exactly once however often
     it runs, so the session bank and its stop retry both fold first.
+    It is the session's last billing: what a helper credits later is
+    charged through the agent's ``late_helper_charge_hook``.
     Called on the agent's own thread only (the fold is not concurrent).
     """
-    fold = getattr(agent, "_bill_helper_usage", None)
+    fold = getattr(agent, "_settle_helper_usage", None)
     if callable(fold):
         fold()
 
@@ -861,6 +863,7 @@ class RelentlessAgent(Base):
         self.pre_step_hook: Callable[..., None] | None = None
         self.tool_call_guard: Callable[[str, dict[str, Any]], str | None] | None = None
         self.helper_charge_hook: Callable[[str, float, int, str], None] | None = None
+        self.late_helper_charge_hook: Callable[[float, int, str, str], None] | None = None
         self.context_reset_hook: Callable[[], None] | None = None
         self.llm_call_hook: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None
         self.tool_call_hook: Callable[[str, dict[str, Any]], Verdict] | None = None
@@ -907,6 +910,7 @@ class RelentlessAgent(Base):
         self.pre_step_hook = None
         self.tool_call_guard = None
         self.helper_charge_hook = None
+        self.late_helper_charge_hook = None
         self.context_reset_hook = None
         self.llm_call_hook = None
         self.tool_call_hook = None
@@ -1369,14 +1373,18 @@ class RelentlessAgent(Base):
         )
         instructions += self._task_settings_section()
         user_instructions = ""
-        agents_md = config_module.agents_md_path()
-        if agents_md.is_file():
-            # User-authored: a cp1252 byte from a Windows editor must
-            # not abort every task before its first model call (the
-            # same tolerance ``skills.parse_frontmatter`` gives SKILL.md).
-            # A ``/remember`` replacing the file at this instant must not
-            # abort the task either (Windows denies the open mid-rename).
-            user_instructions = "\n" + read_text_waiting_for_writer(agents_md, errors="replace")
+        # User-authored: a cp1252 byte from a Windows editor must not
+        # abort every task before its first model call (the same
+        # tolerance ``skills.parse_frontmatter`` gives SKILL.md).  A
+        # ``/remember`` replacing the file at this instant must neither
+        # abort the task nor leave it without the instructions (Windows
+        # denies the open mid-rename and has no file under the name for
+        # a moment): ``read_bytes_if_file`` waits that out, and reads a
+        # file removed at this instant as the absent file it is.
+        raw = read_bytes_if_file(config_module.agents_md_path())
+        if raw is not None:
+            text = raw.decode("utf-8", errors="replace")
+            user_instructions = "\n" + text.replace("\r\n", "\n").replace("\r", "\n")
         if not config_module.DEFAULT_CONFIG.cache_prompt_order:
             return instructions + user_instructions
         return SYSTEM_CACHE_BREAK + user_instructions + instructions
@@ -1496,6 +1504,7 @@ class RelentlessAgent(Base):
             executor.pre_step_hook = self.pre_step_hook
             executor.tool_call_guard = self.tool_call_guard
             executor.helper_charge_hook = self.helper_charge_hook
+            executor.late_helper_charge_hook = self.late_helper_charge_hook
             executor.context_reset_hook = self.context_reset_hook
             if session > 0 and self.context_reset_hook is not None:
                 # A new session starts from an empty context: nothing
@@ -1616,12 +1625,6 @@ class RelentlessAgent(Base):
             zero_progress_streak = zero_progress_streak + 1 if stalled else 0
             if summary:
                 summaries.append(summary)
-
-                progress_section = CONTINUATION_PROMPT.format(
-                    progress_text=_capped_progress_text(summaries),
-                    state_text=self._continuation_state(),
-                    continuation_number=session + 1,
-                )
             if zero_progress_streak >= MAX_ZERO_PROGRESS_SESSIONS:
                 self._fail_after_sessions(
                     summaries,
@@ -1629,6 +1632,14 @@ class RelentlessAgent(Base):
                     "sub-sessions with no progress (no tool calls or an "
                     "unchanged summary)",
                 )
+            # Rebuilt after every continuation, one with an empty summary
+            # included: the state (a worktree merged since, the files
+            # written since) and the number are the next session's own.
+            progress_section = CONTINUATION_PROMPT.format(
+                progress_text=_capped_progress_text(summaries),
+                state_text=self._continuation_state(),
+                continuation_number=session + 1,
+            )
         self._fail_after_sessions(
             summaries,
             f"Task failed after {self.max_sub_sessions} sub-sessions",

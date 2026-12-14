@@ -440,7 +440,7 @@ class TestBrowserTabHandoffRegistration(_DaemonHarness):
         self.assertIsNone(tab_mirror._mirrors)
 
     async def test_failed_setup_leaves_no_opener_behind(self) -> None:
-        """A setup that fails after registering rolls the registrations back too."""
+        """A setup that binds no port leaves no registration behind."""
         from kiss.agents.sorcar import tab_mirror
         from kiss.core import browser_handoff
 
@@ -459,6 +459,97 @@ class TestBrowserTabHandoffRegistration(_DaemonHarness):
         self.assertIsNone(browser_handoff._browser_tab_opener)
         self.assertIsNone(browser_handoff._browser_tab_waits)
         self.assertIsNot(tab_mirror._mirrors, self.server._agent_server.browser_tabs)
+
+
+class TestTabsFileTakeover(_DaemonHarness):
+    """V7-1: ``tabs.json`` has one writer, the daemon that listens."""
+
+    def _second_daemon(self, port: int) -> RemoteAccessServer:
+        return RemoteAccessServer(
+            host="127.0.0.1",
+            port=port,
+            certfile=str(self.tmpdir / "cert.pem"),
+            keyfile=str(self.tmpdir / "key.pem"),
+            url_file=self.tmpdir / "remote-url-2.json",
+            local_endpoint_file=self.tmpdir / "sorcar-local-2.json",
+            work_dir=str(self.work_dir),
+        )
+
+    def _tabs_on_disk(self) -> list[str]:
+        doc = json.loads((self.kiss_home / "tabs.json").read_text(encoding="utf-8"))
+        return [row["tabId"] for row in doc["tabs"]]
+
+    async def test_a_daemon_serves_the_tabs_the_one_before_it_left(self) -> None:
+        """A daemon built while the last one still served reads the tabs again at its bind.
+
+        It kept the tabs read at construction: its views named a tab
+        closed since, and its first save put that tab back and dropped
+        the one opened meanwhile.
+        """
+        await self.server.start_async()
+        tabs = self.server._agent_server.tab_registry
+        tabs.update_tab("old", chat_id="chat-old", create=True)
+        successor = self._second_daemon(self.server.port)  # reads ["old"], cannot bind yet
+        tabs.close_tab("old")
+        tabs.update_tab("between", chat_id="chat-between", create=True)
+        await self._stop()
+        await successor.start_async()
+        try:
+            agent = successor._agent_server
+            self.assertEqual(
+                agent._tab_chat_views,
+                {"between": "chat-between"},
+                "the views are those of the tabs read before the last daemon's changes",
+            )
+            agent.tab_registry.open_tab("after")
+            self.assertEqual(
+                self._tabs_on_disk(),
+                ["between", "after"],
+                "the first save published the tabs read before the last daemon's changes",
+            )
+        finally:
+            await successor.stop_async()
+
+    async def test_a_second_listener_does_not_write_the_served_tabs(self) -> None:
+        """Two daemons of one home listen at once: the file stays the first one's (V7-R1).
+
+        The second served the file without its lock: its first save, and
+        the flush of its shutdown, put the rows it had read over those
+        the first had written since.
+        """
+        await self.server.start_async()
+        first = self.server._agent_server.tab_registry
+        first.open_tab("old")
+        second = self._second_daemon(find_free_port())
+        await second.start_async()
+        try:
+            first.close_tab("old")
+            first.open_tab("current")
+            second._agent_server.tab_registry.open_tab("second")
+            self.assertTrue(second._agent_server.tab_registry.has_tab("second"))
+            self.assertEqual(self._tabs_on_disk(), ["current"])
+        finally:
+            await second.stop_async()
+        self.assertEqual(self._tabs_on_disk(), ["current"])
+
+    async def test_a_daemon_that_never_listened_writes_no_tabs(self) -> None:
+        """The shutdown of a daemon whose bind failed leaves the file to the one serving.
+
+        The blocking ``start`` runs ``_shutdown_children`` whether the
+        bind succeeded or not, and its flush wrote the rows read at
+        construction when the load had completed one of them.
+        """
+        tabs_file = self.kiss_home / "tabs.json"
+        tabs_file.write_text('{"tabs": [{"tabId": "old"}]}', encoding="utf-8")
+        loser = self._second_daemon(find_free_port())  # reads ["old"], a row to complete
+        await self.server.start_async()
+        self.server._agent_server.tab_registry.open_tab("served")
+        await asyncio.to_thread(loser._shutdown_children)
+        self.assertEqual(
+            self._tabs_on_disk(),
+            ["old", "served"],
+            "a daemon that never listened wrote the tabs it had read over the served ones",
+        )
 
 
 if __name__ == "__main__":  # pragma: no cover — manual runs

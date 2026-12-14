@@ -166,7 +166,10 @@ function testOlderReplyDoesNotSettleARecheckedLink() {
     const tabId = win._testApi.getActiveTabId();
     const file = path.join(tmpDir, 'verdict-' + kind + '.txt');
     win._testApi.hideWelcome();
-    send(win, {type: 'prompt', tabId, text: 'See ' + file});
+    // Two mentions of the file, one naming a line: one path to check
+    // (audit 2026-12-13 W5-4: its place in a check is found by its key).
+    const line = file + ':2';
+    send(win, {type: 'prompt', tabId, text: 'See ' + file + ' at ' + line});
     const checks = () =>
       posted.filter(m => m.type === 'checkPaths' && m.paths.includes(file));
     assert.strictEqual(checks().length, 1, 'the path is checked');
@@ -178,6 +181,11 @@ function testOlderReplyDoesNotSettleARecheckedLink() {
     });
     assert.strictEqual(checks().length, 2, 'the completion rechecks');
     const [old, fresh] = checks();
+    assert.deepStrictEqual(
+      [old, fresh].map(c => Array.from(c.paths)),
+      [[file], [file]],
+      'each check names the path of the two mentions once',
+    );
     // A merge lands the file (the old check saw none); a discard
     // removes the worktree copy (the old check saw it).
     const oldExists = kind === 'discard';
@@ -190,12 +198,14 @@ function testOlderReplyDoesNotSettleARecheckedLink() {
       });
     answer(old, oldExists);
     answer(fresh, !oldExists);
-    assert.strictEqual(
-      findLinks(win, file).length,
-      oldExists ? 0 : 1,
-      kind + ': the fresher verdict decides the link',
-    );
-    assert.strictEqual(findMissing(win, file).length, oldExists ? 1 : 0);
+    for (const mention of [file, line]) {
+      assert.strictEqual(
+        findLinks(win, mention).length,
+        oldExists ? 0 : 1,
+        kind + ': the fresher verdict decides the link',
+      );
+      assert.strictEqual(findMissing(win, mention).length, oldExists ? 1 : 0);
+    }
     win.close();
   }
   console.log('  ok - an older reply does not settle a re-asked link');

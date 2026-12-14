@@ -18,6 +18,10 @@ only if the slot was still empty, so a warning set concurrently while
 the broadcast was failing made the taken one vanish: neither delivered
 nor retained.
 
+A Stop is a failed broadcast too: the daemon injects ``KeyboardInterrupt``
+into the task thread, which a flush waiting for the printer's delivery
+lock receives there, after it took the warning.
+
 These tests use real threads.  The finding-4 tests force the exact
 interleaving with a printer that blocks inside ``broadcast`` until the
 concurrent write has landed, then raises.  The finding-1 tests hammer
@@ -27,9 +31,12 @@ the fixed read-modify-write with concurrent flushes and writers.
 from __future__ import annotations
 
 import threading
+import time
 from typing import Any
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
+from kiss.core.tool_interrupt import inject_async_exception
+from kiss.server.json_printer import JsonPrinter
 
 
 class _RecordingPrinter:
@@ -184,3 +191,38 @@ def test_failed_broadcast_with_empty_slot_restores_plain_warning() -> None:
 
     agent._flush_warnings(_Broken())
     assert agent._merge_conflict_warning == "M"
+
+
+def test_a_stop_while_the_broadcast_waits_for_the_printer_keeps_the_warning() -> None:
+    """The Stop ends the flush; the warning it took is pending again, ahead of a later one."""
+    agent = ChatSorcarAgent("f2-flush-stopped")
+    agent.add_warning("OLD")
+    printer = JsonPrinter()
+    raised: list[BaseException] = []
+
+    def flush() -> None:
+        try:
+            agent._flush_warnings(printer)
+        except BaseException as exc:  # noqa: BLE001 — the Stop, asserted below
+            raised.append(exc)
+
+    flusher = threading.Thread(target=flush, daemon=True)
+    printer.delivery_lock.acquire()
+    try:
+        flusher.start()
+        patience = time.monotonic() + 30
+        while agent._merge_conflict_warning is not None:  # until the flush took it
+            assert flusher.is_alive() and time.monotonic() < patience, raised
+            time.sleep(0.001)
+        agent.add_warning("NEW")
+        assert flusher.ident is not None
+        assert inject_async_exception(flusher.ident, KeyboardInterrupt) == 1
+        flusher.join(timeout=30)
+    finally:
+        printer.delivery_lock.release()
+        flusher.join(timeout=30)
+    assert not flusher.is_alive(), raised
+    assert [type(exc) for exc in raised] == [KeyboardInterrupt]
+    good = _RecordingPrinter()
+    agent._flush_warnings(good)
+    assert good.messages == ["OLD\nNEW"]

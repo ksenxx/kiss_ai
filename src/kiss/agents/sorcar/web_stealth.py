@@ -134,6 +134,7 @@ from types import ModuleType
 from typing import Any
 from urllib.parse import parse_qs, quote_plus, unquote, urlparse, urlsplit
 
+from kiss.agents.sorcar import http_deadline
 from kiss.core import guest, user_context
 from kiss.core.locked import locked
 from kiss.core.processes import exited_unreaped, pid_handed_on, terminate_process_group
@@ -616,6 +617,54 @@ def user_agent_matches_version(user_agent: str, version: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Requests that end at a deadline
+# ---------------------------------------------------------------------------
+
+
+def read_url(
+    request: str | urllib.request.Request, seconds: float, most: int, direct: bool = False
+) -> bytes:
+    """Return the start of the answer to an ``http(s)`` request that has *seconds* in all.
+
+    The request is made as urllib makes one to an ``http(s)`` address (a
+    redirect is followed, an error status raised), and ends with its
+    :class:`~kiss.agents.sorcar.http_deadline.Deadline` however slowly the
+    answer comes.
+
+    Args:
+        request: The address to get, or the request to send.
+        seconds: The time the request has in all, and each of its steps at most.
+        most: How many bytes of the answer to read.
+        direct: Whether to ask the server itself, whatever proxies the
+            environment names.
+
+    Returns:
+        The first *most* bytes of the answer.
+
+    Raises:
+        OSError: The server could not be asked, answered with an error
+            status (``HTTPError``) or did not answer in time.
+        http.client.HTTPException: Its answer was no HTTP.
+        ValueError: The address is no URL.  A request that the deadline
+            cuts short raises one of these three: what the step it was
+            at fails with, else ``TimeoutError``.
+        RuntimeError: The deadline could not be started; nothing was sent.
+    """
+    deadline = http_deadline.Deadline(seconds)
+    try:
+        opener = http_deadline.opener(
+            deadline, urllib.request.HTTPRedirectHandler(), first_party=False, direct=direct
+        )
+        with opener.open(request, timeout=seconds) as response:
+            answer: bytes = response.read(most)
+    finally:
+        deadline.close()
+    if deadline.expired:  # what came before the cut may even parse
+        raise TimeoutError(f"no answer within {seconds:g}s")
+    return answer
+
+
+# ---------------------------------------------------------------------------
 # Timezone
 # ---------------------------------------------------------------------------
 
@@ -692,16 +741,18 @@ def _lookup_timezone() -> str | None:
 
     Returns:
         The first usable answer, or ``None`` when no source gave one
-        within :data:`_TIMEZONE_LOOKUP_TIMEOUT_SECS` each.
+        within :data:`_TIMEZONE_LOOKUP_TIMEOUT_SECS` each: the time a
+        source has in all, however slowly its answer comes (a browser's
+        launch waits here).
     """
     for url in TIMEZONE_SOURCES:
         request = urllib.request.Request(url, headers=_TIMEZONE_LOOKUP_HEADERS)
         try:
-            with urllib.request.urlopen(request, timeout=_TIMEZONE_LOOKUP_TIMEOUT_SECS) as response:
-                zone = _zone_name(response.read(8192).decode("utf-8", "replace"))
+            answer = read_url(request, _TIMEZONE_LOOKUP_TIMEOUT_SECS, 8192)
         except (OSError, ValueError, http.client.HTTPException) as exc:
             logger.debug("timezone lookup at %s failed: %s", url, exc)
             continue
+        zone = _zone_name(answer.decode("utf-8", "replace"))
         if zone is not None:
             return zone
         logger.debug("timezone lookup at %s gave no zone", url)

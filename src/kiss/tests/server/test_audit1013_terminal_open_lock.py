@@ -10,14 +10,13 @@ the shell (``_spawn``: start-up files, ``pty.fork``, the first
 the same lock on the server loop, so every keystroke of every other
 terminal tab waited for the fork to finish.
 
-The spawn is held here for real, with no test double: the shell is
-named ``bash`` so :func:`kiss.server.terminal_rc.with_persistent_history`
-writes ``$KISS_HOME/terminal/bashrc``, and that path is a FIFO, so the
-``read_text`` that checks the file's current content blocks in
-``open(2)`` until the test opens the FIFO's write end.  Before the fix
-the ``input`` on the other tab blocks on the lock for as long as the
-FIFO is held; after it the keystrokes reach the first shell and its
-output comes back while the second spawn is still stuck.
+The spawn is held here for real, with no test double: a
+:class:`~kiss.tests.server.pause.Pause` holds the opening thread where
+it enters ``_spawn``, under the spawn lock (a FIFO in the place of the
+start-up file no longer holds it: the service replaces it unread).
+Before the fix the ``input`` on the other tab blocks on the lock for as
+long as the spawn is held; after it the keystrokes reach the first
+shell and its output comes back while the second spawn is still held.
 
 The second test (Linux only: it reads ``/proc``) drives two ``open``
 calls for the same tab id that arrive while no session exists.  Opens
@@ -39,6 +38,7 @@ import pytest
 
 from kiss.core.processes import find_bash
 from kiss.server.terminal_tab import TerminalService
+from kiss.tests.server.pause import Pause
 from kiss.tests.server.test_terminal_tab_service import ConnPrinter, session_count
 
 pytestmark = pytest.mark.skipif(
@@ -74,10 +74,17 @@ def service() -> Any:
     svc.shutdown()
 
 
-def _release_fifo(fifo: Path) -> None:
-    """Give every reader blocked on *fifo* an immediate EOF."""
-    fd = os.open(fifo, os.O_WRONLY)
-    os.close(fd)
+def _any_spawn(values: dict[str, Any]) -> bool:
+    return True
+
+
+def held_spawn() -> Pause:
+    """Return a hold of the next shell spawn, where it starts under the spawn lock.
+
+    A context manager: ``paused`` is set once an open is held, and
+    ``release`` (or leaving the block) lets it fork.
+    """
+    return Pause(TerminalService._spawn.__code__, _any_spawn)
 
 
 def _open_in_thread(svc: TerminalService, tab_id: str, conn_id: str, cwd: Path) -> threading.Thread:
@@ -117,13 +124,9 @@ def test_input_on_another_tab_is_not_blocked_by_a_slow_spawn(
     assert len(printer.of_type("terminalOpened", "conn-1")) == 1
     assert bash_shell.is_file()
 
-    # The next spawn blocks inside with_persistent_history's read_text.
-    bash_shell.unlink()
-    os.mkfifo(bash_shell)
-    opener = _open_in_thread(svc, "tab-b", "conn-2", work)
-    try:
-        time.sleep(0.3)
-        assert opener.is_alive(), "the spawn was expected to be stuck on the FIFO"
+    with held_spawn() as spawn:
+        opener = _open_in_thread(svc, "tab-b", "conn-2", work)
+        assert spawn.paused.wait(10.0), "tab-b's spawn was expected to be held"
         typer = threading.Thread(
             target=svc.input, args=("tab-a", "conn-1", "echo marker-$((40+2))\n"),
             daemon=True,
@@ -136,9 +139,7 @@ def test_input_on_another_tab_is_not_blocked_by_a_slow_spawn(
         sizer.join(3.0)
         assert not sizer.is_alive(), "resize on tab-a blocked behind tab-b's spawn"
         printer.wait_for(lambda: "marker-42" in printer.output("tab-a"), timeout=5.0)
-        assert opener.is_alive(), "tab-b's spawn should still be held by the FIFO"
-    finally:
-        _release_fifo(bash_shell)
+        assert opener.is_alive(), "tab-b's spawn should still be held"
     opener.join(10.0)
     assert not opener.is_alive()
     assert bash_shell.is_file()
@@ -156,17 +157,14 @@ def test_concurrent_opens_of_one_tab_keep_a_single_shell(
     svc, printer = service
     work = tmp_path / "race"
     work.mkdir()
-    bash_shell.parent.mkdir(parents=True)
-    os.mkfifo(bash_shell)
-    # The first open blocks in its spawn on the FIFO; the second waits
-    # for it (one spawn at a time) and finds its shell.
-    first = _open_in_thread(svc, "tab-r", "conn-1", work)
-    second = _open_in_thread(svc, "tab-r", "conn-2", work)
-    try:
+    # The first open is held in its spawn; the second waits for it (one
+    # spawn at a time) and finds its shell.
+    with held_spawn() as spawn:
+        first = _open_in_thread(svc, "tab-r", "conn-1", work)
+        assert spawn.paused.wait(10.0)
+        second = _open_in_thread(svc, "tab-r", "conn-2", work)
         time.sleep(0.3)
         assert first.is_alive() and second.is_alive()
-    finally:
-        _release_fifo(bash_shell)
     first.join(10.0)
     second.join(10.0)
     assert not first.is_alive() and not second.is_alive()

@@ -48,7 +48,20 @@ TOOLTIP = "#custom-tooltip"
 
 # The settings of the menu, top to bottom.  Machine is listed only once a
 # remote machine is registered, which no test here does.
-SETTINGS = ["status", "favorites", "cron", "date", "sea", "tag", "workdir", "sharing", "group"]
+SETTINGS = ["status", "favorites", "cron", "date", "sea", "tag", "workdir", "group"]
+
+# The rows of those settings that the open menu shows, top to bottom.  The
+# page of an installation may have rows of its own among them: the tests
+# name the rows of SETTINGS and take what else the menu offers from the page.
+SHOWN_ROWS = MENU + " > .fg-row:visible:is({})".format(
+    ", ".join(f'[data-fg="{key}"]' for key in SETTINGS),
+)
+
+# The settings of the rows the open menu offers, top to bottom: the rows it
+# shows and has not disabled.
+_OFFERED_JS = """menu => [...menu.querySelectorAll(':scope > .fg-row')]
+  .filter(row => row.getClientRects().length > 0 && !row.disabled)
+  .map(row => row.dataset.fg)"""
 
 # What the toolbar had before the menu: the flat-list switch, the folding
 # Filters panel and its chips.
@@ -507,16 +520,14 @@ def test_the_button_beside_the_search_box_opens_the_menu_under_itself(
     assert 0 <= card["top"] - at["bottom"] <= 8, (at, card)
     assert abs(card["right"] - at["right"]) <= 1, (at, card)
     assert _off_screen(page, MENU) == {}
-    rows = page.locator(MENU + " > .fg-row:visible")
+    rows = page.locator(SHOWN_ROWS)
     expect(rows.locator(".fg-row-name")).to_have_text(
-        [
-            "Status", "Favorites", "Cron tasks", "Date", "SEA", "Tag", "Work dir", "Sharing",
-            "Group by",
-        ],
+        ["Status", "Favorites", "Cron tasks", "Date", "SEA", "Tag", "Work dir", "Group by"],
     )
     expect(rows.locator(".fg-row-value")).to_have_text(
-        ["All", "All", "Hidden", "All", "All", "All", "All", "All", "Project"],
+        ["All", "All", "Hidden", "All", "All", "All", "All", "Project"],
     )
+    expect(page.locator(ROW("machine"))).to_be_hidden()
     _expect_focus(page, "row:status")
 
     page.keyboard.press("Escape")
@@ -672,12 +683,10 @@ def test_picked_options_are_ticked_named_on_their_row_counted_and_applied(
     page.click(ROW("status"))
     assert _ticked(page, "status") == ["Running", "Errored", "Succeeded"]
     roles = page.evaluate(_OPTION_ROLES_JS)
-    assert roles.pop("status") == ["menuitemcheckbox"]
-    assert roles.pop("date") == []
-    assert set(roles) == {
-        "favorites", "cron", "sea", "tag", "machine", "workdir", "sharing", "group",
-    }
-    assert all(found == ["menuitemradio"] for found in roles.values()), roles
+    assert roles["status"] == ["menuitemcheckbox"]
+    assert roles["date"] == []
+    for one_of_many in ("favorites", "cron", "sea", "tag", "machine", "workdir", "group"):
+        assert roles[one_of_many] == ["menuitemradio"], (one_of_many, roles)
     _option(page, "status", "Succeeded").click()
     assert _ticked(page, "status") == ["Running", "Errored"]
     expect(_value(page, "status")).to_have_text("Running, Errored")
@@ -981,8 +990,9 @@ def test_the_keyboard_walks_the_menu_and_its_submenus(
     """The menu is driven from the keyboard as the ARIA menu pattern describes.
 
     Checks: Tab from the search box reaches the button and Enter opens the
-    menu on its first row; Down walks the eight rows (the hidden Machine row
-    is skipped) and wraps, Up wraps back, End and Home jump to the ends; the
+    menu on its first row; Down walks the rows the menu offers, the eight
+    settings among them in their order (the hidden Machine row is skipped),
+    and wraps, Up wraps back, End and Home jump to the ends; the
     row under the keyboard is the filled one; Right opens the row's submenu
     on its first option, where Down, End and Home walk and wrap; Space and
     Enter tick and untick an option and close nothing; Left closes the
@@ -996,11 +1006,14 @@ def test_the_keyboard_walks_the_menu_and_its_submenus(
     menu = page.locator(MENU)
     _open_from_keyboard(page)
 
+    offered = menu.evaluate(_OFFERED_JS)
+    assert [key for key in offered if key in SETTINGS] == SETTINGS, offered
+    assert "machine" not in offered
     walked = []
-    for _ in SETTINGS:
+    for _ in offered:
         page.keyboard.press("ArrowDown")
         walked.append(_focus(page))
-    assert walked == [f"row:{key}" for key in SETTINGS[1:]] + ["row:status"]
+    assert walked == [f"row:{key}" for key in offered[1:]] + ["row:status"]
     page.keyboard.press("ArrowUp")
     _expect_focus(page, "row:group")
     page.keyboard.press("Home")
@@ -1195,6 +1208,11 @@ _LOOK_JS = """() => {
   const value = row.querySelector('.fg-row-value');
   const chevron = style(row, '::after');
   const line = menu.querySelector('.fg-sep');
+  const group = menu.querySelector('.fg-row[data-fg="group"]');
+  let lastFilter = group.previousElementSibling;
+  while (!lastFilter.matches('.fg-row:not([hidden])')) {
+    lastFilter = lastFilter.previousElementSibling;
+  }
   return {
     cards: [card(menu), card(sub)],
     row: box(row), name: box(name), value: box(value),
@@ -1209,8 +1227,8 @@ _LOOK_JS = """() => {
     chosen: tick(sub.querySelector('.fg-option[aria-checked="true"]')),
     other: tick(sub.querySelector('.fg-option[aria-checked="false"]')),
     line: {box: box(line), width: parseFloat(style(line).borderTopWidth)},
-    above: box(menu.querySelector('.fg-row[data-fg="sharing"]')),
-    below: box(menu.querySelector('.fg-row[data-fg="group"]')),
+    above: box(lastFilter),
+    below: box(group),
     dot: {
       content: style(document.getElementById('history-filter-btn'), '::after').content,
       fill: style(document.getElementById('history-filter-btn'), '::after').backgroundColor,
@@ -1254,8 +1272,9 @@ def test_the_menu_is_a_card_of_named_values_with_a_tick_on_the_choice(
     value at the right in a second, still readable colour, ends in a chevron
     (a 6px box with a top and a right border, turned 45 degrees) and is
     filled while its submenu is open; the chosen option carries a tick in
-    the text colour and the other option none; a hairline separates Sharing,
-    the last filter, from Group by; the button wears its dot.
+    the text colour and the other option none; a hairline separates the
+    last filter, the row shown above Group by, from Group by; the button
+    wears its dot.
     """
     _seed_week(harness)
     page = windows.open().page

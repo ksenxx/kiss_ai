@@ -22,16 +22,21 @@ import hmac
 import json
 import logging
 import os
-import queue
 import sys
 import threading
-from http.server import BaseHTTPRequestHandler
 from typing import Any
 
 from kiss.agents.seas.base.base_sea import ChannelSea
+from kiss.agents.third_party_agents._account_inbox import (
+    account_inbox,
+    drop_account_inbox,
+    sign_in_change,
+)
 from kiss.agents.third_party_agents._backend_utils import (
+    DeadlineRequestHandler,
     ThreadedHTTPServer,
-    drain_queue_messages,
+    announced_length,
+    read_body,
     start_http_server,
     stop_http_server,
 )
@@ -40,6 +45,9 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     ChannelConfig,
     ToolMethodBackend,
     channel_main,
+    clear_enrollment,
+    config_file_lock,
+    write_private_file,
 )
 from kiss.core.browser_handoff import portal_handoff
 from kiss.core.config import kiss_home
@@ -47,6 +55,12 @@ from kiss.core.config import kiss_home
 logger = logging.getLogger(__name__)
 
 _DEFAULT_WEBHOOK_PORT = 18081
+_WEBHOOK_READ_TIMEOUT_S = 10.0
+_MAX_WEBHOOK_BODY = 1 << 20
+# Most received messages kept for a poll; a webhook call beyond it is answered 503.
+_MAX_INBOX_MESSAGES = 1000
+# Most messages a poll took whose event IDs are remembered, for LINE delivering one again.
+_MAX_TAKEN_EVENTS = 1000
 
 _LINE_DIR = kiss_home() / "third_party_agents" / "line"
 _LINE_API_BASE = "https://api.line.me"
@@ -103,7 +117,8 @@ def _scrub_config_token() -> None:
     machine) is kept and the file is deleted when nothing but the
     access token was stored.  What is kept is written back as stored:
     as text, a ``true`` or a number in the secret's place would become
-    a string, and so a secret anyone can guess.
+    a string, and so a secret anyone can guess.  The caller holds
+    :func:`config_file_lock`, so the file scrubbed is the one it migrated.
     """
     try:
         cfg = json.loads(_config.path.read_text())
@@ -113,11 +128,47 @@ def _scrub_config_token() -> None:
         return
     kept = {k: v for k, v in cfg.items() if k != "channel_access_token" and v}
     if kept:
-        from kiss.agents.third_party_agents._channel_agent_utils import save_json_config
-
-        save_json_config(_config.path, kept)
+        write_private_file(_config.path, json.dumps(kept, indent=2))
     else:
-        _config.clear()
+        _config.path.unlink(missing_ok=True)
+
+
+def _keep_received(messages: list[dict[str, Any]], secret: str) -> bool:
+    """Add webhook *messages* to the account's inbox, where they stay until a poll takes them.
+
+    A gateway tick polls once and then runs its tasks with the listener
+    still up: what arrives meanwhile is the next tick's.  LINE delivers
+    an event again when its answer was lost: a message whose event ID
+    the inbox knows, waiting or taken by a poll, is not kept twice.
+
+    Args:
+        messages: The text messages of one webhook call.
+        secret: The channel secret the call was verified with.
+
+    Returns:
+        False when they were not kept and so must not be acknowledged:
+        the sign-in was cleared or replaced since the call was verified
+        (they are not the new one's), the inbox is full, or its file
+        cannot be written.
+    """
+    try:
+        with account_inbox(_config) as inbox:
+            if _config.load_secret("channel_secret") != secret:
+                return False
+            known = {entry.get("event_id") for entry in inbox} - {""}
+            new = []
+            for message in messages:  # one call may hold an event twice, too
+                if message["event_id"] not in known:
+                    new.append(message)
+                    if message["event_id"]:
+                        known.add(message["event_id"])
+            waiting = sum(1 for entry in inbox if not entry.get("taken"))
+            if waiting + len(new) > _MAX_INBOX_MESSAGES:
+                return False
+            inbox.extend(new)
+    except OSError:
+        return False
+    return True
 
 
 class _SdkLineApi:
@@ -290,7 +341,6 @@ class LineChannelBackend(ToolMethodBackend):
         self._api_obj: Any = None
         self._lazy_muse: bool = False
         self._wire_lock = threading.Lock()
-        self._message_queue: queue.Queue[dict[str, Any]] = queue.Queue()
         self._webhook_server: ThreadedHTTPServer | None = None
         self._webhook_thread: threading.Thread | None = None
         self._connection_info: str = ""
@@ -338,32 +388,57 @@ class LineChannelBackend(ToolMethodBackend):
             store_credentials,
         )
 
-        cfg = _config.load_metadata() or {}
-        token = cfg.get("channel_access_token", "")
-        if token:
-            store_credentials("line", {"kind": "bearer", "token": token}, [])
-        handle = mint_surrogate("line")
-        if handle is None:
-            self._connection_info = "No LINE credential in the Muse vault or config."
-            return False
-        _scrub_config_token()
+        # One file is read, migrated and scrubbed: a sign-in in another
+        # agent or process lands whole before it or whole after it.
+        with config_file_lock(_config.path):
+            token = (_config.load_metadata() or {}).get("channel_access_token", "")
+            if token:
+                store_credentials("line", {"kind": "bearer", "token": token}, [])
+            handle = mint_surrogate("line")
+            if handle is None:
+                self._connection_info = "No LINE credential in the Muse vault or config."
+                return False
+            _scrub_config_token()
         self._api = _MuseLineApi(handle.token)
         return True
 
-    def connect(self) -> bool:
-        """Authenticate with LINE and start webhook server."""
+    def _load_api(self) -> bool:
+        """Build the Messaging API adapter from the stored sign-in.
+
+        Returns:
+            False, with the reason in ``_connection_info``, when none is stored.
+        """
         from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
 
+        if muse_auth_enabled():
+            return self._wire_muse()
+        cfg = _config.load()
+        if not cfg:  # pragma: no branch
+            self._connection_info = "No LINE config found."
+            return False
+        self._api = _SdkLineApi(cfg["channel_access_token"])
+        return True
+
+    def _prepare_delivery(self) -> bool:
+        """Make the backend ready to send: the adapter, and no webhook listener.
+
+        What a delivery (a cron job's result, a forwarded webhook) calls
+        instead of :meth:`connect`: pushing needs neither the channel
+        secret nor the webhook port, which a gateway may be listening
+        on.  Every call reads the stored sign-in: one cleared or
+        replaced since the backend was made is not sent with.
+
+        Returns:
+            False, with the reason in ``_connection_info``, when no
+            sign-in is stored.
+        """
+        return self._load_api()
+
+    def connect(self) -> bool:
+        """Authenticate with LINE and start webhook server."""
         try:
-            if muse_auth_enabled():
-                if not self._wire_muse():
-                    return False
-            else:
-                cfg = _config.load()
-                if not cfg:  # pragma: no branch
-                    self._connection_info = "No LINE config found."
-                    return False
-                self._api = _SdkLineApi(cfg["channel_access_token"])
+            if not self._prepare_delivery():
+                return False
             if not _config.load_secret("channel_secret"):
                 self._connection_info = (
                     "No LINE channel secret stored, so webhook events cannot be verified: "
@@ -382,22 +457,31 @@ class LineChannelBackend(ToolMethodBackend):
         """Start the webhook HTTP server; it queues only events signed with the channel secret.
 
         The secret is read from the config for each event, so replacing
-        or removing it holds for a running listener.
+        or removing it holds for a running listener.  A body the sender
+        did not send whole is refused with 400.
         """
-        backend = self
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self) -> None:
-                length = int(self.headers.get("Content-Length", 0))
-                body = self.rfile.read(length)
-                if not _signed_by_line(
-                    _config.load_secret("channel_secret"),
-                    body,
-                    self.headers.get("X-Line-Signature", ""),
-                ):
+        class Handler(DeadlineRequestHandler):
+            # What a sender gets in all to send its request: one that stalls
+            # or trickles gives its worker back.
+            timeout = _WEBHOOK_READ_TIMEOUT_S
+
+            def do_POST(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
+                length = announced_length(self)
+                if length is None or length > _MAX_WEBHOOK_BODY:
+                    body = None
+                else:
+                    body = read_body(self, length)
+                if body is None:
+                    self.send_response(400)
+                    self.end_headers()
+                    return
+                secret = _config.load_secret("channel_secret")
+                if not _signed_by_line(secret, body, self.headers.get("X-Line-Signature", "")):
                     self.send_response(401)
                     self.end_headers()
                     return
+                received: list[dict[str, Any]] = []
                 try:
                     data = json.loads(body)
                     for event in data.get("events", []):  # pragma: no branch
@@ -405,7 +489,7 @@ class LineChannelBackend(ToolMethodBackend):
                             msg = event.get("message", {})
                             if msg.get("type") == "text":  # pragma: no branch
                                 source = event.get("source", {})
-                                backend._message_queue.put(
+                                received.append(
                                     {
                                         "ts": str(event.get("timestamp", "")),
                                         "user": source.get("userId", ""),
@@ -413,11 +497,13 @@ class LineChannelBackend(ToolMethodBackend):
                                         "reply_token": event.get("replyToken", ""),
                                         "group_id": source.get("groupId", ""),
                                         "room_id": source.get("roomId", ""),
+                                        "event_id": str(event.get("webhookEventId", "")),
                                     }
                                 )
                 except Exception:
                     pass
-                self.send_response(200)
+                # Acknowledged only once kept: LINE delivers again what is answered otherwise.
+                self.send_response(200 if _keep_received(received, secret) else 503)
                 self.end_headers()
 
             def log_message(self, *args: Any) -> None:  # type: ignore[override]
@@ -440,7 +526,13 @@ class LineChannelBackend(ToolMethodBackend):
     def poll_messages(
         self, channel_id: str, oldest: str, limit: int = 10
     ) -> tuple[list[dict[str, Any]], str]:
-        """Drain the webhook message queue, filtered by source when given."""
+        """Take up to ``limit`` received messages out of the account's inbox.
+
+        Messages of other sources than ``channel_id`` (when given) and
+        matching ones beyond ``limit`` stay for the poll they belong to.
+        The event ID of a message taken stays as well, marked ``taken``
+        (the last :data:`_MAX_TAKEN_EVENTS`): LINE may deliver it again.
+        """
 
         def keep(msg: dict[str, Any]) -> bool:
             if not channel_id:
@@ -451,7 +543,18 @@ class LineChannelBackend(ToolMethodBackend):
                 msg.get("room_id", ""),
             )
 
-        return drain_queue_messages(self._message_queue, limit=limit, keep=keep), oldest
+        taken: list[dict[str, Any]] = []
+        left: list[dict[str, Any]] = []
+        with account_inbox(_config) as inbox:
+            marks = [entry for entry in inbox if entry.get("taken")]
+            for message in inbox:
+                if not message.get("taken"):
+                    (taken if keep(message) and len(taken) < limit else left).append(message)
+            marks += [
+                {"event_id": m["event_id"], "taken": True} for m in taken if m.get("event_id")
+            ]
+            inbox[:] = marks[-_MAX_TAKEN_EVENTS:] + left
+        return taken, oldest
 
     def send_message(self, channel_id: str, text: str, thread_ts: str = "") -> None:
         """Send a LINE push message.
@@ -464,7 +567,14 @@ class LineChannelBackend(ToolMethodBackend):
         self._api.push_text(channel_id, text)
 
     def disconnect(self) -> None:
-        """Stop the embedded webhook server and release backend resources."""
+        """Stop the embedded webhook server and release backend resources.
+
+        A call LINE was sending when the listener stopped is still
+        served: verified and kept for the next tick's poll like one
+        that arrived a moment earlier, because LINE sends an event it
+        could not deliver again only when its redelivery setting is on.
+        Its worker ends within ``_WEBHOOK_READ_TIMEOUT_S`` at the latest.
+        """
         self._webhook_server, self._webhook_thread = stop_http_server(
             self._webhook_server, self._webhook_thread
         )
@@ -606,17 +716,27 @@ def _muse_authenticate(
     if quota is None:
         return json.dumps({"ok": False, "error": f"LINE rejected the token: {detail}"})
     try:
-        enroll_credential(
-            _config.path,
-            {"channel_secret": channel_secret} if channel_secret else None,
-            "line",
-            {"kind": "bearer", "token": channel_access_token},
-        )
-        if not backend._wire_muse():  # pragma: no cover - credential was just stored
-            return json.dumps({"ok": False, "error": backend._connection_info})
+        with sign_in_change(_config):  # a clear removes sign-in and inbox as one step
+            enroll_credential(
+                _config.path,
+                {"channel_secret": channel_secret} if channel_secret else None,
+                "line",
+                {"kind": "bearer", "token": channel_access_token},
+            )
+            if not backend._wire_muse():  # pragma: no cover - credential was just stored
+                return json.dumps({"ok": False, "error": backend._connection_info})
     except Exception as e:
         return json.dumps({"ok": False, "error": str(e)})
     return json.dumps({"ok": True, "message": "LINE credentials saved (Muse-auth)."})
+
+
+def _muse_sign_in_stored() -> bool:
+    """Return whether the vault holds a LINE credential, or the config a token to move there."""
+    from kiss.agents.third_party_agents.muse_auth.client import vault_has_credentials
+
+    return vault_has_credentials("line") or bool(
+        (_config.load_metadata() or {}).get("channel_access_token")
+    )
 
 
 class LineAgent(BaseChannelAgent):
@@ -646,13 +766,7 @@ class LineAgent(BaseChannelAgent):
         """Return True if a LINE adapter is built, or a token is in the vault or config."""
         if self._backend._api_obj is not None:
             return True
-        if not self._backend._lazy_muse:
-            return False
-        from kiss.agents.third_party_agents.muse_auth.client import vault_has_credentials
-
-        return vault_has_credentials("line") or bool(
-            (_config.load_metadata() or {}).get("channel_access_token")
-        )
+        return self._backend._lazy_muse and _muse_sign_in_stored()
 
     def _get_auth_tools(self) -> list:
         """Return channel-specific authentication tool functions."""
@@ -703,13 +817,15 @@ class LineAgent(BaseChannelAgent):
                     agent._backend, channel_access_token.strip(), channel_secret.strip()
                 )
             try:
-                agent._backend._api = _SdkLineApi(channel_access_token.strip())
-                _config.save(
-                    {
-                        "channel_access_token": channel_access_token.strip(),
-                        "channel_secret": channel_secret.strip(),
-                    }
-                )
+                api = _SdkLineApi(channel_access_token.strip())
+                with sign_in_change(_config):  # a clear removes sign-in and inbox as one step
+                    _config.save(
+                        {
+                            "channel_access_token": channel_access_token.strip(),
+                            "channel_secret": channel_secret.strip(),
+                        }
+                    )
+                    agent._backend._api = api
                 return json.dumps({"ok": True, "message": "LINE credentials saved."})
             except Exception as e:
                 return json.dumps({"ok": False, "error": str(e)})
@@ -720,35 +836,31 @@ class LineAgent(BaseChannelAgent):
             Returns:
                 Status message.
             """
-            _config.clear()
-            agent._backend._api = None
-            from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
-
-            if muse_auth_enabled():
-                from kiss.agents.third_party_agents.muse_auth.client import clear_credentials
-
-                clear_credentials("line")
+            # One step for a sign-in made meanwhile: the inbox removed here holds
+            # nothing received for it.
+            with sign_in_change(_config):
+                clear_enrollment(_config.path, "line")
+                drop_account_inbox(_config)
+                agent._backend._api = None
             return "LINE authentication cleared."
 
         return [check_line_auth, authenticate_line, clear_line_auth]
 
 
 def _make_backend() -> LineChannelBackend:
-    """Create a configured backend for channel poll mode."""
-    backend = LineChannelBackend()
+    """Create a backend for channel poll mode.
+
+    Only the stored sign-in is checked here.  The caller's ``connect()``
+    or ``_prepare_delivery()`` builds the adapter, once and from the
+    sign-in stored then: one built here would outlive a clear or a
+    replacement made in between.
+    """
     from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
 
-    if muse_auth_enabled():
-        if backend._wire_muse():
-            return backend
-        print("Not authenticated. Run: kiss-line -t 'authenticate'")
-        sys.exit(1)
-    cfg = _config.load()
-    if not cfg:  # pragma: no branch
-        print("Not authenticated. Run: kiss-line -t 'authenticate'")
-        sys.exit(1)
-    backend._api = _SdkLineApi(cfg["channel_access_token"])
-    return backend
+    if _muse_sign_in_stored() if muse_auth_enabled() else _config.load():
+        return LineChannelBackend()
+    print("Not authenticated. Run: kiss-line -t 'authenticate'")
+    sys.exit(1)
 
 
 def main() -> None:

@@ -10,28 +10,22 @@ too large to hand to an LLM raw: thousands of streamed ``text_delta``
 output.  This module turns it into numbered *entries* (one per tool
 call, tool result, coalesced thought / assistant text / shell output,
 progress summary, user message, ``/ask`` answer, final result) and
-renders them four ways:
+renders them two ways:
 
 * :func:`transcript_page` — a clipped, optionally filtered page of
-  entries (the task-update agent's ``task_transcript`` tool and the
-  ``rsi7d`` agent's ``run_transcript``);
-* :func:`overview` — everything needed to orient in one call: the
-  header, sub-agent tasks, later user messages, previous ``/ask``
-  answers, the task's own progress summaries and its latest entries
-  (the ``rsi7d`` agent's ``run_overview``);
-* :func:`entry_detail` — one entry in full (a complete command
-  output, diff or tool argument; the ``rsi7d`` agent's ``run_entry``);
+  entries (the task-update agent's ``task_transcript`` tool);
 * :func:`context` — the one-shot context of the ``/ask`` agent: the
   header, the sub-agent tasks, the tail of the progress log the task
   wrote and as many of the newest transcript entries as fit a fixed
   character budget.
 
-All of them read the live database in-process (queued events are
+Both read the live database in-process (queued events are
 flushed first), so a running task's newest steps are visible.
 """
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
@@ -55,6 +49,7 @@ from kiss.agents.sorcar.shell_scan import (
     simple_commands,
 )
 from kiss.agents.sorcar.useful_tools import _absolutize, _crlf_edit, _edit_pairs
+from kiss.core.printer import event_cost
 
 # Per-kind clip limits (characters) applied when an entry is rendered.
 _CLIP: dict[str, int] = {
@@ -73,11 +68,6 @@ _DEFAULT_CLIP = 500
 _PROMPT_CHARS = 3000
 _CHILD_TASK_CHARS = 160
 _CHILD_RESULT_CHARS = 300
-_OVERVIEW_SUMMARY_CHARS = 1500
-_OVERVIEW_SUMMARIES_HEAD = 2
-_OVERVIEW_SUMMARIES_TAIL = 10
-_OVERVIEW_ASK_ANSWERS = 3
-_OVERVIEW_TAIL_ENTRIES = 30
 # A fan-out of hundreds of sub-agents would otherwise fill the whole
 # context (:data:`MAX_CONTEXT_CHARS`) with child lines alone.
 _CHILDREN_HEAD = 2
@@ -109,13 +99,15 @@ _UNMADE_RESULT = ("Error", "REFUSED")
 # the records of older tasks).  The words are exact (output that opens "Error
 # recovery plan" or "REFUSED" is a command's own), and a daemon's record of a
 # call whose output was streamed holds nothing but them
-# (``kiss.core.printer.bash_status_lines``).
+# (``kiss.core.printer.bash_status_lines``).  A note takes its line whole
+# (``*+`` gives nothing back): a line of glued notes read every way it can be
+# cut into notes took time doubling with each one when other text followed.
 _NOT_PASSED = re.compile(
     r"\A(?:Error: |Error \(exit code -?\d+\):|REFUSED: |Not applied: "
     r"|Started background job \S.* \(pid \d+\)"
     r"|Still running after \S+ left running as background job )"
     r"|^\[exit code: -?\d+\]"
-    r"(?:\n\[until [^\n]*|\n\[note: the sleep of [^\n]*|\n?Waited on job [^\n]*)*\n?\Z",
+    r"(?:\n\[until [^\n]*+|\n\[note: the sleep of [^\n]*+|\n?Waited on job [^\n]*+)*\n?\Z",
     re.MULTILINE,
 )
 # How the result of a ``Bash`` call opens whose command the tool made as a
@@ -362,15 +354,17 @@ def _totals_spend(ev: dict[str, Any]) -> str:
     A late charge (persisted after the run by
     :func:`~kiss.agents.sorcar.sorcar_agent._append_late_usage_events`)
     carries an empty ``text`` and the authoritative ``cost_usd``,
-    ``total_tokens`` and ``total_steps``.
+    ``total_tokens`` and ``total_steps``.  An event whose cost is no
+    figure (:func:`~kiss.core.printer.event_cost`) or that carries a
+    counter that is no integer (an empty or a null one included) gives
+    ``""``: the spend shown stays the last valid one.  A counter the
+    event does not carry counts as 0.
     """
-    if ev.get("cost_usd") is None:
+    cost = event_cost(ev)
+    steps, tokens = ev.get("total_steps", 0), ev.get("total_tokens", 0)
+    if cost is None or type(steps) is not int or type(tokens) is not int:
         return ""
-    return (
-        f"Steps: {int(ev.get('total_steps') or 0)}, "
-        f"Total tokens: {int(ev.get('total_tokens') or 0):,}, "
-        f"Budget: ${float(ev['cost_usd']):.4f}"
-    )
+    return f"Steps: {steps}, Total tokens: {tokens:,}, Budget: ${cost:.4f}"
 
 
 def _event_ms(ev: dict[str, Any]) -> int:
@@ -461,11 +455,15 @@ def _status(task: dict[str, Any], end: int) -> str:
     return f"finished ({clip(task.get('result'), 200)})"
 
 
-def header_lines(task: dict[str, Any], spend: str, total: int) -> list[str]:
-    """Return the digest header lines (task metadata, timing and spend)."""
+def header_lines(task: dict[str, Any], spend: str, total: int, now: float = 0.0) -> list[str]:
+    """Return the digest header lines (task metadata, timing and spend).
+
+    *now* is the instant a running task's elapsed time is counted to
+    (``time.time()`` seconds); 0 is the present.
+    """
     start_ms = _start_ms(task)
     end = end_ms(task.get("end_ts"))
-    now_ms = int(time.time() * 1000)
+    now_ms = int((now or time.time()) * 1000)
     elapsed_s = ((end or now_ms) - start_ms) // 1000 if start_ms else 0
     lines = [
         f"Task id: {task.get('id')}",
@@ -486,12 +484,18 @@ def header_lines(task: dict[str, Any], spend: str, total: int) -> list[str]:
     return lines
 
 
-def _timed_header(task: dict[str, Any], entries: list[Entry], spend: str) -> list[str]:
-    """Return the ``== Task ==`` section: :func:`header_lines`, the last event's age and now."""
+def _timed_header(
+    task: dict[str, Any], entries: list[Entry], spend: str, now: float = 0.0,
+) -> list[str]:
+    """Return the ``== Task ==`` section: :func:`header_lines`, the last event's age and now.
+
+    *now* is the instant the section is dated at (``time.time()``
+    seconds); 0 is the present.
+    """
     events = task["events"]
     last_ms = _event_ms(events[-1]) if events else 0
-    now = time.time()
-    lines = ["== Task ==", *header_lines(task, spend, len(entries))]
+    now = now or time.time()
+    lines = ["== Task ==", *header_lines(task, spend, len(entries), now)]
     if last_ms:
         ago = _fmt_duration(int(now - last_ms / 1000))
         lines.append(f"Last event: {_fmt_ts(last_ms)} ({ago} ago)")
@@ -502,14 +506,103 @@ def _timed_header(task: dict[str, Any], entries: list[Entry], spend: str) -> lis
     return lines
 
 
-def _digest(task_id: str) -> tuple[dict[str, Any], list[Entry], str] | str:
-    """Load and digest *task_id*; return an error line instead when it is unknown."""
+def _as_of(task: dict[str, Any], as_of_ms: int) -> dict[str, Any]:
+    """Return *task* (a :func:`load_task` row) as it stood at *as_of_ms* (epoch milliseconds).
+
+    Its events are those up to the first one dated after that instant
+    (they are in the order they happened; an event without a time
+    stays with the ones before it), and a task that ended later has
+    neither an end nor a result yet.
+    """
+    events = task["events"]
+    cut = next((i for i, ev in enumerate(events) if _event_ms(ev) > as_of_ms), len(events))
+    past = dict(task, events=events[:cut])
+    if end_ms(task.get("end_ts")) > as_of_ms:
+        past.update(end_ts=0, result="")
+    return past
+
+
+def _usage_as_of(task_id: str, as_of_ms: int) -> dict[str, int | float]:
+    """Return the ``steps`` and ``cost`` the finished task *task_id* held at *as_of_ms*.
+
+    The largest totals its ``usage_info`` events dated by then state
+    (a task's totals never fall), whatever its row holds now: a charge
+    that reaches a task after its end (the spend of a side channel
+    that asked about it, of a sub-task that ended later) adds to its
+    row and leaves such an event with the row's new totals.  Read as
+    :func:`~kiss.agents.sorcar.persistence._recovered_progress_from_events`
+    reads them: the totals of an event whose text is no step counter
+    are not the task's own.  Empty when no event states totals: a row
+    written before 2026-10-10 has step counters in its events' text
+    only, which count one session and not the task, so what it held
+    at a past instant cannot be told and it is shown as it is.
+    """
+    from kiss.agents.sorcar import persistence
+
+    db = persistence._get_db()
+    with persistence._rw_lock.read_lock():
+        rows = db.execute(
+            "SELECT event_json, timestamp FROM events "
+            "WHERE task_id = ? AND event_json LIKE '%\"usage_info\"%'",
+            (task_id,),
+        ).fetchall()
+    held: dict[str, int | float] = {}
+    for event in persistence._decode_event_rows(rows):
+        totals = persistence._structured_usage_totals(event)
+        text = str(event.get("text") or "")
+        if event.get("type") != "usage_info" or "cost" not in totals or "steps" not in totals:
+            continue
+        if text.strip() and not persistence._USAGE_STEPS_RE.search(text):
+            continue
+        if _event_ms(event) <= as_of_ms:
+            held = {
+                "steps": max(held.get("steps", 0), totals["steps"]),
+                "cost": max(held.get("cost", 0.0), totals["cost"]),
+            }
+    return held
+
+
+def _child_as_of(child: dict[str, Any], as_of_ms: int) -> dict[str, Any]:
+    """Return the sub-agent row *child* as it stood at *as_of_ms*, after its start.
+
+    A child that had not ended by then was running: its row's result,
+    steps and cost are those of its end, which nobody knew yet.  One
+    that had ended has the steps and the cost it held then
+    (:func:`_usage_as_of`), its row's when that cannot be told.
+    """
+    if 0 < end_ms(child.get("end_ts")) <= as_of_ms:
+        return child | _usage_as_of(str(child["id"]), as_of_ms)
+    return dict(child, end_ts=0, result="", steps=0, cost=0.0)
+
+
+def no_task(task_id: str) -> str:
+    """Return the line that answers *task_id* when it names no task.
+
+    A tool that takes the id from a model gives the same line for a
+    task that the user it runs for may not read: it asks
+    ``kiss.server.access.caller_reads`` before it reads here, which
+    this module, below the server's, cannot do itself.
+    """
+    return f"Error: no task with id {task_id!r}."
+
+
+def _digest(task_id: str, as_of_ms: int = 0) -> tuple[dict[str, Any], list[Entry], str] | str:
+    """Load and digest *task_id*; return an error line instead when it is unknown.
+
+    With *as_of_ms* (epoch milliseconds) the task is digested as it
+    stood at that instant (:func:`_as_of`); an instant before the
+    task's start is an error.
+    """
     task_id = str(task_id or "").strip()
     if not task_id:
         return "Error: no task id given."
     task = load_task(task_id)
     if task is None:
-        return f"Error: no task with id {task_id!r}."
+        return no_task(task_id)
+    if as_of_ms:
+        if as_of_ms < _start_ms(task):
+            return f"Error: task {task_id!r} had not started at {_fmt_ts(as_of_ms)}."
+        task = _as_of(task, as_of_ms)
     entries, spend = digest_events(task["events"])
     return task, entries, spend
 
@@ -577,15 +670,17 @@ def _contains_any(entry: Entry, terms: list[str]) -> bool:
     return any(t in text for t in terms)
 
 
-def _child_line(child: dict[str, Any]) -> str:
-    """Return the two-line overview of a sub-agent task row.
+def _child_line(child: dict[str, Any], as_of_ms: int = 0) -> str:
+    """Return the two-line overview of a sub-agent task row, as it stood at *as_of_ms* if given.
 
     Its ``end_ts`` and ``cost`` are read with the guards the row's own
     header has (:func:`end_ms`): a column a foreign tool filled with
-    text counts as unset instead of raising out of the parent's overview.
+    text counts as unset instead of raising out of the parent's digest.
     """
     from kiss.agents.sorcar.persistence import _safe_float
 
+    if as_of_ms:
+        child = _child_as_of(child, as_of_ms)
     cost = _safe_float(child.get("cost"))
     status = "running" if not end_ms(child.get("end_ts")) else (
         f"finished: {_one_line(child.get('result'), _CHILD_RESULT_CHARS)}"
@@ -595,12 +690,6 @@ def _child_line(child: dict[str, Any]) -> str:
         f"started {_fmt_ts(_start_ms(child))}, {status}\n"
         f"    task: {_one_line(child.get('task'), _CHILD_TASK_CHARS)}"
     )
-
-
-def _summary_line(indexed: tuple[int, Entry]) -> str:
-    """Return one overview line of a progress summary entry, given with its transcript index."""
-    index, entry = indexed
-    return f"[{index}] {entry.render(_OVERVIEW_SUMMARY_CHARS)}"
 
 
 def _head_and_tail[T](
@@ -622,14 +711,21 @@ def _head_and_tail[T](
     ]
 
 
-def _children_section(task: dict[str, Any], with_side_channel_count: bool) -> list[str]:
+def _children_section(
+    task: dict[str, Any], with_side_channel_count: bool, as_of_ms: int = 0,
+) -> list[str]:
     """Return the ``== Sub-agent tasks ==`` section: one :func:`_child_line` per worker child.
 
     Side-channel children (earlier /ask and task-update runs) are not
     the task's own work; their answers already appear as ASK ANSWER
     entries, so at most their count is shown (*with_side_channel_count*).
+    With *as_of_ms* (epoch milliseconds) the section lists the children
+    started by then, each as it stood then (:func:`_child_as_of`): only
+    the rows shown are looked up, as only they are rendered.
     """
     children = child_tasks(str(task["id"]))
+    if as_of_ms:
+        children = [c for c in children if _start_ms(c) <= as_of_ms]
     workers = [c for c in children if not c.get("is_side_channel")]
     title = f"== Sub-agent tasks ({len(workers)}"
     if with_side_channel_count:
@@ -638,57 +734,10 @@ def _children_section(task: dict[str, Any], with_side_channel_count: bool) -> li
             "runs not listed"
         )
     lines = _head_and_tail(
-        workers, _CHILDREN_HEAD, _CHILDREN_TAIL, "earlier sub-agent tasks omitted", _child_line,
+        workers, _CHILDREN_HEAD, _CHILDREN_TAIL, "earlier sub-agent tasks omitted",
+        functools.partial(_child_line, as_of_ms=as_of_ms),
     )
     return ["", title + ") ==", *(lines or ["(none)"])]
-
-
-def overview(task_id: str) -> str:
-    """Return the one-call orientation digest of a task.
-
-    Sections: header (status, timing, spend, current time), sub-agent
-    tasks, user messages sent after the initial prompt, the latest
-    ``/ask`` answers, the task's own progress summaries, and the last
-    :data:`_OVERVIEW_TAIL_ENTRIES` transcript entries.  The closing
-    hint names the paging tools of the ``rsi7d`` agent, whose
-    ``run_overview`` tool this is.
-
-    Args:
-        task_id: The ``task_history`` row id (32 hex characters).
-
-    Returns:
-        The digest text, or an error line when no task has that id.
-    """
-    loaded = _digest(task_id)
-    if isinstance(loaded, str):
-        return loaded
-    task, entries, spend = loaded
-    lines = _timed_header(task, entries, spend)
-    lines += _children_section(task, with_side_channel_count=True)
-    indexed = list(enumerate(entries))
-    users = [(i, e) for i, e in indexed if e.kind == "USER"]
-    lines += ["", f"== User messages after the initial prompt ({len(users)}) =="]
-    lines += [f"[{i}] {e.render()}" for i, e in users] or ["(none)"]
-    asks = [(i, e) for i, e in indexed if e.kind == "ASK ANSWER"]
-    shown_asks = asks[-_OVERVIEW_ASK_ANSWERS:]
-    lines += ["", f"== Previous /ask answers ({len(shown_asks)} of {len(asks)}) =="]
-    lines += [f"[{i}] {e.render()}" for i, e in shown_asks] or ["(none)"]
-    summaries = [(i, e) for i, e in indexed if e.kind == "SUMMARY"]
-    lines += ["", f"== Progress summaries written by the task ({len(summaries)}) =="]
-    lines += _head_and_tail(
-        summaries, _OVERVIEW_SUMMARIES_HEAD, _OVERVIEW_SUMMARIES_TAIL,
-        "earlier summaries omitted (see run_transcript)", _summary_line,
-    ) or ["(none)"]
-    tail = indexed[-_OVERVIEW_TAIL_ENTRIES:]
-    lines += ["", f"== Last {len(tail)} of {len(entries)} transcript entries =="]
-    lines += [f"[{i}] {e.render()}" for i, e in tail] or ["(no transcript entries yet)"]
-    lines += [
-        "",
-        "Indices in [brackets] are transcript entry numbers: run_transcript(task_id, "
-        "start, count, contains) pages or filters all entries; run_entry(task_id, "
-        "index) returns one entry in full.",
-    ]
-    return "\n".join(lines)
 
 
 def _tail(text: str, limit: int, marker: str) -> str:
@@ -1106,6 +1155,8 @@ def _progress_log_text(task: dict[str, Any]) -> str:
                         logs.get(newest, ""), pending[1], pending[2],
                         int(partial[1]) if partial else None,
                     )
+            elif not made:
+                pass  # no copy to prove: how the command ended is not read
             elif _NOT_PASSED.search(content):
                 made = []
             elif rewritten := _REWRITTEN.match(content):
@@ -1146,7 +1197,7 @@ def progress_log_tail(task: dict[str, Any], limit: int = _PROGRESS_LOG_CHARS) ->
     return _tail(text, limit, "[older progress-log entries elided]")
 
 
-def context(task_id: str, max_chars: int = MAX_CONTEXT_CHARS) -> str:
+def context(task_id: str, max_chars: int = MAX_CONTEXT_CHARS, as_of_ms: int = 0) -> str:
     """Return the one-shot context of a task for answering a question about it.
 
     Sections: header (status, timing, spend, current time), sub-agent
@@ -1159,19 +1210,33 @@ def context(task_id: str, max_chars: int = MAX_CONTEXT_CHARS) -> str:
     (with the marker) overflows the budget (its rendering is clipped,
     so the overflow is bounded by the per-kind clip limits).
 
+    With *as_of_ms* the context is the one a call made at that past
+    instant would have returned, so that a question about a finished
+    task can be asked again as it was asked while the task ran (the
+    finish-time predictor is scored that way): nothing that happened
+    later is in it, neither an event, the task's end and result, a
+    sub-agent started later nor the outcome of one still running then,
+    and "Now", "Elapsed" and the last event's age are dated at that
+    instant.
+
     Args:
         task_id: The ``task_history`` row id (32 hex characters).
         max_chars: Character budget of the whole context.
+        as_of_ms: The past instant (epoch milliseconds) to show the task
+            at; 0, or an instant that has not come yet, is the present.
 
     Returns:
-        The context text, or an error line when no task has that id.
+        The context text, or an error line when no task has that id or
+        the task had not started at *as_of_ms*.
     """
-    loaded = _digest(task_id)
+    if as_of_ms >= int(time.time() * 1000):
+        as_of_ms = 0
+    loaded = _digest(task_id, as_of_ms)
     if isinstance(loaded, str):
         return loaded
     task, entries, spend = loaded
-    lines = _timed_header(task, entries, spend)
-    lines += _children_section(task, with_side_channel_count=False)
+    lines = _timed_header(task, entries, spend, as_of_ms / 1000.0)
+    lines += _children_section(task, with_side_channel_count=False, as_of_ms=as_of_ms)
     log = progress_log_tail(task)
     if log:
         lines += ["", "== Progress log written by the task (newest entries) ==", log.rstrip()]
@@ -1199,24 +1264,3 @@ def context(task_id: str, max_chars: int = MAX_CONTEXT_CHARS) -> str:
 def _elision(count: int) -> str:
     """Return the marker line that stands in for *count* elided transcript entries."""
     return f"[... {count} older entries elided ...]"
-
-
-def entry_detail(task_id: str, index: int) -> str:
-    """Return one transcript entry of a task in full (clipped at 20,000 characters).
-
-    Args:
-        task_id: The ``task_history`` row id (32 hex characters).
-        index: The entry number shown in brackets by the other digests.
-
-    Returns:
-        ``[index] KIND: full text``; or an error line when the task or
-        the index does not exist.
-    """
-    loaded = _digest(task_id)
-    if isinstance(loaded, str):
-        return loaded
-    _task, entries, _spend = loaded
-    index = int(index)
-    if not 0 <= index < len(entries):
-        return f"Error: entry index {index} out of range (0..{len(entries) - 1})."
-    return f"[{index}] {entries[index].render(20_000)}"

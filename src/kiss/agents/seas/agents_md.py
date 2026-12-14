@@ -27,7 +27,7 @@ from pathlib import Path
 
 from kiss.core.config import agents_md_path
 from kiss.core.file_lock import exclusive_file_lock
-from kiss.core.utils import atomic_write_text, read_bytes_waiting_for_writer
+from kiss.core.utils import atomic_write_bytes, atomic_write_text, read_bytes_if_file
 
 HEADER = ["# User instructions", ""]
 """The lines written above the first bullet when ``/remember`` creates the file."""
@@ -63,11 +63,10 @@ def _read_lines(path: Path) -> list[str]:
     bytes survive as surrogate escapes and terminators are kept as they
     are (``\\n``, ``\\r\\n`` or ``\\r``, mixed or missing on the last
     line), so :func:`_write_lines` puts unchanged lines back byte for
-    byte.  A file that does not exist reads as no lines.
+    byte.  No file (:func:`~kiss.core.utils.read_bytes_if_file`) reads as
+    no lines.
     """
-    if not path.is_file():
-        return []
-    text = read_bytes_waiting_for_writer(path).decode("utf-8", errors="surrogateescape")
+    text = (read_bytes_if_file(path) or b"").decode("utf-8", errors="surrogateescape")
     return text.splitlines(keepends=True)
 
 
@@ -138,11 +137,67 @@ def list_instructions() -> str:
     return _format_list(read_instructions(), agents_md_path())
 
 
-def add_instruction(instruction: str) -> str:
+def _edit(old: str, new: str, backup: Path | None = None) -> str:
+    """Delete the bullet line(s) whose text equals *old* and append the bullet *new*.
+
+    Either text may be empty (nothing to delete, nothing to append); both
+    are normalized.  The file is read once and written once under its
+    lock, so the two changes are one: when no stored instruction matches
+    *old* the file stays as it is, *new* included.  With *backup*, a
+    path where no file is yet, the file is first copied there as this
+    edit found it, under the same lock and in one step: the copy holds
+    what the edit removes, whoever wrote it and however late.
+
+    Returns:
+        What was forgotten, then what was remembered (or that it already
+        is); or the error naming the instructions that are stored.
+    """
+    path = agents_md_path()
+    reports = []
+    with exclusive_file_lock(path.with_name(path.name + ".lock")):
+        lines = _read_lines(path)
+        if old:
+            kept = []
+            removed = []
+            for line in lines:
+                stored = _bullet_text(line)
+                if stored is not None and _key(stored) == old.casefold():
+                    removed.append(stored)
+                else:
+                    kept.append(line)
+            if not removed:
+                return (
+                    f"Error: no instruction in {path} matches: {old}\n"
+                    f"Stored instructions:\n{_format_list(_instructions(lines), path)}"
+                )
+            lines = kept
+            reports.append(f"Forgot from {path}: {removed[0]}")
+        if new and any(_key(existing) == new.casefold() for existing in _instructions(lines)):
+            reports.append(f"Already remembered in {path}: {new}")
+            new = ""
+        if new:
+            newline = _newline(lines)
+            if not lines:
+                lines = [f"{line}{newline}" for line in HEADER]
+            elif not _terminator(lines[-1]):
+                lines[-1] += newline  # the bullet must start on a line of its own
+            lines.append(f"- {new}{newline}")
+            reports.append(f"Remembered in {path}: {new}")
+        if old or new:
+            if backup is not None and path.is_file() and not backup.exists():
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write_bytes(backup, path.read_bytes())
+            _write_lines(path, lines)
+    return " ".join(reports)
+
+
+def add_instruction(instruction: str, backup: Path | None = None) -> str:
     """Append *instruction* as a bullet line to the file.
 
     Args:
         instruction: The instruction text; collapsed to one line.
+        backup: Where to copy the file before it changes, unless a file
+            is there already (see :func:`_edit`).
 
     Returns:
         A one-line report: added, already present, or rejected as empty.
@@ -150,21 +205,10 @@ def add_instruction(instruction: str) -> str:
     text = normalize(instruction)
     if not text:
         return "Error: the instruction is empty; nothing was remembered."
-    path = agents_md_path()
-    with exclusive_file_lock(path.with_name(path.name + ".lock")):
-        lines = _read_lines(path)
-        if any(_key(existing) == text.casefold() for existing in _instructions(lines)):
-            return f"Already remembered in {path}: {text}"
-        newline = _newline(lines)
-        if not lines:
-            lines = [f"{line}{newline}" for line in HEADER]
-        elif not _terminator(lines[-1]):
-            lines[-1] += newline  # the bullet must start on a line of its own
-        _write_lines(path, lines + [f"- {text}{newline}"])
-    return f"Remembered in {path}: {text}"
+    return _edit("", text, backup)
 
 
-def remove_instruction(instruction: str) -> str:
+def remove_instruction(instruction: str, backup: Path | None = None) -> str:
     """Delete the bullet line(s) whose text equals *instruction*.
 
     The comparison ignores case, surrounding whitespace, bullet markers
@@ -172,6 +216,8 @@ def remove_instruction(instruction: str) -> str:
 
     Args:
         instruction: The stored instruction text to remove.
+        backup: Where to copy the file before it changes, unless a file
+            is there already (see :func:`_edit`).
 
     Returns:
         A one-line report of what was removed, or an error naming the
@@ -180,21 +226,30 @@ def remove_instruction(instruction: str) -> str:
     text = normalize(instruction)
     if not text:
         return "Error: the instruction is empty; nothing was forgotten."
-    path = agents_md_path()
-    with exclusive_file_lock(path.with_name(path.name + ".lock")):
-        lines = _read_lines(path)
-        kept = []
-        removed = []
-        for line in lines:
-            stored = _bullet_text(line)
-            if stored is not None and _key(stored) == text.casefold():
-                removed.append(stored)
-            else:
-                kept.append(line)
-        if not removed:
-            return (
-                f"Error: no instruction in {path} matches: {text}\n"
-                f"Stored instructions:\n{_format_list(_instructions(lines), path)}"
-            )
-        _write_lines(path, kept)
-    return f"Forgot from {path}: {removed[0]}"
+    return _edit(text, "", backup)
+
+
+def replace_instruction(old: str, new: str, backup: Path | None = None) -> str:
+    """Replace the bullet line(s) whose text equals *old* with the bullet *new*, in one step.
+
+    Unlike :func:`remove_instruction` followed by :func:`add_instruction`,
+    nothing changes unless both can be done: a task whose *old* another
+    task has replaced meanwhile adds no second replacement, and an empty
+    *new* does not cost the stored instruction.
+
+    Args:
+        old: The stored instruction text to replace (compared as
+            :func:`remove_instruction` compares it).
+        new: The instruction text to store instead; collapsed to one line.
+        backup: Where to copy the file before it changes, unless a file
+            is there already (see :func:`_edit`).
+
+    Returns:
+        A one-line report of what was removed and what was added, or an
+        error: an empty text, or no stored instruction matching *old*
+        (with the instructions that are stored).
+    """
+    gone, text = normalize(old), normalize(new)
+    if not gone or not text:
+        return "Error: the instruction is empty; nothing was replaced."
+    return _edit(gone, text, backup)

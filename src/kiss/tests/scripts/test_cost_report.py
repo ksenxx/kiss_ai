@@ -338,6 +338,8 @@ def test_a_count_field_that_is_not_a_number_contributes_nothing(tmp_path: Path) 
     """``output_tokens`` and ``total_steps`` of a foreign event count as zero, not as a crash.
 
     So does a ``cost`` no total can hold: NaN, an infinity, an integer beyond a float.
+    A ``usage_info`` whose context is no number (audit K1-14: commas alone, or more digits
+    than ``int`` reads, raised out of the whole report) is passed over for the next one.
     """
     db = tmp_path / "foreign.db"
     conn = sqlite3.connect(db)
@@ -346,6 +348,8 @@ def test_a_count_field_that_is_not_a_number_contributes_nothing(tmp_path: Path) 
     events = [
         {"type": "llm_call", "output_tokens": "n/a", "cost": 0.5},
         {"type": "llm_call", "output_tokens": [7]},
+        {"type": "usage_info", "text": "Steps: 1/100, Context: , / 1000"},
+        {"type": "usage_info", "text": f"Context: 7/{'9' * 5000}"},
         {**_usage(1, 1000, 0.5), "total_steps": {"n": 1}},
         *({"type": "llm_call", "cost": cost} for cost in (float("nan"), float("inf"), 10**400)),
     ]
@@ -490,6 +494,47 @@ def test_a_path_that_reads_as_uri_syntax_names_the_database(
     moved = seeded_db.rename(home / "history.db")
     assert cost_report.main(["--db", str(moved), "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["tasks"] == 8
+
+
+_FOLLOW_UP = Path(__file__).resolve().parents[4] / "projects" / "cost-levers-followup-2026-09-20"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["compaction_analysis.py", "--since", "0"],
+        ["compaction_simulation.py", "--since", "0", "--min-steps", "1"],
+        ["compare_kpis.py", "--hours", "48"],
+    ],
+)
+def test_the_follow_up_analyses_open_the_database_they_are_given(
+    seeded_db: Path, command: list[str]
+) -> None:
+    """The analyses built on the report read a database whose path has URI syntax, and only it.
+
+    They pasted the path into a ``file:`` URI as it was: a ``#`` ended the file's name, SQLite
+    opened (and created) the file named before it, and the run died on its missing tables.
+    """
+    conn = sqlite3.connect(seeded_db)
+    conn.execute("ALTER TABLE task_history ADD COLUMN work_dir TEXT DEFAULT ''")
+    conn.commit()
+    conn.close()
+    home = seeded_db.parent / ("kiss#home %41" if os.name == "nt" else "kiss#home ?mode=rw %41")
+    home.mkdir()
+    moved = seeded_db.rename(home / "history.db")
+    script, *arguments = command
+
+    done = subprocess.run(
+        [sys.executable, str(_FOLLOW_UP / script), "--db", str(moved), *arguments],
+        capture_output=True,
+        text=True,
+        cwd=home,
+        timeout=120,
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert [path.name for path in seeded_db.parent.iterdir()] == [home.name]
+    assert [path.name for path in home.iterdir()] == ["history.db"]
 
 
 def test_main_missing_db(tmp_path: Path) -> None:

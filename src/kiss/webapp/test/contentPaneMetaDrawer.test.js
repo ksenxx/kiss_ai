@@ -237,11 +237,17 @@ test('leaving the desktop layout drops the hidden state', () => {
   win.close();
 });
 
-test('the workspace views catch up on task news once the panel is back', () => {
+test('the workspace views catch up on task news once they are back on show', () => {
   const {win, posted} = makePage();
   send(win, {type: 'configData', config: {work_dir: '/ws'}});
   const listed = ofType(posted, 'listDir').length;
   assert.ok(listed >= 1, 'the Explorer listed the pinned workspace');
+  // Source Control reads git when its tab is picked; the Explorer's
+  // tab is then the picked one again.
+  assert.strictEqual(ofType(posted, 'gitStatus').length, 0);
+  click(win, byId(win, 'meta-scm-tab'));
+  assert.strictEqual(ofType(posted, 'gitStatus').length, 1);
+  click(win, byId(win, 'meta-explorer-tab'));
   // Answer the root listing so task news has a loaded folder to re-list.
   const req = ofType(posted, 'listDir').pop();
   send(win, {
@@ -282,8 +288,15 @@ test('the workspace views catch up on task news once the panel is back', () => {
   fireTimers(debounce);
   assert.strictEqual(
     ofType(posted, 'gitStatus').length,
+    statusBefore,
+    'behind the Explorer tab: Source Control still waits',
+  );
+  click(win, byId(win, 'meta-scm-tab'));
+  fireTimers(debounce);
+  assert.strictEqual(
+    ofType(posted, 'gitStatus').length,
     statusBefore + 1,
-    'back on screen: Source Control re-reads git',
+    'its tab picked: Source Control re-reads git',
   );
   win.close();
 });

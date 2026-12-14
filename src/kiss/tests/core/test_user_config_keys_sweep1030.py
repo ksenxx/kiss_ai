@@ -35,6 +35,7 @@ from pathlib import Path
 import pytest
 
 from kiss.core import config as config_module
+from kiss.core import key_store
 from kiss.core.brand import HOME_DIR
 from kiss.core.user_config import (
     _RC_HOOK_LINE,
@@ -83,11 +84,17 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
 
 
 def _write_store(content: bytes) -> Path:
-    """Write the canonical key store with *content* and return its path."""
+    """Write the canonical key store with *content*, as plain text, and return its path."""
     store = api_keys_env_path()
     store.parent.mkdir(parents=True, exist_ok=True)
     store.write_bytes(content)
     return store
+
+
+def _store_bytes() -> bytes:
+    """Return the text of the canonical key store, sealed or not, as the bytes it stands for."""
+    text = key_store.read(api_keys_env_path().parent)
+    return text.encode("utf-8", errors="surrogateescape")
 
 
 def test_daemon_start_migrates_keys_from_a_non_utf8_rc(home: Path) -> None:
@@ -95,7 +102,8 @@ def test_daemon_start_migrates_keys_from_a_non_utf8_rc(home: Path) -> None:
     rc.write_bytes(LATIN1_COMMENT + b"export GEMINI_API_KEY=sk-from-rc\n")
     load_api_keys()
     assert os.environ["GEMINI_API_KEY"] == "sk-from-rc"
-    assert api_keys_env_path().read_bytes() == b"export GEMINI_API_KEY=sk-from-rc\n"
+    assert _store_bytes() == b"export GEMINI_API_KEY=sk-from-rc\n"
+    assert b"sk-from-rc" not in api_keys_env_path().read_bytes()
     assert rc.read_bytes() == LATIN1_COMMENT + b"export GEMINI_API_KEY=sk-from-rc\n"
 
 
@@ -106,7 +114,9 @@ def test_daemon_and_cli_start_load_a_non_utf8_store(loader: Callable[[], None]) 
     loader()
     assert os.environ["GEMINI_API_KEY"] == "sk-from-store"
     assert config_module.DEFAULT_CONFIG.GEMINI_API_KEY == "sk-from-store"
-    assert store.read_bytes() == content
+    assert _store_bytes() == content
+    # The daemon seals what it finds; the read-only start writes nothing.
+    assert (b"sk-from-store" in store.read_bytes()) == (loader is load_api_keys_readonly)
 
 
 def test_save_keeps_the_non_utf8_bytes_of_the_store_and_the_rc(home: Path) -> None:
@@ -114,7 +124,8 @@ def test_save_keeps_the_non_utf8_bytes_of_the_store_and_the_rc(home: Path) -> No
     rc.write_bytes(LATIN1_COMMENT + b"export GEMINI_API_KEY=sk-old\n")
     store = _write_store(b"# na\xefve\n")
     save_api_key("GEMINI_API_KEY", "sk-new")
-    assert store.read_bytes() == b"# na\xefve\nexport GEMINI_API_KEY=sk-new\n"
+    assert _store_bytes() == b"# na\xefve\nexport GEMINI_API_KEY=sk-new\n"
+    assert b"sk-new" not in store.read_bytes()
     assert rc.read_bytes() == LATIN1_COMMENT + HOOK_BLOCK
     assert os.environ["GEMINI_API_KEY"] == "sk-new"
 
@@ -129,7 +140,7 @@ def test_a_key_deleted_from_a_non_utf8_rc_stays_deleted_after_a_restart(home: Pa
     assert "GEMINI_API_KEY" not in os.environ
     load_api_keys()  # the next daemon start
     assert "GEMINI_API_KEY" not in os.environ
-    assert b"GEMINI_API_KEY" not in store.read_bytes()
+    assert b"GEMINI_API_KEY" not in _store_bytes() + store.read_bytes()
 
 
 @pytest.mark.parametrize("sep", SEPARATORS, ids=[f"U+{ord(s):04X}" for s in SEPARATORS])
@@ -137,6 +148,7 @@ def test_save_refuses_a_value_splitlines_would_cut(home: Path, sep: str) -> None
     save_api_key("GEMINI_API_KEY", f"sk-ab{sep}cd")
     assert "GEMINI_API_KEY" not in os.environ
     assert not api_keys_env_path().exists()
+    assert not api_keys_env_path().with_name(key_store.SEALED_FILE).exists()
     assert not (home / ".bashrc").exists()
 
 
@@ -151,7 +163,7 @@ def _migrate_indirect_key(home: Path, value: str) -> str:
     rc = home / ".bashrc"
     rc.write_text(f"V='{value}'\nexport GEMINI_API_KEY=\"$V\"\n", encoding="utf-8")
     load_api_keys()
-    store = api_keys_env_path().read_text(encoding="utf-8")
+    store = key_store.read(api_keys_env_path().parent)
     assert _RC_SOURCED_MARKER in store  # the RC really was sourced
     return store
 

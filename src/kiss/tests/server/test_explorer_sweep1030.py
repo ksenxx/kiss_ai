@@ -17,6 +17,14 @@
    test needs a German locale and git's German catalog; a machine
    without them skips it (``LOCPATH`` may point at a locale compiled
    with ``localedef``).
+3. A path that is a folder at a revision is no file there: ``git show
+   REV:folder`` prints the folder's listing, which was served as one
+   side of the diff (and as the file "at" that commit).  In the working
+   tree a file whose folder became a file is deleted, not unreadable.
+4. ``git_log`` and ``git_status`` name ONE head and branch per reply:
+   they read HEAD on its own and then listed the worktrees, so a
+   checkout or a commit landing between the two reads put the changes
+   of one commit under another branch and head.
 """
 
 from __future__ import annotations
@@ -32,7 +40,14 @@ from typing import Any
 
 import pytest
 
-from kiss.server.explorer import _worktree_file_text, git_file_at, git_file_diff, git_status
+from kiss.server.explorer import (
+    _worktree_file_text,
+    git_file_at,
+    git_file_diff,
+    git_log,
+    git_status,
+    git_worktrees,
+)
 
 _ENV = {
     "GIT_AUTHOR_NAME": "t",
@@ -214,3 +229,142 @@ def test_a_file_swapped_for_a_fifo_under_the_diff_does_not_block_it(tmp_path: Pa
             os.close(os.open(target, os.O_WRONLY))
             worker.join(10)
     assert result == [(None, False, "")]
+
+
+def _commit_all(repo: Path, message: str) -> str:
+    """Commit everything in *repo*'s working tree and return the new commit."""
+    _git(repo, "add", "-A").check_returncode()
+    _git(repo, "commit", "-q", "-m", message).check_returncode()
+    return _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+
+def _sides(diff: dict[str, Any]) -> tuple[Any, ...]:
+    """Both sides of a ``git_file_diff`` reply (the whole reply when it is an error)."""
+    if "error" in diff:
+        return (diff,)
+    return diff["original"], diff["originalMissing"], diff["modified"], diff["modifiedMissing"]
+
+
+def test_a_folder_is_a_missing_side_of_a_file_diff(tmp_path: Path) -> None:
+    repo, _second = _repo(tmp_path)
+    (repo / "folder").mkdir()
+    (repo / "folder" / "child").write_bytes(b"child\n")
+    with_folder = _commit_all(repo, "a folder")
+
+    # The folder becomes a file: git reports ``folder/child`` deleted and ``folder`` new.
+    (repo / "folder" / "child").unlink()
+    (repo / "folder").rmdir()
+    (repo / "folder").write_bytes(b"file\n")
+    assert _sides(git_file_diff(str(repo), "", "folder/child")) == ("child\n", False, "", True)
+    assert _sides(git_file_diff(str(repo), "", "folder")) == ("", True, "file\n", False)
+    file = _commit_all(repo, "a file")
+    assert _sides(git_file_diff(str(repo), file, "folder/child")) == ("child\n", False, "", True)
+    assert _sides(git_file_diff(str(repo), file, "folder")) == ("", True, "file\n", False)
+    assert git_file_at(str(repo), with_folder, "folder") == {
+        "error": f"No folder in commit {with_folder[:8]}"
+    }
+
+    # And back: the file becomes a folder.
+    (repo / "folder").unlink()
+    (repo / "folder").mkdir()
+    (repo / "folder" / "child").write_bytes(b"again\n")
+    assert _sides(git_file_diff(str(repo), "", "folder")) == ("file\n", False, "", True)
+    assert _sides(git_file_diff(str(repo), "", "folder/child")) == ("", True, "again\n", False)
+    again = _commit_all(repo, "a folder again")
+    assert _sides(git_file_diff(str(repo), again, "folder")) == ("file\n", False, "", True)
+    assert _sides(git_file_diff(str(repo), again, "folder/child")) == ("", True, "again\n", False)
+
+
+def _run_as_worktrees_are_listed(when: str, action: Any, provider: Any, repo: Path) -> Any:
+    """Return ``provider(repo)``, running *action* once as it enters or leaves ``git_worktrees``.
+
+    *when* is the trace event of that frame: ``"call"`` (before the
+    worktrees are listed) or ``"return"`` (after).
+    """
+    ran: list[bool] = []
+
+    def trace(frame: FrameType, event: str, arg: Any) -> Any:
+        if frame.f_code is not git_worktrees.__code__:
+            return None
+        if event == when and not ran:
+            ran.append(True)
+            action()
+        return trace
+
+    sys.settrace(trace)
+    try:
+        reply = provider(str(repo))
+    finally:
+        sys.settrace(None)
+    assert ran, "the provider never listed the worktrees"
+    return reply
+
+
+@pytest.mark.parametrize("when", ["call", "return"])
+def test_git_log_names_one_head_when_a_commit_lands_during_the_read(
+    tmp_path: Path, when: str,
+) -> None:
+    repo, _second = _repo(tmp_path)
+
+    def commit() -> None:
+        (repo / "c.txt").write_bytes(b"c\n")
+        _commit_all(repo, "third")
+
+    reply = _run_as_worktrees_are_listed(when, commit, git_log, repo)
+
+    current = next(wt for wt in reply["worktrees"] if wt["current"])
+    assert reply["head"] == current["head"] == reply["commits"][0]["sha"]
+
+
+@pytest.mark.parametrize("when", ["call", "return"])
+def test_git_status_is_one_snapshot_when_head_moves_during_the_read(
+    tmp_path: Path, when: str,
+) -> None:
+    repo, second = _repo(tmp_path)
+    (repo / "a.txt").write_bytes(b"changed\n")
+    moved: list[str] = []
+
+    def switch_and_commit() -> None:
+        _git(repo, "checkout", "-q", "-b", "fresh").check_returncode()
+        moved.append(_commit_all(repo, "on fresh"))
+
+    reply = _run_as_worktrees_are_listed(when, switch_and_commit, git_status, repo)
+
+    current = next(wt for wt in reply["worktrees"] if wt["current"])
+    assert (reply["branch"], reply["changes"]) == (current["branch"], current["changes"])
+    seen = (current["branch"], current["head"], [c["path"] for c in current["changes"]])
+    assert seen in (("main", second, ["a.txt"]), ("fresh", moved[0], [])), seen
+
+
+def test_git_status_reads_a_detached_and_an_unborn_head(tmp_path: Path) -> None:
+    repo, second = _repo(tmp_path)
+    _git(repo, "checkout", "-q", "--detach").check_returncode()
+    detached = git_status(str(repo))
+    assert detached["branch"] == "HEAD"
+    row = detached["worktrees"][0]
+    assert (row["head"], row["branch"], row["detached"]) == (second, "", True)
+
+    _git(repo, "checkout", "-q", "--orphan", "empty").check_returncode()
+    unborn = git_status(str(repo))
+    assert unborn["branch"] == "empty"
+    row = unborn["worktrees"][0]
+    assert (row["head"], row["branch"], row["detached"]) == ("", "empty", False)
+    # Without a commit every file of the index is new.
+    assert {(c["path"], c["status"], c["group"]) for c in unborn["changes"]} == {
+        ("a.txt", "A", "staged"), ("b.txt", "A", "staged"),
+    }
+
+
+def test_git_status_tells_a_branch_named_like_a_detached_head_from_one(tmp_path: Path) -> None:
+    """``git status`` prints ``(detached)`` for a detached HEAD and for a
+    branch of that (legal) name alike: the branch was shown as a detached HEAD."""
+    repo, second = _repo(tmp_path)
+    _git(repo, "checkout", "-q", "-b", "(detached)").check_returncode()
+    other = tmp_path / "other"
+    _git(repo, "worktree", "add", "-q", "--detach", str(other)).check_returncode()
+
+    for asked, branch in ((repo, "(detached)"), (other, "HEAD")):
+        status = git_status(str(asked))
+        assert status["branch"] == branch
+        seen = [(row["head"], row["branch"], row["detached"]) for row in status["worktrees"]]
+        assert seen == [(second, "(detached)", False), (second, "", True)]

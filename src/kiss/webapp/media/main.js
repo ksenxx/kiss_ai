@@ -334,30 +334,65 @@
     if (!root || !root.children) return;
     // Nothing reads a message that still waits for the agent.
     root.querySelectorAll('.steer-waiting').forEach(endSteerWaiting);
+    const parts = trajectoryParts(root);
+    if (!parts.outside.length) return;
+    const panel = trajectoryPanelFor(root, parts);
+    const sub = panel.querySelector(':scope > .trajectory-sub');
+    for (let i = 0; i < parts.outside.length; i++)
+      sub.appendChild(parts.outside[i]);
+    panel.classList.add('collapsed');
+    panel.classList.remove('user-pinned');
+    collapsePreview(panel);
+  }
+
+  /**
+   * The Trajectory panel of the transcript *root* and the event panels
+   * that stand outside it, in order: every `.ev` / `.llm-panel` child
+   * but the task panel heading the transcript and the result panels.
+   * With *sessions*, the result panel of a session that ended for the
+   * task to continue in the next (`.rc-continue`) is an event panel
+   * too: the task ran on after it (compact mode's view of a running
+   * task, compactSweep).
+   *
+   * @param {Element|DocumentFragment} root The task's transcript.
+   * @param {boolean} [sessions] Whether those result panels count.
+   * @returns {{panel: ?Element, outside: Array<Element>}} The panel
+   *   (null while the transcript has none) and the panels outside it.
+   */
+  function trajectoryParts(root, sessions) {
     let panel = null;
-    const adopt = [];
-    for (let i = 0; i < root.children.length; i++) {
-      const el = root.children[i];
+    const outside = [];
+    for (let el = root.firstElementChild; el; el = el.nextElementSibling) {
       if (el.classList.contains('trajectory')) {
         panel = el;
       } else if (
         (el.classList.contains('ev') || el.classList.contains('llm-panel')) &&
         !el.classList.contains('task-panel') &&
-        !el.classList.contains('rc')
+        (!el.classList.contains('rc') ||
+          (sessions && el.classList.contains('rc-continue')))
       ) {
-        adopt.push(el);
+        outside.push(el);
       }
     }
-    if (!adopt.length) return;
-    if (!panel) {
-      panel = mkTrajectoryPanel();
-      root.insertBefore(panel, adopt[0]);
-    }
-    const sub = panel.querySelector(':scope > .trajectory-sub');
-    for (let i = 0; i < adopt.length; i++) sub.appendChild(adopt[i]);
-    panel.classList.add('collapsed');
-    panel.classList.remove('user-pinned');
-    collapsePreview(panel);
+    return {panel: panel, outside: outside};
+  }
+
+  /**
+   * The Trajectory panel the event panels of *root* fold into (at the
+   * end of the task, and in compact mode's view of a running one,
+   * compactSweep): the one *parts* found, or a new one standing where
+   * the first panel outside it stands.
+   *
+   * @param {Element|DocumentFragment} root The task's transcript.
+   * @param {{panel: ?Element, outside: Array<Element>}} parts Its
+   *   trajectoryParts, with a panel outside.
+   * @returns {Element} The `.ev.trajectory` panel.
+   */
+  function trajectoryPanelFor(root, parts) {
+    if (parts.panel) return parts.panel;
+    const panel = mkTrajectoryPanel();
+    root.insertBefore(panel, parts.outside[0]);
+    return panel;
   }
 
   /**
@@ -372,6 +407,894 @@
     foldTrajectory(tabTranscript(evTabId));
   }
   // trajectory-coverage:end
+
+  // compactmode-coverage:start
+  // ---- Compact mode ----
+  //
+  // In compact mode the transcript of a running task reads, under the
+  // task's text, as four things: the one line of its Trajectory panel
+  // ("Trajectory 41 events"), the one line of its current event (the
+  // last panel, folded), the Timeline line and the Live card, which
+  // says of a running task how long it has run, the time it has left,
+  // its model, steps and cost, and its progress report.  The Timeline
+  // line opens to the chart the `/timeline` agent draws of the task's
+  // sub-agents, one bar each over time; the daemon draws it anew every
+  // half minute while the line is open.  Each new event folds the one
+  // before it into the Trajectory line.  A picture the current event
+  // shows stays under its line until the next event arrives, and the
+  // answer to the reader's last `/ask` stands whole between the
+  // Timeline line and the card until the next answer takes its place.
+  // The result of a session that ended for the task to continue in the
+  // next one ("Status: Continue") is an event of the running task like
+  // the others: the Trajectory line stands for it.
+  //
+  // The mode is a view: it moves no event panel and makes none.  It
+  // marks the panels of the running transcript on screen
+  // (compactSweep): `compact-folded` on those the Trajectory line
+  // stands for, which the style sheet hides while that panel is
+  // folded, and `compact-line` on those it made one line: folded to
+  // their header, or, with no header, cut to a line by the style
+  // sheet.  With the marks taken off (compactOff) the transcript is
+  // as it is without the mode, at any moment; so the end of a task
+  // folds it as ever (foldTrajectory), into the panel whose line the
+  // mode showed.
+  // A task starts in the mode in the page's mobile layout (a window
+  // under 900px wide, as a phone's is), and anywhere once the
+  // "Compact mode" line of the "..." menu has turned it on (the
+  // choice is kept for this browser and all its windows).  Elsewhere
+  // a complex task (one the pre-run classifier did not call simple,
+  // by its `task_settings`) goes into the mode when its first progress
+  // report arrives.  The menu line shows the mode of the task on
+  // screen and turns it on and off.
+  const COMPACT_MODE_KEY = 'kissCompactMode';
+  // What the Live card says until the task's first progress report.
+  const COMPACT_NO_REPORT =
+    '<p>The first progress report shows up shortly after a task starts.</p>';
+  const compactBtn = document.getElementById('compact-btn');
+  // Whether the page is in its mobile layout, the one of a window
+  // under 900px wide, where the panels are drawers (setCompactLayout;
+  // a page that cannot tell its width is not).  Its tasks always start
+  // in the mode.
+  let compactMobile = false;
+  // Whether the menu line last turned the mode on, in this browser
+  // (its stored setting) or, where the browser keeps none, on this
+  // page.
+  let compactStored = storedCompactMode();
+  // Whether the mode is on for the task of the chat tab on screen
+  // (syncCompactMode): the mode tasks start in (compactStart), until
+  // the menu line or the task's first progress report gives the tab
+  // one of its own (its `compactOwn`, which the next task to start in
+  // the tab drops).
+  let compactMode = compactStart();
+  // Whether the task update on hand is being renewed (renderTaskUpdate):
+  // the card's refresh button turns meanwhile.
+  let compactUpdating = false;
+  // The Live card: one element for the page, standing under the
+  // current event of the transcript on screen (syncCompactMode).
+  const compactCard = mkCompactCard();
+  // The progress report of the last task update: sanitized markup, ''
+  // while there is none (renderTaskUpdate).
+  let compactReport = '';
+  // The report and the chips the card shows now (paintCompactCard).
+  let compactShown = '';
+  let compactChips = '';
+  // The panels the view made one line, in the transcript on screen
+  // (compactSweep): the only ones marked `compact-line`.
+  let compactLines = [];
+  // Whether the reader had the Trajectory line of the transcript on
+  // screen open when the view's own panel went (compactDropPanel).
+  // It is the transcript's, whatever becomes of its events meanwhile:
+  // a tab that leaves the screen takes it along on its fragment
+  // (saveCurrentTab, restoreTab), and a transcript that replaces the
+  // one on screen starts without it (clearOutput, clearChatSurface).
+  let compactOpened = false;
+  // How often the open Timeline line asks the daemon for its chart.
+  const COMPACT_TIMELINE_MS = 30000;
+  // What the Timeline line says of a task that has no chart.
+  const COMPACT_NO_TIMELINE =
+    'This task has started no sub-agents yet. The timeline shows one ' +
+    'bar for each of them.';
+  // The Timeline line: one element for the page, standing between the
+  // current event of the transcript on screen and the Live card
+  // (placeCompactTimeline).
+  const compactTimeline = mkCompactTimeline();
+  // Whether the reader had the Timeline line of the transcript on
+  // screen open when the line left it (dropCompactTimeline).  It is
+  // the transcript's and travels with it, as compactOpened does.
+  let compactTimelineOpened = false;
+  // The task whose chart the open Timeline line asks for, at once and
+  // then every COMPACT_TIMELINE_MS (syncCompactTimeline): '' while the
+  // line is folded or away, and while its task has no id yet.
+  let compactTimelineTask = '';
+  let compactTimelineTimer = null;
+  // Counts the charts asked for: an answer carries the count of its
+  // request.
+  let compactTimelineSeq = 0;
+  // The count of the answer on screen, or of the last chart asked for
+  // before the line turned to another task: an answer is shown when
+  // its count is above this one (showCompactTimeline).
+  let compactTimelineShown = 0;
+
+  /**
+   * Whether this browser's stored setting has compact mode on; a
+   * browser that keeps no setting starts with it off.
+   * @returns {boolean}
+   */
+  function storedCompactMode() {
+    try {
+      return window.localStorage.getItem(COMPACT_MODE_KEY) === 'on';
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  /**
+   * Whether a task starts in compact mode: always in the mobile
+   * layout, elsewhere once the menu line has turned the mode on.
+   * @returns {boolean}
+   */
+  function compactStart() {
+    return compactMobile || compactStored;
+  }
+
+  /**
+   * The page went into its mobile layout, or out of it
+   * (applyRemoteDesktop): the task of the chat tab on screen follows,
+   * unless it has the mode as its own.
+   *
+   * @param {boolean} mobile Whether the window is under 900px wide.
+   */
+  function setCompactLayout(mobile) {
+    compactMobile = mobile;
+    syncCompactMode();
+  }
+
+  /**
+   * The chat tab on screen: the one whose task compact mode shows, and
+   * a content tab shown in its place stands in for.
+   * @returns {?object} The tab, or null while the page has none.
+   */
+  function compactTab() {
+    return getTab(chatTargetTabId());
+  }
+
+  /**
+   * Say on the page whether the mode is on: the menu line's check
+   * mark, and the class of the body by which the Task Info panel
+   * leaves the task's progress to the Live card (main.css).
+   */
+  function renderCompactSetting() {
+    compactBtn.setAttribute('aria-checked', compactMode ? 'true' : 'false');
+    document.body.classList.toggle('compact-mode-on', compactMode);
+  }
+
+  /**
+   * Turn compact mode on or off, as the menu line last did (here or
+   * in another window of the browser): the tasks that start from now
+   * start so, and the task of the chat tab on screen has the mode as
+   * its own.  The menu line and the transcript on screen follow.
+   *
+   * @param {boolean} on Whether the mode is on from now.
+   */
+  function setCompactMode(on) {
+    compactStored = on;
+    const tab = compactTab();
+    if (tab) tab.compactOwn = on;
+    syncCompactMode();
+  }
+
+  /** The menu line: turn the mode on, or off again, and keep the choice. */
+  function toggleCompactMode() {
+    try {
+      window.localStorage.setItem(COMPACT_MODE_KEY, compactMode ? 'off' : 'on');
+    } catch (_e) {
+      // This browser keeps no setting: the choice holds for this page.
+    }
+    setCompactMode(!compactMode);
+  }
+
+  /**
+   * Whether the task of the chat tab on screen is to go into compact
+   * mode when its first progress report arrives: a running task that
+   * reads without the mode, in the mode it started in, and whose
+   * settings do not call it simple (the pre-run classifier's verdict;
+   * until its settings arrive a task is not known to be complex).
+   * The update of such a task is asked for though nothing shows it
+   * (taskUpdateWanted).
+   * @returns {boolean}
+   */
+  function compactSwitchDue() {
+    const tab = compactTab();
+    if (
+      compactMode ||
+      !tab ||
+      !tab.isRunning ||
+      typeof tab.compactOwn === 'boolean'
+    )
+      return false;
+    const settings =
+      tab.id === activeTabId ? currentTaskSettings : tab.taskSettings;
+    return !!settings && !settings.simple;
+  }
+
+  /**
+   * A progress report of the task of the chat tab on screen has
+   * arrived (renderTaskUpdateEvent), or its settings have with a
+   * report already on hand (the `task_settings` event of a page that
+   * joined the task): a task that waited for its first report to go
+   * into compact mode (compactSwitchDue) does, as its own choice; the
+   * menu line follows, and turns it off again for that task.
+   */
+  function compactOnReport() {
+    if (!compactReport || !compactSwitchDue()) return;
+    compactTab().compactOwn = true;
+    syncCompactMode();
+  }
+
+  renderCompactSetting();
+  compactBtn.addEventListener('click', toggleCompactMode);
+  window.addEventListener('storage', ev => {
+    if (ev.key === COMPACT_MODE_KEY) setCompactMode(storedCompactMode());
+  });
+
+  /**
+   * The Live card, empty: its head (the "Live" pill, the time line
+   * and the refresh button, which has the daemon write the progress
+   * report anew now, as the one in the Task Info header does and with
+   * its icon), the progress bar, the chips and the progress report.
+   * @returns {HTMLElement}
+   */
+  function mkCompactCard() {
+    const card = mkEl('div', 'compact-live');
+    card.id = 'compact-live';
+    card.setAttribute('role', 'group');
+    card.setAttribute('aria-label', 'Task progress');
+    card.innerHTML =
+      '<div class="compact-live-head">' +
+      '<span class="compact-live-pill">Live</span>' +
+      '<span class="compact-live-when"></span>' +
+      '<button type="button" class="compact-live-refresh meta-section-refresh"' +
+      ' title="Update the task progress now"' +
+      ' aria-label="Refresh task progress">' +
+      document.getElementById('meta-info-refresh').innerHTML +
+      '</button></div>' +
+      '<div class="compact-live-bar" hidden><i></i></div>' +
+      '<div class="compact-live-chips"></div>' +
+      '<div class="compact-live-report md-body">' +
+      COMPACT_NO_REPORT +
+      '</div>';
+    card
+      .querySelector('.compact-live-refresh')
+      .addEventListener('click', refreshTaskUpdate);
+    return card;
+  }
+
+  /** A refresh button: have the daemon write the progress report now. */
+  function refreshTaskUpdate() {
+    requestTaskUpdate(true);
+  }
+
+  /**
+   * Whether compact mode shows panel *p* as it is, where it stands,
+   * instead of folding it into the Trajectory line: a question that
+   * waits for its answer (in this page's answer box, or open in the
+   * tab by the daemon's word, whoever is to answer it:
+   * stampQuestionPanel), a message that waits for the agent (its
+   * Edit, Force and Delete buttons), and an open panel the user is reading:
+   * one they opened, or *answer*, the answer to their last `/ask`
+   * (compactAnswerOf).  An answer before that one is the Trajectory
+   * line's, opened by the user or not: the next answer took its
+   * place.  Once the user folds a kept panel by its header, it is
+   * folded with the others.
+   *
+   * @param {Element} p An event panel of the running transcript.
+   * @param {?Element} answer The answer the view shows whole, if any.
+   * @returns {boolean}
+   */
+  function compactKeeps(p, answer) {
+    if (
+      p.classList.contains('tc-question-pending') ||
+      p.classList.contains('steer-waiting') ||
+      (p.hasAttribute('data-ask-id') &&
+        !p.classList.contains('tc-question-answered'))
+    )
+      return true;
+    return (
+      !p.classList.contains('collapsed') &&
+      (p === answer ||
+        (p.classList.contains('user-pinned') &&
+          !p.classList.contains('ask-answer')))
+    );
+  }
+
+  /**
+   * The answer compact mode shows whole, between the Timeline line
+   * and the Live card (main.css orders it there, where it stands in
+   * the transcript or not): the newest `/ask` answer among *panels*,
+   * unless the user folded it.  The answers before it went into the
+   * Trajectory line when it arrived.
+   *
+   * @param {Array<Element>} panels The event panels of the running
+   *   transcript, in order.
+   * @returns {?Element} The `.ask-answer` panel, or null.
+   */
+  function compactAnswerOf(panels) {
+    for (let i = panels.length - 1; i >= 0; i--) {
+      const p = panels[i];
+      if (p.classList.contains('ask-answer'))
+        return p.classList.contains('collapsed') ? null : p;
+    }
+    return null;
+  }
+
+  /**
+   * The index of the newest event among *panels* at or before *from*:
+   * the last panel there, leaving aside the messages that wait for the
+   * agent, what a `summary` call left behind it, the result of a
+   * session that ended for the task to continue (it has no line to
+   * fold to: the Trajectory line stands for it at once) and the
+   * answers to the reader's `/ask` questions, which are no events of
+   * the task: the newest reads whole under the current event, the
+   * ones before it are the Trajectory line's.
+   *
+   * @param {Array<Element>} panels The event panels, in order.
+   * @param {number} from The index to look back from.
+   * @returns {number} The index, -1 when there is no such panel.
+   */
+  function compactEventAt(panels, from) {
+    let i = from;
+    while (
+      i >= 0 &&
+      (panels[i].classList.contains('ask-answer') ||
+        panels[i].classList.contains('steer-waiting') ||
+        panels[i].classList.contains('rc-continue') ||
+        panels[i].dataset.summaryPreserved)
+    )
+      i--;
+    return i;
+  }
+
+  /**
+   * Give back their own reading to the panels compact mode made one
+   * line (compactLines), but those of *keep*: each reads as it does
+   * without the mode.  A panel the user has folded or opened by its
+   * header since is theirs (the click took its `compact-line` mark)
+   * and stays as they left it.
+   *
+   * @param {Array<Element>} keep The panels that stay one line.
+   */
+  function compactReopen(keep) {
+    for (let i = 0; i < compactLines.length; i++) {
+      const p = compactLines[i];
+      if (keep.indexOf(p) >= 0 || !p.classList.contains('compact-line'))
+        continue;
+      p.classList.remove('collapsed', 'compact-line');
+      collapsePreview(p);
+    }
+  }
+
+  /**
+   * Whether the Trajectory panel *panel* holds events of its own: the
+   * ones folded into it, or the ones the daemon still holds for it (a
+   * lazily loaded task's).
+   *
+   * @param {Element} panel A `.trajectory` panel.
+   * @returns {boolean}
+   */
+  function trajectoryHoldsEvents(panel) {
+    return !!(
+      panel._lazy || panel.querySelector(':scope > .trajectory-sub > *')
+    );
+  }
+
+  /**
+   * Take away the Trajectory panel *panel* the view made, into which
+   * no event is folded.  Whether the reader had its line open is kept
+   * (compactOpened) for the sweep that makes the line again
+   * (compactSweep): once a digest has taken the folded events, after
+   * Save chat's copy, or when the tab is on screen again.
+   *
+   * @param {Element} panel The `.compact-trajectory` panel.
+   */
+  function compactDropPanel(panel) {
+    compactOpened = !panel.classList.contains('collapsed');
+    panel.remove();
+  }
+
+  /**
+   * How many event panels the line of the Trajectory panel *panel*
+   * stands for beside the ones it holds: the ones compact mode marked
+   * as folded into the panel of a running task (compactSweep), which
+   * stand after it.  None for any other panel.
+   *
+   * @param {Element} panel A `.trajectory` panel.
+   * @returns {number}
+   */
+  function compactFoldedCount(panel) {
+    if (!panel.classList.contains('compact-trajectory')) return 0;
+    let n = 0;
+    for (let el = panel.nextElementSibling; el; el = el.nextElementSibling)
+      if (el.classList.contains('compact-folded')) n++;
+    return n;
+  }
+
+  /**
+   * Compact mode's view of the running transcript *root*, derived
+   * anew from the transcript as it is.  Each event panel is one of
+   * three things.  Kept: shown as it is (compactKeeps); the answer to
+   * the reader's last `/ask` is one, marked `compact-answer`, which
+   * the style sheet shows after the rows.  A row: shown as its one
+   * line; the current event is one (the last panel, messages that
+   * wait for the agent, what a `summary` call left behind it and the
+   * `/ask` answers aside), and so is the Thinking panel the model
+   * still writes into when another panel came after it.  While the
+   * current event is the Thinking panel the page opened for words
+   * still to come (streamOpenThoughts: no event has arrived for it),
+   * the event before it stays a row if it shows a picture: the style
+   * sheet keeps a row's pictures in sight under its line, so a
+   * picture is on show until the task's next event arrives.  Folded:
+   * every other panel, marked `compact-folded`, which the Trajectory
+   * line stands for; an answer before the reader's last and the
+   * result of a session that ended for the task to continue in the
+   * next (`.rc-continue`) are such from the moment the next answer,
+   * or the result, arrives.  That line is the task's Trajectory
+   * panel, marked `compact-trajectory` and made when the first event
+   * is folded: the end of the task folds every panel into it
+   * (foldTrajectory).  The transcript is marked `compact-open` while
+   * the user has that line open, which shows the folded events under
+   * it (main.css).
+   *
+   * One pass over the transcript's own panels, on every event of a
+   * running task: it asks nothing of the panels' contents.
+   *
+   * @returns {?Element} The element the Live card stands after: the
+   *   last event panel; in a transcript with none, the Trajectory
+   *   panel, else the task's text; null in one with none of them.
+   */
+  function compactSweep() {
+    const parts = trajectoryParts(O, true);
+    const outside = parts.outside;
+    const answer = compactAnswerOf(outside);
+    const last = compactEventAt(outside, outside.length - 1);
+    // The event that still shows its picture, before a Thinking panel
+    // no event has arrived for.
+    let pictured = -1;
+    if (last >= 0 && outside[last]._provisional) {
+      const before = compactEventAt(outside, last - 1);
+      if (before >= 0 && panelShowsMedia(outside[before])) pictured = before;
+    }
+    const rows = [];
+    let folded = 0;
+    for (let i = 0; i < outside.length; i++) {
+      const p = outside[i];
+      const kept = compactKeeps(p, answer);
+      // The Thinking panel the model still writes into has a breathing
+      // header (panel-active, stampPanelStart).
+      const row =
+        !kept &&
+        (i === last ||
+          i === pictured ||
+          (p.classList.contains('llm-panel') &&
+            p.classList.contains('panel-active')));
+      p.classList.toggle('compact-folded', !kept && !row);
+      p.classList.toggle('compact-answer', p === answer);
+      if (row) rows.push(p);
+      else if (!kept) folded++;
+    }
+    // A panel that is no row any more is open again, wherever it is
+    // now (the digest of a `summary` call may have taken it).
+    compactReopen(rows);
+    compactLines = [];
+    for (let i = 0; i < rows.length; i++) {
+      const p = rows[i];
+      const folds = p.classList.contains('collapsible');
+      // A panel the user folded is theirs.  Any other is one line by
+      // the view's mark: folded to its header, or, with no header to
+      // fold to, cut to a line by the style sheet.
+      if (!folds || !p.classList.contains('collapsed'))
+        p.classList.add('compact-line');
+      if (p.classList.contains('compact-line')) compactLines.push(p);
+      if (!folds) continue;
+      p.classList.add('collapsed');
+      // The line follows the words streamed into the panel.
+      collapsePreview(p);
+    }
+    let panel = parts.panel;
+    if (!panel && folded) {
+      panel = trajectoryPanelFor(O, parts);
+      // The reader had this line open when the view's panel went
+      // (compactDropPanel): it is open again, as they left it.
+      if (compactOpened) panel.classList.replace('collapsed', 'user-pinned');
+      compactOpened = false;
+    }
+    if (panel && !folded && !trajectoryHoldsEvents(panel)) {
+      compactDropPanel(panel);
+      panel = null;
+    }
+    if (panel) {
+      panel.classList.add('compact-trajectory');
+      collapsePreview(panel);
+    }
+    O.classList.toggle(
+      'compact-open',
+      !!panel && !panel.classList.contains('collapsed'),
+    );
+    return (
+      outside[outside.length - 1] ||
+      panel ||
+      O.querySelector(':scope > .task-panel')
+    );
+  }
+
+  /**
+   * A time span as the Live card words it: whole minutes, one at
+   * least ("12 min", "1 h 5 min").
+   *
+   * @param {number} ms The span, in milliseconds.
+   * @returns {string} The text.
+   */
+  function compactSpan(ms) {
+    return etaSpanText(Math.max(1, Math.round(ms / ETA_MINUTE_MS)));
+  }
+
+  /** One chip of the Live card saying *text*, as markup. */
+  function compactChip(text) {
+    return '<span>' + esc(text) + '</span>';
+  }
+
+  // @@singularity:live-card-origin@@
+  /**
+   * Paint the Live card for the present moment:
+   * the time line ("Running for 12 min · about 5 min
+   * left"), the bar (the share of the estimated time that has passed;
+   * absent without an estimate), the chips (the task's model, its
+   * steps, its cost against its budget) and the progress report of
+   * the last task update (renderTaskUpdate), whose refresh button
+   * turns, disabled, while the report is written anew.  A card that
+   * is not on screen is left as it is.
+   */
+  function paintCompactCard() {
+    if (!compactCard.isConnected) return;
+    const refresh = compactCard.querySelector('.compact-live-refresh');
+    refresh.disabled = compactUpdating;
+    refresh.classList.toggle('spinning', compactUpdating);
+    const now = Date.now();
+    const eta = metaEta ? metaEta.at : 0;
+    let when = 'Running for ' + compactSpan(now - t0);
+    if (eta > now) when += ' \u00b7 about ' + compactSpan(eta - now) + ' left';
+    const whenEl = compactCard.querySelector('.compact-live-when');
+    if (whenEl.textContent !== when) whenEl.textContent = when;
+    // Never quite empty nor quite full: the estimate is a guess.
+    const pct =
+      eta > t0
+        ? Math.min(97, Math.max(3, Math.round((100 * (now - t0)) / (eta - t0))))
+        : 0;
+    const bar = compactCard.querySelector('.compact-live-bar');
+    bar.hidden = !pct;
+    bar.firstElementChild.style.width = pct + '%';
+    const settings = currentTaskSettings || {};
+    const budget = finiteBudget(settings.max_budget);
+    const steps = currentTaskMetrics.steps.replace('Steps: ', '');
+    const cost = currentTaskMetrics.budget.replace('Cost: ', '');
+    let chips = '';
+    if (settings.model) chips += compactChip(settings.model);
+    if (steps)
+      chips += compactChip(steps + (steps === '1' ? ' step' : ' steps'));
+    if (cost)
+      chips += compactChip(
+        cost + (budget ? ' of $' + Number(budget.toFixed(2)) : ''),
+      );
+    if (chips !== compactChips) {
+      compactChips = chips;
+      compactCard.querySelector('.compact-live-chips').innerHTML = chips;
+    }
+    if (compactShown !== compactReport) {
+      compactShown = compactReport;
+      const report = compactCard.querySelector('.compact-live-report');
+      report.innerHTML = compactReport || COMPACT_NO_REPORT;
+      // The report's pictures are files of the polled task's work dir.
+      loadInlineImages(report, undefined, metaInfoTabId);
+      // A report of another height moved the transcript's end.
+      followChatEnd();
+    }
+  }
+
+  /**
+   * The Timeline line, folded and empty: the header line of a tool
+   * call, which a click or the keyboard opens and folds
+   * (toggleCompactTimeline), over the chart.  It is the view's own,
+   * as the Live card is, and no panel of the task: no pass over the
+   * transcript's panels takes it for one.
+   * @returns {HTMLElement}
+   */
+  function mkCompactTimeline() {
+    const panel = mkEl('div', 'compact-timeline collapsed');
+    const hdr = mkEl('div', 'tc-h collapse-header');
+    const name = mkEl('span', 'tc-h-name');
+    name.textContent = 'Timeline';
+    hdr.appendChild(name);
+    hdr.tabIndex = 0;
+    hdr.setAttribute('role', 'button');
+    hdr.setAttribute('aria-expanded', 'false');
+    hdr.addEventListener('keydown', onDisclosureHeaderKey);
+    hdr.addEventListener('click', toggleCompactTimeline);
+    panel.appendChild(hdr);
+    panel.appendChild(mkEl('div', 'compact-timeline-b'));
+    return panel;
+  }
+
+  /**
+   * Fold the Timeline line, or open it.  Its header says which, as a
+   * folding panel's does: the chevron follows it (main.css).
+   *
+   * @param {boolean} open Whether the line is open.
+   */
+  function setCompactTimelineOpen(open) {
+    compactTimeline.classList.toggle('collapsed', !open);
+    compactTimeline.firstElementChild.setAttribute(
+      'aria-expanded',
+      String(open),
+    );
+  }
+
+  /**
+   * A click on the header of the Timeline line opens the line, or
+   * folds it.  The open line moved the end of the transcript.
+   *
+   * @param {Event} e The click.
+   */
+  function toggleCompactTimeline(e) {
+    e.stopPropagation();
+    setCompactTimelineOpen(compactTimeline.classList.contains('collapsed'));
+    syncCompactTimeline();
+    followChatEnd();
+  }
+
+  /** Say *text* in the Timeline line, in place of a chart. */
+  function setCompactTimelineNote(text) {
+    const note = mkEl('div', 'lazy-note');
+    note.textContent = text;
+    compactTimeline.lastElementChild.replaceChildren(note);
+  }
+
+  /**
+   * Ask the daemon for the chart of the task the open Timeline line
+   * shows (compactTimelineTask).  Nothing is asked of a page nobody
+   * looks at (a hidden one, as the page's other polls have it), nor
+   * while the daemon is away, where the requests would wait and all
+   * be answered once it is back: the first request after either is
+   * over catches up.
+   */
+  function requestCompactTimeline() {
+    if (document.hidden || !daemonConnected) return;
+    api.getTaskTimeline(
+      onMachine(
+        {
+          taskId: compactTimelineTask,
+          token: 'timeline-' + ++compactTimelineSeq,
+        },
+        tabBoundMachine(activeTabId),
+      ),
+    );
+  }
+
+  /**
+   * The daemon's answer to requestCompactTimeline: the chart of the
+   * task's sub-agents, shown as a picture (an SVG that an <img> loads
+   * runs no script and fetches nothing), or a note: the task has no
+   * sub-agent yet, or why the chart could not be drawn.  An answer
+   * newer than the one on screen is shown, whether or not the next
+   * request is out by then: a chart that takes longer to draw than
+   * COMPACT_TIMELINE_MS would otherwise never be seen.  An answer
+   * that a later one overtook is dropped, and so is one asked for
+   * before the line turned to another task.
+   *
+   * @param {{token: string, svg?: string, error?: string}} ev The
+   *   `taskTimeline` event.
+   */
+  function showCompactTimeline(ev) {
+    // The count of the answer's request.  Only a token as the page
+    // writes it carries one: another that ends in a count in range
+    // would take that request's turn, and its answer be dropped.
+    const seq = Number(String(ev.token).slice('timeline-'.length));
+    if (!Number.isSafeInteger(seq) || ev.token !== 'timeline-' + seq) return;
+    if (!(seq > compactTimelineShown && seq <= compactTimelineSeq)) return;
+    compactTimelineShown = seq;
+    const body = compactTimeline.lastElementChild;
+    if (ev.svg) {
+      let img = body.querySelector('img');
+      if (!img) {
+        img = mkEl('img', 'compact-timeline-img');
+        img.alt = 'Timeline of the sub-agents of the task';
+        // The picture has its height once it is loaded.
+        img.addEventListener('load', followChatEnd);
+        body.replaceChildren(img);
+      }
+      img.src = 'data:image/svg+xml;base64,' + utf8ToBase64(ev.svg);
+    } else {
+      setCompactTimelineNote(ev.error || COMPACT_NO_TIMELINE);
+    }
+    followChatEnd();
+  }
+
+  /**
+   * Keep the chart of the Timeline line up to date while the line
+   * stands open in the transcript on screen: asked for when the line
+   * opens or its task gets its id, and every COMPACT_TIMELINE_MS from
+   * then on; no more once the line is folded or away.  The open line
+   * holds the chart of the task on screen alone (its body's
+   * `data-task`): what it has of that task stays until the next
+   * answer is in (the chart of half a minute ago, or of before the
+   * line left the transcript for a moment: Save chat's copy, a
+   * content tab shown in the chat's place), and in place of another
+   * task's it says that the chart is loading.  Called whenever the
+   * line is stood, dropped, opened or folded, which is on every event
+   * of the running task: it does something only when the task the
+   * line shows has changed.
+   */
+  function syncCompactTimeline() {
+    const open =
+      compactTimeline.isConnected &&
+      !compactTimeline.classList.contains('collapsed');
+    const taskId = open ? taskIdStr(currentTaskId) : '';
+    const body = compactTimeline.lastElementChild;
+    if (open && body.dataset.task !== taskId) {
+      body.dataset.task = taskId;
+      setCompactTimelineNote('Loading\u2026');
+    }
+    if (taskId === compactTimelineTask) return;
+    compactTimelineTask = taskId;
+    // An answer still on its way is for the task shown before.
+    compactTimelineShown = compactTimelineSeq;
+    clearInterval(compactTimelineTimer);
+    if (!taskId) return;
+    requestCompactTimeline();
+    compactTimelineTimer = setInterval(
+      requestCompactTimeline,
+      COMPACT_TIMELINE_MS,
+    );
+  }
+
+  /**
+   * Stand the Timeline line in the transcript on screen after
+   * *anchor*.  A line that was away comes as the reader left it in
+   * this transcript (compactTimelineOpened).
+   *
+   * @param {Element} anchor The element the line follows.
+   */
+  function placeCompactTimeline(anchor) {
+    if (!compactTimeline.isConnected)
+      setCompactTimelineOpen(compactTimelineOpened);
+    if (anchor.nextElementSibling !== compactTimeline)
+      anchor.after(compactTimeline);
+    syncCompactTimeline();
+  }
+
+  /**
+   * Take the Timeline line off the transcript on screen, if it stands
+   * there: whether the reader had it open is kept for the next time
+   * the view stands it in this transcript (compactTimelineOpened).
+   * Its chart is asked for no more, wherever the line was.
+   */
+  function dropCompactTimeline() {
+    if (compactTimeline.isConnected) {
+      compactTimelineOpened = !compactTimeline.classList.contains('collapsed');
+      compactTimeline.remove();
+    }
+    syncCompactTimeline();
+  }
+
+  /**
+   * Stand the Timeline line and, after it, the Live card in the
+   * transcript on screen after *anchor* (compactSweep), the card
+   * painted for the present moment; a transcript with nothing to
+   * stand them after shows neither.
+   *
+   * @param {?Element} anchor The element they follow, or null.
+   */
+  function placeCompactCard(anchor) {
+    if (!anchor) {
+      compactCard.remove();
+      dropCompactTimeline();
+      return;
+    }
+    placeCompactTimeline(anchor);
+    if (compactTimeline.nextElementSibling !== compactCard)
+      compactTimeline.after(compactCard);
+    paintCompactCard();
+  }
+
+  /**
+   * Take compact mode's view off the transcript on screen, if it has
+   * it: the mode is off, the task is over, or the tab leaves the
+   * screen (saveCurrentTab, a content tab shown in its place).  The
+   * panels the view made one line are open again, none is marked as
+   * folded, the Timeline line and the Live card are gone, and so is
+   * the Trajectory panel the view made if no event was folded into
+   * it.  What is left is the transcript as it reads without the mode.
+   */
+  function compactOff() {
+    if (!O.classList.contains('compact-mode')) return;
+    O.classList.remove('compact-mode', 'compact-open');
+    compactReopen([]);
+    compactLines = [];
+    // A `summary` call's digest may hold panels marked before it took
+    // them: every mark in the transcript goes.
+    const marked = O.querySelectorAll('.compact-folded, .compact-answer');
+    for (let i = 0; i < marked.length; i++)
+      marked[i].classList.remove('compact-folded', 'compact-answer');
+    const panel = O.querySelector('.compact-trajectory');
+    if (panel) {
+      panel.classList.remove('compact-trajectory');
+      if (trajectoryHoldsEvents(panel)) {
+        collapsePreview(panel);
+      } else {
+        // The panel is the view's own and goes with it.
+        compactDropPanel(panel);
+      }
+    }
+    compactCard.remove();
+    dropCompactTimeline();
+  }
+
+  /**
+   * Bring the page in line with compact mode.  The mode is that of
+   * the chat tab on screen: its own (`compactOwn`: the menu line's or
+   * the first progress report's word for its task), else the one
+   * tasks start in (compactStart); the menu line says it.  While the
+   * tab's task runs with the mode on, the transcript on screen shows
+   * the mode's view (compactSweep) with the Timeline line and the
+   * Live card after its last event; otherwise the view comes off
+   * (compactOff): so it does while a content tab is shown in the
+   * chat's place (setChatSurfaceVisible), where an event of the chat
+   * would put a card nobody sees back.  The card on screen keeps the
+   * task update polled (taskUpdateShown).
+   */
+  function syncCompactMode() {
+    const tab = compactTab();
+    const on =
+      tab && typeof tab.compactOwn === 'boolean'
+        ? tab.compactOwn
+        : compactStart();
+    if (on !== compactMode) {
+      compactMode = on;
+      renderCompactSetting();
+    }
+    if (
+      compactMode &&
+      isRunning &&
+      !document.body.classList.contains('content-tab-open')
+    ) {
+      O.classList.add('compact-mode');
+      placeCompactCard(compactSweep());
+    } else {
+      compactOff();
+    }
+    syncMetaInfoPolling();
+  }
+
+  /**
+   * Whether the task update is on screen: in compact mode's Live
+   * card while the mode is on (the Task Info panel then leaves the
+   * task's progress out, main.css), else in the Task Info panel
+   * (metaPanelIsOpen).  Only then is it polled: each poll may run the
+   * daemon's paid update agent.
+   * @returns {boolean}
+   */
+  function taskUpdateShown() {
+    return compactMode ? compactCard.isConnected : metaPanelIsOpen();
+  }
+
+  /**
+   * Whether the task update is asked of the daemon: it is on screen
+   * (taskUpdateShown), or its first report is what takes the task on
+   * screen into compact mode (compactSwitchDue).
+   * @returns {boolean}
+   */
+  function taskUpdateWanted() {
+    return taskUpdateShown() || compactSwitchDue();
+  }
+  // compactmode-coverage:end
 
   function discardProvisionalPanel(el) {
     if (!el) return;
@@ -848,14 +1771,31 @@
 
   // Inline two-step confirms (.wt-confirm under a post-task action bar,
   // .sidebar-item-confirm next to a promptlet / custom-model trash icon)
-  // swap a destructive button for a Delete / Keep pair in place.  They
-  // answer Escape like the toasts above and count as an open popup for
-  // the sheet's Escape handler, so one Escape folds the question back
-  // into its button instead of closing the whole sheet.
+  // swap a destructive button for a Delete / Keep pair in place, a
+  // .config-question asks under the row of a Settings button ("Reset
+  // Server"), a .config-help unfolds under the Settings boxes and the
+  // folder dialog (#folder-picker) opens under the row of a "Default
+  // working directory" button.  They answer Escape like the toasts
+  // above and count as an open popup for the sheet's Escape handler,
+  // so one Escape folds the question back into its button instead of
+  // closing the whole sheet.
 
   /** Escape inside an inline confirm presses its Keep / Cancel button. */
   function onInlineConfirmKey(e) {
     pressOnEscape(e, '[data-inline-cancel]');
+  }
+
+  /**
+   * Whether *panel* is the one that fills the window
+   * (media/panelExpand.js).  Escape gives the window back before it
+   * is the panel's own key again: the handler of a panel that closes
+   * at that key leaves it alone meanwhile.
+   *
+   * @param {Element} panel The panel.
+   * @returns {boolean} True while it fills the window.
+   */
+  function fillsWindow(panel) {
+    return !!window.PanelExpand && window.PanelExpand.expanded() === panel;
   }
 
   function inlineConfirmIsOpen(el) {
@@ -866,9 +1806,23 @@
   function openInlineConfirm(root) {
     return (
       Array.from(
-        root.querySelectorAll('.wt-confirm, .sidebar-item-confirm'),
+        root.querySelectorAll(
+          '.wt-confirm, .sidebar-item-confirm, .config-question, .config-help, #folder-picker',
+        ),
       ).find(inlineConfirmIsOpen) || null
     );
+  }
+
+  /**
+   * Hand the keyboard focus to `to` when folding `from` would strand
+   * it: it is inside `from`, or an answer already left it on <body>.
+   * A focus that has moved on to another control stays there.
+   * @param {Element} from The element about to be hidden.
+   * @param {HTMLElement} to The control that opened it.
+   */
+  function handFocusBack(from, to) {
+    const active = document.activeElement;
+    if (active === document.body || from.contains(active)) to.focus();
   }
 
   /** Fold every open inline confirm under `root` back into its button. */
@@ -1245,6 +2199,41 @@
   // carries a highlight too (visibleChatProject).
   let historyActiveProject = '';
   let historyActiveScrollPending = false;
+  // Whether that chat's tab runs a task: its panel, its project's and
+  // the running task's row then carry the running mark too.
+  let historyActiveRunning = false;
+  // The panels the running task of the chat on screen holds unfolded,
+  // so that the task is found in the list: its chat's ('chat') and
+  // its project's ('project').  A panel the user folds leaves the set:
+  // its fold is the user's again.  Null while that chat has run no
+  // task on screen.  It lasts until another chat comes on screen, or
+  // that chat changes project once its task is over
+  // (setHistoryActiveTask).
+  let historyReveal = null;
+  // The project panel that reveal unfolded: it folds again once the
+  // reveal has moved on, unless the user has folded it since.
+  let historyRevealedProject = '';
+  // The chat being dragged in the list, to a project or out of its
+  // own: {chatId, from} (from: the project it is in, '' for none);
+  // null while none is.
+  let historyChatDrag = null;
+  // The project panel, or the "Remove from project" bar, a drop would
+  // move that chat to: it shows so (history-drop-target).
+  let historyDropTarget = null;
+  // The finger put on a chat's header that can be dragged, until it
+  // is lifted or the list scrolls under it: {header, x, y, lifted, to,
+  // timer}.  Held for the long press (timer), it lifts the chat
+  // (lifted); to is the project that lifting the finger would move the
+  // chat to, null for nowhere.  Under a lifted chat, timer is the next
+  // step of the list that scrolls there (scrollHistoryUnderFinger), 0
+  // while none is due.
+  let historyTouchPress = null;
+  // For each chat, how many of its moves to a project, or out of one,
+  // the daemon has not answered yet (moveChatToProject).  What the
+  // daemon says meanwhile is from before the newest of them: a first
+  // page of a project's rows, the answer to an older move of the chat
+  // and a list of the chats in projects.
+  const historyChatMoves = new Map();
   // Settings of the active tab's OWN current task (model, worktree /
   // parallel modes, budget, start time, chat / task / parent ids) —
   // what the Task Info panel shows while the tab's own task is the one
@@ -1375,12 +2364,7 @@
       id: _id,
       title: title || 'new chat',
       backendChatId: '',
-      // What the user may do in the chat shown here when another user
-      // shared it ('read' or 'full') and who shared it, as the daemon's
-      // task_events and status frames say (setTabAccess); '' for a
-      // chat of the user's own.
-      access: '',
-      sharedBy: '',
+      // @@singularity:tab-write-requests@@
       currentTaskId: null,
       // Set by sendMessage() the moment a submit leaves this tab, so the tab
       // owns the task before the daemon has told anyone its real id.
@@ -1505,6 +2489,11 @@
       contentSaveToken: '',
       contentSaveTimer: null,
       contentSaveBar: null,
+      // The number of the last open asked for (fileOpenSeq) when the
+      // tab's last save was answered or given up: the reply of an open
+      // numbered at or below it may hold what the file was before that
+      // save (handleFileContent).
+      contentOpenFence: 0,
       // False, or the token of the pending reload (reloadContentTab),
       // and the buffer's version when it was requested.
       contentReloadRequested: false,
@@ -1545,7 +2534,14 @@
       parentTabId: null,
       lastTaskFailed: false,
       hasRunTask: false,
+      // Whether compact mode is on for the tab's task by the menu
+      // line's or its first progress report's word; null while the
+      // task has the mode it started in (syncCompactMode).
+      compactOwn: null,
       askPendingQuestion: null,
+      // Whether the Question panel of that question is one the page
+      // added (showAskedQuestion): no replay shows such a question.
+      askPanelAdded: false,
       // The daemon's id of that question ('' when it sent none): the
       // answer names it so the daemon can tell two asks of the same
       // text apart.
@@ -2087,6 +3083,13 @@
     // visibletask-coverage:end
     tab.welcomeVisible = welcome ? welcome.style.display !== 'none' : true;
     if (welcome && welcome.parentNode === O) O.removeChild(welcome);
+    // Compact mode is a view of the transcript on screen: the tab
+    // leaves without it, and the one that comes on screen gets it
+    // (syncCompactMode).  The Live card that left asks for no task
+    // update: the poll stops here and starts anew, with a request at
+    // once, when the card of the tab that comes is on screen.
+    compactOff();
+    syncMetaInfoPolling();
     saveLockedSubpanelOffsets();
     // Reading back to a task (seekSoughtTask) ends with the reader
     // leaving the transcript.
@@ -2103,6 +3106,13 @@
       noPrev: noPrevTask,
       noNext: noNextTask,
     };
+    // So does what compact mode keeps of the transcript: whether the
+    // reader had its Trajectory line open (compactDropPanel), and its
+    // Timeline line (dropCompactTimeline).
+    tab.outputFragment.compactOpened = compactOpened;
+    compactOpened = false;
+    tab.outputFragment.compactTimelineOpened = compactTimelineOpened;
+    compactTimelineOpened = false;
     // visibletask-coverage:start
     tab.taskText = currentTaskName;
     tab.pendingTaskText = pendingTaskText;
@@ -2144,9 +3154,12 @@
   }
 
   // The single place that moves the on-screen chat tab. The empty
-  // string is a legitimate value meaning "no chat tab at all".
+  // string is a legitimate value meaning "no chat tab at all".  A
+  // folder dialog open in the pane for the chat that leaves goes with
+  // it.
   function reportChatTab(tabId) {
     reportedChatTabId = tabId || '';
+    leaveChatFolderPicker();
   }
 
   // filechat-coverage:start
@@ -2167,10 +3180,7 @@
       const chat = getTab(reportedChatTabId);
       if (chat) lendChatSurface(chat);
       renderContentTabStop();
-      // The composer's buttons under the file follow that chat too:
-      // one shared read-only has them disabled (syncTabAccess), and
-      // none is once no chat is left.
-      syncTabAccess(getTab(chatTargetTabId()));
+      // @@singularity:tab-access-sync-1@@
     }
   }
   // filechat-coverage:end
@@ -2271,6 +3281,11 @@
     const savedAdjacent = restoredTranscript
       ? tab.outputFragment.adjacentState
       : null;
+    // What compact mode keeps of the transcript came with it too
+    // (saveCurrentTab); a tab without a transcript has none of it.
+    compactOpened = restoredTranscript && !!tab.outputFragment.compactOpened;
+    compactTimelineOpened =
+      restoredTranscript && !!tab.outputFragment.compactTimelineOpened;
     if (restoredTranscript) {
       O.appendChild(tab.outputFragment);
       tab.outputFragment = null;
@@ -2287,13 +3302,17 @@
     currentTaskSettings = tab.taskSettings || null;
     currentTaskName = (tab.taskText || '').trim();
     pendingTaskText = tab.pendingTaskText || '';
-    setShownTask(currentTaskName);
     // The task id lands before the Task Info repaint: without settings
     // to read the ids from, the repaint reports the tab's own task id
     // to the history list, not the previous tab's.
     currentTaskId = tab.currentTaskId !== undefined ? tab.currentTaskId : null;
     metaTimeNeighbour = null;
     updateMetaTaskDetails(currentTaskSettings);
+    // Both land before the shown task: its repaint follows the tab's
+    // machine (syncChatMachine), and the machine of a new chat must not
+    // be read off the task left, nor that task's tags be asked of it
+    // (a daemon holding no row of the task refuses the ask).
+    setShownTask(currentTaskName);
     // Its colour is the running state's (startTimer / stopTimer): both
     // callers set that next.
     if (statusText) statusText.textContent = tab.statusTextContent || 'Ready';
@@ -2349,7 +3368,7 @@
     }
     const hideInput = worktreeBar || (tab.isSubagentTab && !tab.isRunning);
     if (inputContainer) inputContainer.style.display = hideInput ? 'none' : '';
-    syncTabAccess(tab);
+    // @@singularity:tab-access-sync-2@@
     resetAdjacentState();
     restoreAdjacentState(savedAdjacent);
     syncAskComposer();
@@ -2859,25 +3878,68 @@
     openTerminalTab();
   }
 
+  /** Ask the daemon for the link that shows KISS Office to this page's user. */
+  function onOfficeClick() {
+    closeMetaDrawer();
+    api.officeOpen({
+      theme: document.body.classList.contains('light-theme') ? 'light' : 'dark',
+    });
+  }
+
   /**
-   * Open the settings sheet; closing it hands the focus back to the
-   * clicked button.
+   * The daemon's answer to officeOpen (kiss/server/office.py): show
+   * KISS Office, the documents and files of the tunnel server this
+   * machine is signed in to, in a tab of its own, or say why it cannot
+   * be opened.  The link is good for one use, so every answer gets a
+   * new frame; the frame is another origin's and talks to the office
+   * alone, never to this page.
+   * @param {{url: (string|undefined), error: (string|undefined)}} ev
+   *     The answer.
+   */
+  function openOfficeTab(ev) {
+    if (!ev.url) {
+      showNotification({
+        id: 'office-open-error',
+        severity: 'error',
+        message: ev.error || 'KISS Office could not be opened.',
+      });
+      return;
+    }
+    const workspace = ownerWorkspace();
+    const tab = makeTab('Office');
+    tab.isContentTab = true;
+    tab.contentNotAFile = true;
+    tab.contentPath = '';
+    // The side views keep showing the chat the tab was opened from.
+    tab.ownerTabId = ownerChatTabId();
+    tab.ownerBrowseMachine = workspace.machine;
+    tab.ownerBrowseWorkDir = workspace.workDir;
+    tabs.push(tab);
+    const frame = document.createElement('iframe');
+    frame.className = 'office-frame';
+    frame.setAttribute(
+      'sandbox',
+      'allow-scripts allow-same-origin allow-downloads allow-popups allow-forms',
+    );
+    frame.setAttribute('referrerpolicy', 'no-referrer');
+    frame.src = ev.url;
+    newContentViewEl(tab, 'office-tab-view').appendChild(frame);
+    switchToTab(tab.id);
+  }
+
+  /**
+   * Open the settings sheet, or close it when it is open (it covers
+   * nothing, its button included); closing it hands the focus back to
+   * the clicked button.
    * @param {Event} e The click.
    */
   function onSettingsClick(e) {
     closeMetaDrawer();
-    openSettingsPanel(e.currentTarget);
+    if (settingsPanel.classList.contains('open')) closeSettingsPanel();
+    else openSettingsPanel(e.currentTarget);
   }
 
-  /**
-   * Leave this page for the one the clicked strip button names in
-   * data-href: another view of the same daemon, whose own button comes
-   * back here.
-   * @param {Event} e The click.
-   */
-  function onViewButtonClick(e) {
-    window.location.assign(e.currentTarget.dataset.href);
-  }
+  // @@singularity:view-button-click@@
 
   /**
    * Bind a click handler to the strip button *id*; a page without the
@@ -2919,11 +3981,15 @@
     target.focus();
   }
 
-  // ---- Sign-in window -----------------------------------------------
+  // ---- Sign-in panel ("the window" below) ----------------------------
   //
   // The daemon sends `signin` after `ready` while the brand's sign-in
   // hook ($KISS_HOME/signin, kiss/server/signin.py) says the user is
-  // not logged in: a modal with one button per provider.  A click
+  // not logged in: a panel under the chat header (chat.html
+  // #chat-panels), in the flow of the page, with one button per
+  // provider.  It covers nothing: the page beside it stays in use, and
+  // "Not now" (or Escape, with the keyboard inside it) puts it away.
+  // A click on a provider's button
   // sends `signinLogin`; the daemon answers `signinUrl` with the page
   // to sign in on, which loads in the tab this window opened at the
   // click (a tab opened later, when the URL arrives, is what popup
@@ -2988,17 +4054,28 @@
     return !!signinModal && signinModal.style.display !== 'none';
   }
 
+  /** Whether the keyboard is in the open sign-in window, which took it
+   *  when it showed: the composer beside it must not take it back, and
+   *  Escape is the window's. */
+  function signinHasFocus() {
+    return signinWindowOpen() && signinModal.contains(document.activeElement);
+  }
+
   /**
    * Hide the sign-in window and drop the blank tab a click may have left.
+   * The keyboard it held would be stranded on a hidden button: it goes
+   * to the composer, where it would be without the window.
    * @param {boolean} cancel Whether to end the daemon's running sign-in.
    */
   function hideSigninWindow(cancel) {
     if (!signinModal) return;
+    const hadFocus = signinHasFocus();
     signinModal.style.display = 'none';
     signinProvider = '';
     signinAttempt = '';
     if (cancel) api.send({type: 'signinCancel'});
     dropSigninTab();
+    if (hadFocus) focusInputWithRetry(false);
   }
 
   /** Close the tab a click opened if it still shows nothing. */
@@ -3128,6 +4205,15 @@
       .addEventListener('click', () => {
         hideSigninWindow(true);
       });
+    // Escape with the keyboard inside the window is "Not now" (the
+    // sheets leave it that Escape: sheetHasInnerPopup).  While the
+    // window fills the app's, the key gives that back first.
+    signinModal.addEventListener('keydown', e => {
+      if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229) return;
+      if (fillsWindow(signinModal)) return;
+      e.preventDefault();
+      hideSigninWindow(true);
+    });
     document
       .getElementById('signin-modal-paste-btn')
       .addEventListener('click', sendSigninPaste);
@@ -3343,9 +4429,7 @@
     const folded = split && contentTabs.length > 0 && contentPaneHidden;
     document.body.classList.toggle('content-pane-folded', folded);
     syncContentPaneOpen(split && contentTabs.length > 0 && !folded);
-    // userspanel-coverage:start
-    syncUserChatTabs();
-    // userspanel-coverage:end
+    // @@singularity:userchat-tabs-sync@@
     if (!split) return;
     const activeEl = list.querySelector('.chat-tab.active');
     if (activeEl && activeContentTabId !== lastScrolledContentTabId)
@@ -3502,14 +4586,7 @@
         : tab.isTerminalTab
           ? '>_'
           : '\uD83D\uDCC4';
-      // userspanel-coverage:start
-      // A chat with another user wears a speech balloon, the notepad
-      // (the chat with oneself) a memo.
-      if (tab.userChatPeer) {
-        fileIcon.textContent =
-          tab.userChatPeer === tab.userChatMe ? '\uD83D\uDCDD' : '\uD83D\uDCAC';
-      }
-      // userspanel-coverage:end
+      // @@singularity:userchat-tab-icon@@
       if (tab.isTerminalTab) fileIcon.classList.add('terminal-tab-icon');
       // The Projects page wears the icon of the sidebar row that opens it.
       if (tab.isProjectsTab) fileIcon.innerHTML = PROJECTS_ICON_SVG;
@@ -3828,6 +4905,9 @@
    */
   function clearChatSurface() {
     O.innerHTML = '';
+    // What compact mode kept of that transcript goes with it.
+    compactOpened = false;
+    compactTimelineOpened = false;
     setRunningState(false);
     currentTaskName = '';
     currentTaskId = null;
@@ -3881,6 +4961,10 @@
     tabMachinePicks.delete(id);
     tabProjectPicks.delete(id);
     tabWorkDirPicks.delete(id);
+    // The check of a folder picked for the tab is over too: its answer
+    // would record the pick for a tab that is gone.  (A registered
+    // machine's check is that machine's, whichever tab picked.)
+    endWorkDirCheck(workDirCheckKey('', id));
     tabModelPicks.delete(id);
     tabBoundMachines.delete(id);
     discardReadyReports(id);
@@ -4232,6 +5316,9 @@
     // Send) instead — they act on a transcript that is not on screen.
     inputAreaEl.style.display = '';
     document.body.classList.toggle('content-tab-open', !visible);
+    // Compact mode's view is of the chat on screen: it goes with the
+    // chat and comes back with it.
+    syncCompactMode();
   }
 
   function showContentTab(tab) {
@@ -4453,6 +5540,7 @@
     const holder = newContentViewEl(tab, 'terminal-tab-view');
     tab.terminalView = window.TerminalTabView.create(tab.id, {
       send: msg => api.send(msg),
+      sendLive: msg => transport.postLive(msg),
       workDir: workDir,
       machine: machine,
       fontSize: appearance.fontSize,
@@ -4715,14 +5803,15 @@
       redirectOpening(tab, opening, taskId);
       return;
     }
-    const hasTaskId = taskId !== undefined && taskId !== null && taskId !== '';
+    const clicked = taskIdStr(taskId);
+    const hasTaskId = clicked !== '';
     const deferred = !tab.isContentTab && !!tab.replayPending;
     const readBack = hasTaskId && tab.isRunning;
     if (deferred && hasTaskId && !readBack) tab.replayPending = null;
     switchToTab(tab.id);
     // This click is what the reader wants now: it ends the search an
     // earlier one began (for a task of a chat that has finished since).
-    tab.soughtTaskId = readBack ? String(taskId) : '';
+    tab.soughtTaskId = readBack ? clicked : '';
     // So does the task an earlier click made the next task continue.
     tab.continueTaskId = '';
     tab.selectionEpoch++;
@@ -4740,7 +5829,7 @@
       } else {
         // Shown without a word to the daemon: the tab's next task
         // says itself which task it continues (sendMessage).
-        tab.continueTaskId = String(taskId);
+        tab.continueTaskId = clicked;
       }
     }
   }
@@ -4763,6 +5852,10 @@
     tab.contentReadOnlyHtml = '';
     // The bar that was clicked is gone: its reply opens nothing.
     tab.contentBrowserToken = '';
+    // Nor does a reload asked of this view replace the next one: its
+    // reply finds no taker (handleFileContent).  The buffer version it
+    // remembered counts the edits of this view's editor alone.
+    tab.contentReloadRequested = false;
     // The stamp belongs to the text the view shows: the next render
     // sets it again when it shows a file read from disk, and a
     // listing in the same tab must not keep the old one.
@@ -4804,12 +5897,7 @@
       tab.projectsView.destroy();
       tab.projectsView = null;
     }
-    // userspanel-coverage:start
-    if (tab.userChatView) {
-      tab.userChatView.dispose();
-      tab.userChatView = null;
-    }
-    // userspanel-coverage:end
+    // @@singularity:userchat-view-dispose@@
     if (tab.pdfViewer) {
       tab.pdfViewer.dispose();
       tab.pdfViewer = null;
@@ -4819,6 +5907,7 @@
     }
     tab.contentViewEl = null;
     reclaimModelDD();
+    reclaimFolderPicker();
     if (tab.contentBlobUrl) {
       try {
         URL.revokeObjectURL(tab.contentBlobUrl);
@@ -6189,6 +7278,7 @@
     if (tab.contentSaveToken === '') return;
     clearTimeout(tab.contentSaveTimer);
     tab.contentSaveToken = '';
+    tab.contentOpenFence = fileOpenSeq;
     tab.contentCloseAfterSave = false;
     tab.contentSavedVersionId = 0;
     setContentTabDirty(tab, true);
@@ -6269,11 +7359,16 @@
     if (!tab) return;
     clearTimeout(tab.contentSaveTimer);
     tab.contentSaveToken = '';
+    tab.contentOpenFence = fileOpenSeq;
     const closeAfterSave = tab.contentCloseAfterSave === true;
     tab.contentCloseAfterSave = false;
     // The reply says what the disk holds: the text sent, or (a refused
-    // save wrote nothing) the saved text as before.
+    // save wrote nothing) the saved text as before.  A save refused as
+    // a `conflict` found another text there: none of the editor's is
+    // known to be the disk's (as in failContentSave) until a save or a
+    // reload is answered.
     if (ev.ok) tab.contentSavedVersionId = tab.contentPendingVersionId;
+    else if (ev.conflict) tab.contentSavedVersionId = 0;
     setContentTabDirty(tab, contentTabUnsaved(tab));
     if (ev.ok) {
       if (typeof ev.version === 'string') {
@@ -6949,10 +8044,30 @@
         existing.contentEditor &&
         !existing.contentDiffModels &&
         contentSourceValue(existing) === (ev.content || '');
-      if ((existing.contentDirty || sameText) && !reloading) {
-        // A touched file (new stamp, same bytes): the tab adopts the
-        // stamp so its next save is not refused as a conflict.
-        if (sameText) existing.contentFileVersion = ev.version;
+      // An open asked for before the tab's last save ended may have
+      // read the file before that save wrote it and be answered after
+      // it (a registered machine reads in a queue of its own): its
+      // bytes and stamp are older than the tab's, so it only brings
+      // the tab forward.  So does a report asked for before it, whose
+      // `report:` token is numbered with the opens (askPendingReport).
+      const asked =
+        openSeq ||
+        (String(ev.token || '').indexOf('report:') === 0
+          ? parseInt(ev.token.slice(7), 10)
+          : 0);
+      const stale = asked > 0 && asked <= existing.contentOpenFence;
+      if (stale || ((existing.contentDirty || sameText) && !reloading)) {
+        // The editor's text is what the disk holds (a touched file: new
+        // stamp, same bytes; or edits another window saved as well).
+        // The tab adopts the stamp, so its next save is not refused as
+        // a conflict, and with it that text as the saved one: an undo
+        // away from it is an edit to save.  A save in flight settles
+        // both with its own reply (handleFileSaved).
+        if (!stale && sameText && existing.contentSaveToken === '') {
+          existing.contentFileVersion = ev.version;
+          existing.contentSavedVersionId = contentVersionId(existing);
+          if (existing.contentDirty) setContentTabDirty(existing, false);
+        }
         const line = parseInt(ev.line, 10);
         existing.contentRevealLine = line > 0 ? line : 0;
         revealPendingContentLine(existing);
@@ -7128,7 +8243,6 @@
   // order.
   let reportStoredAt = 0;
   const pendingReports = loadPendingReports();
-  let reportOpenSeq = 0;
 
   /**
    * The name of pending report *rep* of tab *key*, which its
@@ -7491,7 +8605,10 @@
    *     path resolves in, and when it was written.
    */
   function askPendingReport(key, rep) {
-    rep.token = 'report:' + ++reportOpenSeq;
+    // Numbered with the opens (fileOpenToken): a tab's save fences
+    // the reads asked for before it, a report's too (contentOpenFence).
+    fileOpenSeq += 1;
+    rep.token = 'report:' + fileOpenSeq;
     const cmd = {
       path: rep.path,
       workDir: rep.workDir,
@@ -7745,6 +8862,7 @@
     '#tricks-btn',
     '#dictate-btn',
     '#voice-btn',
+    '#compact-btn',
     '#share-btn',
     '#send-btn',
     '#stop-btn',
@@ -7863,29 +8981,28 @@
    * Leaving a chat for another one (a Chats panel pick, "+") retires
    * the chat left behind when nothing in it is still going: no running
    * task or sub-agent, no question waiting for an answer, no prompt
-   * the daemon has not acknowledged, and (unless *draftMoved*: "+"
-   * carries the composer text into the new chat) no unsent draft.
+   * the daemon has not acknowledged, and no unsent draft in any of its
+   * tabs (the one "+" carried into the new chat is no longer there).
    * Without a row of chat tabs nothing else could close it, and the
    * Chats panel keeps it one click away.  A busy chat stays open,
    * hidden, so its tab is open on every surface until the task ends.
    * *left* is the tab the user was on; its whole group goes.
    */
-  function retireIdleChat(left, draftMoved) {
+  function retireIdleChat(left) {
     if (!left || left.isContentTab) return;
     const root = rootTabOf(left);
     const active = getTab(activeTabId);
     if (!getTab(root.id) || (active && rootTabOf(active) === root)) return;
-    const busy = groupMembers(root).some(
+    const inUse = groupMembers(root).some(
       t =>
         !t.isContentTab &&
         (!t.statusKnown ||
           t.isRunning ||
           t.askPendingQuestion !== null ||
-          t.unackedPrompts.length > 0),
+          t.unackedPrompts.length > 0 ||
+          hasDraft(t)),
     );
-    if (busy) return;
-    if (!draftMoved && hasDraft(root)) return;
-    closeTab(root.id);
+    if (!inUse) closeTab(root.id);
   }
 
   /** True when the saved composer of *tab* holds text or attachments. */
@@ -7941,7 +9058,9 @@
    * opened earlier, here or on another surface) is brought forward,
    * and only when there is none is a tab opened.  The chat left
    * behind is retired when idle; its composer draft moves along
-   * unless the chat brought forward has a draft of its own.
+   * unless the chat brought forward has a draft of its own.  An
+   * answer being typed is no draft: it stays with the chat that asks,
+   * as do the prompt parked for it and its files.
    *
    * @param {string=} machine The registered machine the new chat's
    *     tasks run on, '' for this machine; omitted for the machine the
@@ -7964,6 +9083,7 @@
       focusInputWithRetry();
       return;
     }
+    const carries = !!left && left.askPendingQuestion === null;
     const fresh = tabs.find(isFreshChat);
     if (!fresh) {
       createNewTab(target);
@@ -7971,12 +9091,12 @@
       // into the new chat; the attachments follow it here): the chat
       // left behind keeps no copy, whether it is retired now or stays
       // open because it is busy.
-      if (left) {
+      if (carries) {
         left.inputValue = '';
         takeAttachmentsFrom(left);
         persistTabState();
       }
-      retireIdleChat(left, true);
+      retireIdleChat(left);
       return;
     }
     // Before the chat shows: its header and the side panels are
@@ -7984,14 +9104,14 @@
     setNewChatMachine(fresh, target);
     const draft = inp.value || '';
     const draftMoved =
-      (!!draft.trim() || attachments.length > 0) && !hasDraft(fresh);
+      carries && (!!draft.trim() || attachments.length > 0) && !hasDraft(fresh);
     if (draftMoved) {
       inp.value = '';
       fresh.inputValue = draft;
     }
     switchToTab(fresh.id);
-    if (draftMoved && left) takeAttachmentsFrom(left);
-    retireIdleChat(left, draftMoved);
+    if (draftMoved) takeAttachmentsFrom(left);
+    retireIdleChat(left);
     focusInputWithRetry();
   }
 
@@ -8031,7 +9151,8 @@
   }
 
   /**
-   * Open a new chat tab, carrying the composer's draft over.
+   * Open a new chat tab, carrying the composer's draft over (a prompt:
+   * the answer in the answer box of a chat that asks stays there).
    *
    * @param {string=} machine The registered machine the chat's tasks
    *     run on (its header drop-down shows it picked); '' or omitted
@@ -8041,7 +9162,9 @@
     // Opening a chat is the user taking over: the launch is over, and no
     // backend event may move them off the tab they just asked for.
     closeLaunchSwitch();
-    const pendingText = inp.value || '';
+    const left = getTab(activeTabId);
+    const answering = !!left && left.askPendingQuestion !== null;
+    const pendingText = answering ? '' : inp.value || '';
     saveCurrentTab();
     const tab = makeTab('new chat');
     tab.inputValue = pendingText;
@@ -8070,6 +9193,23 @@
     persistTabState();
   }
 
+  /**
+   * The tab id the selection and the draft of chat tab *tab* are
+   * persisted under: its own, except for the boot placeholder, which
+   * until the daemon's first snapshot stands for the chat selected
+   * when the previous page instance left (savedActiveTabId) and shows
+   * its draft.  A reload before that snapshot finds both under that
+   * chat's id, not under a placeholder's no page sees again.
+   *
+   * @param {object} tab A chat tab.
+   * @returns {string} The id to persist it under.
+   */
+  function persistedTabId(tab) {
+    return savedActiveTabId && isPlaceholderTab(tab)
+      ? savedActiveTabId
+      : tab.id;
+  }
+
   // The tab SET is server-canonical (the daemon's shared tab registry,
   // mirrored to every client via `tabs_state`), so the only page
   // state persisted locally is what stays client-local by design: the
@@ -8086,8 +9226,10 @@
     // active tab's draft is what the composer shows, or, when that is
     // empty, the newest prompt the daemon never echoed (see
     // unackedPrompts and lostPrompt; an echoed one is the daemon's
-    // already).
-    const inputDrafts = {};
+    // already).  Until that snapshot the drafts the previous page
+    // instance left (savedInputDrafts) are kept as they are, their
+    // tabs not being back yet: a reload before it loses none.
+    const inputDrafts = Object.assign({}, savedInputDrafts);
     // sharing-coverage:start
     // An answer the page holds for a tab's question (savedAskDrafts)
     // is kept on as it is until that question is asked again or is
@@ -8110,7 +9252,10 @@
       const draft =
         (asked ? t.promptDraft : typed) ||
         (unechoed.length ? unechoed[unechoed.length - 1].text : '');
-      if (draft) inputDrafts[t.id] = draft;
+      const id = persistedTabId(t);
+      if (draft) inputDrafts[id] = draft;
+      // Cleared in the boot placeholder, the draft it showed is gone.
+      else if (id !== t.id) delete inputDrafts[id];
       // Likewise the answer typed into (or sent from, but never
       // confirmed) the composer, with its question: it comes back when
       // the daemon asks that same question again after the reload. A
@@ -8139,8 +9284,9 @@
         // sharing-coverage:end
       }
     });
+    const shownChat = getTab(chatTabIdForHost());
     transport.setState({
-      chatId: chatTabIdForHost(),
+      chatId: shownChat ? persistedTabId(shownChat) : '',
       inputDrafts,
       askDrafts,
       // sharing-coverage:start
@@ -8234,6 +9380,20 @@
     });
   }
 
+  /**
+   * Whether *tab* is the page's own placeholder chat: the one the
+   * composer lives in before the daemon's first snapshot and while its
+   * registry is empty, announced to no registry (registerTab).  A
+   * sub-agent's tab and a file's are in no registry either, and are no
+   * placeholders.
+   *
+   * @param {object} tab A tab object.
+   * @returns {boolean} Whether it is the unregistered placeholder.
+   */
+  function isPlaceholderTab(tab) {
+    return !tab.inRegistry && !tab.isSubagentTab && !tab.isContentTab;
+  }
+
   // chatdefaults-coverage:start
   /**
    * The user picked a folder or a model (*kind*) for the chat of tab
@@ -8250,8 +9410,7 @@
    */
   function armPick(tabId, kind) {
     const tab = getTab(tabId);
-    if (tab && !tab.inRegistry && !tab.isSubagentTab && !tab.isContentTab)
-      registerTab(tab);
+    if (tab && isPlaceholderTab(tab)) registerTab(tab);
     const ack = newTabAck();
     pendingPicks.set(kind + ' ' + tabId, ack);
     return ack;
@@ -8471,13 +9630,14 @@
     // show the older persisted copy or nothing.  Only the unregistered
     // placeholder's draft moves: a registered chat closed elsewhere
     // takes its draft with it, as a local close does, and must not
-    // overwrite the draft the chat taking the screen owns.
+    // overwrite the draft the chat taking the screen owns.  Nor does a
+    // sub-agent's tab closed with its parent: the registry never lists
+    // it, but what is typed in it is its own.
     const dying = getTab(activeTabId);
+    const retiredPlaceholder =
+      !!dying && removedIds.has(dying.id) && isPlaceholderTab(dying);
     const liveDraft =
-      dying &&
-      !dying.inRegistry &&
-      removedIds.has(dying.id) &&
-      inp.value !== (dying.inputValue || '')
+      retiredPlaceholder && inp.value !== (dying.inputValue || '')
         ? inp.value
         : null;
     // A content tab on screen (stacked surface) keeps under it the run
@@ -8540,13 +9700,35 @@
         savedInputDrafts && savedActiveTabId
           ? savedInputDrafts[savedActiveTabId]
           : '';
-      if (activeDraft && !saved && !target.inputValue) {
+      // A tab that holds files of its own (read, being read or
+      // refused) keeps its draft whole: the text on screen, given to
+      // it, would be sent with files attached to another text.
+      const keepsOwnDraft =
+        target.attachments.length > 0 || target.attachErrors.length > 0;
+      // Whether the text on screen is the target's from here on (as
+      // decided below, read before that changes the target's text):
+      // the chat the placeholder stood for, a chat with no draft of its
+      // own, and any chat once the user edited the text.
+      const textFollows = target === saved || !target.inputValue || !!liveDraft;
+      if (activeDraft && !saved && !target.inputValue && !keepsOwnDraft) {
         target.inputValue = activeDraft;
       }
       // An edit of the draft on screen is newer than any persisted copy;
       // a deletion only clears the draft of the tab the boot tab showed.
-      if (liveDraft !== null && (liveDraft || target === saved)) {
+      if (
+        liveDraft !== null &&
+        (liveDraft || target === saved) &&
+        !keepsOwnDraft
+      ) {
         target.inputValue = liveDraft;
+      }
+      // The files attached to the placeholder's draft go where its text
+      // goes, as the lists they are in (a file still being read lands
+      // in the list it was given).  A chat that keeps a draft of its
+      // own takes neither: the files were attached to another text.
+      if (retiredPlaceholder && textFollows && !keepsOwnDraft) {
+        target.attachments = attachments;
+        target.attachErrors = attachErrors;
       }
       // A content tab taking the screen (stacked surface) restores no
       // chat: blank the chat surface, as a local close does (closeTab),
@@ -8557,14 +9739,15 @@
     }
     savedActiveTabId = '';
     savedInputDrafts = null;
-    // Nor does a saved machine pick outlive its tab: a tab that closed
-    // while this page was away never closes here (forgetClosedTabState).
-    tabMachinePicks.forEach((pick, id) => {
-      if (!getTab(id)) tabMachinePicks.delete(id);
-    });
-    tabProjectPicks.forEach((pick, id) => {
-      if (!getTab(id)) tabProjectPicks.delete(id);
-    });
+    // Nor does a saved machine or project pick outlive its tab: a tab
+    // that closed while this page was away never closes here
+    // (forgetClosedTabState).
+    const openIds = new Set(tabs.map(t => t.id));
+    for (const picks of [tabMachinePicks, tabProjectPicks]) {
+      for (const id of picks.keys()) {
+        if (!openIds.has(id)) picks.delete(id);
+      }
+    }
     // chatdefaults-coverage:start
     if (picksMoved) showChatDefaults();
     // chatdefaults-coverage:end
@@ -8608,9 +9791,12 @@
   if (isMobileRemote) document.body.classList.add('remote-mobile');
   // The composer stays reachable by default. On a phone the textbox folds
   // away while a task is running (see syncMobileInputDrawer) to give the
-  // transcript more room; the button bar below it stays visible either way.
-  // Only a click on #input-drawer-btn may fold it, so a folded composer is
-  // restored only when the persisted blob says a click put it there.
+  // transcript more room; the button bar below it stays visible then.
+  // A click on #input-drawer-btn folds the whole composer away, the
+  // button bar too, and leaves that button alone to bring it back (see
+  // applyDrawerState).  Only such a click may fold it across a reload, so
+  // a folded composer is restored only when the persisted blob says a
+  // click put it there.
   // `inputDrawerUserSet` records that click; without it the default wins,
   // which is what keeps a reload or a reconnect from re-folding a composer
   // the user never folded.
@@ -8680,18 +9866,7 @@
   // closes.  The ids are looked up as a refusal names them: the store
   // has no inherited name for one to match.
   const sentAnswers = Object.create(null);
-  // The questions that are not the user's to answer because the
-  // daemon refused an answer to one from this page for another reason
-  // than `closed` (restoreRefusedAnswer): so they are in every tab,
-  // whatever a machine said of its user, until the machine names the
-  // asked user after another one (refusalStands).  Each id is kept
-  // with the number of changes of user (userChanges) the page had
-  // seen when the refusal came.
-  const refusedAsks = new Map();
-  // The times a machine named another user of the page than it had
-  // named before (showHeldQuestions), oldest first: the machine, and
-  // what it said of the user before and then (as in machineUsers).
-  const userChanges = [];
+  // @@singularity:question-refused-asks@@
   // sharing-coverage:end
   (function () {
     const saved = bootState;
@@ -8756,8 +9931,7 @@
   const sendBtn = document.getElementById('send-btn');
   const stopBtn = document.getElementById('stop-btn');
   const uploadBtn = document.getElementById('upload-btn');
-  const dictateBtn = document.getElementById('dictate-btn');
-  const shareNotice = document.getElementById('share-notice');
+  // @@singularity:composer-share-els@@
 
   const modelBtn = document.getElementById('model-btn');
   const modelDropdown = document.getElementById('model-dropdown');
@@ -8780,10 +9954,8 @@
   const autocomplete = document.getElementById('autocomplete');
 
   const settingsPanel = document.getElementById('settings-panel');
-  const settingsOverlay = document.getElementById('settings-overlay');
   const settingsPanelClose = document.getElementById('settings-panel-close');
   const tricksPanel = document.getElementById('tricks-panel');
-  const tricksOverlay = document.getElementById('tricks-overlay');
   const tricksPanelClose = document.getElementById('tricks-panel-close');
   const tricksBtn = document.getElementById('tricks-btn');
   const tricksList = document.getElementById('tricks-list');
@@ -8940,18 +10112,43 @@
   // (stackedMetaSections).  Adding a
   // panel is one more <section> plus its resizer in chat.html: nothing
   // else here names a particular section.
+  //
+  // A TABBED section (Explorer · Source Control, Skills · Extensions ·
+  // Plugins, Connectors · Schedule · Spend) has a tab strip
+  // (.meta-tabs, role tablist) under its header.  A tab (.meta-tab)
+  // names its pane with aria-controls, and the pane of the picked tab
+  // is the one on show (selectMetaTab); the pick persists in
+  // localStorage like the collapse state.  The panes either share the
+  // section's one body (Skills · Extensions · Plugins) or are
+  // .meta-pane elements with a body each, and then the body of the
+  // pane on show is the section's (metaSectionBody).  What else in
+  // the section is of one pane only (a header button, a search row)
+  // names that pane with data-pane and shows with it.
   const META_SECTION_COLLAPSED_KEY = 'kiss-meta-section-collapsed:';
   const META_SECTION_HEIGHT_KEY = 'kiss-meta-section-h:';
+  const META_SECTION_TAB_KEY = 'kiss-meta-section-tab:';
   const META_SECTION_KEY_STEP = 16;
   /** Dragged body heights (px) by section id; absent = an equal share. */
   const metaSectionHeights = {};
+  /**
+   * How far the section's body was scrolled when a tab's pane was
+   * last on show (px), by tab id; absent = at its top.
+   */
+  const metaTabScrollTops = {};
 
   function metaSections() {
     return Array.from(document.querySelectorAll('#meta-panel > .meta-section'));
   }
 
+  /**
+   * A section's scrolling body: its own, or for a tabbed section whose
+   * panes have a body each (.meta-pane) the one of the pane on show.
+   */
   function metaSectionBody(section) {
-    return section.querySelector('.meta-section-body');
+    return section.querySelector(
+      '.meta-section > .meta-section-body, ' +
+        '.meta-pane:not([hidden]) > .meta-section-body',
+    );
   }
 
   /** The separator right after a section (null when the markup has none). */
@@ -9049,6 +10246,30 @@
   }
 
   /**
+   * How much of its column #meta-panel, which does not scroll, cuts
+   * off at the bottom, in fractions of a pixel: 0 while the column
+   * fits.  Measured at the bottom strip (#meta-footer), the column's
+   * last item, whose bottom margin takes the panel's bottom padding
+   * back (main.css): the strip ends at the panel's edge unless the
+   * column is too tall, and then that much under it (a panel that
+   * the keyboard focus scrolled shows it that much higher up).  The
+   * panel's scrollHeight does not tell: it counts whole pixels, to
+   * the nearest, so half a pixel of the strip under the edge is
+   * nothing to it, and where the rows are not whole pixels tall (the
+   * fonts of Windows) a size worked out from it left that much cut
+   * off.  0 without layout (jsdom, a display:none panel).
+   */
+  function metaPanelCut() {
+    const strip = document.getElementById('meta-footer');
+    return Math.max(
+      0,
+      strip.getBoundingClientRect().bottom +
+        metaPanel.scrollTop -
+        metaPanel.getBoundingClientRect().bottom,
+    );
+  }
+
+  /**
    * Set --meta-body-share on #meta-panel to the height one expanded
    * body gets when all of them share the panel equally (a pinned body
    * counts as one of them, though it may take less); main.css derives
@@ -9057,14 +10278,16 @@
    * margins and padding leave, whatever the surface's CSS, so their
    * heights add up to that free space.  The exceptions: minimums
    * left over from a taller panel, which overflow it (that excess is
-   * the panel's overflow and comes off again), and a panel none of
-   * whose bodies takes a share (only a pinned one is open), where the
-   * auto margin over the bottom group (the strip's, or the pinned
-   * section's: pinMetaSectionsToBottom) holds the rest of the free
-   * space and is counted in.  So the share never depends on how tall
-   * a pinned body is, which main.css caps at it.  Nothing is touched
-   * to measure, so scroll positions stay.  0px without layout (jsdom,
-   * a display:none panel).
+   * what the panel cuts off, metaPanelCut, and comes off again), and
+   * a panel none of whose bodies takes a share (only a pinned one is
+   * open), where the auto margin over the bottom group (the strip's,
+   * or the pinned section's: pinMetaSectionsToBottom) holds the rest
+   * of the free space and is counted in.  So the share never depends
+   * on how tall a pinned body is, which main.css caps at it.  Nor on
+   * the folder dialog open at the top of the Explorer, which has room
+   * the bodies gave it (main.css) and get back: it counts as theirs.
+   * Nothing is touched to measure, so scroll positions stay.  0px
+   * without layout (jsdom, a display:none panel).
    */
   function publishMetaSectionShare(expanded) {
     if (!metaPanel) return;
@@ -9073,15 +10296,13 @@
       const body = metaSectionBody(section);
       if (body) bodies += body.getBoundingClientRect().height;
     }
+    const picker = metaPanel.querySelector('#folder-picker');
+    if (picker) bodies += picker.getBoundingClientRect().height;
     const holder =
       metaPanel.querySelector('.meta-pin-start') ||
       document.getElementById('meta-footer');
     const slack = parseFloat(window.getComputedStyle(holder).marginTop) || 0;
-    const overflow = Math.max(
-      0,
-      metaPanel.scrollHeight - metaPanel.clientHeight,
-    );
-    const free = Math.max(0, bodies + slack - overflow);
+    const free = Math.max(0, bodies + slack - metaPanelCut());
     const share = expanded.length ? free / expanded.length : 0;
     metaPanel.style.setProperty('--meta-body-share', share.toFixed(2) + 'px');
   }
@@ -9210,8 +10431,7 @@
   function setupMetaSectionResizer(resizer) {
     const section = resizer.previousElementSibling;
     if (!section || !section.classList.contains('meta-section')) return;
-    const body = metaSectionBody(section);
-    if (!body) return;
+    if (!metaSectionBody(section)) return;
     let startY = 0;
     let startH = 0;
     let maxH = 0;
@@ -9240,7 +10460,7 @@
           );
       }
       applyMetaSectionLayout();
-      startH = body.getBoundingClientRect().height;
+      startH = metaSectionBody(section).getBoundingClientRect().height;
       maxH = startH;
       for (const other of sections.slice(index + 1)) {
         const otherBody = metaSectionBody(other);
@@ -9258,7 +10478,9 @@
       // minimum.  Either way keep the height that actually shows, so
       // the stored value, aria-valuenow, aria-valuemax and the next
       // move all agree.
-      const h = Math.round(body.getBoundingClientRect().height);
+      const h = Math.round(
+        metaSectionBody(section).getBoundingClientRect().height,
+      );
       if (h < requested) maxH = h;
       if (h !== requested) setMetaSectionHeight(section, h);
       resizer.setAttribute('aria-valuenow', String(h));
@@ -9323,6 +10545,103 @@
     applyMetaSectionLayout();
   }
 
+  /** The tabs of a tab strip, in order. */
+  function metaTabs(strip) {
+    return Array.from(strip.querySelectorAll('.meta-tab'));
+  }
+
+  /**
+   * Show the pane of a tab of a tabbed section instead of the one on
+   * show, scrolled as it was left, and with it what else in the
+   * section is that pane's alone ([data-pane]: a header button, a
+   * search row).  The other panes keep what they hold for when their
+   * tab is picked again.  The pick persists.
+   *
+   * @param {Element} tab The .meta-tab to pick.
+   */
+  function selectMetaTab(tab) {
+    const section = tab.closest('.meta-section');
+    const tabs = metaTabs(tab.parentElement);
+    const shown = tabs.find(
+      other => other.getAttribute('aria-selected') === 'true',
+    );
+    // Read before any pane is shown or hidden: a body the panes share
+    // is scrolled elsewhere once its layout has two panes, or none,
+    // and a hidden pane's own body has no scroll offset to read.
+    metaTabScrollTops[shown.id] = metaSectionBody(section).scrollTop;
+    const paneId = tab.getAttribute('aria-controls');
+    for (const other of tabs) {
+      const picked = other === tab;
+      other.setAttribute('aria-selected', String(picked));
+      other.tabIndex = picked ? 0 : -1;
+      document.getElementById(other.getAttribute('aria-controls')).hidden =
+        !picked;
+    }
+    for (const el of section.querySelectorAll('[data-pane]'))
+      el.hidden = el.dataset.pane !== paneId;
+    // The body of the pane now on show takes the section's share.
+    applyMetaSectionLayout();
+    metaSectionBody(section).scrollTop = metaTabScrollTops[tab.id] || 0;
+    try {
+      localStorage.setItem(META_SECTION_TAB_KEY + section.id, tab.id);
+    } catch (_e) {
+      /* storage unavailable: the pick lasts for this page only */
+    }
+  }
+
+  /** A click on a tab picks it. */
+  function onMetaTabClick(e) {
+    selectMetaTab(e.currentTarget);
+  }
+
+  /**
+   * The keyboard in a tab strip (the WAI-ARIA tabs pattern, a tab
+   * picked as it is reached): ArrowLeft and ArrowRight go to the tab
+   * before and after, around the ends, Home and End to the first and
+   * the last.  The picked tab is the strip's one Tab stop.  The tab
+   * reached is clicked, so whatever else listens for a pick of it (a
+   * view that loads when it shows) hears this one too.
+   *
+   * @param {KeyboardEvent} e The keydown, on a tab.
+   */
+  function onMetaTabKey(e) {
+    const tabs = metaTabs(e.currentTarget);
+    const count = tabs.length;
+    const at = tabs.indexOf(e.target);
+    let to = -1;
+    if (e.key === 'ArrowLeft') to = (at + count - 1) % count;
+    else if (e.key === 'ArrowRight') to = (at + 1) % count;
+    else if (e.key === 'Home') to = 0;
+    else if (e.key === 'End') to = count - 1;
+    if (to < 0 || e.altKey || e.ctrlKey || e.metaKey) return;
+    e.preventDefault();
+    tabs[to].click();
+    tabs[to].focus();
+  }
+
+  /**
+   * Wire the tab strips of the tabbed sections, and pick in each the
+   * tab that was picked when the page was last open (the first one,
+   * as chat.html has it, when none is stored).
+   */
+  function setupMetaTabs() {
+    for (const strip of document.querySelectorAll('#meta-panel .meta-tabs')) {
+      const tabs = metaTabs(strip);
+      strip.addEventListener('keydown', onMetaTabKey);
+      for (const tab of tabs) tab.addEventListener('click', onMetaTabClick);
+      let stored = null;
+      try {
+        stored = localStorage.getItem(
+          META_SECTION_TAB_KEY + strip.closest('.meta-section').id,
+        );
+      } catch (_e) {
+        /* storage unavailable: every strip starts on its first tab */
+      }
+      const picked = tabs.find(tab => tab.id === stored);
+      if (picked) selectMetaTab(picked);
+    }
+  }
+
   function setupMetaSections() {
     for (const section of metaSections()) {
       const toggle = section.querySelector('.meta-section-toggle');
@@ -9347,10 +10666,14 @@
     )) {
       setupMetaSectionResizer(resizer);
     }
+    setupMetaTabs();
     applyMetaSectionLayout();
     // The page knows the running version at load.
     if (window.__TIPS__ && typeof window.__TIPS__.version === 'string')
       resetMetaSectionsForVersion(window.__TIPS__.version);
+    // A section that fills the window (media/panelExpand.js) is out of
+    // the stack, and back in it afterwards: the shares are measured anew.
+    document.addEventListener('kiss-panel-expand', applyMetaSectionLayout);
     // The equal share changes with the panel's height (a window resize,
     // the drawer opening): re-measure it then.
     if (metaPanel && typeof ResizeObserver === 'function')
@@ -9375,18 +10698,21 @@
 
   // The progress block of the Task Info section (#meta-info, the first
   // thing in the section's body, over the list of the task's
-  // properties) shows the TASK UPDATE: the /ask agent's
-  // (src/kiss/agents/seas/ask/ask_sea.py) short answer to "what has
+  // properties) shows the TASK UPDATE: the /eta agent's
+  // (src/kiss/agents/seas/eta/eta_sea.py) short answer to "what has
   // this task done so far, and what are its partial results?" for the
   // task running in the visible tab.  The daemon owns the update
-  // (kiss.server.task_update): it runs the agent once the tab's task
-  // is a minute old, again every 10 minutes while the panel keeps
-  // polling, and at once when the refresh button in the section's
-  // header is pressed.  So the client polls getTaskUpdate every
-  // META_INFO_POLL_MS while the task runs; the reply's sig makes an
-  // unchanged update cost one small message per poll, a task younger
-  // than a minute renders as the block's "first update due" state
-  // and a run in flight as its "updating" state.
+  // (kiss.server.task_update): it runs the agent with the first poll
+  // of the tab's task, so from the task's start, again every 5
+  // minutes while the panel keeps polling, and at once when the
+  // refresh button in the section's header is pressed.  So the client
+  // polls getTaskUpdate every META_INFO_POLL_MS while the task runs;
+  // the reply's sig makes an unchanged update cost one small message
+  // per poll, and a run in flight renders as the block's "updating"
+  // state: so does a task that starts, before the daemon has an id to
+  // run its first update under.  (A daemon of an earlier release ran
+  // the first update a minute into the task: its reply for a younger
+  // task renders as the block's "first update due" state.)
   const metaInfoEl = document.getElementById('meta-info');
   const metaInfoContent = document.getElementById('meta-info-content');
   const metaInfoStatus = document.getElementById('meta-info-status');
@@ -9405,6 +10731,11 @@
   // daemon: replies are matched against it, so a late reply for a
   // former target never paints over the current one.
   let metaInfoGen = 0;
+  // Whether no task has run in the polled tab since the generation
+  // began: the tab was idle then, and no `clear` has opened a
+  // transcript in it since.  The next `clear` is then that of a task
+  // that starts (taskUpdateOnClear).
+  let metaInfoFresh = true;
 
   /**
    * Paint *html* into the progress block's content div.  The `visible`
@@ -9577,6 +10908,8 @@
     clearInterval(metaEtaTimer);
     metaEtaTimer = eta ? setInterval(tickMetaEta, META_ETA_TICK_MS) : null;
     metaInfoEta.textContent = eta ? etaText(eta, Date.now()) : '';
+    // Compact mode's Live card counts down to the same estimate.
+    paintCompactCard();
   }
 
   /** The countdown's tick: the estimate line for the present moment. */
@@ -9599,9 +10932,14 @@
     if (!metaInfoContent) return;
     const content =
       state && typeof state.content === 'string' ? state.content : '';
+    // Compact mode's Live card shows the same report: setMetaEta, run
+    // on every path below, paints it.
+    compactReport = content.trim() ? taskUpdateBodyHTML(content) : '';
     const running = !!(state && state.running);
+    compactUpdating = running;
     const error = state && typeof state.error === 'string' ? state.error : '';
-    // The daemon dates the first run a minute after the task started;
+    // A daemon of an earlier release dates the first run a minute after
+    // the task started (this one runs it with the task's first poll);
     // until it has run the block says so instead of staying blank.
     const firstDueAt =
       state && !state.updatedAt && Number(state.dueAt) > 0
@@ -9635,7 +10973,7 @@
     }
     setMetaEta(state.eta);
     if (content.trim()) {
-      setMetaInfoHTML(taskUpdateBodyHTML(content));
+      setMetaInfoHTML(compactReport);
       // The update is the polled task's own report: its pictures are
       // files of that task's work dir.
       loadInlineImages(metaInfoContent, undefined, metaInfoTabId);
@@ -9643,9 +10981,7 @@
       let pending = 'No update yet.';
       if (running) pending = 'Preparing the first update\u2026';
       else if (firstDueAt) {
-        pending =
-          'The first update is asked a minute after the task starts; ' +
-          'press refresh to ask now.';
+        pending = 'Press refresh to ask for the first update now.';
       }
       setMetaInfoHTML('<p class="meta-info-pending">' + pending + '</p>');
     }
@@ -9659,7 +10995,7 @@
    * Ask the daemon for the visible tab's task update.
    *
    * @param {boolean} [refresh] Make the daemon run the agent now (the
-   *   refresh button) instead of waiting out its 10-minute interval.
+   *   refresh button) instead of waiting out its 5-minute interval.
    */
   function requestTaskUpdate(refresh) {
     if (!metaInfoContent || !daemonConnected) return;
@@ -9675,8 +11011,9 @@
     if (!pollTab || !pollTab.isRunning) return;
     // Each poll may run the daemon's paid update agent: only a panel on
     // screen polls (not the closed phone drawer, nor the desktop panel
-    // slid off behind a file).
-    if (!metaPanelIsOpen()) return;
+    // slid off behind a file), or compact mode's Live card, or a
+    // complex task that goes into compact mode with its first report.
+    if (!taskUpdateWanted()) return;
     if (document.visibilityState === 'hidden') return;
     // A tab switch that reached neither updateMetaTaskDetails nor a
     // running-state flip (two running tabs in one workdir) is caught
@@ -9719,6 +11056,8 @@
     metaInfoTabId = tabId;
     metaInfoSig = '';
     metaInfoGen++;
+    const tab = getTab(tabId);
+    metaInfoFresh = !(tab && tab.isRunning);
     renderTaskUpdate(null);
     requestTaskUpdate(refresh);
   }
@@ -9748,8 +11087,59 @@
     } else {
       metaInfoSig = '';
       metaInfoGen++;
+      metaInfoFresh = true;
       renderTaskUpdate(null);
     }
+  }
+
+  // The start taskUpdateOnRunStart was last called with.
+  let metaInfoRunStart = 0;
+
+  /**
+   * The run on screen is announced with its start, by its worker on
+   * the daemon that runs it: that daemon answers for the run from
+   * here on.  A submit is announced earlier, before the run is
+   * registered, and the poll that announcement fired can get there
+   * first (from another page of the tab, or on its way to another
+   * machine) and be told of no task: ask again instead of waiting
+   * out the interval, so the block shows from the task's start.  A
+   * tab not seen running yet is polled by the flip that follows
+   * (syncMetaInfoRunning), and a status that repeats the start asks
+   * nothing more.
+   *
+   * @param {number} start The run's start (the status's startTs).
+   */
+  function taskUpdateOnRunStart(start) {
+    if (start === metaInfoRunStart) return;
+    metaInfoRunStart = start;
+    if (metaInfoSawRunning && metaInfoTimer !== null && !metaInfoSig) {
+      requestTaskUpdate();
+    }
+  }
+
+  /**
+   * A `clear` opens a task's transcript in the polled tab.  A task
+   * update on screen is of the task that transcript replaces: it
+   * goes.  In a tab that ran no task since the generation began
+   * (metaInfoFresh) the task is one that starts, and the poll its
+   * start fires is its own.  In any other the task replaces one that
+   * was running, with no end of a run in between: the generation
+   * moves on, so that a reply still on its way for the replaced task
+   * no longer matches it, and the poll starts anew with a request
+   * for the new task, at once where the update is on screen
+   * (syncMetaInfoPolling).
+   */
+  function taskUpdateOnClear() {
+    renderTaskUpdate(null);
+    metaInfoSig = '';
+    if (metaInfoFresh) {
+      metaInfoFresh = false;
+      return;
+    }
+    metaInfoGen++;
+    clearInterval(metaInfoTimer);
+    metaInfoTimer = null;
+    syncMetaInfoPolling();
   }
 
   /** Paint one taskUpdate reply into the progress block. */
@@ -9765,8 +11155,9 @@
       renderTaskUpdate(null);
       return;
     }
+    const content = typeof ev.content === 'string' ? ev.content : '';
     renderTaskUpdate({
-      content: typeof ev.content === 'string' ? ev.content : '',
+      content: content,
       running: !!ev.running,
       updatedAt: Number(ev.updatedAt) || 0,
       dueAt: Number(ev.dueAt) || 0,
@@ -9774,19 +11165,22 @@
       error: typeof ev.error === 'string' ? ev.error : '',
       eta: taskUpdateEta(ev),
     });
+    // A complex task goes into compact mode with its first report.
+    compactOnReport();
   }
 
   if (metaInfoRefreshBtn) {
     // The refresh button runs the agent now.
-    metaInfoRefreshBtn.addEventListener('click', () => requestTaskUpdate(true));
+    metaInfoRefreshBtn.addEventListener('click', refreshTaskUpdate);
   }
 
   let metaInfoTimer = null;
 
   /**
-   * Start or stop the task-update poll to match metaPanelIsOpen: the
-   * docked desktop panel while not slid off, or an open mobile
-   * task-info drawer.  Called by applyRemoteDesktop, the drawer toggle,
+   * Start or stop the task-update poll to match taskUpdateWanted: the
+   * docked desktop panel while not slid off, an open mobile
+   * task-info drawer, compact mode's Live card, or a complex task
+   * waiting for its first report.  Called by applyRemoteDesktop, the drawer toggle,
    * the desktop panel's slide (setMetaPanelHidden) and
    * syncMetaInfoRunning whenever the answer may have changed.  A timer
    * that ran unconditionally would tick forever in a page that never
@@ -9794,7 +11188,7 @@
    * process alive after its tests finish.
    */
   function syncMetaInfoPolling() {
-    const want = metaPanelIsOpen();
+    const want = taskUpdateWanted();
     if (want && metaInfoTimer === null) {
       metaInfoTimer = setInterval(requestTaskUpdate, META_INFO_POLL_MS);
       requestTaskUpdate();
@@ -9815,6 +11209,10 @@
   function setMetaDrawerOpen(open) {
     open = !!open;
     if (!metaPanel) return;
+    // A sub panel that fills the window (media/panelExpand.js) keeps
+    // the panel in reach meanwhile, whatever the drawer is: it gives
+    // the window back before the drawer says what the panel is now.
+    if (window.PanelExpand) window.PanelExpand.close(metaPanel);
     const wasOpen = metaPanel.classList.contains('open');
     metaPanel.classList.toggle('open', open);
     if (metaOverlay) metaOverlay.classList.toggle('open', open);
@@ -9874,6 +11272,8 @@
     hidden = !!hidden && document.body.classList.contains('content-pane-open');
     // Unchanged: leave `inert` alone (the phone drawer sets its own).
     if (document.body.classList.contains('meta-hidden') === hidden) return;
+    // (A sub panel that fills the window: as in setMetaDrawerOpen.)
+    if (window.PanelExpand) window.PanelExpand.close(metaPanel);
     document.body.classList.toggle('meta-hidden', hidden);
     // Off screen, the panel's controls leave the keyboard tab order.
     if (typeof metaPanel.toggleAttribute === 'function') {
@@ -9912,8 +11312,10 @@
   // and re-targeted with them (requestSidebarPanels, holdSidebarPanels).
   // It has three tabs, each with a pane of its own (makeSkillsPane):
   // Skills, Extensions (Gemini CLI extensions) and Plugins (Claude
-  // Code plugins).  An extension or a plugin is a `package` to the
-  // daemon, of the `kind` its commands and replies name.  A pane has:
+  // Code plugins).  The metasections block shows the pane and the
+  // search row of the picked tab (selectMetaTab).  An extension or a
+  // plugin is a `package` to the daemon, of the `kind` its commands
+  // and replies name.  A pane has:
   //
   // * the list of what the agent can use on the machine the subpanels
   //   show (reply `skills` to getSkills, `packages` to getPackages):
@@ -9973,8 +11375,6 @@
   // The tab strip and the search row are fixed and everything else is
   // inside the section's scrolling body, so no reply changes the
   // heights the sections share: nothing here lays them out.
-  const skillsTabs = document.getElementById('meta-skills-tabs');
-  const skillsBody = document.getElementById('meta-skills-body');
   const skillsRefreshBtn = document.getElementById('meta-skills-refresh');
   const SKILL_ADD_SVG =
     '<svg width="11" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg>';
@@ -10034,8 +11434,9 @@
   }
 
   /**
-   * One tab of the subpanel with its search row and its pane: their
-   * elements, the commands the pane sends and what it awaits.
+   * One tab of the subpanel with its search row and its pane: the
+   * elements it fills and listens to, the commands the pane sends and
+   * what it awaits.
    *
    * @param {string} kind What the pane lists: 'skill', 'extension' or
    *     'plugin' (the last two are the `kind` of a package's commands
@@ -10054,10 +11455,8 @@
       commands: commands,
       texts: texts,
       tab: paneElement(kind, 'tab'),
-      searchRow: paneElement(kind, 'search'),
       query: paneElement(kind, 'query'),
       searchBtn: paneElement(kind, 'search-btn'),
-      panel: paneElement(kind, 'pane'),
       found: paneElement(kind, 'found'),
       foundTitle: paneElement(kind, 'found-title'),
       clearBtn: paneElement(kind, 'clear'),
@@ -10075,15 +11474,13 @@
       foundReply: null,
       // What the + of a found row has come to, by machine and row id
       // (paneInstallKey): the {status, message, findings} of its
-      // install reply, or {status: 'checking'} while that reply is
+      // install reply with the `generation` of the search that reply
+      // followed, or {status: 'checking'} while that reply is
       // awaited.  Kept while the subpanel shows another machine: the
       // check goes on there, and its row must not offer a second one.
       installs: new Map(),
       // Whether the refresh button awaits the pane's list.
       refreshing: false,
-      // How far the section's body was scrolled when the pane was
-      // last on show.
-      scrollTop: 0,
     };
   }
 
@@ -10198,51 +11595,6 @@
   }
 
   /**
-   * Show the pane of a tab instead of the one on show: its search row
-   * and its rows, scrolled as they were left.  The other two keep
-   * what they hold (the text typed, the search, the checks under way)
-   * for when their tab is picked again.
-   *
-   * @param {Object} pane The pane to show.
-   */
-  function selectSkillsTab(pane) {
-    // Read before any pane is shown or hidden: the body is scrolled
-    // elsewhere once its layout has two panes, or none.
-    for (const other of SKILLS_PANES)
-      if (!other.panel.hidden) other.scrollTop = skillsBody.scrollTop;
-    for (const other of SKILLS_PANES) {
-      const picked = other === pane;
-      other.tab.setAttribute('aria-selected', String(picked));
-      other.tab.tabIndex = picked ? 0 : -1;
-      other.searchRow.hidden = !picked;
-      other.panel.hidden = !picked;
-    }
-    skillsBody.scrollTop = pane.scrollTop;
-  }
-
-  /**
-   * The keyboard in the tab strip (the WAI-ARIA tabs pattern, a tab
-   * picked as it is reached): ArrowLeft and ArrowRight go to the tab
-   * before and after, around the ends, Home and End to the first and
-   * the last.  The picked tab is the strip's one Tab stop.
-   *
-   * @param {KeyboardEvent} e The keydown, on a tab.
-   */
-  function onSkillsTabKey(e) {
-    const count = SKILLS_PANES.length;
-    const at = SKILLS_PANES.findIndex(pane => pane.tab === e.target);
-    let to = -1;
-    if (e.key === 'ArrowLeft') to = (at + count - 1) % count;
-    else if (e.key === 'ArrowRight') to = (at + 1) % count;
-    else if (e.key === 'Home') to = 0;
-    else if (e.key === 'End') to = count - 1;
-    if (to < 0 || e.altKey || e.ctrlKey || e.metaKey) return;
-    e.preventDefault();
-    selectSkillsTab(SKILLS_PANES[to]);
-    SKILLS_PANES[to].tab.focus();
-  }
-
-  /**
    * Render the daemon's list of a pane (`skills`, or the `packages`
    * of a kind): what the agent can use, one row each (paneListRow).
    *
@@ -10293,7 +11645,7 @@
   /**
    * Paint the list of *pane*: the line that counts its rows, or says
    * what went wrong, over the rows.  The Delete confirmations that
-   * openPaneConfirms names stay as they are (restoreDeleteConfirm),
+   * openDeleteConfirms names stay as they are (restoreDeleteConfirm),
    * unless the rows were held: those were another machine's or
    * another folder's, and a question about one of them is not one
    * about a row of the same name here.
@@ -10303,46 +11655,14 @@
    * @param {string} error What went wrong, '' for nothing.
    */
   function paintPaneList(pane, items, error) {
-    const confirms = releaseView(pane.list) ? [] : openPaneConfirms(pane);
+    const confirms = releaseView(pane.list)
+      ? []
+      : openDeleteConfirms(pane.list);
     pane.statusLine.textContent = error || paneListText(pane, items.length);
     pane.statusLine.classList.toggle('is-error', Boolean(error));
     pane.list.textContent = '';
     for (const item of items) pane.list.appendChild(paneListRow(pane, item));
     for (const confirm of confirms) restoreDeleteConfirm(pane.list, confirm);
-  }
-
-  /**
-   * The open Delete confirmations of the list of *pane* that a
-   * repaint keeps, each as restoreDeleteConfirm takes one: the first,
-   * as openDeleteConfirm keeps it for the other subpanels, and every
-   * other one whose Delete was pressed.  Several rows can await their
-   * delete at once, and each must find its Delete spent after the
-   * repaint: one that worked again would send the delete a second
-   * time.  A question under another one is not kept while it is not
-   * answered: the list that follows the delete of the row above
-   * brings it to where that row's Delete was pressed, and the second
-   * click of a double click there would delete its row too.
-   *
-   * @param {Object} pane The pane.
-   * @returns {Array<{key: string, focused: string, spent: boolean}>}
-   *     Per confirmation: its row's data-row-key, the class of its
-   *     button that has the keyboard ('' for neither) and whether its
-   *     Delete was pressed.
-   */
-  function openPaneConfirms(pane) {
-    const active = document.activeElement;
-    const kept = [];
-    for (const wrap of pane.list.querySelectorAll('.sidebar-item-confirm')) {
-      if (wrap.style.display === 'none') continue;
-      const spent = wrap.querySelector('.sidebar-confirm-yes').disabled;
-      if (kept.length && !spent) continue;
-      kept.push({
-        key: wrap.closest('.sidebar-panel-row').dataset.rowKey,
-        focused: wrap.contains(active) ? active.className : '',
-        spent: spent,
-      });
-    }
-    return kept;
   }
 
   /**
@@ -10466,6 +11786,10 @@
    * of folder, a lost connection), which may have asked for the same
    * text.
    *
+   * A row the search found not to be there is no longer "Added" on
+   * the word of a check that answered before the search was made
+   * (renderPaneInstall): it was deleted since, on another surface.
+   *
    * @param {{type: string, kind?: string, query: string,
    *     results: Array<Object>, error: string, generation: number}} ev
    *     The reply.
@@ -10479,6 +11803,17 @@
       rows: Array.isArray(ev.results) ? ev.results : [],
       error: String(ev.error || ''),
     };
+    for (const row of pane.foundReply.rows) {
+      const key = paneInstallKey(panelsMachine, String(row.id));
+      const install = pane.installs.get(key);
+      if (
+        row.installed === false &&
+        install &&
+        install.status === 'installed' &&
+        install.generation < ev.generation
+      )
+        pane.installs.delete(key);
+    }
     paintPaneFound(pane);
   }
 
@@ -10611,8 +11946,8 @@
    *
    * @param {Object} pane The pane.
    * @param {Object} row The found row.
-   * @param {{status: string, message: string, findings: Array<Object>}}
-   *     install The install reply's verdict.
+   * @param {{status: string, message: string, findings: Array<Object>,
+   *     review: string}} install The install reply's verdict.
    * @returns {HTMLDivElement} The block.
    */
   function paneVerdictNode(pane, row, install) {
@@ -10649,7 +11984,7 @@
       buttons.className = 'sidebar-inline-form-buttons';
       buttons.append(
         skillVerdictButton('skill-add-anyway', 'Add anyway', () =>
-          requestPaneInstall(pane, row, true),
+          requestPaneInstall(pane, row, true, install.review),
         ),
         skillVerdictButton('skill-cancel', 'Cancel', () =>
           cancelPaneReview(pane, String(row.id)),
@@ -10720,7 +12055,7 @@
         'sidebar-item-edit skill-add',
         SKILL_ADD_SVG,
         'Add ' + name,
-        () => requestPaneInstall(pane, row, false),
+        () => requestPaneInstall(pane, row, false, ''),
       );
       add.disabled = status === 'checking';
       top.appendChild(add);
@@ -10766,24 +12101,33 @@
    * a skill's id, or a package's id with what the search said of it
    * (the repository its files are in, the commit, tag or branch, the
    * folder in it, its name), handed back as received.  *force* adds
-   * one whose check asked for a person's review.
+   * one whose check asked for a person's review, and names that
+   * review (*review*) when its reply did: the daemon then adds what
+   * this person was shown, not what a later check of the row found.
    *
    * @param {Object} pane The pane.
    * @param {Object} row The found row.
    * @param {boolean} force Whether this is the row's "Add anyway".
+   * @param {string} review The `review` of the verdict that is
+   *     answered ('' when it has none, or for the row's +).
    * @returns {Object} The fields of the pane's install command.
    */
-  function paneInstallFields(pane, row, force) {
+  function paneInstallFields(pane, row, force, review) {
     const id = String(row.id);
-    if (pane.kind === 'skill') return force ? {id: id, force: true} : {id: id};
-    return {
-      id: id,
-      repo: row.repo,
-      ref: row.ref,
-      path: row.path,
-      name: row.name,
-      force: force,
-    };
+    const answered = review ? {review: review} : {};
+    if (pane.kind === 'skill')
+      return force ? Object.assign({id: id, force: true}, answered) : {id: id};
+    return Object.assign(
+      {
+        id: id,
+        repo: row.repo,
+        ref: row.ref,
+        path: row.path,
+        name: row.name,
+        force: force,
+      },
+      answered,
+    );
   }
 
   /**
@@ -10795,14 +12139,16 @@
    * @param {Object} pane The pane.
    * @param {Object} row The found row.
    * @param {boolean} force Add it although the check asked for a review.
+   * @param {string} review The `review` of the verdict "Add anyway"
+   *     answers ('' when it has none, or for the row's +).
    */
-  function requestPaneInstall(pane, row, force) {
+  function requestPaneInstall(pane, row, force, review) {
     if (!daemonConnected) return;
     pane.installs.set(paneInstallKey(panelsMachine, String(row.id)), {
       status: 'checking',
     });
     api[pane.commands.install](
-      paneCommand(pane, paneInstallFields(pane, row, force)),
+      paneCommand(pane, paneInstallFields(pane, row, force, review)),
     );
     paintPaneFound(pane);
   }
@@ -10836,8 +12182,8 @@
    * when it shows the machine.
    *
    * @param {{type: string, kind?: string, id: string, status: string,
-   *     message: string, findings: Array<Object>, forwarded?: boolean,
-   *     machine?: string}} ev The reply.
+   *     message: string, findings: Array<Object>, review?: string,
+   *     forwarded?: boolean, machine?: string}} ev The reply.
    */
   function renderPaneInstall(ev) {
     const pane = messagePane(ev);
@@ -10849,6 +12195,11 @@
       status: status,
       message: String(ev.message || ''),
       findings: Array.isArray(ev.findings) ? ev.findings : [],
+      // What names this verdict to the daemon when "Add anyway" answers it.
+      review: String(ev.review || ''),
+      // The pane's newest search so far: a later one says for itself
+      // whether the row is there (renderPaneSearch).
+      generation: pane.generation,
     });
     paintPaneFound(pane);
     if (pane === SKILLS_PANE || status !== 'installed' || !panelReplyShown(ev))
@@ -11091,12 +12442,11 @@
   }
 
   /**
-   * Boot one pane: its tab, and its search and Clear controls.
+   * Boot one pane: its search and Clear controls.
    *
    * @param {Object} pane The pane.
    */
   function startSkillsPane(pane) {
-    pane.tab.addEventListener('click', () => selectSkillsTab(pane));
     pane.searchBtn.addEventListener('click', () =>
       requestPaneSearch(pane, pane.query.value.trim()),
     );
@@ -11109,10 +12459,9 @@
     });
   }
 
-  /** Boot the subpanel: its refresh button, its tab strip and its three panes. */
+  /** Boot the subpanel: its refresh button and its three panes. */
   function startSkillsPanel() {
     skillsRefreshBtn.addEventListener('click', requestSkillsRefresh);
-    skillsTabs.addEventListener('keydown', onSkillsTabKey);
     for (const pane of SKILLS_PANES) startSkillsPane(pane);
   }
   // skillspanel-coverage:end
@@ -11120,7 +12469,10 @@
   // sidebarpanels-coverage:start
   // ---- Right sidebar: Schedule, Apps and Spend subpanels ----
   //
-  // Three GLOBAL subpanels under the per-task ones in #meta-panel:
+  // Three GLOBAL subpanels under the per-task ones in #meta-panel,
+  // the tabs of its Connectors · Schedule · Spend section (the
+  // metasections block shows the pane of the picked tab,
+  // selectMetaTab):
   //
   // * Schedule lists the scheduled cron jobs (daemon reply `cronJobs`
   //   to getCronJobs, kiss/server/sidebar_panels.py cron_jobs_report);
@@ -11128,8 +12480,9 @@
   //   commands keep the name it had), is a grid of the third-party
   //   agents' logos (media/connectorLogos.js), coloured or greyed out
   //   by their authentication state (reply `appsStatus` to
-  //   getAppsStatus).  Clicking an app that is not connected launches
-  //   a new task that connects it;
+  //   getAppsStatus).  Clicking an app opens the window of its
+  //   accounts in the grid, which lists, adds and deletes them (a
+  //   new task connects an account);
   // * Spend shows the task history's all-time cost, a daily cost
   //   heatmap and cost-by-model bars (reply `spendReport` to
   //   getSpendReport, sidebar_panels.py spend_report).
@@ -11159,28 +12512,39 @@
     '.recommendation-step',
   );
   const SIDEBAR_PANELS_POLL_MS = 30000;
-  // Apps with a connect task launched from this page, on the machine
-  // whose Connectors subpanel launched it (appAuthKey -> the launch
-  // time `at` and the chat `tab` of the task): while
+  // The accounts of apps with a connect task launched from this page,
+  // on the machine whose Connectors subpanel launched it (appAuthKey
+  // -> the launch time `at` and the chat `tab` of the task): while
   // any of the shown machine's is waiting, the poll re-probes
   // (refresh) so the new state shows without waiting for that daemon's
-  // cache to expire.  An app leaves the set once its machine reports
-  // it connected, when its task ends (endAppTaskWait), or after
-  // APP_AUTH_WAIT_MS.
+  // cache to expire.  An account leaves the set once its machine
+  // reports it connected, when its task ends (endAppTaskWait), or
+  // after APP_AUTH_WAIT_MS.
   const appsAwaitingAuth = new Map();
   const APP_AUTH_WAIT_MS = 30 * 60000;
-  // Connected apps with a task launched from this page that sets them
-  // up as a task channel (the same keys and values): an app leaves the
-  // set once its machine reports the channel, when its task ends, or
-  // after APP_AUTH_WAIT_MS.  The channel is read from the machine's
-  // schedule on every reply, so the poll needs no re-probe for it.
+  // Connected accounts with a task launched from this page that sets
+  // them up as a task channel (the same keys and values): an account
+  // leaves the set once its machine reports its channel, when its
+  // task ends, or after APP_AUTH_WAIT_MS.  The channel is read from
+  // the machine's schedule on every reply, so the poll needs no
+  // re-probe for it.
   const appsAwaitingChannel = new Map();
-  // The question the Connectors grid asks about a connected app
-  // (askAboutApp): its box, an item of the grid right after the app's
-  // tile, or null while nothing is asked.  The box notes the app as
-  // it was asked about (`kissApp`); asking about another app moves
-  // the question there.
-  let appQuestion = null;
+  // The window of an app's accounts (openAppWindow): its box, an item
+  // of the Connectors grid right after the app's tile, or null while
+  // none is open.  The box notes the app whose accounts it lists
+  // (`kissApp`, the name), and each of its rows what it was painted
+  // from (`kissPainted`: paintedAccountRow); opening another app's
+  // moves the window there.
+  let appWindow = null;
+  // What the window says of a machine whose daemon is older than
+  // accounts (its `appsStatus` names none): why its apps have one.
+  const APP_ONE_ACCOUNT_OLD =
+    'This machine runs an older version of ' +
+    PRODUCT_NAME +
+    ', which keeps one account per connector.';
+  // The close button of the window: a cross.
+  const APP_WINDOW_CLOSE_SVG =
+    '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7"/></svg>';
   // The badge on the logo of an app that takes tasks: a speech bubble.
   const APP_CHANNEL_SVG =
     '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 2h7A1.5 1.5 0 0 1 11 3.5v4A1.5 1.5 0 0 1 9.5 9H6.2L3.5 11.2V9h-1A1.5 1.5 0 0 1 1 7.5v-4A1.5 1.5 0 0 1 2.5 2z"/></svg>';
@@ -11190,38 +12554,42 @@
   const appsShown = new Map();
   let appsPainted = '';
   // What the Connectors status line says at rest, while it names no
-  // tile and no app action is under way: the count of the
-  // connected apps shown, or what went wrong, with the reply painted
-  // last or with an app action since (or what that action was
+  // tile and has no app action to tell of (appActions): the count of
+  // the connected apps shown, or what went wrong with the reply
+  // painted last (or that the daemon is away, appsOffline; that it
+  // knows no app actions, noteAppActionRefusal; what an action was
   // doing when the daemon went away, abandonAppAction).
   let appsSummary = '';
   let appsFailed = false;
-  // What the line says while an app action is under way
-  // (sendAppAction), '' for none: from its send to its reply
-  // (handleAppsStatus), to the daemon going away (abandonAppAction) or
-  // to another machine being shown (holdSidebarPanels).  The refresh
-  // button spins meanwhile, and no connected app is asked about.
-  let appsAction = '';
-  // Whether the line tells of an app action: that it is under way,
+  // What the line has to tell of the app actions (sendAppAction): a
+  // note per account (appAuthKey -> {app, account, told, failed}), in
+  // the order of their news, the newest last.  An action is under way
+  // from its send to its reply (handleAppsStatus): `told` is what the
+  // line says of it meanwhile, the buttons of its account's row are
+  // disabled and the refresh button spins.  One that failed stays,
+  // `told` being what went wrong, until an action is sent on its
+  // account again or a reply finds the account changed (`was`, the
+  // account as it was when the failure was painted:
+  // renderAppsStatus): the news of another account does not end it.
+  // The ones under way are over when the daemon goes away
+  // (abandonAppAction; one the transport has yet to send is under way
+  // again once it is back, resumeAppActions); all of them when a
+  // daemon older than the actions refuses one (noteAppActionRefusal)
+  // and when another machine is shown (holdSidebarPanels).
+  const appActions = new Map();
+  // Whether the line tells of the app actions: that one is under way,
   // then what went wrong with it.  It then names no tile, not even
-  // the one with the keyboard's focus (the question hands the focus
-  // back to the tile it was asked from), until the pointer or the focus
-  // goes to a tile, or a reply rewrites the failure (renderAppsStatus).
+  // the one with the keyboard's focus, until the pointer or the focus
+  // goes to a tile, or a reply leaves nothing to tell of them
+  // (renderAppsStatus).
   let appsActionTold = false;
   // The newest `appsStatus` reply painted, as the machine's daemon
   // numbers them (sidebar_panels.apps_reply): its run, and its count
   // of replies in the order it read the apps in (appsReplyIsOld).
   let appsRun = '';
   let appsSerial = 0;
-  // The tile of the grid the pointer is at (null for none): the one
-  // under the mouse, or the one a finger tapped last; and whether a
-  // tap pointed at it, which the next tap on it then connects
-  // (onAppsClick).
+  // The tile of the grid the mouse is over (null for none).
   let appTilePointed = null;
-  let appTileTapped = false;
-  // Whether the pointer that went down last in the page cannot hover
-  // (a finger, a pen): the click it makes is a tap.
-  let appsPointerTaps = false;
   let sidebarPanelsTimer = 0;
   // The registered machine the Schedule, Connectors, Skills
   // Extensions Plugins, Spend and Recommendations subpanels show ('' for
@@ -11237,18 +12605,39 @@
   let panelsMachine = '';
 
   /**
-   * The appsAwaitingAuth key of *app* on the machine the subpanels show.
+   * The key of *account* of *app* on the machine the subpanels show,
+   * in the waits (appsAwaitingAuth, appsAwaitingChannel) and the
+   * actions under way (appActions).
    *
    * @param {string} app The app's name.
+   * @param {string} account The account's name; '' gives what the
+   *     keys of all the app's accounts begin with.
    * @returns {string} The key.
    */
-  function appAuthKey(app) {
-    return panelsMachine + '/' + app;
+  function appAuthKey(app, account) {
+    return panelsMachine + '/' + app + '/' + account;
+  }
+
+  /**
+   * Whether an app action on the account of *key* is under way: sent,
+   * and not answered yet (appActions).
+   *
+   * @param {string} key The account's key (appAuthKey).
+   * @returns {boolean} Whether one is.
+   */
+  function appActionUnderWay(key) {
+    const note = appActions.get(key);
+    return Boolean(note) && !note.failed;
+  }
+
+  /** Whether an app action on any account is under way: the refresh button then spins. */
+  function appActionsUnderWay() {
+    return Array.from(appActions.keys()).some(appActionUnderWay);
   }
 
   /** Whether an app connect launched for the machine the subpanels show is still waiting. */
   function appsAwaitingAuthShown() {
-    const prefix = appAuthKey('');
+    const prefix = panelsMachine + '/';
     for (const key of appsAwaitingAuth.keys()) {
       if (key.startsWith(prefix)) return true;
     }
@@ -11336,11 +12725,7 @@
     if (sidebarMachine() === panelsMachine) return;
     panelsMachine = sidebarMachine();
     holdSidebarPanels();
-    // userspanel-coverage:start
-    // The Users subpanel lists every machine's users, but its + is
-    // for the machine shown.
-    retargetUsersAdd();
-    // userspanel-coverage:end
+    // @@singularity:users-add-retarget@@
   }
 
   /**
@@ -11405,12 +12790,14 @@
     closeScheduleForms();
     holdPanel(scheduleList, scheduleStatus, 'Loading\u2026');
     // No tile of a held grid is pointed at: the status line is back
-    // at the count.  The question about an app of the machine left
-    // behind is void, and an app action under way there is over
-    // for the page: its reply is that machine's (panelReplyShown).
-    appsAction = '';
+    // at the count.  The window of an app's accounts on the machine
+    // left behind is void, and so is what the line had to tell of the
+    // app actions there: the ones under way are over for the page
+    // (their replies are that machine's, panelReplyShown), and what
+    // went wrong with the others was about that machine's accounts.
+    appActions.clear();
     pointAtAppTile(null);
-    closeAppQuestion(false);
+    closeAppWindow(false);
     holdPanel(appsList, appsStatusLine, 'Checking\u2026');
     holdSkillsPanel();
     holdPanel(spendGraph, spendStatus, 'Loading\u2026');
@@ -11451,7 +12838,9 @@
     appsList.addEventListener('focusin', onAppsFocus);
     appsList.addEventListener('focusout', showAppsStatus);
     appsList.addEventListener('click', onAppsClick);
-    document.addEventListener('pointerdown', onPagePointerDown, true);
+    appsList.addEventListener('keydown', onAppsKey);
+    if (typeof ResizeObserver === 'function')
+      new ResizeObserver(refitAppWindow).observe(metaPanel);
     startSkillsPanel();
     spendRefreshBtn.addEventListener('click', () =>
       api.getSpendReport(panelCommand()),
@@ -11555,11 +12944,11 @@
     return delta > 0 ? 'in ' + amount : amount + ' ago';
   }
 
-  // Cron schedules are evaluated in Pacific time (cron_agent.SCHEDULE_TZ),
-  // so the Schedule subpanel shows run times there too, whatever the
-  // viewer's own time zone.
+  // Cron schedules are evaluated in the local time of the machine that
+  // runs them (cron_agent.compute_next_run).  The Schedule subpanel
+  // shows a run time in the viewer's own zone, with the zone's name: the
+  // same clock on that machine, the same instant from anywhere else.
   const SCHEDULE_TIME_FORMAT = new Intl.DateTimeFormat('en-US', {
-    timeZone: 'America/Los_Angeles',
     weekday: 'short',
     month: 'short',
     day: 'numeric',
@@ -11572,7 +12961,7 @@
    * "Sun, Sep 27, 5:00 AM PDT (in 8h)" for an epoch-millisecond time.
    *
    * @param {number} t The time.
-   * @returns {string} The Pacific time followed by the relative text.
+   * @returns {string} The viewer's local time followed by the relative text.
    */
   function scheduleTimeText(t) {
     return (
@@ -11817,15 +13206,28 @@
    * a second one on top of it.  The other saves the drop released went
    * out on the connection that died: no reply comes for them.
    *
+   * An editor changed since its save (its fields were live while the
+   * daemon was away) goes on as a draft of its own, with nothing in
+   * flight: the reply answers what was sent, and neither locks nor
+   * closes what the editor holds now.
+   *
    * @param {Array<Object>=} unconfirmed The commands the transport
    *     still owes the daemon (the `daemonStatus` event's).
    */
   function resumeSidebarFormSaves(unconfirmed) {
     const owed = Array.isArray(unconfirmed) ? unconfirmed : [];
+    keepScheduleDraft();
     for (const save of releasedCronSaves.splice(0)) {
-      const sends = cmd =>
-        cmd.type === 'cronAction' && cmd.generation === save.generation;
-      if (!owed.some(sends)) continue;
+      const sent = owed.find(
+        cmd => cmd.type === 'cronAction' && cmd.generation === save.generation,
+      );
+      if (!sent) continue;
+      const {id, values} = save.state;
+      if (
+        save.state === scheduleEdit &&
+        ['name', 'schedule', 'what'].some(key => values[key] !== sent[key])
+      )
+        scheduleEdit = {id, values, saving: false};
       save.state.saving = true;
       pendingCronSaves.push(save);
     }
@@ -11850,6 +13252,15 @@
     for (const input of form.querySelectorAll('[name]'))
       values[input.name] = input.value;
     return values;
+  }
+
+  /**
+   * Keep what is typed into the open Schedule editor in its state
+   * (scheduleEdit), which a rebuild of the list re-opens it from.
+   */
+  function keepScheduleDraft() {
+    const draft = openFormValues(scheduleList);
+    if (draft && scheduleEdit) scheduleEdit.values = draft;
   }
 
   /**
@@ -11891,39 +13302,49 @@
   }
 
   /**
-   * The row of a list whose inline Delete confirmation is open, and
-   * which of its two buttons has the keyboard, so a rebuild of the
-   * list (every poll reply) can show the confirmation again instead
-   * of silently withdrawing a question the user is about to answer.
+   * The open inline Delete confirmations of *list* that a rebuild of
+   * the list (every poll reply) keeps, each as restoreDeleteConfirm
+   * takes one, instead of silently withdrawing a question the user is
+   * about to answer: the first, and every other one whose Delete was
+   * pressed.  Several rows can await their removal at once, and each
+   * must find its Delete spent after the rebuild: one that worked
+   * again would send the removal a second time.  A question under
+   * another one is not kept while it is not answered: the list that
+   * follows the removal of the row above brings it to where that
+   * row's Delete was pressed, and the second click of a double click
+   * there would remove its row too.
    *
    * @param {HTMLElement} list The list (the Schedule's, a Skills pane's).
-   * @returns {{key: string, focused: string, spent: boolean}|null} The
-   *     row's data-row-key, the class of the focused button ('' when
-   *     the keyboard is elsewhere) and whether its Delete was answered
-   *     (the removal is in flight), or null when no confirmation is open.
+   * @returns {Array<{key: string, focused: string, spent: boolean}>}
+   *     Per confirmation: its row's data-row-key, the class of its
+   *     button that has the keyboard ('' for neither) and whether its
+   *     Delete was pressed (the removal is in flight).
    */
-  function openDeleteConfirm(list) {
+  function openDeleteConfirms(list) {
+    const active = document.activeElement;
+    const kept = [];
     for (const wrap of list.querySelectorAll('.sidebar-item-confirm')) {
       if (wrap.style.display === 'none') continue;
-      const active = document.activeElement;
-      return {
+      const spent = wrap.querySelector('.sidebar-confirm-yes').disabled;
+      if (kept.length && !spent) continue;
+      kept.push({
         key: wrap.closest('.sidebar-panel-row').dataset.rowKey,
-        focused: active && wrap.contains(active) ? active.className : '',
-        spent: wrap.querySelector('.sidebar-confirm-yes').disabled,
-      };
+        focused: wrap.contains(active) ? active.className : '',
+        spent: spent,
+      });
     }
-    return null;
+    return kept;
   }
 
   /**
-   * Show again, in the rebuilt list, the Delete confirmation
-   * openDeleteConfirm recorded, and give its button the keyboard back.
-   * A row that is gone (the entry was removed meanwhile) has nothing
-   * to restore.
+   * Show again, in the rebuilt list, a Delete confirmation
+   * openDeleteConfirms recorded, and give its button the keyboard
+   * back.  A row that is gone (the entry was removed meanwhile) has
+   * nothing to restore.
    *
    * @param {HTMLElement} list The list (the Schedule's, a Skills pane's).
-   * @param {{key: string, focused: string, spent: boolean}|null} confirm
-   *     The record, or null for nothing to restore.
+   * @param {{key: string, focused: string, spent: boolean}} confirm
+   *     The record.
    * @param {string|undefined} removed The row key whose `remove` the
    *     rebuilding reply answers, as the daemon echoes it (undefined
    *     for any other reply).  A spent Delete stays spent until the
@@ -11933,7 +13354,6 @@
    *     this one.  Cancel, then the trash icon, asks afresh.
    */
   function restoreDeleteConfirm(list, confirm, removed) {
-    if (!confirm) return;
     const row = Array.from(list.querySelectorAll('.sidebar-panel-row')).find(
       r => r.dataset.rowKey === confirm.key,
     );
@@ -12062,10 +13482,9 @@
     if (releaseView(scheduleList)) scheduleList.textContent = '';
     const jobs = Array.isArray(ev.jobs) ? ev.jobs : [];
     const error = String(ev.error || '');
-    const draft = openFormValues(scheduleList);
-    if (draft && scheduleEdit) scheduleEdit.values = draft;
+    keepScheduleDraft();
     const focus = openFormFocus(scheduleList);
-    const confirm = openDeleteConfirm(scheduleList);
+    const confirms = openDeleteConfirms(scheduleList);
     scheduleList.textContent = '';
     scheduleStatus.textContent =
       error ||
@@ -12169,11 +13588,9 @@
         openScheduleEditor(li, job, scheduleEdit);
     }
     restoreOpenFormFocus(scheduleList, focus);
-    restoreDeleteConfirm(
-      scheduleList,
-      confirm,
-      ev.action === 'remove' ? ev.jobId : undefined,
-    );
+    const removed = ev.action === 'remove' ? ev.jobId : undefined;
+    for (const confirm of confirms)
+      restoreDeleteConfirm(scheduleList, confirm, removed);
     applyMetaSectionLayout();
   }
 
@@ -12196,737 +13613,45 @@
   // This daemon's machine (configData.machine / the `local` row of a
   // `machines` reply), the registered machines that answered the
   // daemon's last ping (null until a reply has come), and the label of
-  // every registered machine (name -> label, machineLabel).
+  // every registered machine (name -> label, machineLabel).  The
+  // drop-down lists every registered machine, in the registry's order
+  // (registeredMachines, null until a reply has come), and marks the
+  // ones that do not answer: machineStates holds what the last reply
+  // said of each, its `status` and the `error` of an unreachable one.
   let localMachineName = '';
   // Whether this daemon can start a browser on its own screen
   // (configData.opensBrowser): a page on the daemon's machine then has
   // it open an HTML file there ("Open in Browser").
   let daemonOpensBrowser = false;
   let reachableMachines = null;
+  let registeredMachines = null;
+  const machineStates = new Map();
   const machineLabels = new Map();
+  // What the drop-down says of itself (its tooltip) while the machine
+  // it shows can take a task: the title chat.html gives it.
+  const chatMachineTitle = chatMachineSelect.title;
+  // The Machines pane (media/machinesPane.js), where the page has a
+  // place for it: the Machines part of the side panel
+  // (#meta-machines-pane).  Null on a page without the place or
+  // without the pane's script.  The daemon lists its registry for the
+  // machine's owner alone (a guest's getMachines is answered an empty
+  // list and the reason), who is also the one it takes a
+  // machineAction from: a page that was sent the list may change it
+  // (registryListed).
+  const machinesPaneEl = document.getElementById('meta-machines-pane');
+  let registryListed = false;
+  const machinesPane =
+    machinesPaneEl && window.MachinesPane
+      ? window.MachinesPane.create({
+          el: machinesPaneEl,
+          send: msg => api.send(msg),
+          canManage: () => registryListed,
+          insertPrompt: insertMachinePrompt,
+        })
+      : null;
   // sidebarpanels-coverage:end
 
-  // userspanel-coverage:start
-  // ---- Right sidebar: the Users subpanel, and the chats with them ----
-  //
-  // A daemon tells every page who can sign in to its machine: the
-  // `users` event, its answer to getUsers, which it sends again
-  // whenever the list or somebody's presence changes.  The Users
-  // subpanel (#meta-users) is always there.  It has a row for every
-  // user of this machine and of every registered machine that
-  // answers (those are asked through this daemon at every `machines`
-  // reply: syncUsersMachines), one row per address, and after them
-  // one for whoever else this page's user has a chat with
-  // (unlistedChatPartners).  With this
-  // machine signed in to the KISS Tunnel Server (its event's `chat`)
-  // a click on a row opens the chat with that user in an editor tab;
-  // the row of this page's own user opens a notepad, a chat nobody
-  // else is in.  The chat itself is media/userChat.js
-  // (window.UserChatView); this block owns its tab, hands it the
-  // daemon's events and keeps the rows' unread counts.  The header's
-  // + (#meta-users-add) is for the owner of the machine the chat
-  // header shows (panelsMachine): it opens a form in place that lets
-  // one more person sign in to that machine (addAllowedUser).  The
-  // header's refresh button (#meta-users-refresh) asks this daemon
-  // and the machines that answer for their users again (refreshUsers).
-  const usersBody = document.getElementById('meta-users-body');
-  const usersList = document.getElementById('meta-users-list');
-  const usersStatusLine = document.getElementById('meta-users-status');
-  const usersUnreadTotal = document.getElementById('meta-users-unread');
-  const usersAddBtn = document.getElementById('meta-users-add');
-  const usersRefreshBtn = document.getElementById('meta-users-refresh');
-  // This daemon's last `users` event: this page's user (`me`, '' while
-  // the daemon knows none) and whether that user can chat.
-  let usersEvent = {me: '', chat: false};
-  // The last `users` event of every machine: who this page's user is
-  // there (`me`, '' while the machine knows none), whether that is the
-  // machine's owner, and its users.  '' is this daemon's machine, the
-  // others are registered machines that answer.
-  const machineUsers = new Map();
-  // The users the subpanel lists (mergedUsers of machineUsers).
-  let allUsers = [];
-  // The unread messages of each user (e-mail address -> count): what
-  // the last `userChatConversations` reply said, plus the messages
-  // that came since.
-  const usersUnread = new Map();
-  // Whether the counts are kept up: the users can chat and the counts
-  // were asked for (userChatList) on this connection.
-  let usersUnreadKept = false;
-  // The open form that adds a user (null while there is none), and
-  // the add it sent and waits for the answer to: the address and the
-  // machine it is for.
-  let usersAddForm = null;
-  let usersAddPending = null;
-  // The machines whose users the refresh button asked for and that
-  // have yet to answer ('' is this daemon's): it turns meanwhile.
-  const usersRefreshAwaited = new Set();
-
-  /**
-   * Ask the daemon who can sign in to this machine (`users`): once
-   * per connection, and for the header's refresh button
-   * (refreshUsers).  The registered machines are asked when the
-   * daemon says which of them answer (syncUsersMachines).  The unread
-   * counts may be out of date (they are the previous connection's, or
-   * something this page did not see changed them): the answer has
-   * them asked for again (renderUsers).
-   */
-  function requestUsers() {
-    usersUnreadKept = false;
-    api.getUsers();
-  }
-
-  /**
-   * The daemon's `machines` reply said which registered machines
-   * answer (noteMachines): each is asked for its users, through this
-   * daemon, at every such reply, which keeps their presence fresh.
-   * The users of a machine that is no longer among them are dropped.
-   */
-  function syncUsersMachines() {
-    const known = machineUsers.size;
-    for (const machine of machineUsers.keys()) {
-      if (machine && !reachableMachines.includes(machine))
-        machineUsers.delete(machine);
-    }
-    for (const machine of reachableMachines) api.getUsers({machine: machine});
-    if (machineUsers.size !== known) usersChanged();
-  }
-
-  /**
-   * The header's refresh button: ask this daemon and every registered
-   * machine that answers for their users again.  The button turns,
-   * disabled, until each of them has answered (onUsers).  This
-   * daemon's answer has the unread counts asked for again too
-   * (requestUsers).  Nothing is asked while the daemon is away: no
-   * answer would come, and the reconnect asks for all of it.
-   */
-  function refreshUsers() {
-    if (!daemonConnected) return;
-    requestUsers();
-    usersRefreshAwaited.add('');
-    for (const machine of reachableMachines || []) {
-      api.getUsers({machine: machine});
-      usersRefreshAwaited.add(machine);
-    }
-    paintUsersRefresh();
-  }
-
-  /** The refresh button turns, disabled, while a machine it asked has yet to answer. */
-  function paintUsersRefresh() {
-    setRefreshSpin(usersRefreshBtn, usersRefreshAwaited.size > 0);
-  }
-
-  /**
-   * A `users` event: this daemon's own, or a registered machine's
-   * answer to the getUsers or addAllowedUser sent through this daemon
-   * (`forwarded`, from `machine`).  Whatever it says, it is the answer
-   * the refresh button waited for from its machine (refreshUsers).
-   * The answer of a machine that is no longer listed is dropped, and
-   * one that carries an error is a refusal (refuseUsers).  Else the
-   * machine's users are noted and the subpanel repainted; the form
-   * that waited for the address to be added there closes once the
-   * machine lists it.
-   *
-   * This daemon's event also says who this page's user is.  A chat
-   * opened as another user (this browser signed in again as somebody
-   * else) is closed: it is not this user's to read.  Nor are that
-   * user's unread counts this user's: they are dropped and asked for
-   * again (renderUsers).
-   *
-   * @param {{me?: string, isOwner?: boolean, chat?: boolean,
-   *     users?: Array<Object>, error?: string, forwarded?: boolean,
-   *     machine?: string}} ev The event.
-   */
-  function onUsers(ev) {
-    const machine = replyMachine(ev);
-    usersRefreshAwaited.delete(machine);
-    paintUsersRefresh();
-    if (machine && !(reachableMachines || []).includes(machine)) return;
-    if (ev.error) {
-      refuseUsers(machine, ev);
-      return;
-    }
-    const users = Array.isArray(ev.users) ? ev.users : [];
-    const listed = {
-      me: String(ev.me || ''),
-      isOwner: ev.isOwner === true,
-      users: users,
-    };
-    const before = machineUsers.get(machine);
-    const same = JSON.stringify(listed) === JSON.stringify(before);
-    machineUsers.set(machine, listed);
-    if (!machine) {
-      const me = listed.me;
-      if (me !== usersEvent.me) {
-        usersUnread.clear();
-        usersUnreadKept = false;
-      }
-      usersEvent = {me: me, chat: ev.chat === true};
-      for (const tab of tabs.filter(t => t.userChatView)) {
-        if (tab.userChatMe !== me) closeTab(tab.id);
-      }
-    }
-    showHeldQuestions(machine, before);
-    // Whether the task of the chat on screen is the user's own, to
-    // stop in a chat shared read-only, can be told anew (ownTask).
-    renderStopButton();
-    if (
-      usersAddPending &&
-      usersAddPending.machine === machine &&
-      users.some(user => String(user.email) === usersAddPending.email)
-    )
-      closeUsersAdd();
-    // A registered machine is asked at every poll: an answer that
-    // changes nothing repaints nothing, so no row is replaced under
-    // the pointer.
-    if (machine && same) return;
-    usersChanged();
-  }
-
-  /**
-   * A `users` answer that carries an error.  One that names an
-   * address (`email`) answers an add (addAllowedUser) and says why
-   * the address was not added: the form that waits for that very
-   * answer says so and can be sent again, and the answer to an add
-   * whose form closed since says nothing.  One that names no address
-   * is from a registered machine that did not tell its users when it
-   * was asked for them: the users it told before stay listed until
-   * it answers again or the daemon says that it is down
-   * (syncUsersMachines).
-   *
-   * @param {string} machine The machine the answer is from, '' for
-   *     this daemon's.
-   * @param {{error: string, email?: string}} ev The answer.
-   */
-  function refuseUsers(machine, ev) {
-    if (
-      usersAddPending &&
-      usersAddPending.machine === machine &&
-      usersAddPending.email === ev.email
-    ) {
-      failUsersAdd(String(ev.error));
-      focusFirstFormField(usersAddForm);
-    }
-  }
-
-  /**
-   * The users of all the machines, one per address: this machine's
-   * first, then those of each registered machine in the order of the
-   * chat header's drop-down.  A user is online, or an owner, who is
-   * that on one of the machines.
-   *
-   * @returns {Array<{email: string, owner: boolean, online: boolean,
-   *     machines: Array<string>}>} The users, each with the machines
-   *     that list it ('' for this daemon's).
-   */
-  function mergedUsers() {
-    const byEmail = new Map();
-    for (const machine of [''].concat(reachableMachines || [])) {
-      const listed = machineUsers.get(machine);
-      for (const user of listed ? listed.users : []) {
-        const email = String(user.email);
-        if (!byEmail.has(email)) {
-          byEmail.set(email, {
-            email: email,
-            owner: false,
-            online: false,
-            machines: [],
-          });
-        }
-        const merged = byEmail.get(email);
-        merged.owner = merged.owner || user.owner === true;
-        merged.online = merged.online || user.online === true;
-        merged.machines.push(machine);
-      }
-    }
-    return Array.from(byEmail.values());
-  }
-
-  /**
-   * The users this page's user has a chat with and no machine lists:
-   * users of a machine of the account that is not registered here.
-   * They are listed after the machines' users, of no machine and
-   * offline for all this page knows, so what they write is counted
-   * and their chat can be opened.
-   *
-   * @returns {Array<{email: string, owner: boolean, online: boolean,
-   *     machines: Array<string>}>} The users, in the order of the
-   *     unread counts (usersUnread).
-   */
-  function unlistedChatPartners() {
-    const listed = new Set(allUsers.map(user => user.email));
-    return Array.from(usersUnread.keys())
-      .filter(peer => !listed.has(peer))
-      .map(peer => ({email: peer, owner: false, online: false, machines: []}));
-  }
-
-  /**
-   * The users of some machine changed: tell the open chats who is
-   * online and repaint the subpanel.
-   */
-  function usersChanged() {
-    allUsers = mergedUsers();
-    for (const tab of tabs) {
-      if (tab.userChatView) tab.userChatView.users({users: allUsers});
-    }
-    renderUsers();
-  }
-
-  /**
-   * What the Users subpanel calls a machine: a registered machine's
-   * label, this daemon's own name.
-   *
-   * @param {string} machine The registered name, '' for this daemon's.
-   * @returns {string} The name.
-   */
-  function usersMachineName(machine) {
-    return machine ? machineLabel(machine) : localMachineName || 'this machine';
-  }
-
-  /**
-   * Paint the Users subpanel from the users of all the machines and
-   * the unread counts: a row per user and per chat partner no
-   * machine lists (userRow), under a line that says what chatting
-   * needs while this page's user cannot chat.  The
-   * row that had the keyboard has it again.  The header's + is shown
-   * to the owner of the machine the chat header shows, once that
-   * machine is signed in to the KISS Tunnel Server (it lists its
-   * owner); the form the + opened closes when the + goes.  The
-   * section's header counts the unread messages of all the rows,
-   * which main.css shows while the section is folded and the rows
-   * cannot say it.  The unread counts are asked for when this page's
-   * user comes to be able to chat.
-   */
-  function renderUsers() {
-    const chatting = usersEvent.chat;
-    const focused = usersList.contains(document.activeElement)
-      ? document.activeElement.parentElement.dataset.email
-      : null;
-    // Who sent a prompt is named while there are several users (main.css).
-    document.body.classList.toggle('several-users', allUsers.length > 1);
-    usersStatusLine.textContent = chatting
-      ? ''
-      : allUsers.length
-        ? 'Chat needs a sign-in to the KISS Tunnel Server in Settings.'
-        : 'Chat and adding users need a sign-in to the KISS Tunnel Server in Settings.';
-    const shown = machineUsers.get(panelsMachine);
-    const canAdd =
-      !!shown && shown.isOwner && shown.users.some(user => user.owner === true);
-    usersAddBtn.hidden = !canAdd;
-    if (!canAdd) closeUsersAdd();
-    // Without chat nothing is unread.
-    if (!chatting) usersUnread.clear();
-    else if (!usersUnreadKept) api.userChatList();
-    usersUnreadKept = chatting;
-    usersList.textContent = '';
-    let unread = 0;
-    for (const user of allUsers.concat(unlistedChatPartners())) {
-      const row = userRow(user);
-      usersList.appendChild(row);
-      unread += usersUnread.get(user.email) || 0;
-      if (user.email === focused)
-        row.firstElementChild.focus({preventScroll: true});
-    }
-    usersUnreadTotal.textContent = String(unread);
-    usersUnreadTotal.setAttribute('aria-label', unread + ' unread');
-    usersUnreadTotal.hidden = unread === 0;
-    applyMetaSectionLayout();
-  }
-
-  /**
-   * A row of the Users subpanel: the presence dot, the e-mail address,
-   * "(you)" on this page's own user, the owner's badge and the count
-   * of the user's unread messages; under them, once the users of more
-   * than one machine are known, the machines the user is of (none
-   * for a chat partner no machine lists).  While
-   * this page's user can chat the first line is a button, and a click
-   * anywhere in the row opens the chat with that user, the notepad on
-   * the page's own row (openUserChatTab).  The row's tooltip has the
-   * address in full: the row cuts a long one short.
-   *
-   * @param {{email: string, owner: boolean, online: boolean,
-   *     machines: Array<string>}} user The user (mergedUsers,
-   *     unlistedChatPartners).
-   * @returns {HTMLLIElement} The row.
-   */
-  function userRow(user) {
-    const email = user.email;
-    const mine = email === usersEvent.me;
-    const canChat = usersEvent.chat;
-    const li = document.createElement('li');
-    li.className = 'sidebar-panel-row user-row';
-    li.dataset.email = email;
-    const line = document.createElement(canChat ? 'button' : 'div');
-    line.className = 'sidebar-panel-row-top';
-    const dot = sidebarPanelSpan('user-presence', '');
-    dot.classList.toggle('online', user.online);
-    dot.setAttribute('role', 'img');
-    dot.setAttribute('aria-label', user.online ? 'online' : 'offline');
-    line.appendChild(dot);
-    line.appendChild(sidebarPanelSpan('sidebar-panel-name', email));
-    if (mine) line.appendChild(sidebarPanelSpan('user-you', '(you)'));
-    if (user.owner)
-      line.appendChild(sidebarPanelSpan('sidebar-panel-badge', 'owner'));
-    const unread = usersUnread.get(email);
-    if (unread) {
-      const count = sidebarPanelSpan('user-unread', String(unread));
-      count.setAttribute('aria-label', unread + ' unread');
-      line.appendChild(count);
-    }
-    li.appendChild(line);
-    if (machineUsers.size > 1 && user.machines.length) {
-      const machines = mkEl('div', 'user-machines');
-      for (const machine of user.machines) {
-        machines.appendChild(
-          sidebarPanelSpan('user-machine', usersMachineName(machine)),
-        );
-      }
-      li.appendChild(machines);
-    }
-    li.dataset.tooltip = !canChat
-      ? email
-      : mine
-        ? 'Notes to yourself'
-        : 'Chat with ' + email;
-    if (canChat) {
-      line.type = 'button';
-      li.classList.add('can-chat');
-      li.addEventListener('click', () => openUserChatTab(user));
-    }
-    return li;
-  }
-
-  /**
-   * The header's +: open the form that adds a user, or close the open
-   * one.  On a folded section it unfolds the section, as a click on
-   * its header does, and the form is open then: a new one, or the one
-   * that was left open under the fold, which gets the keyboard.
-   */
-  function toggleUsersAdd() {
-    const section = usersBody.parentElement;
-    const folded = section.classList.contains('collapsed');
-    if (folded) onMetaSectionToggle(section);
-    if (!usersAddForm) openUsersAdd();
-    else if (folded) focusFirstFormField(usersAddForm);
-    else closeUsersAdd();
-  }
-
-  /**
-   * Open, at the top of the subpanel, the form that lets one more
-   * person sign in to the machine the chat header shows: the e-mail
-   * address, Add (or Enter) and Cancel (or Escape), the line that
-   * says why an address was not added, and what the new user will be
-   * able to do.
-   */
-  function openUsersAdd() {
-    const name = usersMachineName(panelsMachine);
-    usersAddForm = sidebarInlineForm(
-      [
-        {
-          key: 'email',
-          label: 'E-mail address of the new user of ' + name,
-          value: '',
-        },
-      ],
-      submitUsersAdd,
-      closeUsersAdd,
-    );
-    usersAddForm.id = 'meta-users-add-form';
-    // The form says what is wrong with an address itself.
-    usersAddForm.noValidate = true;
-    const box = usersAddForm.elements.email;
-    box.type = 'email';
-    box.maxLength = 254;
-    box.placeholder = 'name@example.com';
-    box.spellcheck = false;
-    box.setAttribute('autocomplete', 'off');
-    box.setAttribute('autocapitalize', 'off');
-    const buttons = usersAddForm.querySelector('.sidebar-inline-form-buttons');
-    buttons.firstElementChild.textContent = 'Add';
-    const error = mkEl('div', 'user-add-error');
-    error.setAttribute('role', 'alert');
-    error.hidden = true;
-    usersAddForm.insertBefore(error, buttons);
-    const note = mkEl('div', 'sidebar-panel-sub');
-    note.textContent =
-      'They sign in with their own Google or Okta account and get their own chats, ' +
-      'settings, keys and connected apps on ' +
-      name +
-      '. They see nothing of yours unless you share it, and the programs they start ' +
-      'run confined to their own folders.';
-    usersAddForm.appendChild(note);
-    usersBody.insertBefore(usersAddForm, usersList);
-    usersAddBtn.setAttribute('aria-expanded', 'true');
-    focusFirstFormField(usersAddForm);
-    applyMetaSectionLayout();
-  }
-
-  /**
-   * Close the form that adds a user, if it is open, forgetting the
-   * address in it and the answer it waits for.  The keyboard goes
-   * back to the + when the form had it, or when nothing has it (a
-   * browser takes it from the box that is disabled while its address
-   * is sent).
-   */
-  function closeUsersAdd() {
-    if (!usersAddForm) return;
-    const focused =
-      usersAddForm.contains(document.activeElement) ||
-      document.activeElement === document.body;
-    usersAddForm.remove();
-    usersAddForm = null;
-    usersAddPending = null;
-    usersAddBtn.setAttribute('aria-expanded', 'false');
-    if (focused) usersAddBtn.focus({preventScroll: true});
-    applyMetaSectionLayout();
-  }
-
-  /**
-   * Say in the open form why its address was not added, or take that
-   * line away.
-   *
-   * @param {string} text The reason, '' for none.
-   */
-  function setUsersAddError(text) {
-    const error = usersAddForm.querySelector('.user-add-error');
-    error.textContent = text;
-    error.hidden = !text;
-  }
-
-  /**
-   * Add, or Enter, in the form: have the machine the chat header
-   * shows let the address sign in (addAllowedUser).  The form then
-   * waits for that machine's `users` answer (onUsers).  What is no
-   * address stays in the box, with the reason under it; so does an
-   * address while the daemon is away, which would be sent, and
-   * answered, only once the connection is back.
-   *
-   * @param {{email: string}} values What the form holds.
-   * @returns {boolean} Whether the address was sent.
-   */
-  function submitUsersAdd(values) {
-    const email = values.email.trim().toLowerCase();
-    if (!ALLOWED_USER_EMAIL.test(email)) {
-      setUsersAddError('That is not an e-mail address.');
-      return false;
-    }
-    if (!daemonConnected) {
-      setUsersAddError('Not connected. Try again when the connection is back.');
-      return false;
-    }
-    setUsersAddError('');
-    usersAddPending = {email: email, machine: panelsMachine};
-    api.addAllowedUser(panelCommand({email: email}));
-    return true;
-  }
-
-  /**
-   * The add the form waited for failed: the form says why and can be
-   * sent again.
-   *
-   * @param {string} error Why, in words.
-   */
-  function failUsersAdd(error) {
-    usersAddPending = null;
-    setSidebarFormSaving(usersAddForm, false);
-    setUsersAddError(error);
-  }
-
-  /**
-   * The connection to the daemon dropped: the answers the refresh
-   * button waits for will not come, and the answer to an add the form
-   * waits for may never come.
-   */
-  function releaseUsersWaits() {
-    usersRefreshAwaited.clear();
-    paintUsersRefresh();
-    if (usersAddPending)
-      failUsersAdd('The connection dropped. Try again when it is back.');
-  }
-
-  /**
-   * The chat header shows another machine (retargetSidebarPanels):
-   * the + is for that machine's owner, and a form opened for the
-   * machine left behind closes.
-   */
-  function retargetUsersAdd() {
-    closeUsersAdd();
-    renderUsers();
-  }
-
-  usersAddBtn.addEventListener('click', toggleUsersAdd);
-  usersRefreshBtn.addEventListener('click', refreshUsers);
-
-  /**
-   * The daemon's `userChatConversations` reply (to userChatList): the
-   * unread messages of every conversation of this page's user.
-   *
-   * @param {{conversations?: Array<{peer: string, unread: number}>}} ev
-   *     The reply.
-   */
-  function adoptUsersUnread(ev) {
-    usersUnread.clear();
-    for (const c of Array.isArray(ev.conversations) ? ev.conversations : [])
-      usersUnread.set(String(c.peer), c.unread);
-    renderUsers();
-  }
-
-  /**
-   * Ask the daemon for the unread counts again (userChatList) while
-   * they are kept up: something this page did not see changed them.
-   */
-  function requestUsersUnread() {
-    if (usersUnreadKept) api.userChatList();
-  }
-
-  /**
-   * A `userChatEvent` of the daemon, for the unread counts.  A message
-   * of another user adds one to that user's count, unless the chat
-   * with that user is the tab on show (its view marks the message
-   * read).  A read mark of this page's own user (set here or on
-   * another device) has the counts asked for again.
-   *
-   * @param {{kind: string, message?: {sender: string},
-   *     read?: {user: string}}} ev The event.
-   */
-  function countUserChatEvent(ev) {
-    if (ev.kind === 'read') {
-      if (ev.read.user === usersEvent.me) requestUsersUnread();
-      return;
-    }
-    if (ev.kind !== 'message') return;
-    const sender = String(ev.message.sender);
-    if (sender === usersEvent.me) return;
-    const tab = tabs.find(t => t.userChatPeer === sender);
-    if (tab && tab.userChatShown) return;
-    usersUnread.set(sender, (usersUnread.get(sender) || 0) + 1);
-    renderUsers();
-  }
-
-  /**
-   * An event of the chats between users (its type starts with
-   * `userChat`): every open chat gets it (a view ignores what is not
-   * its own), and the Users subpanel keeps its unread counts by it.
-   *
-   * @param {Object} ev The daemon's event.
-   */
-  function onUserChatEvent(ev) {
-    for (const tab of tabs) {
-      if (tab.userChatView) tab.userChatView.event(ev);
-    }
-    if (ev.type === 'userChatConversations') adoptUsersUnread(ev);
-    else if (ev.type === 'userChatResync') requestUsersUnread();
-    else if (ev.type === 'userChatEvent') countUserChatEvent(ev);
-  }
-
-  /**
-   * Show the chat with *user* in its editor tab: one tab per user,
-   * titled with the user's address, opened when there is none.  The
-   * chat with this page's own user is the notepad, titled "Notes".
-   * The view in it is media/userChat.js's; on a page without that
-   * script nothing happens.  The phone's drawer, which holds the row
-   * that was tapped, closes so the chat is visible.
-   *
-   * @param {{email: string, online: boolean}} user The user, as the
-   *     subpanel lists it (mergedUsers).
-   */
-  function openUserChatTab(user) {
-    if (!window.UserChatView) return;
-    const peer = user.email;
-    let tab = tabs.find(t => t.userChatPeer === peer);
-    if (!tab) {
-      const workspace = ownerWorkspace();
-      tab = makeTab(peer === usersEvent.me ? 'Notes' : peer);
-      tab.isContentTab = true;
-      tab.contentNotAFile = true;
-      tab.contentPath = '';
-      // The side views keep showing the chat the tab was opened from.
-      tab.ownerTabId = ownerChatTabId();
-      tab.ownerBrowseMachine = workspace.machine;
-      tab.ownerBrowseWorkDir = workspace.workDir;
-      tab.userChatPeer = peer;
-      tab.userChatMe = usersEvent.me;
-      tab.userChatShown = false;
-      tabs.push(tab);
-      tab.userChatView = window.UserChatView.create({
-        me: usersEvent.me,
-        peer: peer,
-        send: msg => api.send(msg),
-        online: user.online,
-      });
-      newContentViewEl(tab, 'user-chat-tab-view').appendChild(
-        tab.userChatView.el,
-      );
-    }
-    switchToTab(tab.id);
-    closeMetaDrawerForContent();
-  }
-
-  /**
-   * Tell every chat view whether it is on show: its tab is the content
-   * tab on screen and the content pane is not folded away.  A view
-   * hears of a change only (`shown` / `hidden`).  Called at every
-   * render of the tab rows, which follows every change of the tab on
-   * screen and of the fold.
-   */
-  function syncUserChatTabs() {
-    const onShow = document.body.classList.contains('content-pane-folded')
-      ? null
-      : shownContentTabId();
-    for (const tab of tabs) {
-      if (!tab.userChatView) continue;
-      if ((tab.id === onShow) === tab.userChatShown) continue;
-      tab.userChatShown = !tab.userChatShown;
-      if (tab.userChatShown) tab.userChatView.shown();
-      else tab.userChatView.hidden();
-    }
-  }
-
-  /** The websocket is back: every chat opens its conversation again and reloads. */
-  function reconnectUserChatTabs() {
-    for (const tab of tabs) {
-      if (tab.userChatView) tab.userChatView.reconnect();
-    }
-  }
-
-  /**
-   * Name the user who sent the prompt of *ev*, or the answer to the
-   * agent's question, in the header of its panel, after the title.
-   * main.css shows the name while several users have signed in
-   * (`several-users` on the body: renderUsers).  An event that names
-   * no user gets none, nor does a panel built for a shared page: an
-   * exported chat names nobody.
-   *
-   * @param {Element} header The panel's header, with its folded
-   *     preview (addCollapse).
-   * @param {{user?: string}} ev The `prompt` event, or the
-   *     `tool_result` of an answered ask_user_question.
-   */
-  function labelPromptUser(header, ev) {
-    if (!ev.user || _shareExportReplay) return;
-    const label = mkEl('span', 'prompt-user');
-    label.textContent = String(ev.user);
-    header.insertBefore(label, header.querySelector('.collapse-preview'));
-  }
-
-  /**
-   * Whether the task of *tab*, a chat that is not on show, was started
-   * by another user of this machine than this page's: its settings
-   * (`task_settings`) name a user who is not `me` of the `users`
-   * event.  Each user has chat tabs of their own, but two users can
-   * have one chat open, each in a tab, and both see its runs.  Such a
-   * task is its own user's to follow: neither its question nor its
-   * end brings its chat in front of this page's user.  A task that
-   * names no user (a scheduled job, a machine nobody is signed in on)
-   * is nobody else's.
-   *
-   * @param {{taskSettings: ?{user?: string}}} tab The chat tab.
-   * @returns {boolean} True for a task of another user.
-   */
-  function startedByAnotherUser(tab) {
-    const user = tab.taskSettings ? tab.taskSettings.user : '';
-    return !!user && !!usersEvent.me && user !== usersEvent.me;
-  }
-  // userspanel-coverage:end
+  // @@singularity:userspanel@@
 
   // welcomebrand-coverage:start
   // The welcome screen greets with the brand installed on the machine
@@ -13020,6 +13745,25 @@
     }
     machineLogos.set(ev.machine, {logo: ev.logo, logoDark: ev.logoDark});
     paintWelcomeBrand();
+  }
+
+  /**
+   * The daemon connection is back.  The pictures asked for on the one
+   * that dropped are not coming: they are forgotten, so a later paint
+   * asks again.  A fetch the transport has yet to send (among
+   * *unconfirmed*) goes out on this connection and is answered: it is
+   * awaited on.
+   *
+   * @param {Array<Object>=} unconfirmed The commands the transport
+   *     still owes the daemon (the `daemonStatus` event's).
+   */
+  function forgetLostLogoFetches(unconfirmed) {
+    const owed = Array.isArray(unconfirmed) ? unconfirmed : [];
+    for (const [machine, logos] of machineLogos) {
+      const sends = cmd =>
+        cmd && cmd.type === 'getBrandLogos' && cmd.machine === machine;
+      if (!logos && !owed.some(sends)) machineLogos.delete(machine);
+    }
   }
   // welcomebrand-coverage:end
 
@@ -13136,13 +13880,61 @@
   }
 
   /**
+   * Whether the daemon's last `machines` reply has `name` as a machine
+   * that cannot take a task now: one that did not answer its ping, or
+   * one that is not registered (any more).  Not before a first reply
+   * (the pick restored at load is not presumed dead), nor a machine
+   * the daemon lists before it has pinged it (`checking`).
+   *
+   * @param {string} name The registered name.
+   * @returns {boolean} Whether the machine is down.
+   */
+  function machineIsDown(name) {
+    if (!registeredMachines) return false;
+    const state = machineStates.get(name);
+    return !state || state.status === 'unreachable';
+  }
+
+  /**
+   * The drop-down's entry for the registered machine `name`: its label,
+   * followed by why a task sent there now is refused, when it is.
+   *
+   * @param {string} name The registered name.
+   * @returns {string} The entry's text.
+   */
+  function machineOptionLabel(name) {
+    if (!machineIsDown(name)) return machineLabel(name);
+    const mark = machineStates.has(name) ? ' (not reachable)' : ' (removed)';
+    return machineLabel(name) + mark;
+  }
+
+  /**
+   * The drop-down's tooltip while it shows `chosen`: what the pick is
+   * for, or, for a machine that is down, why (the reason the daemon
+   * gave for the failed ping).
+   *
+   * @param {string} chosen The machine shown, '' for this machine.
+   * @returns {string} The tooltip.
+   */
+  function chatMachineTooltip(chosen) {
+    if (!chosen || !machineIsDown(chosen)) return chatMachineTitle;
+    const state = machineStates.get(chosen);
+    if (!state)
+      return machineLabel(chosen) + ' is not registered on this machine';
+    const why = state.error ? ': ' + state.error : '';
+    return machineLabel(chosen) + ' does not answer' + why;
+  }
+
+  /**
    * Repaint the drop-down for the active tab: this machine first, then
-   * every reachable registered machine, plus the tab's own machine
-   * (tabMachine) when it is down right now (the pick is kept, the
-   * daemon refuses the submit with the reason).  A remote pick is `remote`
+   * every registered machine, one that does not answer marked so
+   * (machineOptionLabel), plus the tab's own machine (tabMachine) when
+   * it is not registered any more (the pick is kept, the daemon
+   * refuses the submit with the reason).  A remote pick is `remote`
    * (green: its machine answered the daemon's last ping) and, once a
    * `machines` reply has shown the machine down, `down` as well
-   * (red).  Stays enabled while the chat
+   * (red): its entry, and so the header, then says so, and the
+   * tooltip why (chatMachineTooltip).  Stays enabled while the chat
    * runs: the running task is not moved, a pick opens a new chat on
    * the picked machine (the `change` listener below) and the chat left
    * behind keeps its own.  Empty (hidden) until a name is known.
@@ -13156,13 +13948,13 @@
    */
   function renderChatMachine() {
     const chosen = activeMachine();
-    const reachable = reachableMachines || [];
+    const registered = registeredMachines || [];
     const entries = [];
-    if (localMachineName || reachable.length || chosen) {
-      const names = reachable.slice();
+    if (localMachineName || registered.length || chosen) {
+      const names = registered.slice();
       if (chosen && !names.includes(chosen)) names.push(chosen);
       entries.push(['', localMachineName || 'this machine']);
-      names.forEach(name => entries.push([name, machineLabel(name)]));
+      names.forEach(name => entries.push([name, machineOptionLabel(name)]));
     }
     const shown = Array.from(chatMachineSelect.options);
     const same =
@@ -13181,8 +13973,9 @@
       chatMachineSelect.classList.toggle('remote', !!chosen);
       chatMachineSelect.classList.toggle(
         'down',
-        !!chosen && !!reachableMachines && !reachable.includes(chosen),
+        !!chosen && machineIsDown(chosen),
       );
+      chatMachineSelect.title = chatMachineTooltip(chosen);
     }
     renderChatHeaderLabel(chatMachineSelect);
     renderChatHeaderSeparator();
@@ -13193,8 +13986,9 @@
   }
 
   /**
-   * Note the daemon's `machines` reply: the reachable machines and the
-   * labels for the drop-down and the CHATS
+   * Note the daemon's `machines` reply: every registered machine with
+   * what the reply says of it (the drop-down lists them all), the
+   * reachable ones and the labels for the drop-down and the CHATS
    * panel.  A label that changed (the first reply after a load names
    * an address-registered machine by its host name) repaints the
    * CHATS panel's machine chips and filter.
@@ -13202,6 +13996,15 @@
    * @param {Array<Object>} rows The machines (the local one flagged `local`).
    */
   function noteMachines(rows) {
+    const registered = rows.filter(m => m && !m.local && m.name);
+    registeredMachines = registered.map(m => String(m.name));
+    machineStates.clear();
+    for (const m of registered) {
+      machineStates.set(String(m.name), {
+        status: m.status,
+        error: m.error ? String(m.error) : '',
+      });
+    }
     reachableMachines = rows
       .filter(m => m && !m.local && m.status === 'reachable')
       .map(m => String(m.name));
@@ -13229,6 +14032,45 @@
     ) {
       requestHistoryFromStart();
     }
+  }
+
+  /**
+   * A `machines` event of this daemon: its registry, for the
+   * drop-down (noteMachines) and for the Machines pane.  A machine it
+   * tells renamed (`renamed`) keeps the chats headed to it: a pick
+   * not submitted yet names the machine as it is called now (what the
+   * daemon keeps, a tab's binding and the global pick, it renames
+   * and announces itself).
+   *
+   * @param {{machines?: Array<Object>,
+   *     renamed?: {name: string, newName: string}}} ev The event.
+   */
+  function onMachines(ev) {
+    const rows = Array.isArray(ev.machines) ? ev.machines : [];
+    if (ev.renamed) {
+      const {name, newName} = ev.renamed;
+      tabMachinePicks.forEach((pick, id) => {
+        if (pick === name) tabMachinePicks.set(id, String(newName));
+      });
+      persistTabState();
+    }
+    registryListed = rows.some(m => m && m.local);
+    noteMachines(rows);
+    if (machinesPane) machinesPane.machines(ev);
+  }
+
+  /**
+   * Put `text` (an example of the Machines pane) into the chat's text
+   * box, which takes the keyboard; the drawer that holds the pane on
+   * a narrow screen closes over it.
+   *
+   * @param {string} text The text.
+   */
+  function insertMachinePrompt(text) {
+    inp.value = text;
+    inp.dispatchEvent(new Event('input', {bubbles: true}));
+    setMetaDrawerOpen(false);
+    focusInputWithRetry(true);
   }
 
   /**
@@ -13366,93 +14208,149 @@
   }
 
   /**
-   * What the tile of connected *app* says: its state (connected, the
-   * chats it takes tasks from, or that this channel is failing) and
-   * what a click on it offers (askAboutApp).
+   * *app* of an `appsStatus` reply with its accounts: what the reply
+   * lists by a name, a text that is not empty (anything else is no
+   * account: the page could name it neither to the daemon nor in a
+   * prompt).  A daemon older than accounts names none: its app then
+   * has the one account `default` when it is connected, with the
+   * app's task channel, and can hold no other (APP_ONE_ACCOUNT_OLD).
    *
-   * @param {{label: string, gateway?: boolean,
-   *   channel?: ?{chats: Array<string>, error: string}}} app The app.
-   * @param {boolean} tapped Whether a tap pointed at the tile: the
-   *   tap has asked already, so the text only tells the state.
-   * @returns {string} The text.
+   * @param {{authenticated: ?boolean, accounts?: Array<Object>,
+   *   channel?: ?Object}} app The app as the daemon reports it.
+   * @returns {Object} The app with `accounts` ({name, channel} each)
+   *   and `oneAccount`.
    */
-  function connectedAppText(app, tapped) {
-    let state = 'connected';
-    let offer = app.gateway ? 'use it for tasks or disconnect' : 'disconnect';
-    if (app.channel) {
-      state = app.channel.error
-        ? 'its task channel is failing'
-        : 'takes tasks from ' + app.channel.chats.join(', ');
-      offer = 'stop the channel';
-    }
-    return app.label + ': ' + state + (tapped ? '' : '. Click to ' + offer);
+  function appWithAccounts(app) {
+    if (Array.isArray(app.accounts))
+      return Object.assign({}, app, {
+        accounts: app.accounts.filter(
+          account =>
+            account && typeof account.name === 'string' && account.name,
+        ),
+      });
+    return Object.assign({}, app, {
+      accounts:
+        app.authenticated === true
+          ? [{name: 'default', channel: app.channel || null}]
+          : [],
+      oneAccount: APP_ONE_ACCOUNT_OLD,
+    });
+  }
+
+  /**
+   * Whether a task launched from this page is at work on an account
+   * of *app*, on the machine the subpanels show.
+   *
+   * @param {Map<string, Object>} awaiting The wait to look in
+   *   (appsAwaitingAuth, appsAwaitingChannel).
+   * @param {{name: string}} app The app.
+   * @returns {boolean} Whether one of the app's accounts is in it.
+   */
+  function appAwaits(awaiting, app) {
+    const prefix = appAuthKey(app.name, '');
+    return Array.from(awaiting.keys()).some(key => key.startsWith(prefix));
+  }
+
+  /**
+   * The task channels of *app*: those of its accounts that have one.
+   *
+   * @param {{accounts: Array<{channel: ?Object}>}} app The app.
+   * @returns {Array<{chats: Array<string>, error: string}>} The channels.
+   */
+  function appChannels(app) {
+    return app.accounts.map(account => account.channel).filter(Boolean);
   }
 
   /**
    * What the tile of *app* says: its title and accessible name, and
-   * the status line while it names the tile.
+   * the status line while it names the tile.  First what a task
+   * launched from this page is doing to an account of it, else its
+   * state (connected, the chats it takes tasks from, that a task
+   * channel is failing, not connected, unknown), then what a click
+   * offers (openAppWindow).
    *
    * @param {{name: string, label: string, authenticated: ?boolean,
-   *   error: string, gateway?: boolean, channel?: ?Object}} app The app.
-   * @param {boolean} tapped Whether a tap pointed at the tile: the
-   *   next tap on it connects an app that is not connected.
+   *   error: string, accounts: Array<Object>}} app The app.
    * @returns {string} The text.
    */
-  function appTileText(app, tapped) {
-    if (appsAwaitingChannel.has(appAuthKey(app.name)))
-      return 'A task is setting up ' + app.label + ' as a task channel';
-    if (app.authenticated === true) return connectedAppText(app, tapped);
-    if (appsAwaitingAuth.has(appAuthKey(app.name)))
-      return 'A task is connecting ' + app.label;
-    const how = tapped
-      ? 'Tap again to connect.'
-      : 'Click to connect in a new task';
-    return app.authenticated === false
-      ? app.label + (tapped ? ' is' : ':') + ' not connected. ' + how
-      : app.label + ': status unknown (' + app.error + '). ' + how;
+  function appTileText(app) {
+    const channels = appChannels(app);
+    let state = app.label + ': status unknown (' + app.error + ')';
+    if (appAwaits(appsAwaitingChannel, app))
+      state = 'A task is setting up ' + app.label + ' as a task channel';
+    else if (appAwaits(appsAwaitingAuth, app))
+      state = 'A task is connecting ' + app.label;
+    else if (channels.some(channel => channel.error))
+      state = app.label + ': its task channel is failing';
+    else if (channels.length)
+      state =
+        app.label +
+        ': takes tasks from ' +
+        channels.flatMap(channel => channel.chats).join(', ');
+    else if (app.accounts.length > 1)
+      state = app.label + ': ' + app.accounts.length + ' accounts connected';
+    else if (app.authenticated === true) state = app.label + ': connected';
+    else if (app.authenticated === false) state = app.label + ': not connected';
+    return (
+      state +
+      (app.accounts.length
+        ? '. Click to manage its accounts'
+        : '. Click to add an account')
+    );
   }
 
   /**
    * Paint on its tile what the tile of *app* says, and whether a task
-   * launched from this page is connecting the app or setting it up as
-   * a task channel: main.css then draws the tile in the working
-   * colour, and it cannot be clicked until a reply finds the app
-   * connected (the channel on) or the wait lapses.
+   * launched from this page is connecting an account of the app or
+   * setting one up as a task channel: main.css then draws the tile in
+   * the working colour, until a reply finds the account connected
+   * (its channel on), its task ends or the wait lapses.
    *
    * @param {HTMLLIElement} tile The app's tile.
    * @param {{name: string, label: string, authenticated: ?boolean,
-   *   error: string}} app The app.
+   *   error: string, accounts: Array<Object>}} app The app.
    */
   function paintAppTile(tile, app) {
     const main = tile.firstChild;
-    const key = appAuthKey(app.name);
-    if (appsAwaitingAuth.has(key) || appsAwaitingChannel.has(key)) {
-      tile.classList.add('connecting');
-      main.disabled = true;
-    }
-    main.title = appTileText(app, false);
+    tile.classList.toggle(
+      'connecting',
+      appAwaits(appsAwaitingAuth, app) || appAwaits(appsAwaitingChannel, app),
+    );
+    main.title = appTileText(app);
     main.setAttribute('aria-label', main.title);
   }
 
   /**
+   * Draw *tile* as the one whose accounts window is open, or as any
+   * other: main.css outlines its logo, and its button says whether it
+   * is expanded.
+   *
+   * @param {HTMLLIElement} tile The tile.
+   * @param {boolean} open Whether its window is open.
+   */
+  function setAppTileOpen(tile, open) {
+    tile.classList.toggle('is-open', open);
+    tile.firstChild.setAttribute('aria-expanded', String(open));
+  }
+
+  /**
    * The Connectors grid's tile of *app*: its logo in a button.  A
-   * click launches the task connecting an app that is not connected,
-   * and asks what to do with a connected one (onAppsClick).  The logo
-   * of a connected app that takes tasks from a chat carries a badge,
-   * which main.css draws in the error colour (`.is-failing`) when the
-   * channel's last check failed.
+   * click opens the window of the app's accounts, or closes it
+   * (onAppsClick).  The logo of an app with an account that takes
+   * tasks from a chat carries a badge, which main.css draws in the
+   * error colour (`.is-failing`) when the last check of such a
+   * channel failed.
    *
    * @param {{name: string, label: string, authenticated: ?boolean,
-   *   error: string, channel?: ?{chats: Array<string>, error: string}}} app
-   *   The app.
+   *   error: string, accounts: Array<{name: string,
+   *   channel: ?{chats: Array<string>, error: string}}>}} app The app.
    * @returns {HTMLLIElement} The tile.
    */
   function appTile(app) {
-    const connected = app.authenticated === true;
     const tile = document.createElement('li');
     tile.className =
       'app-tile ' +
-      (connected
+      (app.authenticated === true
         ? 'connected'
         : app.authenticated === false
           ? 'disconnected'
@@ -13462,9 +14360,10 @@
     main.className = 'app-tile-main';
     main.type = 'button';
     const logo = appLogo(app);
-    if (connected && app.channel) {
+    const channels = appChannels(app);
+    if (channels.length) {
       const badge = sidebarPanelSpan(
-        app.channel.error
+        channels.some(channel => channel.error)
           ? 'app-channel-badge is-failing'
           : 'app-channel-badge',
         '',
@@ -13475,74 +14374,82 @@
     main.appendChild(logo);
     tile.appendChild(main);
     paintAppTile(tile, app);
+    setAppTileOpen(tile, Boolean(appWindow) && appWindow.kissApp === app.name);
     return tile;
   }
 
   /**
    * Write the Connectors status line: what the tile the pointer is at
-   * says, else the tile with the keyboard focus, else what an app
-   * action under way is doing (appsAction), else the text at rest
-   * (appsSummary, in the error colour when it tells what went wrong).
-   * While the line tells of an app action (appsActionTold) it names
-   * no tile.  A tile's
-   * text keeps to one line (main.css `.names-tile`): a second line
-   * would push the grid down, from under the pointer.  The line is a
-   * live region for the summaries only: of a tile a screen reader reads
+   * says, else the tile with the keyboard focus, else, in the error
+   * colour, everything that went wrong: with the app actions
+   * (appActions), each failure once (two accounts may fail alike),
+   * and with the text at rest when that tells of a failure
+   * (appsFailed: a button pressed while the daemon is away,
+   * appsOffline); then what the action sent last is doing, when one
+   * is under way.  So no action under way, no other account's
+   * failure and no press that sent nothing takes a failure off the
+   * line.  With nothing wrong and nothing under way the line is the
+   * text at rest (appsSummary).  While the line tells of the app
+   * actions (appsActionTold) it names no tile.  A tile's text
+   * keeps to one line (main.css `.names-tile`): a second line would
+   * push the grid down, from under the pointer.  The line is a live
+   * region for the summaries only: of a tile a screen reader reads
    * the tile's own label, and would read the line's copy of it after
-   * that.
+   * that.  A summary may take a line more than a tile's text, of the
+   * room an open window has under it (refitAppWindow).
    */
   function showAppsStatus() {
     const focused = appsList.querySelector('.app-tile-main:focus-visible');
     const tile = appsActionTold
       ? null
       : appTilePointed || (focused && focused.parentElement);
+    const notes = Array.from(appActions.values());
+    const wrong = new Set(
+      notes.filter(note => note.failed).map(note => note.told),
+    );
+    if (appsFailed) wrong.add(appsSummary);
+    const underWay = notes.filter(note => !note.failed).pop();
+    const told = Array.from(wrong);
+    if (underWay) told.push(underWay.told);
     appsStatusLine.setAttribute('aria-live', tile ? 'off' : 'polite');
     appsStatusLine.textContent = tile
-      ? appTileText(appsShown.get(tile.dataset.app), appTileTapped)
-      : appsAction || appsSummary;
+      ? appTileText(appsShown.get(tile.dataset.app))
+      : told.join(' \u00b7 ') || appsSummary;
     appsStatusLine.classList.toggle('names-tile', Boolean(tile));
-    appsStatusLine.classList.toggle(
-      'is-error',
-      appsFailed && !tile && !appsAction,
-    );
+    appsStatusLine.classList.toggle('is-error', !tile && wrong.size > 0);
+    refitAppWindow();
   }
 
   /**
    * Point at *tile* of the Connectors grid (null: at none): the status
-   * line names it, and main.css draws the tile a tap pointed at
-   * selected.
+   * line names it.
    *
    * @param {?HTMLLIElement} tile The tile.
-   * @param {boolean} tapped Whether a tap points at it, not the mouse
-   *   over it (false with no tile).
    */
-  function pointAtAppTile(tile, tapped) {
-    if (tile === appTilePointed && tapped === appTileTapped) return;
+  function pointAtAppTile(tile) {
+    if (tile === appTilePointed) return;
     if (tile) appsActionTold = false;
-    if (appTilePointed) appTilePointed.classList.remove('is-tapped');
-    if (tapped) tile.classList.add('is-tapped');
     appTilePointed = tile;
-    appTileTapped = tapped;
     showAppsStatus();
   }
 
   /**
    * A pointer moved over the Connectors grid or left it: a mouse
-   * points at the tile under it.  A finger or a pen does not: its tap
-   * points (onAppsClick), and its pointer leaves the grid before the
-   * tap's click.
+   * points at the tile under it (at none over the window of an app's
+   * accounts).  A finger or a pen does not: it cannot hover, and its
+   * tap opens the window, which names the app.
    *
    * @param {PointerEvent} e The grid's pointerover or pointerleave.
    */
   function onAppsHover(e) {
     if (e.pointerType === 'mouse')
-      pointAtAppTile(e.target.closest('.app-tile'), false);
+      pointAtAppTile(e.target.closest('.app-tile'));
   }
 
   /**
    * The focus came to a tile of the Connectors grid: the status line
    * names the tile, also when it told of an app action.  The focus
-   * on a choice of the question about an app is on no tile.
+   * in the window of an app's accounts is on no tile.
    *
    * @param {FocusEvent} e The grid's focusin.
    */
@@ -13553,216 +14460,667 @@
   }
 
   /**
-   * A click on the Connectors grid: on the tile of an app that is not
-   * connected it launches the task connecting the app, and on the
-   * tile of a connected one it asks what to do with it (askAboutApp;
-   * not while the daemon is away, when no answer could be acted on,
-   * nor while an app action is under way: the app may be the one
-   * it changes, and the page awaits one action's reply at a time).
-   * A finger cannot hover, so the logo is all its user has seen of the
-   * app, and a task costs money: the first tap on an app that is not
-   * connected only points at the tile, which names the app in the
-   * status line, and a second tap on the same tile connects it; a tap
-   * beside the tiles points at none.  A tap on a connected app asks at
-   * once: the question names the app and costs nothing.  The click of
-   * a key (`detail` 0) is no tap: the tile with the keyboard focus is
-   * named already.
+   * A key pressed on a tile of the Connectors grid: Escape closes the
+   * open window of an app's accounts, as it does in the window, whose
+   * box takes its own keys first (openAppWindow).  The focus stays on
+   * the tile.
+   *
+   * @param {KeyboardEvent} e The grid's keydown.
+   */
+  function onAppsKey(e) {
+    if (e.target.closest('.app-tile')) pressOnEscape(e, '.app-accounts-close');
+  }
+
+  /**
+   * A click on the Connectors grid: on the tile of an app it opens
+   * the window of the app's accounts (openAppWindow), and on the tile
+   * whose window is open it closes that window.  Opening costs
+   * nothing and the window names the app, so a finger, which has seen
+   * no more of the app than its logo, opens it with one tap too.  A
+   * click in the window is the window's own.
    *
    * @param {MouseEvent} e The click.
    */
   function onAppsClick(e) {
     const tile = e.target.closest('.app-tile');
-    const tap = appsPointerTaps && e.detail > 0;
-    const again = tile === appTilePointed && appTileTapped;
-    if (tap && !again) pointAtAppTile(tile, Boolean(tile));
-    if (!tile || !tile.querySelector('button:enabled')) return;
-    const app = appsShown.get(tile.dataset.app);
-    if (app.authenticated === true) {
-      if (daemonConnected && !appsAction) askAboutApp(tile, app);
-    } else if (!tap || again) {
-      launchAppTask(app, appsAwaitingAuth, appAuthPrompt(app));
-    }
+    if (!tile) return;
+    if (appWindow && appWindow.previousElementSibling === tile)
+      closeAppWindow(true);
+    else openAppWindow(tile, appsShown.get(tile.dataset.app));
   }
 
   /**
-   * Ask what to do with connected *app*, in the Connectors grid
+   * Open the window of *app*'s accounts in the Connectors grid
    * itself: a box right after the app's *tile*, which main.css lays
-   * under the tile's row (`.app-ask`).  Of an app that takes tasks
-   * from a chat: whether to stop that channel.  Of any other: whether
-   * to use it to send tasks and receive their results (an app with a
-   * gateway mode; a task then sets the channel up, appChannelPrompt)
-   * or to disconnect it.  Cancel is the focused choice, and the one
-   * Escape takes; a press on a choice closes the question
-   * (onAppQuestionClick).  Asking about another app moves the
-   * question there.  The box notes the app it asks about: it goes
-   * when a reply finds the app changed (renderAppsStatus).
+   * under the tile's row (`.app-accounts`).  In it a group named by
+   * its title, "<Label> accounts": the close button, which gets the
+   * keyboard and which Escape presses (it is the first
+   * `[data-inline-cancel]` of the box; the question of a row and the
+   * form that adds an account take their own Escape; on a tile,
+   * onAppsKey presses it); the rows of the accounts (paintAppWindow);
+   * and "Add account" (onAppAccountAdd).  Opening the window of
+   * another app closes this one.
    *
    * @param {HTMLLIElement} tile The app's tile.
-   * @param {{name: string, label: string, gateway?: boolean,
-   *   channel?: ?{chats: Array<string>, error: string}}} app The app.
+   * @param {{name: string, label: string}} app The app.
    */
-  function askAboutApp(tile, app) {
-    closeAppQuestion(false);
-    // What each choice does, its label and its look: the one a press
-    // of Enter would be expected to take is filled, the one that
-    // undoes the sign-in is drawn as a deletion.
-    const filled = 'sidebar-confirm-yes sidebar-inline-form-save';
-    const disconnect = ['disconnect', 'Disconnect', 'sidebar-confirm-yes'];
-    let message;
-    let choices;
-    if (app.channel) {
-      message =
-        PRODUCT_NAME +
-        ' takes tasks from ' +
-        app.channel.chats.join(', ') +
-        ' on ' +
-        app.label +
-        ' and replies there with the results. Stop this channel?' +
-        (app.channel.error
-          ? '\n\nIts last check failed: ' + app.channel.error
-          : '');
-      choices = [['stopChannel', 'Stop channel', filled]];
-    } else if (app.gateway) {
-      message =
-        app.label +
-        ' is connected. Use it to send tasks to ' +
-        PRODUCT_NAME +
-        ' and receive the results there, or disconnect it?';
-      choices = [['useForTasks', 'Use for tasks', filled], disconnect];
-    } else {
-      message = app.label + ' is connected. Disconnect it?';
-      choices = [disconnect];
-    }
-    choices.push(['cancel', 'Cancel', 'sidebar-confirm-no']);
+  function openAppWindow(tile, app) {
+    closeAppWindow(false);
     const box = document.createElement('li');
-    box.className = 'app-ask';
-    box.kissApp = app;
-    box.appendChild(sidebarPanelSpan('app-ask-title', app.label));
-    const text = sidebarPanelSpan('app-ask-message', message);
-    text.id = 'app-ask-message';
-    box.appendChild(text);
-    const buttons = document.createElement('div');
-    buttons.className = 'sidebar-inline-form-buttons';
-    for (const [choice, label, look] of choices) {
-      const button = document.createElement('button');
-      button.type = 'button';
-      button.className = look;
-      button.dataset.choice = choice;
-      button.textContent = label;
-      // A screen reader reads the question with the choice in focus.
-      button.setAttribute('aria-describedby', text.id);
-      buttons.appendChild(button);
-    }
-    const cancel = buttons.lastChild;
-    cancel.setAttribute('data-inline-cancel', 'true');
-    box.appendChild(buttons);
-    box.addEventListener('click', onAppQuestionClick);
+    box.className = 'app-accounts';
+    box.kissApp = app.name;
+    // The box is an item of the grid's list: the group is inside it.
+    const pane = mkEl('div', 'app-accounts-window');
+    pane.setAttribute('role', 'group');
+    pane.setAttribute('aria-labelledby', 'app-accounts-title');
+    const head = mkEl('div', 'app-accounts-head');
+    const title = sidebarPanelSpan(
+      'app-accounts-title',
+      app.label + ' accounts',
+    );
+    title.id = 'app-accounts-title';
+    head.appendChild(title);
+    const close = sidebarRowButton(
+      'sidebar-item-edit app-accounts-close',
+      APP_WINDOW_CLOSE_SVG,
+      'Close ' + app.label + ' accounts',
+      () => closeAppWindow(true),
+    );
+    close.setAttribute('data-inline-cancel', 'true');
+    head.appendChild(close);
+    pane.appendChild(head);
+    pane.appendChild(mkEl('ul', 'sidebar-panel-list app-accounts-list'));
+    pane.appendChild(mkEl('div', 'sidebar-panel-sub app-accounts-empty'));
+    const add = mkEl('button', 'sidebar-confirm-no app-accounts-add');
+    add.type = 'button';
+    add.textContent = 'Add account';
+    add.setAttribute('aria-label', 'Add a ' + app.label + ' account');
+    add.addEventListener('click', onAppAccountAdd);
+    pane.appendChild(add);
+    pane.appendChild(mkEl('div', 'sidebar-panel-sub app-accounts-reason'));
+    box.appendChild(pane);
     box.addEventListener('keydown', onInlineConfirmKey);
     tile.after(box);
-    appQuestion = box;
-    // While it asks, the grid's body is tall enough for the question
-    // under its tile's row, all of it in view: the share a body gets
-    // of a phone's drawer is shorter than that.  Measured in
-    // fractions of a pixel and rounded up: the whole pixels of
-    // offsetTop and offsetHeight can add up to one too few, and the
-    // scroll below would then cut the top off the tile.
-    appsList.style.minHeight =
-      Math.ceil(
-        box.getBoundingClientRect().bottom - tile.getBoundingClientRect().top,
-      ) + 'px';
+    appWindow = box;
+    setAppTileOpen(tile, true);
+    paintAppWindow();
     box.scrollIntoView({block: 'nearest'});
-    cancel.focus({preventScroll: true});
+    close.focus({preventScroll: true});
   }
 
   /**
-   * A click in the question about an app (askAboutApp): a press on a
-   * choice closes the question, the focus back on the app's tile, and
-   * does what the choice says.  "Use for tasks" launches the task
-   * that sets the app up as a task channel, Cancel does nothing, and
-   * any other choice is the action of that name, sent to the machine
-   * the subpanels show (sendAppAction).
-   *
-   * @param {MouseEvent} e The click.
+   * Paint the open window of an app's accounts (with none open:
+   * nothing) from the app as the grid shows it, the tasks at work on
+   * its accounts and the app actions under way on them.  It lists a
+   * row per connected account, then one per account that a task
+   * launched from this page is connecting; with none, a line says so,
+   * or why the accounts are not known.  Each row is its account's
+   * (paintedAccountRow): one that shows what it showed is left where
+   * it is, with the question it asks and the keyboard in it, whatever
+   * the reply tells of another account or another app; only a row
+   * that changed is built anew, and only the row of an account that
+   * is gone leaves.  The foot follows (paintAppWindowFoot), and the
+   * grid's body is made tall enough for the window (fitAppWindow).
+   * The keyboard stays in the window: when the control that had it is
+   * gone or takes none (a button disabled while its action is under
+   * way), the close button takes it.
    */
-  function onAppQuestionClick(e) {
-    const button = e.target.closest('button');
-    if (!button) return;
-    const app = e.currentTarget.kissApp;
-    const choice = button.dataset.choice;
-    closeAppQuestion(true);
-    if (choice === 'useForTasks')
-      launchAppTask(app, appsAwaitingChannel, appChannelPrompt(app));
-    else if (choice !== 'cancel') sendAppAction(app, choice);
-  }
-
-  /**
-   * Close the question about an app, if one is asked: its box leaves
-   * the grid, whose body is back at the height of its share.
-   *
-   * @param {boolean} refocus Whether the focus goes back to the tile
-   *   the question was asked from, as a closing toast's goes to its
-   *   opener, unless the user has moved it to another part of the
-   *   page.  Not for a grid that is about to be held, nor for a
-   *   question that is asked anew.
-   */
-  function closeAppQuestion(refocus) {
-    const box = appQuestion;
+  function paintAppWindow() {
+    const box = appWindow;
     if (!box) return;
-    appQuestion = null;
+    const app = appsShown.get(box.kissApp);
+    const held = box.contains(document.activeElement);
+    const list = box.querySelector('.app-accounts-list');
+    const prefix = appAuthKey(app.name, '');
+    const old = Array.from(list.children);
+    const shown = app.accounts.map(account => [account, false]);
+    for (const key of appsAwaitingAuth.keys()) {
+      if (key.startsWith(prefix))
+        shown.push([{name: key.slice(prefix.length), channel: null}, true]);
+    }
+    const rows = shown.map(([account, connecting]) =>
+      paintedAccountRow(
+        app,
+        account,
+        connecting,
+        old.find(was => was.dataset.rowKey === account.name),
+      ),
+    );
+    // A row that stays is not taken out of the list, which would
+    // cost it the keyboard: the rows that go leave, then the new ones
+    // go in between the ones that stay.
+    for (const was of old) {
+      if (!rows.includes(was)) was.remove();
+    }
+    rows.forEach((painted, at) => {
+      if (list.children[at] !== painted)
+        list.insertBefore(painted, list.children[at] || null);
+    });
+    const empty = box.querySelector('.app-accounts-empty');
+    empty.hidden = rows.length > 0;
+    empty.textContent =
+      app.authenticated === false
+        ? 'No account is connected yet.'
+        : 'The accounts could not be checked (' + app.error + ').';
+    paintAppWindowFoot(app);
+    const active = document.activeElement;
+    if (held && (!box.contains(active) || active.hidden))
+      box.querySelector('.app-accounts-close').focus({preventScroll: true});
+    fitAppWindow();
+  }
+
+  /**
+   * The row of *account* in the open window of *app*'s accounts, as
+   * it is to be shown now: *old*, the row the window has of the
+   * account, when it was painted from the same (a row notes it,
+   * `kissPainted`: the account as the daemon reports it, the task at
+   * work on it and whether an action on it is under way); else a row
+   * built anew (appAccountRow), in the place of the old one when
+   * there is one.  The new row asks the Delete / Cancel question that
+   * the old one was asking, and its button of the old one's kind (of
+   * its class) takes over the keyboard that the old one's had.
+   *
+   * @param {{name: string, label: string, gateway?: boolean}} app The app.
+   * @param {{name: string,
+   *   channel: ?{chats: Array<string>, error: string}}} account The
+   *   account.
+   * @param {boolean} connecting Whether a task is connecting it.
+   * @param {HTMLLIElement=} old The row the window has of it.
+   * @returns {HTMLLIElement} The row.
+   */
+  function paintedAccountRow(app, account, connecting, old) {
+    const key = appAuthKey(app.name, account.name);
+    const painted = JSON.stringify([
+      app.label,
+      app.gateway,
+      account,
+      connecting,
+      appsAwaitingChannel.has(key),
+      appActionUnderWay(key),
+    ]);
+    if (old && old.kissPainted === painted) return old;
+    // A row whose account a task was connecting had no question.
+    const asked = old && old.querySelector('.sidebar-item-confirm');
+    const row = appAccountRow(
+      app,
+      account,
+      connecting,
+      Boolean(asked) && asked.style.display !== 'none',
+    );
+    row.kissPainted = painted;
+    if (old) {
+      const active = document.activeElement;
+      const heir =
+        old.contains(active) && row.querySelector('.' + active.className);
+      old.replaceWith(row);
+      if (heir) heir.focus({preventScroll: true});
+    }
+    return row;
+  }
+
+  /**
+   * Withdraw the Delete / Cancel questions of the rows under *row* in
+   * the window of an app's accounts: each has its trash back.  The
+   * Delete of *row* was pressed, and once its account is gone the
+   * rows under it come up to where that Delete was: the second click
+   * of a double click, or of an impatient one, would answer the
+   * question of the row that comes there, and delete its account too
+   * (as openDeleteConfirms keeps no unanswered question under another).
+   *
+   * @param {HTMLLIElement} row The row whose Delete was pressed.
+   */
+  function withdrawQuestionsUnder(row) {
+    for (
+      let under = row.nextElementSibling;
+      under;
+      under = under.nextElementSibling
+    ) {
+      const question = under.querySelector('.sidebar-item-confirm');
+      // A row whose account a task is connecting has none.
+      if (question) {
+        question.style.display = 'none';
+        question.previousElementSibling.style.display = '';
+      }
+    }
+  }
+
+  /**
+   * The row of *account* in the window of *app*'s accounts: its name,
+   * then its buttons, and under them what it does or what is being
+   * done to it.  An account that a task is connecting has no button
+   * yet.  A connected one has "Stop channel" when it takes tasks from
+   * a chat (sendAppAction), "Use for tasks" when its app has a gateway
+   * mode and it does not (a task then sets the channel up,
+   * appChannelPrompt; no button while that task runs), and the trash,
+   * whose Delete / Cancel question disconnects the account and
+   * withdraws the questions of the rows under it
+   * (withdrawQuestionsUnder).  While an action on the account is
+   * under way its buttons are disabled, the Delete of its question
+   * too: one action at a time is sent on an account.  Every button's
+   * label names the account and the app.
+   *
+   * @param {{name: string, label: string, gateway?: boolean}} app The app.
+   * @param {{name: string,
+   *   channel: ?{chats: Array<string>, error: string}}} account The
+   *   account.
+   * @param {boolean} connecting Whether a task is connecting it.
+   * @param {boolean} asking Whether the row asks its Delete / Cancel
+   *   question, as the row it is built in the place of did.
+   * @returns {HTMLLIElement} The row.
+   */
+  function appAccountRow(app, account, connecting, asking) {
+    const key = appAuthKey(app.name, account.name);
+    const of = 'the account ' + account.name + ' of ' + app.label;
+    const channel = account.channel;
+    const settingUp = appsAwaitingChannel.has(key);
+    const row = mkEl('li', 'sidebar-panel-row app-account');
+    row.dataset.rowKey = account.name;
+    const top = mkEl('div', 'sidebar-panel-row-top');
+    top.appendChild(sidebarPanelSpan('sidebar-panel-name', account.name));
+    row.appendChild(top);
+    let state = '';
+    if (connecting) state = 'A task is connecting this account\u2026';
+    else if (settingUp)
+      state = 'A task is setting this account up for tasks\u2026';
+    else if (channel)
+      state =
+        'takes tasks from ' +
+        channel.chats.join(', ') +
+        (channel.error ? '. Its last check failed: ' + channel.error : '');
+    if (state)
+      row.appendChild(
+        sidebarPanelSpan(
+          channel && channel.error
+            ? 'sidebar-panel-sub is-failing'
+            : 'sidebar-panel-sub',
+          state,
+        ),
+      );
+    if (connecting) return row;
+    const busy = appActionUnderWay(key);
+    if (!settingUp && (channel || app.gateway)) {
+      const button = sidebarRowButton(
+        'app-account-channel',
+        '',
+        channel ? 'Stop the task channel of ' + of : 'Use ' + of + ' for tasks',
+        () =>
+          channel
+            ? sendAppAction(app, account.name, 'stopChannel')
+            : launchAppTask(
+                app,
+                account.name,
+                appsAwaitingChannel,
+                appChannelPrompt(app, account.name),
+              ),
+      );
+      button.textContent = channel ? 'Stop channel' : 'Use for tasks';
+      button.disabled = busy;
+      top.appendChild(button);
+    }
+    const del = makeSidebarDeleteConfirm({
+      ariaLabel: 'Delete ' + of,
+      onConfirm: () => {
+        withdrawQuestionsUnder(row);
+        // Nothing was sent (the daemon is away): the question folds
+        // back.
+        if (!sendAppAction(app, account.name, 'disconnect'))
+          hideSidebarDeleteConfirm(del.delBtn, del.confirmWrap);
+      },
+    });
+    del.delBtn.disabled = busy;
+    if (asking) {
+      showSidebarDeleteConfirm(del.delBtn, del.confirmWrap);
+      del.confirmWrap.firstChild.disabled = busy;
+    }
+    del.confirmWrap.firstChild.setAttribute('aria-label', 'Delete ' + of);
+    del.confirmWrap.lastChild.setAttribute('aria-label', 'Keep ' + of);
+    top.appendChild(del.delBtn);
+    top.appendChild(del.confirmWrap);
+    return row;
+  }
+
+  /**
+   * Paint the foot of the open window for *app*: "Add account" and,
+   * for an app that has one account on its machine (`oneAccount`),
+   * the sentence that says why.  The button is away while its form is
+   * open, and for such an app once its account is connected or a task
+   * is connecting it.  An open form is told of the accounts the app
+   * has now (paintAppAccountHint).
+   *
+   * @param {{name: string, oneAccount?: string,
+   *   accounts: Array<Object>}} app The app.
+   */
+  function paintAppWindowFoot(app) {
+    const form = appWindow.querySelector('form');
+    const taken = app.accounts.length > 0 || appAwaits(appsAwaitingAuth, app);
+    appWindow.querySelector('.app-accounts-add').hidden =
+      Boolean(form) || (Boolean(app.oneAccount) && taken);
+    const reason = appWindow.querySelector('.app-accounts-reason');
+    reason.textContent = app.oneAccount || '';
+    reason.hidden = !app.oneAccount;
+    if (form) paintAppAccountHint();
+  }
+
+  /**
+   * Make the grid's body tall enough for the open window under its
+   * tile's row, all of it in view: the share a body gets of a phone's
+   * drawer is shorter than that.  Measured in fractions of a pixel
+   * and rounded up: the whole pixels of offsetTop and offsetHeight
+   * can add up to one too few, and a scroll to the window would then
+   * cut the top off the tile.  A window of many accounts needs more
+   * than the panel has once every other body is at its smallest, and
+   * the panel cuts off what does not fit in it: the body then gets
+   * what the panel has, to the fraction of a pixel (metaPanelCut: a
+   * fraction left over is cut off the bottom strip), and scrolls to
+   * the rest of the window, from where it was scrolled to (the taller
+   * body of the measurement has less to scroll and would leave it
+   * further up).
+   */
+  function fitAppWindow() {
+    const box = appWindow;
+    const scrolled = appsList.scrollTop;
+    const needed = Math.ceil(
+      box.getBoundingClientRect().bottom -
+        box.previousElementSibling.getBoundingClientRect().top,
+    );
+    appsList.style.minHeight = needed + 'px';
+    appsList.style.minHeight = Math.max(0, needed - metaPanelCut()) + 'px';
+    appsList.scrollTop = scrolled;
+  }
+
+  /**
+   * Fit the grid's body to the open window again (fitAppWindow), if
+   * one is open, when the room for it may have changed: the panel was
+   * resized (a narrower one wraps the window's lines, a shorter one
+   * has less to give) or the status line over the grid was rewritten
+   * and takes another number of lines.
+   */
+  function refitAppWindow() {
+    if (appWindow) fitAppWindow();
+  }
+
+  /**
+   * The name an account gets from the *text* typed for it, as a
+   * machine accepts one (channel_accounts.checked): lower case
+   * letters, digits and "_", every run of anything else between them
+   * one "_", a letter or a digit first, at most 32 characters.  What
+   * is such a name already stays as it is.
+   *
+   * @param {string} text What was typed.
+   * @returns {string} The name, '' when the text has none in it.
+   */
+  function appAccountName(text) {
+    return text
+      .toLowerCase()
+      .replace(/[^a-z0-9_]+/g, ' ')
+      .trim()
+      .replace(/ +/g, '_')
+      .replace(/^_+/, '')
+      .slice(0, 32);
+  }
+
+  /**
+   * "Add account" in the open window.  An app that has one account
+   * on its machine has no name to ask for: the task that connects
+   * `default` is launched at once.  For any other app the form that
+   * asks the new account's name opens in the button's place
+   * (openAppAccountForm).
+   */
+  function onAppAccountAdd() {
+    const app = appsShown.get(appWindow.kissApp);
+    if (app.oneAccount)
+      launchAppTask(
+        app,
+        'default',
+        appsAwaitingAuth,
+        appAuthPrompt(app, 'default'),
+      );
+    else openAppAccountForm(app);
+  }
+
+  /**
+   * Open, in the place of "Add account", the form that adds an
+   * account to *app*: its name (`default` while that account is not
+   * connected, selected so that typing replaces it), the line that
+   * says what the account will be called or why it cannot be added
+   * (paintAppAccountHint, which labels Add with that name too), Add
+   * (or Enter; submitAppAccount) and Cancel (or Escape;
+   * closeAppAccountForm).
+   *
+   * @param {{name: string, label: string,
+   *   accounts: Array<{name: string}>}} app The app.
+   */
+  function openAppAccountForm(app) {
+    const form = sidebarInlineForm(
+      [
+        {
+          key: 'account',
+          label: 'Name of the new ' + app.label + ' account',
+          value: app.accounts.some(account => account.name === 'default')
+            ? ''
+            : 'default',
+        },
+      ],
+      submitAppAccount,
+      closeAppAccountForm,
+    );
+    const field = form.elements.account;
+    field.spellcheck = false;
+    field.setAttribute('autocomplete', 'off');
+    field.setAttribute('autocapitalize', 'off');
+    field.addEventListener('input', paintAppAccountHint);
+    const buttons = form.querySelector('.sidebar-inline-form-buttons');
+    buttons.firstElementChild.textContent = 'Add';
+    buttons.lastElementChild.setAttribute(
+      'aria-label',
+      'Cancel adding a ' + app.label + ' account',
+    );
+    const hint = mkEl('div', 'sidebar-panel-sub app-account-hint');
+    hint.setAttribute('role', 'status');
+    form.insertBefore(hint, buttons);
+    appWindow.querySelector('.app-accounts-add').before(form);
+    paintAppWindowFoot(app);
+    fitAppWindow();
+    // All of the window where the body has the room for it, else the
+    // form at least.
+    appWindow.scrollIntoView({block: 'nearest'});
+    form.scrollIntoView({block: 'nearest'});
+    focusFirstFormField(form);
+    field.select();
+  }
+
+  /**
+   * Say in the open form what its account will be called, the name
+   * made of what is typed (appAccountName), or why it cannot be
+   * added: the text has no name in it, the account is connected, or a
+   * task is connecting it.  Add is disabled then.  Its label names
+   * the account it adds, as the buttons of a row name theirs.
+   */
+  function paintAppAccountHint() {
+    const form = appWindow.querySelector('form');
+    const app = appsShown.get(appWindow.kissApp);
+    const name = appAccountName(form.elements.account.value);
+    let refusal = '';
+    if (!name) refusal = 'Give the account a name of letters, digits and "_".';
+    else if (app.accounts.some(account => account.name === name))
+      refusal = 'The account "' + name + '" is connected already.';
+    else if (appsAwaitingAuth.has(appAuthKey(app.name, name)))
+      refusal = 'A task is connecting the account "' + name + '".';
+    form.querySelector('.app-account-hint').textContent =
+      refusal || 'It will be called "' + name + '".';
+    const add = form.querySelector('.sidebar-inline-form-save');
+    add.disabled = Boolean(refusal);
+    add.setAttribute(
+      'aria-label',
+      (name ? 'Add the account ' + name + ' of ' : 'Add an account of ') +
+        app.label,
+    );
+  }
+
+  /**
+   * Add, or Enter, in the form: the form closes and the task that
+   * connects the account of that name is launched in a new chat
+   * (launchAppTask), where the window's row of the account says so.
+   * While the daemon is away no task is launched and the form stays
+   * as it is.
+   *
+   * @param {{account: string}} values What the form holds.
+   * @returns {boolean} Whether the task was launched.
+   */
+  function submitAppAccount(values) {
+    const app = appsShown.get(appWindow.kissApp);
+    const account = appAccountName(values.account);
+    const launched = launchAppTask(
+      app,
+      account,
+      appsAwaitingAuth,
+      appAuthPrompt(app, account),
+    );
+    if (launched) closeAppAccountForm();
+    return launched;
+  }
+
+  /**
+   * Close the form that adds an account: "Add account" is back in its
+   * place, with the keyboard when the form had it.
+   */
+  function closeAppAccountForm() {
+    const form = appWindow.querySelector('form');
+    const held = form.contains(document.activeElement);
+    form.remove();
+    paintAppWindowFoot(appsShown.get(appWindow.kissApp));
+    fitAppWindow();
+    if (held)
+      appWindow.querySelector('.app-accounts-add').focus({preventScroll: true});
+  }
+
+  /**
+   * Close the window of an app's accounts, if one is open: its box
+   * leaves the grid, whose body is back at the height of its share,
+   * and its tile is drawn as any other.
+   *
+   * @param {boolean} refocus Whether the focus goes back to the
+   *   window's tile, as a closing toast's goes to its opener, unless
+   *   the user has moved it to another part of the page.  Not for a
+   *   grid that is about to be held, nor for a window that moves to
+   *   another tile.
+   */
+  function closeAppWindow(refocus) {
+    const box = appWindow;
+    if (!box) return;
+    appWindow = null;
+    const tile = box.previousElementSibling;
     const active = document.activeElement;
     const elsewhere =
       active && active !== document.body && !box.contains(active);
-    // The focus moves before the box goes: taken from a choice, it
-    // stays a keyboard's focus on the tile (:focus-visible).
-    if (refocus && !elsewhere) box.previousElementSibling.firstChild.focus();
+    // The focus moves before the box goes: taken from a button of the
+    // window, it stays a keyboard's focus on the tile (:focus-visible).
+    if (refocus && !elsewhere) tile.firstChild.focus();
+    setAppTileOpen(tile, false);
     box.remove();
     appsList.style.minHeight = '';
   }
 
   /**
-   * Send the app action *action* on *app* (`stopChannel`,
-   * `disconnect`: a choice of the question about the app) to the
-   * machine the subpanels show: its reply is that machine's fresh
-   * `appsStatus` (handleAppsStatus), with what went wrong when
-   * something did.  Until then the action is under way: the status
-   * line says so (appsAction, appsActionTold) and the refresh button
-   * spins, whatever a poll's reply paints meanwhile.  What went wrong
-   * with an action before it is told no more: at rest the line is
-   * back at the count of the apps shown.  Nothing is sent while the
-   * daemon is away, like a refresh.
+   * Whether the daemon is away, when no task can be launched from the
+   * window of an app's accounts and no action sent (sendMessage holds
+   * a prompt back then, and the action's reply would never come): the
+   * status line says so, next to what went wrong with an app action
+   * before (showAppsStatus: nothing was sent, so that is the last
+   * that is known of its account), until the first reply after the
+   * reconnect rewrites the text at rest, also when that one finds no
+   * tile changed (renderAppsStatus).
+   *
+   * @returns {boolean} Whether it is away.
+   */
+  function appsOffline() {
+    if (daemonConnected) return false;
+    appsSummary = 'Not connected. Try again when the connection is back.';
+    appsFailed = true;
+    appsActionTold = true;
+    appsPainted = '';
+    showAppsStatus();
+    return true;
+  }
+
+  /**
+   * Send the app action *action* (`stopChannel`, `disconnect`: a
+   * button of the account's row, appAccountRow) on *account* of *app*
+   * to the machine the subpanels show: its reply is that machine's
+   * fresh `appsStatus` (handleAppsStatus), with what went wrong when
+   * something did.  Until then the action is under way (appActions):
+   * the row's buttons are disabled, the status line says so
+   * (appsActionTold) and the refresh button spins, whatever a poll's
+   * reply paints meanwhile.  What went wrong with the action before
+   * it on the account is told no more, and at rest the line is back
+   * at the count of the apps shown.  Nothing is sent while the daemon
+   * is away (appsOffline).
    *
    * @param {{name: string, label: string}} app The app.
+   * @param {string} account The account's name.
+   * @param {string} action The action.
+   * @returns {boolean} Whether the action was sent.
+   */
+  function sendAppAction(app, account, action) {
+    if (appsOffline()) return false;
+    api.appAction(
+      panelCommand({action: action, app: app.name, account: account}),
+    );
+    noteAppActionUnderWay(app, account, action);
+    return true;
+  }
+
+  /**
+   * Note that app action *action* on *account* of *app* is under way
+   * (sendAppAction; resumeAppActions for one the transport sends
+   * after a reconnect): the newest thing the status line tells.
+   *
+   * @param {{name: string, label: string}} app The app.
+   * @param {string} account The account's name.
    * @param {string} action The action.
    */
-  function sendAppAction(app, action) {
-    if (!daemonConnected) return;
-    api.appAction(panelCommand({action: action, app: app.name}));
-    appsAction =
-      (action === 'disconnect'
-        ? 'Disconnecting '
-        : 'Stopping the task channel of ') +
-      app.label +
-      '\u2026';
+  function noteAppActionUnderWay(app, account, action) {
+    const key = appAuthKey(app.name, account);
+    // The newest note: taken out first, it goes in last.
+    appActions.delete(key);
+    appActions.set(key, {
+      app: app.name,
+      account: account,
+      told:
+        (action === 'disconnect'
+          ? 'Disconnecting '
+          : 'Stopping the task channel of ') +
+        app.label +
+        (account === 'default' ? '' : ' (' + account + ')') +
+        '\u2026',
+      failed: false,
+    });
     appsSummary = appsCountText(Array.from(appsShown.values()));
     appsFailed = false;
     appsActionTold = true;
     setRefreshSpin(appsRefreshBtn, true);
+    paintAppWindow();
     showAppsStatus();
   }
 
   /**
-   * A pointer went down somewhere in the page: its kind tells whether
-   * the click it makes is a tap (onAppsClick), and away from the
-   * Connectors grid it ends a tap's pointing at a tile.  The tap's
-   * `pointerdown` says so, not its click: Safari on an iPhone makes no
-   * click of a tap on what cannot be clicked.
+   * The daemon connection is back.  An app action the transport has
+   * yet to send (an `appAction` among *unconfirmed*: its button was
+   * pressed as the socket was closing, before the page heard of the
+   * drop) goes out on this connection, once, and is answered: it is
+   * under way again on the machine the subpanels show, and its
+   * account's row offers no second one on top of it.  The others
+   * went out on the connection that died (abandonAppAction).
    *
-   * @param {PointerEvent} e The pointer going down.
+   * @param {Array<Object>=} unconfirmed The commands the transport
+   *     still owes the daemon (the `daemonStatus` event's).
    */
-  function onPagePointerDown(e) {
-    appsPointerTaps = e.pointerType !== 'mouse';
-    if (appTileTapped && !appsList.contains(e.target))
-      pointAtAppTile(null, false);
+  function resumeAppActions(unconfirmed) {
+    for (const cmd of Array.isArray(unconfirmed) ? unconfirmed : []) {
+      const app = cmd && cmd.type === 'appAction' && appsShown.get(cmd.app);
+      if (app && String(cmd.machine || '') === panelsMachine)
+        noteAppActionUnderWay(app, cmd.account, cmd.action);
+    }
   }
 
   /**
@@ -13784,53 +15142,73 @@
    * subpanel (handleAppsStatus passes the replies whose apps are to
    * be painted): a grid of logo tiles, connected apps first, then the
    * rest alphabetically.  A connected app's tile is its logo in the
-   * brand's colours, with a badge when the app takes tasks from a
-   * chat, and a click on it asks what to do with the app; any other
-   * app's is greyed out, and a click launches the task connecting it.
+   * brand's colours, with a badge when an account of the app takes
+   * tasks from a chat; any other app's is greyed out.  A click on a
+   * tile opens the window of the app's accounts (openAppWindow).
    * A reply that changes no tile builds none, so the tile under the
    * pointer, the one with the focus and the grid's scroll position
-   * outlive the poll, and so does the question about an app, with the
-   * focus it holds.  A question about an app the reply finds changed
-   * is closed: it is void (its Use for tasks would set up a second
-   * channel when the first has come up since).
+   * outlive the poll.  So does the open window, with what is typed
+   * and asked in it and the focus it holds: the tiles a reply builds
+   * go in around it, and its rows are painted anew only when the
+   * reply finds its app, a task at work on it or an action on it
+   * changed (paintAppWindow).  The window of an app the reply does
+   * not name is closed.
+   *
+   * An account the reply finds connected is awaited no more, and
+   * neither is the task channel of an account that has one.
    *
    * The status line's text at rest is rewritten by the reply to an
-   * app action, whose `error` is then on the line, which names no
-   * tile (appsActionTold), and by a poll's reply that brings news:
-   * other tiles, or an `error`.  A poll's reply without news leaves
-   * the line as it is: one in flight during an action is read right
-   * after it and follows its reply, whose failure stays on the line.
-   * While an app action is under way the line and the refresh
-   * button's spin are the action's (sendAppAction), whatever is
+   * app action and by a poll's reply that brings news: other tiles,
+   * or an `error`.  A poll's reply without news leaves the line as it
+   * is.  What went wrong with an app action is not that text: it is
+   * its account's (appActions, where handleAppsStatus notes it), on
+   * the line, which then names no tile (appsActionTold), until the
+   * account is acted on again or a reply finds the account changed
+   * or gone since the failure was painted.  The reply to an action
+   * on another account, the news of another app and a poll in flight
+   * during the action leave it there.  While an app action is under
+   * way the refresh button spins (sendAppAction), whatever is
    * painted.
    *
    * @param {{apps: Array<Object>, error?: string, action?: string,
    *   run?: string, serial?: number}} ev The reply.
+   * @param {string} answered The key (appAuthKey) of the account
+   *   whose app action the reply answers, '' for a poll's reply.
    */
-  function renderAppsStatus(ev) {
+  function renderAppsStatus(ev, answered) {
     ensureSidebarPanelsPoll();
     releaseView(appsList);
-    setRefreshSpin(appsRefreshBtn, Boolean(appsAction));
+    setRefreshSpin(appsRefreshBtn, appActionsUnderWay());
     appsRun = String(ev.run || '');
     appsSerial = Number(ev.serial) || 0;
-    const apps = (Array.isArray(ev.apps) ? ev.apps : []).slice();
+    const apps = (Array.isArray(ev.apps) ? ev.apps : []).map(appWithAccounts);
+    // What went wrong with an action was said of the account as the
+    // first reply painted since lists it (`was`): the reply that
+    // tells of the failure, or the next one when that had no apps to
+    // paint, which shows what the action did before it failed.  It is
+    // told no more once a reply finds the account changed or gone.
+    for (const [key, note] of appActions) {
+      if (!note.failed) continue;
+      const listed = appAccountText(apps, note);
+      if (!('was' in note)) note.was = listed;
+      else if (note.was !== listed) appActions.delete(key);
+    }
     for (const app of apps) {
-      if (app.authenticated === true)
-        appsAwaitingAuth.delete(appAuthKey(app.name));
-      if (app.channel) appsAwaitingChannel.delete(appAuthKey(app.name));
+      for (const account of app.accounts) {
+        const key = appAuthKey(app.name, account.name);
+        appsAwaitingAuth.delete(key);
+        if (account.channel) appsAwaitingChannel.delete(key);
+      }
     }
     apps.sort(
       (a, b) =>
         (b.authenticated === true) - (a.authenticated === true) ||
         String(a.label).localeCompare(String(b.label)),
     );
-    // The closing question hands the focus back to the tile it was
-    // asked from, and the tile built below takes it over.
-    if (appQuestion) {
-      const asked = appQuestion.kissApp;
-      const now = apps.find(app => app.name === asked.name);
-      if (JSON.stringify(now) !== JSON.stringify(asked)) closeAppQuestion(true);
-    }
+    // Its tile goes with the tiles rebuilt below, and no other could
+    // take the focus the window holds.
+    if (appWindow && !apps.some(app => app.name === appWindow.kissApp))
+      closeAppWindow(false);
     // The apps awaited are keyed by machine: the same reply from
     // another machine has other tiles being connected.
     const painted = JSON.stringify([
@@ -13841,38 +15219,40 @@
     ]);
     const news = painted !== appsPainted || ev.error || ev.action;
     if (news) {
-      appsSummary = String(ev.error || '') || appsCountText(apps);
-      appsFailed = Boolean(ev.error);
+      // The `error` of an action's reply is its account's (appActions).
+      const error = answered ? '' : String(ev.error || '');
+      appsSummary = error || appsCountText(apps);
+      appsFailed = Boolean(error);
     }
-    // Whether the line goes on telling of an app action: as it did,
-    // while one is under way or the reply has no news; else only of
-    // the failure of the action this reply answers.
+    // Whether the line goes on telling of the app actions: of the
+    // failure that this reply reports, whatever tile it named; else
+    // as it did, while there is something to tell of them or the
+    // reply has no news.
     const told =
-      appsAction || !news ? appsActionTold : Boolean(ev.action) && appsFailed;
+      Boolean(answered && ev.error) ||
+      (appsActionTold && Boolean(appActions.size || !news));
     if (painted !== appsPainted) {
       appsPainted = painted;
       appTilePointed = null;
-      appTileTapped = false;
-      // The app whose tile has the focus: its new tile takes it over
-      // (the reply to an app action rebuilds the tile its question
-      // was asked from), unless that one cannot be clicked.
+      // The app whose tile has the focus: its new tile takes it over.
       const focused = appsList.contains(document.activeElement)
-        ? document.activeElement.parentElement.dataset.app
-        : '';
+        ? document.activeElement.closest('.app-tile')
+        : null;
       appsShown.clear();
       for (const old of appsList.querySelectorAll('.app-tile')) old.remove();
-      // The new tiles go in around the question, which stays in the
+      // The new tiles go in around the window, which stays in the
       // grid, right after its app's tile, with the focus it holds.
-      let before = appQuestion;
+      let before = appWindow;
       for (const app of apps) {
         appsShown.set(app.name, app);
         const tile = appTile(app);
         appsList.insertBefore(tile, before);
-        if (before && app.name === before.kissApp.name) before = null;
-        if (app.name === focused && !tile.firstChild.disabled)
+        if (before && app.name === before.kissApp) before = null;
+        if (focused && app.name === focused.dataset.app)
           tile.firstChild.focus({preventScroll: true});
       }
     }
+    paintAppWindow();
     // Set last: the focus a tile built above took over is no move of
     // the user's to a tile (onAppsFocus).
     appsActionTold = told;
@@ -13906,110 +15286,223 @@
    * Its apps are painted (renderAppsStatus) unless they were read
    * before the ones shown (appsReplyIsOld), or it answers an app
    * action and has none (a daemon whose action raised read none).
-   * The reply to an app action (it names the `action`; the page
-   * has one under way at a time) is the action's outcome whatever its
-   * age: the action is over, a reply that is not painted still tells
-   * what went wrong (endAppAction), and the Schedule subpanel is asked
-   * again, as it lists the channel jobs the action removed, also when
-   * the disconnect after them failed.  A poll's reply that is not
-   * painted is dropped whole.
+   * The reply to an app action (it names the `action`, the `app` and
+   * the `account`; a daemon older than accounts names no account and
+   * acted on `default`) is the action's outcome whatever its age: the
+   * action is over, what went wrong with it (`error`) is noted of its
+   * account (appActions), the newest thing the line has to tell, also
+   * when the reply is not painted (endAppAction), and the Schedule
+   * subpanel is asked again, as it lists the channel jobs the action
+   * removed, also when the disconnect after them failed.  A poll's
+   * reply that is not painted is dropped whole.
    *
    * @param {{apps?: Array<Object>, error?: string, action?: string,
-   *   run?: string, serial?: number}} ev The reply.
+   *   app?: string, account?: string, run?: string,
+   *   serial?: number}} ev The reply.
    */
   function handleAppsStatus(ev) {
     const paint = !appsReplyIsOld(ev) && (!ev.action || Array.isArray(ev.apps));
     if (!ev.action) {
-      if (paint) renderAppsStatus(ev);
+      if (paint) renderAppsStatus(ev, '');
       return;
     }
-    if (paint) {
-      appsAction = '';
-      renderAppsStatus(ev);
-    } else {
-      endAppAction(String(ev.error || ''));
-    }
+    const account = ev.account || 'default';
+    const key = appAuthKey(ev.app, account);
+    appActions.delete(key);
+    if (ev.error)
+      appActions.set(key, {
+        app: ev.app,
+        account: account,
+        told: String(ev.error),
+        failed: true,
+      });
+    if (paint) renderAppsStatus(ev, key);
+    else endAppAction(Boolean(ev.error));
     api.getCronJobs(panelCommand());
   }
 
   /**
-   * An app action is over and its answer paints no apps: the
-   * refresh button rests, and the status line tells what went wrong
-   * (*error*), as after a painted reply, or is back at its text at
-   * rest.
+   * The account that *note* (appActions) is about as *apps* list it,
+   * as text: what the replies painted after a failure are compared
+   * by, to tell whether one finds the account changed
+   * (renderAppsStatus).
    *
-   * @param {string} error What went wrong, '' when the action went
-   *   through.
+   * @param {Array<{name: string, accounts: Array<Object>}>} apps The
+   *   apps (appWithAccounts).
+   * @param {{app: string, account: string}} note The note.
+   * @returns {string|undefined} The account as JSON, undefined when
+   *   the apps list none of that name.
    */
-  function endAppAction(error) {
-    appsAction = '';
-    setRefreshSpin(appsRefreshBtn, false);
-    if (error) {
-      appsSummary = error;
-      appsFailed = true;
-    }
-    appsActionTold = Boolean(error);
+  function appAccountText(apps, note) {
+    const app = apps.find(listed => listed.name === note.app);
+    return JSON.stringify(
+      app && app.accounts.find(account => account.name === note.account),
+    );
+  }
+
+  /**
+   * An app action is over and its answer paints no apps: the refresh
+   * button rests unless another action is under way, the row of its
+   * account has its buttons back (paintAppWindow), and the status
+   * line goes on as after a painted reply (renderAppsStatus): it
+   * tells what went wrong when the action *failed*, whatever tile it
+   * named, else of the app actions as it did while there is something
+   * to tell of them.
+   *
+   * @param {boolean} failed Whether the action failed.
+   */
+  function endAppAction(failed) {
+    setRefreshSpin(appsRefreshBtn, appActionsUnderWay());
+    appsActionTold = failed || (appsActionTold && appActions.size > 0);
+    paintAppWindow();
     showAppsStatus();
   }
 
   /**
-   * The daemon connection dropped: the reply to an app action under
-   * way will not come, so the action is over for the page.  The line
-   * keeps saying what was under way, now as its text at rest, and the
-   * grid matches no reply any more: the first one after the reconnect
-   * rewrites the line, also when it finds no tile changed
-   * (renderAppsStatus).
+   * The daemon connection dropped: the replies to the app actions
+   * under way will not come, so the actions are over for the page.
+   * The line keeps saying what was under way, of the action sent
+   * last, now as its text at rest, and the grid matches no reply any
+   * more: the first one after the reconnect rewrites the line, also
+   * when it finds no tile changed (renderAppsStatus).  What went
+   * wrong with an action before stays its account's, and is what the
+   * line tells then (showAppsStatus).
    */
   function abandonAppAction() {
-    if (!appsAction) return;
-    appsSummary = appsAction;
+    const underWay = Array.from(appActions.keys()).filter(appActionUnderWay);
+    if (!underWay.length) return;
+    appsSummary = appActions.get(underWay[underWay.length - 1]).told;
     appsFailed = false;
-    appsAction = '';
+    for (const key of underWay) appActions.delete(key);
     appsPainted = '';
+    paintAppWindow();
+    showAppsStatus();
   }
 
   /**
    * Take *text*, an `error` event's, for the answer to the app
-   * action under way when it is a daemon saying it does not know the
+   * actions under way when it is a daemon saying it does not know the
    * command.  Such a daemon is older than this page (one updated on
    * disk and not yet restarted keeps serving the new page) and sends
-   * no `appsStatus` for the action: the action is over, and the status
-   * line says what to do about it.  With no action under way (it is
-   * over for the page: another machine is shown by now) the refusal
-   * tells nothing.
+   * no `appsStatus` for an action: the actions are over, and the
+   * status line says what to do about it, as its text at rest.  With
+   * no action under way (it is over for the page: another machine is
+   * shown by now) the refusal tells nothing.
    *
    * @param {string} text The event's text.
    */
   function noteAppActionRefusal(text) {
-    if (appsAction && text === 'Unknown command: appAction')
-      endAppAction(
-        'This server runs an older version, without connector actions. Restart it to finish the update.',
-      );
+    if (!appActionsUnderWay() || text !== 'Unknown command: appAction') return;
+    appActions.clear();
+    appsSummary =
+      'This server runs an older version, without connector actions. Restart it to finish the update.';
+    appsFailed = true;
+    endAppAction(true);
   }
 
   /**
-   * The prompt of the task that connects *app*: Sorcar hands it to the
-   * app's own agent (run_agent), which drives the most autonomous
-   * sign-in the service offers.  The page (an OAuth consent, a
-   * device-code approval, a developer console) opens in the user's own
-   * browser, where they are signed in already; in their Chrome the
-   * agent completes it itself (use_my_chrome) and polls for the result,
-   * so the user is asked only for a password or a code of theirs (a
-   * device code the service issued to the sign-in is the agent's to
-   * enter, and the prompt tells the two apart).
+   * The run options that name *account* to an app's agent
+   * (`workspace`), as a prompt writes them: JSON, whatever the name
+   * holds.  An account's name is a text (appWithAccounts) and most
+   * are letters, digits and "_" (appAccountName), but a Slack
+   * workspace from before the names had that rule may have a quote
+   * or a backslash in its name: written as JSON text, the name makes
+   * options that parse to it.  The prompts quote the name the same
+   * way where they speak of the account.
+   *
+   * @param {string} account The account's name.
+   * @returns {string} The options.
+   */
+  function appRunOptions(account) {
+    return '{"workspace": ' + JSON.stringify(account) + '}';
+  }
+
+  /**
+   * How a prompt tells Sorcar to run *app*'s own agent on *account*:
+   * run_agent with the app as its agent and, for any account but
+   * `default`, the run options that name the account (appRunOptions).
+   *
+   * @param {{name: string}} app The app.
+   * @param {string} account The account's name.
+   * @returns {string} The words.
+   */
+  function appRunAgent(app, account) {
+    return (
+      'run_agent with agent "' +
+      app.name +
+      '"' +
+      (account === 'default' ? '' : ' and options ' + appRunOptions(account))
+    );
+  }
+
+  /**
+   * The paragraph of a prompt about *account* of *app* that tells
+   * which account the task is for, after the prompt's first line:
+   * none for `default`, the account a run of the app's agent works on
+   * unless it is told another.
    *
    * @param {{name: string, label: string}} app The app.
+   * @param {string} account The account's name.
+   * @param {string} more What else the task does for such an account.
+   * @returns {Array<string>} The paragraph's lines.
+   */
+  function appAccountNote(app, account, more) {
+    if (account === 'default') return [];
+    return [
+      '',
+      'This is about the account ' +
+        JSON.stringify(account) +
+        ', one of the accounts ' +
+        PRODUCT_NAME +
+        ' keeps of ' +
+        app.label +
+        ' on this machine: pass options ' +
+        appRunOptions(account) +
+        ' to every run_agent of the "' +
+        app.name +
+        '" agent (a run without them works on the account "default"). ' +
+        more,
+    ];
+  }
+
+  /**
+   * The prompt of the task that connects *account* of *app*: Sorcar
+   * hands it to the app's own agent (run_agent, on that account),
+   * which drives the most autonomous sign-in the service offers.  The
+   * page (an OAuth consent, a device-code approval, a developer
+   * console) opens in the user's own browser, where they are signed
+   * in already; in their Chrome the agent completes it itself
+   * (use_my_chrome) and polls for the result, so the user is asked
+   * only for a password or a code of theirs (a device code the
+   * service issued to the sign-in is the agent's to enter, and the
+   * prompt tells the two apart).
+   *
+   * @param {{name: string, label: string}} app The app.
+   * @param {string} account The account's name.
    * @returns {string} The task prompt.
    */
-  function appAuthPrompt(app) {
+  function appAuthPrompt(app, account) {
     return [
-      'Connect my ' +
+      'Connect ' +
+        (account === 'default'
+          ? ''
+          : 'the account ' + JSON.stringify(account) + ' of ') +
+        'my ' +
         app.label +
         ' app: authenticate the "' +
         app.name +
-        '" third-party agent (run_agent with agent "' +
-        app.name +
-        '").',
+        '" third-party agent (' +
+        appRunAgent(app, account) +
+        ').',
+      ...appAccountNote(
+        app,
+        account,
+        'Other accounts of ' +
+          app.label +
+          ' may be connected already: do not reuse the sign-in of one of them, and ask me which ' +
+          app.label +
+          ' account (which user, workspace or bot) this one is when you cannot tell.',
+      ),
       '',
       'Do everything you can yourself; I should only have to enter a password or a code:',
       '- Reuse anything already on this machine first (existing tokens, CLI logins, config files, environment variables).',
@@ -14047,23 +15540,28 @@
     setMetaDrawerOpen(false);
     if (submit) sendMessage();
     else focusInputWithRetry(true);
-    retireIdleChat(left, false);
+    retireIdleChat(left);
   }
 
   /**
-   * The prompt of the task that makes connected *app* a task channel:
-   * Sorcar asks which chat takes the tasks and who may send them,
-   * looks the ids up through the app's own agent and has the cron
-   * agent schedule the always-on gateway, whose job the daemon then
-   * reports as the app's `channel` (the badge on its tile).
+   * The prompt of the task that makes connected *account* of *app* a
+   * task channel: Sorcar asks which chat takes the tasks and who may
+   * send them, looks the ids up through the app's own agent and has
+   * the cron agent schedule the always-on gateway of that account,
+   * whose job the daemon then reports as the account's `channel` (the
+   * badge on the app's tile).
    *
    * @param {{name: string, label: string}} app The app.
+   * @param {string} account The account's name.
    * @returns {string} The task prompt.
    */
-  function appChannelPrompt(app) {
+  function appChannelPrompt(app, account) {
     const agent = '"' + app.name + '" agent';
+    const named = account !== 'default';
     return [
-      'Set up my ' +
+      'Set up ' +
+        (named ? 'the account ' + JSON.stringify(account) + ' of ' : '') +
+        'my ' +
         app.label +
         ' app as a task channel for ' +
         PRODUCT_NAME +
@@ -14072,6 +15570,13 @@
         ' chat, ' +
         PRODUCT_NAME +
         ' runs it on this machine and replies in that chat with the result.',
+      ...appAccountNote(
+        app,
+        account,
+        'The gateway belongs to that account too: have the cron agent schedule it with the workspace ' +
+          JSON.stringify(account) +
+          '.',
+      ),
       '',
       'This is an always-on gateway of the "' +
         app.name +
@@ -14080,9 +15585,9 @@
         app.label +
         ' chat takes the tasks (a channel, a group, a direct chat)? Use the ' +
         agent +
-        ' (run_agent with agent "' +
-        app.name +
-        '") to list my chats when that helps me choose, and to turn a name into the id of the chat.',
+        ' (' +
+        appRunAgent(app, account) +
+        ') to list my chats when that helps me choose, and to turn a name into the id of the chat.',
       '- Who may send tasks there? By default only me: find my own user id on ' +
         app.label +
         ' through the ' +
@@ -14096,36 +15601,45 @@
         ': the first check answers every message of an allowed sender that has no reply yet (up to the latest 50), and with pairing on it sends a code to every other sender. If there are such messages, tell me how many and ask whether to go on or to use an empty chat instead.',
       '- Then hand it to the cron agent (run_agent with agent "cron"): an always-on ' +
         app.name +
-        ' gateway on that chat id, checked every minute, with that allow list and pairing setting. Do not write the command yourself, and never schedule it as a prompt job.',
+        ' gateway ' +
+        (named ? 'of the workspace ' + JSON.stringify(account) + ' ' : '') +
+        'on that chat id, checked every minute, with that allow list and pairing setting. Do not write the command yourself, and never schedule it as a prompt job.',
       '- Verify it: have the cron agent run the job once now and report the outcome. If the check fails (the bot is not in the chat, a permission is missing, the chat id is wrong), fix the cause and run it again; if you cannot, have the job removed and tell me what blocks it.',
       '',
       'Finish by telling me in two or three lines where to write a task and who may, and that the ' +
         app.label +
-        ' icon in the Connectors panel now carries a badge: a click on it stops the channel.',
+        ' icon in the Connectors panel now carries a badge: a click on it lists the accounts of ' +
+        app.label +
+        ', where "Stop channel" stops the channel.',
     ].join('\n');
   }
 
   /**
-   * Launch *prompt* as a task about *app* in a new chat and note in
-   * *awaiting* that the app waits for its outcome (appsAwaitingAuth: to
-   * be connected; appsAwaitingChannel: to be a task channel) and in
-   * which tab, unless it waits already on the machine the subpanels
-   * show.  Its tile is then drawn working, until a reply reports the
-   * outcome or the task ends (endAppTaskWait).  While the daemon is
-   * away nothing is launched
-   * (sendMessage holds prompts back then), like the refresh buttons:
-   * marking the app as waiting without a task would leave its tile
-   * dead until the wait lapsed.
+   * Launch *prompt* as a task about *account* of *app* in a new chat
+   * and note in *awaiting* that the account waits for its outcome
+   * (appsAwaitingAuth: to be connected; appsAwaitingChannel: to be a
+   * task channel) and in which tab.  The app's tile is then drawn
+   * working and the account's row in the open window says what the
+   * task is doing, until a reply reports the outcome or the task ends
+   * (endAppTaskWait); the window offers no second task for the
+   * account meanwhile.  While the daemon is away nothing is launched
+   * (appsOffline): marking the account as waiting without a task
+   * would leave its row dead until the wait lapsed.
    *
    * @param {{name: string, label: string}} app The app.
-   * @param {Map<string, number>} awaiting The wait to note the app in.
+   * @param {string} account The account's name.
+   * @param {Map<string, Object>} awaiting The wait to note the
+   *   account in.
    * @param {string} prompt The task prompt.
+   * @returns {boolean} Whether the task was launched.
    */
-  function launchAppTask(app, awaiting, prompt) {
-    const key = appAuthKey(app.name);
-    if (!daemonConnected || awaiting.has(key)) return;
+  function launchAppTask(app, account, awaiting, prompt) {
+    if (appsOffline()) return false;
     openNewChatWithPrompt(prompt, true);
-    awaiting.set(key, {at: Date.now(), tab: activeTabId});
+    awaiting.set(appAuthKey(app.name, account), {
+      at: Date.now(),
+      tab: activeTabId,
+    });
     // The tile is painted waiting here, not from a reply: the grid
     // matches none any more, so the next one builds it, also when the
     // wait is over by then (renderAppsStatus).
@@ -14134,16 +15648,18 @@
       '.app-tile[data-app="' + app.name + '"]',
     );
     if (tile) paintAppTile(tile, app);
+    paintAppWindow();
     showAppsStatus();
+    return true;
   }
 
   /**
-   * The task of chat tab *tabId* ended: an app that waited for it
+   * The task of chat tab *tabId* ended: an account that waited for it
    * (launchAppTask) waits no more, and the machine the subpanels show
    * is asked what came of it, with a new probe after a connect task.
-   * The reply repaints the tile: with the app connected or its badge
-   * when the task did its job, and usable again when it was abandoned
-   * or failed.
+   * The reply repaints the tile and the open window: with the account
+   * connected or its channel when the task did its job, and without
+   * the task's row when it was abandoned or failed.
    *
    * @param {string|undefined} tabId The tab whose task ended.
    */
@@ -14161,8 +15677,10 @@
   // ---- Recommendations subpanel ----
   //
   // The next tasks the 6-hourly `/recommendations` cron job
-  // suggested from the last day's task history (the daemon's
-  // `recommendations` reply, sidebar_panels.recommendations_report),
+  // suggested from the task history and the connected apps' messages,
+  // without those the user ran, whatever became of the run (the
+  // daemon's `recommendations` reply,
+  // sidebar_panels.recommendations_report),
   // ONE on show at a time: every task is a row of the list, all of
   // them in one grid cell (main.css), and every row but the one on
   // show is inert.  The next row comes on show every
@@ -14172,10 +15690,14 @@
   // beside the list (.recommendation-step) step to the row before and
   // after the one on show at any time.  Activating the row on show
   // puts its task in a new chat's composer, where the user reads it
-  // before sending.  The chevron of the section's header folds the
+  // before sending, and tells the daemon which row was opened
+  // (`recommendationClicked`), which is what the next run learns from.
+  // The chevron of the section's header folds the
   // body away (the metasections block), and the rotation rests until
-  // it is back.  Without a task (none suggested yet, or the machine's
-  // reply is an error) the section is hidden.
+  // it is back.  Without a task (none suggested yet, none still open,
+  // or the machine's reply is an error) the section is hidden.  The
+  // list is asked for with the other subpanels' data and again at the
+  // daemon's task news (refreshRecommendations).
   const RECOMMENDATIONS_CYCLE_MS = 30000;
   /** The index of the row on show. */
   let recommendationShown = 0;
@@ -14198,6 +15720,17 @@
     paintRecommendations(ev.error ? [] : tasks);
     // The card may have come or gone: re-measure the bodies' share.
     applyMetaSectionLayout();
+  }
+
+  /**
+   * The daemon's task news (`tasks_updated`: a task started or ended):
+   * the list may hold what that task asked for, so it is asked for
+   * again at once, not at the next poll, under the poll's conditions
+   * (ensureSidebarPanelsPoll).
+   */
+  function refreshRecommendations() {
+    if (document.hidden || !daemonConnected) return;
+    api.getRecommendations(panelCommand());
   }
 
   /**
@@ -14318,7 +15851,10 @@
 
   /**
    * A click or Enter / Space on a recommendation row: a new chat with
-   * the task in its composer.
+   * the task in its composer.  The daemon of the machine the list is
+   * from is told first which task was opened, its place in the list
+   * and the list's length, so that the next `/recommendations` run
+   * there suggests more of what the user opens.
    *
    * @param {Event} e The click or keydown event.
    */
@@ -14328,6 +15864,14 @@
     const li = target.closest('.recommendation-row');
     if (!li || !li.dataset.task) return;
     e.preventDefault();
+    const rows = Array.from(recommendationsList.children);
+    api.recommendationClicked(
+      panelCommand({
+        task: li.dataset.task,
+        position: rows.indexOf(li) + 1,
+        shown: rows.length,
+      }),
+    );
     openNewChatWithPrompt(li.dataset.task, false);
   }
 
@@ -14784,15 +16328,17 @@
   }
   // sidebarpanels-coverage:end
 
-  // ---- Workspace views: the Explorer and Source Control sections ----
+  // ---- Workspace views: the Explorer and Source Control tabs ----
   //
-  // The remote webapp's task-info panel carries two collapsible
-  // sections for the workspace: Explorer (the file tree, listDir ->
-  // dirListing) and Source Control (gitStatus -> "Changes", gitLog ->
-  // commit "Graph").  Both start `hidden` in chat.html;
+  // The remote webapp's task-info panel carries a collapsible section
+  // for the workspace, Explorer · Source Control, with a tab for each
+  // of its two views: Explorer (the file tree, listDir -> dirListing)
+  // and Source Control (gitStatus -> "Changes", gitLog -> commit
+  // "Graph").  The section starts `hidden` in chat.html;
   // setupWorkspaceViews lifts that.
-  const explorerSection = document.getElementById('meta-explorer');
-  const scmSection = document.getElementById('meta-scm');
+  const workspaceSection = document.getElementById('meta-explorer');
+  const explorerPane = document.getElementById('meta-explorer-pane');
+  const scmPane = document.getElementById('meta-scm-pane');
   const explorerTree = document.getElementById('explorer-tree');
   const scmChangesList = document.getElementById('scm-changes');
   const scmChangesCount = document.getElementById('scm-changes-count');
@@ -14801,9 +16347,10 @@
   const scmGraphCount = document.getElementById('scm-graph-count');
   const scmBranchEl = document.getElementById('scm-branch');
   const scmBodyEl = document.getElementById('scm-body');
-  // Task news that arrived while a view was out of sight (its section
-  // collapsed, the panel hidden behind the drawer or the phone drawer
-  // closed) is remembered here, so the view reloads when it next shows.
+  // Task news that arrived while a view was out of sight (the section
+  // collapsed, the other view's tab picked, the panel hidden behind
+  // the drawer or the phone drawer closed) is remembered here, so the
+  // view reloads when it next shows.
   let explorerDirty = false;
   let scmDirty = false;
 
@@ -14939,37 +16486,39 @@
   }
 
   /**
-   * Whether a workspace section (Explorer or Source Control) is on
-   * screen: the panel is open and the section is shown and expanded.
+   * Whether a workspace view (Explorer or Source Control) is on
+   * screen: the panel is open, the views' section is shown and
+   * expanded, and the view's tab is the picked one.
    *
-   * @param {Element|null} section #meta-explorer or #meta-scm.
+   * @param {Element|null} pane #meta-explorer-pane or #meta-scm-pane.
    */
-  function workspaceViewShown(section) {
+  function workspaceViewShown(pane) {
     return (
-      !!section &&
-      !section.hidden &&
-      !section.classList.contains('collapsed') &&
+      !!pane &&
+      !pane.hidden &&
+      !workspaceSection.hidden &&
+      !workspaceSection.classList.contains('collapsed') &&
       metaPanelIsOpen()
     );
   }
 
   /**
    * Bring the Explorer / Source Control views up to date with the
-   * current workspace.  Called when a section expands or the panel
-   * comes back on screen, when the active tab or the workspace scope
-   * changes (restoreTab, showContentTab, applyWorkspaceScope), and —
-   * with `force` — whenever the daemon reports task news
-   * (refreshHistory), since a finished task may have written files or
-   * committed.
+   * current workspace.  Called when their section expands, a tab of
+   * it is picked or the panel comes back on screen, when the active
+   * tab or the workspace scope changes (restoreTab, showContentTab,
+   * applyWorkspaceScope), and — with `force` — whenever the daemon
+   * reports task news (refreshHistory), since a finished task may
+   * have written files or committed.
    *
    * Only a view on screen reloads right away.  Task news marks BOTH
-   * views dirty first, so a view out of sight (its section collapsed,
-   * the panel hidden) reloads the moment it shows instead of staying
-   * stale.  The Schedule, Connectors, Skills Extensions
-   * Plugins, Spend and Recommendations subpanels follow the same
-   * machine as the views, from here too (syncSidebarPanelsMachine), as
-   * do the model picker and an open settings sheet
-   * (syncModelPickerMachine, syncSettingsMachine).
+   * views dirty first, so a view out of sight (the section collapsed,
+   * the other view's tab picked, the panel hidden) reloads the moment
+   * it shows instead of staying stale.  The Schedule, Connectors,
+   * Skills Extensions Plugins, Spend and Recommendations subpanels
+   * follow the same machine as the views, from here too
+   * (syncSidebarPanelsMachine), as do the model picker and an open
+   * settings sheet (syncModelPickerMachine, syncSettingsMachine).
    *
    * @param {boolean} force Reload even if the workspace is unchanged.
    */
@@ -14982,13 +16531,19 @@
       explorerDirty = true;
       scmDirty = true;
     }
-    if (workspaceViewShown(explorerSection)) {
+    if (workspaceViewShown(explorerPane)) {
       refreshExplorer(explorerDirty);
       explorerDirty = false;
     }
-    if (workspaceViewShown(scmSection)) {
+    if (workspaceViewShown(scmPane)) {
       refreshSourceControl(scmDirty);
       scmDirty = false;
+    } else if (!sidebarWorkDir()) {
+      // No workspace, so nothing to ask git for and no reason to wait
+      // until the view shows: it lets go of the workspace the chat
+      // left now, and with it the count on the section's header,
+      // which is on show whichever tab is picked.
+      requestSourceControl('', sidebarMachine());
     }
   }
 
@@ -15061,6 +16616,9 @@
   function closeMetaDrawerForContent() {
     if (!document.body.classList.contains('remote-desktop'))
       setMetaDrawerOpen(false);
+    // Nor does a panel that fills the window stay over the tab
+    // (media/panelExpand.js).
+    if (window.PanelExpand) window.PanelExpand.close();
   }
 
   const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -15334,7 +16892,7 @@
 
   /** Re-list the Explorer's folders now, or when the view next shows. */
   function reloadExplorerNow() {
-    if (!workspaceViewShown(explorerSection)) {
+    if (!workspaceViewShown(explorerPane)) {
       explorerDirty = true;
       return;
     }
@@ -16275,7 +17833,7 @@
       scmRefreshTimer = null;
       // The view may have gone off screen meanwhile: leave it dirty
       // so it reloads when shown instead of asking git for nothing.
-      if (workspaceViewShown(scmSection)) {
+      if (workspaceViewShown(scmPane)) {
         requestSourceControl(sidebarWorkDir(), sidebarMachine());
       } else {
         scmDirty = true;
@@ -16291,7 +17849,7 @@
    */
   function reloadSourceControlNow() {
     cancelScmRefreshTimer();
-    if (!workspaceViewShown(scmSection)) {
+    if (!workspaceViewShown(scmPane)) {
       scmDirty = true;
       return;
     }
@@ -16398,11 +17956,13 @@
     // repeated or not: nothing else replaces the error it left in the
     // graph while the tree stands still.
     const failedLog = !ev.error && !!scmLog && !!scmLog.error;
-    if (repeat && !failedLog) return;
     // The poll asks for the status alone, so a commit, checkout or
     // reset made outside a task (a terminal) moves a HEAD under the
     // log on hand: the log is re-asked under the same token and the
-    // graph waits for it rather than redrawing the old history.  Not
+    // graph waits for it rather than redrawing the old history.  A
+    // repeated status asks too: the log is a git call of its own, and
+    // one read during a checkout that was undone since disagrees with
+    // every status after it.  Not
     // while this generation's log is still on its way: that one
     // walks from the HEAD this status reports.
     const behind = !scmLogPending && (failedLog || scmLogBehind(ev));
@@ -16446,8 +18006,9 @@
     if (scmPairComplete()) renderScmGraph();
   }
 
-  // The SOURCE CONTROL header's badge counts the working tree's
-  // modified files, so it follows the files as they change: while the
+  // The badge of the Explorer · Source Control header counts the
+  // working tree's modified files, whichever of the two tabs is on
+  // show, so it follows the files as they change: while the
   // page is visible and the daemon connected, the workspace's status
   // is asked for every SCM_BADGE_POLL_MS (the log, which only moves
   // on a commit, is not).
@@ -16464,7 +18025,8 @@
    */
   function pollScmBadge() {
     if (document.hidden || !daemonConnected) return;
-    if (!metaPanelIsOpen() || !scmSection || scmSection.hidden) return;
+    if (!metaPanelIsOpen() || !workspaceSection || workspaceSection.hidden)
+      return;
     const wd = sidebarWorkDir();
     const machine = sidebarMachine();
     if (!wd) return;
@@ -16500,11 +18062,6 @@
     container.appendChild(empty);
   }
 
-  /** The VS Code decoration letter for a status code (its first char). */
-  function scmStatusLetter(status) {
-    return String(status || '').slice(0, 1);
-  }
-
   /**
    * One file row of the Changes list or of an expanded commit.
    *
@@ -16513,7 +18070,8 @@
    * @param {number} depth Indentation level.
    */
   function createScmFileRow(change, repo, depth) {
-    const status = scmStatusLetter(change.status);
+    // The VS Code decoration letter: the status code's first character.
+    const status = String(change.status || '').slice(0, 1);
     const row = document.createElement('div');
     row.className = 'scm-row';
     if (status === 'D') row.classList.add('is-deleted');
@@ -16558,7 +18116,8 @@
 
   /**
    * Show the number of uncommitted files on the Changes row and on the
-   * Source Control header (so it reads while the section is folded).
+   * header of the Explorer · Source Control section (so it reads while
+   * the section is folded or shows the Explorer).
    *
    * @param {number} total The count; 0 clears both.
    */
@@ -18854,13 +20413,18 @@
 
   // ---- Folder picker ----
   //
-  // A modal browser of the host's folders: the path box and the list
+  // A browser of the host's folders: the path box and the list
   // navigate (listDir with a `picker:` token), "Select Folder" makes the
   // folder the workspace — the same pin the chat header's drop-down
   // sets — so the Explorer, the Source Control view and new tasks
   // follow it.  In "Add Folder to Explorer" mode the dialog also offers
   // the working directories selected so far (renderPickerRecentFolders),
   // each added with one click.
+  //
+  // The dialog is a panel in the flow of the page, opened next to what
+  // asked for a folder (placeFolderPicker): it covers nothing, and the
+  // page beside it stays in use.  There is one: opened for something
+  // else, it leaves what it was open for.
   let folderPickerEl = null;
   let folderPickerDir = '';
   let folderPickerSeq = 0;
@@ -18879,6 +20443,14 @@
   ]);
   let folderPickerMode = 'workdir';
   let folderPickerTarget = null;
+  // The control the dialog was opened from, which gets the keyboard
+  // back when the dialog closes (hideFolderPicker).
+  let folderPickerOpener = null;
+  // The tab on screen when the dialog opened: the chat whose working
+  // directory is picked ('workdir' mode) or whose prompt is saved
+  // ('save' mode), whatever is on screen when that happens (on a
+  // phone a file may stand in the chat's place by then).
+  let folderPickerTab = null;
   // 'save' mode.  The prompt to write: the composer's text when its
   // Save button opened the dialog.  The token of the request the
   // dialog waits for ('prompt:<seq>', '' = none): the file's creation
@@ -18888,6 +20460,14 @@
   let promptSaveSeq = 0;
   let promptSaveToken = '';
   let promptSaveFile = '';
+  // The version the daemon gives a file that holds nothing (the
+  // SHA-256 of no bytes: web_server.py _file_version), which is what
+  // the file a save has just had created holds (writePromptFile).
+  const EMPTY_FILE_VERSION =
+    'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+  // The saves that go on without the dialog (supersedeFolderPicker),
+  // by their token: what dialogPromptSave returned of each.
+  const detachedPromptSaves = new Map();
   // The name the dialog proposes for the file.
   const PROMPT_FILE_NAME = 'prompt.md';
   const PROMPT_ROOT_REFUSED =
@@ -18910,13 +20490,19 @@
   let folderPickerListed = '';
   let folderPickerSelectPending = 0; // the listing request (seq) a Select waits for
 
+  /**
+   * The dialog, built on first use: a region named by its title, which
+   * placeFolderPicker puts on the page.
+   * @returns {HTMLElement} The dialog (#folder-picker).
+   */
   function ensureFolderPicker() {
     if (folderPickerEl) return folderPickerEl;
-    const overlay = document.createElement('div');
-    overlay.id = 'folder-picker';
-    overlay.hidden = true;
-    overlay.innerHTML =
-      '<div class="folder-picker-dialog" role="dialog" aria-modal="true" aria-labelledby="folder-picker-title">' +
+    const panel = document.createElement('div');
+    panel.id = 'folder-picker';
+    panel.hidden = true;
+    panel.setAttribute('role', 'region');
+    panel.setAttribute('aria-labelledby', 'folder-picker-title');
+    panel.innerHTML =
       '<div class="folder-picker-hdr"><span id="folder-picker-title">Open Folder</span>' +
       '<button type="button" class="folder-picker-close" aria-label="Close">&times;</button></div>' +
       '<div class="folder-picker-path"><button type="button" class="folder-picker-up" title="Parent folder" aria-label="Parent folder">\u2191</button>' +
@@ -18932,42 +20518,50 @@
       '<div class="folder-picker-replace" hidden><span class="folder-picker-replace-text"></span>' +
       '<button type="button" class="folder-picker-replace-btn">Replace</button></div>' +
       '<div class="folder-picker-actions"><button type="button" class="folder-picker-new-btn">New Folder</button>' +
-      '<button type="button" class="folder-picker-cancel">Cancel</button>' +
-      '<button type="button" class="folder-picker-select">Select Folder</button></div></div>';
-    document.body.appendChild(overlay);
-    folderPickerEl = overlay;
-    const input = overlay.querySelector('.folder-picker-input');
-    overlay
+      '<button type="button" class="folder-picker-cancel" data-inline-cancel>Cancel</button>' +
+      '<button type="button" class="folder-picker-select">Select Folder</button></div>';
+    folderPickerEl = panel;
+    const input = panel.querySelector('.folder-picker-input');
+    panel
       .querySelector('.folder-picker-close')
       .addEventListener('click', closeFolderPicker);
-    overlay
+    panel
       .querySelector('.folder-picker-cancel')
       .addEventListener('click', closeFolderPicker);
     // promptsave-coverage:start
-    overlay
+    panel
       .querySelector('.folder-picker-select')
       .addEventListener('click', selectTypedFolder);
-    overlay
+    panel
       .querySelector('.folder-picker-file-name')
       .addEventListener('keydown', e => {
         if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
         e.preventDefault();
         selectTypedFolder();
       });
-    overlay
+    // A Save that waits for the listing of a folder typed in the path
+    // box (selectPickedFolder) was pressed for the name as it read
+    // then: a name edited since takes that Save back, as a path typed
+    // over does, and the listing only fills the browser.
+    panel
+      .querySelector('.folder-picker-file-name')
+      .addEventListener('input', () => {
+        folderPickerSelectPending = 0;
+      });
+    panel
       .querySelector('.folder-picker-replace-btn')
       .addEventListener('click', replacePromptFile);
     // promptsave-coverage:end
-    overlay.querySelector('.folder-picker-up').addEventListener('click', () => {
+    panel.querySelector('.folder-picker-up').addEventListener('click', () => {
       folderPickerNavigate(parentFolderPath(folderPickerDir));
     });
-    overlay
+    panel
       .querySelector('.folder-picker-new-btn')
       .addEventListener('click', showPickerNewFolder);
-    overlay
+    panel
       .querySelector('.folder-picker-new-create')
       .addEventListener('click', createPickerFolder);
-    overlay
+    panel
       .querySelector('.folder-picker-new-name')
       .addEventListener('keydown', e => {
         if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
@@ -18983,20 +20577,18 @@
     // Like a file dialog: a click highlights a folder (and puts its
     // path in the box, so "Select Folder" picks it), a double-click
     // steps into it.
-    overlay
-      .querySelector('.folder-picker-list')
-      .addEventListener('click', e => {
-        const item = e.target.closest('.folder-picker-item');
-        if (!item) return;
-        overlay.querySelectorAll('.folder-picker-item.selected').forEach(el => {
-          el.classList.remove('selected');
-          el.setAttribute('aria-selected', 'false');
-        });
-        item.classList.add('selected');
-        item.setAttribute('aria-selected', 'true');
-        input.value = item.dataset.path;
+    panel.querySelector('.folder-picker-list').addEventListener('click', e => {
+      const item = e.target.closest('.folder-picker-item');
+      if (!item) return;
+      panel.querySelectorAll('.folder-picker-item.selected').forEach(el => {
+        el.classList.remove('selected');
+        el.setAttribute('aria-selected', 'false');
       });
-    overlay
+      item.classList.add('selected');
+      item.setAttribute('aria-selected', 'true');
+      input.value = item.dataset.path;
+    });
+    panel
       .querySelector('.folder-picker-list')
       .addEventListener('dblclick', e => {
         const item = e.target.closest('.folder-picker-item');
@@ -19005,7 +20597,7 @@
     // A recently opened folder is picked with one click (or Enter /
     // Space); selectPickedFolder still has the daemon list it first,
     // so a folder that has since vanished is reported, not added.
-    const recent = overlay.querySelector('.folder-picker-recent-list');
+    const recent = panel.querySelector('.folder-picker-recent-list');
     recent.addEventListener('click', e => {
       const item = e.target.closest('.workdir-item');
       if (item) selectPickedFolder(item.dataset.path);
@@ -19017,22 +20609,20 @@
       e.preventDefault();
       selectPickedFolder(item.dataset.path);
     });
-    overlay.addEventListener('mousedown', e => {
-      if (e.target === overlay) closeFolderPicker();
+    // Escape in the dialog presses its Cancel and goes no further: the
+    // dialog closes, not the sheet it may sit in (sheetHasInnerPopup).
+    // While the dialog fills the window, the key gives the window back
+    // first.  A press beside the dialog closes nothing.
+    panel.addEventListener('keydown', e => {
+      if (!fillsWindow(panel)) onInlineConfirmKey(e);
     });
-    // Escape closes the dialog wherever focus sits (capture phase, so
-    // no other Escape handler runs while the modal is up).
-    document.addEventListener(
-      'keydown',
-      e => {
-        if (overlay.hidden || e.key !== 'Escape') return;
-        e.preventDefault();
-        e.stopPropagation();
-        closeFolderPicker();
-      },
-      true,
-    );
-    return overlay;
+    // In a form that takes every edit in it for an edit of its fields
+    // (the Settings sheet, a project's panel) the dialog's boxes are
+    // none, like the search box of a list opened there.
+    for (const type of ['input', 'change']) {
+      panel.addEventListener(type, e => e.stopPropagation());
+    }
+    return panel;
   }
 
   /**
@@ -19128,8 +20718,10 @@
       closeFolderPicker();
       pickFieldValue(target, dir);
     } else {
-      // "Open Folder": the folder of the chat on screen.
-      applyPickedWorkDir(dir, folderPickerMachine, activeTabId);
+      // "Open Folder": the folder of the chat the dialog opened on.
+      const tabId = folderPickerTab.id;
+      closeFolderPicker();
+      applyPickedWorkDir(dir, folderPickerMachine, tabId);
     }
     return true;
   }
@@ -19138,12 +20730,17 @@
   /**
    * The composer's Save button: ask where to save the prompt, with a
    * dialog that names the file and browses for its folder, from the
-   * folder and on the machine the Explorer shows.
+   * folder and on the machine the Explorer shows.  The dialog opens
+   * right above the composer; a second press of the button closes it.
    */
   function savePromptAs() {
     if (!inp.value) return;
+    if (inputSaveBtn.getAttribute('aria-expanded') === 'true') {
+      closeFolderPicker();
+      return;
+    }
+    openFolderPicker('save', sidebarMachine(), inputSaveBtn);
     promptToSave = inp.value;
-    openFolderPicker('save', sidebarMachine());
   }
 
   /**
@@ -19214,7 +20811,7 @@
           path: dir,
           name: name,
           workDir: dir,
-          tabId: activeTabId,
+          tabId: folderPickerTab.id,
           token: promptSaveToken,
         },
         folderPickerMachine,
@@ -19231,9 +20828,15 @@
    *     exists?: boolean}} ev The fsResult; `path` is the new file.
    */
   function handlePromptFileCreated(ev) {
+    const detached = detachedPromptSaves.get(String(ev.token));
+    if (detached) {
+      if (ev.error) endDetachedPromptSave(ev);
+      else writePromptFile(ev.path, detached, false);
+      return;
+    }
     if (String(ev.token) !== promptSaveToken) return;
     if (!ev.error) {
-      writePromptFile(ev.path);
+      writePromptFile(ev.path, dialogPromptSave(), false);
       return;
     }
     promptSaveToken = '';
@@ -19243,52 +20846,109 @@
 
   /** "Replace": write the prompt over the file the dialog asked about. */
   function replacePromptFile() {
-    if (beginPromptSave()) writePromptFile(promptSaveFile);
+    if (beginPromptSave())
+      writePromptFile(promptSaveFile, dialogPromptSave(), true);
   }
 
   /**
-   * Have the daemon write the prompt into the file at *path*, which
-   * exists: the save in flight created it, or the user had it
-   * replaced.
+   * The save the dialog has out: the token of its request, the prompt,
+   * the machine the file is on and the tab of the chat that saves it.
+   * @returns {{token: string, text: string, machine: string,
+   *     tab: object}}
+   */
+  function dialogPromptSave() {
+    return {
+      token: promptSaveToken,
+      text: promptToSave,
+      machine: folderPickerMachine,
+      tab: folderPickerTab,
+    };
+  }
+
+  /**
+   * Have the daemon write the prompt of *save* into the file at
+   * *path*, which exists: the save created it, or the user had it
+   * replaced.  The file the save created is written while it is the
+   * empty file that was created (`version`): one that somebody wrote
+   * meanwhile is refused as a conflict, and stays as it is
+   * (handlePromptFileSaved).  Only a file the user had replaced is
+   * written whatever it holds (`force`).
+   * @param {string} path The file.
+   * @param {{token: string, text: string, machine: string,
+   *     tab: object}} save The save (dialogPromptSave).
+   * @param {boolean} replace Whether the user had the file replaced.
+   */
+  function writePromptFile(path, save, replace) {
+    const write = {
+      path: path,
+      content: save.text,
+      tabId: save.tab.id,
+      token: save.token,
+    };
+    if (replace) write.force = true;
+    else write.version = EMPTY_FILE_VERSION;
+    api.saveFile(onMachine(write, save.machine));
+  }
+
+  /**
+   * Say that the prompt is saved in the file at *path*.
    * @param {string} path The file.
    */
-  function writePromptFile(path) {
-    api.saveFile(
-      onMachine(
-        {
-          path: path,
-          content: promptToSave,
-          force: true,
-          tabId: activeTabId,
-          token: promptSaveToken,
-        },
-        folderPickerMachine,
-      ),
-    );
+  function announcePromptSaved(path) {
+    updateNotification({
+      id: 'prompt-saved',
+      message: 'Prompt saved to ' + path,
+      severity: 'info',
+    });
+    // The Explorer may show the folder the file is in.
+    refreshSidebarDataViews(true);
+  }
+
+  /**
+   * The end of a save that went on without the dialog: the prompt is
+   * saved, or a refusal ended the save (a name that is taken, a folder
+   * that is read-only, a disk that is full).  A notification says
+   * which: no dialog is left to say it, or to ask in whether to
+   * replace a file.
+   * @param {{token: string, path: string, error?: string}} ev The
+   *     refused fsResult, or the fileSaved.
+   */
+  function endDetachedPromptSave(ev) {
+    detachedPromptSaves.delete(String(ev.token));
+    if (!ev.error) {
+      announcePromptSaved(ev.path);
+      return;
+    }
+    updateNotification({
+      id: 'prompt-saved',
+      message: 'Prompt not saved: ' + ev.error,
+      severity: 'error',
+    });
   }
 
   /**
    * The daemon's answer to writePromptFile: the dialog closes on a
    * prompt that is saved, with a toast that names the file, and shows
-   * a refusal.
-   * @param {{token: string, ok?: boolean, path: string, error?: string}} ev
-   *     The fileSaved.
+   * a refusal.  Of a file that somebody wrote since the save created
+   * it (`conflict`) the dialog asks whether to replace it, as of a
+   * name that was taken.
+   * @param {{token: string, ok?: boolean, path: string, error?: string,
+   *     conflict?: boolean}} ev The fileSaved.
    */
   function handlePromptFileSaved(ev) {
+    if (detachedPromptSaves.has(String(ev.token))) {
+      endDetachedPromptSave(ev);
+      return;
+    }
     if (String(ev.token) !== promptSaveToken) return;
     promptSaveToken = '';
     if (!ev.ok) {
-      setFolderPickerNote(String(ev.error));
+      if (ev.conflict) askPromptReplace(promptSaveFile);
+      else setFolderPickerNote(String(ev.error));
       return;
     }
     closeFolderPicker();
-    updateNotification({
-      id: 'prompt-saved',
-      message: 'Prompt saved to ' + ev.path,
-      severity: 'info',
-    });
-    // The Explorer may show the folder the file is in.
-    refreshSidebarDataViews(true);
+    announcePromptSaved(ev.path);
   }
   // promptsave-coverage:end
 
@@ -19362,10 +21022,11 @@
   }
 
   /**
-   * Open the folder dialog.  *mode* is 'add' for "Add Folder to
+   * Open the folder dialog, in its place for *mode*
+   * (placeFolderPicker).  *mode* is 'add' for "Add Folder to
    * Explorer..." (the pick becomes an extra top-level folder), 'select'
    * for a "default working directory" drop-down (the pick is selected
-   * in *target*, and the dialog starts in the folder selected there),
+   * in *opener*, and the dialog starts in the folder selected there),
    * 'save' for "Save Prompt" (the composer's prompt is saved in the
    * pick, in the file the dialog names),
    * anything else for "Open Folder" (the pick becomes the working
@@ -19376,14 +21037,23 @@
    * @param {string} mode 'add', 'select', 'save' or 'workdir'.
    * @param {string} [machine] The registered machine whose folders are
    *     listed ('workdir' and 'save' modes); '' or absent for this one.
-   * @param {HTMLButtonElement} [target] The drop-down's button the pick
-   *     goes into ('select' mode).
+   * @param {HTMLElement} [opener] The control the dialog opens for,
+   *     which gets the keyboard back when it closes: the drop-down's
+   *     button the pick goes into ('select' mode), the composer's Save
+   *     button ('save' mode), the chat header's drop-down ('workdir'
+   *     mode); when absent, the focused element (the Explorer's row
+   *     whose menu asked, in 'add' mode).
    */
-  function openFolderPicker(mode, machine, target) {
+  function openFolderPicker(mode, machine, opener) {
     const el = ensureFolderPicker();
+    // Open for something else, the dialog leaves that first.
+    if (!el.hidden) supersedeFolderPicker();
+    folderPickerTab = getTab(activeTabId);
     folderPickerMode = FOLDER_PICKER_LABELS.has(mode) ? mode : 'workdir';
     folderPickerMachine = machine || '';
-    folderPickerTarget = folderPickerMode === 'select' ? target : null;
+    folderPickerOpener = opener || document.activeElement;
+    folderPickerTarget = folderPickerMode === 'select' ? opener : null;
+    placeFolderPicker(el);
     // promptsave-coverage:start
     const [title, button] = FOLDER_PICKER_LABELS.get(folderPickerMode);
     el.querySelector('#folder-picker-title').textContent =
@@ -19393,6 +21063,7 @@
     // The "Save Prompt" dialog names the file too: the keyboard goes
     // to that box, on the name without its extension.
     const saving = folderPickerMode === 'save';
+    inputSaveBtn.setAttribute('aria-expanded', String(saving));
     el.querySelector('.folder-picker-file').hidden = !saving;
     const fileName = el.querySelector('.folder-picker-file-name');
     fileName.value = PROMPT_FILE_NAME;
@@ -19425,15 +21096,115 @@
     }, 0);
   }
 
+  /**
+   * Put the dialog on the page for the mode it opens in, next to what
+   * asked for the folder: right above the composer for the composer's
+   * prompt, under the row of the "Default working directory" button
+   * the pick goes into (in that button's form), at the top of the
+   * Explorer for a folder to add there, and under the chat header for
+   * the chat's working directory.
+   * @param {HTMLElement} el The dialog.
+   */
+  function placeFolderPicker(el) {
+    if (folderPickerMode === 'save') {
+      document.getElementById('composer-panels').appendChild(el);
+    } else if (folderPickerMode === 'select') {
+      folderPickerTarget.closest('.config-defaults-row').after(el);
+    } else if (folderPickerMode === 'add') {
+      explorerPane.insertBefore(el, explorerTree);
+    } else {
+      document.getElementById('chat-panels').prepend(el);
+    }
+  }
+
+  /**
+   * Take the open dialog off the page: the composer's Save button no
+   * longer says it shows it, and the keyboard goes back to what opened
+   * the dialog when it would be stranded in it (focusSheetOpener).
+   * The Save button is on show only while the composer has text
+   * (syncClearBtn): gone, it leaves the keyboard to the composer.
+   */
+  function hideFolderPicker() {
+    const opener =
+      folderPickerOpener === inputSaveBtn && !inp.value
+        ? inp
+        : folderPickerOpener;
+    folderPickerOpener = null;
+    folderPickerEl.hidden = true;
+    inputSaveBtn.setAttribute('aria-expanded', 'false');
+    focusSheetOpener(folderPickerEl, opener);
+  }
+
+  /**
+   * Whether the open dialog holds the keyboard: an Escape is then the
+   * dialog's own (ensureFolderPicker), wherever it sits, and no
+   * sheet's.
+   * @returns {boolean}
+   */
+  function folderPickerFocused() {
+    return (
+      !!folderPickerEl &&
+      !folderPickerEl.hidden &&
+      folderPickerEl.contains(document.activeElement)
+    );
+  }
+
+  /**
+   * The dialog may have left the page with the Projects page it was
+   * open in (the page's tab closed, its project was deleted on another
+   * surface): it closes then, as the model list does (reclaimModelDD),
+   * instead of staying open out of sight.
+   */
+  function reclaimFolderPicker() {
+    if (folderPickerEl && !folderPickerEl.isConnected) closeFolderPicker();
+  }
+
+  /**
+   * The chat pane stands for another chat now (reportChatTab): another
+   * chat took it, or its chat was closed, here or in another window,
+   * under a file that stands in its place.  The dialog open in the
+   * pane, for the working directory of the chat that left or for the
+   * prompt in its composer, goes with that chat.  A chat that comes
+   * back from a file keeps its dialog.
+   */
+  function leaveChatFolderPicker() {
+    if (
+      folderPickerEl &&
+      !folderPickerEl.hidden &&
+      folderPickerTab !== getTab(reportedChatTabId) &&
+      folderPickerEl.closest('#chat-panels, #composer-panels')
+    )
+      supersedeFolderPicker();
+  }
+
   // promptsave-coverage:start
+  /**
+   * Close the dialog and forget what it was open for: no answer still
+   * on its way is the dialog's any more.
+   */
   function closeFolderPicker() {
     folderPickerSelectPending = 0;
     folderPickerTarget = null;
+    folderPickerTab = null;
     folderPickerNewSeq++;
     // The answer to a save in flight finds no dialog.
     promptSaveToken = '';
     promptToSave = '';
-    if (folderPickerEl) folderPickerEl.hidden = true;
+    if (folderPickerEl && !folderPickerEl.hidden) hideFolderPicker();
+  }
+
+  /**
+   * The open dialog leaves what it is open for without the user
+   * closing it: another control takes it (openFolderPicker), or its
+   * chat leaves the pane it is in (leaveChatFolderPicker).
+   * Nobody cancelled a save the daemon has not answered: it goes on
+   * without the dialog (handlePromptFileCreated), so that the file it
+   * creates does not stay empty.
+   */
+  function supersedeFolderPicker() {
+    if (promptSaveToken)
+      detachedPromptSaves.set(promptSaveToken, dialogPromptSave());
+    closeFolderPicker();
   }
 
   /**
@@ -19442,8 +21213,15 @@
    * comes (a late copy is ignored: the new request has a new token).
    * Nor does the answer to a save of the "Save Prompt" dialog, which
    * the transport gave up with the connection: "Save" starts another.
+   * A save that went on without the dialog ends here, and says so.
    */
   function relistFolderPicker() {
+    for (const token of Array.from(detachedPromptSaves.keys())) {
+      endDetachedPromptSave({
+        token: token,
+        error: 'the connection to the server dropped. Save it again.',
+      });
+    }
     if (!folderPickerEl || folderPickerEl.hidden) return;
     promptSaveToken = '';
     folderPickerNavigate(folderPickerDir);
@@ -19540,22 +21318,32 @@
    * folder of a registered *machine* (the drop-down of a chat whose
    * tasks go there) is adopted by that machine's daemon as its working
    * directory, and the chat header follows the daemon's
-   * machineWorkDirs answer (handleMachineWorkDirs).  A listDir check
+   * machineWorkDirs answer (handleMachineWorkDirs): until that answer
+   * the pick is the machine's check in flight (startWorkDirCheck), for
+   * a task sent meanwhile would name the folder being left.  A check
    * still in flight for an earlier pick of the same chat, or machine,
-   * is superseded: its late reply must not undo this one.
+   * is superseded: its late reply must not undo this one.  The prompt
+   * that waited for the folder goes out once the folder is the chat's,
+   * or the machine's (releaseHeldSend); it stays in the box when the
+   * pick is not applied.
    *
    * @param {string} dir The folder, in the daemon's canonical spelling.
    * @param {string} machine The registered machine the folder is on,
    *     '' for this one.
    * @param {string} tabId The chat tab the folder was picked for.
+   * @param {?object} [heldSend] The prompt that waited for the check
+   *     of the folder (heldForWorkDirCheck), if one did.
    */
-  function applyPickedWorkDir(dir, machine, tabId) {
-    endWorkDirCheck(workDirCheckKey(machine, tabId));
-    closeFolderPicker();
+  function applyPickedWorkDir(dir, machine, tabId, heldSend) {
     if (machine) {
-      api.setWorkDir({workDir: dir, machine: machine});
+      api.setWorkDir({
+        workDir: dir,
+        machine: machine,
+        token: startWorkDirCheck(dir, machine, tabId, heldSend),
+      });
       return;
     }
+    endWorkDirCheck(workDirCheckKey(machine, tabId));
     if (tabInProject(tabId)) return;
     const isDefault = samePath(dir, defaultWorkDirForTab(tabId));
     tabWorkDirPicks.delete(tabId);
@@ -19567,6 +21355,7 @@
       ack: armPick(tabId, 'workDir'),
     });
     showSelectedWorkDir(dir);
+    releaseHeldSend(heldSend);
   }
 
   /**
@@ -19631,15 +21420,17 @@
   // MAX_RECENT_WORK_DIRS); the client's copy follows the same cap so
   // the two lists agree between replies.
   const MAX_RECENT_WORK_DIRS = 30;
-  // The listDir checks of a folder picked for a chat (openWorkDir): the
-  // number of the last one sent (its token is 'workdir:<seq>'), and
+  // The checks of a folder picked for a chat: the daemon's listing of
+  // it (openWorkDir) and then, for a folder of a registered machine,
+  // that machine's word that it works there (applyPickedWorkDir).  The
+  // number of the last request sent (its token is 'workdir:<seq>'), and
   // the check in flight of each chat of this machine and of each
   // registered machine (workDirCheckKey) as {seq, path, machine, tabId,
   // timer, heldSend}: the timer that gives it up (abandonWorkDirCheck),
-  // and the prompt that waits for its answer (sendMessage).  A newer
-  // check or a folder taken supersedes the check under the same key
-  // only: per chat here, and per registered machine, the latest folder
-  // gesture decides, and it never changes the outcome for another.
+  // and the prompt that waits for its answer (heldForWorkDirCheck).  A
+  // newer check or a folder taken supersedes the check under the same
+  // key only: per chat here, and per registered machine, the latest
+  // folder gesture decides, and it never changes the outcome for another.
   let workDirCheckSeq = 0;
   const workDirChecks = new Map();
   // How long a check waits for its answer.  One that has none by then
@@ -19685,6 +21476,40 @@
     if (!check) return;
     clearTimeout(check.timer);
     workDirChecks.delete(key);
+  }
+
+  /**
+   * Start the check of folder *dir*, picked for the chat of tab
+   * *tabId*: a request whose answer says whether the daemon lists the
+   * folder (openWorkDir) or whether *machine* works in it now
+   * (applyPickedWorkDir).  It is the check in flight of the chat, or
+   * of that machine, from now on (workDirChecks): an earlier one is
+   * superseded, and one that gets no answer is given up
+   * (abandonWorkDirCheck).  A send of the chat that waits for its
+   * attachments waits for the check's answer from now on
+   * (takeWaitingSend).
+   *
+   * @param {string} dir The folder.
+   * @param {string} machine The registered machine the folder is on,
+   *     '' for this one.
+   * @param {string} tabId The chat tab the folder is picked for.
+   * @param {?object} [heldSend] The prompt that waits for the answer
+   *     already (heldForWorkDirCheck).
+   * @returns {string} The token of the request, which its answer echoes.
+   */
+  function startWorkDirCheck(dir, machine, tabId, heldSend) {
+    const key = workDirCheckKey(machine, tabId);
+    endWorkDirCheck(key);
+    workDirCheckSeq++;
+    workDirChecks.set(key, {
+      seq: workDirCheckSeq,
+      path: dir,
+      machine: machine,
+      tabId: tabId,
+      timer: setTimeout(abandonWorkDirCheck, WORK_DIR_CHECK_STALL_MS, key),
+      heldSend: heldSend || takeWaitingSend(tabId, machine),
+    });
+    return 'workdir:' + workDirCheckSeq;
   }
 
   /**
@@ -19875,15 +21700,23 @@
    * machine's configData tells the same (noteMachineConfig).  The
    * reply to a pick (`set`) that failed is reported like a refused
    * local pick; a failed read is not (the drop-down shows no
-   * directory, "Choose ..." stays a pick away).
+   * directory, "Choose ..." stays a pick away).  The reply to the pick
+   * in flight for the machine (applyPickedWorkDir; it echoes that
+   * request's `token`) ends the wait for it: the prompt that waited
+   * goes out when the machine works in the folder now, and a machine
+   * that kept its own folder refused the pick, which is said.
    *
    * @param {Object} ev The reply (machine, workDir, recentWorkDirs,
-   *     maxBudget, set, error).
+   *     maxBudget, set, token, error).
    */
   function handleMachineWorkDirs(ev) {
     const machine = String(ev.machine || '');
     if (!machine) return;
     machineWorkDirsAsked.delete(machine);
+    const key = workDirCheckKey(machine, '');
+    const pick = workDirChecks.get(key);
+    const answered = !!ev.set && !!pick && ev.token === 'workdir:' + pick.seq;
+    if (answered) endWorkDirCheck(key);
     if (ev.error) {
       if (ev.set) setWorkDirError(String(ev.error));
       if (!machineWorkDirs.has(machine)) {
@@ -19911,6 +21744,13 @@
     // The side views of a chat bound to the machine browse the
     // directory just reported.
     if (sidebarMachine() === machine) refreshSidebarDataViews(false);
+    if (!answered) return;
+    if (samePath(machineDirs(machine).workDir, pick.path))
+      releaseHeldSend(pick.heldSend);
+    else
+      setWorkDirError(
+        `${machine} did not take the folder '${pick.path}': the working directory is unchanged.`,
+      );
   }
 
   /**
@@ -20095,7 +21935,7 @@
     const machine = activeMachine();
     renderChatWorkDir();
     if (choose) {
-      openFolderPicker('workdir', machine);
+      openFolderPicker('workdir', machine, chatWorkDirSelect);
       return;
     }
     if (picked && !samePath(picked, chatWorkDir(machine))) {
@@ -20207,23 +22047,13 @@
       setWorkDirError(WORK_DIR_ROOT_REFUSED);
       return;
     }
-    const key = workDirCheckKey(machine, tabId);
-    endWorkDirCheck(key);
-    workDirCheckSeq++;
-    workDirChecks.set(key, {
-      seq: workDirCheckSeq,
-      path: dir,
-      machine: machine,
-      tabId: tabId,
-      timer: setTimeout(abandonWorkDirCheck, WORK_DIR_CHECK_STALL_MS, key),
-    });
     api.listDir(
       onMachine(
         {
           path: dir,
           workDir: dir,
           tabId: tabId,
-          token: 'workdir:' + workDirCheckSeq,
+          token: startWorkDirCheck(dir, machine, tabId),
         },
         machine,
       ),
@@ -20237,8 +22067,8 @@
    * could not send; none for this machine): the answer to a check
    * that was superseded or given up is dropped.  The check is over
    * with its answer, whatever it says; the prompt that waited for the
-   * folder (sendMessage) goes out once the folder is taken, if the
-   * chat on screen still holds it, and stays in the box otherwise.
+   * folder (heldForWorkDirCheck) goes on with a folder that is taken
+   * (applyPickedWorkDir), and stays in the box otherwise.
    */
   function handleWorkDirListing(ev) {
     const machine = String(ev.machine || '');
@@ -20259,9 +22089,35 @@
       setWorkDirError(WORK_DIR_ROOT_REFUSED);
       return;
     }
-    applyPickedWorkDir(dir, machine, check.tabId);
-    const held = check.heldSend;
-    if (held && held.tabId === activeTabId && inp.value.trim() === held.prompt)
+    applyPickedWorkDir(dir, machine, check.tabId, check.heldSend);
+  }
+
+  /**
+   * The folder the prompt *held* waited for is its chat's now, or its
+   * machine's: send the prompt, if that is still the send it was when
+   * it was held -- the tab that sent it is on screen with the same
+   * chat, headed for the same machine and in the same project, no
+   * task runs there, the box reads the prompt, and none of the files
+   * attached to it has failed since (its error chip would go with the
+   * prompt, unseen).  A prompt that is not stays in the box, the
+   * user's to send.
+   *
+   * @param {?{tab: object, chatId: string, machine: string,
+   *     projectId: string, prompt: string, files: Array,
+   *     failed: (number|undefined)}} [held] The prompt that waited
+   *     (heldSendOf), if one did.
+   */
+  function releaseHeldSend(held) {
+    const tab = getTab(activeTabId);
+    if (
+      held &&
+      held.tab === tab &&
+      sendRouteHolds(held, tab) &&
+      !isRunning &&
+      inp.value.trim() === held.prompt &&
+      attachments === held.files &&
+      attachFailures.get(attachments) === held.failed
+    )
       sendMessage();
   }
   // chatdefaults-coverage:end
@@ -20454,31 +22310,48 @@
 
   // chatsound-coverage:start
   /**
+   * What project *id* says about one of the two chat sounds.
+   *
+   * @param {string} id A project's id, '' for no project.
+   * @param {string} key The sound's project setting: `send_sound`
+   *     ("Play message sent sound") or `finish_sound` ("Play chat
+   *     finished sound").
+   * @returns {boolean|undefined} The project's own choice for that
+   *     sound, which it stores when it differs from the browser's; for
+   *     a project saved when one box stood for both sounds, the choice
+   *     it stored then (`victory_sound`); undefined for no project and
+   *     for a project that leaves the sound alone.
+   */
+  function projectSound(id, key) {
+    const own = projectSetting(id, key);
+    return own === undefined ? projectSetting(id, 'victory_sound') : own;
+  }
+
+  /**
    * What the project of chat *chatId* says about the "received" clip
    * of a finished task (playReceiveSound).  The daemon names the chat
    * in the task's end, so the project has its say whether or not this
    * page has the tab the task was launched from.
    *
    * @param {string|undefined} chatId The finished task's chat.
-   * @returns {boolean|undefined} The project's "Play chat
-   *     send/receive sounds" (stored as `victory_sound`, the name of
-   *     the one sound there was at first), which it stores when it
-   *     differs from the browser's; undefined for a chat in no project
-   *     and a project that leaves the setting alone.
+   * @returns {boolean|undefined} The project's "Play chat finished
+   *     sound", as projectSound.
    */
   function projectChatSounds(chatId) {
-    return projectSetting(chatProjects.get(chatId) || '', 'victory_sound');
+    return projectSound(chatProjects.get(chatId) || '', 'finish_sound');
   }
 
   /**
-   * What the project of *tab*'s chat says about the chat sounds, for
-   * a message sent from the tab and a question asked in it.
+   * What the project of *tab*'s chat says about a chat sound:
+   * `send_sound` for a message sent from the tab, `finish_sound` for
+   * a question asked in it.
    *
    * @param {object} tab A chat tab.
-   * @returns {boolean|undefined} As projectChatSounds.
+   * @param {string} key As for projectSound.
+   * @returns {boolean|undefined} As projectSound.
    */
-  function tabChatSounds(tab) {
-    return projectSetting(tabProjectId(tab), 'victory_sound');
+  function tabChatSounds(tab, key) {
+    return projectSound(tabProjectId(tab), key);
   }
   // chatsound-coverage:end
 
@@ -20494,23 +22367,16 @@
    */
   function renderChatProject() {
     const tab = getTab(activeTabId);
-    // Only its owner moves a chat: the chat another user shared has no
-    // drop-down (tab.access, see setTabAccess).
     const shown =
-      projects.length > 0 &&
-      !!tab &&
-      !tab.isContentTab &&
-      !tabMachine(tab.id) &&
-      !tab.access;
+      projects.length > 0 && !!tab && !tab.isContentTab && !tabMachine(tab.id);
     chatProjectSelect.parentNode.hidden = !shown;
     document.getElementById('chat-project-sep').hidden = !shown;
     if (!shown) return;
-    // A project shared read-only takes no chat: it is listed only for
-    // the chat that is in it already.
+    // @@singularity:chat-project-shared@@
     const current = tabProjectId(tab);
     const entries = [['', 'Default']].concat(
       projects
-        .filter(p => p.access !== 'read' || p.id === current)
+        // @@singularity:chat-project-takes-chat@@
         .map(p => [p.id, p.name]),
     );
     const options = Array.from(chatProjectSelect.options);
@@ -20532,18 +22398,16 @@
   /**
    * Put the chat of *tab* in project *id* ('' takes it out of its
    * project): the daemon is told at once for a chat it has created
-   * (setChatProject; its chatProject broadcast confirms it on every
-   * surface), and with the chat's first task otherwise (sendMessage).
-   * A chat that has no folder or model of its own follows the
-   * project's defaults from then on (showChatDefaults).
+   * (moveChatToProject), and with the chat's first task otherwise
+   * (sendMessage).  A chat that has no folder or model of its own
+   * follows the project's defaults from then on (showChatDefaults).
    *
    * @param {object} tab A chat tab.
    * @param {string} id The project's id, '' for none.
    */
   function setTabProject(tab, id) {
     if (tab.backendChatId) {
-      api.setChatProject({chatId: tab.backendChatId, projectId: id});
-      noteChatProject(tab.backendChatId, id);
+      moveChatToProject(tab.backendChatId, id);
     } else {
       if (id) tabProjectPicks.set(tab.id, id);
       else tabProjectPicks.delete(tab.id);
@@ -20583,20 +22447,114 @@
   }
 
   /**
+   * Move chat *chatId* to project *id* ('' takes it out of its
+   * project), as the header's drop-down, a drop in the Chats list and
+   * the chat's menu there ask: the daemon is told (setChatProject) and
+   * the page shows the chat in the project at once, ahead of the
+   * chatProject that confirms the move on every surface.  The command
+   * goes before the requests that showing it sends (the rows of the
+   * unfolded projects, projectsChanged), and the daemon answers a
+   * page's commands in their order: those rows are the ones after the
+   * move, and a page of rows that comes before the daemon's answer
+   * (historyChatMoves) is one from before it, which is not taken
+   * (noteHistoryProjectPage).  Neither is the daemon's answer to an
+   * older move of the chat (settleChatMove).  A move the daemon
+   * refuses is undone (noteChatProjectRefused).
+   *
+   * @param {string} chatId The chat.
+   * @param {string} id The project's id, '' for none.
+   */
+  function moveChatToProject(chatId, id) {
+    api.setChatProject({chatId, projectId: id});
+    holdHistoryChatRows(chatId, id);
+    historyChatMoves.set(chatId, (historyChatMoves.get(chatId) || 0) + 1);
+    noteChatProject(chatId, id);
+  }
+
+  /**
+   * The daemon answered a move of chat *chatId*: with the chatProject
+   * that every page gets, or with its refusal.  While a newer move of
+   * the chat by this page is unanswered, the page shows that one.
+   *
+   * @param {string} chatId The chat.
+   * @returns {boolean} Whether a move of the chat is still unanswered.
+   */
+  function settleChatMove(chatId) {
+    const left = (historyChatMoves.get(chatId) || 0) - 1;
+    if (left > 0) historyChatMoves.set(chatId, left);
+    else historyChatMoves.delete(chatId);
+    return left > 0;
+  }
+
+  /**
+   * The daemon connection is back after an outage.  A move of a chat
+   * that the transport has yet to send (a setChatProject among
+   * *unconfirmed*: made while the daemon was away) goes out on this
+   * connection and is answered as usual: the page awaits its answer
+   * still.  The moves that went out on the connection that died get
+   * no answer on this one and are awaited no longer: the list of the
+   * projects, asked for at every reconnect (sendReady), says where
+   * their chats are.
+   *
+   * @param {Array<Object>} unconfirmed The commands the transport
+   *     still owes the daemon (the `daemonStatus` event's).
+   */
+  function resumeChatMoves(unconfirmed) {
+    historyChatMoves.clear();
+    for (const cmd of unconfirmed) {
+      if (cmd && cmd.type === 'setChatProject') {
+        const chatId = String(cmd.chatId);
+        historyChatMoves.set(chatId, (historyChatMoves.get(chatId) || 0) + 1);
+      }
+    }
+  }
+
+  /**
+   * The daemon refused to move chat *chatId* (an `error` that names
+   * the move, commands.py refusal_event): the project is gone, or the
+   * chat or the project is not the user's to change.  A notification
+   * says why, and the projects and the chats in them are asked for
+   * again: the reply lists the chat where it is (handleProjectsEvent).
+   *
+   * @param {string} chatId The chat.
+   * @param {string} text The daemon's reason.
+   */
+  function noteChatProjectRefused(chatId, text) {
+    settleChatMove(chatId);
+    showNotification({
+      id: 'chat-project-refused',
+      severity: 'error',
+      message: 'The chat was not moved: ' + text,
+    });
+    api.getProjects();
+  }
+
+  /**
    * The daemon's `projects` event: its list of projects and, in the
    * reply to getProjects, the project of every chat that is in one.  A
    * broadcast (after a save, a pin or a delete) carries the list
    * alone: the chats and the pending picks of a project that is gone
-   * are dropped here.
+   * are dropped here.  The daemon answers a page in order: a move it
+   * has not answered yet (historyChatMoves) was sent after the list
+   * was asked for, and its chat stays where the page moved it until
+   * the move's own answer.
    *
    * @param {{projects: Array<object>, chatProjects?: object}} ev The event.
    */
   function handleProjectsEvent(ev) {
     projects = ev.projects;
     if (ev.chatProjects) {
+      const moved = Array.from(historyChatMoves.keys(), chatId => [
+        chatId,
+        chatProjects.get(chatId),
+      ]);
       chatProjects.clear();
       for (const chatId of Object.keys(ev.chatProjects)) {
         chatProjects.set(chatId, ev.chatProjects[chatId]);
+      }
+      for (const [chatId, id] of moved) {
+        if (id) chatProjects.set(chatId, id);
+        else chatProjects.delete(chatId);
       }
     }
     for (const picks of [chatProjects, tabProjectPicks]) {
@@ -20664,7 +22622,7 @@
           api: api,
           wirePickField: wirePickField,
           dressSecretInput: dressSecretInput,
-          shareText: projectShareText,
+          // @@singularity:projects-share-text@@
           close: closeProjectsTab,
         },
       );
@@ -20689,8 +22647,8 @@
   /**
    * Repaint the Projects page, if its tab is open: the daemon's
    * projects over this daemon's settings and key values, with this
-   * browser's "sound" preference standing in for the one setting the
-   * daemon does not hold.
+   * browser's choice for each of the two chat sounds standing in for
+   * the two settings the daemon does not hold.
    */
   function paintProjectsPage() {
     const tab = projectsTab();
@@ -20698,7 +22656,8 @@
     tab.projectsView.update({
       projects: projects,
       config: Object.assign({}, productConfig, {
-        victory_sound: chatSoundsEnabled(),
+        send_sound: chatSoundEnabled(SEND_SOUND_KEY),
+        finish_sound: chatSoundEnabled(FINISH_SOUND_KEY),
         // The folder and the model of the Settings sheet, by the
         // names a project stores its own under: a panel shows them
         // for a project that has none of its own.
@@ -20708,6 +22667,7 @@
       apiKeys: productApiKeys,
     });
     reclaimModelDD();
+    reclaimFolderPicker();
   }
 
   /**
@@ -20762,20 +22722,21 @@
   // projects-coverage:end
 
   /**
-   * Wire the Explorer and Source Control sections of the task-info
-   * panel.  A section (re)loads its view when it is expanded; the
-   * loads that follow the panel coming back on screen are triggered by
-   * setMetaPanelHidden and setMetaDrawerOpen.
+   * Wire the Explorer and Source Control views of the task-info
+   * panel.  A view (re)loads when its section is expanded and when
+   * its tab is picked; the loads that follow the panel coming back on
+   * screen are triggered by setMetaPanelHidden and setMetaDrawerOpen.
    */
   function setupWorkspaceViews() {
-    for (const section of [explorerSection, scmSection]) {
-      if (!section) continue;
-      section.hidden = false;
-      const toggle = section.querySelector('.meta-section-toggle');
+    if (workspaceSection) {
+      workspaceSection.hidden = false;
       // Runs after the metasections block's own click listener, which
-      // toggled the section: an expanded view loads now.
-      if (toggle)
-        toggle.addEventListener('click', () => refreshSidebarDataViews(false));
+      // toggled the section or picked the tab: a view that is on show
+      // now loads.
+      for (const control of workspaceSection.querySelectorAll(
+        '.meta-section-toggle, .meta-tab',
+      ))
+        control.addEventListener('click', () => refreshSidebarDataViews(false));
     }
     applyMetaSectionLayout();
     const explorerRefresh = document.getElementById('explorer-refresh');
@@ -20968,21 +22929,6 @@
     return createUserTextPanel('task-panel', 'Task', text, undefined);
   }
 
-  /**
-   * The panel for a message the user typed into a running task (the
-   * daemon echoes it as a `prompt` event flagged `steer`): the task
-   * and the steering messages are both the user's words, so it looks
-   * like the task panel, headed "Message". Like the task panel, no
-   * automatic pass folds it (panelStaysOpen).
-   *
-   * @param {string} text The message text.
-   * @param {*} ts The event's timestamp, for the panel's time badge.
-   * @returns {HTMLElement} The `.ev.user-msg` element.
-   */
-  function createUserMessagePanel(text, ts) {
-    return createUserTextPanel('user-msg', 'Message', text, ts);
-  }
-
   function createUserTextPanel(cls, label, text, ts) {
     const el = mkEl('div', 'ev ' + cls);
     const header = mkEl('div', 'task-panel-h');
@@ -20996,12 +22942,121 @@
     return el;
   }
 
+  // sentfiles-coverage:start
+  /**
+   * The block that shows, in the user's own panel, the files a
+   * message was sent with: its pictures drawn like a tool result's
+   * (appendResultImages: a click toggles the full size, a replayed
+   * picture is fetched when it is shown) and any other file as a chip
+   * with a document icon and the file's name, the composer's chip
+   * (renderFileChips) without its remove cross.  The daemon names
+   * them in the event that echoes the message (`images` and `files`,
+   * JsonPrinter.sent_file_previews): the `prompt` event of a message
+   * typed into a running task, the `attachments` event of a task.
+   *
+   * @param {Object} ev The event.
+   * @param {string} ownerTabId The tab that owns the transcript.
+   * @returns {HTMLElement|null} The `.sent-files` element; null when
+   *   the event names no file.
+   */
+  function sentFilesBlock(ev, ownerTabId) {
+    const block = mkEl('div', 'sent-files');
+    appendResultImages(ev, block, ownerTabId);
+    const files = Array.isArray(ev.files) ? ev.files : [];
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i] || {};
+      const chip = mkEl('div', 'file-chip');
+      const icon = mkEl('span', 'fc-icon');
+      icon.textContent = '\uD83D\uDCC4';
+      const name = document.createElement('span');
+      name.textContent = file.name || file.mime || 'file';
+      chip.appendChild(icon);
+      chip.appendChild(name);
+      block.appendChild(chip);
+    }
+    return block.firstChild ? block : null;
+  }
+
+  /**
+   * Show in *panel*, a task or Message panel, the files *ev* names,
+   * under the panel's text.  A panel that shows files keeps them: the
+   * tab that sent a task gets the task's `attachments` event twice,
+   * at once and when the task is recorded, naming the same files.
+   *
+   * @param {HTMLElement} panel The `.ev.task-panel` or `.ev.user-msg`.
+   * @param {Object|null} ev The event that names the files, if any.
+   * @param {string} ownerTabId The tab that owns the transcript.
+   */
+  function showSentFiles(panel, ev, ownerTabId) {
+    if (!ev || panel.querySelector(':scope > .sent-files')) return;
+    const block = sentFilesBlock(ev, ownerTabId);
+    if (!block) return;
+    const text = panel.querySelector(':scope > .task-panel-text');
+    panel.insertBefore(block, text.nextSibling);
+  }
+
+  /**
+   * The `attachments` event among a task's replay *events*, or null:
+   * what the task's prompt was sent with.  Feeds the task panels put
+   * up after their transcript was replayed (a neighbouring task's, an
+   * exported task's), as taskSettingsFromEvents feeds their settings.
+   *
+   * @param {Array<object>} events A task's replay events.
+   * @returns {object|null} The event.
+   */
+  function sentFilesFromEvents(events) {
+    const list = events || [];
+    for (let i = 0; i < list.length; i++) {
+      if (list[i] && list[i].type === 'attachments') return list[i];
+    }
+    return null;
+  }
+
+  /**
+   * The task panel that heads the transcript in *root* (setOwnTaskPanel
+   * put it there), or null: a transcript replayed on its own has none
+   * yet.  The children are walked: a hidden tab's transcript is a
+   * fragment, in which `:scope` selects nothing.
+   *
+   * @param {ParentNode} root The transcript root.
+   * @returns {HTMLElement|null} The `.ev.task-panel` element.
+   */
+  function ownTaskPanel(root) {
+    const kids = root.children;
+    for (let i = 0; i < kids.length; i++) {
+      if (kids[i].classList.contains('task-panel')) return kids[i];
+    }
+    return null;
+  }
+
+  /**
+   * Show in *panel*, the task panel of the exported section of the
+   * task on screen, the files the screen's own task panel shows,
+   * unless it shows files already.  The daemon's list names a task's
+   * files among its events and holds none yet of a task that has just
+   * started (buildShareableHtml): only the screen names that task's.
+   *
+   * @param {HTMLElement} panel The exported `.ev.task-panel`.
+   */
+  function showScreenSentFiles(panel) {
+    const shown = O.querySelector(':scope > .task-panel > .sent-files');
+    if (!shown || panel.querySelector(':scope > .sent-files')) return;
+    const text = panel.querySelector(':scope > .task-panel-text');
+    panel.insertBefore(shown.cloneNode(true), text.nextSibling);
+  }
+  // sentfiles-coverage:end
+
   // steer-coverage:start
   /**
-   * The Message panel of a `prompt` event flagged `steer`.  Its header
+   * The Message panel of a `prompt` event flagged `steer`, a message
+   * the user typed into a running task: the task and the steering
+   * messages are both the user's words, so it looks like the task
+   * panel, headed "Message", and like the task panel no automatic pass
+   * folds it (panelStaysOpen).  Its header
    * names the user who sent the message (labelPromptUser).  The panel
    * remembers the ids the message was sent under (`data-steer-ids`),
-   * by which a `steer_settled` event names it.  A message the agent
+   * by which a `steer_settled` or a `steer_edited` event names it.  A
+   * message the agent
    * has not read yet (the daemon flagged its echo `queued`) also gets
    * its buttons (addSteerActions), unless nothing can read it any
    * more: on an exported page, and in the transcript of a task that
@@ -21014,8 +23069,14 @@
    * @returns {HTMLElement} The `.ev.user-msg` element.
    */
   function steerMessagePanel(ev, target, ownerTabId) {
-    const panel = createUserMessagePanel(ev.text || '', ev.ts);
-    labelPromptUser(panel.querySelector('.task-panel-h'), ev);
+    const panel = createUserTextPanel(
+      'user-msg',
+      'Message',
+      ev.text || '',
+      ev.ts,
+    );
+    // @@singularity:prompt-user-1@@
+    showSentFiles(panel, ev, ownerTabId);
     const ids = Array.isArray(ev.promptIds) ? ev.promptIds : [];
     if (!ids.length) return panel;
     panel.dataset.steerIds = JSON.stringify(ids);
@@ -21028,11 +23089,13 @@
 
   /**
    * Give the Message panel of a message that waits for the agent its
-   * two buttons, under its text: Force (`forceSteerMessage`: the
+   * three buttons, under its text: Edit (startSteerEdit: the text
+   * becomes an editor in place), Force (`forceSteerMessage`: the
    * daemon stops what the agent is doing and hands it the message)
    * and Delete (`deleteSteerMessage`: the daemon takes the message
-   * out of its queue).  A click disables both until the daemon's
-   * `steer_settled` event, or the end of the task, takes them away.
+   * out of its queue).  A click on Force or Delete disables all three
+   * until the daemon's `steer_settled` event, or the end of the task,
+   * takes them away.
    *
    * @param {HTMLElement} panel The `.ev.user-msg` element.
    * @param {Array<string>} ids The ids the message was sent under.
@@ -21044,6 +23107,12 @@
     const ownerTab = getTab(ownerTabId);
     const row = mkEl('div', 'steer-actions');
     const specs = [
+      [
+        'Edit',
+        'steer-edit',
+        'Edit this message: the agent has not read it yet',
+        null,
+      ],
       [
         'Force',
         'steer-force',
@@ -21065,6 +23134,10 @@
       btn.addEventListener('click', () => {
         // A scripted click reaches a disabled button too.
         if (btn.disabled) return;
+        if (!command) {
+          startSteerEdit(panel, ids, ownerTab, ownerTabId);
+          return;
+        }
         for (const b of row.children) b.disabled = true;
         command({tabId: ownerTab ? ownerTab.id : ownerTabId, promptIds: ids});
       });
@@ -21074,16 +23147,189 @@
     panel.appendChild(row);
   }
 
+  // What a message's panel says when its edit could not be saved
+  // because the message stopped waiting (the daemon's own words for
+  // the same refusal, STEER_EDIT_GONE in server/commands.py).
+  const STEER_EDIT_GONE = 'This message waits no longer: it was not edited.';
+
+  /**
+   * Open the editor of a waiting message in its panel: a textarea
+   * holding the message's text stands in for the text, and Cancel and
+   * Save for the message's buttons (main.css hides both of a
+   * `.steer-editing` panel).  Enter saves, Shift+Enter breaks the line
+   * and Escape cancels.  A note left by an edit that was not saved
+   * (noteSteerEdit) goes.
+   *
+   * @param {HTMLElement} panel The `.ev.user-msg` element.
+   * @param {Array<string>} ids The ids the message was sent under.
+   * @param {Object|undefined} ownerTab The tab that owns the transcript.
+   * @param {string} ownerTabId Its id when the panel was made.
+   */
+  function startSteerEdit(panel, ids, ownerTab, ownerTabId) {
+    const stale = panel.querySelector(':scope > .steer-edit-note');
+    if (stale) stale.remove();
+    const box = mkEl('div', 'steer-edit-box');
+    const input = mkEl('textarea', 'steer-edit-input');
+    input.value = panel.dataset.rawText;
+    input.rows = steerEditRows(input.value);
+    input.setAttribute('aria-label', 'Message text');
+    const actions = mkEl('div', 'steer-edit-actions');
+    const cancel = mkEl('button', 'steer-btn steer-edit-cancel');
+    cancel.type = 'button';
+    cancel.textContent = 'Cancel';
+    const save = mkEl('button', 'steer-btn steer-edit-save');
+    save.type = 'button';
+    save.textContent = 'Save';
+    cancel.addEventListener('click', () => closeSteerEdit(panel));
+    save.addEventListener('click', () =>
+      saveSteerEdit(panel, ids, ownerTab, ownerTabId),
+    );
+    input.addEventListener('input', () => {
+      input.rows = steerEditRows(input.value);
+    });
+    input.addEventListener('keydown', e => {
+      // Enter and Escape typed into an input method's own window are
+      // the method's.
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key !== 'Escape' && (e.key !== 'Enter' || e.shiftKey)) return;
+      // The key is the editor's: it breaks no line and closes nothing
+      // else of the page.
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === 'Escape') closeSteerEdit(panel);
+      else saveSteerEdit(panel, ids, ownerTab, ownerTabId);
+    });
+    actions.appendChild(cancel);
+    actions.appendChild(save);
+    box.appendChild(input);
+    box.appendChild(actions);
+    const text = panel.querySelector(':scope > .task-panel-text');
+    panel.insertBefore(box, text.nextSibling);
+    panel.classList.add('steer-editing');
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
+  }
+
+  /**
+   * The rows the editor of a waiting message shows *text* in: its
+   * lines, 2 to 12.  They count where the browser does not size a
+   * text box to its content (main.css `.steer-edit-input`).
+   */
+  function steerEditRows(text) {
+    return Math.min(12, Math.max(2, text.split('\n').length));
+  }
+
+  /**
+   * Send the text in the editor of a waiting message to the daemon
+   * (`editSteerMessage`) and lock the editor until its answer: the
+   * `steer_edited` event that names the message (editSteerText) or
+   * the refusal (refuseSteerEdit), which is what an empty text gets
+   * as well (Delete takes a message back).  The edit goes out under
+   * an id of its own (`editId`), which the answer names: another
+   * page, or an editor of the message that was closed since, may wait
+   * for the answer to an edit of its own (awaitsSteerAnswer).  Cancel
+   * stays, for a daemon that does not answer; the edit, once sent, may
+   * still be made.  A text left as it was closes the editor, as
+   * Cancel does.
+   *
+   * @param {HTMLElement} panel The `.ev.user-msg` element.
+   * @param {Array<string>} ids The ids the message was sent under.
+   * @param {Object|undefined} ownerTab The tab that owns the transcript.
+   * @param {string} ownerTabId Its id when the panel was made.
+   */
+  function saveSteerEdit(panel, ids, ownerTab, ownerTabId) {
+    const box = panel.querySelector(':scope > .steer-edit-box');
+    const input = box.querySelector('.steer-edit-input');
+    const save = box.querySelector('.steer-edit-save');
+    const text = input.value;
+    // Sent once: Enter and a scripted click reach a locked editor too.
+    if (box.dataset.saving) return;
+    if (text === panel.dataset.rawText) {
+      closeSteerEdit(panel);
+      return;
+    }
+    box.dataset.saving = genTabId();
+    input.readOnly = true;
+    // The keyboard stays in the editor: a button that is disabled
+    // while it has the focus drops it.
+    if (document.activeElement === save) input.focus();
+    save.disabled = true;
+    // The owning tab's id is read now: a sub-agent tab may have been
+    // renamed meanwhile (retagSubagentTab).
+    api.editSteerMessage({
+      tabId: ownerTab ? ownerTab.id : ownerTabId,
+      promptIds: ids,
+      text,
+      editId: box.dataset.saving,
+    });
+  }
+
+  /**
+   * Close the editor of a message, if it is open: the message's text
+   * and its buttons show again.  The keyboard, if it was in the
+   * editor, is back on the Edit button that opened it, when the
+   * message still has one.
+   *
+   * @param {HTMLElement} panel The `.ev.user-msg` element.
+   */
+  function closeSteerEdit(panel) {
+    const box = panel.querySelector(':scope > .steer-edit-box');
+    const typing = !!box && box.contains(document.activeElement);
+    if (box) box.remove();
+    panel.classList.remove('steer-editing');
+    const edit = panel.querySelector(':scope > .steer-actions > .steer-edit');
+    if (typing && edit) edit.focus();
+  }
+
+  /**
+   * Say under the text of a message why its edit was not saved: one
+   * note a panel, which the next edit takes away (startSteerEdit).
+   *
+   * @param {HTMLElement} panel The `.ev.user-msg` element.
+   * @param {string} text The reason.
+   */
+  function noteSteerEdit(panel, text) {
+    let note = panel.querySelector(':scope > .steer-edit-note');
+    if (!note) {
+      note = mkEl('div', 'steer-edit-note');
+      note.setAttribute('role', 'status');
+      const body = panel.querySelector(':scope > .task-panel-text');
+      panel.insertBefore(note, body.nextSibling);
+    }
+    note.textContent = text;
+  }
+
   /**
    * Take the buttons off a Message panel that still waits
    * (`.steer-waiting`): the agent read the message or its task has
-   * ended, so there is nothing left to delete or to force.
+   * ended, so there is nothing left to edit, to delete or to force.
+   * An editor still open closes, and the panel says that the message
+   * was not edited.
    *
    * @param {HTMLElement} panel The `.ev.user-msg` element.
    */
   function endSteerWaiting(panel) {
+    const editing = !!panel.querySelector(':scope > .steer-edit-box');
     panel.classList.remove('steer-waiting');
     panel.querySelector(':scope > .steer-actions').remove();
+    closeSteerEdit(panel);
+    if (editing) noteSteerEdit(panel, STEER_EDIT_GONE);
+  }
+
+  /**
+   * The Message panels under *root* of the messages *ev* names
+   * (`promptIds`).
+   *
+   * @param {Object} ev A `steer_settled` or `steer_edited` event, or
+   *   the refusal of an edit.
+   * @param {ParentNode} root A transcript, or the document it is in.
+   * @returns {Array<HTMLElement>} The `.ev.user-msg` elements.
+   */
+  function namedSteerPanels(ev, root) {
+    const ids = Array.isArray(ev.promptIds) ? ev.promptIds : [];
+    return Array.from(root.querySelectorAll('[data-steer-ids]')).filter(panel =>
+      JSON.parse(panel.dataset.steerIds).some(id => ids.includes(id)),
+    );
   }
 
   /**
@@ -21098,17 +23344,75 @@
    * @param {Node} target Where the transcript's events are rendered.
    */
   function settleSteers(ev, target) {
-    const ids = Array.isArray(ev.promptIds) ? ev.promptIds : [];
     // The whole transcript the events go into: the page's, a hidden
     // tab's fragment or a detached replay.
-    const named = target.getRootNode().querySelectorAll('[data-steer-ids]');
-    for (let i = 0; i < named.length; i++) {
-      const panel = named[i];
-      const own = JSON.parse(panel.dataset.steerIds);
-      if (!own.some(id => ids.includes(id))) continue;
+    for (const panel of namedSteerPanels(ev, target.getRootNode())) {
       if (ev.deleted) panel.remove();
       else if (panel.classList.contains('steer-waiting'))
         endSteerWaiting(panel);
+    }
+  }
+
+  /**
+   * Whether the editor of *panel* waits for the daemon's answer *ev*:
+   * it sent the edit that the answer names (`editId`, saveSteerEdit).
+   *
+   * @param {HTMLElement} panel The `.ev.user-msg` element.
+   * @param {Object} ev A `steer_edited` event, or the refusal of an edit.
+   * @returns {boolean}
+   */
+  function awaitsSteerAnswer(panel, ev) {
+    const box = panel.querySelector(':scope > .steer-edit-box');
+    return !!box && !!box.dataset.saving && box.dataset.saving === ev.editId;
+  }
+
+  /**
+   * A `steer_edited` event: the user gave the waiting messages it
+   * names a new text (the Edit button, on this page or on another).
+   * Each one's panel reads the new text, and the editor that sent the
+   * edit closes; one that waits for the answer to another edit goes
+   * on waiting.  The event follows the echoes of the messages it
+   * names, in a replay as well (a lazily loaded transcript sends it
+   * with them, see server/lazy_replay.py).
+   *
+   * @param {Object} ev The event.
+   * @param {Node} target Where the transcript's events are rendered.
+   */
+  function editSteerText(ev, target) {
+    const text = String(ev.text || '');
+    for (const panel of namedSteerPanels(ev, target.getRootNode())) {
+      panel.querySelector(':scope > .task-panel-text').textContent = text;
+      panel.dataset.rawText = text;
+      collapsePreview(panel);
+      if (awaitsSteerAnswer(panel, ev)) closeSteerEdit(panel);
+    }
+  }
+
+  /**
+   * The daemon refused the edit of a waiting message (an `error` with
+   * the code `steer_edit_refused`, which names the message, the edit
+   * and the tab it was sent from): the agent read the message
+   * meanwhile, say.  The panel whose editor sent that edit and waits
+   * for its answer closes it and says why, under the text, which
+   * stands.  A page with no such editor says nothing: the refusal of
+   * a machine the tab is bound to reaches every page that shows the
+   * tab (server/remote_tabs.py), and an editor that the user closed
+   * meanwhile, or that went with its message's buttons
+   * (endSteerWaiting), has had its answer.
+   *
+   * @param {Object} ev The event.
+   */
+  function refuseSteerEdit(ev) {
+    let root = O;
+    if (isAddressed(ev) && !isForActiveTab(ev)) {
+      const tab = findTabByEvt(ev);
+      root = tab && tab.outputFragment;
+    }
+    for (const panel of root ? namedSteerPanels(ev, root) : []) {
+      if (awaitsSteerAnswer(panel, ev)) {
+        closeSteerEdit(panel);
+        noteSteerEdit(panel, ev.text);
+      }
     }
   }
   // steer-coverage:end
@@ -21403,8 +23707,10 @@
    * selection, as if it was typed there: the caret ends after it, the
    * box takes the keyboard and its `input` event settles the composer
    * (height, clear button, ghost text, prompt-history cycling).  The
-   * mobile task-info drawer closes first and a folded box unfolds, so
-   * the box the text went into is on screen; it then stays unfolded
+   * mobile task-info drawer closes first, a panel that fills the
+   * window over the box gives the window back and a folded box
+   * unfolds, so the box the text went into is on screen; it then
+   * stays unfolded
    * like one unfolded by its handle (a running task must not fold it
    * again under the typing, syncMobileInputDrawer).  The box is
    * focused on a phone too, where code otherwise leaves the soft
@@ -21417,6 +23723,10 @@
     const start = inp.selectionStart;
     const end = inp.selectionEnd;
     setMetaDrawerOpen(false);
+    // A panel that fills the window over the box gives the window back
+    // (media/panelExpand.js); the chat view holds the box and stays.
+    const filling = window.PanelExpand && window.PanelExpand.expanded();
+    if (filling && !filling.contains(inp)) window.PanelExpand.close();
     if (inputDrawerCollapsed) {
       inputDrawerCollapsed = false;
       inputDrawerUserSet = true;
@@ -21972,6 +24282,13 @@
   function applyDrawerState() {
     if (inputAreaEl && inputDrawerBtn) {
       inputAreaEl.classList.toggle('drawer-collapsed', inputDrawerCollapsed);
+      // The user's own fold takes the button bar along (main.css): all
+      // that stays of the composer is the button.  The phone's fold
+      // while a task runs keeps the bar (syncMobileInputDrawer).
+      inputAreaEl.classList.toggle(
+        'drawer-folded',
+        inputDrawerCollapsed && inputDrawerUserSet,
+      );
       inputDrawerBtn.setAttribute(
         'aria-expanded',
         inputDrawerCollapsed ? 'false' : 'true',
@@ -21980,6 +24297,7 @@
         ? 'Expand input panel'
         : 'Collapse input panel';
       inputDrawerBtn.setAttribute('aria-label', inputLabel);
+      inputDrawerBtn.dataset.tooltip = inputLabel;
     }
   }
 
@@ -21996,7 +24314,8 @@
 
   // A phone screen is too small for the transcript and the input textbox
   // at once. While a task runs the transcript wins and the textbox folds
-  // away (the button bar stays); the moment nothing is running the textbox
+  // away (the button bar stays: this fold is not the user's, which takes
+  // the bar along); the moment nothing is running the textbox
   // comes back so the user can start the next task. A new chat on screen
   // keeps it too: the user is there to type its first task. Once the user
   // works the handle themselves that choice holds until "+" is pressed.
@@ -22398,7 +24717,11 @@
     }
     // The thread reads as each task's text followed by its events: the
     // neighbour opens with its own task panel, like the tab's own task.
-    container.insertBefore(createTaskPanel(taskLabel), container.firstChild);
+    const taskPanel = createTaskPanel(taskLabel);
+    // sentfiles-coverage:start
+    showSentFiles(taskPanel, sentFilesFromEvents(events), activeTabId);
+    // sentfiles-coverage:end
+    container.insertBefore(taskPanel, container.firstChild);
 
     if (direction === 'prev') {
       O.insertBefore(container, O.firstChild);
@@ -22425,8 +24748,13 @@
     forgetPendingFileLinks(activeTabId);
     O.innerHTML = '';
     // The output was rebuilt from scratch (a new task's `clear`, a
-    // replay, or a welcome reset): any user scroll lock is stale.
+    // replay, or a welcome reset): any user scroll lock is stale, and
+    // so is what compact mode kept of the Trajectory line and of the
+    // Timeline line of the transcript that went.
     resetUserScrollLock();
+    updateStickyTask();
+    compactOpened = false;
+    compactTimelineOpened = false;
   }
 
   function removeSpinner() {
@@ -22476,6 +24804,9 @@
   }
 
   function acceptGhost() {
+    // The suggestion continues the draft from its end: with the caret
+    // elsewhere (closeStaleAC has not heard of it yet) it goes.
+    if (!getDraftCtx()) clearGhost();
     if (!currentGhost) return false;
     inp.value += currentGhost;
     if (/\S$/.test(inp.value)) inp.value += ' ';
@@ -22589,6 +24920,10 @@
     if (inp.value.replace(/\s/g, '').length < 2) return;
     ghostTimer = setTimeout(() => {
       ghostTimer = null;
+      // The caret may have left the draft's end since the timer was
+      // set, its `selectionchange` not yet reported: no suggestion
+      // would be shown there (the reply's check), so none is asked for.
+      if (!getDraftCtx()) return;
       // Stamp the owning tab so the daemon completes against this tab's
       // chat context.
       api.complete(
@@ -22669,6 +25004,16 @@
     if (ev.key === AUTOCOMPLETE_KEY) applyAutocompleteSetting();
   });
   // autocomplete-coverage:end
+
+  // Every byte between the textAutocomplete-coverage marks of this
+  // file must run in test/textAutocomplete.test.js
+  // (test/textAutocomplete.coverage.js).
+  // textAutocomplete-coverage:start
+  // The other text boxes get their autocomplete from
+  // media/textAutocomplete.js, on a page that loads it: the script
+  // asks the daemon through this page's connection.
+  if (window.TextAutocomplete) window.TextAutocomplete.connect(api.complete);
+  // textAutocomplete-coverage:end
 
   function esc(t) {
     const d = document.createElement('div');
@@ -22920,6 +25265,88 @@
     'BUTTON',
     'SELECT',
   ]);
+
+  // weblink-coverage:start
+  // A web address in running text: http(s) up to white space, a quote
+  // (straight or typographic), an angle bracket or a backtick.
+  const _LINK_WEB_URL_RE =
+    /\bhttps?:\/\/[^\s<>"'`\u201c\u201d\u2018\u2019\u00ab\u00bb]+/gi;
+  const _WEB_URL_OPENER = {')': '(', ']': '[', '}': '{'};
+
+  /**
+   * Cut the punctuation that ends a sentence, not the address, off the
+   * end of *url*: ".", ",", ";", ":", "!", "?", an ellipsis and a
+   * closing bracket with no opening partner inside the address, so that
+   * "(see https://host/o/r/pull/7)." links https://host/o/r/pull/7.
+   *
+   * @param {string} url A match of _LINK_WEB_URL_RE.
+   * @returns {string} The address.
+   */
+  function trimWebUrl(url) {
+    let end = url.length;
+    while (end > 0) {
+      const ch = url[end - 1];
+      if (!/[.,;:!?\u2026]/.test(ch)) {
+        const opener = _WEB_URL_OPENER[ch];
+        if (!opener) break;
+        const head = url.slice(0, end);
+        if (head.split(opener).length >= head.split(ch).length) break;
+      }
+      end--;
+    }
+    return url.slice(0, end);
+  }
+
+  /**
+   * Make the web addresses written as plain text under *root*
+   * clickable: each becomes an `<a href>`, which the page's click
+   * handler opens outside the chat (openWebLink) like a link the
+   * summary wrote itself.  A result names the pull request it opened,
+   * a page it deployed or a source it read this way.  Text that is
+   * already a link, a form control's, or a code block's (`pre`:
+   * highlighting rewrites the block from its text) is left alone.
+   *
+   * @param {Element} root The panel body to scan.
+   */
+  function linkifyWebUrls(root) {
+    const doc = root.ownerDocument;
+    const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const nodes = [];
+    let n;
+    while ((n = walker.nextNode())) {
+      if (n.nodeValue.indexOf('://') < 0) continue;
+      if (n.parentNode.closest('a, pre, textarea, button, select')) continue;
+      nodes.push(n);
+    }
+    for (const node of nodes) {
+      const text = node.nodeValue;
+      const frag = doc.createDocumentFragment();
+      let last = 0;
+      let m;
+      _LINK_WEB_URL_RE.lastIndex = 0;
+      while ((m = _LINK_WEB_URL_RE.exec(text)) !== null) {
+        const url = trimWebUrl(m[0]);
+        // "https://." names no host: nothing to open.
+        if (url.length <= url.indexOf('//') + 2) continue;
+        if (m.index > last) {
+          frag.appendChild(doc.createTextNode(text.slice(last, m.index)));
+        }
+        const a = doc.createElement('a');
+        a.href = url;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        a.textContent = url;
+        frag.appendChild(a);
+        last = m.index + url.length;
+      }
+      if (!last) continue;
+      if (last < text.length) {
+        frag.appendChild(doc.createTextNode(text.slice(last)));
+      }
+      node.parentNode.replaceChild(frag, node);
+    }
+  }
+  // weblink-coverage:end
 
   // ownerTabId names the tab whose transcript `root` belongs to. It is not
   // always the active tab: background fragments are linkified too.
@@ -23437,7 +25864,10 @@
    * died, so leaving its key in the dedup set would suppress every later
    * check of that path and the links would stay inert for the rest of
    * the session. The spans themselves are kept: they are still on
-   * screen, and the re-issued check promotes them.
+   * screen, and the re-issued check promotes them.  A check the
+   * transport had yet to send is given up there as well (transport.js
+   * `_GIVEN_UP_AT_DROP`), so the re-issued one is the only one
+   * answered: the answers are matched to the checks by their order.
    */
   function forgetInFlightPathChecks() {
     _pendingPathChecks.clear();
@@ -23508,9 +25938,10 @@
       const machine = span.getAttribute('data-path-machine') || '';
       const p = _stripLineSuffix(raw);
       const key = _fileLinkCacheKey(owner, wd, p, machine);
-      if (skipInFlight && _pendingPathChecks.has(key)) continue;
-      // Two spans of one path are one check: the key is counted once.
-      if (!asked.has(key) && _pendingPathChecks.has(key)) {
+      // Two spans of one path are one check.
+      if (asked.has(key)) continue;
+      if (_pendingPathChecks.has(key)) {
+        if (skipInFlight) continue;
         _supersededPathChecks.set(
           key,
           (_supersededPathChecks.get(key) || 0) + 1,
@@ -23524,7 +25955,7 @@
         group = {wd, machine, paths: []};
         groups.set(groupKey, group);
       }
-      if (group.paths.indexOf(p) < 0) group.paths.push(p);
+      group.paths.push(p);
     }
     // One `checkPaths` per (work dir, machine): for a registered machine
     // the daemon forwards it there and stamps the `pathsExist` reply
@@ -23757,9 +26188,12 @@
     const sub = panelEl.querySelector(':scope > .trajectory-sub');
     // A lazily loaded task's panels are still with the daemon, which
     // said how many they are (markLazyPanel).
+    // In compact mode the line of a running task's panel also stands
+    // for the events marked as folded into it (compactFoldedCount).
     const n =
       (sub ? sub.children.length : 0) +
-      (panelEl._lazy ? panelEl._lazy.count : 0);
+      (panelEl._lazy ? panelEl._lazy.count : 0) +
+      compactFoldedCount(panelEl);
     return n + (n === 1 ? ' event' : ' events');
   }
 
@@ -23850,6 +26284,9 @@
     headerEl.addEventListener('click', e => {
       e.stopPropagation();
       panelEl.classList.toggle('collapsed');
+      // The panel's state is the user's choice from here on: compact
+      // mode does not open again the one it folded (compactReopen).
+      panelEl.classList.remove('compact-line');
       if (panelEl.classList.contains('collapsed')) {
         panelEl.classList.remove('user-pinned');
       } else {
@@ -23857,6 +26294,10 @@
         highlightPending(panelEl);
         loadLazyPanel(panelEl);
       }
+      // Compact mode's view follows at once: it keeps in sight a panel
+      // the user opened, and folds one they folded with the others
+      // (compactKeeps).
+      syncCompactMode();
       collapsePreview(panelEl);
       deriveIdleChatLock();
     });
@@ -24312,9 +26753,21 @@
       // Already folded: its preview was built when it collapsed, and
       // rebuilding it from the panel's DOM on every event is the
       // quadratic cost that freezes long transcripts.
-      if (p.classList.contains('collapsed')) continue;
+      // compactmode-coverage:start
+      // A row compact mode folded to its one line (`compact-line`) is
+      // open as the transcript reads without the mode, so it is none
+      // of those: the fold takes it as it takes an open panel.
+      if (
+        p.classList.contains('collapsed') &&
+        !p.classList.contains('compact-line')
+      )
+        continue;
+      // compactmode-coverage:end
       if (p.classList.contains('user-pinned') || panelNeverFolds(p)) continue;
       foldPanel(p);
+      // Folded as any other panel now, it is no longer the mode's to
+      // open again (compactReopen).
+      p.classList.remove('compact-line');
     }
   }
 
@@ -24364,7 +26817,10 @@
   }
 
   function createResultPanel(ev, summaryOverride, workDir, ownerTabId) {
-    const rc = mkEl('div', 'ev rc');
+    // The result of a session that ended for the task to continue in
+    // the next one is marked: compact mode folds it with the events of
+    // the running task (trajectoryParts).
+    const rc = mkEl('div', ev.is_continue ? 'ev rc rc-continue' : 'ev rc');
     let rb = '';
     let rawBody = '';
     if (ev.is_continue) {
@@ -24417,6 +26873,7 @@
     addPanelTimestamp(rc, ev.ts);
     const rcBody = rc.querySelector('.rc-body');
     if (rcBody) {
+      linkifyWebUrls(rcBody);
       linkifyFilePaths(rcBody, workDir, ownerTabId);
       loadInlineImages(rcBody, workDir, ownerTabId);
     }
@@ -24466,6 +26923,7 @@
     // addCollapse also adds the copy button and the timestamp.
     addCollapse(el, el.querySelector('.ask-answer-h'), ev.ts);
     hlBlock(el);
+    linkifyWebUrls(body);
     linkifyFilePaths(body, workDir, ownerTabId);
     loadInlineImages(body, workDir, ownerTabId);
     return el;
@@ -25448,7 +27906,8 @@
   // button (a sibling of the transcript, so it never scrolls away)
   // appears the first time an auto-scroll is suppressed, jumps to the
   // bottom and releases the lock on click, and hides once the user
-  // reaches the bottom on their own.
+  // reaches the bottom on their own.  It reads "New input ↓" when
+  // the newest arrival is what a user entered (chatInputNewest).
   const newOutputBtn = document.createElement('button');
   newOutputBtn.type = 'button';
   newOutputBtn.className = 'new-output-btn';
@@ -25463,6 +27922,174 @@
   function setNewOutputBtnVisible(visible) {
     newOutputBtn.hidden = !visible;
   }
+
+  // Whether the newest arrival at the end of the chat is what a user
+  // entered rather than the agent's output (showsUserInput).  Settled
+  // as the arrival comes: the frame that shows a streamed chunk some
+  // time later may find a newer arrival of the other kind.
+  let chatInputNewest = false;
+
+  /**
+   * Whether the newest arrival of the chat, now that the transcript
+   * event *ev* is rendered into it, is what a user entered rather
+   * than the agent's output: the task's prompt, a message typed into
+   * the running task, the new text of one that waits, or the answer
+   * to a question of the agent (a tool result that ends the
+   * transcript with the user's Response panel).  A waiting message
+   * that was read or deleted brought nothing: the button keeps the
+   * name it shows, and one the event brings up reads as it did
+   * before (what arrived last may be another transcript's).
+   *
+   * @param {Object} ev The event.
+   * @returns {boolean}
+   */
+  function showsUserInput(ev) {
+    if (ev.type === 'prompt' || ev.type === 'steer_edited') return true;
+    if (ev.type === 'steer_settled')
+      return !newOutputBtn.hidden && chatInputNewest;
+    const last = O.lastElementChild;
+    return (
+      ev.type === 'tool_result' &&
+      !!last &&
+      last.classList.contains('tc-question-answer')
+    );
+  }
+
+  // stickytask-coverage:start
+  // The sticky task prompt, as in the Cursor IDE's chat: while the
+  // reader is inside a task's transcript, below the task's own panel,
+  // the task's text stays in sight at the top of the chat, and gives
+  // way to the next task's as that one scrolls in.  The panel itself
+  // is not made `position: sticky`: a long text is cut to three lines
+  // while it is held, which would move the transcript under its
+  // reader; the panels of the tab's own task have no container whose
+  // end would end the stay; and the page measures the panel to place
+  // the chat (putTaskRegionAtTop, readerAnchor), which a stuck panel
+  // answers with where it is stuck.  A copy stands in instead,
+  // outside the scroller, so that neither the transcript's layout nor
+  // its scroll lock knows of it: `.sticky-task`, a button that hangs
+  // from a row of no height right before #output (main.css).
+  const stickyTaskAnchor = mkEl('div', 'sticky-task-anchor');
+  const stickyTask = mkEl('button', 'sticky-task');
+  stickyTask.type = 'button';
+  stickyTask.title = 'Scroll to the start of this task';
+  stickyTask.hidden = true;
+  const stickyTaskText = mkEl('span', 'sticky-task-text');
+  stickyTask.appendChild(mkEl('span', 'sticky-task-h')).textContent = 'Task';
+  stickyTask.appendChild(stickyTaskText);
+  stickyTaskAnchor.appendChild(stickyTask);
+  if (O.parentNode) O.parentNode.insertBefore(stickyTaskAnchor, O);
+
+  /**
+   * The task panel that opens *region* (getTaskRegions): the first row
+   * of a neighbour's container, the first row of the tab's own task.
+   *
+   * @param {{first: Element}} region The region.
+   * @returns {Element|null} Null for a transcript that shows no task
+   *   text (a tab with no task yet).
+   */
+  function regionTaskPanel(region) {
+    const first = regionNeighbour(region)
+      ? region.first.firstElementChild
+      : region.first;
+    return first.classList.contains('task-panel') ? first : null;
+  }
+
+  /**
+   * The region of the transcript that covers the chat's top edge: the
+   * last one that starts above it, by more than the pixel a fractional
+   * scroll offset leaves.
+   *
+   * @param {number} top The viewport top of #output.
+   * @returns {{region: Object, end: number}|null} The region and the
+   *   viewport top of the region after it (Infinity after the last
+   *   one); null while the chat rests on the start of its first.
+   */
+  function regionAtChatTop(top) {
+    let found = null;
+    for (const region of getTaskRegions()) {
+      const start = region.first.getBoundingClientRect().top;
+      if (start >= top - 1) return found && {region: found, end: start};
+      found = region;
+    }
+    return found && {region: found, end: Infinity};
+  }
+
+  /**
+   * Show the sticky task prompt for where the chat rests, or hide it.
+   * It stands for the task panel of the region that covers the chat's
+   * top edge, once all of that panel that would show under it has
+   * left the view: as wide as the panel and at its right edge, so
+   * that a short text seems to stay where it was.  A panel that rests
+   * on the chat's top edge, within the pixel a fractional scroll
+   * offset leaves, shows itself.  The start of the next region pushes
+   * the prompt out through the top.  A chat too short to spare a
+   * third of its height for three lines of the text shows one line
+   * of it (`sticky-task-brief`), and one too short for that none.
+   */
+  function updateStickyTask() {
+    const view = O.getBoundingClientRect();
+    const at = O.scrollTop > 0 ? regionAtChatTop(view.top) : null;
+    const panel = at && regionTaskPanel(at.region);
+    stickyTask.hidden = !panel;
+    if (!panel) return;
+    const real = panel.getBoundingClientRect();
+    const text = panel.dataset.rawText;
+    if (stickyTaskText.textContent !== text) stickyTaskText.textContent = text;
+    stickyTask.style.width = real.width + 'px';
+    stickyTask.style.right = view.right - real.right + 'px';
+    stickyTask.classList.remove('sticky-task-brief');
+    const brief = stickyTask.offsetHeight * 3 > view.height;
+    stickyTask.classList.toggle('sticky-task-brief', brief);
+    const height = stickyTask.offsetHeight;
+    const shift = Math.min(0, at.end - view.top - height);
+    stickyTask.hidden =
+      real.bottom > view.top + height - 1 ||
+      shift <= -height ||
+      height * 3 > view.height;
+    stickyTask.style.transform = 'translateY(' + shift + 'px)';
+    // What the push moved above the chat's top edge does not show.
+    stickyTask.style.clipPath = 'inset(' + -shift + 'px -24px -24px -24px)';
+  }
+
+  /**
+   * A click on the sticky task prompt: the chat scrolls to the task's
+   * own panel, where the whole text shows.
+   */
+  function onStickyTaskClick() {
+    // A scripted click reaches a hidden button too.
+    const at = regionAtChatTop(O.getBoundingClientRect().top);
+    if (at) scrollTaskRegionToTop(at.region);
+  }
+
+  /**
+   * The wheel turned over the sticky task prompt, which lies over the
+   * transcript but outside its scroller: the transcript scrolls all
+   * the same.  The distance is in pixels in every browser as long as
+   * the event's `deltaMode` is not read first.
+   */
+  function onStickyTaskWheel(e) {
+    O.scrollTop += e.deltaY;
+  }
+
+  // Where the finger that drags the sticky task prompt was last.
+  let stickyTaskTouchY = 0;
+
+  /** A finger put on the sticky task prompt, or dragged: as the wheel. */
+  function onStickyTaskTouch(e) {
+    const y = e.touches[0].clientY;
+    if (e.type === 'touchmove') O.scrollTop += stickyTaskTouchY - y;
+    stickyTaskTouchY = y;
+  }
+
+  stickyTask.addEventListener('click', onStickyTaskClick);
+  stickyTask.addEventListener('wheel', onStickyTaskWheel, {passive: true});
+  stickyTask.addEventListener('touchstart', onStickyTaskTouch, {passive: true});
+  stickyTask.addEventListener('touchmove', onStickyTaskTouch, {passive: true});
+  // A chat of another width wraps its transcript anew.
+  if (typeof ResizeObserver === 'function')
+    new ResizeObserver(updateStickyTask).observe(O);
+  // stickytask-coverage:end
 
   // A chat starts out following its end.
   resetUserScrollLock();
@@ -25528,6 +28155,11 @@
     }
   }
 
+  /**
+   * Something arrived at the end of the chat, or grew there: a chat
+   * that follows its end goes there, a held one shows its button,
+   * named for the newest arrival (chatInputNewest).
+   */
   function autoScrollChat() {
     // The outer chat follows the tail only while the user has not
     // scrolled up (the lock re-arms when they return to the bottom).
@@ -25539,8 +28171,12 @@
     // append grows the distance from the bottom, so recomputing an
     // UNLOCKED state right after one would wrongly engage the lock.
     if (userScrollLock) updateUserScrollLock();
-    if (!userScrollLock) scrollChatToEnd();
-    else setNewOutputBtnVisible(true);
+    if (!userScrollLock) {
+      scrollChatToEnd();
+      return;
+    }
+    newOutputBtn.textContent = chatInputNewest ? 'New input ↓' : 'New output ↓';
+    setNewOutputBtnVisible(true);
   }
 
   /**
@@ -25571,6 +28207,8 @@
   function deriveIdleChatLock() {
     const tab = getTab(activeTabId);
     if (!(tab && tab.isRunning) && O.scrollTop > 0) updateUserScrollLock();
+    // What the change moved may be the start of a task.
+    updateStickyTask();
   }
 
   /**
@@ -25632,6 +28270,10 @@
     // so is a replay: each scroll forces a layout, and replayTaskEvents
     // scrolls the finished transcript once (autoScrollLatestEventPanel).
     if (_replaying || !el || !O.contains(el)) return;
+    // compactmode-coverage:start
+    // Compact mode's line of the row that holds the text follows it.
+    if (compactMode) syncCompactMode();
+    // compactmode-coverage:end
     let n = el;
     while (n && n !== O) {
       if (n.matches && n.matches(AUTO_SCROLL_SUBPANEL_SEL))
@@ -25641,9 +28283,11 @@
     autoScrollChat();
   }
 
-  function autoScrollLatestEventPanel(panel) {
+  function autoScrollLatestEventPanel(panel, input) {
     // Scroll the latest event panel's scrollable subpanels to their
-    // end, then the outer chat to the end of that panel.
+    // end, then the outer chat to the end of that panel (`input`: a
+    // user entered what arrived, see chatInputNewest).
+    chatInputNewest = !!input;
     if (panel && O.contains(panel)) {
       if (panel.matches && panel.matches(AUTO_SCROLL_SUBPANEL_SEL))
         autoScrollSubpanel(panel);
@@ -25738,18 +28382,27 @@
   /**
    * A panel body of class *cls* holding *raw* rendered as Markdown
    * (highlighted, file paths linkified) — or as plain text without
-   * marked — with the raw text kept for the copy button.
+   * marked, or when marked cannot parse it (megabytes of text overflow
+   * its stack) — with the raw text kept for the copy button.
    */
   function markdownBody(cls, raw, workDir, ownerTabId) {
     const el = mkEl('div', cls);
+    let html = null;
     if (typeof marked !== 'undefined' && raw) {
+      try {
+        html = kissSanitize(marked.parse(raw));
+      } catch (_e) {
+        // Shown as it is, below.
+      }
+    }
+    if (html === null) {
+      el.textContent = raw;
+    } else {
       el.classList.add('md-body');
-      el.innerHTML = kissSanitize(marked.parse(raw));
+      el.innerHTML = html;
       hlBlock(el);
       linkifyFilePaths(el, workDir, ownerTabId);
       loadInlineImages(el, workDir, ownerTabId);
-    } else {
-      el.textContent = raw;
     }
     el.dataset.rawText = raw;
     return el;
@@ -26106,6 +28759,9 @@
           // too, and the transcript above the digest holds only the
           // task's own text.
           let sib = c.previousElementSibling;
+          // Compact mode's Timeline line and Live card stand after the
+          // last event, one after the other: they are none.
+          if (sib === compactCard) sib = compactTimeline.previousElementSibling;
           while (sib) {
             if (
               sib.dataset.summaryPreserved ||
@@ -26232,7 +28888,7 @@
             ev.content || '',
             ev.ts,
           );
-          labelPromptUser(answer.querySelector('.task-panel-h'), ev);
+          // @@singularity:prompt-user-2@@
           target.appendChild(answer);
           // The tool returned: the question is answered.  A tab still
           // answering it (the answer was given on another surface while
@@ -26247,7 +28903,7 @@
             'tc-question-pending',
           );
           setQuestionPanelPending(resultTarget, false);
-          dropQuestionNote(resultTarget);
+          // @@singularity:question-note-answered@@
           resultTarget.classList.add('tc-question-answered');
           const qTab = _replaying ? null : getTab(evOwnerTab);
           if (qTab && answered && qTab.askPendingQuestion !== null)
@@ -26324,6 +28980,9 @@
       case 'steer_settled':
         settleSteers(ev, target);
         break;
+      case 'steer_edited':
+        editSteerText(ev, target);
+        break;
       case 'system_prompt':
       case 'prompt': {
         if (ev.steer) {
@@ -26368,9 +29027,7 @@
         el.dataset.rawText = ev.text || '';
         const header = el.querySelector('.' + cls + '-h');
         addCollapse(el, header, ev.ts);
-        // userspanel-coverage:start
-        labelPromptUser(header, ev);
-        // userspanel-coverage:end
+        // @@singularity:prompt-user-3@@
         collapsePreview(el);
         hlBlock(el);
         if (fresh) target.appendChild(el);
@@ -26391,6 +29048,25 @@
         target.appendChild(createAskAnswerPanel(ev, evWorkDir, evOwnerTab));
         break;
       }
+      case 'asked_question': {
+        // The page's own event (showAskedQuestion): the Question panel
+        // of a question that no ask_user_question call asks.  It is no
+        // tool call: it has no Stop, and the next tool_result is not
+        // its answer but the result of the tool that asks.
+        const c = mkEl('div', 'ev tc tc-question tc-question-asked');
+        const hdr = mkEl('div', 'tc-h tc-h-question');
+        const hdrName = mkEl('span', 'tc-h-name');
+        hdrName.textContent = 'Question';
+        hdr.appendChild(hdrName);
+        c.appendChild(hdr);
+        c.appendChild(
+          markdownBody('tc-question-body', ev.question, evWorkDir, evOwnerTab),
+        );
+        addCollapse(c, hdr, ev.ts);
+        collapsePreview(c);
+        target.appendChild(c);
+        break;
+      }
       case 'usage_info': {
         if (
           ev.total_tokens != null &&
@@ -26407,6 +29083,18 @@
         }
         break;
       }
+      // sentfiles-coverage:start
+      case 'attachments': {
+        // What the task's prompt was sent with, shown in the task
+        // panel that heads the transcript the event is rendered into.
+        // A transcript replayed without that panel (a neighbouring
+        // task's, an exported task's) gets it, and the files, once it
+        // is replayed (sentFilesFromEvents).
+        const ownPanel = ownTaskPanel(target);
+        if (ownPanel) showSentFiles(ownPanel, ev, evOwnerTab);
+        break;
+      }
+      // sentfiles-coverage:end
       // taskinfo-coverage:start
       case 'task_settings': {
         const s =
@@ -26460,6 +29148,11 @@
             }
           }
         }
+        // The settings say whether the task is complex: one that is
+        // goes into compact mode with the report on hand, or has its
+        // first one asked for (compactSwitchDue).
+        compactOnReport();
+        syncMetaInfoPolling();
         break;
       }
       // taskinfo-coverage:end
@@ -26857,6 +29550,11 @@
     const target = where.target;
     const tState = where.state;
     handleOutputEvent(ev, target, tState);
+    // Whose the event's arrival is, a user's or the agent's, is settled
+    // now: a streamed chunk waits for a frame to show (below), and a
+    // provisional thoughts panel may follow a tool result (streamEnd).
+    const input = showsUserInput(ev);
+    chatInputNewest = input;
     // streamtail-coverage:start
     // Fast path for streamed delta chunks.  A chunk whose DOM write was
     // buffered into a pending flush frame (thinkRaf/txtRaf/bashRaf, see
@@ -26898,11 +29596,16 @@
         ? target
         : (t === 'tool_result' && tState.lastToolCallEl) || O.lastElementChild;
     streamEnd(ctx, ev, target);
+    // compactmode-coverage:start
+    // The event may have changed what compact mode shows: a row's
+    // line, a panel it keeps, the place of the Live card.
+    if (compactMode) syncCompactMode();
+    // compactmode-coverage:end
     saveLiveStreamCtx(ctx);
     if (t === 'result' || t === 'usage_info') {
       Object.assign(currentTaskMetrics, readStatusRow());
     }
-    autoScrollLatestEventPanel(autoScrollPanel);
+    autoScrollLatestEventPanel(autoScrollPanel, input);
     applyChevronState();
     // visibletask-coverage:start
     // The event may have changed the transcript's shape as well as the
@@ -27337,6 +30040,8 @@
   }
 
   function updateVisibleTask() {
+    // The sticky task prompt follows the transcript as the label does.
+    updateStickyTask();
     const region = visibleRegion();
     if (!region) return;
     const container = regionNeighbour(region);
@@ -27627,6 +30332,8 @@
     const m = Math.floor(s / 60);
     statusText.textContent =
       'Running ' + (m > 0 ? m + 'm ' : '') + (s % 60) + 's';
+    // Compact mode's Live card tells the same time, in minutes.
+    paintCompactCard();
   }
   function startTimer() {
     if (!t0) t0 = Date.now();
@@ -27691,10 +30398,11 @@
     // terminal's shell, an editor, the browser screen): a connect-time
     // or host focus request is a convenience, not a reason to pull the
     // caret out of it.  Reachable on the desktop remote page only,
-    // where the composer sits beside the content pane.  The sign-in
-    // window covers the composer: even a forced request leaves the
-    // keyboard on its buttons.
-    if (contentViewHasFocus() || signinWindowOpen()) return;
+    // where the composer sits beside the content pane.  Nor does it
+    // leave the sign-in window that took it when it showed: even a
+    // forced request (the daemon sends one with every `ready`, right
+    // around its `signin`) leaves the keyboard on the window's buttons.
+    if (contentViewHasFocus() || signinHasFocus()) return;
     if (!force && composerFocusWouldSteal()) return;
     inp.focus();
     inputFocusRetryTimers = [100, 300].map(ms =>
@@ -27735,26 +30443,36 @@
   /**
    * Whether focusing the composer now would take the keyboard away
    * from something the user is using: another text field, an open
-   * sheet / overlay (settings, promptlets, working directory,
-   * server-reset confirm, a notification with a textbox), or an open
-   * menu of the Chats panel (a row's, or Filter and group), whose
-   * arrow keys walk the focus.
+   * sheet (settings, promptlets, with the questions asked inside it),
+   * the open sign-in window, a notification with a textbox, or an
+   * open menu whose arrow keys walk the focus: one of the Chats panel
+   * (a row's, or Filter and group), or one that closes when the focus
+   * leaves it, of a sidebar tree (a file's, a commit's) or of the
+   * content pane (Copy / Paste / Select All).
    */
   function composerFocusWouldSteal() {
     const active = document.activeElement;
     if (active && active !== inp && isTextEntry(active)) return true;
-    if (sheetOrModalOpen() || openPopoverIn(document)) return true;
+    if (openSheets.length > 0 || signinWindowOpen()) return true;
+    if (openPopoverIn(document)) return true;
+    if (treeMenu && treeMenu.isOpen()) return true;
+    if (parentContentContextMenu && parentContentContextMenu.isOpen())
+      return true;
     if (document.querySelector('.kiss-notification-input')) return true;
     return false;
   }
 
-  /** Whether a sheet (settings / promptlets), the sign-in window or the
-   *  server-reset confirm is open over the page. */
-  function sheetOrModalOpen() {
-    if (openSheets.length || signinWindowOpen()) return true;
-    return Boolean(
-      serverResetConfirmModal &&
-      serverResetConfirmModal.classList.contains('open'),
+  /**
+   * Whether *el* is inside a panel that is open in the flow of the chat
+   * pane: a sheet (settings, promptlets, with what is unfolded in
+   * them) or the sign-in window.
+   * @param {Element} el
+   * @returns {boolean}
+   */
+  function inOpenPanel(el) {
+    return (
+      openSheets.some(sheet => sheet.panel.contains(el)) ||
+      (signinWindowOpen() && signinModal.contains(el))
     );
   }
 
@@ -28242,266 +30960,55 @@
   }
 
   // chatsound-coverage:start
-  // The chat sounds, the two a phone makes for a text message
-  // (media/chat-send.mp3 and media/chat-receive.mp3, rendered by
-  // kiss.scripts.make_chat_sounds; their URLs ride in the page's voice
-  // config next to the "working on it" ack).  The "sent" clip plays
-  // when the user sends a message from the composer (sendMessage).
-  // The "received" clip plays when a task of this page finishes -- its
-  // `task_done`, see handleEvent -- or asks a question (`askUser`),
-  // whether the task runs on this daemon or on a registered machine: a
-  // tab bound to one gets the remote daemon's frames relayed as they
-  // are.  The Settings checkbox mutes both per browser profile
-  // (localStorage, like the voice auto-submit choice, under the name
-  // of the one sound there was at first, so that a mute set then still
-  // holds), and same-origin pages follow each other through the
-  // `storage` event.
-  const CHAT_SOUNDS_KEY = 'kissVictorySound';
-  const chatSoundsToggle = document.getElementById('cfg-chat-sounds');
-
-  function chatSoundsEnabled() {
-    try {
-      return window.localStorage.getItem(CHAT_SOUNDS_KEY) !== 'off';
-    } catch (_e) {
-      return true;
-    }
-  }
-
-  function renderChatSoundsToggle() {
-    if (chatSoundsToggle) chatSoundsToggle.checked = chatSoundsEnabled();
-  }
-
-  renderChatSoundsToggle();
-  if (chatSoundsToggle) {
-    chatSoundsToggle.addEventListener('change', () => {
-      try {
-        window.localStorage.setItem(
-          CHAT_SOUNDS_KEY,
-          chatSoundsToggle.checked ? 'on' : 'off',
-        );
-      } catch (_e) {}
-    });
-  }
-  window.addEventListener('storage', ev => {
-    if (ev && ev.key === CHAT_SOUNDS_KEY) renderChatSoundsToggle();
-  });
+  // The chat sounds, the two a phone makes for a text message: "sent"
+  // when the user sends a message from the composer (sendMessage),
+  // "received" when a task of this page finishes -- its `task_done`,
+  // see handleEvent -- or asks a question (`askUser`), whether the
+  // task runs on this daemon or on a registered machine: a tab bound
+  // to one gets the remote daemon's frames relayed as they are.
+  // media/kissSounds.js (window.KissSounds) plays them: the sound the
+  // user chose for each, its box in the Settings sheet's "Sounds", the
+  // volume, and the "received" clips the browser would not sound yet.
+  // This block says when, and hands on what the project of the chat
+  // says about the sound, which overrides the box.  A page without
+  // that script makes no sound.
+  // The key of each of the two sounds in KissSounds: its kind.
+  const SEND_SOUND_KEY = 'send';
+  const FINISH_SOUND_KEY = 'receive';
 
   /**
-   * Whether a chat sound may play: never while the user has muted the
-   * page (audioMuted); else the project of the chat decides when it
-   * has a say, else the user's choice for this browser.
+   * Whether this browser plays the chat sound *key*: its box in the
+   * Settings sheet's "Sounds".
    *
-   * @param {boolean|undefined} ofProject What the project's own setting
-   *     says; undefined when no project has a say.
-   * @returns {boolean} True when the sound is wanted.
+   * @param {string} key SEND_SOUND_KEY or FINISH_SOUND_KEY.
+   * @returns {boolean} The user's choice for that sound; true on a
+   *     page without media/kissSounds.js, which has no box to clear.
    */
-  function chatSoundsWanted(ofProject) {
-    if (audioMuted()) return false;
-    return ofProject === undefined ? chatSoundsEnabled() : ofProject;
+  function chatSoundEnabled(key) {
+    return !window.KissSounds || window.KissSounds.enabled(key);
   }
 
   /**
    * Play the "sent" clip once for a message the composer just handed
-   * to the daemon, unless the page has none or chat sounds are muted
-   * (chatSoundsWanted).  A clip that does not play is dropped: the
-   * message is on its way either way, and a "sent" heard later would
-   * be about nothing.
+   * to the daemon.
    *
-   * @param {boolean|undefined} ofProject As for chatSoundsWanted.
+   * @param {boolean|undefined} ofProject What the project's own
+   *     setting says about that sound (projectSound); undefined when
+   *     no project has a say, and the box of this browser decides.
    */
   function playSendSound(ofProject) {
-    const url = window.__VOICE__ && window.__VOICE__.chatSendAudioUrl;
-    if (!url || typeof window.Audio !== 'function') return;
-    if (!chatSoundsWanted(ofProject)) return;
-    try {
-      const played = playOnSpeaker(new window.Audio(url));
-      if (played && typeof played.catch === 'function') played.catch(() => {});
-    } catch (_e) {}
+    if (window.KissSounds) window.KissSounds.play(SEND_SOUND_KEY, ofProject);
   }
-
-  // The finishes and questions the browser would not sound: their
-  // players, kept in order for the next user gesture.  The autoplay
-  // policy refuses a `play()` on a page that has had no gesture yet (a
-  // reload, a second device opened to watch), and the gesture that
-  // would have allowed it is the one the user makes when they come
-  // back -- so the clip sounds then, once per finish or question
-  // missed, one after the other.
-  let receiveDeferred = [];
-  // The list a player waits in: receiveDeferred, or the `next` of the
-  // player sounding ahead of it.  A player that fails while it waits is
-  // replaced there, so the turn still comes to the ones after it.
-  const receiveWaitingIn = new WeakMap();
-  // The players that already are the second fetch of a clip.
-  const receiveRetried = new WeakSet();
-  // The players a project asked for with its own "Play chat
-  // send/receive sounds" (projectChatSounds): that setting overrides
-  // this browser's mute, which does not silence them.
-  const receiveOfProject = new WeakSet();
 
   /**
    * Play the "received" clip once, for a task that finished or a
-   * question it asks, unless the page has none or it is muted: by the
-   * project of the task's chat when that has a say (*ofProject* true
-   * or false), else by the user's choice for this browser
-   * (chatSoundsWanted).  A `play()` the autoplay policy refuses is
-   * kept for the next gesture (receiveDeferred); a clip whose download
-   * or decoding fails is fetched once more on a fresh player (see
-   * receivePlayerFailed); any other failure (an engine without
-   * promises, a second failure) is dropped: the tab shows the result
-   * or the question either way.
+   * question it asks.
    *
-   * @param {boolean|undefined} ofProject As for chatSoundsWanted.
+   * @param {boolean|undefined} ofProject As for playSendSound.
    */
   function playReceiveSound(ofProject) {
-    const url = window.__VOICE__ && window.__VOICE__.chatReceiveAudioUrl;
-    if (!url || typeof window.Audio !== 'function') return;
-    if (!chatSoundsWanted(ofProject)) return;
-    const player = new window.Audio(url);
-    if (ofProject) receiveOfProject.add(player);
-    startReceivePlayer(player, []);
+    if (window.KissSounds) window.KissSounds.play(FINISH_SOUND_KEY, ofProject);
   }
-
-  /**
-   * Start *player*, then the deferred players *next* in turn (each
-   * when the one before ends or fails).  A refusal by the autoplay
-   * policy puts *player* and *next* back in the deferred queue, in
-   * order, for the next gesture; any other failure of *player* goes
-   * to receivePlayerFailed.
-   *
-   * @param {HTMLAudioElement} player The clip to sound now.
-   * @param {Array<HTMLAudioElement>} next The ones to sound after it.
-   */
-  function startReceivePlayer(player, next) {
-    receiveWaitingIn.delete(player);
-    // Muted since this one was queued (the Settings box here, or on
-    // another page of the profile): its turn sounds nothing, and
-    // nothing more is heard from it.  The turn goes to the ones after
-    // it, each on its own terms: a project's own setting is not that
-    // box, and the player it asked for sounds.  The mute of the whole
-    // page (audioMuted) silences that one too.
-    if (
-      audioMuted() ||
-      (!chatSoundsEnabled() && !receiveOfProject.has(player))
-    ) {
-      clearTalkPlayer(player);
-      soundReceiveInTurn(next);
-      return;
-    }
-    next.forEach(waiting => receiveWaitingIn.set(waiting, next));
-    // One outcome per start.  The clip ended, or was interrupted: the
-    // user agent paused it (tab backgrounded, audio focus lost) and
-    // `ended` never follows, as for playTalkAudio -- so `pause` passes
-    // the turn too, else the ones after it would wait for ever.  The
-    // player is retired first (handlers off, source dropped): a resume
-    // cannot play it over the next clip, and a natural end, which
-    // fires `pause` just before `ended`, passes the turn once.  A
-    // play() whose clip has not loaded yet is still pending then, and
-    // the pause rejects it (AbortError): that is the same outcome
-    // reported again, not a failure of the retired player, which would
-    // fetch its emptied source and pass the turn a second time.  A
-    // load that fails reports twice too (the `error` event and the
-    // rejected play()).  A refusal by the autoplay policy is no
-    // outcome: the player waits for the next gesture, which starts it
-    // afresh, and a load that fails meanwhile is still heard (it is
-    // replaced where it waits).
-    let settled = false;
-    const over = () => {
-      if (settled) return;
-      settled = true;
-      retireTalkPlayer(player);
-      soundReceiveInTurn(next);
-    };
-    const failed = err => {
-      if (settled) return;
-      // Aborted: the user muted the page while the clip waited for its
-      // speaker (playOnSpeaker).  Its turn is over, as for one muted
-      // before its start; there is nothing to fetch again.
-      if (err && err.name === 'AbortError') {
-        over();
-        return;
-      }
-      if (err && err.name === 'NotAllowedError') {
-        deferReceive(player, next);
-        return;
-      }
-      settled = true;
-      receivePlayerFailed(player, next);
-    };
-    player.onended = over;
-    player.onpause = over;
-    player.onabort = over;
-    player.onerror = () => failed(null);
-    try {
-      const played = playOnSpeaker(player);
-      if (played && typeof played.catch === 'function') played.catch(failed);
-    } catch (_e) {}
-  }
-
-  function deferReceive(player, next) {
-    receiveDeferred.push(player, ...next);
-    receiveWaitingIn.set(player, receiveDeferred);
-    next.forEach(waiting => receiveWaitingIn.set(waiting, receiveDeferred));
-  }
-
-  /**
-   * *player*'s clip did not load or play (Chromium drops every request
-   * in flight when an interface of the host appears or goes away, as
-   * when a container starts beside the daemon), or the browser keeps
-   * *player* on the speaker of an earlier start, where it must not
-   * sound (audioPrefs.js refusedDefaultSpeaker): the clip is fetched
-   * once more on a fresh player, which takes *player*'s place -- in
-   * the list *player* waits in (the deferred queue, or the `next` of
-   * the player sounding ahead of it) when its turn is still to come,
-   * else sounding now, ahead of *next*.  A player that is that second
-   * fetch is dropped instead, and the turn goes on without it.
-   *
-   * @param {HTMLAudioElement} player The player that failed.
-   * @param {Array<HTMLAudioElement>} next The ones to sound after it.
-   */
-  function receivePlayerFailed(player, next) {
-    // Dealt with: nothing more is heard from it (a waiting player's
-    // `onerror` included).
-    clearTalkPlayer(player);
-    let fresh = null;
-    if (!receiveRetried.has(player)) {
-      fresh = new window.Audio(player.src);
-      receiveRetried.add(fresh);
-      // The second fetch sounds for the same finish.
-      if (receiveOfProject.has(player)) receiveOfProject.add(fresh);
-    }
-    const waitingIn = receiveWaitingIn.get(player);
-    const at = waitingIn ? waitingIn.indexOf(player) : -1;
-    if (at >= 0) {
-      if (fresh) {
-        waitingIn[at] = fresh;
-        receiveWaitingIn.set(fresh, waitingIn);
-        // A failure while it waits, which nothing else would hear,
-        // takes it out of the list (its turn re-sets the handler).
-        fresh.onerror = () => receivePlayerFailed(fresh, []);
-      } else {
-        waitingIn.splice(at, 1);
-      }
-      receiveWaitingIn.delete(player);
-    } else if (fresh) {
-      startReceivePlayer(fresh, next);
-    } else {
-      soundReceiveInTurn(next);
-    }
-  }
-
-  function soundReceiveInTurn(players) {
-    const player = players.shift();
-    if (player) startReceivePlayer(player, players);
-  }
-
-  function soundDeferredReceive() {
-    const players = receiveDeferred;
-    receiveDeferred = [];
-    soundReceiveInTurn(players);
-  }
-
-  document.addEventListener('pointerdown', soundDeferredReceive, true);
-  document.addEventListener('keydown', soundDeferredReceive, true);
 
   /**
    * Whether the tab a task event names (undefined: the visible tab)
@@ -28544,6 +31051,8 @@
       )
     );
   }
+
+  // @@singularity:userchat-notices@@
   // chatsound-coverage:end
 
   // tableak-coverage:start
@@ -28567,6 +31076,10 @@
     'task_settings',
     // A message typed into the task stopped waiting (settleSteers).
     'steer_settled',
+    // A message that waits there was given a new text (editSteerText).
+    'steer_edited',
+    // The files the task's prompt was sent with (showSentFiles).
+    'attachments',
   ]);
 
   // The whitelist for handleEvent's default branch: the streaming set
@@ -28863,7 +31376,7 @@
       persistTabState();
       requestReplay({chatId: voiceChatId, tabId: tab.id});
     }
-    retireIdleChat(left, false);
+    retireIdleChat(left);
   }
 
   /**
@@ -28879,6 +31392,29 @@
       question: tab ? tab.askPendingQuestion : null,
       questionId: tab ? tab.askQuestionId : '',
     };
+  };
+
+  // The text box of the agent's chat, for the other scripts of the
+  // page that put a text into it.
+  window.KissChatInput = {
+    /**
+     * Put *text* into the text box where its caret stands, or stood
+     * when the box last had the focus, as a click on a "Suggested
+     * next" bar does (copyFollowupToInput): nothing that is typed is
+     * replaced, a space is put between the text and what it would
+     * touch, a folded box unfolds, and the box gets the focus with
+     * the caret after the text and is told of the change as of typing.
+     *
+     * Where a content tab has the screen in place of the chat (a
+     * phone: a file), the chat that tab stands for comes back first,
+     * with its box.
+     *
+     * @param {string} text The text to insert.
+     */
+    insertAtCursor(text) {
+      switchToTab(chatTargetTabId());
+      copyFollowupToInput(text);
+    },
   };
 
   // Whether this page has ever seen the daemon up.  A cold start
@@ -29047,10 +31583,7 @@
           forgetClaudeUsageAsks();
           stopSidebarRefreshSpins();
           releaseSidebarFormSaves();
-          releaseShareSave();
-          // userspanel-coverage:start
-          releaseUsersWaits();
-          // userspanel-coverage:end
+          // @@singularity:users-waits-release@@
           releaseMetaTagsSave();
           abandonExplorerListings();
           setAutocommitInFlight(false);
@@ -29095,7 +31628,7 @@
           // pending, the next unrelated error after the reconnect
           // would show under the Add box as its rejection.  The typed
           // text stays in the box for the user to resend.
-          pendingTrickAdd = '';
+          pendingTrickAdds = [];
           // An edit's text lives nowhere else: it is kept, as refused.
           failPendingTrickEdits();
           // A custom-model save likewise: no later refusal is its
@@ -29109,11 +31642,10 @@
           // code had started ends with the daemon's `codex login`.
           renderCodexLogin(null);
           stopCodexLoginPoll();
-          // Nor does a tunnel sign-in awaiting its page and code, nor
-          // a change of the people who can sign in awaiting its
-          // answer: their buttons work again.
+          // Nor does a tunnel sign-in awaiting its page and code: its
+          // button works again.
           tunnelLoginWaiting = false;
-          allowedUsersWaiting = false;
+          // @@singularity:allowed-users-disconnect@@
           renderTunnelSettings();
           if (pendingSidebarRequests.size > 0) {
             // The user asked for something and would otherwise wait
@@ -29128,6 +31660,7 @@
             });
           }
           daemonConnected = false;
+          if (machinesPane) machinesPane.disconnected();
           daemonWasDown = daemonEverConnected;
           chatStayedOnScreen = ev.reconnecting === true;
           // The status and log asked of the dropped connection are not
@@ -29207,6 +31740,9 @@
               if (!owed.has(ack)) pendingPicks.delete(key);
             });
             // chatdefaults-coverage:end
+            // A move of a chat likewise: awaited still while the
+            // transport owes it (resumeChatMoves).
+            resumeChatMoves(unconfirmed);
             // A prompt likewise: one the transport still owes (they
             // are a tab's newest) goes out on this connection and is
             // answered as usual.  The others went out on the one that
@@ -29250,11 +31786,11 @@
           relistFolderPicker();
           refreshHistory();
           if (cameUp) requestSidebarPanels(false);
-          // userspanel-coverage:start
-          if (cameUp) requestUsers();
-          // userspanel-coverage:end
+          // @@singularity:users-request@@
           resumeSkillsPanes(ev.unconfirmed);
           resumeSidebarFormSaves(ev.unconfirmed);
+          resumeAppActions(ev.unconfirmed);
+          forgetLostLogoFetches(ev.unconfirmed);
           // machinescope-coverage:start
           // The `ready` fan-out brings this daemon's model list only.
           if (cameUp && modelsMachine) requestPickerModels();
@@ -29330,6 +31866,9 @@
         return;
       case 'taskEventsPiece':
         handleTaskEventsPiece(ev);
+        return;
+      case 'taskTimeline':
+        showCompactTimeline(ev);
         return;
       // Replies of the task-info panel's Explorer / Source Control
       // sections (remote webapp only).  They are matched to the request by token,
@@ -29439,9 +31978,24 @@
         break;
       }
       case 'share_done': {
+        // Only the answer to the newest export's write ends it: the
+        // late one of an export given up on (its failsafe fired, and
+        // another click started this one) would open the button
+        // under the export in flight and forget what it waits for.
+        // An answer echoing no token (an older daemon's) is taken
+        // unless the export in flight has not sent its page yet, or
+        // sent it for another tab.
+        const write = shareWrite;
+        if (
+          typeof ev.token === 'string'
+            ? !write || ev.token !== write.token
+            : shareInFlight && (!write || ev.tabId !== write.tabId)
+        ) {
+          break;
+        }
+        shareWrite = null;
         flashShareBtn(!!ev.ok);
-        const sharedChatId = shareExportChatId;
-        shareExportChatId = '';
+        const sharedChatId = write ? write.chatId : '';
         // The saved-page banner belongs to the conversation that was
         // shared; a reply for a background tab, or for a tab that has
         // moved on to another chat meanwhile (as in share_tasks; the
@@ -29492,12 +32046,7 @@
         // The first frame of a replay's answer: the machine's chat is
         // here (its transcript follows at once, or there is none).
         removeRemoteChatLoader(evTab);
-        // sharing-coverage:start
-        // So do the status frames of a tab; one without the field (a
-        // daemon that does not share) changes nothing.
-        if (typeof ev.access === 'string')
-          setTabAccess(evTab, ev.access, ev.sharedBy);
-        // sharing-coverage:end
+        // @@singularity:tab-access-status@@
         // The machine of the chat on screen is gone (`lost` names it:
         // RemoteTabs.dropped), and with its stream the answer to the
         // neighbour asked of it (loadNeighbourTask): the loader row
@@ -29561,6 +32110,15 @@
         )
           endTabQuestion(statusTab);
         // sharing-coverage:end
+        // The run the tab shows, by the start its status names: what a
+        // Stop pressed in the tab is for (stopBtn's click).  Kept apart
+        // from the tab's clock, which replayed rows set as well.
+        if (statusTab) {
+          statusTab.runStart =
+            ev.running && typeof ev.startTs === 'number' && ev.startTs > 0
+              ? ev.startTs
+              : 0;
+        }
         if (evTab) {
           evTab.statusKnown = true;
           // donelabel-coverage:start
@@ -29600,8 +32158,13 @@
         // no start (the daemon's submit broadcast) starts the clock now,
         // until a later status carries the real start.
         if (ev.running) {
+          // A tab that catches up on a run already going (`attached`)
+          // shows a task whose transcript is open: a `clear` there
+          // replaces that task (taskUpdateOnClear).
+          if (onSurface && ev.attached) metaInfoFresh = false;
           const start =
             typeof ev.startTs === 'number' && ev.startTs > 0 ? ev.startTs : 0;
+          if (onSurface && start) taskUpdateOnRunStart(start);
           if (evTab && (start || evTab.endTs)) {
             evTab.t0 = start || Date.now();
             evTab.endTs = 0;
@@ -29675,9 +32238,13 @@
         // exactly what makes people click again.  No running task owns
         // the tab, so its "running" look was stale too: setReady drops
         // the spinner, timer and Stop button along with the message.
+        // Not so a Stop for a run that is over (`stale`: it waited out
+        // a dropped connection): another task runs in the tab, and the
+        // status that follows names it.
         if (!ev.accepted) {
           markStopping(ev.tabId || activeTabId, false);
-          setReady('No running task to stop', ev.tabId || activeTabId);
+          if (!ev.stale)
+            setReady('No running task to stop', ev.tabId || activeTabId);
         }
         break;
       // modelpick-coverage:start
@@ -29688,12 +32255,11 @@
       case 'projects':
         handleProjectsEvent(ev);
         break;
-      // The daemon's answer to the share dialog's getShares or setShare.
-      case 'shares':
-        onSharesReply(ev);
-        break;
+      // @@singularity:shares-events@@
       case 'chatProject':
-        noteChatProject(String(ev.chatId), String(ev.projectId));
+        if (!settleChatMove(String(ev.chatId))) {
+          noteChatProject(String(ev.chatId), String(ev.projectId));
+        }
         break;
       // The daemon's answer to a save sent by the Projects page.
       case 'projectSaved':
@@ -29766,12 +32332,17 @@
         if (ev.forwarded && ev.error) {
           notifySettingsMachineError(ev);
           // The machine's refusal of a custom-model save, when one is
-          // awaited: its draft comes back.
-          restoreRefusedCustomModelSave(String(ev.machine));
+          // awaited: its draft comes back.  The reply names the command
+          // that failed (`command`, sidebar_panels.py
+          // machine_settings_reply): a read of the list is no refusal.
+          if (!ev.command || ev.command === 'saveMyModel') {
+            restoreRefusedCustomModelSave(String(ev.machine), ev.generation);
+          }
           break;
         }
         if (!replyIsForSettings(ev)) break;
         myModels = Array.isArray(ev.models) ? ev.models : [];
+        myModelsListed = true;
         confirmCustomModelSave();
         // The edited model vanished (deleted from another window, or
         // renamed by this very edit's save): drop the edit state so the
@@ -29802,6 +32373,9 @@
         break;
       case 'claudeCodeUsage':
         noteClaudeUsage(ev);
+        break;
+      case 'officeLink':
+        openOfficeTab(ev);
         break;
       case 'signin':
         // The brand's sign-in hook says the user is not logged in.
@@ -29853,8 +32427,8 @@
         }
         break;
       case 'trickResult':
-        // The daemon's answer to a promptlet edit of this page, ahead
-        // of the list that edit left on disk.
+        // The daemon's answer to a promptlet add or edit of this page,
+        // ahead of the list it left on disk.
         noteTrickResult(ev);
         break;
       case 'tricksData': {
@@ -29888,6 +32462,7 @@
           if (at < 0 || at >= window.__MY_TRICKS_COUNT__) closeTrickEditor();
           else editingTrickIndex = at;
         }
+        trickResultsSent = ev.trickResults === true;
         confirmTrickAdd(window.__TRICKS__);
         renderTricks(window.__TRICKS__);
         settleTrickEdit(window.__TRICKS__);
@@ -29926,21 +32501,14 @@
         }
         break;
       }
-      // userspanel-coverage:start
-      case 'users':
-        onUsers(ev);
-        break;
-      // userspanel-coverage:end
+      // @@singularity:users-event@@
       case 'machines':
         // This daemon's registry is the list of the chat header's
         // drop-down; a forwarded reply is a registered machine's own
         // registry, which the drop-down does not list.
         if (ev.forwarded) break;
-        noteMachines(Array.isArray(ev.machines) ? ev.machines : []);
-        // userspanel-coverage:start
-        // The Users subpanel lists the users of the machines that answer.
-        syncUsersMachines();
-        // userspanel-coverage:end
+        onMachines(ev);
+        // @@singularity:users-machines-sync@@
         // The reply may relabel the machine the Machine row names.
         updateMetaTaskDetails(metaShownSettings);
         // The registry is asked for with the subpanels' data, and
@@ -30066,11 +32634,12 @@
           break;
         const filesCtx = getAtCtx();
         if (!filesCtx) {
-          // A stale ``files`` reply from a prior ``@`` query must not
-          // hide a slash-command popup that opened AFTER the reply
-          // left the daemon: only hide when the composer is neither
-          // in an ``@`` mention nor in a ``/`` command.
-          if (!getSlashCtx()) hideAC();
+          // A stale ``files`` reply from a prior ``@`` query answers
+          // nothing.  The list of a mention that is gone closes; a
+          // popup that opened AFTER the reply left the daemon, for
+          // what the caret is in now (a ``/`` command, the draft's
+          // suggestions), stays.
+          closeStaleAC();
           break;
         }
         if (ev.prefix !== undefined && ev.prefix !== filesCtx.query) {
@@ -30129,12 +32698,16 @@
         // the draft being parked as the prompt over that prompt.
         if (askTab.askPendingQuestion !== null && !sameAsk)
           clearAskForTab(askTab);
+        showAskedQuestion(askTab, ev);
         // sharing-coverage:start
         // The Question panel is told which question it shows, and what
         // the page holds for that question is the answer kept for the
         // tab from here on (an answer kept for another question has
         // none to wait for any more).
         stampQuestionPanel(askTab, ev);
+        // An open question stays in sight in compact mode, whoever is
+        // to answer it (compactKeeps).
+        syncCompactMode();
         claimAnswers(askTab, askQuestion, askQuestionId);
         // An answer box that is open for this question keeps what is
         // typed there: what the page held for the question besides
@@ -30142,32 +32715,14 @@
         // got since) comes back as message text.
         if (sameAsk) returnKeptAnswer(askTab);
         // The question is judged anew at every ask, and the tab is as
-        // this judgement says, whatever an earlier one said: the line
-        // under the question is the one written now, or none.  The
-        // ask of a daemon that says who is asked is held with the
+        // this judgement says, whatever an earlier one said.  The ask
+        // of a daemon that says who is asked is held with the
         // judgement, which what the machine says of the page's user
         // later may change (showHeldQuestions).
         const answerer = questionAnswerer(askTab, ev);
         askTab.heldAsk = typeof ev.answerer === 'string' ? ev : null;
         askTab.heldAnswerer = answerer;
-        dropQuestionNote(lastQuestionPanel(askTab));
-        // One whose answerer cannot be told yet waits on its tab
-        // (showHeldQuestions), in a message box, and the kept answer
-        // with it: also what is typed in the answer box that the
-        // question had on what a machine said before.
-        if (answerer === null) {
-          if (sameAsk) holdAnswerBox(askTab);
-          break;
-        }
-        // A question another user alone can answer leaves the composer
-        // a message box and brings nobody to its tab: the Question
-        // panel says who is asked, and the answer kept for the
-        // question comes back as message text.
-        if (answerer) {
-          yieldQuestion(askTab, takeKeptAnswer(askTab));
-          noteQuestionAnswerer(askTab, answerer);
-          break;
-        }
+        // @@singularity:question-routing@@
         // The question is the user's: the kept answer goes back into
         // its answer box (below).  A daemon that said who is asked
         // refuses by name an answer it does not take (submitAskForTab).
@@ -30200,18 +32755,14 @@
         // It also sounds like a message received, once: a question the
         // daemon sends again (above) or this client was answering
         // before a reload is not asked anew, and the copy sent to a
-        // further tab of this page was heard with the first.
+        // further tab of this page was heard with the first.  The
+        // question is the finished chat's clip and goes by its box: the
+        // task has stopped, and waits for the user.
         if (!knownQuestion && !askOpenInAnotherTab(askTab))
-          playReceiveSound(tabChatSounds(askTab));
+          playReceiveSound(tabChatSounds(askTab, 'finish_sound'));
         // chatsound-coverage:end
-        // The question of a task another user started is that user's:
-        // it waits in its chat.
-        if (
-          !knownQuestion &&
-          askTab.id !== activeTabId &&
-          !startedByAnotherUser(askTab)
-        )
-          switchToTab(askTab.id);
+        // @@singularity:ask-other-user@@
+        if (!knownQuestion && askTab.id !== activeTabId) switchToTab(askTab.id);
         break;
       }
       case 'askUserDone': {
@@ -30234,6 +32785,9 @@
         returnKeptAnswer(askTab);
         if (closed && closed.questionId) closeQuestion(closed.questionId);
         // sharing-coverage:end
+        // The question is over: compact mode keeps its panel in sight
+        // no longer (compactKeeps).
+        syncCompactMode();
         break;
       }
       case 'talk': {
@@ -30274,6 +32828,19 @@
         // the user the asking task runs for alone.
         if (ev.code === 'answer_refused') restoreRefusedAnswer(ev);
         // sharing-coverage:end
+        // Likewise the edit of a waiting message it was just sent: the
+        // message's panel says why, in the banner's stead.
+        if (ev.code === 'steer_edit_refused') {
+          refuseSteerEdit(ev);
+          break;
+        }
+        // Likewise the move of a chat to a project, or out of its own,
+        // which the list showed before the daemon answered: the chat
+        // goes back, and a notification says why, in the banner's stead.
+        if (ev.code === 'chat_project_refused') {
+          noteChatProjectRefused(String(ev.chatId), ev.text);
+          break;
+        }
         // A remote chat the daemon could not fetch (the machine is
         // unreachable, say) is not on its way any more.
         if (isAddressed(ev)) removeRemoteChatLoader(findTabByEvt(ev));
@@ -30282,6 +32849,7 @@
         noteSkillsRefusal(ev.text);
         // Likewise its refusal of a Connectors app action.
         noteAppActionRefusal(ev.text);
+        // @@singularity:users-refusals@@
         // An older daemon's "no such read" to one of the page's own
         // reads is neither shown nor taken for the answer to an
         // operation that awaits one (below).
@@ -30298,22 +32866,25 @@
         // from the promptlets sheet.  Both sheets cover the transcript,
         // so the sheet that asked shows the answer too.  A refused
         // ~/.kiss mutation names the command it answers (`command`,
-        // commands.py _send_error_to_sender) and reaches that one
-        // pending operation; an error naming none (an update's) is
-        // offered to every operation awaiting an answer, as before.
+        // commands.py _send_error_to_sender), as does an update's
+        // failure (web_server.py), and reaches that one pending
+        // operation; an error naming none (an older daemon's) is
+        // offered to every custom-model operation awaiting an answer,
+        // as before, and to the promptlet ones of a daemon that
+        // answers them with nothing else (answersTrickOperation).
         if (!isAddressed(ev)) {
           const command = ev.command || '';
-          if (!command) {
-            relayUpdateStatus(ev.text, true);
-            relayAllowedUsersError(ev.text);
+          relayUpdateStatus(ev, true);
+          // @@singularity:allowed-users-error@@
+          if (answersTrickOperation(command, 'addTrick')) {
+            relayTrickAddError(ev.text);
           }
-          if (!command || command === 'addTrick') relayTrickAddError(ev.text);
-          if (!command || command === 'editTrick') {
+          if (answersTrickOperation(command, 'editTrick')) {
             relayTrickEditError(ev.text);
           }
           // Likewise a custom-model save this daemon refused.
           if (!command || command === 'saveMyModel') {
-            restoreRefusedCustomModelSave('');
+            restoreRefusedCustomModelSave('', ev.generation);
           }
           // A daemon that predates projects answers a project's save
           // so: the panel that awaits an answer gets this one (the form
@@ -30327,7 +32898,7 @@
       case 'notice':
         if (routedToBackgroundTab(ev)) break;
         addNotice(ev.text);
-        if (!isAddressed(ev)) relayUpdateStatus(ev.text, false);
+        if (!isAddressed(ev)) relayUpdateStatus(ev, false);
         break;
       case 'launch_phase': {
         // What the daemon is doing between the prompt echo and the
@@ -30345,6 +32916,9 @@
           phaseContainer = phaseTab.outputFragment;
         }
         setLaunchPhase(phaseContainer, ev.text || '');
+        // The line is an event of the transcript while it shows: in
+        // compact mode the current one, above the Live card.
+        syncCompactMode();
         break;
       }
       case 'warning':
@@ -30367,8 +32941,15 @@
           );
           notePromptsTaken(clearTab, ev.promptIds);
           // A new run replaces the tab's task: its settings arrive
-          // with the run's own task_settings event.
+          // with the run's own task_settings event, and it starts in
+          // the compact mode tasks start in (compactStart).  The copy
+          // of the settings the tab on screen reads goes here as well:
+          // the poll that restarts below must not take the new task
+          // for complex because the one it replaces was
+          // (compactSwitchDue).
           clearTab.taskSettings = null;
+          if (clearTab.id === activeTabId) currentTaskSettings = null;
+          clearTab.compactOwn = null;
           // Its live events are the transcript now: a transcript the
           // daemon withheld on the last ready (pinned to the replaced
           // task) must not be fetched over them.
@@ -30393,6 +32974,10 @@
           clearTab.pendingTaskId = 'pending:' + clearTab.id;
         }
         adoptBackendChat(clearTab, ev.chat_id);
+        // A task update on screen is of the task this transcript
+        // replaces, also where a content tab is shown in the chat's
+        // place.
+        if (clearTab && clearTab.id === metaInfoTabId) taskUpdateOnClear();
         const evTabId = ev.tabId;
         if (evTabId === undefined || evTabId === activeTabId) {
           // The replacement task's id comes with its first id-bearing
@@ -30415,6 +33000,10 @@
           setOwnTaskPanel(O, currentTaskName);
           setTaskSettings(null);
           showSpinner();
+          // The new transcript is on screen: compact mode's Live card
+          // stands under its task's text until the first event, and
+          // keeps the task update polled (syncMetaInfoPolling).
+          syncCompactMode();
         } else if (clearTab) {
           forgetPendingFileLinks(clearTab.id);
           clearTab.outputFragment = null;
@@ -30506,6 +33095,9 @@
       case 'tasks_updated':
         refreshHistory();
         requestInputHistory();
+        // A suggestion the task asked for leaves the Recommendations
+        // card now.
+        refreshRecommendations();
         break;
 
       case 'openExternalResult':
@@ -30564,10 +33156,7 @@
       case 'task_events': {
         const teTabId = ev.tabId || activeTabId;
         const teTab = getTab(teTabId);
-        // sharing-coverage:start
-        // The replay says what the user may do in the chat it shows.
-        setTabAccess(teTab, ev.access, ev.sharedBy);
-        // sharing-coverage:end
+        // @@singularity:tab-access-replay@@
         // faildot-coverage:start
         // The replay REPLACES the tab's transcript, so the status icon
         // must describe the replayed task: its own failed `result`
@@ -30795,6 +33384,7 @@
         // tableak-coverage:end
         break;
       case 'setTaskText': {
+        // @@singularity:write-echo@@
         const stt = (ev.text || '').trim();
         // tableak-coverage:start
         // The header names the task the user is looking at. A foreign task
@@ -30868,6 +33458,9 @@
         if (acDismissed) break;
         // Asked before the autocomplete was turned off.
         if (!autocompleteEnabled()) break;
+        // Asked before the caret left the end of the draft, which the
+        // suggestion continues (closeStaleAC).
+        if (!getDraftCtx()) break;
         if (ev.suggestion && ev.query === inp.value) {
           updateGhost(ev.suggestion);
         }
@@ -30904,6 +33497,7 @@
             bgWtTab.worktreeBarEl = createWorktreeBar(
               ev.tabId,
               worktreeBranchLabel(ev),
+              ev.worktrees,
             );
           }
           break;
@@ -31148,13 +33742,10 @@
         break;
       }
       default:
-        // userspanel-coverage:start
-        // An event of the chats between users.
-        if (String(t).startsWith('userChat')) {
-          onUserChatEvent(ev);
-          break;
-        }
-        // userspanel-coverage:end
+        // chatsound-coverage:start
+        // @@singularity:userchat-notice-event@@
+        // chatsound-coverage:end
+        // @@singularity:userchat-event@@
         // Only types the transcript renderer actually handles may fall
         // through to processOutputEvent. Server messages owned by other
         // listeners (voice.js's voiceSpeech) and genuinely unknown types
@@ -31220,21 +33811,10 @@
     // A photo still being converted must not be raced by a send: block the
     // button until every attachment slot holds real bytes. An answer to a
     // pending question is text only and never waits for one.
-    // sharing-coverage:start
-    // A chat shared read-only takes no message (syncTabAccess): its
-    // text box and Send are disabled, unless the box is the answer box
-    // of a question of the user's own task there (answersOwnTask).  No
-    // tab is on screen while the one that was is being closed.
-    const tab = getTab(activeTabId);
-    const closed =
-      document.body.classList.contains('shared-read-only') &&
-      !(tab && answersOwnTask(tab));
-    inp.disabled = closed;
-    // sharing-coverage:end
     sendBtn.disabled =
-      closed ||
-      (hasPendingAttachments() &&
-        !document.body.classList.contains('ask-answering'));
+      hasPendingAttachments() &&
+      !document.body.classList.contains('ask-answering');
+    // @@singularity:composer-read-only@@
   }
 
   /**
@@ -31257,14 +33837,7 @@
       'data-tooltip',
       stopping ? 'Stopping — waiting for the agent' : 'Stop agent',
     );
-    // sharing-coverage:start
-    // In a chat shared read-only the user stops a task of their own
-    // alone (ownTask).  For any other the button is disabled, and the
-    // body says so for the Stop of a running tool's panel (main.css).
-    const noStop = !!tab && tabReadOnly(tab) && !ownTask(tab);
-    stopBtn.disabled = noStop;
-    document.body.classList.toggle('shared-no-stop', noStop);
-    // sharing-coverage:end
+    // @@singularity:stop-onlooker@@
   }
 
   /**
@@ -31327,6 +33900,8 @@
       }
     }
     syncMetaInfoRunning(running);
+    // The Chats list marks the running task of the chat on screen.
+    reportVisibleTask(metaShownSettings);
     sendBtn.style.display = 'flex';
     stopBtn.style.display = running ? 'flex' : 'none';
     renderStopButton();
@@ -31349,6 +33924,8 @@
       }
       // donelabel-coverage:end
     }
+    // Compact mode follows the running state of the tab on screen.
+    syncCompactMode();
   }
 
   /**
@@ -31445,7 +34022,7 @@
    */
   function endTabQuestion(tab) {
     if (tab.askPendingQuestion !== null) clearAskForTab(tab);
-    // A question that was another user's to answer is over too.
+    // Its panel answers to the question's id no longer.
     endQuestionPanel(lastQuestionPanel(tab));
     // sharing-coverage:start
     // And so is one the tab holds to judge it again when the machine
@@ -31466,8 +34043,7 @@
     // tab, a report tab) is undone.
     if (userInteractedSinceSubmit) return;
     if (tabId === activeTabId) return;
-    // Another user's task is that user's to follow.
-    if (startedByAnotherUser(getTab(tabId))) return;
+    // @@singularity:follow-other-user@@
     switchToTab(tabId);
   }
 
@@ -31512,6 +34088,9 @@
   function addBanner(cls, label, text) {
     const div = mkBanner(cls, label, text);
     O.appendChild(div);
+    // The banner is the transcript's last panel: compact mode's current
+    // event.
+    syncCompactMode();
     autoScrollLatestEventPanel(div);
     return div;
   }
@@ -31599,9 +34178,12 @@
    *     rendered into the panel's info block (cleared when null).
    * @param {object|null} metrics The task's Tokens / Cost / Steps /
    *     Time texts (shareTaskMetricsText, liveTaskMetricsText).
+   * @param {object|null} [files] The task's `attachments` event
+   *     (sentFilesFromEvents): the files its prompt was sent with,
+   *     shown under the text.
    * @returns {Element} The panel.
    */
-  function shareTaskPanel(taskText, settings, metrics) {
+  function shareTaskPanel(taskText, settings, metrics, files) {
     const panel = createTaskPanel(taskText);
     // taskinfo-coverage:start
     const info = mkEl('div', 'task-panel-info');
@@ -31609,6 +34191,9 @@
     const text = panel.querySelector('.task-panel-text');
     panel.insertBefore(info, text.nextSibling);
     // taskinfo-coverage:end
+    // sentfiles-coverage:start
+    showSentFiles(panel, files, activeTabId);
+    // sentfiles-coverage:end
     return panel;
   }
 
@@ -31632,15 +34217,21 @@
    * @returns {Element} A detached holder of the cloned transcript.
    */
   function shareLiveTranscript() {
+    // Compact mode is a view of the moment, not of the chat: the copy
+    // is of the transcript without it.
+    compactOff();
     const live = O.cloneNode(true);
+    syncCompactMode();
     // An exported chat names nobody: the users who sent the prompts
-    // go too (.prompt-user, labelPromptUser).
+    // go too (.prompt-user, labelPromptUser).  Nor does it edit a
+    // message: the editor of one that waits goes, and the note of an
+    // edit that was not saved.
     const drop = live.querySelectorAll(
       '#welcome, #adjacent-loader, .adjacent-task, :scope > .task-panel, ' +
-        '.prompt-user',
+        '.prompt-user, .steer-edit-box, .steer-edit-note',
     );
     for (let i = 0; i < drop.length; i++) drop[i].remove();
-    // An exported page asks the daemon nothing: no Force or Delete.
+    // An exported page asks the daemon nothing: no Edit, Force or Delete.
     live.querySelectorAll('.steer-waiting').forEach(endSteerWaiting);
     const origPanels = Array.from(
       O.querySelectorAll('.tc-run-parallel'),
@@ -31792,6 +34383,7 @@
       body,
       taskSettingsFromEvents(sub.events),
       shareTaskMetricsText(sub.events, sub.metrics),
+      sentFilesFromEvents(sub.events),
     );
     section.classList.add('share-subagent');
     section.hidden = true;
@@ -31821,12 +34413,13 @@
    * @param {object|null} settings The task's task_settings payload.
    * @param {object|null} metrics The task's Tokens / Cost / Steps /
    *     Time texts.
+   * @param {object|null} [files] The task's `attachments` event.
    * @returns {Element} The assembled section.
    */
-  function shareTaskSection(taskText, body, settings, metrics) {
+  function shareTaskSection(taskText, body, settings, metrics, files) {
     const section = mkEl('div', 'share-task');
     section.appendChild(
-      shareTaskPanel(taskText || '(untitled task)', settings, metrics),
+      shareTaskPanel(taskText || '(untitled task)', settings, metrics, files),
     );
     while (body.firstChild) section.appendChild(body.firstChild);
     return section;
@@ -31929,7 +34522,15 @@
           body.classList.remove('adjacent-task');
         }
         shareStampRunParallel(body, byParent.get(tid) || []);
-        out.appendChild(shareTaskSection(t.task, body, settings, metrics));
+        out.appendChild(
+          shareTaskSection(
+            t.task,
+            body,
+            settings,
+            metrics,
+            sentFilesFromEvents(t.events),
+          ),
+        );
         for (let s = 0; s < subs.length; s++) {
           if (!subs[s] || typeof subs[s] !== 'object') continue;
           subSections.push(shareSubagentSection(subs[s], byParent));
@@ -31970,6 +34571,11 @@
             ),
           );
         }
+        // sentfiles-coverage:start
+        // The list held no event of the task on screen, so it named
+        // none of its files: the section shows the ones the screen does.
+        showScreenSentFiles(ownTaskPanel(out.lastElementChild));
+        // sentfiles-coverage:end
       }
     }
     // Only now, with the chat's own sections complete (the mid-write
@@ -32057,10 +34663,11 @@
           'holds only its most recent tasks.',
       );
     }
-    shareExportChatId = chatId;
+    shareWrite = {token: genTabId(), tabId: activeTabId, chatId};
     api.shareChat({
       tabId: activeTabId,
       chatId: chatId,
+      token: shareWrite.token,
       title: (tab && tab.title) || PRODUCT_NAME + ' chat',
       html: htmlStr,
       workDir: workDirForTab(activeTabId) || undefined,
@@ -32077,8 +34684,11 @@
   // loaded, with the panels it waits for (`waits`); dropped whenever
   // an export starts or ends, the failsafe's end included.
   let heldShare = null;
-  // The chat the export awaiting its `share_done` was made for.
-  let shareExportChatId = '';
+  // The write (`shareChat`) of the newest export, as `{token, tabId,
+  // chatId}`, until the `share_done` echoing its token is taken.
+  // Forgotten when another export starts: the answer to an earlier
+  // one's write is not that export's to end.
+  let shareWrite = null;
   // The tab and chat whose tasks the export in flight asked the daemon
   // for (`shareChatTasks`) and the token of its click, which tells its
   // answer from that of an earlier click on the same chat, until the
@@ -32089,6 +34699,7 @@
     if (shareInFlight) clearTimeout(shareInFlight);
     heldShare = null;
     shareAsked = null;
+    if (pending) shareWrite = null;
     shareInFlight = pending
       ? setTimeout(setShareInFlight, 120000, false)
       : null;
@@ -32351,19 +34962,24 @@
   }
 
   /**
-   * Copy a suggested follow-up prompt into the chat input box and
-   * focus it — the one behavior every clickable "Suggested next" bar
-   * (live stream, active-tab replay, background-tab replay, spliced-in
-   * adjacent transcripts) shares.
+   * Insert a suggested follow-up prompt into the chat input box at its
+   * caret and focus it — the one behavior every clickable "Suggested
+   * next" bar (live stream, active-tab replay, background-tab replay,
+   * spliced-in adjacent transcripts) shares.  Nothing the box already
+   * holds is replaced, a selection included (the suggestion goes in
+   * after it), and a space separates the suggestion from text it
+   * would otherwise touch.
    *
    * @param {string} text The prompt to place in the input box.
    */
   function copyFollowupToInput(text) {
-    inp.value = text;
-    // The input listener resizes the composer, syncs the clear button
-    // and resets the history cursor, as for typed text.
-    inp.dispatchEvent(new Event('input', {bubbles: true}));
-    inp.focus();
+    const caret = inp.selectionEnd;
+    inp.setSelectionRange(caret, caret);
+    const before = inp.value.slice(0, caret);
+    const after = inp.value.slice(caret);
+    const lead = !before || /\s$/.test(before) ? '' : ' ';
+    const trail = !after || /^\s/.test(after) ? '' : ' ';
+    insertIntoComposer(lead + text + trail);
   }
 
   /**
@@ -32561,6 +35177,9 @@
     // beside them.
     saveLiveStreamCtx(rCtx);
     if (rCtx.stepCount > 0) updateStepCount(rCtx.stepCount);
+    // A running task's replay left its panels in the open: compact
+    // mode folds them as it folds the live stream's.
+    syncCompactMode();
     if (keepScroll) {
       O.scrollTop = keptScrollTop;
       // The lock follows the restored position (a shorter transcript
@@ -32572,6 +35191,7 @@
       // finished one).
       landOpenedTranscript();
     }
+    updateStickyTask();
     Object.assign(currentTaskMetrics, readStatusRow());
     applyChevronState();
   }
@@ -32798,7 +35418,12 @@
 
   // Discard is the destructive choice: it sits last (away from the
   // default "merge" click) and asks once more, naming the branch(es).
-  function createWorktreeBar(ownerTabId, what) {
+  // Every button names the *worktrees* its bar was shown for (those of
+  // the daemon's worktree_done): a press can reach the daemon late,
+  // after another surface settled them and a later task of the tab
+  // left its own, and the daemon then refuses it instead of merging
+  // or deleting that task's work.
+  function createWorktreeBar(ownerTabId, what, worktrees) {
     if (!what) what = 'this worktree';
     return createActionBar('Auto-commit and merge, Do nothing, or Discard?', [
       {
@@ -32808,6 +35433,7 @@
           type: 'worktreeAction',
           action: 'merge',
           tabId: ownerTabId,
+          worktrees: worktrees,
         }),
       },
       {
@@ -32817,6 +35443,7 @@
           type: 'worktreeAction',
           action: 'nothing',
           tabId: ownerTabId,
+          worktrees: worktrees,
         }),
       },
       {
@@ -32827,6 +35454,7 @@
           type: 'worktreeAction',
           action: 'discard',
           tabId: ownerTabId,
+          worktrees: worktrees,
         }),
       },
     ]);
@@ -32837,6 +35465,7 @@
     worktreeBar = createWorktreeBar(
       ev.tabId || activeTabId,
       worktreeBranchLabel(ev),
+      ev.worktrees,
     );
     attachActionBar(worktreeBar);
   }
@@ -32863,11 +35492,15 @@
     else clearWorktreeBar();
     // retrybar-coverage:end
     const div = settleWorktreeResult(O, ev);
+    // The result is the transcript's last panel: compact mode's current
+    // event, above the Live card.
+    syncCompactMode();
     if (div) autoScrollLatestEventPanel(div);
   }
 
   function handleAutocommitResult(ev) {
     const div = settleAutocommitDone(O, ev);
+    syncCompactMode();
     if (div) autoScrollLatestEventPanel(div);
     focusInputWithRetry();
   }
@@ -32929,10 +35562,11 @@
     setAutocommitInFlight(true);
     autocommitTabId = commitTabId;
     // The commit reports in the transcript (autocommit_done): leave
-    // what would cover that line, the task-info drawer of a phone and
-    // the opaque settings sheet.  Only an open sheet: closing flushes
-    // the config form (repopulated by every configData reply) as a
-    // full saveConfig, which a closed sheet must not post.
+    // what would hide that line, the task-info drawer of a phone and
+    // the settings, which take most of the chat pane.  Only an open
+    // sheet: closing flushes the config form (repopulated by every
+    // configData reply) as a full saveConfig, which a closed sheet
+    // must not post.
     closeMetaDrawer();
     if (settingsPanel && settingsPanel.classList.contains('open')) {
       closeSettingsPanel();
@@ -33116,11 +35750,7 @@
     // Terminal tabs are this surface's alone: nothing in the daemon's
     // replay re-creates them, so they re-claim their shells here.
     reattachTerminalTabs();
-    // userspanel-coverage:start
-    // So are the chats with other users: each opens its conversation
-    // again.
-    reconnectUserChatTabs();
-    // userspanel-coverage:end
+    // @@singularity:userchat-reconnect@@
     // The projects and the chats in them, asked at every (re)connect:
     // a change made while this page was away sent it no event.
     api.getProjects();
@@ -33205,14 +35835,17 @@
           hideAC();
         }
         if (e.key === 'Escape') {
+          // The key is the list's and closes nothing else: not the
+          // chat view that fills the window (media/panelExpand.js),
+          // not a drawer (onPopupEscape).
+          e.preventDefault();
           hideAC();
           acDismissed = true;
           return;
         }
       }
-      if (e.key === 'Tab' && currentGhost) {
+      if (e.key === 'Tab' && acceptGhost()) {
         e.preventDefault();
-        acceptGhost();
         return;
       }
       if (e.key === 'ArrowUp' && cycleHistoryUp()) {
@@ -33232,7 +35865,11 @@
       // Escape dismisses what the daemon has yet to answer too: a
       // suggestion or picker reply still on its way stays away until
       // the next keystroke, as after the open picker's Escape above.
-      if (e.key === 'Escape') acDismissed = true;
+      // Taking a suggestion off the box is all the key does, as there.
+      if (e.key === 'Escape') {
+        acDismissed = true;
+        if (currentGhost) e.preventDefault();
+      }
       if (e.key !== 'Tab') clearGhost();
     });
     let _shiftHeld = false;
@@ -33281,7 +35918,14 @@
       // stands for, not on the file view's id.
       const target = chatTargetTabId();
       markStopping(target, true);
-      api.stop({tabId: target});
+      // The click is for the run the tab shows: held back while the
+      // connection is down, it must not stop a task started since.
+      const shown = getTab(target);
+      api.stop(
+        shown && shown.runStart
+          ? {tabId: target, runStartTs: shown.runStart}
+          : {tabId: target},
+      );
     });
     if (shareBtn) {
       shareBtn.addEventListener('click', () => {
@@ -33376,7 +36020,7 @@
       updateBtn.addEventListener('click', e => {
         e.preventDefault();
         e.stopPropagation();
-        setSettingsUpdateStatus('Updating…', false);
+        setSettingsUpdateStatus('Updating…', false, 'runUpdate');
         api.runUpdate();
       });
     }
@@ -33385,14 +36029,20 @@
       updateModelsBtn.addEventListener('click', e => {
         e.preventDefault();
         e.stopPropagation();
-        setSettingsUpdateStatus('Updating the model catalog…', false);
+        setSettingsUpdateStatus(
+          'Updating the model catalog…',
+          false,
+          'updateModels',
+        );
         api.updateModels();
       });
     }
 
+    /** Ask, under the row of "Reset Server", whether to restart the
+     *  server while a task runs. */
     function openServerResetConfirm() {
       if (!serverResetConfirmModal) return;
-      serverResetConfirmModal.classList.add('open');
+      serverResetConfirmModal.hidden = false;
       // Enter must never abort the running task by default: the safe
       // button (Cancel) takes focus, the destructive one is a deliberate
       // Tab/click away.
@@ -33402,16 +36052,19 @@
           safeBtn.focus();
         } catch (_err) {}
       }
+      // The focus brings only its button into the settings' view: the
+      // question shows whole, its text and both answers.
+      serverResetConfirmModal.scrollIntoView({block: 'nearest'});
     }
+    /** Take the question back; the focus it held returns to the
+     *  button that asked (handFocusBack). */
     function closeServerResetConfirm() {
       if (!serverResetConfirmModal) return;
-      serverResetConfirmModal.classList.remove('open');
+      handFocusBack(serverResetConfirmModal, serverResetBtn);
+      serverResetConfirmModal.hidden = true;
     }
     function isServerResetConfirmOpen() {
-      return !!(
-        serverResetConfirmModal &&
-        serverResetConfirmModal.classList.contains('open')
-      );
+      return !!(serverResetConfirmModal && !serverResetConfirmModal.hidden);
     }
 
     if (serverResetBtn) {
@@ -33437,6 +36090,7 @@
       });
     }
     wireTunnelSettings();
+    wireConfigHelp();
 
     if (serverResetConfirmOkBtn) {
       serverResetConfirmOkBtn.addEventListener('click', e => {
@@ -33454,9 +36108,7 @@
       });
     }
     if (serverResetConfirmModal) {
-      serverResetConfirmModal.addEventListener('click', e => {
-        if (e.target === serverResetConfirmModal) closeServerResetConfirm();
-      });
+      serverResetConfirmModal.addEventListener('keydown', onInlineConfirmKey);
     }
 
     if (inputClearBtn) {
@@ -33467,6 +36119,10 @@
       });
     }
     inputSaveBtn.addEventListener('click', savePromptAs);
+    // The button shows and closes the "Save Prompt" dialog (the folder
+    // dialog, #folder-picker, which is built when it first opens).
+    inputSaveBtn.setAttribute('aria-expanded', 'false');
+    inputSaveBtn.setAttribute('aria-controls', 'folder-picker');
     // A press of the button leaves the keyboard in the composer: its
     // blur would close an open list of files or commands.
     autocompleteBtn.addEventListener('mousedown', e => e.preventDefault());
@@ -33651,11 +36307,10 @@
     bindStripButton('settings-btn', onSettingsClick);
     bindStripButton('terminal-btn', onTerminalClick);
     bindStripButton('browser-btn', onBrowserClick);
+    bindStripButton('office-btn', onOfficeClick);
     bindStripButton('autocommit-btn', triggerManualGitCommit);
     bindStripButton('create-pr-btn', triggerCreatePr);
-    document
-      .querySelectorAll('.sidebar-tool-btn[data-href]')
-      .forEach(btn => btn.addEventListener('click', onViewButtonClick));
+    // @@singularity:view-button-bind@@
     sidebarClose.addEventListener('click', () => closeSidebar(true));
     sidebarOverlay.addEventListener('click', closeSidebar);
     // The mobile task-info drawer (remote < 900px): toggled from the
@@ -33706,19 +36361,23 @@
      * Escape itself (a rename box, an inline confirm, a dialog toast,
      * the sheets' capture-phase onSheetEscape) has prevented the
      * default or stopped the event; then the first open one of a
-     * popover, the server-reset confirm, the "..." menu, the
-     * phone layout's Task Info drawer (the docked desktop panel never
-     * carries `open`) and the Chats drawer closes.
+     * popover, a question or a help unfolded in Settings, the "..."
+     * menu, the phone layout's Task Info drawer (the docked desktop
+     * panel never carries `open`) and the Chats drawer closes.  A
+     * panel that fills the window lies over the drawers: the key is
+     * left to it then (media/panelExpand.js closes it, after this
+     * listener).
      */
     function onPopupEscape(e) {
       if (e.key !== 'Escape' || e.defaultPrevented) return;
       if (e.isComposing || e.keyCode === 229) return;
-      // A popover (a Chats row's menu, the help of a settings box) is
-      // the topmost popup while it is open, and the browser closes it
-      // (a popover answers Escape itself).
+      // A popover (a Chats row's menu) is the topmost popup while it
+      // is open, and the browser closes it (a popover answers Escape
+      // itself).
       if (openPopoverIn(document)) return;
-      if (isServerResetConfirmOpen()) {
-        closeServerResetConfirm();
+      const unfolded = openConfigInline();
+      if (unfolded) {
+        unfolded.querySelector('[data-inline-cancel]').click();
       } else if (moreMenu && moreMenu.classList.contains('open')) {
         closeMoreMenu();
         // The focused menu item just went display:none; without a
@@ -33727,6 +36386,8 @@
         try {
           moreBtn.focus();
         } catch (_e) {}
+      } else if (window.PanelExpand && window.PanelExpand.expanded()) {
+        return;
       } else if (
         metaPanel &&
         metaDrawerBtn &&
@@ -33825,11 +36486,13 @@
 
     /** A swipe in *direction* ('left' / 'right') on the phone layout:
      *  one screen along, skipping the file screen when no content tab
-     *  is open.  A sheet or modal over the page keeps the gesture.
+     *  is open.  An open sheet or the sign-in window keeps a swipe
+     *  that began on it (it scrolls and edits there); one beside it
+     *  turns the screen, since it covers nothing.
      *  *e* is the touch event that ended it (none for a swipe made in
      *  a preview iframe, or held back on a streamed page). */
     function onMobileSwipe(direction, e) {
-      if (splitLayout() || sheetOrModalOpen()) return;
+      if (splitLayout() || (e && inOpenPanel(e.target))) return;
       const page = e && streamedPageAt(e.target);
       if (page) {
         // The finger scrolled that page (browserTab.js sends its drag
@@ -33972,7 +36635,9 @@
         // Desktop splits the window into the chat and content panes;
         // narrower windows stack them (a content tab replaces the chat).
         if (wasDesktop !== desktopMq.matches) applySplitLayout();
-        syncMetaInfoPolling();
+        // A task starts in compact mode in the narrower layout; the
+        // task update is polled as the layout and the mode now have it.
+        setCompactLayout(!desktopMq.matches);
       };
       if (typeof desktopMq.addEventListener === 'function') {
         desktopMq.addEventListener('change', applyRemoteDesktop);
@@ -34206,9 +36871,6 @@
     if (tricksPanelClose) {
       tricksPanelClose.addEventListener('click', closeTricksPanel);
     }
-    if (tricksOverlay) {
-      tricksOverlay.addEventListener('click', closeTricksPanel);
-    }
     if (tricksSearch) {
       tricksSearch.addEventListener('input', () => {
         renderTricks(window.__TRICKS__ || []);
@@ -34236,15 +36898,13 @@
     if (settingsPanelClose) {
       settingsPanelClose.addEventListener('click', closeSettingsPanel);
     }
-    if (settingsOverlay) {
-      settingsOverlay.addEventListener('click', closeSettingsPanel);
-    }
     if (settingsPanel) {
       const noteSettingsEdit = e => {
-        // The tunnel controls and "People who can sign in" act at once
+        // The tunnel controls act at once
         // and are no fields of the form: an edit of one leaves nothing
         // to save on close.
-        if (e.target.closest('#tunnel-controls, #allowed-users')) return;
+        if (e.target.closest('#tunnel-controls')) return;
+        // @@singularity:settings-edit-allowed-users@@
         // The field now holds the user's own value.
         if (e.target && e.target.id) settingsEditedFields.add(e.target.id);
         if (e.target && e.target.id === 'cfg-max-budget') syncMaxBudgetNote();
@@ -34259,6 +36919,14 @@
       };
       settingsPanel.addEventListener('input', noteSettingsEdit);
       settingsPanel.addEventListener('change', noteSettingsEdit);
+      // "Fallback model on a content-policy refusal" lists the models,
+      // so a press opens its list before the settings that name the
+      // model have come (populateConfigForm then shows it).
+      wirePickField(
+        document.getElementById('cfg-refusal-fallback-model'),
+        'fallback',
+        '',
+      );
     }
     CONFIG_SUBPANELS.forEach(pair => {
       const toggle = document.getElementById(pair[0]);
@@ -34449,17 +37117,12 @@
 
     if (inputContainer) {
       inputContainer.addEventListener('dragover', e => {
+        // A chat dragged in the Chats list is no file: it is not
+        // dropped here (onHistoryDragOver).
+        if (historyChatDrag) return;
         e.preventDefault();
         e.stopPropagation();
-        // sharing-coverage:start
-        // A chat shared read-only takes no file: the pointer shows the
-        // drop as refused, and one that comes all the same is ignored
-        // (below).
-        if (tabReadOnly(getTab(chatTargetTabId()))) {
-          if (e.dataTransfer) e.dataTransfer.dropEffect = 'none';
-          return;
-        }
-        // sharing-coverage:end
+        // @@singularity:drop-read-only-1@@
         inputContainer.classList.add('drag-over');
       });
       inputContainer.addEventListener('dragleave', e => {
@@ -34477,9 +37140,7 @@
         const files = e.dataTransfer && e.dataTransfer.files;
         if (!files) return;
         const chat = getTab(chatTargetTabId());
-        // sharing-coverage:start
-        if (tabReadOnly(chat)) return;
-        // sharing-coverage:end
+        // @@singularity:drop-read-only-2@@
         Array.from(files).forEach(file => {
           if (isAttachableFile(file)) readFileAsAttachment(file, chat);
         });
@@ -34497,6 +37158,7 @@
       if (event.source && event.source !== window) return;
       if (!event.data || typeof event.data !== 'object') return;
       handleEvent(event.data);
+      // @@singularity:share-rows-repaint@@
     });
 
     window.addEventListener('kiss-voice-post', event => {
@@ -34521,10 +37183,7 @@
       if (isFromSpeechTab(event) && showSpeechChat(event)) sendMessage();
     });
     // tableak-coverage:end
-    // sharing-coverage:start
-    // After the listener above, which may bring another chat on screen.
-    window.addEventListener('kiss-voice-compose', onVoiceComposeShared);
-    // sharing-coverage:end
+    // @@singularity:voice-compose-shared@@
   }
 
   // ---------------------------------------------------------------------
@@ -34797,6 +37456,11 @@
     });
   }
 
+  // How many files of each attachment list could not be prepared so far
+  // (fillAttachmentSlot): a send that waits for a list does not go out
+  // when one of them failed meanwhile (attachmentsReady).
+  const attachFailures = new WeakMap();
+
   /**
    * Fill `slot` with the bytes of `file`, or drop it and explain why.
    *
@@ -34838,6 +37502,10 @@
       const idx = ownerFiles.indexOf(slot);
       if (idx >= 0) {
         ownerFiles.splice(idx, 1);
+        attachFailures.set(
+          ownerFiles,
+          (attachFailures.get(ownerFiles) || 0) + 1,
+        );
         const why = (err && err.message) || 'it could not be attached';
         ownerErrors.push((file.name || 'attachment') + ': ' + why);
       }
@@ -34907,30 +37575,35 @@
    * pending promises would resolve without that late slot: the submit
    * then shipped without it and resetComposerAfterSend() discarded it —
    * silent data loss.  So the wait is a fixpoint over the owning tab's
-   * attachment list: it returns only once a pass finds no pending slot
-   * (or a conversion failed, which blocks the submit).
+   * attachment list: it returns only once a pass finds no pending slot,
+   * or once a file of the list failed since the wait began, which
+   * blocks the submit.  The list counts its failures (attachFailures)
+   * because a failed slot leaves it: one added during the wait can fail
+   * before the slots a pass waits for have settled.
+   *
+   * Args:
+   *   wait: The send's {files, failed}: the attachment list of its tab,
+   *     pinned (saveCurrentTab/switchToTab move the array in and out of
+   *     `attachments`, and a tab switch during the wait must not make
+   *     later passes watch another tab's composer), and how many of its
+   *     files had failed when Enter was pressed.
    *
    * Returns:
    *   A promise for whether all of them arrived intact.
    */
-  async function attachmentsReady() {
-    // The array reference is per tab (saveCurrentTab/switchToTab move it
-    // in and out of `attachments`), so pin the owner: a tab switch during
-    // the wait must not make later passes watch another tab's composer.
-    const owner = attachments;
+  async function attachmentsReady(wait) {
     for (;;) {
-      const pending = owner.filter(a => a.pending);
+      if (attachFailures.get(wait.files) !== wait.failed) return false;
+      const pending = wait.files.filter(a => a.pending);
       if (pending.length === 0) return true;
       // Each slot races its conversion against its removal signal:
       // clicking the x on a pending chip must wake the wait even if the
       // conversion never settles (a hung decoder).  The next pass
-      // re-reads the live list, so a removed slot is simply gone, while
-      // a conversion that FAILED for a still-present slot resolves false
-      // and blocks the submit as before.
-      const results = await Promise.all(
-        pending.map(a => Promise.race([a.promise, a.removed])),
-      );
-      if (!results.every(ok => ok)) return false;
+      // re-reads the live list, so a removed slot is simply gone (its
+      // conversion failing later is no failure of the list), while a
+      // conversion that FAILED for a still-present slot is counted and
+      // blocks the submit.
+      await Promise.all(pending.map(a => Promise.race([a.promise, a.removed])));
     }
   }
 
@@ -35007,6 +37680,129 @@
     }
   }
 
+  /**
+   * Keep *prompt*, which *tab* (the chat on screen) is sending, for the
+   * daemon's answer when the folder picked for the chat in the header
+   * is still being checked (workDirChecks): a task sent now would start
+   * in the folder being left.  The prompt stays in the box and goes
+   * out once the daemon's answer made the folder the chat's, or its
+   * machine's (releaseHeldSend).  The wait ends: a check that gets no
+   * answer is given up (abandonWorkDirCheck), and no answer to it
+   * moves the folder after that.  A message for a running task is
+   * that task's, whatever the folder.
+   *
+   * This Enter is the tab's send from now on: one that still waits
+   * for its attachments (sendMessage) goes out no more, or it would
+   * send the prompt, to the folder being left or after the check
+   * refused the folder, while this one waits.
+   *
+   * @param {object} tab The chat tab on screen.
+   * @param {string} prompt The text being sent.
+   * @param {{files: Array, failed: (number|undefined)}} wait The
+   *     tab's attachment list and how many of its files had failed
+   *     when Enter was pressed.
+   * @returns {boolean} Whether the prompt waits for the check's answer.
+   */
+  function heldForWorkDirCheck(tab, prompt, wait) {
+    const check = workDirChecks.get(
+      workDirCheckKey(tabMachine(tab.id), tab.id),
+    );
+    if (!check || isRunning) return false;
+    check.heldSend = heldSendOf(tab, prompt, wait);
+    tab.awaitingAttachments = null;
+    return true;
+  }
+
+  /**
+   * The send of *prompt* by *tab* as a folder check keeps it for its
+   * answer: it is this tab's, for the chat it shows, the machine it is
+   * headed for and the project it is in, and goes out nowhere else;
+   * and it is a send of the files in *wait*, which does not go out
+   * once one of them has failed (releaseHeldSend).
+   *
+   * @param {object} tab The chat tab.
+   * @param {string} prompt The text being sent.
+   * @param {{files: Array, failed: (number|undefined)}} wait The
+   *     tab's attachment list and how many of its files had failed
+   *     when Enter was pressed.
+   * @returns {object} The held send.
+   */
+  function heldSendOf(tab, prompt, wait) {
+    return {
+      tab: tab,
+      chatId: tab.backendChatId,
+      machine: tabMachine(tab.id),
+      projectId: tabProjectId(tab),
+      prompt: prompt,
+      files: wait.files,
+      failed: wait.failed,
+    };
+  }
+
+  /**
+   * Whether *tab* still shows the chat the send *held* was made for
+   * (heldSendOf), headed for the same machine and in the same project.
+   *
+   * @param {object} held The send.
+   * @param {object} tab The chat tab on screen.
+   * @returns {boolean}
+   */
+  function sendRouteHolds(held, tab) {
+    return (
+      held.chatId === tab.backendChatId &&
+      held.machine === tabMachine(tab.id) &&
+      held.projectId === tabProjectId(tab)
+    );
+  }
+
+  /**
+   * The send of the chat in tab *tabId* that waits for its attachments
+   * (sendMessage), handed to the check of a folder just picked for
+   * that chat (startWorkDirCheck): the folder decides where the task
+   * starts, so the send is the check's from now on, with what the
+   * composer reads, and the wait sends nothing.  It goes out once the
+   * folder is the chat's (releaseHeldSend) and stays in the box when
+   * the check refuses the folder, gets no answer or is superseded: the
+   * wait would have sent it to the folder being left.  A message for
+   * a running task is that task's, whatever the folder: its wait goes
+   * on.  So does the wait of a send headed elsewhere than the folder's
+   * machine or than the chat is by now (another machine picked since
+   * that Enter): the folder is not for it, and it keeps the route of
+   * its Enter (sendMessage).
+   *
+   * @param {string} tabId The chat tab the folder is picked for; a
+   *     registered machine's check outlives it.
+   * @param {string} machine The machine the folder is on, '' for
+   *     this one.
+   * @returns {?object} The send (heldSendOf), if one waited.
+   */
+  function takeWaitingSend(tabId, machine) {
+    const tab = getTab(tabId);
+    const wait = tab && tab.awaitingAttachments;
+    if (
+      !wait ||
+      tab.isRunning ||
+      wait.machine !== machine ||
+      !sendRouteHolds(wait, tab)
+    )
+      return null;
+    tab.awaitingAttachments = null;
+    return {...wait, prompt: composerTextOf(tab).trim()};
+  }
+
+  /**
+   * The folder a task sent by *tab* would start in: the folder of the
+   * machine its chat is headed for, on this machine the tab's own
+   * (workDirForTab).
+   *
+   * @param {object} tab The chat tab.
+   * @returns {(string|undefined)} The folder, if one is known.
+   */
+  function sendDirOf(tab) {
+    const machine = tabMachine(tab.id);
+    return machine ? machineDirs(machine).workDir : workDirForTab(tab.id);
+  }
+
   async function sendMessage() {
     let prompt = inp.value.trim();
     if (!prompt) return;
@@ -35021,13 +37817,7 @@
     // banner is gone.
     if (!daemonConnected) return;
     const tab = getTab(activeTabId);
-    // sharing-coverage:start
-    // A chat shared read-only takes no message.  Its text box and its
-    // Send button are disabled (syncTabAccess); this stops whatever
-    // gets past them.  The answer to a question of the user's own task
-    // there goes out (below).
-    if (tabReadOnly(tab) && !answersOwnTask(tab)) return;
-    // sharing-coverage:end
+    // @@singularity:send-read-only-1@@
 
     // The agent is blocked in ask_user_question: the composer text is
     // its answer, not a new prompt, and photos are not part of it (they
@@ -35046,25 +37836,14 @@
       setComposerTextOf(tab, '');
       clearGhost();
       submitAskForTab(tab, prompt);
-      playSendSound(tabChatSounds(tab));
+      playSendSound(tabChatSounds(tab, 'send_sound'));
       return;
     }
 
-    // The folder picked for the chat in the header is still being
-    // checked by the daemon (openWorkDir): a task sent now would start
-    // in the folder being left.  The prompt stays in the box and goes
-    // out once the daemon's answer made the folder the chat's
-    // (handleWorkDirListing).  The wait ends: a check that gets no
-    // answer is given up (abandonWorkDirCheck), and no answer to it
-    // moves the folder after that.  A message for a running task is
-    // that task's, whatever the folder.
-    const check = workDirChecks.get(
-      workDirCheckKey(tabMachine(activeTabId), activeTabId),
-    );
-    if (check && !isRunning) {
-      check.heldSend = {tabId: activeTabId, prompt: prompt};
-      return;
-    }
+    // This Enter's files: the tab's attachment list and how many of its
+    // files had failed so far (attachFailures).
+    const wait = {files: attachments, failed: attachFailures.get(attachments)};
+    if (heldForWorkDirCheck(tab, prompt, wait)) return;
 
     // Enter and the voice trigger bypass the disabled send button, so a photo
     // that is still being converted has to be waited for rather than lost.
@@ -35075,38 +37854,52 @@
       // Only the first waiting caller of THIS tab may proceed, or a burst
       // of Enters would submit the same prompt several times.
       if (tab.awaitingAttachments) return;
-      tab.awaitingAttachments = true;
+      const route = heldSendOf(tab, prompt, wait);
+      const dir = sendDirOf(tab);
+      tab.awaitingAttachments = route;
       let ready = false;
       try {
-        ready = await attachmentsReady();
+        ready = await attachmentsReady(wait);
       } finally {
-        tab.awaitingAttachments = false;
+        // The wait is the tab's no more when the send was taken over
+        // meanwhile, and sends nothing then.  A question that arrived
+        // parked the prompt and made the composer its answer box
+        // (enterAnswerMode): the text there once the question is gone,
+        // an answer still being typed included, is a draft again.  A
+        // later Enter waits for a folder check (heldForWorkDirCheck),
+        // or a folder was picked for the chat (takeWaitingSend).
+        if (tab.awaitingAttachments === route) tab.awaitingAttachments = null;
+        else ready = false;
       }
       // A conversion that failed leaves its error chip in place: sending the
       // prompt without the photo is exactly the silent loss to avoid.  A tab
       // switch means this submission no longer matches what the user sees,
       // and so does a tab closed meanwhile whose id another tab now has.
-      // The connection may have dropped during the wait: re-check.  A
-      // question that arrived meanwhile parked the prompt (enterAnswerMode)
-      // and made the composer the answer box: nothing here is a prompt any
-      // more, and the parked text comes back once the question is answered.
+      // The connection may have dropped during the wait: re-check.  And
+      // the chat may be headed elsewhere by now (another machine picked
+      // for it, a project it joined, another chat in the tab): the
+      // prompt and its files were for where it was headed at Enter, a
+      // folder check's answer included (releaseHeldSend), and stay.
+      // So they do when a new task would start in another folder by
+      // now with no pick made for this chat (the default of Settings
+      // saved on another surface, the machine's folder set elsewhere):
+      // a pick takes the send over (takeWaitingSend), and a message for
+      // a running task is that task's, whatever the folder.
       if (
         !ready ||
         getTab(activeTabId) !== tab ||
         !daemonConnected ||
-        tab.askPendingQuestion !== null
+        !sendRouteHolds(route, tab) ||
+        (!isRunning && sendDirOf(tab) !== dir)
       )
         return;
       // attachlatch-coverage:end
-      // sharing-coverage:start
-      // The share may have been lowered to read-only during the wait:
-      // the message stays in the box, which is disabled by now
-      // (syncTabAccess).
-      if (tabReadOnly(tab)) return;
-      // sharing-coverage:end
-      // The composer may have been edited during the wait.
+      // @@singularity:send-read-only-2@@
+      // The composer may have been edited during the wait, and a folder
+      // picked for the chat.
       prompt = inp.value.trim();
       if (!prompt) return;
+      if (heldForWorkDirCheck(tab, prompt, wait)) return;
     }
 
     const wireAttachments = attachments
@@ -35149,7 +37942,7 @@
       tab.unackedPrompts.push(unacked);
       api.appendUserMessage(ask);
       resetComposerAfterSend();
-      playSendSound(tabChatSounds(tab));
+      playSendSound(tabChatSounds(tab, 'send_sound'));
       return;
     }
 
@@ -35177,7 +37970,7 @@
       tab.unackedPrompts.push(unacked);
       api.appendUserMessage(followUp);
       resetComposerAfterSend();
-      playSendSound(tabChatSounds(tab));
+      playSendSound(tabChatSounds(tab, 'send_sound'));
       return;
     }
 
@@ -35271,7 +38064,7 @@
     }
     persistTabState();
     resetComposerAfterSend();
-    playSendSound(tabChatSounds(tab));
+    playSendSound(tabChatSounds(tab, 'send_sound'));
   }
 
   // The "Question" panel of an ask_user_question call (see the tool_call
@@ -35283,6 +38076,39 @@
     if (!root || !root.querySelectorAll) return null;
     const panels = root.querySelectorAll('.tc-question');
     return panels.length ? panels[panels.length - 1] : null;
+  }
+
+  /**
+   * The transcript of *tab* shows the question the `askUser` event
+   * *ev* asks there: in the Question panel of the ask_user_question
+   * call that asks it (the tab's newest one, not answered, of the same
+   * words), else in a panel added here.  A tool may ask through the
+   * agent's question callback without being that call (/improve's
+   * request_sorcar_permission): the transcript then holds the tool's
+   * own call, no stored event carries the question, and this event is
+   * all the page gets of it.  The added panel stays while its question
+   * is open (endQuestionPanel), which is what a replay shows as well:
+   * the daemon asks an open question again after each one.
+   *
+   * @param {Object} tab The chat tab.
+   * @param {{question?: string, ts?: number}} ev The askUser.
+   */
+  function showAskedQuestion(tab, ev) {
+    const question = ev.question || '';
+    const last = lastQuestionPanel(tab);
+    if (
+      last &&
+      !last.classList.contains('tc-question-answered') &&
+      last.querySelector('.tc-question-body').dataset.rawText === question
+    )
+      return;
+    const shown = {type: 'asked_question', question: question, ts: ev.ts};
+    if (tab.id === activeTabId) processOutputEvent(shown);
+    else processOutputEventForBgTab(shown, tab);
+    // An answer box that is open for this very question stays as it
+    // is (the askUser case): its panel waits for the answer.
+    if (tab.askPendingQuestion === question)
+      setQuestionPanelPending(lastQuestionPanel(tab), true);
   }
 
   /**
@@ -35309,10 +38135,14 @@
     const last = panels.length ? panels[panels.length - 1] : null;
     // A lazily loaded finished task keeps its questions in the
     // Trajectory panel it has not sent; none of them is open, the
-    // task having ended (markTabDone).
+    // task having ended (markTabDone).  A question whose panel the
+    // page added is in no replay: the last question of this one is
+    // an earlier one, and says nothing of it.
     if (
       container.querySelector('.trajectory.lazy-unloaded') ||
-      (last && last.classList.contains('tc-question-answered'))
+      (!tab.askPanelAdded &&
+        last &&
+        last.classList.contains('tc-question-answered'))
     )
       clearAskForTab(tab);
     // sharing-coverage:start
@@ -35634,7 +38464,13 @@
     const files = prompt.attachments || [];
     const onScreen = tab.id === activeTabId;
     const parked = onScreen ? attachments : tab.attachments || [];
-    if (composerTextOf(tab).trim() || parked.length) return;
+    // While the composer is the answer box of a question, the tab's
+    // prompt is the parked one (enterAnswerMode): the prompt goes back
+    // there, never into the answer, and returns to the composer with
+    // the question's end (retireAskForTab).
+    const asked = tab.askPendingQuestion !== null;
+    const draft = asked ? tab.promptDraft : composerTextOf(tab);
+    if (draft.trim() || parked.length) return;
     if (onScreen) {
       attachments = files;
       renderFileChips();
@@ -35642,7 +38478,8 @@
     } else {
       tab.attachments = files;
     }
-    setComposerTextOf(tab, text);
+    if (asked) tab.promptDraft = text;
+    else setComposerTextOf(tab, text);
     if (
       prompt.continueTaskId &&
       !tab.continueTaskId &&
@@ -35655,8 +38492,19 @@
   // Entering answer mode: whatever the user had typed was a prompt, so it
   // is parked in tab.promptDraft and the composer starts empty for the
   // answer. Text typed before a question is never sent as its answer.
+  // A send of that prompt that has not gone out, because it waits for
+  // its attachments or for the check of a picked folder (sendMessage),
+  // is over: what the composer holds from now on, the answer being
+  // typed or the draft the question leaves behind, was not sent by
+  // that Enter.
   function enterAnswerMode(tab, question) {
     tab.askPendingQuestion = question;
+    tab.awaitingAttachments = null;
+    const check = workDirChecks.get(
+      workDirCheckKey(tabMachine(tab.id), tab.id),
+    );
+    if (check && check.heldSend && check.heldSend.tab === tab)
+      check.heldSend = null;
     const typed = composerTextOf(tab);
     if (typed) {
       tab.promptDraft = typed;
@@ -35666,6 +38514,13 @@
     if (tab.id === activeTabId) histIdx = -1;
     const panel = lastQuestionPanel(tab);
     if (panel) setQuestionPanelPending(panel, true);
+    tab.askPanelAdded =
+      !!panel && panel.classList.contains('tc-question-asked');
+    // compactmode-coverage:start
+    // A question that waits for its answer is read whole: compact
+    // mode shows its panel as it is (compactKeeps).
+    syncCompactMode();
+    // compactmode-coverage:end
   }
 
   // Leaving answer mode (answer sent, answered elsewhere, task ended):
@@ -35674,6 +38529,7 @@
   function retireAskForTab(tab) {
     tab.askPendingQuestion = null;
     tab.askQuestionId = '';
+    tab.askPanelAdded = false;
     const panel = lastQuestionPanel(tab);
     if (panel) setQuestionPanelPending(panel, false);
     // Why an answer to the question was not sent goes with it.
@@ -35903,8 +38759,10 @@
    * the one of the machine the picker shows and marks the model of the
    * chat on screen; open for a "Default model" button (modelDDField)
    * it is the one of the button's machine (pickFieldModels) and marks
-   * the button's model.  Open for a "Default working directory"
-   * button it lists folders instead (renderFolderRows).
+   * the button's model, and so it is for the button of the fallback
+   * model of a refused request, without the routers.  Open for a
+   * "Default working directory" button it lists folders instead
+   * (renderFolderRows).
    *
    * @param {string} q The search box's text.
    */
@@ -35920,7 +38778,12 @@
       positionModelDD();
       return;
     }
-    const models = field ? pickFieldModels(field).models : allModels;
+    let models = field ? pickFieldModels(field).models : allModels;
+    // A router picks a model for each task and is none itself: a
+    // refused request cannot be handed to one.
+    if (field && field.dataset.kind === 'fallback') {
+      models = models.filter(m => m.vendor !== 'Router');
+    }
     const current = field ? field.dataset.value : chatModel(activeTabId);
     // chatdefaults-coverage:end
     const recent = models
@@ -35982,19 +38845,20 @@
   }
 
   /**
-   * Show *value* in a "Default model" or "Default working directory"
-   * button of a settings form (the Settings sheet's, a project
-   * panel's) and have a press on the button open the picker's
-   * drop-down under it (toggleModelDD): the model list for a button of
-   * kind 'model', the folders selected so far for one of kind
-   * 'folder'.  The two are one widget.  `field.dataset.value` keeps
-   * the value, which the button always shows written out; a value too
-   * long for the button loses its beginning (main.css) and is whole in
-   * the tooltip of the text.
+   * Show *value* in a "Default model", "Fallback model on a
+   * content-policy refusal" or "Default working directory" button of
+   * a settings form (the Settings sheet's, a project panel's) and have
+   * a press on the button open the picker's drop-down under it
+   * (toggleModelDD): the model list for a button of kind 'model', the
+   * models without the routers for one of kind 'fallback', the folders
+   * selected so far for one of kind 'folder'.  The three are one
+   * widget.  `field.dataset.value` keeps the value, which the button
+   * always shows written out; a value too long for the button loses
+   * its beginning (main.css) and is whole in the tooltip of the text.
    *
    * @param {HTMLButtonElement} field The button, alone in its wrapper
    *     (.pick-field), which the drop-down moves into.
-   * @param {string} kind 'model' or 'folder'.
+   * @param {string} kind 'model', 'fallback' or 'folder'.
    * @param {string} value The model or the folder to show.
    */
   function wirePickField(field, kind, value) {
@@ -36429,11 +39293,12 @@
 
   // The menu buttons that answer inside the menu: copy shows its tick
   // there, the delete question (the trash, then Delete or Cancel) is
-  // asked and answered there, and Share opens its dialog there.  Every
-  // other button closes the menu.
+  // asked and answered there, Share opens its dialog there and "Move
+  // to project" lists the projects there.  Every other button closes
+  // the menu.
   const SIDEBAR_MENU_STAYS_OPEN =
     '.sidebar-item-copy, .sidebar-item-delete, .sidebar-item-confirm, ' +
-    '.sidebar-item-share, .sidebar-share-form';
+    '.sidebar-item-share, .sidebar-share-form, .history-chat-move';
 
   // The row menus are popovers.  A browser without them (one from before
   // 2024) does not know `:popover-open` and would throw on a query for
@@ -36468,10 +39333,10 @@
    * panel back: the rebuild would take the menu from under the pointer.
    * A menu whose delete was confirmed (its Delete is spent) waits for
    * exactly that rebuild, which removes the deleted row and the menu
-   * with it.  The spent Share of the menu's share dialog is no such
-   * wait: the dialog stays for the daemon's answer.
+   * with it.
    */
   function historyRowMenuParks() {
+    // @@singularity:share-parks-note@@
     const menu = historyOpenRowMenu();
     return (
       !!menu &&
@@ -36486,12 +39351,12 @@
   historyList.addEventListener('scroll', closeHistoryRowMenu, {passive: true});
   window.addEventListener('resize', onHistoryMenuResize);
 
+  // @@singularity:share-place-note@@
   /**
    * Place a row menu that is about to open: under its "…" button with
    * their right edges in line, above the button when the room below is
    * too short, and inside the window either way (also when the window
-   * no longer shows the button: it shrank under the menu that holds
-   * the share dialog, which is placed anew).  The menu is still
+   * no longer shows the button).  The menu is still
    * closed (beforetoggle), so `placing` lays it out, unseen, for the
    * measurement.
    *
@@ -36593,13 +39458,13 @@
         if (first) first.focus({preventScroll: true});
         return;
       }
-      // Neither the delete question nor the share dialog outlives its
-      // menu, the keyboard's return to the "…" button is no reason for
+      // The delete question does not outlive its menu, the
+      // keyboard's return to the "…" button is no reason for
       // the row's tooltip (the tooltip of a row opens when something
       // in it takes the focus), and a refresh that waited for the menu
       // to close lands now.
       resetInlineConfirms(actions);
-      if (actions.classList.contains('sharing')) closeShareDialog();
+      // @@singularity:share-dialog-close@@
       hideTooltip();
       historyMaybeApplyPending();
     });
@@ -36607,76 +39472,11 @@
   }
 
   // sharing-coverage:start
-  // Sharing a task, a chat or a project with another user of the
-  // machine.  The daemon alone decides who may do what
-  // (kiss.server.access): it stamps every history row and project it
-  // lists with the user's `access` to it ('owner', 'full' or 'read'),
-  // and the page offers what that access allows.
-
-  // The Share line of a row menu: a person and a plus.
-  const SIDEBAR_SHARE_SVG =
-    '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/><line x1="20" y1="8" x2="20" y2="14"/><line x1="23" y1="11" x2="17" y2="11"/></svg>';
-  // The mark of a shared row: two people.
-  const SIDEBAR_SHARED_SVG =
-    '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>';
-  // The cross that ends a share.
-  const SIDEBAR_UNSHARE_SVG =
-    '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
-
-  // The two ways of sharing, as the daemon names them, each with the
-  // name the dialog gives it.
-  const SHARE_MODES = [
-    ['read', 'Read-only'],
-    ['full', 'Full'],
-  ];
-
-  /**
-   * What an access gives the other user, as the dialog says it under
-   * the access's name: all that the daemon lets its holder do, so
-   * that nobody gives Full for less than it is.
-   *
-   * @param {string} mode 'read' or 'full'.
-   * @param {string} kind 'task', 'chat' or 'project': what is shared.
-   * @returns {string}
-   */
-  function shareModeNote(mode, kind) {
-    if (mode === 'read') return 'They can open and follow it.';
-    const chats = kind === 'project' ? ', start new chats in it' : '';
-    return (
-      'They can also send messages to it' +
-      chats +
-      ' and stop a running task. The programs their messages start' +
-      ' can change the files in its folder.'
-    );
-  }
-
-  // What the dialog is headed with, by the kind of item it shares.
-  const SHARE_TITLES = {
-    task: 'Share task',
-    chat: 'Share chat',
-    project: 'Share project',
-  };
-
-  // How many users the dialog lists under its box without scrolling.
-  const SHARE_USER_ROWS = 3;
-
-  // The share dialog open in a row menu, if any (one menu is open at
-  // a time): the item it shares (`kind`, `id`, and the registered
-  // `machine` it is on, '' = this daemon), the `token` its commands
-  // carry and the daemon's answers echo, its elements, and what the
-  // last answer said: the `users` the item can be shared with and the
-  // shares it has (`granted`).  `asked` is false until the first
-  // answer is in; `active` is the index of the listed user Enter
-  // would choose (-1 for none); `sent` is the address of the last
-  // Share pressed.
-  let shareDialog = null;
-  // How many dialogs were opened: the next one's token.
-  let shareDialogCount = 0;
-
+  // @@singularity:sharing-1@@
   /**
    * What the user may do with an item the daemon listed (a history
-   * row, a project): 'owner', 'full' or 'read'; '' for an item of a
-   * daemon that knows no sharing, where every item is its user's.
+   * row, a project): 'owner', 'full', 'ask' or 'read'; '' for an item
+   * of a daemon that knows no sharing, where every item is its user's.
    *
    * @param {Object} item The row or the project.
    * @returns {string}
@@ -36694,8 +39494,10 @@
    * @returns {boolean}
    */
   function sharedByOther(access) {
-    return access === 'read' || access === 'full';
+    return access === 'read' || access === 'ask' || access === 'full';
   }
+
+  // @@singularity:takes-no-chat@@
 
   /**
    * The projects the Chats list shows under its Sharing filter: Owner
@@ -36709,714 +39511,22 @@
    * @returns {Array<Object>} Projects of the daemon's list.
    */
   function historyListedProjects() {
-    const scope = historyFilter('hf-sharing');
-    if (scope === 'mine') {
-      return projects.filter(p => !sharedByOther(itemAccess(p)));
-    }
-    if (scope === 'shared') {
-      return projects.filter(p => itemAccess(p) !== 'owner');
-    }
+    // @@singularity:history-listed-projects@@
     return projects;
   }
 
-  /**
-   * What the mark of a shared item says: who shared it with the user
-   * and how, or with how many users the user shares it; '' for an
-   * item that is not shared.
-   *
-   * @param {string} access The user's access to the item (itemAccess).
-   * @param {*} sharedBy The address of the user who shared it.
-   * @param {*} sharedWith How many users the user shares it with.
-   * @returns {string}
-   */
-  function shareMarkText(access, sharedBy, sharedWith) {
-    if (sharedByOther(access)) {
-      const mode = access === 'read' ? 'read-only' : 'full access';
-      return 'Shared by ' + (sharedBy || 'another user') + ', ' + mode;
-    }
-    const count = Number(sharedWith) || 0;
-    if (count < 1) return '';
-    return 'Shared with ' + count + (count === 1 ? ' user' : ' users');
-  }
-
-  /**
-   * What the mark of a project says (shareMarkText), on its panel of
-   * the Chats list and on the Projects page.
-   *
-   * @param {Object} project A project of the daemon's list.
-   * @returns {string}
-   */
-  function projectShareText(project) {
-    return shareMarkText(
-      itemAccess(project),
-      project.sharedBy,
-      project.sharedWith,
-    );
-  }
-
-  /**
-   * Have a row's mark say *text* (shareMarkText), to the pointer that
-   * rests on it and to a screen reader; a mark with nothing to say is
-   * hidden.
-   *
-   * @param {HTMLElement} mark The mark (makeShareMark).
-   * @param {string} text What it says.
-   */
-  function paintShareMark(mark, text) {
-    mark.hidden = !text;
-    mark.dataset.tooltip = text;
-    mark.setAttribute('aria-label', text);
-  }
-
-  /**
-   * The mark of a shared item in its row: two people.
-   *
-   * @param {string} text What the mark says (shareMarkText).
-   * @returns {HTMLSpanElement} The mark.
-   */
-  function makeShareMark(text) {
-    const mark = document.createElement('span');
-    mark.className = 'sidebar-item-shared';
-    mark.setAttribute('role', 'img');
-    mark.innerHTML = SIDEBAR_SHARED_SVG;
-    paintShareMark(mark, text);
-    return mark;
-  }
-
-  /**
-   * The Share line of a row menu: it opens the share dialog inside the
-   * menu, which stays open.
-   *
-   * @param {string} kind 'task', 'chat' or 'project'.
-   * @param {function(HTMLButtonElement): Array<*>} target Gives, for
-   *     the pressed line, the id of the item to share and the
-   *     registered machine it is on ('' = this daemon).
-   * @returns {HTMLButtonElement} The line's button.
-   */
-  function makeShareEntry(kind, target) {
-    const entry = sidebarRowButton(
-      'sidebar-item-share',
-      SIDEBAR_SHARE_SVG,
-      'Share',
-      () => {
-        const [id, machine] = target(entry);
-        openShareDialog(entry, kind, id, machine);
-      },
-    );
-    return entry;
-  }
-
-  /**
-   * Send a command of the open share dialog: it names the dialog's
-   * item and carries its token, and goes to the item's machine as
-   * the other commands of a row do (historyWrite).
-   *
-   * @param {string} command `getShares` or `setShare`.
-   * @param {Object} fields What the command says besides.
-   */
-  function sendShareCommand(command, fields) {
-    const d = shareDialog;
-    api[command](
-      historyWrite(
-        Object.assign({kind: d.kind, id: d.id, token: d.token}, fields),
-        d.machine,
-      ),
-    );
-  }
-
-  /**
-   * Place anew the menu that holds the share dialog: the dialog came,
-   * went or changed its height.  With the dialog in it the menu is no
-   * wider than the sidebar, less the 8px a row menu keeps from the
-   * window's edge on either side (placeSidebarRowMenu), so the dialog
-   * stays over the panel it was opened in; without it the menu is as
-   * wide as its lines again.  main.css keeps every row menu 200px wide
-   * at least, also in a sidebar dragged narrower than that.
-   *
-   * @param {HTMLElement} strip The menu.
-   */
-  function placeShareMenu(strip) {
-    strip.style.maxWidth = strip.classList.contains('sharing')
-      ? sidebar.offsetWidth - 16 + 'px'
-      : '';
-    placeSidebarRowMenu(strip, strip.previousElementSibling);
-  }
-
-  /**
-   * Say in the dialog why a share was not made ('' = say nothing).
-   *
-   * @param {string} text The reason.
-   */
-  function setShareError(text) {
-    const d = shareDialog;
-    d.error.textContent = text;
-    d.error.hidden = !text;
-    placeShareMenu(d.form.parentElement);
-  }
-
-  /**
-   * Mark the listed user Enter would choose (-1: none), for the eye
-   * and for a screen reader, whose focus stays in the box.
-   *
-   * @param {number} index The user's place in the list.
-   */
-  function setShareActive(index) {
-    const d = shareDialog;
-    d.active = index;
-    Array.from(d.listbox.children).forEach((option, i) => {
-      option.setAttribute('aria-selected', String(i === index));
-    });
-    if (index < 0) {
-      d.box.removeAttribute('aria-activedescendant');
-      return;
-    }
-    const option = d.listbox.children[index];
-    d.box.setAttribute('aria-activedescendant', option.id);
-    option.scrollIntoView({block: 'nearest'});
-  }
-
-  /**
-   * List, under the dialog's box, the users the item can be shared
-   * with whose address holds what the box holds: all of them under an
-   * empty box.  The list keeps the height of its users (three at
-   * most, then it scrolls) whatever the box filters out, so typing
-   * moves nothing below it.  While the box holds a part of an address
-   * the first match is the one Enter chooses; a whole address is the
-   * user's own word, and Enter shares with it.
-   */
-  function paintShareUsers() {
-    const d = shareDialog;
-    const typed = d.box.value.trim().toLowerCase();
-    const matches = d.users.filter(user => user.includes(typed));
-    d.listbox.textContent = '';
-    matches.forEach((user, i) => {
-      const option = document.createElement('div');
-      option.className = 'sidebar-share-user';
-      option.id = d.token + '-user-' + i;
-      option.setAttribute('role', 'option');
-      option.textContent = user;
-      // An address longer than the list is wide is cut short there.
-      option.title = user;
-      d.listbox.appendChild(option);
-    });
-    d.listbox.hidden = matches.length === 0;
-    d.box.setAttribute('aria-expanded', String(matches.length > 0));
-    d.note.hidden = matches.length > 0;
-    // One line each, short enough for the narrowest dialog (a row menu
-    // is 200px wide at least): the box does not grow under a note.
-    if (!d.asked) d.note.textContent = 'Loading...';
-    else if (d.users.length) d.note.textContent = 'No matching user';
-    else d.note.textContent = 'No other users yet';
-    d.listbox.parentElement.dataset.rows = String(
-      Math.max(1, Math.min(d.users.length, SHARE_USER_ROWS)),
-    );
-    const partial = typed !== '' && !ALLOWED_USER_EMAIL.test(typed);
-    setShareActive(matches.length > 0 && partial ? 0 : -1);
-  }
-
-  /**
-   * List, at the foot of the dialog, the users the item is shared
-   * with: each with its access, which can be changed, and a button
-   * that ends the share.  The keyboard stays on the control of the
-   * user it was on; the user gone, it goes to the box.
-   */
-  function paintShareList() {
-    const d = shareDialog;
-    const held = d.shares.contains(document.activeElement)
-      ? document.activeElement
-      : null;
-    d.shares.textContent = '';
-    let note = 'Loading...';
-    if (d.granted.length) note = 'Shared with';
-    else if (d.asked) note = 'Not shared with anyone yet';
-    d.shares.appendChild(sidebarPanelSpan('sidebar-inline-form-label', note));
-    for (const share of d.granted) {
-      const grantee = String(share.grantee);
-      const row = document.createElement('div');
-      row.className = 'sidebar-share-row';
-      row.appendChild(sidebarPanelSpan('sidebar-share-grantee', grantee));
-      // The access and the cross stay together: under an address too
-      // long to have them beside it.
-      const controls = sidebarPanelSpan('sidebar-share-row-controls', '');
-      const mode = document.createElement('select');
-      mode.className = 'sidebar-share-row-mode';
-      mode.dataset.grantee = grantee;
-      mode.setAttribute('aria-label', 'Access of ' + grantee);
-      for (const [value, name] of SHARE_MODES) {
-        const option = document.createElement('option');
-        option.value = value;
-        option.textContent = name;
-        mode.appendChild(option);
-      }
-      mode.value = share.mode;
-      controls.appendChild(mode);
-      const remove = document.createElement('button');
-      remove.type = 'button';
-      remove.className = 'sidebar-share-remove';
-      remove.dataset.grantee = grantee;
-      remove.setAttribute('aria-label', 'Stop sharing with ' + grantee);
-      remove.innerHTML = SIDEBAR_UNSHARE_SVG;
-      controls.appendChild(remove);
-      row.appendChild(controls);
-      d.shares.appendChild(row);
-    }
-    if (held) {
-      const again = Array.from(
-        d.shares.getElementsByClassName(held.className),
-      ).find(el => el.dataset.grantee === held.dataset.grantee);
-      (again || d.box).focus();
-    }
-  }
-
-  /**
-   * Take the address of a listed user into the dialog's box.
-   *
-   * @param {string} user The address.
-   */
-  function chooseShareUser(user) {
-    shareDialog.box.value = user;
-    paintShareUsers();
-  }
-
-  /**
-   * Have the daemon share the dialog's item with *grantee* in *mode*
-   * ('' = no longer).  Nothing is sent while the daemon is away: the
-   * command would wait in a queue, and the dialog for an answer; it
-   * says so instead.
-   *
-   * @param {string} grantee The user's address.
-   * @param {string} mode 'read', 'full' or ''.
-   * @param {string=} token The token the answer echoes: the dialog's,
-   *     unless the caller awaits its own answer (submitShare).
-   * @returns {boolean} Whether the command was sent.
-   */
-  function sendShare(grantee, mode, token = shareDialog.token) {
-    if (!daemonConnected) {
-      setShareError('Not connected. Try again when the connection is back.');
-      return false;
-    }
-    setShareError('');
-    sendShareCommand('setShare', {grantee: grantee, mode: mode, token: token});
-    return true;
-  }
-
-  /**
-   * The token of the dialog's Share: the daemon echoes it on the
-   * answer to that command, which alone frees Share and the box
-   * (onSharesReply).  The answer to another command of the dialog (who
-   * the item is shared with, a change of a listed user's access) may
-   * come while Share waits.
-   *
-   * @returns {string}
-   */
-  function shareAddToken() {
-    return shareDialog.token + '-add';
-  }
-
-  /**
-   * Share, or Enter: share the item with the address in the box, in
-   * the mode chosen.  What is no address stays in the box, with the
-   * reason under it (an address the machine does not know is the
-   * daemon's to refuse).  Share is spent until the answer comes.
-   */
-  function submitShare() {
-    const d = shareDialog;
-    if (d.save.disabled) return;
-    const grantee = d.box.value.trim().toLowerCase();
-    if (!ALLOWED_USER_EMAIL.test(grantee)) {
-      setShareError('That is not an e-mail address.');
-      return;
-    }
-    const mode = d.form.querySelector('input[name="mode"]:checked').value;
-    if (!sendShare(grantee, mode, shareAddToken())) return;
-    d.sent = grantee;
-    d.save.disabled = true;
-  }
-
-  /** The dialog's form is submitted (Share, or Enter on a mode). */
-  function onShareSubmit(e) {
-    e.preventDefault();
-    submitShare();
-  }
-
-  /** Typing in the dialog's box filters the users listed under it. */
-  function onShareBoxInput() {
-    paintShareUsers();
-  }
-
-  /**
-   * A key in the dialog's box: Down and Up walk the listed users (Up
-   * from the first one leaves the list), Enter takes the marked user's
-   * address into the box and, with no user marked, shares.
-   */
-  function onShareBoxKey(e) {
-    // The Enter that picks an IME candidate is not the user's choice.
-    if (e.isComposing || e.keyCode === 229) return;
-    const d = shareDialog;
-    if (e.key === 'ArrowDown') {
-      e.preventDefault();
-      setShareActive(Math.min(d.listbox.children.length - 1, d.active + 1));
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      setShareActive(Math.max(-1, d.active - 1));
-    } else if (e.key === 'Enter') {
-      e.preventDefault();
-      if (d.active < 0) submitShare();
-      else chooseShareUser(d.listbox.children[d.active].textContent);
-    }
-  }
-
-  /** A press in the list of users must not take the keyboard off the box. */
-  function onShareUsersMouseDown(e) {
-    e.preventDefault();
-  }
-
-  /** A click on a listed user takes its address into the box. */
-  function onShareUserClick(e) {
-    const option = e.target.closest('.sidebar-share-user');
-    if (option) chooseShareUser(option.textContent);
-  }
-
-  /**
-   * Another access was picked for a user the item is shared with.  A
-   * change that could not be sent is undone on screen.
-   */
-  function onShareRowChange(e) {
-    if (!sendShare(e.target.dataset.grantee, e.target.value)) paintShareList();
-  }
-
-  /** The cross of a user the item is shared with ends the share. */
-  function onShareRowClick(e) {
-    const remove = e.target.closest('.sidebar-share-remove');
-    if (remove) sendShare(remove.dataset.grantee, '');
-  }
-
-  /**
-   * A key pressed in the share dialog is the dialog's: the menu around
-   * it would walk its lines with the arrows and close on Tab
-   * (onSidebarRowMenuKey).  Tab goes round the dialog's controls
-   * instead.  Escape was the dialog's Close already
-   * (onInlineConfirmKey), which leaves neither dialog nor open menu.
-   */
-  function onShareDialogKey(e) {
-    e.stopPropagation();
-    if (e.key !== 'Tab') return;
-    const stops = Array.from(
-      shareDialog.form.querySelectorAll('input, select, button:not(:disabled)'),
-    );
-    const first = stops[0];
-    const last = stops[stops.length - 1];
-    if (document.activeElement !== (e.shiftKey ? first : last)) return;
-    e.preventDefault();
-    (e.shiftKey ? last : first).focus();
-  }
-
-  /**
-   * Take the share dialog out of its menu, which has its lines again.
-   */
-  function closeShareDialog() {
-    const strip = shareDialog.form.parentElement;
-    shareDialog.form.remove();
-    shareDialog = null;
-    strip.classList.remove('sharing');
-    placeShareMenu(strip);
-  }
-
-  /**
-   * Close, or Escape: the dialog goes and its menu with it, as after
-   * every other line of the menu.  The menu closes first, with the
-   * keyboard still in it: the browser then gives the keyboard back to
-   * the row's "…" button.
-   */
-  function onShareCloseClick() {
-    closeHistoryRowMenu();
-    closeShareDialog();
-  }
-
-  /**
-   * Open the share dialog of an item inside the row menu whose Share
-   * line was pressed, in place of the menu's lines: a box for the
-   * address of a user, with the users of the machine listed under it,
-   * the access to give, Share and Close, and the users the item is
-   * shared with.  The daemon is asked who they are (`getShares`); its
-   * answer, as the answer to every change the dialog makes, paints
-   * the dialog (onSharesReply).
-   *
-   * @param {HTMLButtonElement} entry The pressed Share line.
-   * @param {string} kind 'task', 'chat' or 'project'.
-   * @param {*} id The task's, the chat's or the project's id.
-   * @param {string} machine The registered machine the item is on
-   *     ('' = this daemon).
-   */
-  function openShareDialog(entry, kind, id, machine) {
-    if (shareDialog) closeShareDialog();
-    const token = 'share-' + ++shareDialogCount;
-    const form = document.createElement('form');
-    form.className = 'sidebar-inline-form sidebar-share-form';
-    // The dialog says what is wrong with an address itself.
-    form.noValidate = true;
-    const title = sidebarPanelSpan('sidebar-share-title', SHARE_TITLES[kind]);
-    title.id = token + '-title';
-    form.setAttribute('aria-labelledby', title.id);
-    form.appendChild(title);
-
-    const field = document.createElement('label');
-    const fieldName = 'Share with (e-mail address)';
-    field.appendChild(sidebarPanelSpan('sidebar-inline-form-label', fieldName));
-    const box = document.createElement('input');
-    box.type = 'text';
-    box.name = 'grantee';
-    box.maxLength = 254;
-    box.placeholder = 'name@example.com';
-    box.spellcheck = false;
-    box.setAttribute('inputmode', 'email');
-    box.setAttribute('autocomplete', 'off');
-    box.setAttribute('autocapitalize', 'off');
-    box.setAttribute('role', 'combobox');
-    box.setAttribute('aria-label', fieldName);
-    box.setAttribute('aria-autocomplete', 'list');
-    box.setAttribute('aria-controls', token + '-users');
-    field.appendChild(box);
-    form.appendChild(field);
-
-    const users = document.createElement('div');
-    users.className = 'sidebar-share-users';
-    const listbox = document.createElement('div');
-    listbox.className = 'sidebar-share-user-list';
-    listbox.id = token + '-users';
-    listbox.setAttribute('role', 'listbox');
-    listbox.setAttribute('aria-label', 'Users of this machine');
-    // The list is walked from the box (onShareBoxKey), which keeps the
-    // keyboard: a list that scrolls is otherwise a stop of Tab's.
-    listbox.tabIndex = -1;
-    const note = sidebarPanelSpan('sidebar-share-note', '');
-    note.setAttribute('role', 'status');
-    users.appendChild(listbox);
-    users.appendChild(note);
-    form.appendChild(users);
-
-    const modes = document.createElement('div');
-    modes.className = 'sidebar-share-modes';
-    modes.setAttribute('role', 'radiogroup');
-    modes.setAttribute('aria-label', 'Access');
-    for (const [value, name] of SHARE_MODES) {
-      const line = document.createElement('label');
-      line.className = 'sidebar-share-mode';
-      const radio = document.createElement('input');
-      radio.type = 'radio';
-      radio.name = 'mode';
-      radio.value = value;
-      radio.checked = value === 'read';
-      line.appendChild(radio);
-      line.appendChild(sidebarPanelSpan('sidebar-share-mode-name', name));
-      line.appendChild(
-        sidebarPanelSpan('sidebar-share-mode-note', shareModeNote(value, kind)),
-      );
-      modes.appendChild(line);
-    }
-    form.appendChild(modes);
-
-    const error = document.createElement('div');
-    error.className = 'user-add-error sidebar-share-error';
-    error.setAttribute('role', 'alert');
-    error.hidden = true;
-    form.appendChild(error);
-
-    const buttons = document.createElement('div');
-    buttons.className = 'sidebar-inline-form-buttons';
-    const save = document.createElement('button');
-    save.type = 'submit';
-    save.className = 'sidebar-confirm-yes sidebar-inline-form-save';
-    save.textContent = 'Share';
-    const close = document.createElement('button');
-    close.type = 'button';
-    close.className = 'sidebar-confirm-no';
-    close.textContent = 'Close';
-    close.setAttribute('data-inline-cancel', 'true');
-    buttons.appendChild(save);
-    buttons.appendChild(close);
-    form.appendChild(buttons);
-
-    const shares = document.createElement('div');
-    shares.className = 'sidebar-share-list';
-    shares.setAttribute('role', 'group');
-    shares.setAttribute('aria-label', 'Shared with');
-    form.appendChild(shares);
-
-    box.addEventListener('input', onShareBoxInput);
-    box.addEventListener('keydown', onShareBoxKey);
-    listbox.addEventListener('mousedown', onShareUsersMouseDown);
-    listbox.addEventListener('click', onShareUserClick);
-    close.addEventListener('click', onShareCloseClick);
-    shares.addEventListener('change', onShareRowChange);
-    shares.addEventListener('click', onShareRowClick);
-    form.addEventListener('keydown', onInlineConfirmKey);
-    form.addEventListener('keydown', onShareDialogKey);
-    form.addEventListener('submit', onShareSubmit);
-
-    shareDialog = {
-      kind: kind,
-      id: id,
-      machine: machine,
-      token: token,
-      form: form,
-      box: box,
-      listbox: listbox,
-      note: note,
-      error: error,
-      save: save,
-      shares: shares,
-      users: [],
-      granted: [],
-      asked: false,
-      active: -1,
-      sent: '',
-    };
-    const strip = entry.parentElement;
-    strip.appendChild(form);
-    strip.classList.add('sharing');
-    paintShareUsers();
-    paintShareList();
-    placeShareMenu(strip);
-    box.focus();
-    sendShareCommand('getShares', {});
-  }
-
-  /**
-   * The daemon's answer to a command of the share dialog (`shares`):
-   * the users the item is shared with and those it can be shared
-   * with, and, when it refused, why.  An answer to another dialog (a
-   * closed one, or one of another item) says nothing here.  The answer
-   * to Share (shareAddToken), and no other, frees Share and the box
-   * for the next address; the address stays when the daemon refused it
-   * or the user typed on meanwhile.
-   *
-   * @param {Object} ev The `shares` event.
-   */
-  function onSharesReply(ev) {
-    const d = shareDialog;
-    if (!d || ev.kind !== d.kind || String(ev.id) !== String(d.id)) return;
-    const added = ev.token === shareAddToken();
-    if (!added && ev.token !== d.token) return;
-    d.asked = true;
-    if (Array.isArray(ev.users)) d.users = ev.users.map(String);
-    if (Array.isArray(ev.shares)) d.granted = ev.shares;
-    if (added) {
-      d.save.disabled = false;
-      const typed = d.box.value.trim().toLowerCase();
-      if (!ev.error && typed === d.sent) d.box.value = '';
-    }
-    paintShareUsers();
-    paintShareList();
-    setShareError(ev.error ? String(ev.error) : '');
-  }
-
-  /**
-   * The connection to the daemon dropped: the answer to a Share in
-   * flight may never come, so Share works again.
-   */
-  function releaseShareSave() {
-    if (shareDialog) shareDialog.save.disabled = false;
-  }
+  // @@singularity:sharing-2@@
 
   /**
    * The window changed its size.  A row menu hangs from its row and
-   * would be left behind: it closes.  Not the one that holds the share
-   * dialog: a phone's keyboard, opening for the dialog's box, is such
-   * a change, so that menu is placed anew instead.
+   * would be left behind: it closes.
    */
   function onHistoryMenuResize() {
-    if (shareDialog) placeShareMenu(shareDialog.form.parentElement);
-    else closeHistoryRowMenu();
+    // @@singularity:share-menu-resize@@
+    closeHistoryRowMenu();
   }
 
-  // The tab of a chat another user shared.  The daemon says on the
-  // `task_events` and `status` frames of a tab what its user may do in
-  // the chat shown there (`access`) and who shared it (`sharedBy`).
-  // The tab keeps both, so they hold while another tab is on screen
-  // and across an outage, until a frame of that tab says otherwise.
-
-  /**
-   * Whether *tab* shows a chat that was shared read-only: no message
-   * can be sent to it.
-   *
-   * @param {object} tab A tab.
-   * @returns {boolean}
-   */
-  function tabReadOnly(tab) {
-    return tab.access === 'read';
-  }
-
-  /**
-   * Whether the task *tab* shows is the user's own.  A task runs for
-   * the user who sent it, with that user's keys: the daemon lets them
-   * stop it, interrupt its tools and answer its question whatever the
-   * share of its chat says, and so does the composer of a chat shared
-   * read-only (renderStopButton; the answer box of its question:
-   * updateInputDisabled).  The daemon names the user in the task's
-   * settings (`task_settings`: `user`; none for a task that nobody
-   * signed in sent), and the machine the chat lives on says who the
-   * page's user is in its `users` event (onUsers), as for a question
-   * (questionAnswerer).  A guest's tasks are the ones sent under
-   * their address.  The owner of the machine signs in under an
-   * address, under another one later, or nowhere, and is the owner
-   * all the while: theirs is every task that is no guest's, whatever
-   * address it was sent under, as the daemon has it (access.py:
-   * Viewer.owns).  The guests are the users the event lists beside
-   * the owner.  Until both have come the task is not taken for the
-   * user's.
-   *
-   * @param {object} tab A chat tab.
-   * @returns {boolean}
-   */
-  function ownTask(tab) {
-    const settings =
-      tab.id === activeTabId ? currentTaskSettings : tab.taskSettings;
-    const listed = machineUsers.get(tabBoundMachine(tab.id));
-    if (!settings || !listed) return false;
-    const sender = settings.user || '';
-    if (!listed.isOwner) return !!sender && sender === listed.me;
-    return !listed.users.some(user => !user.owner && user.email === sender);
-  }
-
-  /**
-   * Whether the text box of *tab* is the answer box of a question of
-   * the user's own task: one the daemon asks of them by name
-   * (`answerer` on its askUser: questionAnswerer).  The daemon takes
-   * that answer whatever the share of the chat says, so a chat shared
-   * read-only takes it too (updateInputDisabled, sendMessage).  A
-   * question that names nobody is not known to be the user's.
-   *
-   * @param {object} tab A tab.
-   * @returns {boolean}
-   */
-  function answersOwnTask(tab) {
-    return tab.askPendingQuestion !== null && tab.answersNamed;
-  }
-
-  /**
-   * Record what the user may do in the chat *tab* shows, as a frame of
-   * that tab says it, and repaint the composer when it serves that
-   * chat.
-   *
-   * @param {object|null|undefined} tab The tab the frame is for, if
-   *   it is open.
-   * @param {*} access 'read' or 'full' for a chat another user shared;
-   *   anything else stands for a chat of the user's own.
-   * @param {*} sharedBy The address of the user who shared it.
-   */
-  function setTabAccess(tab, access, sharedBy) {
-    if (!tab) return;
-    const shared = sharedByOther(access);
-    tab.access = shared ? access : '';
-    tab.sharedBy = shared && sharedBy ? String(sharedBy) : '';
-    if (tab.id !== chatTargetTabId()) return;
-    syncTabAccess(tab);
-    // Only its owner moves a chat between projects and edits the tags
-    // of its tasks.
-    renderChatProject();
-    renderMetaTags();
-  }
+  // @@singularity:sharing-3@@
 
   /**
    * Whether the chat the composer and the Task Info panel serve is
@@ -37426,58 +39536,11 @@
    * @returns {boolean}
    */
   function chatShared() {
-    const tab = getTab(chatTargetTabId());
-    return !!tab && !!tab.access;
+    // @@singularity:chat-shared@@
+    return false;
   }
 
-  /**
-   * Paint the composer for the chat of *tab*, the one it serves: the
-   * chat on screen, or the one the file on screen stands for.  A chat
-   * another user shared says so above the text box.  One shared
-   * read-only takes no message: the text box, Send, Attach files,
-   * Inject promptlet and the mic are disabled, and so is Stop.  A task
-   * of the user's own that runs there stays theirs: Stop is not
-   * disabled for it (renderStopButton), and the text box and Send are
-   * not while it is the answer box of that task's question
-   * (updateInputDisabled).  A mic that is on is turned off first: it
-   * must not be left listening behind a button that cannot be pressed.
-   * Nor is the promptlet picker left open behind its button: it
-   * closes, so that no promptlet goes into a text box that takes the
-   * answer to a question and nothing else (renderTricks).
-   * The voice trigger stays as it is: the tasks spoken to it run in
-   * the voice chat.
-   *
-   * @param {object} tab The tab of the chat the composer serves.
-   */
-  function syncTabAccess(tab) {
-    const readOnly = tabReadOnly(tab);
-    let notice = '';
-    if (tab.access) {
-      notice = tab.sharedBy ? 'Shared by ' + tab.sharedBy : 'Shared with you';
-      if (readOnly) notice += ': read-only';
-    }
-    shareNotice.textContent = notice;
-    shareNotice.hidden = !notice;
-    document.body.classList.toggle('shared-read-only', readOnly);
-    if (readOnly && dictateBtn.getAttribute('aria-pressed') === 'true')
-      dictateBtn.click();
-    if (readOnly) closeTricksPanel();
-    uploadBtn.disabled = readOnly;
-    tricksBtn.disabled = readOnly;
-    dictateBtn.disabled = readOnly;
-    renderStopButton();
-    updateInputDisabled();
-  }
-
-  /**
-   * Words were dictated for the chat on screen (voice.js asks before it
-   * types them): one shared read-only takes none, so they are dropped.
-   *
-   * @param {Event} event The `kiss-voice-compose` event.
-   */
-  function onVoiceComposeShared(event) {
-    if (tabReadOnly(getTab(activeTabId))) event.preventDefault();
-  }
+  // @@singularity:sharing-5@@
 
   /**
    * Who alone can answer the question of the `askUser` event *ev* in
@@ -37506,69 +39569,11 @@
    */
   function questionAnswerer(tab, ev) {
     if (typeof ev.answerer !== 'string') return '';
-    if (refusalStands(tab, ev)) return askedUser(tab, ev.answerer);
-    const listed = machineUsers.get(tabBoundMachine(tab.id));
-    if (!listed) return null;
-    return isAsked(listed, ev.answerer) ? '' : askedUser(tab, ev.answerer);
+    // @@singularity:question-answerer@@
+    return '';
   }
 
-  /**
-   * Whether the user a machine names as the page's is the one a
-   * question of that machine asks.
-   *
-   * @param {{me: string, isOwner: boolean}} listed What the machine
-   *     said of the page's user (machineUsers).
-   * @param {string} answerer The `answerer` of the question's askUser:
-   *     the address of a user of the machine, '' for its owner.
-   * @returns {boolean} Whether the page's user is asked.
-   */
-  function isAsked(listed, answerer) {
-    return answerer ? answerer === listed.me : listed.isOwner;
-  }
-
-  /**
-   * Whether the daemon's refusal of an answer to the question of the
-   * `askUser` event *ev* (refusedAsks) holds in *tab* still.  The
-   * refusal was of the user the machine named then, or had yet to
-   * name.  It holds against a machine that names the asked user
-   * still, or first: that word may be out of date.  A machine that
-   * named a user who is not asked and named the asked one then, since
-   * the refusal, said that the user signed in again (userChanges):
-   * the refusal holds no longer.
-   *
-   * @param {Object} tab The chat tab.
-   * @param {{answerer: string, questionId?: string}} ev The event.
-   * @returns {boolean} Whether the question is the asked user's by
-   *     that refusal.
-   */
-  function refusalStands(tab, ev) {
-    if (!refusedAsks.has(ev.questionId)) return false;
-    const machine = tabBoundMachine(tab.id);
-    return !userChanges
-      .slice(refusedAsks.get(ev.questionId))
-      .some(
-        change =>
-          change.machine === machine &&
-          !isAsked(change.before, ev.answerer) &&
-          isAsked(change.now, ev.answerer),
-      );
-  }
-
-  /**
-   * The user the daemon says is asked by a question of *tab*, as the
-   * line under the question names them.
-   *
-   * @param {Object} tab The chat tab.
-   * @param {string} answerer The `answerer` of the question's askUser:
-   *     the address of a user of the machine the chat lives on, '' for
-   *     its owner.
-   * @returns {string} The address, or the owner by the machine's name.
-   */
-  function askedUser(tab, answerer) {
-    return (
-      answerer || 'the owner of ' + (tabBoundMachine(tab.id) || 'this machine')
-    );
-  }
+  // @@singularity:question-is-asked@@
 
   /**
    * The Question panel of the question the `askUser` event *ev* asks
@@ -37609,11 +39614,8 @@
    * page's user is the same in all of them.  That question is not the
    * user's to answer: nobody's, when no question takes the answer any
    * more (`closed`: it was answered or interrupted, or its task
-   * ended); else the asked user's (refusedAsks), until the machine
-   * says that the user signed in again as that one (refusalStands),
-   * on every page that shows the tab (a registered machine's refusal
-   * reaches each).  A refusal that names no question (its answer
-   * named none) touches none.
+   * ended).  A refusal that names no question (its answer named none)
+   * touches none.
    *
    * The text of the refused answer comes back in the tab that sent
    * it, if the page holds it still (sentAnswers), as message text:
@@ -37626,7 +39628,7 @@
    */
   function restoreRefusedAnswer(ev) {
     if (ev.questionId) {
-      if (!ev.closed) refusedAsks.set(ev.questionId, userChanges.length);
+      // @@singularity:question-refused-ask@@
       for (const tab of tabs)
         refuseQuestionIn(tab, ev.questionId, ev.closed === true);
       syncAskComposer();
@@ -37657,15 +39659,9 @@
    * that does in *tab*, which is left alone when it shows another
    * question or none.  An answer box that is open for that question
    * closes, with what is typed there kept as message text
-   * (retireAskForTab).  The question waits there no more for the
-   * machine to say who the user is: the daemon has said that it is
-   * not the user's to answer, so the tab takes it as the asked
-   * user's (heldAnswerer); and the answer the page kept for it comes
-   * back as message text (returnKeptAnswer).  Unless the question is
-   * closed, the line under its panel says who is asked, if the
-   * question is open in the tab still (its panel answers to the id:
-   * stampQuestionPanel).  A closed one is over in the tab: that line
-   * goes (endQuestionPanel), and the tab holds it no longer
+   * (retireAskForTab), and the answer the page kept for it comes back
+   * as message text (returnKeptAnswer).  A closed question is over in
+   * the tab (endQuestionPanel), and the tab holds it no longer
    * (heldAsk).
    *
    * @param {Object} tab A tab of the page.
@@ -37679,12 +39675,11 @@
     const last = lastQuestionPanel(tab);
     const panel = last && last.dataset.askId === questionId ? last : null;
     if (closed) endQuestionPanel(panel);
-    else if (panel)
-      noteQuestionAnswerer(tab, askedUser(tab, panel.dataset.answerer));
+    // @@singularity:question-refused-note@@
     const held = tab.heldAsk;
     if (held && held.questionId === questionId) {
       if (closed) tab.heldAsk = null;
-      else tab.heldAnswerer = askedUser(tab, held.answerer);
+      // @@singularity:question-refused-held@@
     }
     const kept = savedAskDrafts[tab.id];
     if (kept && kept.questionId === questionId) returnKeptAnswer(tab);
@@ -37701,6 +39696,7 @@
    * @param {string} questionId The id of the question; not ''.
    */
   function closeQuestion(questionId) {
+    // @@singularity:question-closed@@
     for (const tab of tabs) refuseQuestionIn(tab, questionId, true);
     syncAskComposer();
     renderTabBar();
@@ -37808,12 +39804,12 @@
    * (claimAnswers).
    *
    * @param {Object} tab The chat tab.
-   * @returns {string} Its text; '' when the page keeps none for the
-   *     tab.
+   * @returns {string} Its text.
    */
   function takeKeptAnswer(tab) {
-    const kept = savedAskDrafts[tab.id] || {answer: ''};
+    const kept = savedAskDrafts[tab.id];
     delete savedAskDrafts[tab.id];
+    // @@singularity:kept-answer-none@@
     return kept.answer;
   }
 
@@ -37836,138 +39832,27 @@
     setComposerTextOf(tab, typed ? text + '\n' + typed : text);
   }
 
-  /**
-   * The question the daemon asks in *tab* is another user's to answer.
-   * The composer is a message box: an answer box that the page offered
-   * on what it was told of its user closes, with what is typed there
-   * kept and the prompt that was parked back (clearAskForTab), and
-   * *text*, an answer the page holds for the question, comes back
-   * above that.  Nothing the user typed under the question is dropped.
-   *
-   * @param {Object} tab The chat tab.
-   * @param {string} text The answer; '' when the page held none.
-   */
-  function yieldQuestion(tab, text) {
-    if (tab.askPendingQuestion !== null) clearAskForTab(tab);
-    returnAnswer(tab, text);
-  }
-
-  /**
-   * The question *tab* is answering is asked again before the machine
-   * said (again) who the page's user is: it waits (the askUser case),
-   * so the composer is a message box meanwhile.  What is typed in the
-   * answer box is kept for the question as across a reload
-   * (savedAskDrafts; a tab whose answer box is open keeps no answer
-   * beside it: the askUser case) and goes into the box the question
-   * gets once it is judged; the parked prompt comes back
-   * (clearAskForTab).
-   *
-   * @param {Object} tab The chat tab, in answer mode.
-   */
-  function holdAnswerBox(tab) {
-    savedAskDrafts[tab.id] = {
-      question: tab.askPendingQuestion,
-      questionId: tab.askQuestionId,
-      answer: composerTextOf(tab),
-      sent: false,
-    };
-    setComposerTextOf(tab, '');
-    clearAskForTab(tab);
-  }
-
-  /**
-   * Machine *machine* said who the page's user is there (onUsers): the
-   * open questions of its tabs (heldAsk) are judged by that.  One
-   * that waited for it (askUser) is asked now, of the user or of the
-   * one who can answer it, and so is one that is another user's to
-   * answer than the tab took it for: the answer box of a question
-   * that is the user's no longer closes, and one that is theirs now
-   * gets it.  A question the tab judged as the machine says is left
-   * as it is.
-   *
-   * A machine that names another user than it named before is noted
-   * first (userChanges): the daemon's refusal of an answer to a
-   * question holds no longer once the user signed in again as the
-   * asked one (refusalStands), and the question is the user's.
-   *
-   * @param {string} machine The machine, '' for this daemon's.
-   * @param {{me: string, isOwner: boolean}|undefined} before What the
-   *     machine said of the page's user until now; undefined when it
-   *     had said nothing.
-   */
-  function showHeldQuestions(machine, before) {
-    const now = machineUsers.get(machine);
-    if (before && (before.me !== now.me || before.isOwner !== now.isOwner))
-      userChanges.push({machine: machine, before: before, now: now});
-    for (const tab of tabs) {
-      const held = tab.heldAsk;
-      if (!held || tabBoundMachine(tab.id) !== machine) continue;
-      // The answer box of a question that is the user's is closed
-      // when its answer was sent, from this tab or from another one
-      // that shows the question, or when the daemon closed the
-      // question in such a tab (clearAskForMatchingChatTabs).  The
-      // daemon alone says what becomes of it then.
-      if (tab.heldAnswerer === '' && tab.askPendingQuestion === null) continue;
-      if (questionAnswerer(tab, held) === tab.heldAnswerer) continue;
-      handleEvent(Object.assign({}, held, {tabId: tab.id}));
-    }
-  }
-
-  /**
-   * Say under the open question of *tab* that *who* alone can answer
-   * it.  The tab is not in answer mode: its composer stays a message
-   * box.  The line goes when the question is over or is judged anew
-   * (dropQuestionNote); a question that was answered meanwhile gets
-   * none.
-   *
-   * @param {Object} tab The chat tab whose task asks.
-   * @param {string} who What questionAnswerer gave.
-   */
-  function noteQuestionAnswerer(tab, who) {
-    const panel = lastQuestionPanel(tab);
-    if (
-      !panel ||
-      panel.classList.contains('tc-question-answered') ||
-      panel.querySelector(':scope > .tc-question-note')
-    )
-      return;
-    const note = mkEl('div', 'tc-question-note');
-    note.textContent = 'Only ' + who + ' can answer this question.';
-    // Not part of the question: the panel's Copy leaves it out.
-    note.dataset.rawText = '';
-    panel.querySelector(':scope > .tc-question-body').after(note);
-  }
-
-  /**
-   * A question was answered, or the daemon asks it again (the askUser
-   * case), or it is over (endQuestionPanel): the line that said who
-   * can answer it goes.
-   *
-   * @param {?Element} panel The Question panel; null for a transcript
-   *     that has none.
-   */
-  function dropQuestionNote(panel) {
-    const note = panel && panel.querySelector(':scope > .tc-question-note');
-    if (note) note.remove();
-  }
+  // @@singularity:question-held@@
 
   /**
    * The question of *panel* is over in its tab (the daemon closed it
    * or called it closed, asks the next one, or the task ended): the
-   * line that said who can answer it goes, and the panel answers to
-   * the question's id no longer (stampQuestionPanel), so that a
-   * refusal that names the question later writes no line under it.
+   * panel answers to the question's id no longer (stampQuestionPanel),
+   * so that a refusal that names the question later finds no panel.
+   * A panel the page added for the question (showAskedQuestion)
+   * leaves the transcript, where no stored event stands for it.
    *
    * @param {?Element} panel The Question panel; null for a transcript
    *     that has none.
    */
   function endQuestionPanel(panel) {
-    dropQuestionNote(panel);
+    // @@singularity:question-note-end@@
     if (!panel) return;
     delete panel.dataset.askId;
     delete panel.dataset.answerer;
+    // sharing-coverage:end
+    if (panel.classList.contains('tc-question-asked')) panel.remove();
   }
-  // sharing-coverage:end
 
   // The chevron of a fold button (a project panel's and a chat
   // panel's): it points down, and main.css turns it over while the
@@ -38138,7 +40023,10 @@
       stampHistoryRowFlag(historyRenderedRows[i], field, s);
     });
     const ts = Date.now();
-    historyPendingFlags.set(key, {value: next, ts});
+    // A toggle that follows one still unanswered (`again`) is not
+    // told from it by the value a page reads (mergePendingFlags).
+    const again = historyPendingFlags.has(key);
+    historyPendingFlags.set(key, {value: next, ts, again});
     scheduleHistoryFlagExpiry(ts + 10000 + 100, ts);
     // A chat's flag is its panel's too (syncHistoryGroupFlags).
     if (flag.chat) syncHistoryGroupFlags(btn.closest('.history-chat-group'));
@@ -38576,10 +40464,11 @@
 
   /**
    * Whether *group* renders collapsed: the user's explicit choice when
-   * there is one, otherwise collapsed — a task starting in the chat,
-   * or the chat coming on screen, never unfolds a panel on its own.
-   * A history search is the exception: its matches must not hide
-   * behind closed headers.
+   * there is one, otherwise collapsed.  The chat on screen is the
+   * exception once a task of it runs: its panel is unfolded, so that
+   * the task is found in the list, until the user folds it or another
+   * chat comes on screen (historyReveal).  So is a history search: its
+   * matches must not hide behind closed headers.
    */
   function historyGroupCollapsed(group) {
     // An active search overrides even the user's saved choice: its
@@ -38587,20 +40476,27 @@
     // search. A collapse made DURING the search is honoured (kept on
     // the element only, dropped when the search text changes).
     if (historySearchActive()) return group._kissSearchCollapsed === true;
+    if (
+      historyReveals('chat') &&
+      group.dataset.chatId === historyActiveChatId
+    ) {
+      return false;
+    }
     return group._kissCollapsed !== false;
   }
 
   /**
-   * Tell the history list which chat and task the page shows now, and
-   * of which machine: the one the chat tab the Task Info rows describe
-   * is bound to (chatTargetTabId).
+   * Tell the history list which chat and task the page shows now, of
+   * which machine -- the one the chat tab the Task Info rows describe
+   * is bound to (chatTargetTabId) -- and whether that tab runs a task.
    *
    * @param {object|null} s The task settings the Task Info rows are
    *   painted from (the tab's own task, or the spliced-in neighbour
    *   the reader scrolled to); without them the active tab's own chat
    *   binding and task id stand in.
    * @returns {boolean} Whether the shown chat, task, machine or project
-   *   changed (the highlight was repainted).
+   *   changed, or the tab began or ceased to run a task (the highlight
+   *   was repainted).
    */
   function reportVisibleTask(s) {
     const tab = getTab(activeTabId);
@@ -38609,12 +40505,14 @@
       s && s.task_id !== undefined && s.task_id !== null
         ? s.task_id
         : currentTaskId;
+    const chat = getTab(chatTargetTabId());
     const machine = tabBoundMachine(chatTargetTabId());
     return setHistoryActiveTask(
       chatId,
       taskIdStr(rawTask),
       machine,
       visibleChatProject(chatId, machine),
+      !!(chat && chat.isRunning),
     );
   }
 
@@ -38638,28 +40536,60 @@
 
   /**
    * Adopt *chatId* / *taskId* of *machine*, in *project*, as the task
-   * the user is looking at and repaint the history list: the chat's
-   * panel, its project's and the task's row take the highlight, and
-   * the row (or, in a folded panel, the chat's header) scrolls into
-   * view.  The fold state is untouched: only the user folds or unfolds
-   * a panel.
+   * the user is looking at, *running* in its tab or not, and repaint
+   * the history list: the chat's panel, its project's and the task's
+   * row take the highlight, and the row (or, in a folded panel, the
+   * chat's header) scrolls into view.  A chat whose task runs has its
+   * panel and its project's unfolded, so that the task is found in
+   * the list (historyReveal): from the first task it runs on screen,
+   * each until the user folds it or another chat comes on screen.  A
+   * chat that moves to another project while its task runs is found
+   * there too; one whose task is over unfolds no project, until it
+   * next runs a task.  No other fold is touched.
    */
-  function setHistoryActiveTask(chatId, taskId, machine, project) {
-    if (
-      chatId === historyActiveChatId &&
+  function setHistoryActiveTask(chatId, taskId, machine, project, running) {
+    const sameChat =
+      chatId === historyActiveChatId && machine === historyActiveMachine;
+    const sameTask =
+      sameChat &&
       taskId === historyActiveTaskId &&
-      machine === historyActiveMachine &&
-      project === historyActiveProject
-    ) {
-      return false;
+      project === historyActiveProject;
+    if (sameTask && running === historyActiveRunning) return false;
+    if (!sameChat) historyReveal = null;
+    if (historyReveal && project !== historyActiveProject) {
+      // The chat moved to another project.  What the user folded
+      // where it was says nothing of the new one: it is unfolded for
+      // a task that runs.  For a task that is over nothing is held
+      // unfolded any more, until the chat next runs a task.
+      if (running) historyReveal.add('project');
+      else historyReveal = null;
+    }
+    if (running && chatId && !historyReveal) {
+      historyReveal = new Set(['chat', 'project']);
     }
     historyActiveChatId = chatId;
     historyActiveTaskId = taskId;
     historyActiveMachine = machine;
     historyActiveProject = project;
-    historyActiveScrollPending = true;
+    historyActiveRunning = running;
+    // The end of a task asks for no scroll of its own: the rebuild of
+    // the list that its end brings scrolls to the row, as every
+    // rebuild does (renderHistory).
+    if (!sameTask || running) historyActiveScrollPending = true;
     applyHistoryActiveTask();
     return true;
+  }
+
+  /**
+   * Whether the running task of the chat on screen holds a panel of
+   * the list unfolded (historyReveal).
+   *
+   * @param {string} panel 'chat' for its chat's panel, 'project' for
+   *   its project's.
+   * @returns {boolean}
+   */
+  function historyReveals(panel) {
+    return !!historyReveal && historyReveal.has(panel);
   }
 
   /**
@@ -38714,31 +40644,51 @@
   }
 
   /**
-   * Paint the highlight on the row of the task the user is looking at
-   * and on its chat's panel, and, when a scroll is pending (the task
-   * changed, or the list was rebuilt — a rebuild lands at the top),
-   * bring the row into view: the row itself, or its chat's header
-   * while that panel is folded.  Called after every history render
-   * and on every change of the task.
+   * Paint the highlight on the row of the task the user is looking at,
+   * on its chat's panel and on its project's -- with the running mark
+   * while the chat's tab runs a task (the row's when its own task is
+   * the one that runs) -- and, when a scroll is pending (the task
+   * changed or began to run, or the list was rebuilt — a rebuild
+   * lands at the top), bring the row into view: the row itself, or
+   * its chat's header while that panel is folded.  Called after every
+   * history render and on every change of the task.
    */
   function applyHistoryActiveTask() {
+    revealHistoryActiveProject();
     historyChatGroups.forEach((group, chatId) => {
+      const active = !!historyActiveChatId && chatId === historyActiveChatId;
+      group.classList.toggle('history-active-chat', active);
       group.classList.toggle(
-        'history-active-chat',
-        !!historyActiveChatId && chatId === historyActiveChatId,
+        'history-active-running',
+        active && historyActiveRunning,
       );
+      // The fold of the chat on screen follows its running task, and
+      // that of the chat it left is the user's again
+      // (historyGroupCollapsed).
+      if (
+        group.classList.contains('collapsed') !== historyGroupCollapsed(group)
+      ) {
+        applyHistoryGroupCollapsed(group);
+      }
     });
     // The project of the chat on screen: its panel may be folded, or
     // hold no row of the chat yet.
     historyProjectPanels.forEach((panel, id) => {
+      const active = id === historyActiveProject;
+      panel.classList.toggle('history-active-project', active);
       panel.classList.toggle(
-        'history-active-project',
-        id === historyActiveProject,
+        'history-active-running',
+        active && historyActiveRunning,
       );
     });
     const target = historyActiveRow();
-    historyRenderedRows.forEach(row => {
-      row.classList.toggle('history-active-task', row === target);
+    historyRenderedRows.forEach((row, i) => {
+      const active = row === target;
+      row.classList.toggle('history-active-task', active);
+      row.classList.toggle(
+        'history-active-running',
+        active && historyActiveRunning && !!allHistSessions[i].is_running,
+      );
     });
     if (!target || !historyActiveScrollPending) return;
     // A row the filters hide (display:none, see
@@ -38998,21 +40948,17 @@
   }
 
   /**
-   * Say, on *group*'s header, with how many users the chat is shared
-   * or who shared it with the user: the mark beside the title says it
-   * to a pointer, the last line of the menu to everyone.  As the
-   * flags, it is read from the row the header opens.
+   * Say, on *group*'s header, whom the chat is shared with or who
+   * shared it with the user: the mark beside the title says it to a
+   * pointer, the last line of the menu to everyone.  As the flags, it
+   * is read from the row the header opens, and so is the number of
+   * the messages that wait in the chat for the user's answer.
    */
   function syncHistoryGroupSharing(group) {
     const session = group._kissLastLocalSession || group._kissLastSession;
     const access = itemAccess(session);
     group.dataset.access = access;
-    const text = shareMarkText(access, session.shared_by, session.shared_with);
-    const header = group.querySelector(':scope > .history-chat-header');
-    paintShareMark(header.querySelector(':scope > .sidebar-item-shared'), text);
-    const line = header.querySelector('.history-chat-sharing');
-    line.textContent = text;
-    line.hidden = !text;
+    // @@singularity:history-group-sharing@@
   }
 
   /**
@@ -39032,9 +40978,9 @@
     label.classList.add('history-chat-machine');
     const chip = actions.querySelector(':scope > .history-chat-machine');
     if (chip) chip.replaceWith(label);
-    // Before the menu's last line, which says who the chat is shared
-    // with or by.
-    else actions.insertBefore(label, actions.lastElementChild);
+    // Right after the line that says when the chat's latest task was
+    // launched.
+    else actions.querySelector(':scope > .history-chat-launched').after(label);
   }
 
   /**
@@ -39118,7 +41064,7 @@
         requestReplay(remoteResume(req, machine, taskText));
       }
     }
-    retireIdleChat(left, false);
+    retireIdleChat(left);
     if (!existingChatTab && !resumable) inp.focus();
   }
 
@@ -39144,6 +41090,11 @@
       } else {
         group._kissCollapsed = collapsed;
         if (chatId) historyChatCollapseOverrides.set(chatId, collapsed);
+        // The fold of the chat on screen is the user's from here on,
+        // not its running task's.
+        if (chatId === historyActiveChatId && historyReveal) {
+          historyReveal.delete('chat');
+        }
       }
       applyHistoryGroupCollapsed(group);
     });
@@ -39204,6 +41155,13 @@
         );
       } else {
         titleEl.textContent = original;
+        // The box kept every refresh from the title, the one that the
+        // expiry of an earlier retyped title asked for among them: the
+        // header shows what they would have left, and a bound of that
+        // title still to pass has its expiry armed.
+        if (historyEditedSummaries.has(chatId) && group._kissLastSession) {
+          updateHistoryGroupHeader(group, group._kissLastSession);
+        }
       }
       // A refresh that changed the rows waited for the box to close.
       historyMaybeApplyPending();
@@ -39256,8 +41214,7 @@
       if (own) startHistoryGroupRename(group, chatId);
     });
     header.appendChild(titleEl);
-    // Painted with the chat's rows (syncHistoryGroupSharing).
-    header.appendChild(makeShareMark(''));
+    // @@singularity:history-group-marks@@
     const actions = document.createElement('div');
     actions.className = 'sidebar-item-actions history-chat-actions';
     if (chatId && own) {
@@ -39273,11 +41230,8 @@
           () => startHistoryGroupRename(group, chatId),
         ),
       );
-      if (access === 'owner') {
-        actions.appendChild(
-          makeShareEntry('chat', () => [chatId, historyGroupMachine(group)]),
-        );
-      }
+      actions.appendChild(historyChatMoveEntry(group, chatId, actions));
+      // @@singularity:history-group-share-entry@@
       // Delete the chat (every task of it) from history.db.  The group
       // goes with the daemon's `tasks_updated` refetch; a delete refused
       // with a notice (one of its tasks runs) leaves it on screen.
@@ -39299,11 +41253,7 @@
     const launched = document.createElement('span');
     launched.className = 'history-chat-launched';
     actions.appendChild(launched);
-    // Last: with how many users the chat is shared, or by whom
-    // (syncHistoryGroupSharing); the machine's name goes before it.
-    actions.appendChild(
-      sidebarPanelSpan('sidebar-item-sharing history-chat-sharing', ''),
-    );
+    // @@singularity:history-group-sharing-line@@
     header.appendChild(historyGroupDetailsToggle(group, chatId));
     header.appendChild(makeSidebarRowMenu(actions, 'Chat actions'));
     header.appendChild(actions);
@@ -39516,23 +41466,17 @@
    */
   function onHistoryProjectClick(e) {
     const panel = e.currentTarget.closest('.history-project');
-    if (panel.dataset.access === 'read') {
-      toggleHistoryProject(panel.dataset.projectId);
-      return;
-    }
+    // @@singularity:history-project-takes-no-chat@@
     openNewChatInProject(panel.dataset.projectId);
     closeSidebar();
   }
 
-  /** The project a pressed Share line of a project's menu shares. */
-  function historyProjectShareTarget(entry) {
-    return [historyProjectIdOf(entry), ''];
-  }
+  // @@singularity:history-project-share-target@@
 
   /** The fold button of a project's header. */
   function onHistoryProjectFoldClick(e) {
     e.stopPropagation();
-    toggleHistoryProject(historyProjectIdOf(e.currentTarget));
+    userToggleHistoryProject(historyProjectIdOf(e.currentTarget));
   }
 
   /**
@@ -39620,7 +41564,7 @@
   function makeHistoryProjectPanel(project) {
     const pinned = !!project.isPinned;
     const access = itemAccess(project);
-    const shareText = projectShareText(project);
+    // @@singularity:history-project-share-text@@
     const panel = document.createElement('div');
     panel.className = 'history-project';
     panel.setAttribute('role', 'group');
@@ -39634,13 +41578,9 @@
     header.className = 'history-project-header';
     header.tabIndex = 0;
     header.setAttribute('role', 'button');
-    if (access === 'read') {
-      header.setAttribute('aria-label', 'Chats of project ' + project.name);
-      header.dataset.tooltip = shareText;
-    } else {
-      header.setAttribute('aria-label', 'New chat in project ' + project.name);
-      header.dataset.tooltip = 'New chat in ' + project.name;
-    }
+    header.setAttribute('aria-label', 'New chat in project ' + project.name);
+    header.dataset.tooltip = 'New chat in ' + project.name;
+    // @@singularity:history-project-no-chat@@
     activateOnEnterSpace(header);
     header.addEventListener('click', onHistoryProjectClick);
     const icon = document.createElement('span');
@@ -39651,7 +41591,7 @@
     title.className = 'history-project-title';
     title.textContent = project.name;
     header.appendChild(title);
-    if (shareText) header.appendChild(makeShareMark(shareText));
+    // @@singularity:history-project-share-mark@@
     header.appendChild(
       historyProjectButton(
         'sidebar-item-collapse history-project-collapse',
@@ -39681,12 +41621,7 @@
     );
     settings.setAttribute('aria-label', 'Project settings');
     actions.appendChild(settings);
-    if (access === 'owner') {
-      actions.appendChild(makeShareEntry('project', historyProjectShareTarget));
-    }
-    if (shareText) {
-      actions.appendChild(sidebarPanelSpan('sidebar-item-sharing', shareText));
-    }
+    // @@singularity:history-project-share-entry@@
     const more = makeSidebarRowMenu(actions, 'Project actions');
     more.classList.add('history-project-more');
     header.appendChild(more);
@@ -39789,6 +41724,46 @@
   }
 
   /**
+   * The user folds or unfolds the panel of project *id*.  The fold of
+   * the project of the chat on screen is theirs from here on, not its
+   * running task's (historyReveal).
+   *
+   * @param {string} id The project's id.
+   */
+  function userToggleHistoryProject(id) {
+    if (id === historyActiveProject && historyReveal) {
+      historyReveal.delete('project');
+      historyRevealedProject = '';
+    }
+    toggleHistoryProject(id);
+  }
+
+  /**
+   * Unfold the panel of the project of the chat on screen while the
+   * running task of that chat is to be found in the list
+   * (historyReveal), and fold the panel unfolded so before once the
+   * reveal has moved on.  A panel the user folded since is the user's
+   * (userToggleHistoryProject).
+   */
+  function revealHistoryActiveProject() {
+    const id = historyReveals('project') ? historyActiveProject : '';
+    const before = historyRevealedProject;
+    if (before && before !== id) {
+      historyRevealedProject = '';
+      if (
+        historyOpenProjects.delete(before) &&
+        historyProjectPanels.has(before)
+      ) {
+        paintHistoryProjectFold(historyProjectPanels.get(before));
+      }
+    }
+    if (id && historyProjectPanels.has(id) && !historyOpenProjects.has(id)) {
+      historyRevealedProject = id;
+      toggleHistoryProject(id);
+    }
+  }
+
+  /**
    * Start the project panels of a list that is being rebuilt: one per
    * project the Sharing filter lists (historyListedProjects) while the
    * list groups by project, none otherwise.  The folds of projects
@@ -39868,7 +41843,11 @@
    * when it continues them and dropped otherwise (it was asked for
    * before the rows were replaced, or twice).  A full page may have
    * another after it: the panel then ends with "Show more chats".  The
-   * rows of a panel folded since they were asked for are not wanted.
+   * rows of a panel folded since they were asked for are not wanted,
+   * and neither is a first page that comes while the daemon has not
+   * answered a move (historyChatMoves): it was asked for before the
+   * move and lists the chat where it was; the page asked for after
+   * the move (projectsChanged) follows the daemon's answer.
    *
    * @param {string} id The project the reply names.
    * @param {Array<Object>} sessions The page's rows, newest first.
@@ -39878,6 +41857,7 @@
    */
   function noteHistoryProjectPage(id, sessions, offset, limit) {
     if (!historyOpenProjects.has(id)) return;
+    if (offset === 0 && historyChatMoves.size > 0) return;
     mergePendingFlags(sessions);
     const held = historyProjectPages.get(id);
     const rows = held ? held.rows : [];
@@ -39908,7 +41888,8 @@
    * parked, and the wait its parking began ends when it lands.  With
    * no such page, a held press parks the rebuild itself, not the rows
    * (applyHistoryPendingRender): it is made from the rows held when
-   * the press ends, and no page on its way ceases to be awaited.
+   * the press ends, and no page on its way ceases to be awaited
+   * (`awaited`): the list built again asks for no rows of its own.
    */
   function rerenderHistory() {
     const parked =
@@ -39923,7 +41904,6 @@
       }
       return;
     }
-    const loading = historyLoading && !parked;
     renderHistory(
       // Copies of the rows held: the merge gives a row past the bound
       // of its flag's toggle the daemon's value back
@@ -39934,8 +41914,8 @@
       historyGeneration,
       true,
       parked ? historyPendingRender.more : historyHasMore,
+      historyLoading && !parked,
     );
-    historyLoading = historyLoading || loading;
   }
 
   /**
@@ -39946,6 +41926,483 @@
   function refreshHistoryProjects() {
     if (historyRenderedProjects !== historyProjectsStamp()) rerenderHistory();
   }
+
+  // ---- Moving a chat between projects ----------------------------------
+  // A chat of the user's own is dragged by its header onto a project's
+  // panel, which takes it into that project, or -- a chat that is in a
+  // project -- onto the rest of the list or the "Remove from project"
+  // bar under it, which takes it out.  The list is not rebuilt while a
+  // chat is dragged (historyPressHeld): a rebuild would replace the
+  // dragged header and the panels under the pointer.  A mouse drags as
+  // the browser has it; a finger, which a browser lets drag nothing or
+  // not everywhere, lifts the chat with a long press on its header
+  // (liftHistoryTouchPress).  With the keyboard, and to a project that
+  // is out of sight, the chat's menu moves it (historyChatMoveEntry).
+
+  // The bar a chat is dropped on to leave its project, under the list:
+  // shown while a chat that is in a project is dragged.
+  const historyDropBar = document.createElement('div');
+  historyDropBar.className = 'history-drop-bar';
+  historyDropBar.textContent = 'Remove from project';
+  historyDropBar.hidden = true;
+  historyList.after(historyDropBar);
+
+  // The title of the chat a finger drags, which follows the finger (a
+  // mouse drags the browser's own picture of the header): in the page
+  // while a finger drags.
+  const historyDragGhost = document.createElement('div');
+  historyDragGhost.className = 'history-drag-ghost';
+
+  /**
+   * Whether the chat of panel *group* can be moved between projects: a
+   * chat of the user's own that this daemon holds (the projects are
+   * this daemon's, and a chat is its owner's to move).
+   *
+   * @param {HTMLElement} group The chat's panel.
+   * @returns {boolean}
+   */
+  function historyChatMovable(group) {
+    const session = group._kissLastLocalSession;
+    return (
+      !!group.dataset.chatId && !!session && !sharedByOther(itemAccess(session))
+    );
+  }
+
+  /**
+   * Where chat *chatId* can be moved: every project but the one the
+   * chat is in, and out of that one.
+   *
+   * @param {string} chatId The chat.
+   * @returns {Array<Array<string>>} For each place, the project's id
+   *     ('' for none) and the line of the chat's menu that moves the
+   *     chat there.
+   */
+  function historyMoveTargets(chatId) {
+    const from = chatProjects.get(chatId) || '';
+    const targets = projects
+      .filter(p => p.id !== from)
+      // @@singularity:history-move-takes-chat@@
+      .map(p => [p.id, 'Move to ' + p.name]);
+    if (from) targets.push(['', 'Remove from project']);
+    return targets;
+  }
+
+  /**
+   * Take the lines that say where its chat can be moved out of the
+   * chat menu *strip*.
+   *
+   * @param {HTMLElement} strip The menu.
+   */
+  function clearHistoryMoveTargets(strip) {
+    strip
+      .querySelectorAll('.history-chat-move-target')
+      .forEach(line => line.remove());
+  }
+
+  /**
+   * "Move to project" of a chat's menu was pressed: under it, one line
+   * for each place the chat can be moved to (historyMoveTargets), the
+   * first of which takes the keyboard.  Pressing a line moves the chat
+   * and closes the menu, as every choice of a row menu does.
+   *
+   * @param {HTMLButtonElement} entry The "Move to project" line.
+   * @param {string} chatId The chat.
+   */
+  function listHistoryMoveTargets(entry, chatId) {
+    clearHistoryMoveTargets(entry.parentElement);
+    let last = entry;
+    for (const [id, label] of historyMoveTargets(chatId)) {
+      const line = sidebarRowButton(
+        'sidebar-item-edit history-chat-move-target',
+        PROJECTS_ICON_SVG,
+        label,
+        () => moveChatToProject(chatId, id),
+      );
+      last.after(line);
+      last = line;
+    }
+    entry.nextElementSibling.focus({preventScroll: true});
+  }
+
+  /**
+   * "Move to project" of the menu *strip* of the chat of panel *group*:
+   * the way to move a chat with the keyboard, and to a project that
+   * is out of sight.  Each time the menu opens, the line is there when
+   * the chat can be moved somewhere, and no place is listed yet.
+   *
+   * @param {HTMLElement} group The chat's panel.
+   * @param {string} chatId The chat.
+   * @param {HTMLElement} strip The menu.
+   * @returns {HTMLButtonElement} The line.
+   */
+  function historyChatMoveEntry(group, chatId, strip) {
+    const entry = sidebarRowButton(
+      'sidebar-item-edit history-chat-move',
+      PROJECTS_ICON_SVG,
+      'Move to project',
+      () => listHistoryMoveTargets(entry, chatId),
+    );
+    strip.addEventListener('beforetoggle', e => {
+      if (e.newState !== 'open') return;
+      clearHistoryMoveTargets(strip);
+      entry.hidden =
+        !historyChatMovable(group) || historyMoveTargets(chatId).length === 0;
+    });
+    return entry;
+  }
+
+  /**
+   * Hold the rows of chat *chatId* with those of project *id*, which
+   * the chat moves to: an unfolded panel lists the chat at once, from
+   * the rows the list holds of it (the stream's and those of the
+   * project it leaves), until the daemon's page of the project, asked
+   * for next (projectsChanged), replaces them.  The panel puts the
+   * chat in its place among the project's (relabelHistoryDaySeparators).
+   * A panel whose first page is still on its way lists the chat alone
+   * until then.  So does a folded panel that the chat's running task
+   * unfolds next (revealHistoryActiveProject); the rows held for one
+   * that stays folded go when the list is rebuilt
+   * (buildHistoryProjectPanels).  No project ('') has no panel.
+   *
+   * @param {string} chatId The chat that moves.
+   * @param {string} id The project it moves to, '' for none.
+   */
+  function holdHistoryChatRows(chatId, id) {
+    if (!id) return;
+    const page = historyProjectPages.get(id) || {rows: [], more: false};
+    const left = historyProjectPages.get(chatProjects.get(chatId));
+    const rows = new Map(page.rows.map(s => [historySessionKey(s), s]));
+    for (const s of historyStreamSessions.concat(left ? left.rows : [])) {
+      // A row another machine's history brought stays the stream's
+      // (historyShownRows).
+      if (s.id === chatId && !sessionMachine(s)) {
+        rows.set(historySessionKey(s), Object.assign({}, s));
+      }
+    }
+    historyProjectPages.set(id, {
+      rows: Array.from(rows.values()),
+      more: page.more,
+    });
+  }
+
+  /**
+   * The nearest element that matches *selector*, from *node* up; null
+   * for none.
+   *
+   * @param {Node} node What is under the pointer or the finger: an
+   *     element, a text (Firefox names the text under the pointer) or
+   *     the document.
+   * @param {string} selector A CSS selector.
+   * @returns {Element|null}
+   */
+  function historyDragClosest(node, selector) {
+    const el = node.nodeType === 1 ? node : node.parentElement;
+    return el ? el.closest(selector) : null;
+  }
+
+  /**
+   * A press in the page.  A drag the page believes under way is over
+   * (no button is pressed during one: its end went untold).  On a
+   * chat's header, the press says whether the header can be dragged
+   * from here: its chat can be moved, the list shows the projects to
+   * drop it on, and the press is not on a control of the header (a
+   * button, the rename box, the menu), which keeps its click and its
+   * text selection.  A mouse drags such a header as the browser has
+   * it.  A finger does not: held there for half a second, it lifts the
+   * chat (liftHistoryTouchPress).  That is the first finger put on the
+   * screen alone: a second one is another gesture, which ends the
+   * first one's and lifts nothing.
+   */
+  function onHistoryDragPress(e) {
+    onHistoryDragEnd();
+    endHistoryTouchPress();
+    const header = historyDragClosest(e.target, '.history-chat-header');
+    if (!header) return;
+    const movable =
+      historyProjectsShown() &&
+      historyChatMovable(header.parentElement) &&
+      !historyDragClosest(e.target, 'button, input, .sidebar-item-actions');
+    const finger = e.pointerType === 'touch';
+    header.draggable = movable && !finger;
+    if (movable && finger && e.isPrimary) {
+      historyTouchPress = {
+        header,
+        x: e.clientX,
+        y: e.clientY,
+        lifted: false,
+        to: null,
+        timer: setTimeout(liftHistoryTouchPress, 500),
+      };
+    }
+  }
+
+  /**
+   * The chat of *header* is dragged from now on: the bar that takes a
+   * chat out of its project shows for a chat that is in one.
+   *
+   * @param {HTMLElement} header The chat's header.
+   * @returns {string} The chat's title, which the drag carries or
+   *     shows.
+   */
+  function beginHistoryChatDrag(header) {
+    const chatId = header.parentElement.dataset.chatId;
+    historyChatDrag = {chatId, from: chatProjects.get(chatId) || ''};
+    historyDropBar.hidden = !historyChatDrag.from;
+    return header.querySelector('.history-chat-title').textContent;
+  }
+
+  /**
+   * A chat's header starts to be dragged with the mouse: the drag
+   * carries the chat's title.
+   */
+  function onHistoryDragStart(e) {
+    const header = historyDragClosest(e.target, '.history-chat-header');
+    if (!header || !header.draggable) return;
+    e.dataTransfer.effectAllowed = 'move';
+    // Firefox drags nothing that carries no data.
+    e.dataTransfer.setData('text/plain', beginHistoryChatDrag(header));
+  }
+
+  /**
+   * The project a drop on *node* would move the dragged chat to: that
+   * of the panel there, or '' (none) on the rest of the list and on
+   * the bar under it.  Null where a drop moves nothing: outside the
+   * list and in the project the chat is in.
+   *
+   * @param {Node} node What is under the pointer or the finger, while
+   *     a chat is dragged.
+   * @returns {string|null}
+   */
+  function historyDropProject(node) {
+    if (!historyDragClosest(node, '#history-list, .history-drop-bar')) {
+      return null;
+    }
+    const panel = historyDragClosest(node, '.history-project');
+    const id = panel ? panel.dataset.projectId : '';
+    if (id === historyChatDrag.from) return null;
+    // @@singularity:history-drop-takes-no-chat@@
+    return id;
+  }
+
+  /**
+   * Show what a drop would move the dragged chat to: a project's
+   * panel or the bar; nothing (null) where a drop moves nothing.
+   *
+   * @param {HTMLElement|null} el The panel or the bar.
+   */
+  function paintHistoryDropTarget(el) {
+    if (historyDropTarget) {
+      historyDropTarget.classList.remove('history-drop-target');
+    }
+    historyDropTarget = el;
+    if (el) el.classList.add('history-drop-target');
+  }
+
+  /**
+   * Show what a drop on *node* would move the dragged chat to: the
+   * project's panel, or the bar wherever the drop takes the chat out
+   * of its project; nothing where a drop moves nothing.
+   *
+   * @param {Node} node What is under the pointer or the finger.
+   * @returns {string|null} The project the drop moves the chat to
+   *     (historyDropProject).
+   */
+  function showHistoryDrop(node) {
+    const id = historyDropProject(node);
+    paintHistoryDropTarget(
+      id === null ? null : historyProjectPanels.get(id) || historyDropBar,
+    );
+    return id;
+  }
+
+  /**
+   * The chat a mouse drags comes over an element of the page
+   * (dragenter) or is over it (dragover).  Where a drop would move it,
+   * the drop is allowed and what takes the chat shows so.  A browser
+   * says dragenter alone when the element under the pointer changes: a
+   * chat dropped right then is taken too.
+   */
+  function onHistoryDragOver(e) {
+    if (!historyChatDrag) return;
+    if (showHistoryDrop(e.target) === null) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+  }
+
+  /** The chat a mouse drags is dropped: it moves where the drop says. */
+  function onHistoryDrop(e) {
+    if (!historyChatDrag) return;
+    const {chatId} = historyChatDrag;
+    const id = historyDropProject(e.target);
+    onHistoryDragEnd();
+    if (id === null) return;
+    e.preventDefault();
+    moveChatToProject(chatId, id);
+  }
+
+  /**
+   * The drag is over, wherever the chat was dropped: nothing shows a
+   * drop any more, the press that began the drag is held no longer (a
+   * drag swallows its release) and the list lands what it parked
+   * meanwhile.
+   */
+  function onHistoryDragEnd() {
+    if (!historyChatDrag) return;
+    historyChatDrag = null;
+    paintHistoryDropTarget(null);
+    historyDropBar.hidden = true;
+    historyDragGhost.remove();
+    historyMouseHeld = false;
+    historyActivePointers.clear();
+    historyMaybeApplyPending();
+  }
+
+  /**
+   * The finger's press on a chat's header is over: no long press of it
+   * is awaited any more, and the list scrolls no further under a chat
+   * it dragged (scrollHistoryUnderFinger).
+   */
+  function endHistoryTouchPress() {
+    if (!historyTouchPress) return;
+    clearTimeout(historyTouchPress.timer);
+    historyTouchPress = null;
+  }
+
+  // How near the top or the bottom edge of the list, in px, a finger
+  // that holds a chat makes the list scroll (historyDragScrollStep).
+  const HISTORY_DRAG_EDGE = 48;
+
+  /**
+   * Put the title of the chat a finger drags where the finger is, at
+   * (*x*, *y*) of the window: main.css shows it above the finger.
+   */
+  function placeHistoryDragGhost(x, y) {
+    historyDragGhost.style.left = x + 'px';
+    historyDragGhost.style.top = y + 'px';
+  }
+
+  /**
+   * The finger has stayed on the chat's header for the long press,
+   * and the list did not scroll under it (onHistoryTouchCancel): the
+   * chat is lifted, as a mouse's dragstart lifts it, and its title
+   * follows the finger from here on.
+   */
+  function liftHistoryTouchPress() {
+    const {header, x, y} = historyTouchPress;
+    historyTouchPress.lifted = true;
+    historyTouchPress.timer = 0;
+    historyDragGhost.textContent = beginHistoryChatDrag(header);
+    document.body.appendChild(historyDragGhost);
+    placeHistoryDragGhost(x, y);
+  }
+
+  /**
+   * How far the list scrolls in a step under a finger that holds a
+   * chat at height *y* of the window, in px: up (negative) while the
+   * finger is in the list within HISTORY_DRAG_EDGE of its top edge,
+   * down while it is that near its bottom edge, the faster the nearer
+   * the edge; 0 anywhere else.
+   */
+  function historyDragScrollStep(y) {
+    const {top, bottom} = historyList.getBoundingClientRect();
+    if (y < top || y > bottom) return 0;
+    const up = top + HISTORY_DRAG_EDGE - y;
+    const down = y - bottom + HISTORY_DRAG_EDGE;
+    if (up > 0) return -Math.ceil(up / 4);
+    return down > 0 ? Math.ceil(down / 4) : 0;
+  }
+
+  /**
+   * What lifting the finger where it is would move the chat it holds
+   * to shows, as under a mouse.
+   */
+  function showHistoryDropUnderFinger() {
+    const press = historyTouchPress;
+    press.to = showHistoryDrop(
+      document.elementFromPoint(press.x, press.y) || document,
+    );
+  }
+
+  /**
+   * The list scrolls a step under the finger that holds a chat near
+   * its top or its bottom edge (historyDragScrollStep), and what has
+   * come under the finger shows the drop.  The next step is due a
+   * frame's time later, whatever the finger does meanwhile: only how
+   * near the edge it is sets the pace.  A step that moves the list no
+   * more is the last: the finger has left the edge or the list is at
+   * its end.  The end of the press ends the steps too
+   * (endHistoryTouchPress).  So the finger reaches a project that is
+   * out of sight.
+   */
+  function scrollHistoryUnderFinger() {
+    const press = historyTouchPress;
+    const from = historyList.scrollTop;
+    historyList.scrollTop = from + historyDragScrollStep(press.y);
+    const moved = historyList.scrollTop !== from;
+    if (moved) showHistoryDropUnderFinger();
+    press.timer = moved ? setTimeout(scrollHistoryUnderFinger, 16) : 0;
+  }
+
+  /**
+   * The finger moves.  One that has lifted a chat scrolls nothing by
+   * itself: the chat's title follows it and what is under it shows
+   * the drop.  Near the top or the bottom edge of the list, the list
+   * starts to scroll under it, unless it scrolls there already
+   * (scrollHistoryUnderFinger).
+   */
+  function onHistoryTouchMove(e) {
+    if (!historyTouchPress || !historyTouchPress.lifted) return;
+    e.preventDefault();
+    const {clientX: x, clientY: y} = e.touches[0];
+    historyTouchPress.x = x;
+    historyTouchPress.y = y;
+    placeHistoryDragGhost(x, y);
+    showHistoryDropUnderFinger();
+    if (!historyTouchPress.timer) scrollHistoryUnderFinger();
+  }
+
+  /**
+   * The finger is lifted.  One that dragged a chat drops it where its
+   * last move showed, and its release is no tap: the browser sends no
+   * click, which would open the chat.
+   */
+  function onHistoryTouchEnd(e) {
+    if (!historyTouchPress) return;
+    const {lifted, to} = historyTouchPress;
+    endHistoryTouchPress();
+    if (!lifted) return;
+    e.preventDefault();
+    const {chatId} = historyChatDrag;
+    onHistoryDragEnd();
+    if (to !== null) moveChatToProject(chatId, to);
+  }
+
+  /**
+   * The browser takes the finger's press from the page: the list
+   * scrolls under it, as it does when the finger moves before the
+   * long press is over.  No chat is lifted then, and one that was
+   * moves nowhere.  A page that is hidden or left under the finger
+   * takes the press likewise: its release may never come.
+   */
+  function onHistoryTouchCancel() {
+    if (!historyTouchPress) return;
+    endHistoryTouchPress();
+    onHistoryDragEnd();
+  }
+
+  document.addEventListener('pointerdown', onHistoryDragPress, true);
+  document.addEventListener('dragstart', onHistoryDragStart);
+  document.addEventListener('dragenter', onHistoryDragOver);
+  document.addEventListener('dragover', onHistoryDragOver);
+  document.addEventListener('drop', onHistoryDrop);
+  document.addEventListener('dragend', onHistoryDragEnd);
+  // A finger's events come to the header it was put on, wherever it
+  // moves; touchmove must be let to refuse the scroll.
+  historyList.addEventListener('touchmove', onHistoryTouchMove, {
+    passive: false,
+  });
+  historyList.addEventListener('touchend', onHistoryTouchEnd);
+  historyList.addEventListener('pointercancel', onHistoryTouchCancel);
   // projects-coverage:end
 
   function historyDaySeparator(ts) {
@@ -40221,6 +42678,9 @@
   });
   // A hidden page cannot hold a press, but hiding it mid-press can eat
   // the release event: drop the latches so the parked page can land.
+  // A finger's press is taken with them (onHistoryTouchCancel): it
+  // lifts no chat while the page is away, and a chat it has lifted
+  // would stay lifted, and the page parked, for want of the release.
   // Coming back, the day separators may need relabelling.
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) {
@@ -40230,6 +42690,7 @@
     historyMouseHeld = false;
     historyHeldKeys.clear();
     historyActivePointers.clear();
+    onHistoryTouchCancel();
     historyMaybeApplyPending();
   });
 
@@ -40242,9 +42703,10 @@
    * Whether a changed-rows rebuild of the Chats panel must wait: a
    * press is held on it (its click would land on a replaced row), a
    * rename box is open (the rebuild would throw the box and the text
-   * typed so far away) or a row menu is open (historyRowMenuParks).
-   * The release, the rename's end or the menu's closing lands the
-   * parked page (historyMaybeApplyPending).
+   * typed so far away), a row menu is open (historyRowMenuParks) or a
+   * chat is dragged (the rebuild would replace the dragged header).
+   * The release, the rename's end, the menu's closing or the drag's
+   * end lands the parked page (historyMaybeApplyPending).
    */
   function historyPressHeld() {
     return (
@@ -40252,7 +42714,8 @@
       historyHeldKeys.size > 0 ||
       historyActivePointers.size > 0 ||
       !!historyRenameBox() ||
-      historyRowMenuParks()
+      historyRowMenuParks() ||
+      !!historyChatDrag
     );
   }
 
@@ -40281,9 +42744,10 @@
     historyMouseHeld = false;
     historyHeldKeys.clear();
     historyActivePointers.clear();
-    // A rename or an open row menu is no stale press: the page stays
-    // parked until the box or the menu closes, which lands it.
-    if (historyRenameBox() || historyRowMenuParks()) return;
+    // A rename, an open row menu or a dragged chat is no stale press:
+    // the page stays parked until the box or the menu closes or the
+    // drag ends, which lands it.
+    if (historyRenameBox() || historyRowMenuParks() || historyChatDrag) return;
     applyHistoryPendingRender();
   }
 
@@ -40356,6 +42820,7 @@
     historyMouseHeld = false;
     historyHeldKeys.clear();
     historyActivePointers.clear();
+    onHistoryTouchCancel();
     historyMaybeApplyPending();
   });
 
@@ -40547,7 +43012,14 @@
         // A held row reading the toggle's value (a flag set and cleared
         // again) is no acknowledgement: retiring the entry would cancel
         // the reconciliation refetch for writes that may have failed.
-        if (shields && !held) agreed.set(key, pending.value);
+        // Nor is a page reading the value of a toggle that followed an
+        // unanswered one (`again`): read before both writes, it would
+        // retire the entry, and a page read between the two would then
+        // take the last click back for good.  Such a toggle ends at
+        // its bound, whose refetch reads the daemon's value.
+        if (shields && !held && !pending.again) {
+          agreed.set(key, pending.value);
+        }
         s[field] = daemonValue;
         delete s[stash];
       });
@@ -40606,29 +43078,36 @@
    *     them from the daemon just now (mergePendingFlags).
    * @param {boolean} more Whether rows may follow these in the stream:
    *     the daemon sent as many as it granted.
+   * @param {boolean} [awaited] Whether a page is on its way that
+   *     these rows are not (the list built again from the rows it
+   *     holds, rerenderHistory): it stays awaited and announced.
    */
-  function renderHistory(sessions, offset, generation, held, more) {
+  function renderHistory(sessions, offset, generation, held, more, awaited) {
     if (generation !== historyGeneration) return;
-
-    mergePendingFlags(sessions, held);
-    historyLoading = false;
-    // Retire EVERY loader row: a refresh (resetHistoryPagination) can
-    // start while a previous loader is still appended, and the reply
-    // that clears historyLoading lets a scroll add a second one.  The
-    // old offset-0 wipe removed the extras as a side effect; the
-    // identical-refresh fast path below keeps the DOM, so the reply
-    // itself must clear them all.
-    historyList.querySelectorAll('#history-loader').forEach(el => {
-      el.remove();
-    });
-
     // A later page must extend exactly at the current cursor: a
     // duplicate or out-of-date reply (two same-generation requests can
     // overlap when a refresh reset the cursor while a page was in
-    // flight) would duplicate its rows and skip the next page.  The
-    // loading flag was cleared above, so a scroll simply refetches at
-    // the right offset.
+    // flight) would duplicate its rows and skip the next page.  It is
+    // no answer to the request on its way either, whose wait and
+    // "Loading..." row it leaves alone.
     if (offset !== 0 && offset !== historyOffset) return;
+
+    mergePendingFlags(sessions, held);
+    const loader = awaited
+      ? historyList.querySelector('#history-loader')
+      : null;
+    if (!awaited) {
+      historyLoading = false;
+      // Retire EVERY loader row: a refresh (resetHistoryPagination) can
+      // start while a previous loader is still appended, and the reply
+      // that clears historyLoading lets a scroll add a second one.  The
+      // old offset-0 wipe removed the extras as a side effect; the
+      // identical-refresh fast path below keeps the DOM, so the reply
+      // itself must clear them all.
+      historyList.querySelectorAll('#history-loader').forEach(el => {
+        el.remove();
+      });
+    }
 
     let focusKey = '';
     let focusCtrlClass = '';
@@ -40825,7 +43304,7 @@
       const access = itemAccess(s);
       div.dataset.access = access;
       const own = !sharedByOther(access);
-      const shareText = shareMarkText(access, s.shared_by, s.shared_with);
+      // @@singularity:history-row-share-text@@
       const itemText = historyRowText(s) || 'Untitled';
       div.dataset.tooltip = itemText;
 
@@ -40835,7 +43314,7 @@
       textSpan.className = 'sidebar-item-text';
       textSpan.textContent = itemText;
       div.appendChild(textSpan);
-      if (shareText) div.appendChild(makeShareMark(shareText));
+      // @@singularity:history-row-marks@@
 
       const actions = document.createElement('div');
       actions.className = 'sidebar-item-actions';
@@ -40851,11 +43330,7 @@
         actions.appendChild(
           makeCopyButton(itemText, 'sidebar-item-copy', 'task'),
         );
-        if (access === 'owner') {
-          actions.appendChild(
-            makeShareEntry('task', () => [s.task_id, div.dataset.machine]),
-          );
-        }
+        // @@singularity:history-row-share-entry@@
       }
       // Last of the buttons, as the destructive line of a menu: delete
       // the task from history.db (its sub-tasks go with it).
@@ -40883,13 +43358,7 @@
       const launchedAgo = makeLaunchedAgoLabel(s);
       if (launchedAgo) actions.appendChild(launchedAgo);
       actions.appendChild(makeTaskMachineLabel(s));
-      // And, for a shared task, with how many users or by whom: the
-      // row's mark says it to a pointer only.
-      if (shareText) {
-        actions.appendChild(
-          sidebarPanelSpan('sidebar-item-sharing', shareText),
-        );
-      }
+      // @@singularity:history-row-sharing-line@@
       div.appendChild(makeSidebarRowMenu(actions, 'Task actions'));
       div.appendChild(actions);
 
@@ -40914,6 +43383,9 @@
       historyRenderedRows.push(div);
     });
 
+    // The row announcing the page on its way went with the list's old
+    // rows: it ends the new ones.
+    if (loader) historyList.appendChild(loader);
     historyOffset += sessions.length;
     historyHasMore = more;
     refreshHistorySeaOptions();
@@ -41076,6 +43548,7 @@
     const {hfFrom, hfTo} = getHistoryFilterEls();
     let narrowing = 0;
     for (const sub of historyFilterMenu.querySelectorAll('.fg-submenu')) {
+      // @@singularity:filter-share-menu-skip@@
       const key = sub.dataset.fg;
       const select = sub.querySelector('select');
       if (select) paintHistoryFilterOptions(sub, select);
@@ -41246,6 +43719,7 @@
    * another row, opens nothing.
    */
   function openHoveredHistoryFilterRow(row) {
+    // @@singularity:filter-share-hover@@
     const sub = row.popoverTargetElement;
     if (
       historyFilterMenuOpen() &&
@@ -41360,6 +43834,19 @@
     }
   }
 
+  // sharing-coverage:start
+  // @@singularity:share-rows@@
+
+  /**
+   * The window changed its size: the menu hangs from its button and
+   * would be left behind, so it closes.
+   */
+  function onHistoryFilterResize() {
+    // @@singularity:filter-share-resize@@
+    closeHistoryFilterMenu();
+  }
+  // sharing-coverage:end
+
   /** Wire the Filter and group menu and show the stored Group by choice. */
   function wireHistoryFilterMenu() {
     if (!historyFilterMenu) return;
@@ -41390,13 +43877,17 @@
       historyFilterMenu,
       ...historyFilterMenu.querySelectorAll('.fg-submenu'),
     ];
+    // @@singularity:filter-share-listeners-1@@
     for (const menu of menus) {
       menu.addEventListener('beforetoggle', onHistoryFilterBeforeToggle);
       menu.addEventListener('toggle', onHistoryFilterToggle);
     }
+    // sharing-coverage:start
+    // @@singularity:filter-share-listeners-2@@
     // The menu hangs from its button: a window that changes size would
-    // leave it behind.
-    window.addEventListener('resize', closeHistoryFilterMenu);
+    // leave it behind (onHistoryFilterResize).
+    window.addEventListener('resize', onHistoryFilterResize);
+    // sharing-coverage:end
     paintHistoryFilterMenu();
   }
 
@@ -41907,6 +44398,9 @@
   }
 
   function closeSidebar(force) {
+    // The Chats panel, when it fills the window, gives the window back
+    // to what was picked in it (media/panelExpand.js).
+    if (window.PanelExpand) window.PanelExpand.close(sidebar);
     if (force !== true && document.body.classList.contains('remote-desktop')) {
       sidebarOverlay.classList.remove('open');
       return;
@@ -41927,10 +44421,11 @@
   const openSheets = [];
 
   /**
-   * Open or close a sheet and its backdrop.
+   * Open or close a sheet: a panel in the flow of the chat pane, which
+   * covers nothing and so has no backdrop (main.css #settings-panel,
+   * #tricks-panel).  The button that toggles it says which it is.
    *
    * @param {Element|null} panel The sheet.
-   * @param {Element|null} overlay Its backdrop.
    * @param {boolean} open Whether to open it.
    * @param {Element} [opener] The control that opened it, for the
    *   focus hand-back on close.  Passed explicitly by the toolbar
@@ -41938,7 +44433,7 @@
    *   runs (see BLUR_AFTER_CLICK_SELECTOR); defaults to the focused
    *   element.
    */
-  function setPanelOpen(panel, overlay, open, opener) {
+  function setPanelOpen(panel, open, opener) {
     if (panel) {
       const wasOpen = panel.classList.contains('open');
       panel.classList.toggle('open', open);
@@ -41949,17 +44444,16 @@
         const {opener} = openSheets.splice(idx, 1)[0];
         // A Delete / Cancel question left open in the sheet must not
         // still be there, trash icon gone, when the sheet reopens; nor
-        // the help of one of its boxes, a popover.
+        // the help of one of its boxes.
         resetInlineConfirms(panel);
-        const help = openPopoverIn(panel);
-        if (help) help.hidePopover();
         if (wasOpen) focusSheetOpener(panel, opener);
       }
     }
-    if (overlay) overlay.classList.toggle('open', open);
-    if (panel === tricksPanel && tricksBtn) {
-      tricksBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
-    }
+    const toggle =
+      panel === tricksPanel
+        ? tricksBtn
+        : document.getElementById('settings-btn');
+    if (toggle) toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
   }
 
   /**
@@ -42009,14 +44503,19 @@
   }
 
   /**
-   * Whether an inner popup sits on top of the open sheet and owns the
-   * Escape key: the date picker, an in-place promptlet editor, the
-   * model dropdown, the server-reset confirm, a confirm/prompt dialog,
-   * a popover (the help of a settings box) or an open inline Delete /
-   * Cancel confirm inside `panel`.
+   * Whether a popup opened after the sheet owns the Escape key: the
+   * date picker, an in-place promptlet editor, the model dropdown, a
+   * confirm/prompt dialog, a popover, the composer's autocomplete (the
+   * sheet covers nothing, so the composer beside it takes typing),
+   * something unfolded in place inside `panel` (an inline Delete /
+   * Cancel confirm, the server-reset question, the help of a settings
+   * box, the folder dialog) or the folder dialog or the sign-in window
+   * open beside the sheet with the keyboard in it.
    */
   function sheetHasInnerPopup(panel) {
     if (openPopoverIn(document)) return true;
+    if (folderPickerFocused() || signinHasFocus()) return true;
+    if (autocomplete.style.display === 'block') return true;
     // The promptlet editor counts only while on screen: a search query
     // that filters its row out leaves the draft latched (editingTrickIndex
     // stays set) with nothing for Escape to close before the sheet.
@@ -42024,26 +44523,32 @@
     if (openInlineConfirm(panel)) return true;
     if (document.getElementById('kiss-datepicker-pop')) return true;
     if (modelDropdown && modelDropdown.classList.contains('open')) return true;
-    if (
-      serverResetConfirmModal &&
-      serverResetConfirmModal.classList.contains('open')
-    )
-      return true;
     if (document.querySelector('[data-dialog-cancel]')) return true;
     return false;
   }
 
   /**
-   * Escape closes the topmost open sheet like every other popup.  It
-   * runs in the capture phase so the inner-popup check above sees the
-   * popup BEFORE its own Escape handler has closed it (otherwise one
-   * Escape would close both the editor and the sheet under it).
+   * Escape closes an open sheet like every other popup: the sheet it
+   * is pressed in (two can be open, neither covering the other), else
+   * the one opened last.  It runs in the capture phase so the
+   * inner-popup check above sees the popup BEFORE its own Escape
+   * handler has closed it (otherwise one Escape would close both the
+   * editor and the sheet under it).  While a panel fills the window
+   * (media/panelExpand.js) the key gives the window back first, as it
+   * does over a drawer: when the sheet itself fills it, and when
+   * another panel does that the sheet is not in, which covers the
+   * sheet.  A sheet inside the panel that fills the window (the
+   * settings in the chat view) closes as ever.
    */
   function onSheetEscape(e) {
     if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229) return;
     if (!openSheets.length) return;
-    const {panel} = openSheets[openSheets.length - 1];
+    const {panel} =
+      openSheets.find(sheet => sheet.panel.contains(e.target)) ||
+      openSheets[openSheets.length - 1];
     if (sheetHasInnerPopup(panel)) return;
+    const filling = window.PanelExpand && window.PanelExpand.expanded();
+    if (filling && (filling === panel || !filling.contains(panel))) return;
     // Other sheets that go through setPanelOpen (the working-directory
     // panel) keep their own Escape handling.
     if (panel === settingsPanel) closeSettingsPanel();
@@ -42054,13 +44559,41 @@
   document.addEventListener('keydown', onSheetEscape, true);
 
   /**
+   * The user turned to the rest of the page with the settings open (a
+   * press or the keyboard focus outside the panel, which covers
+   * nothing): what was edited until then is saved as a close would
+   * save it, so that a task sent meanwhile runs with the settings the
+   * panel shows.  An open custom-model edit holds the Custom Models
+   * boxes with that model's name, endpoint, key and headers, which are
+   * no settings: they wait, marked as they are, until the edit ends
+   * (cancelCustomModelEdit); what else was edited is saved.
+   * @param {Event} e The pointerdown or focusin.
+   */
+  function onSettingsLeft(e) {
+    if (!settingsPanel.classList.contains('open')) return;
+    if (settingsPanel.contains(e.target)) return;
+    const held =
+      customModelEditName === null
+        ? []
+        : CUSTOM_MODEL_BOX_IDS.filter(id => settingsEditedFields.has(id));
+    held.forEach(id => settingsEditedFields.delete(id));
+    saveSettingsIfPopulated();
+    settingsEditedFields.clear();
+    held.forEach(id => settingsEditedFields.add(id));
+  }
+  document.addEventListener('pointerdown', onSettingsLeft, true);
+  document.addEventListener('focusin', onSettingsLeft);
+
+  /**
    * The status line under the settings sheet's Update / Update Models
    * buttons.  Created on first use (the sheet's markup is static);
    * `setSettingsUpdateStatus` writes "Updating…" on click and the
    * daemon's notice / error text when it arrives, so progress is
    * visible without closing the sheet to look at the transcript.
+   * `settingsUpdatePending` is the command of the update whose word is
+   * awaited ('runUpdate' or 'updateModels'), '' when none is.
    */
-  let settingsUpdatePending = false;
+  let settingsUpdatePending = '';
 
   function settingsUpdateStatusEl() {
     let el = document.getElementById('settings-update-status');
@@ -42077,10 +44610,10 @@
     return el;
   }
 
-  function setSettingsUpdateStatus(text, isError) {
+  function setSettingsUpdateStatus(text, isError, command) {
     const el = settingsUpdateStatusEl();
     if (!el) return;
-    settingsUpdatePending = !!text;
+    settingsUpdatePending = command;
     el.textContent = text || '';
     el.hidden = !text;
     el.classList.toggle('config-field-note-error', !!isError);
@@ -42089,13 +44622,72 @@
   /**
    * Mirror an unaddressed notice / error into the settings status line
    * while an update requested from that sheet is in flight and the
-   * sheet is still open.
+   * sheet is still open.  The daemon names the update its word is
+   * about (`command`: the buttons ask the daemon that serves this
+   * page, which names it on every one; a word that names none is
+   * about something else) and says which is the last (`done`): that
+   * one stays on show, and nothing that comes later is taken for the
+   * update's.
+   *
+   * @param {object} ev The notice or error event.
+   * @param {boolean} isError Whether it is an error.
    */
-  function relayUpdateStatus(text, isError) {
-    if (!settingsUpdatePending) return;
+  function relayUpdateStatus(ev, isError) {
+    if (!settingsUpdatePending || ev.command !== settingsUpdatePending) return;
     if (!settingsPanel || !settingsPanel.classList.contains('open')) return;
-    if (typeof text !== 'string' || !text) return;
-    setSettingsUpdateStatus(text, isError);
+    if (typeof ev.text !== 'string' || !ev.text) return;
+    setSettingsUpdateStatus(
+      ev.text,
+      isError,
+      ev.done ? '' : settingsUpdatePending,
+    );
+  }
+
+  /** The question, the help or the folder dialog unfolded in place in
+   *  the Settings sheet (.config-question, .config-help,
+   *  #folder-picker), or null. */
+  function openConfigInline() {
+    return (
+      Array.from(
+        document.querySelectorAll(
+          '.config-question, .config-help, #settings-panel #folder-picker',
+        ),
+      ).find(inlineConfirmIsOpen) || null
+    );
+  }
+
+  /**
+   * Unfold or fold the help of a settings box (chat.html
+   * #cfg-chrome-bridge-help), a disclosure under the boxes.
+   * @param {HTMLButtonElement} btn The "?" beside the box.
+   * @param {boolean} open Whether the help shows.
+   */
+  function setConfigHelpOpen(btn, open) {
+    document.getElementById(btn.getAttribute('aria-controls')).hidden = !open;
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+
+  /**
+   * Wire the "?" of every settings box that has a help: a click
+   * unfolds the help or folds it again.  Its Close button, which
+   * Escape presses (onInlineConfirmKey, onPopupEscape) and so does the
+   * closing sheet (resetInlineConfirms), folds it and hands the focus
+   * it held back to the "?".
+   */
+  function wireConfigHelp() {
+    for (const btn of document.querySelectorAll('.config-help-btn')) {
+      const help = document.getElementById(btn.getAttribute('aria-controls'));
+      btn.addEventListener('click', () => {
+        setConfigHelpOpen(btn, help.hidden);
+      });
+      help
+        .querySelector('[data-inline-cancel]')
+        .addEventListener('click', () => {
+          handFocusBack(help, btn);
+          setConfigHelpOpen(btn, false);
+        });
+      help.addEventListener('keydown', onInlineConfirmKey);
+    }
   }
 
   /**
@@ -42105,7 +44697,7 @@
    */
   function openSettingsPanel(opener) {
     if (!settingsPanel) return;
-    setPanelOpen(settingsPanel, settingsOverlay, true, opener);
+    setPanelOpen(settingsPanel, true, opener);
     // The API Keys / Custom Models / Bedrock subpanels START collapsed
     // on every open; only an explicit click on their header expands them.
     collapseConfigSubpanels();
@@ -42118,15 +44710,15 @@
    * sheet is open (a tab switch, the daemon's binding, another
    * surface's global pick): the sheet follows it.  The edits made so
    * far are saved to the machine they were made for (an unsaved
-   * custom-model edit is dropped first, as on a close), then the
-   * sheet loads the new machine's settings.
+   * custom-model edit leaves the boxes first, as on a close), then
+   * the sheet loads the new machine's settings.
    */
   function syncSettingsMachine() {
     if (!settingsPanel || !settingsPanel.classList.contains('open')) return;
     if (sidebarMachine() === settingsMachine) return;
-    cancelCustomModelEdit();
+    parkCustomModelEdit();
     saveSettingsIfPopulated();
-    setSettingsUpdateStatus('', false);
+    setSettingsUpdateStatus('', false, '');
     loadSettingsSheet();
   }
   // machinescope-coverage:end
@@ -42140,7 +44732,7 @@
     settingsEditedFields.clear();
     const machine = sidebarMachine();
     if (machine !== settingsMachine) {
-      cancelCustomModelEdit();
+      parkCustomModelEdit();
       switchSettingsMachine(machine);
     }
     renderSettingsMachine();
@@ -42154,7 +44746,9 @@
     api.getCodexStatus(settingsCommand({}));
     resetTunnelSettings();
     pinInternetAccessPanel();
-    api.getTunnelStatus(settingsCommand({}));
+    // Numbered as a poll's question is (showTunnelStatus): the answer
+    // to an earlier opening that comes after a later read's is not taken.
+    api.getTunnelStatus(settingsCommand({generation: ++tunnelPollAsked}));
   }
 
   /**
@@ -42366,14 +44960,28 @@
   // for the tunnel status every TUNNEL_POLL_MS, until the tunnel is up
   // with no sign-in waiting and for TUNNEL_POLL_LIMIT_MS at most (a
   // daemon push would be dropped by the machine link, which forwards
-  // one reply per request).
+  // one reply per request).  Past that limit it goes on only for a
+  // sign-in whose code is on show, until that sign-in is over.
   const TUNNEL_POLL_MS = 2000;
   const TUNNEL_POLL_LIMIT_MS = 5 * 60 * 1000;
+  // How long the code of a sign-in is watched at most: its tunnel
+  // server keeps no sign-in open for more than a quarter of an hour.
+  const TUNNEL_LOGIN_LIMIT_MS = 16 * 60 * 1000;
   let tunnelPoll = null;
-  // Whether the running poll has asked yet.  Only an answer to its own
-  // question tells how the user's action went: a status that was on
-  // its way when the poll started says how things stood before it.
-  let tunnelPollAsked = false;
+  // How many questions the sheet's polls have put, each stamped with
+  // its number (`generation`), which its tunnelStatus repeats, and
+  // that count when the running poll started.  Only an answer to the
+  // poll's own question tells how the user's action went: a status
+  // that was on its way when the poll started (the answer to an
+  // earlier poll's question, or to a Cancel) says how things stood
+  // before it (answersTunnelPoll).  `tunnelPollAnswered` is the number
+  // of the newest question whose answer the sheet took: an answer to
+  // an older one, or to one put before the running poll started, that
+  // comes after it tells how things stood, and is dropped
+  // (showTunnelStatus).
+  let tunnelPollAsked = 0;
+  let tunnelPollFrom = 0;
+  let tunnelPollAnswered = 0;
   // The last tunnelStatus of the sheet's machine: null until it
   // answers, and after an answer that lists no modes.
   let tunnelStatus = null;
@@ -42382,9 +44990,11 @@
   let tunnelModePick = '';
   // Why the daemon refused the last mode picked ('' = it did not).
   let tunnelModeError = '';
-  // The sheet's last tunnelLogin reply, and whether a sign-in button
-  // still waits for one.
+  // The sheet's last tunnelLogin reply, when the watch of its code
+  // ends at the latest (epoch ms, TUNNEL_LOGIN_LIMIT_MS), and whether
+  // a sign-in button still waits for a reply.
   let tunnelLoginReply = null;
+  let tunnelLoginEnd = 0;
   let tunnelLoginWaiting = false;
   // The server, name and tunnel-address boxes typed into since the
   // sheet opened: a status does not repaint these.
@@ -42394,17 +45004,7 @@
   // machine's sheet holds the subpanel open (pinInternetAccessPanel),
   // from the moment it opens again.
   let tunnelSignedOutMachine = null;
-  // What the daemon takes for an e-mail address (users.py _EMAIL):
-  // something, `@`, and a dotted host name; no white space.
-  const ALLOWED_USER_EMAIL = /^[^@\s]+@[^@\s.]+(\.[^@\s.]+)+$/;
-  // Whether "People who can sign in" waits for the answer to its last
-  // change.  A change carries the whole list: the controls are
-  // disabled meanwhile, so that the next one starts from the list this
-  // one made.
-  let allowedUsersWaiting = false;
-  // Why the address in the box was not added, or why the daemon
-  // refused the last change ('' = neither).
-  let allowedUsersError = '';
+  // @@singularity:allowed-users-state@@
 
   /**
    * Whether `url` is an https one: the only kind of address in a
@@ -42442,31 +45042,24 @@
    * fields of the one selected.  The Google and Okta buttons are for
    * a machine nobody is signed in on: an account that is signed in
    * sees neither, and changes its server or name with the button of
-   * those fields.  A guest, a user the owner let sign in (`isOwner`
-   * false), may change none of this, and the daemon would refuse its
-   * commands: the page names the owner and shows neither the controls
-   * nor the remote password.
+   * those fields.
    */
   function renderTunnelSettings() {
     const el = id => document.getElementById(id);
     const status = tunnelStatus;
-    const guest = !!status && status.isOwner === false;
     el('tunnel-controls').hidden = !status;
-    el('remote-password-row').hidden = guest;
-    el('cfg-remote-password-note').hidden = guest;
-    renderAllowedUsers(status);
+    // @@singularity:tunnel-guest@@
+    // @@singularity:allowed-users-render-call@@
     renderTunnelMachineUrl(status ? status.url : '');
     if (!status) return;
     const signedOut = !!status.signInRequired;
-    el('tunnel-sign-in-note').hidden = !signedOut || guest;
+    el('tunnel-sign-in-note').hidden = !signedOut;
     el('tunnel-account-row').hidden = !status.account;
     el('tunnel-account').textContent = status.account
-      ? (guest ? 'The owner of this machine is ' : 'Signed in as ') +
-        status.account
+      ? 'Signed in as ' + status.account
       : '';
-    el('tunnel-logout').hidden = guest;
-    el('tunnel-guest-note').hidden = !guest;
-    el('tunnel-mode-fields').hidden = signedOut || guest;
+    el('tunnel-mode-fields').hidden = signedOut;
+    // @@singularity:tunnel-guest-controls@@
     const select = el('cfg-tunnel-mode');
     // Rebuilt only when the modes changed: a poll's repaint must not
     // close a list the user has open.
@@ -42498,14 +45091,39 @@
       if (!tunnelTypedBoxes.has(id)) el(id).value = stored || '';
     }
     el('tunnel-login-row').hidden =
-      guest || !!status.account || (!signedOut && !mode.server);
+      !!status.account || (!signedOut && !mode.server);
+    // @@singularity:tunnel-guest-login@@
+    // A sign-in that waits, for the daemon's answer or for its user's
+    // approval, holds the buttons that would start another: Cancel on
+    // its card ends it first.
+    const signingIn = tunnelLoginWaiting || tunnelLoginCodeShown();
     for (const btn of [el('tunnel-login-google'), el('tunnel-login-okta')]) {
       btn.hidden = !(status.providers || []).includes(btn.dataset.provider);
-      btn.disabled = tunnelLoginWaiting;
+      setTunnelLoginButtonDisabled(btn, signingIn);
     }
     el('tunnel-server-apply-row').hidden = !status.account;
-    el('tunnel-server-apply').disabled = tunnelLoginWaiting;
+    setTunnelLoginButtonDisabled(el('tunnel-server-apply'), signingIn);
     renderTunnelLoginStatus(status);
+  }
+
+  /**
+   * Whether the sheet shows the card of a sign-in that waits for its
+   * user's approval: the page to open and the code to enter there.
+   * @returns {boolean}
+   */
+  function tunnelLoginCodeShown() {
+    return !!(tunnelLoginReply && tunnelLoginReply.code);
+  }
+
+  /**
+   * Disable or enable a button that starts a sign-in, for assistive
+   * technology as well; main.css dims a disabled one.
+   * @param {HTMLButtonElement} btn
+   * @param {boolean} disabled
+   */
+  function setTunnelLoginButtonDisabled(btn, disabled) {
+    btn.disabled = disabled;
+    btn.setAttribute('aria-disabled', String(disabled));
   }
 
   /**
@@ -42524,56 +45142,7 @@
     return '';
   }
 
-  /**
-   * Paint "People who can sign in": the addresses of the status's
-   * `allowedUsers`, each with its trash button, and the box that adds
-   * one.  On show only to the owner (`isOwner`, which a daemon older
-   * than the list never says) of a machine that is signed in to the
-   * tunnel server: nobody else may change the list, and nobody gets in
-   * by it without that sign-in.
-   * @param {?object} status The sheet's tunnelStatus (null = none).
-   */
-  function renderAllowedUsers(status) {
-    const el = id => document.getElementById(id);
-    const shown = !!status && status.isOwner === true && !!status.account;
-    el('allowed-users').hidden = !shown;
-    if (!shown) return;
-    const list = el('allowed-users-list');
-    // Rebuilt only when the list changed: a poll's repaint must not
-    // fold a Delete / Cancel question the user is answering.
-    const listed = JSON.stringify(status.allowedUsers);
-    if (list.dataset.listed !== listed) {
-      list.replaceChildren(...status.allowedUsers.map(allowedUserRow));
-      list.dataset.listed = listed;
-    }
-    for (const btn of el('allowed-users').querySelectorAll('button')) {
-      btn.disabled = allowedUsersWaiting;
-    }
-    el('allowed-users-error').textContent = allowedUsersError;
-    el('allowed-users-error').hidden = !allowedUsersError;
-  }
-
-  /**
-   * One row of "People who can sign in": the address and its trash
-   * button, which asks (Delete / Cancel) before the address is taken
-   * off the list.
-   * @param {string} email The address the row is for.
-   * @returns {HTMLLIElement}
-   */
-  function allowedUserRow(email) {
-    const row = document.createElement('li');
-    row.className = 'allowed-user';
-    const address = document.createElement('span');
-    address.className = 'allowed-user-email';
-    address.textContent = email;
-    const del = makeSidebarDeleteConfirm({
-      ariaLabel: 'Remove ' + email,
-      onConfirm: () => removeAllowedUser(email),
-    });
-    del.delBtn.classList.add('custom-model-btn');
-    row.append(address, del.delBtn, del.confirmWrap);
-    return row;
-  }
+  // @@singularity:allowed-users-render@@
 
   /**
    * Hold the subpanel open while its machine waits for a sign-in: the
@@ -42613,18 +45182,24 @@
   }
 
   /**
-   * Paint the line under the sign-in buttons: the sign-in a button
-   * started (waiting for the daemon, then the page to open and the
-   * code to enter there until it is approved), else why the last one
-   * failed.  What a daemon sent is set as text.
+   * Paint what stands under the sign-in buttons: the sign-in a button
+   * started (waiting for the daemon, then the card with the page to
+   * open and the code to enter there, signInCard.js, until it is
+   * approved, fails or is cancelled), else why the last one failed.
+   * The card is brought into sight: the buttons may have been at the
+   * edge of the sheet.  What a daemon sent is set as text.
    * @param {object} status The sheet's tunnelStatus.
    */
   function renderTunnelLoginStatus(status) {
     const line = document.getElementById('tunnel-login-status');
     const reply = tunnelLoginReply || {};
-    const failure = reply.error || status.loginError;
+    // Why the last sign-in failed, which a newer one hides from its
+    // start to its end: a status that drops it then changes nothing.
+    const failure =
+      tunnelLoginWaiting || reply.code ? '' : reply.error || status.loginError;
     // Repainted only when it changed: a poll's status must not replace
-    // the link under the pointer or the code being selected.
+    // the link under the pointer, the code being selected or the
+    // button of the card that has the focus.
     const shown = JSON.stringify([tunnelLoginWaiting, reply, failure]);
     if (line.dataset.shown === shown) return;
     line.dataset.shown = shown;
@@ -42633,37 +45208,13 @@
     if (tunnelLoginWaiting) {
       line.textContent = 'Starting the sign-in\u2026';
     } else if (reply.code) {
-      const code = document.createElement('code');
-      code.textContent = reply.code;
-      line.append(
-        'Open ',
-        tunnelLoginPage(reply),
-        ' and enter the code ',
-        code,
-      );
+      line.append(window.SignInCard.build(reply, cancelTunnelLogin));
     } else if (failure) {
       line.textContent = failure;
       line.classList.add('tunnel-login-error');
     }
     line.hidden = !line.textContent;
-  }
-
-  /**
-   * The sign-in page of a tunnelLogin reply as the link to open: it
-   * leads to the page that already carries the code when the daemon
-   * named one.  Anything but an https address stays plain text.
-   * @param {{url: string, completeUrl?: string}} reply
-   * @returns {Node}
-   */
-  function tunnelLoginPage(reply) {
-    const href = reply.completeUrl || reply.url;
-    if (!isHttpsUrl(href)) return document.createTextNode(reply.url);
-    const link = document.createElement('a');
-    link.href = href;
-    link.target = '_blank';
-    link.rel = 'noopener noreferrer';
-    link.textContent = reply.url;
-    return link;
+    if (tunnelLoginCodeShown()) line.scrollIntoView({block: 'nearest'});
   }
 
   /**
@@ -42686,21 +45237,40 @@
   }
 
   /**
+   * Whether tunnelStatus *ev* answers a question of the running poll:
+   * it repeats the number of one put since the poll started.  The
+   * status of a daemon that repeats no number at all (one older than
+   * the echo) is taken for the answer to the poll's last question.
+   * @param {object} ev The reply event.
+   * @returns {boolean}
+   */
+  function answersTunnelPoll(ev) {
+    const answered =
+      typeof ev.generation === 'number' ? ev.generation : tunnelPollAsked;
+    return tunnelPoll !== null && answered > tunnelPollFrom;
+  }
+
+  /**
    * Take a tunnelStatus reply of the sheet's machine and repaint the
    * controls.  One that lists no modes (a daemon older than the
-   * command, a machine that did not answer) hides them.
+   * command, a machine that did not answer) hides them.  The answer to
+   * a poll's question (numbered from 1; an action's answer is 0, an
+   * older daemon's has none) is taken only when no newer one was: the
+   * daemon answers each question on its own, in no order, and the
+   * poll a late one would undo may be over, with none left to put
+   * the sheet right.
    * @param {object} ev The reply event.
    */
   function showTunnelStatus(ev) {
+    if (ev.generation > 0) {
+      if (ev.generation <= Math.max(tunnelPollFrom, tunnelPollAnswered)) return;
+      tunnelPollAnswered = ev.generation;
+    }
     tunnelStatus = Array.isArray(ev.modes) ? ev : null;
-    // A guest cannot sign the machine in: its sheet holds nothing open.
     tunnelSignedOutMachine =
-      tunnelStatus && ev.signInRequired && ev.isOwner !== false
-        ? settingsMachine
-        : null;
-    // Every status carries the list in force: the answer to a change
-    // of "People who can sign in" is one.
-    allowedUsersWaiting = false;
+      tunnelStatus && ev.signInRequired ? settingsMachine : null;
+    // @@singularity:tunnel-guest-signed-out@@
+    // @@singularity:allowed-users-answered@@
     pinInternetAccessPanel();
     if (tunnelStatus) {
       if (ev.error) {
@@ -42710,8 +45280,8 @@
         tunnelModePick = '';
       }
       if (ev.mode === tunnelModePick) tunnelModePick = '';
-      if (tunnelPollAsked && ev.login !== 'pending') {
-        if (tunnelLoginReply && tunnelLoginReply.code) {
+      if (answersTunnelPoll(ev) && ev.login !== 'pending') {
+        if (tunnelLoginCodeShown()) {
           // The sign-in whose code is on show is over.  Approved, the
           // boxes take the address and name the daemon stored for it.
           tunnelLoginReply = null;
@@ -42733,7 +45303,10 @@
   function showTunnelLogin(ev) {
     tunnelLoginWaiting = false;
     tunnelLoginReply = ev;
-    if (ev.code) startTunnelPoll();
+    if (ev.code) {
+      tunnelLoginEnd = Date.now() + TUNNEL_LOGIN_LIMIT_MS;
+      startTunnelPoll();
+    }
     renderTunnelSettings();
   }
 
@@ -42806,87 +45379,33 @@
   }
 
   /**
+   * "Cancel" on the card of a sign-in that waits for its user: the
+   * card goes, the sign-in buttons work again and the sheet's machine
+   * abandons the sign-in, so that the code that was on show signs
+   * nobody in any more.  Its tunnelStatus reply says that none waits.
+   */
+  function cancelTunnelLogin() {
+    tunnelLoginReply = null;
+    api.cancelTunnelLogin(settingsCommand({}));
+    renderTunnelSettings();
+  }
+
+  /**
    * "Sign out": the sheet's machine forgets its sign-in and stops its
-   * tunnel; its tunnelStatus reply then asks for a sign-in again.
+   * tunnel; its tunnelStatus reply then asks for a sign-in again.  The
+   * answer to a poll's question put before it says how things stood,
+   * and is dropped when it comes after (showTunnelStatus).
    */
   function logoutTunnel() {
     tunnelModePick = '';
     tunnelModeError = '';
     tunnelLoginReply = null;
+    tunnelPollFrom = tunnelPollAsked;
     api.tunnelLogout(settingsCommand({}));
     renderTunnelSettings();
   }
 
-  /**
-   * Send the sheet's machine the whole new list of the people who can
-   * sign in.  The list's controls then wait for the answer: the
-   * tunnelStatus that carries the list as stored, or the error that
-   * says why it was not (relayAllowedUsersError).
-   * @param {string[]} emails The addresses to allow.
-   */
-  function changeAllowedUsers(emails) {
-    allowedUsersWaiting = true;
-    allowedUsersError = '';
-    api.setAllowedUsers(settingsCommand({emails}));
-    renderTunnelSettings();
-  }
-
-  /**
-   * "Add", or Enter in the box: allow the address typed there.  What
-   * is no address, or is on the list already, stays in the box with
-   * the reason under it; nothing happens while the list waits for the
-   * answer to its last change.
-   */
-  function addAllowedUser() {
-    const box = document.getElementById('allowed-users-new');
-    const email = box.value.trim().toLowerCase();
-    if (!email || allowedUsersWaiting) return;
-    const listed = tunnelStatus.allowedUsers;
-    if (!ALLOWED_USER_EMAIL.test(email)) {
-      allowedUsersError = 'That is not an e-mail address.';
-    } else if (listed.includes(email)) {
-      allowedUsersError = 'That address is on the list already.';
-    } else {
-      box.value = '';
-      changeAllowedUsers([...listed, email]);
-      return;
-    }
-    renderTunnelSettings();
-  }
-
-  /**
-   * A key in the box of "People who can sign in": Enter adds the
-   * address, as the button beside it does.
-   * @param {KeyboardEvent} e The keydown.
-   */
-  function onAllowedUserKey(e) {
-    if (e.key !== 'Enter') return;
-    e.preventDefault();
-    addAllowedUser();
-  }
-
-  /**
-   * The confirmed trash button of an address: take it off the list,
-   * which ends that user's sessions.
-   * @param {string} email The address to remove.
-   */
-  function removeAllowedUser(email) {
-    changeAllowedUsers(tunnelStatus.allowedUsers.filter(e => e !== email));
-  }
-
-  /**
-   * An unaddressed error arrived.  While "People who can sign in"
-   * waits for the answer to its last change this is it (the list is
-   * full, the settings could not be written): the reason goes under
-   * the list and its controls work again.
-   * @param {string} text The error's text.
-   */
-  function relayAllowedUsersError(text) {
-    if (!allowedUsersWaiting) return;
-    allowedUsersWaiting = false;
-    allowedUsersError = text;
-    renderTunnelSettings();
-  }
+  // @@singularity:allowed-users-change@@
 
   /**
    * The user typed in the server, name or tunnel-address box: a status
@@ -42905,6 +45424,7 @@
   function startTunnelPoll() {
     stopTunnelPoll();
     if (!settingsPanel.classList.contains('open')) return;
+    tunnelPollFrom = tunnelPollAsked;
     tunnelPoll = setInterval(
       pollTunnelStatus,
       TUNNEL_POLL_MS,
@@ -42914,14 +45434,25 @@
 
   /**
    * One tick of the tunnel poll: it ends past `deadline`, and asks
-   * nothing while the page is hidden or the daemon is away.
+   * nothing while the page is hidden or the daemon is away.  A sign-in
+   * whose code is on show is watched to its own end, which its tunnel
+   * server sets (it keeps none open for more than a quarter of an
+   * hour): the card and the disabled buttons would otherwise outlive
+   * it.  Past tunnelLoginEnd the sign-in is over whatever its machine
+   * says, or no longer says (one that stopped answering hides the
+   * card, which no status then ends): the card goes, and the poll
+   * with it.
    * @param {number} deadline When the poll gives up (epoch ms).
    */
   function pollTunnelStatus(deadline) {
-    if (Date.now() > deadline) stopTunnelPoll();
+    const now = Date.now();
+    if (tunnelLoginCodeShown() && now > tunnelLoginEnd) {
+      tunnelLoginReply = null;
+      renderTunnelSettings();
+    }
+    if (now > deadline && !tunnelLoginCodeShown()) stopTunnelPoll();
     else if (!document.hidden && daemonConnected) {
-      tunnelPollAsked = true;
-      api.getTunnelStatus(settingsCommand({}));
+      api.getTunnelStatus(settingsCommand({generation: ++tunnelPollAsked}));
     }
   }
 
@@ -42929,7 +45460,6 @@
   function stopTunnelPoll() {
     clearInterval(tunnelPoll);
     tunnelPoll = null;
-    tunnelPollAsked = false;
   }
 
   /**
@@ -42945,13 +45475,12 @@
     tunnelLoginReply = null;
     tunnelLoginWaiting = false;
     tunnelTypedBoxes.clear();
-    allowedUsersWaiting = false;
-    allowedUsersError = '';
+    // @@singularity:allowed-users-reset-1@@
     // A token typed for that machine and not applied is no token of the
     // next machine's, nor is an address typed and not added one of its
     // people: no status ever refills these boxes.
     document.getElementById('cfg-tunnel-token').value = '';
-    document.getElementById('allowed-users-new').value = '';
+    // @@singularity:allowed-users-reset-2@@
     renderTunnelSettings();
   }
 
@@ -42967,17 +45496,16 @@
     el('tunnel-login-okta').addEventListener('click', startTunnelLogin);
     el('tunnel-server-apply').addEventListener('click', startTunnelLogin);
     el('tunnel-logout').addEventListener('click', logoutTunnel);
-    el('allowed-users-add').addEventListener('click', addAllowedUser);
-    el('allowed-users-new').addEventListener('keydown', onAllowedUserKey);
+    // @@singularity:allowed-users-wire@@
   }
   // tunnelsettings-coverage:end
 
   /**
-   * Blank the settings form's text boxes (the fields collectConfigForm
-   * reads), so what the sheet shows until its machine answers is
-   * nothing rather than another machine's values.  A close saves only
-   * the boxes the user types into afterwards; the run toggles keep
-   * their state (a checkbox has no blank).
+   * Blank the settings form's text boxes and its fallback model (the
+   * fields collectConfigForm reads), so what the sheet shows until its
+   * machine answers is nothing rather than another machine's values.
+   * A close saves only the fields the user edits afterwards; the run
+   * toggles keep their state (a checkbox has no blank).
    */
   function clearConfigForm() {
     const ids = [
@@ -42991,6 +45519,11 @@
       const node = document.getElementById(id);
       if (node) node.value = '';
     });
+    wirePickField(
+      document.getElementById('cfg-refusal-fallback-model'),
+      'fallback',
+      '',
+    );
     // No authoritative custom-endpoint values are known for this
     // machine yet: a cancelled model edit must not restore the previous
     // machine's endpoint and key.
@@ -42999,20 +45532,9 @@
 
   function closeSettingsPanel() {
     // A custom-model edit the user has typed into is not thrown away
-    // by a stray click on the backdrop or an Escape: ask first.
+    // by a stray click on the X or an Escape: ask first.
     if (customModelEditIsDirty()) {
-      confirmAction({
-        id: 'settings-discard-model-edit',
-        message:
-          'The custom model "' + customModelEditName + '" has unsaved changes.',
-        confirmLabel: 'Discard changes',
-        cancelLabel: 'Keep editing',
-        danger: true,
-        onConfirm: () => {
-          cancelCustomModelEdit();
-          closeSettingsPanel();
-        },
-      });
+      confirmCustomModelDiscard(closeSettingsPanel);
       return;
     }
     // An abandoned in-place edit must not leak the edited model's
@@ -43021,10 +45543,10 @@
     cancelCustomModelEdit();
     saveSettingsIfPopulated();
     settingsEditedFields.clear();
-    setSettingsUpdateStatus('', false);
+    setSettingsUpdateStatus('', false, '');
     stopCodexLoginPoll();
     stopTunnelPoll();
-    setPanelOpen(settingsPanel, settingsOverlay, false);
+    setPanelOpen(settingsPanel, false);
     if (settingsMachine) {
       // The form and the custom-model list showed another machine's
       // values: paint this daemon's back, the run toggles at once and
@@ -43046,20 +45568,40 @@
    * quick reopen does not show them either) and the custom models
    * dropped.  The "Default working directory" and "Default model"
    * buttons show what is known of the new machine's (its last
-   * replies; nothing until one came).  Back on this daemon, its run
-   * toggles return at once: a submit before the reply must carry this
-   * daemon's settings, not the other machine's.
+   * replies; nothing until one came).  What is unfolded in the sheet
+   * folds as when it closes: the folder dialog under the first button
+   * lists the other machine's folders, none of which is a default for
+   * the new one, and the question of "Reset Server", a button only
+   * this daemon's settings have, would restart this daemon from the
+   * other machine's.  Back on this daemon, its run toggles return at once:
+   * a submit before the reply must carry this daemon's settings, not
+   * the other machine's.
    *
    * @param {string} machine The machine the sheet now shows.
    */
   function switchSettingsMachine(machine) {
+    // The edit a move away took out of the boxes still waits for the
+    // list of the machine left now (the sheet came and went before it
+    // arrived; never sent, it has no number): it goes on waiting for
+    // that machine, unless a newer edit of its models was parked since.
+    const unplaced = pendingCustomModelSaves.find(p => !p.generation);
+    if (unplaced && !parkedCustomModelEdits.has(settingsMachine))
+      parkedCustomModelEdits.set(settingsMachine, {...unplaced, typed: false});
     settingsMachine = machine;
-    // The other machine's answer to a save is not for these boxes.
-    pendingCustomModelSaves = [];
+    // The other machine's answer to a save is not for these boxes; the
+    // edit a move away from this one took out of them is, once this
+    // machine's models are listed (placeRefusedCustomModelSaves).
+    const parked = parkedCustomModelEdits.get(machine);
+    parkedCustomModelEdits.delete(machine);
+    pendingCustomModelSaves = parked ? [parked] : [];
+    // Nor is what is unfolded in the sheet: the folder dialog, the
+    // question of "Reset Server", the help of a box.
+    resetInlineConfirms(settingsPanel);
     clearConfigForm();
     renderDefaultWorkDirSetting();
     renderDefaultModelSetting();
     myModels = [];
+    myModelsListed = false;
     renderCustomModels();
     if (machine) return;
     if (webToolsToggleBtn) webToolsToggleBtn.checked = localUseWebBrowser;
@@ -43073,17 +45615,12 @@
     // The sheet's opener is the "..." button: the menu item that was
     // clicked is hidden again with its menu, and a hidden control
     // cannot take the focus back when the sheet closes.
-    setPanelOpen(
-      tricksPanel,
-      tricksOverlay,
-      true,
-      document.getElementById('more-btn'),
-    );
+    setPanelOpen(tricksPanel, true, document.getElementById('more-btn'));
     renderTricks(window.__TRICKS__ || []);
   }
 
   function closeTricksPanel() {
-    setPanelOpen(tricksPanel, tricksOverlay, false);
+    setPanelOpen(tricksPanel, false);
   }
 
   /**
@@ -43103,11 +45640,12 @@
   }
 
   /**
-   * The promptlet text posted as `addTrick` whose `tricksData`
-   * confirmation has not arrived yet ('' when none is pending).  The
-   * Add box keeps the text until then: a rejection must not lose it.
+   * The promptlets posted as `addTrick` that the daemon has not
+   * answered yet, oldest first ({text, generation: the stamp the
+   * daemon echoes in the add's `trickResult`}).  The Add box keeps
+   * the text until the answer: a rejection must not lose it.
    */
-  let pendingTrickAdd = '';
+  let pendingTrickAdds = [];
 
   /** The error line under the promptlet Add box (created on first use). */
   function tricksAddErrorEl() {
@@ -43133,48 +45671,95 @@
 
   /**
    * Post the Add box's promptlet as `addTrick`: the daemon appends it
-   * to <brand home>/MY_INJECTION.md and answers every window with a
-   * `tricksData` list (or the sender alone with an `error`).  The box
-   * is cleared only when that confirmation arrives (`confirmTrickAdd`);
-   * a rejection is shown under the box (`relayTrickAddError`) and the
-   * text stays for the user to fix.
+   * to <brand home>/MY_INJECTION.md and answers the sender with a
+   * `trickResult` (made or refused), then with the `tricksData` list.
+   * The box is cleared only when the add was made; a rejection is
+   * shown under the box and the text stays for the user to fix
+   * (`settleTrickAdd`).
    */
   function submitNewTrick() {
     if (!tricksAddInput) return;
     const text = tricksAddInput.value.trim();
     // The same add already in flight (a double click): a second one
     // would come back as a duplicate error for an add that worked.
-    if (!text || text === pendingTrickAdd) return;
-    pendingTrickAdd = text;
+    if (!text || pendingTrickAdds.some(add => add.text === text)) return;
+    const generation = ++trickEditGeneration;
+    pendingTrickAdds.push({text, generation});
     setTricksAddError('');
-    api.addTrick({text});
+    api.addTrick({text, generation});
     tricksAddInput.focus();
   }
 
   /**
-   * `tricksData` arrived: clear the box once it lists the pending add.
-   * Text the user typed after the Add click (a newer promptlet in the
-   * making) is not the acknowledged submission and stays.
+   * The daemon answered the pending add *add*: made, or refused with
+   * *error*.  The answer is about the text that add sent: a box that
+   * holds another by now (a newer promptlet in the making, or the add
+   * that followed) is neither cleared nor put under the rejection,
+   * which a notification naming the refused promptlet tells instead.
    */
-  function confirmTrickAdd(tricks) {
-    if (!pendingTrickAdd || !tricksAddInput) return;
-    if (tricks.indexOf(pendingTrickAdd) < 0) return;
-    const acknowledged = tricksAddInput.value.trim() === pendingTrickAdd;
-    pendingTrickAdd = '';
-    if (!acknowledged) return;
-    tricksAddInput.value = '';
-    syncTricksAddBtn();
+  function settleTrickAdd(add, error) {
+    pendingTrickAdds.splice(pendingTrickAdds.indexOf(add), 1);
+    const held = !!tricksAddInput && tricksAddInput.value.trim() === add.text;
+    if (error && held) {
+      setTricksAddError(error);
+    } else if (error) {
+      const name =
+        add.text.length > 60 ? add.text.slice(0, 60) + '\u2026' : add.text;
+      showNotification({
+        message: 'The promptlet "' + name + '" was not added: ' + error,
+        severity: 'error',
+      });
+    } else if (held) {
+      tricksAddInput.value = '';
+      syncTricksAddBtn();
+    }
   }
 
   /**
-   * An unaddressed `error` arrived while a promptlet add was pending:
-   * it is the daemon's rejection, shown inside the sheet (which covers
-   * the transcript's error banner).
+   * Whether this daemon answers an add or an edit with a `trickResult`
+   * (`noteTrickResult`), as each of its lists says (`trickResults`):
+   * its lists and its errors that name no command then answer none.
+   * A list that holds a pending add's text may be the one an earlier
+   * add left (the pending one is a duplicate, about to be refused),
+   * or another window's, and such an error may be about anything.
+   * Until its first list the daemon is taken for one that does:
+   * nothing is settled on a guess.
+   */
+  let trickResultsSent = true;
+
+  /**
+   * `tricksData` arrived: the pending adds it lists are made, for a
+   * daemon that sends no result (`trickResultsSent`).
+   */
+  function confirmTrickAdd(tricks) {
+    if (trickResultsSent) return;
+    pendingTrickAdds
+      .filter(add => tricks.indexOf(add.text) >= 0)
+      .forEach(add => settleTrickAdd(add, ''));
+  }
+
+  /**
+   * Whether an unaddressed `error` naming *command* ('' for none)
+   * answers a pending promptlet *operation* (`addTrick`, `editTrick`):
+   * one that names it, or one that names nothing from a daemon that
+   * sends no result (`trickResultsSent`).
+   */
+  function answersTrickOperation(command, operation) {
+    return command === operation || (!command && !trickResultsSent);
+  }
+
+  /**
+   * An `error` that answers a promptlet add arrived
+   * (`answersTrickOperation`): it is the rejection of the oldest one
+   * pending, shown inside the sheet (which covers the transcript's
+   * error banner).
    */
   function relayTrickAddError(text) {
-    if (!pendingTrickAdd) return;
-    pendingTrickAdd = '';
-    setTricksAddError(text || 'The promptlet could not be added.');
+    if (!pendingTrickAdds.length) return;
+    settleTrickAdd(
+      pendingTrickAdds[0],
+      text || 'The promptlet could not be added.',
+    );
   }
 
   /**
@@ -43199,7 +45784,10 @@
    */
   let pendingTrickEdits = [];
 
-  /** The stamp of the last `editTrick` posted (`postTrickEdit`). */
+  /**
+   * The stamp of the last `editTrick` or `addTrick` posted
+   * (`postTrickEdit`, `submitNewTrick`).
+   */
   let trickEditGeneration = 0;
 
   /** Post `editTrick` for the row at *index*, stored as *text*. */
@@ -43219,13 +45807,19 @@
   }
 
   /**
-   * `trickResult` arrived: the daemon's answer to the edit it stamps,
-   * made or refused (`error`), ahead of the list on disk that settles
-   * the edit (`settleTrickEdit`).  A list tells what the rows read,
-   * not which window made them so: this alone tells that the edit's
-   * row reads the new text.
+   * `trickResult` arrived: the daemon's answer to the add or the edit
+   * it stamps, made or refused (`error`): an add is settled by it
+   * (`settleTrickAdd`), an edit by the list on disk that follows
+   * (`settleTrickEdit`).  A list tells what the rows read, not which
+   * window made them so: this alone tells that the edit's row reads
+   * the new text.
    */
   function noteTrickResult(ev) {
+    const add = pendingTrickAdds.find(a => a.generation === ev.generation);
+    if (add) {
+      settleTrickAdd(add, ev.error || '');
+      return;
+    }
     const edit = pendingTrickEdits.find(e => e.generation === ev.generation);
     if (!edit) return;
     edit.error = ev.error || '';
@@ -43234,10 +45828,10 @@
   }
 
   /**
-   * An unaddressed `error` arrived while a promptlet edit was pending:
-   * it is the rejection of the oldest edit not yet answered, from a
-   * daemon that sends no result (`noteTrickResult`), kept for the
-   * list on disk that follows it (`settleTrickEdit`).
+   * An `error` that answers a promptlet edit arrived
+   * (`answersTrickOperation`): it is the rejection of the oldest edit
+   * not yet answered, kept for the list on disk that follows it
+   * (`settleTrickEdit`).
    */
   function relayTrickEditError(text) {
     const edit = pendingTrickEdits.find(e => !e.error && !e.made);
@@ -43688,13 +46282,7 @@
         div.appendChild(del.confirmWrap);
       }
       div.addEventListener('click', () => {
-        // sharing-coverage:start
-        // The picker types for its button.  A chat shared read-only
-        // disables the button and closes the picker (syncTabAccess):
-        // a click that lands on a promptlet while the sheet slides
-        // away inserts nothing.
-        if (tricksBtn.disabled) return;
-        // sharing-coverage:end
+        // @@singularity:tricks-read-only@@
         const current = inp.value;
         const start =
           typeof inp.selectionStart === 'number'
@@ -43791,15 +46379,9 @@
     if (PLAIN_TEXT_KEY_IDS.some(k => inputId === 'cfg-key-' + k)) return;
     const inp = document.getElementById(inputId);
     if (!inp) return;
-    // The workspace id is an identifier, not a key, and the remote
-    // password is a password; the toggle's accessible name must say
-    // what it actually reveals.
-    const noun =
-      inputId === 'cfg-key-ANTHROPIC_WORKSPACE_ID'
-        ? 'workspace ID'
-        : inputId === 'cfg-remote-password'
-          ? 'password'
-          : 'API key';
+    // The remote password is a password, not a key; the toggle's
+    // accessible name must say what it actually reveals.
+    const noun = inputId === 'cfg-remote-password' ? 'password' : 'API key';
     const btn = dressSecretInput(inp, noun);
     if (btn) btn.id = inputId + '-toggle';
   }
@@ -43888,6 +46470,8 @@
   const CONFIG_SUBPANELS = [
     ['internet-access-toggle', 'internet-access-body'],
     ['voice-speech-toggle', 'voice-speech-body'],
+    ['sounds-toggle', 'sounds-body'],
+    // @@singularity:notifications-subpanel@@
     ['api-keys-toggle', 'api-keys-body'],
     ['custom-models-toggle', 'custom-models-body'],
     ['bedrock-toggle', 'bedrock-body'],
@@ -43922,6 +46506,9 @@
 
   // The daemon's last myModelsData list: one row per custom model.
   let myModels = [];
+  // Whether the machine the sheet turned to has listed its custom
+  // models: until then an empty `myModels` means "not known yet".
+  let myModelsListed = false;
   // Name of the MY_MODELS.json entry being edited in the boxes, or
   // null while the boxes feed the Add button.
   let customModelEditName = null;
@@ -43961,15 +46548,22 @@
   // and another surface may have taken the name since, or the file
   // could not be written.  The refusal -- an unaddressed `error` from
   // this daemon, a forwarded myModelsData carrying `error` from a
-  // remote machine -- answers the oldest save still awaiting one (the
-  // daemon answers in order) and brings its draft back
-  // (restoreRefusedCustomModelSave) instead of losing it; a refused
-  // save (`refused`) stays here until its draft can be placed: while
-  // an edit is open, or the user typed into the boxes since (`typed`,
-  // set by the settings sheet's input listener, cleared by the next
-  // save), that newer draft stands and the refused one waits; so
-  // does an Add's while the name box holds another draft.
+  // remote machine -- echoes the number the save was sent with
+  // (`generation`, counted by customModelSaveGeneration) and brings
+  // that save's draft back (restoreRefusedCustomModelSave) instead of
+  // losing it; a refused save (`refused`) stays here until its draft
+  // can be placed: while an edit is open, or the user typed into the
+  // boxes since (`typed`, set by the settings sheet's input listener,
+  // cleared by the next save), that newer draft stands and the refused
+  // one waits; so does an Add's while the name box holds another draft.
   let pendingCustomModelSaves = [];
+  let customModelSaveGeneration = 0;
+  // The custom-model edits a move of the sheet to another machine took
+  // out of the boxes with changes typed into them (parkCustomModelEdit),
+  // by the machine they are for, each as a refused save: its draft
+  // comes back when the sheet lists that machine's models again.  In
+  // memory only (a draft may hold an API key).
+  const parkedCustomModelEdits = new Map();
   // The Custom Models boxes: the name, and the three shared with the
   // config form's custom-endpoint fields.
   const CUSTOM_MODEL_BOX_IDS = [
@@ -44021,25 +46615,24 @@
   }
 
   /**
-   * Load *model* into the boxes and switch Add to Save / Cancel.
+   * Load *model* into the boxes and switch Add to Save / Cancel.  No
+   * edit is open: the boxes hold what `cancelCustomModelEdit` restores.
    *
    * @param {object} model A myModelsData row (name / endpoint /
    *   api_key / headers).
    */
   function startCustomModelEdit(model) {
-    if (customModelEditName === null) {
-      customModelBoxSnapshot = readCustomModelBoxes();
-      customModelPreEditDirty = new Set(
-        [
-          'cfg-custom-endpoint',
-          'cfg-custom-api-key',
-          'cfg-custom-headers',
-        ].filter(id => settingsEditedFields.has(id)),
-      );
-      customModelPreEditTyped = new Set(
-        pendingCustomModelSaves.filter(p => p.typed),
-      );
-    }
+    customModelBoxSnapshot = readCustomModelBoxes();
+    customModelPreEditDirty = new Set(
+      [
+        'cfg-custom-endpoint',
+        'cfg-custom-api-key',
+        'cfg-custom-headers',
+      ].filter(id => settingsEditedFields.has(id)),
+    );
+    customModelPreEditTyped = new Set(
+      pendingCustomModelSaves.filter(p => p.typed),
+    );
     customModelEditName = model.name;
     writeCustomModelBoxes({
       name: model.name,
@@ -44060,6 +46653,69 @@
   }
 
   /**
+   * Ask before the changes typed into the open custom-model edit are
+   * thrown away; *then* runs once the user discarded them.  The
+   * question is that edit's own and leaves with it
+   * (`cancelCustomModelEdit`): answered late, it would discard
+   * whichever edit is open by then.
+   *
+   * @param {function(): void} then What the edit was in the way of.
+   */
+  function confirmCustomModelDiscard(then) {
+    confirmAction({
+      id: 'settings-discard-model-edit',
+      message:
+        'The custom model "' + customModelEditName + '" has unsaved changes.',
+      confirmLabel: 'Discard changes',
+      cancelLabel: 'Keep editing',
+      danger: true,
+      onConfirm: () => {
+        cancelCustomModelEdit();
+        then();
+      },
+    });
+  }
+
+  /**
+   * The pencil of the row of the model *name*: edit it as the list
+   * holds it now.  The model already in the editor keeps its draft, and
+   * a draft the user typed is not replaced by another model unasked.
+   *
+   * @param {string} name The row's model.
+   */
+  function editCustomModel(name) {
+    if (name === customModelEditName) {
+      document.getElementById('cfg-custom-model-name').focus();
+      return;
+    }
+    if (customModelEditIsDirty()) {
+      confirmCustomModelDiscard(() => editCustomModel(name));
+      return;
+    }
+    cancelCustomModelEdit();
+    const model = myModels.find(m => m && m.name === name);
+    if (model) startCustomModelEdit(model);
+  }
+
+  /**
+   * The sheet moves to another machine, unasked (the chat header's
+   * machine changed): the open custom-model edit leaves the boxes, and
+   * the changes typed into it wait for the sheet to show its machine
+   * again (`switchSettingsMachine`) instead of being thrown away.
+   */
+  function parkCustomModelEdit() {
+    if (customModelEditIsDirty()) {
+      parkedCustomModelEdits.set(settingsMachine, {
+        originalName: customModelEditName,
+        values: readCustomModelBoxes(),
+        typed: false,
+        refused: true,
+      });
+    }
+    cancelCustomModelEdit();
+  }
+
+  /**
    * Abandon the in-place edit and restore the pre-edit box values.
    *
    * A box the user had typed into before the edit gets that typed
@@ -44074,6 +46730,7 @@
     if (customModelEditName === null) return;
     customModelEditName = null;
     customModelEditLoaded = null;
+    removeNotification('settings-discard-model-edit');
     if (customModelBoxSnapshot) {
       const snap = customModelBoxSnapshot;
       const dirty = customModelPreEditDirty || new Set();
@@ -44162,6 +46819,7 @@
       endpoint: values.endpoint,
       apiKey: values.apiKey,
       headers: values.headers,
+      generation: ++customModelSaveGeneration,
     };
     // The typing since the earlier saves is sent now: no newer draft
     // stands in the boxes any more.
@@ -44171,6 +46829,7 @@
     pendingCustomModelSaves.push({
       originalName: customModelEditName,
       values: values,
+      generation: msg.generation,
       typed: false,
       refused: false,
     });
@@ -44222,15 +46881,21 @@
 
   /**
    * The daemon of *machine* ('' for this one) refused a save it was
-   * sent: the oldest not yet refused (it answers in order).  Its draft
-   * comes back for a fix (`placeRefusedCustomModelSaves`) -- while the
-   * sheet still shows that machine.
+   * sent: the one sent as *generation*, which is no longer awaited
+   * when a list held the model as sent (another surface's save of the
+   * same: nothing to bring back).  A daemon that echoes no number
+   * means the oldest not yet refused (it answers in order).  The
+   * draft comes back for a fix (`placeRefusedCustomModelSaves`) --
+   * while the sheet still shows that machine.
    *
    * @param {string} machine The machine whose refusal arrived.
+   * @param {number} [generation] The refused save's number.
    */
-  function restoreRefusedCustomModelSave(machine) {
+  function restoreRefusedCustomModelSave(machine, generation) {
     if (machine !== settingsMachine) return;
-    const pending = pendingCustomModelSaves.find(p => !p.refused);
+    const pending = pendingCustomModelSaves.find(p =>
+      generation ? p.generation === generation : !p.refused,
+    );
     if (!pending) return;
     pending.refused = true;
     placeRefusedCustomModelSaves();
@@ -44244,7 +46909,10 @@
    * an edit is open (a draft of its own, never overwritten), the user
    * typed into the boxes since (a newer Add draft, say), or the name
    * box an Add emptied holds a draft again (an earlier refused Add's)
-   * -- the editor's Save or Cancel, or the next Add, places it.
+   * -- the editor's Save or Cancel, or the next Add, places it.  An
+   * edit's draft also waits for the list of the machine the sheet
+   * turned to (`myModelsListed`): only that list tells whether its
+   * model is gone.
    */
   function placeRefusedCustomModelSaves() {
     for (const pending of pendingCustomModelSaves.filter(p => p.refused)) {
@@ -44252,7 +46920,7 @@
       if (
         customModelEditName !== null ||
         pending.typed ||
-        (isAdd && readCustomModelBoxes().name)
+        (isAdd ? readCustomModelBoxes().name : !myModelsListed)
       )
         return;
       pendingCustomModelSaves.splice(
@@ -44322,7 +46990,7 @@
       'stroke-linejoin="round" aria-hidden="true">' +
       '<path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/>' +
       '</svg>';
-    editBtn.addEventListener('click', () => startCustomModelEdit(model));
+    editBtn.addEventListener('click', () => editCustomModel(model.name));
     row.appendChild(editBtn);
 
     // Two-step inline confirm (as for promptlets): the trash icon
@@ -44357,7 +47025,6 @@
     'GEMINI_API_KEY',
     'OPENAI_API_KEY',
     'ANTHROPIC_API_KEY',
-    'ANTHROPIC_WORKSPACE_ID',
     'OPENROUTER_API_KEY',
     // Amazon Bedrock (bedrock/ Claude and GPT models): bearer token OR
     // access key pair, plus the region.  The daemon stores all five in the
@@ -44458,6 +47125,16 @@
     // A copy of the number here could only ever drift away from it, so
     // the box shows what the daemon sent and nothing when it sent none.
     if (cfg.max_budget != null) setValue('cfg-max-budget', cfg.max_budget);
+    // The model a task continues on when its own refuses a request on
+    // content policy (user_config.DEFAULTS.refusal_fallback_model);
+    // a daemon older than the setting names none.
+    if (!settingsEditedFields.has('cfg-refusal-fallback-model')) {
+      wirePickField(
+        el('cfg-refusal-fallback-model'),
+        'fallback',
+        cfg.refusal_fallback_model || '',
+      );
+    }
     // Initialize the run toggles from the persisted config instead of
     // leaving whatever hardcoded `checked` state chat.html shipped with,
     // so a fresh session reflects the user's saved preference.  Missing keys default to true, the
@@ -44569,6 +47246,11 @@
     }
     if (want('cfg-default-model')) {
       cfg.default_model = el('cfg-default-model').dataset.value;
+    }
+    if (want('cfg-refusal-fallback-model')) {
+      cfg.refusal_fallback_model = el(
+        'cfg-refusal-fallback-model',
+      ).dataset.value;
     }
     if (want('cfg-max-budget')) {
       // An unparseable box -- cleared by the user, or never filled
@@ -44727,6 +47409,11 @@
     }
     const atCtx = getAtCtx();
     if (atCtx) {
+      // A popup still on screen for something else (the suggestions
+      // of the draft the mention was typed or pasted after) is not the
+      // mention's: Enter or Tab would accept its item into the mention
+      // before the files arrive.
+      if (acCtx !== getAtCtx) hideAC();
       // The mention is for the machine the tab's next task runs on: a
       // tab picked onto a registered machine lists that machine's files
       // (the daemon forwards the request there), any other this
@@ -44767,6 +47454,7 @@
     if (type === 'trick') return _acSvg.spark;
     if (type === 'identifier') return _acSvg.code;
     if (type === 'word') return _acSvg.word;
+    if (type === 'person') return window.TextAutocomplete.personIcon;
     return _acSvg.file;
   }
   function hlMatch(text, query) {
@@ -44819,9 +47507,12 @@
    * such span or for another one (the next mention, say).  The caret
    * moves without an `input` event (an arrow key, Home, a click in the
    * draft), and an accepted item would then change text the popup was
-   * not painted for.
+   * not painted for.  The suggestion after the draft goes likewise,
+   * with the request for one not sent yet, once the caret no longer
+   * ends the draft: Tab would append it there all the same.
    */
   function closeStaleAC() {
+    if (!getDraftCtx()) clearGhost();
     if (autocomplete.style.display !== 'block') return;
     const ctx = acCtx();
     if (!ctx || ctx.start !== acStart) hideAC();
@@ -44861,7 +47552,7 @@
           isFirst = false;
         }
         d.addEventListener('click', () => {
-          onAccept(item.text);
+          onAccept(item.text, item);
         });
         autocomplete.appendChild(d);
       });
@@ -44898,25 +47589,63 @@
     ]);
   }
 
-  function renderAutocomplete(data) {
-    if (!data || !data.length) {
+  // textAutocomplete-coverage:start
+  // The users' addresses the list of files on screen ends with, and
+  // the word one of them takes the place of (TextAutocomplete.mention);
+  // null while it offers no address.
+  let acPeople = null;
+
+  /**
+   * The users' addresses the word at the composer's caret can become
+   * (media/textAutocomplete.js) once something of an address is typed
+   * ("@jo", "jo@ex"): what looks like a name or an address is offered
+   * them after the files.
+   *
+   * @returns {?{start: number, end: number, query: string,
+   *     people: Array<string>}} The word and the addresses; null for
+   *     none, and on a page without that script.
+   */
+  function mentionedPeople() {
+    const found =
+      window.TextAutocomplete &&
+      window.TextAutocomplete.mention(inp.value, inp.selectionStart);
+    return found && found.query ? found : null;
+  }
+
+  /**
+   * Paint the list a mention opens: the files the daemon found for it
+   * (*files*, none for a word no file is called) and, after them, the
+   * users whose address the word can become; no list for neither.
+   */
+  function renderAutocomplete(files) {
+    acPeople = mentionedPeople();
+    if (!files.length && !acPeople) {
       hideAC();
       return;
     }
+    // textAutocomplete-coverage:end
     acMentionAsk = mentionAsk();
     const atMatch = getAtCtx();
     // Item texts are complete mentions ("./src/a.py" inside the work
     // dir, "~/Documents/x.md" elsewhere under home); a leading "./" or
     // "~/" in the query only scopes the search, so highlight without it.
     const searchQ = atMatch ? atMatch.query.replace(/^(\.\/|~\/?)/, '') : '';
+    // textAutocomplete-coverage:start
+    const people = acPeople ? acPeople.people : [];
     renderAcDropdown(
-      data,
-      ['frequent', 'file', 'home'],
-      {frequent: 'Frequent', file: 'Files', home: 'Home'},
-      item => (searchQ ? hlMatch(item.text, searchQ) : _acPathHtml(item.text)),
+      files.concat(people.map(text => ({type: 'person', text: text}))),
+      ['frequent', 'file', 'home', 'person'],
+      {frequent: 'Frequent', file: 'Files', home: 'Home', person: 'People'},
+      item =>
+        item.type === 'person'
+          ? hlMatch(item.text, acPeople.query)
+          : searchQ
+            ? hlMatch(item.text, searchQ)
+            : _acPathHtml(item.text),
       insertAtMention,
       getAtCtx,
     );
+    // textAutocomplete-coverage:end
   }
 
   /**
@@ -44936,7 +47665,7 @@
     histIdx = -1;
   }
 
-  function insertAtMention(file) {
+  function insertAtMention(file, item) {
     const atCtx = getAtCtx();
     // A list painted for another draft, machine or folder (the answer
     // to this one is on its way: checkAutocomplete) is still on screen
@@ -44948,6 +47677,15 @@
       inp.focus();
       return;
     }
+    // textAutocomplete-coverage:start
+    if (item.type === 'person') {
+      // An address takes the place of the whole word, which starts
+      // before its "@" when the address was typed from its start.
+      const gap = /^\s/.test(inp.value.substring(acPeople.end)) ? '' : ' ';
+      replaceComposerSpan(acPeople.start, acPeople.end, file + gap);
+      return;
+    }
+    // textAutocomplete-coverage:end
     const sep = /^\s/.test(inp.value.substring(atCtx.end)) ? '' : ' ';
     // The daemon already prefixed the mention ("./" or "~/").
     replaceComposerSpan(atCtx.start, atCtx.end, file + sep);

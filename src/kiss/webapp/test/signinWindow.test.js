@@ -3,10 +3,12 @@
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
 
-// The sign-in window (chat.html#signin-modal, main.js "Sign-in window").
+// The sign-in panel (chat.html#signin-modal, main.js "Sign-in panel";
+// "the window" in the comments below).
 //
 // The daemon sends `signin` while the brand's sign-in hook says the user
-// is not logged in; the page shows a modal with one button per provider.
+// is not logged in; the page shows a panel under the chat header, in
+// the flow of the page, with one button per provider.
 // A click opens a tab at once (so a popup blocker lets it through) and
 // sends `signinLogin`; `signinUrl` loads the sign-in page in that tab and
 // shows the paste row; `signinDone` closes the window; `signinError`
@@ -154,8 +156,8 @@ function runTests() {
       );
       assert.strictEqual(buttons(win).length, 2);
       // The daemon's focusInput (sent with the ready sequence, so right
-      // around the signin) must not pull the keyboard from the window
-      // to the composer behind it, now or through its 100 / 300 ms
+      // around the signin) must not pull the keyboard from the window's
+      // buttons to the composer, now or through its 100 / 300 ms
       // retries (focusInputWithRetry in main.js), which it must not arm.
       buttons(win)[0].focus();
       const timers = captureTimers(win);
@@ -169,6 +171,15 @@ function runTests() {
         timers.filter(t => t.ms === 100 || t.ms === 300),
         [],
         'focusInput arms no focus retry while the window is up',
+      );
+      // The panel covers nothing: once the user has taken the keyboard
+      // out of it, the same request is honoured.
+      win.document.getElementById('settings-btn').focus();
+      send(win, {type: 'focusInput'});
+      assert.strictEqual(
+        win.document.activeElement,
+        win.document.getElementById('task-input'),
+        'focusInput moves a keyboard that is outside the panel to the composer',
       );
       // Once dismissed, a missing title falls back to "Sign in".
       win.document.getElementById('signin-modal-later').click();
@@ -542,6 +553,94 @@ function runTests() {
       send(win, {type: 'signinError', provider: 'google', error: 'mine'});
       assert.strictEqual(note(win).textContent, 'Sign-in failed: mine');
       assert.ok(tabs[2].closed, 'the blank tab of the failed click is closed');
+    } finally {
+      win.close();
+    }
+  }
+
+  // The panel is no window over the page: a region named by its title,
+  // in the row under the chat header (chat.html#chat-panels), with
+  // nothing modal about it.  It takes the keyboard when it shows.
+  // Escape with the keyboard inside it is "Not now"; elsewhere Escape
+  // is not the panel's.  A close that would strand the keyboard hands
+  // it to the composer.
+  {
+    const {win, posted} = signinPage();
+    try {
+      const doc = win.document;
+      const composer = doc.getElementById('task-input');
+      const escape = el =>
+        el.dispatchEvent(
+          new win.KeyboardEvent('keydown', {
+            key: 'Escape',
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      send(win, SIGNIN);
+      const panel = modal(win);
+      assert.strictEqual(panel.parentElement.id, 'chat-panels');
+      assert.strictEqual(panel.getAttribute('role'), 'region');
+      assert.strictEqual(
+        doc.getElementById(panel.getAttribute('aria-labelledby')).textContent,
+        'Sign in to the s10s hub',
+        'the region is named by its title',
+      );
+      assert.strictEqual(
+        doc.querySelector('[aria-modal], dialog[open]'),
+        null,
+        'nothing in the page is modal',
+      );
+      assert.strictEqual(
+        doc.activeElement,
+        buttons(win)[0],
+        'the first provider button has the keyboard',
+      );
+
+      composer.focus();
+      escape(composer);
+      assert.strictEqual(
+        panel.style.display,
+        'flex',
+        'Escape outside the panel leaves it open',
+      );
+      assert.deepStrictEqual(sent(posted, 'signinCancel'), []);
+
+      // The Escape that ends an IME composition is not the panel's.
+      buttons(win)[1].focus();
+      buttons(win)[1].dispatchEvent(
+        new win.KeyboardEvent('keydown', {
+          key: 'Escape',
+          bubbles: true,
+          cancelable: true,
+          isComposing: true,
+        }),
+      );
+      assert.strictEqual(panel.style.display, 'flex');
+      buttons(win)[1].dispatchEvent(
+        new win.KeyboardEvent('keydown', {key: 'a', bubbles: true}),
+      );
+      assert.strictEqual(panel.style.display, 'flex', 'only Escape closes');
+
+      escape(buttons(win)[1]);
+      assert.strictEqual(panel.style.display, 'none', 'Escape inside is "Not now"');
+      assert.deepStrictEqual(sent(posted, 'signinCancel'), [
+        {type: 'signinCancel'},
+      ]);
+      assert.strictEqual(
+        doc.activeElement,
+        composer,
+        'the keyboard the closed panel held goes to the composer',
+      );
+
+      // A close that strands nothing moves nothing: the sign-in ends
+      // (another window finished it) while the user types elsewhere.
+      send(win, SIGNIN);
+      const search = doc.getElementById('history-search');
+      search.focus();
+      send(win, {type: 'signinDone'});
+      assert.strictEqual(panel.style.display, 'none');
+      assert.strictEqual(doc.activeElement, search, 'the keyboard stays put');
     } finally {
       win.close();
     }

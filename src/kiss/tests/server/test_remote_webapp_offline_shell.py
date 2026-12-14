@@ -38,6 +38,7 @@ import http.client
 import json
 import os
 import re
+import socket
 import ssl
 import threading
 import time
@@ -46,6 +47,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import Page, sync_playwright
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
@@ -195,6 +197,92 @@ def live_server(tmp_path: Path) -> Iterator[_LiveServer]:
     yield server
     if server._thread is not None:
         server.stop()
+
+
+class _SlowLink:
+    """A TCP relay in front of the server: a link that dies in the middle of a response.
+
+    Once ``stall`` is set, the first stream from the server (on a
+    connection accepted since) that grows past ``HELD_AFTER`` is held
+    there until ``resume`` is set, or closed there when ``cut`` is set;
+    ``stall`` is cleared and ``holding`` set at that point.
+    ``HELD_AFTER`` lies past the TLS handshake and the first 16 KiB
+    record of the page's response (some 40 KiB gzipped) and before its
+    end: the browser has the status line, the headers and the start of
+    the body, and no more.
+    """
+
+    HELD_AFTER = 24 * 1024
+
+    def __init__(self, target_port: int) -> None:
+        self.target_port = target_port
+        self.stall = threading.Event()
+        self.cut = False
+        self.holding = threading.Event()
+        self.resume = threading.Event()
+        self._closed = threading.Event()
+        self._listener = socket.create_server(("127.0.0.1", 0))
+        # Polled: on Linux, closing the listener does not wake an accept() blocked on it.
+        self._listener.settimeout(0.1)
+        self.port: int = self._listener.getsockname()[1]
+        self._thread = threading.Thread(target=self._accept, daemon=True)
+        self._thread.start()
+
+    def _accept(self) -> None:
+        while not self._closed.is_set():
+            try:
+                browser, _ = self._listener.accept()
+            except TimeoutError:
+                continue
+            try:
+                server = socket.create_connection(("127.0.0.1", self.target_port), timeout=10)
+            except OSError:  # the server is down
+                browser.close()
+                continue
+            server.settimeout(None)
+            armed = self.stall.is_set()
+            for source, sink, hold in ((browser, server, False), (server, browser, armed)):
+                threading.Thread(target=self._relay, args=(source, sink, hold), daemon=True).start()
+
+    def _relay(self, source: socket.socket, sink: socket.socket, hold: bool) -> None:
+        room = self.HELD_AFTER
+        try:
+            while data := source.recv(65536):
+                if hold and len(data) > room and self.stall.is_set():
+                    self.stall.clear()
+                    sink.sendall(data[:room])
+                    data = data[room:]
+                    self.holding.set()
+                    if self.cut:
+                        break
+                    self.resume.wait()
+                room -= len(data)
+                sink.sendall(data)
+        except OSError:  # the other direction closed the pair
+            pass
+        finally:
+            for sock in (source, sink):
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)  # wakes the other direction's recv
+                except OSError:
+                    pass
+                sock.close()
+
+    def close(self) -> None:
+        """Stop accepting connections, free the port and let a held stream go."""
+        self._closed.set()
+        self.resume.set()
+        self._thread.join(timeout=10)
+        assert not self._thread.is_alive(), "the relay still accepts connections"
+        self._listener.close()
+
+
+@pytest.fixture
+def link(live_server: _LiveServer) -> Iterator[_SlowLink]:
+    """A ``_SlowLink`` in front of the server; closed at teardown, whatever the browser did."""
+    relay = _SlowLink(live_server.port)
+    yield relay
+    relay.close()
 
 
 @pytest.mark.timeout(120)
@@ -359,6 +447,32 @@ def _wait_for(page: Page, predicate: str, timeout_ms: int = 30_000) -> None:
     page.wait_for_function(predicate, timeout=timeout_ms)
 
 
+def _load_controlled_page(page: Page, url: str) -> None:
+    """Load *url*: the app is on screen and the worker controls the page."""
+    app_shown = "document.getElementById('app').style.display === ''"
+    controlled = "navigator.serviceWorker && !!navigator.serviceWorker.controller"
+    goto_retrying_network_change(page, url, wait_until="domcontentloaded")
+    _wait_for(page, app_shown)
+    try:
+        _wait_for(page, controlled)
+    except PlaywrightTimeoutError:
+        # Registration is best effort in the page (the shim swallows
+        # failures).  An install aborted by a host network change
+        # (Docker veth churn -> ERR_NETWORK_CHANGED, which makes
+        # Chromium drop every in-flight shell fetch) discards the
+        # registration; the next page load registers again through the
+        # page's own shim, so one more visit is the user's recovery too
+        # (a navigation, not a reload: the callers assert on reloads
+        # later).  A second miss names the worker's state and fails.
+        goto_retrying_network_change(page, url, wait_until="domcontentloaded")
+        _wait_for(page, app_shown)
+        try:
+            _wait_for(page, controlled)
+        except PlaywrightTimeoutError as exc:
+            state = page.evaluate(_SW_REGISTRATION_STATE_JS)
+            raise AssertionError(f"worker never took control of the page: {state!r}") from exc
+
+
 @pytest.mark.timeout(300)
 def test_live_app_survives_outage_and_resyncs_on_reconnect(
     live_server: _LiveServer,
@@ -389,34 +503,9 @@ def test_live_app_survives_outage_and_resyncs_on_reconnect(
                 viewport={"width": 1200, "height": 800},
             )
             page = context.new_page()
-            goto_retrying_network_change(page, url, wait_until="domcontentloaded")
             # 1. Connected: the app is on screen and the worker has
             #    precached the shell and taken control of this page.
-            app_shown = "document.getElementById('app').style.display === ''"
-            controlled = "navigator.serviceWorker && !!navigator.serviceWorker.controller"
-            _wait_for(page, app_shown)
-            try:
-                _wait_for(page, controlled)
-            except PlaywrightTimeoutError:
-                # Registration is best effort in the page (the shim
-                # swallows failures).  An install aborted by a host
-                # network change (Docker veth churn ->
-                # ERR_NETWORK_CHANGED, which makes Chromium drop every
-                # in-flight shell fetch) discards the registration; the
-                # next page load registers again through the page's own
-                # shim, so one more visit is the user's recovery too (a
-                # navigation, not a reload: step 3 below asserts that
-                # the outage did not reload the page).  A second miss
-                # names the worker's state and fails.
-                goto_retrying_network_change(page, url, wait_until="domcontentloaded")
-                _wait_for(page, app_shown)
-                try:
-                    _wait_for(page, controlled)
-                except PlaywrightTimeoutError as exc:
-                    state = page.evaluate(_SW_REGISTRATION_STATE_JS)
-                    raise AssertionError(
-                        f"worker never took control of the page: {state!r}"
-                    ) from exc
+            _load_controlled_page(page, url)
             _, _, sw_body = live_server.get("/sw.js")
             manifest = re.search(r"const SHELL = (\{.*?\});", sw_body.decode())
             assert manifest, sw_body[:400]
@@ -615,5 +704,68 @@ def test_live_app_survives_outage_and_resyncs_on_reconnect(
             final = page.evaluate(_UI_STATE_JS)
             assert final["appShown"] and not final["overlayShown"], final
             assert final["offlineReloaded"] is None, final
+        finally:
+            browser.close()
+
+
+_FORGET_CACHED_PAGE_JS = (
+    "caches.keys().then(names => Promise.all("
+    "names.map(name => caches.open(name).then(cache => cache.delete('/')))))"
+)
+
+
+def _page_is_cached(page: Page) -> bool:
+    """Whether the worker's cache holds the app page."""
+    cached: bool = page.evaluate("caches.match('/').then(r => !!r)")
+    return cached
+
+
+@pytest.mark.timeout(240)
+def test_page_whose_body_stalls_or_breaks_is_served_from_the_cache(
+    link: _SlowLink,
+) -> None:
+    """The link dies after the page's headers and the start of its body.
+
+    The worker's deadline is for the whole page, not for its headers: a
+    body that breaks, or stalls past the deadline, is answered with the
+    cached page, which connects and reloads itself into the server's
+    copy (the truncated page the worker used to hand over never loaded
+    the scripts that reconnect).  The stalled answer, complete at last,
+    refreshes the cache.  One that never completes is given up: with no
+    cached page to serve, the navigation fails instead of waiting for as
+    long as the link stalls.
+    """
+    url = f"https://127.0.0.1:{link.port}/"
+    with sync_playwright() as p:
+        browser = p.chromium.launch(args=["--ignore-certificate-errors"])
+        try:
+            page = browser.new_context(ignore_https_errors=True).new_page()
+            _load_controlled_page(page, url)
+            for cut in (True, False):
+                link.cut = cut
+                link.holding.clear()
+                link.stall.set()
+                page.goto(url, wait_until="commit")
+                _wait_for(page, _RELOADED_FROM_SERVER_JS)
+                assert link.holding.is_set(), "the page's answer was not cut short"
+            # Still held: only that answer can put the page back in the cache.
+            page.evaluate(_FORGET_CACHED_PAGE_JS)
+            assert not _page_is_cached(page)
+            link.resume.set()
+            # Polled here: ``wait_for_function`` returns once a promise
+            # settles, whatever its value.
+            deadline = time.monotonic() + 30
+            while not _page_is_cached(page):
+                assert time.monotonic() < deadline, "the late answer did not refresh the cache"
+                time.sleep(0.05)
+
+            page.evaluate(_FORGET_CACHED_PAGE_JS)
+            link.resume.clear()
+            link.holding.clear()
+            link.stall.set()
+            # Twice the worker's NAV_ABORT_MS: the error is its, not Playwright's.
+            with pytest.raises(PlaywrightError, match="net::ERR_"):
+                page.goto(url, wait_until="commit", timeout=60_000)
+            assert link.holding.is_set(), "the page's answer was not cut short"
         finally:
             browser.close()

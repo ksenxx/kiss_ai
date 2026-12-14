@@ -3,7 +3,7 @@
   "name": "{{PRODUCT_NAME}} Bridge",
   "version": "1.0.0",
   "description": "Lets your local {{PRODUCT_NAME}} agent drive this browser (list and open tabs, navigate, run JavaScript in a page, take screenshots) when you ask it to, and shows you the tabs it works in, live, in {{PRODUCT_NAME}}. Connects only to ws://127.0.0.1 with a per-start token.",
-  "permissions": ["tabs", "scripting", "alarms", "debugger"],
+  "permissions": ["tabs", "scripting", "alarms", "debugger", "storage"],
   "host_permissions": ["<all_urls>"],
   "action": { "default_title": "{{PRODUCT_NAME}} Bridge — click to reconnect" },
   "background": { "service_worker": "background.js" }

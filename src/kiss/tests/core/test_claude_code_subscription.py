@@ -33,13 +33,17 @@ Run::
 
 from __future__ import annotations
 
+import functools
+import inspect
 import json
 import os
+import shutil
+import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
-from types import CodeType
+from types import CodeType, FrameType
 from typing import Any
 
 import pytest
@@ -350,6 +354,65 @@ def test_auth_status_without_json_reports_an_error(fake_claude: _FakeClaude) -> 
     assert status["loggedIn"] is False
     assert "exit 2" in status["error"]
     assert "unknown command" in status["error"]
+
+
+def _save_settings(changed: dict[str, Any], _frame_locals: dict[str, Any]) -> bool:
+    """A ``Pause`` hook that never pauses: the panel saves the settings *changed*."""
+    for name, value in changed.items():
+        setattr(config_module.DEFAULT_CONFIG, name, value)
+    return False
+
+
+# Where a child is started; unwrapped, because the suite's reaper wraps it to track the child.
+_POPEN_INIT = inspect.unwrap(subprocess.Popen.__init__).__code__
+
+
+class _Launches:
+    """Profile hook: the ``env`` of each child the profiled thread starts (``None``: its own)."""
+
+    def __init__(self) -> None:
+        self.envs: list[dict[str, str] | None] = []
+
+    def __call__(self, frame: FrameType, event: str, arg: object) -> None:
+        if event == "call" and frame.f_code is _POPEN_INIT:
+            self.envs.append(frame.f_locals["env"])
+
+
+@pytest.mark.parametrize(
+    ("switch", "token", "changed"),
+    [
+        (True, "", {"claude_code_use_subscription": False}),
+        (False, "", {"claude_code_use_subscription": True}),
+        (True, _PANEL_TOKEN, {"CLAUDE_CODE_OAUTH_TOKEN": ""}),
+        (True, "", {"CLAUDE_CODE_OAUTH_TOKEN": _PANEL_TOKEN}),
+    ],
+    ids=["switched-off", "switched-on", "token-removed", "token-saved"],
+)
+def test_auth_status_names_the_settings_its_cli_was_asked_under(
+    fake_claude: _FakeClaude,
+    monkeypatch: pytest.MonkeyPatch,
+    switch: bool,
+    token: str,
+    changed: dict[str, Any],
+) -> None:
+    """The panel saves another switch or token while the status looks for the CLI: the
+    switch and the token it reports are those the CLI was run under, not a mix of the two.
+    What it was run under is read where it is started: the environment handed to the child."""
+    monkeypatch.setattr(config_module.DEFAULT_CONFIG, "claude_code_use_subscription", switch)
+    monkeypatch.setattr(config_module.DEFAULT_CONFIG, "CLAUDE_CODE_OAUTH_TOKEN", token)
+    launches = _Launches()
+    profiler = sys.getprofile()
+    sys.setprofile(launches)
+    try:
+        with Pause(shutil.which.__code__, functools.partial(_save_settings, changed)):
+            status = claude_auth_status()
+    finally:
+        sys.setprofile(profiler)
+    assert (status["useSubscription"], status["hasToken"]) == (switch, bool(token))
+    (env,) = launches.envs  # the one child: ``claude auth status``
+    child = os.environ if env is None else env
+    assert ("ANTHROPIC_API_KEY" in child) is not switch
+    assert child.get("CLAUDE_CODE_OAUTH_TOKEN", "") == token
 
 
 def test_auth_status_without_the_cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

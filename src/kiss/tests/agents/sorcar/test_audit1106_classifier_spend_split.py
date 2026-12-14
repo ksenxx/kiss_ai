@@ -20,6 +20,11 @@ agent's totals, were filed under the agent's text-only model: the model
 now lists each call with its model (``Model.helper_calls``) and the
 agent hands it to ``helper_charge_hook``, which ``SorcarAgent`` points
 at ``_record_model_charge``.
+
+Sweep of 2026-12-13 (C2-RR3): a description that ends after its session
+billed for the last time was billed to no task; the session's record is
+ended at that billing (``Model.end_helper_usage``) and a later call is
+charged to the session's task (``SorcarAgent._charge_late_helper_call``).
 """
 
 from __future__ import annotations
@@ -27,6 +32,7 @@ from __future__ import annotations
 import json
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -38,7 +44,8 @@ from kiss.agents.sorcar.task_classifier import TaskClassification, classify_task
 from kiss.agents.sorcar.useful_tools import UsefulTools
 from kiss.core.kiss_agent import KISSAgent
 from kiss.core.models.model_info import calculate_cost
-from kiss.tests.agents.sorcar.local_model_server import serve, tool_call_body
+from kiss.tests.agents.sorcar.local_model_server import finish_body, serve, tool_call_body
+from kiss.tests.agents.sorcar.test_audit1105_side_call_spend import _row_cost
 from kiss.tests.agents.sorcar.test_cost_audit_20261023 import _llm_call
 from kiss.tests.agents.sorcar.test_task_classifier_decisions import (  # noqa: F401
     INPUT_TOKENS,
@@ -291,3 +298,95 @@ def test_a_vision_description_is_handed_to_the_helper_charge_hook_once(
     # Billed once into the totals, as before: the hook only files it.
     chat_call = calculate_cost(TEXT_ONLY_MODEL, 100, 100)
     assert agent.budget_used == pytest.approx(2 * chat_call + VISION_COST)
+
+
+@pytest.mark.parametrize("task_ended", [False, True], ids=["task running", "task ended"])
+def test_a_description_that_outlives_its_session_is_charged_to_its_task(
+    env: IsolatedKissHome,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, task_ended: bool,
+) -> None:
+    """The handler of a natively served call that a forced Stop abandoned goes on describing
+    a picture.  The description is paid, and ends after its session billed for the last
+    time: no run read the session's record again, and the spend was billed to no task.
+
+    It is charged to the task the session ran for, as a side call that returns late is:
+    banked on that task's ledger while its row is unfinished, added to the row once it is,
+    and filed under the vision model.  The task the agent runs by then pays nothing.
+    """
+    png = tmp_path / "shot.png"
+    _write_png(png)
+    task_id = _row("described late")
+    agent = _agent(task_id)
+    sessions: list[Any] = []
+
+    def grab() -> str:
+        """Keep the model of the session that makes this call."""
+        sessions.append(agent._current_executor.model)  # type: ignore[union-attr]
+        return "kept"
+
+    script = [tool_call_body("grab", {}, 100), finish_body("<p>done</p>", prompt_tokens=100)]
+    with ScriptedAnthropicServer(_vision_turn("A white PNG.")) as vision:
+        _route_the_bridge_to(monkeypatch, vision)
+        with serve(script) as (url, _requests):
+            agent.run(
+                model_name=TEXT_ONLY_MODEL, prompt_template="Call grab, then finish.",
+                tools=[grab], append_basic_tools=False, use_memory=False, web_tools=False,
+                max_steps=5, max_sub_sessions=1, max_budget=5.0, work_dir=str(tmp_path),
+                verbose=False, model_config={"base_url": url, "api_key": "local"},
+            )
+        billed = agent.usage_snapshot()[:2]
+        successor = _row("the next task")
+        if task_ended:
+            _finish(task_id, 1.0, 1_000)
+            agent.reset_usage()
+            agent.last_task_id = successor  # type: ignore[attr-defined]
+        # What the abandoned handler does after its session is over: its description ends.
+        sessions[0].tool_result_text_and_attachments({"result": UsefulTools().Read(str(png))})
+        # A description that failed unpaid is credited too, and charges nothing.
+        sessions[0]._credit_helper_usage(0.0, 0, "unpaid", LOCAL_VISION_MODEL)
+    tokens = VISION_INPUT_TOKENS + VISION_OUTPUT_TOKENS
+    if task_ended:
+        assert _row_cost(task_id) == pytest.approx(1.0 + VISION_COST)
+        assert agent.usage_snapshot()[:2] == (0.0, 0)
+        assert LOCAL_VISION_MODEL not in _split(successor)
+    else:
+        assert agent.usage_snapshot()[:2] == (pytest.approx(billed[0] + VISION_COST),
+                                              billed[1] + tokens)
+        _finish(task_id, 1.0 + VISION_COST, 1_000 + tokens)
+    assert _split(task_id)[LOCAL_VISION_MODEL] == [pytest.approx(VISION_COST), tokens]
+
+
+def test_a_late_charge_is_of_calls_the_run_did_not_bill_and_its_failure_is_not_the_helpers(
+) -> None:
+    """After a run's last billing its ``late_helper_charge_hook`` gets the helper calls that
+    end, not a credit the bridge repeats (a Stop interrupted it) of a call the run billed.
+    A hook that fails leaves the helper alone, and the run's record takes no more spend."""
+    agent = KISSAgent("late helper charge")
+    charged: list[str] = []
+
+    def charge(cost: float, tokens: int, key: str, model: str) -> None:
+        charged.append(key)
+        raise OSError("the row cannot be written")
+
+    def describe() -> str:
+        """A helper call that ends during the run."""
+        agent.model._credit_helper_usage(0.25, 7, "early", LOCAL_VISION_MODEL)
+        return "described"
+
+    agent.late_helper_charge_hook = charge
+    script = [
+        tool_call_body("describe", {}, prompt_tokens=100),
+        tool_call_body("finish", {"result": "done"}, prompt_tokens=100),
+    ]
+    with serve(script) as (url, _requests):
+        agent.run(
+            model_name=TEXT_ONLY_MODEL, prompt_template="Call describe, then finish.",
+            tools=[describe], model_config={"base_url": url, "api_key": "local"},
+            max_budget=1.0, max_steps=5, verbose=False, print_prompts=False,
+        )
+    billed = agent.budget_used
+    assert billed == pytest.approx(2 * calculate_cost(TEXT_ONLY_MODEL, 100, 100) + 0.25)
+    agent.model._credit_helper_usage(0.25, 7, "early", LOCAL_VISION_MODEL)
+    agent.model._credit_helper_usage(0.5, 9, "late", LOCAL_VISION_MODEL)
+    agent._bill_helper_usage()
+    assert (charged, agent.budget_used) == (["late"], billed)

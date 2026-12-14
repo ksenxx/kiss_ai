@@ -192,10 +192,9 @@ class TestTlsCerts(TestCase):
             self.assertEqual(self.key.stat().st_mode & 0o777, 0o600)
             self.assertEqual(self.ca_key.stat().st_mode & 0o777, 0o600)
 
-        # The fingerprint is the colon-separated SHA-256 the phone shows.
-        fp = tls_certs.ca_fingerprint(self.ca)
-        self.assertEqual(len(fp.split(":")), 32)
-        self.assertEqual(fp.replace(":", "").lower(), ca.fingerprint(hashes.SHA256()).hex())
+        # The fingerprint is the colon-separated SHA-256 the phone shows, in capitals.
+        digest = ca.fingerprint(hashes.SHA256())
+        self.assertEqual(tls_certs.ca_fingerprint(self.ca), ":".join(f"{b:02X}" for b in digest))
 
     def test_same_ips_is_a_no_op_and_new_ip_reissues_leaf_only(self) -> None:
         tls_certs.ensure_local_tls_pair(self.tls_dir, ["192.168.1.20"])
@@ -639,7 +638,8 @@ class TestLiveServer(IsolatedAsyncioTestCase):
         clip = plistlib.loads(plain.read_bytes())["PayloadContent"][0]
         self.assertEqual(clip["PayloadType"], "com.apple.webClip.managed")
         self.assertEqual(clip["URL"], "https://clip-test.trycloudflare.com")
-        self.assertEqual(clip["Label"], PRODUCT_NAME)
+        # A Home Screen names the app by its short name.
+        self.assertEqual(clip["Label"], "Sorcar")
         self.assertTrue(clip["FullScreen"])
         self.assertTrue((tls_dir / "profile-signer.pem").is_file())
 

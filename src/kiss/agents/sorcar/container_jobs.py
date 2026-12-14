@@ -92,6 +92,20 @@ STRANGER_FN = (
     "set -- \"$2\" $(sed 's/.*) //' /proc/$1/stat 2>/dev/null); "
     "[ $# -ge 21 ] && [ \"$1\" != \"${{21}}\" ]; }}; "
 )
+#: Defines ``ident <pid>``: prints the start time of the process *pid*
+#: (clock ticks since boot, field 22 of ``/proc/<pid>/stat``), nothing when
+#: the pid is gone or a zombie (``kill -0`` alone would not say so: a
+#: container whose pid 1 is ``sleep infinity`` never reaps an orphan, and
+#: the harness's process listing drops zombies too).  Pid and start time
+#: together identify a process: an exec keeps both, and a later process the
+#: kernel gave the pid has another start time.
+IDENT_FN = (
+    "ident() {{ set -- $(sed 's/.*) //' /proc/$1/stat 2>/dev/null); "
+    "[ $# -ge 20 ] && [ \"$1\" != Z ] && echo \"${{20}}\"; }}; "
+)
+#: What the exit file of an adopted job says once its process is gone: the
+#: exit code is its parent's to know, not the job scripts'.
+ADOPTED_EXIT = "(exit code unknown: adopted process)"
 #: Defines ``settle <id>``: writes :data:`LOST_STATUS` into the exit file of the
 #: started job *id* when it has none and nothing of the job is left, that is
 #: its shell is gone (no process, its zombie, or a stranger the kernel gave
@@ -101,13 +115,18 @@ STRANGER_FN = (
 #: command, and a ``pkill -f`` of the job's command stops the shell too (its
 #: command line holds the command): such a job counted as running for ever.
 #: The exit file is looked at again once the shell is seen gone, since the
-#: shell may have written its code in between.  An adopted job is settled
-#: by its watcher (:data:`WATCH_SCRIPT`), not here.  Also defines ``running
+#: shell may have written its code in between.  An adopted job (its owner
+#: file) gets :data:`ADOPTED_EXIT` once its pid is no longer the process
+#: with the start time adopted, as its watcher writes it
+#: (:data:`WATCH_SCRIPT`): a watcher that never started, or was killed, left
+#: the job running for ever.  Also defines ``running
 #: <id>``: true while the job *id*, settled, has a pid file and no exit code
 #: (with neither it is :data:`GONE_STATUS`, which nothing waits on).
-SETTLE_FN = STRANGER_FN + (
-    "settle() {{ [ -s {d}/$1.exit ] || [ -s {d}/$1.owner ] && return; "
+SETTLE_FN = IDENT_FN + STRANGER_FN + (
+    "settle() {{ [ -s {d}/$1.exit ] && return; "
     "p=$(cat {d}/$1.pid 2>/dev/null); [ -n \"$p\" ] || return 0; "
+    "if [ -s {d}/$1.owner ]; then [ \"$(ident $p)\" = \"$(cat {d}/$1.owner)\" ] || "
+    "[ -s {d}/$1.exit ] || echo '" + ADOPTED_EXIT + "' > {d}/$1.exit; return 0; fi; "
     "c=$(tr '\\0' ' ' 2>/dev/null < /proc/$p/cmdline); "
     "case \"$c\" in (*\"{d}/$1.pid\"*) return 0;; ('') "
     "stranger $p \"$(cat {d}/$1.born 2>/dev/null)\" || "
@@ -145,7 +164,9 @@ INNER_SCRIPT = (
 #: or once the clock, which counts whole seconds, is past the deadline's second
 #: (the bound of a long wait, whose polls take time too).  Taken as passed when
 #: that second began, a wait ended up to a second early: one of a second at once.
-WAIT_SCRIPT = SETTLE_FN + (
+#: ``running`` is defined once for the script of an action, wait and report
+#: (:meth:`ContainerJobs.bash_job` prepends :data:`SETTLE_FN`).
+WAIT_SCRIPT = (
     "end=$(( $(date +%s) + {timeout} )); slept=0; "
     "while running {id}; do "
     "{match}"
@@ -159,22 +180,11 @@ MATCH_CLAUSE = "grep -qE -- {pattern} {d}/{id}.log 2>/dev/null && break; "
 UNTIL_CHECK = "grep -qE -- {pattern} /dev/null 2>&1; true"
 #: Prints ``status: running``, ``status: exited N`` or ``status:``
 #: :data:`GONE_STATUS`, and the last lines of the log.
-REPORT_SCRIPT = SETTLE_FN + (
+REPORT_SCRIPT = (
     "if running {id}; then echo 'status: running'; elif [ -s {d}/{id}.exit ]; then "
     "echo \"status: exited $(cat {d}/{id}.exit)\"; else echo 'status: " + GONE_STATUS + "'; fi; "
     "echo 'log: {d}/{id}.log'; echo '--- last {n} log lines ---'; "
     "tail -n {n} {d}/{id}.log 2>/dev/null; true"
-)
-#: Defines ``ident <pid>``: prints the start time of the process *pid*
-#: (clock ticks since boot, field 22 of ``/proc/<pid>/stat``), nothing when
-#: the pid is gone or a zombie (``kill -0`` alone would not say so: a
-#: container whose pid 1 is ``sleep infinity`` never reaps an orphan, and
-#: the harness's process listing drops zombies too).  Pid and start time
-#: together identify a process: an exec keeps both, and a later process the
-#: kernel gave the pid has another start time.
-IDENT_FN = (
-    "ident() {{ set -- $(sed 's/.*) //' /proc/$1/stat 2>/dev/null); "
-    "[ $# -ge 20 ] && [ \"$1\" != Z ] && echo \"${{20}}\"; }}; "
 )
 #: Defines ``owned <pid> <pidfile>``: true when the process group *pid* is
 #: the job's, that is its leader is the job's shell (its command line names
@@ -294,16 +304,24 @@ KILL_ALL_SCRIPT = (OWNED_FN + TREE_FN + TOKEN_FN + (
 #: ``''``) and the detached watcher (:data:`WATCH_SCRIPT`, quoted as
 #: ``{watch}``), started like a job so the deadline sweep leaves it alone.
 #: Prints ``adopted`` once all of that is in place, or ``gone`` when the
-#: pid is not alive; nothing when the jobs dir cannot be made, and only the
+#: pid is not alive or is not the process that started at ``{start}`` (a
+#: quoted word; ``''`` takes whichever process has the pid: the pid of a
+#: listed process that ended may be another's by now); nothing when the
+#: jobs dir cannot be made, and only the
 #: shell's complaint when a job file cannot be written (the files written
 #: before it are removed: a half-registered job is no job).
 ADOPT_SCRIPT = IDENT_FN + (
-    "mkdir -p {d} || exit 0; s=$(ident {pid}); [ -n \"$s\" ] || {{ echo gone; exit 0; }}; "
+    "mkdir -p {d} || exit 0; s=$(ident {pid}); w={start}; "
+    "[ -n \"$s\" ] && [ \"${{w:-$s}}\" = \"$s\" ] || {{ echo gone; exit 0; }}; "
     "printf '%s' {cmd} > {d}/{id}.cmd && echo \"$s\" > {d}/{id}.owner && "
     "{{ tr '\\n\\0' ' \\n' 2>/dev/null < /proc/{pid}/environ | grep -m 1 '^{token}=' "
     "> {d}/{id}.token; true; }} && "
     "{{ [ \"$(sed 's/.*) //' /proc/{pid}/stat 2>/dev/null | cut -d' ' -f3)\" != {pid} ] || "
-    "echo {pid} > {d}/{id}.group; }} && echo {pid} > {d}/{id}.pid && "
+    "echo {pid} > {d}/{id}.group; }} && "
+    # The token and the group were read from the pid's files: they are the
+    # adopted process's when the pid is still that process after the reads.
+    "{{ [ \"$(ident {pid})\" = \"$s\" ] || {{ echo gone; false; }}; }} && "
+    "echo {pid} > {d}/{id}.pid && "
     "{{ [ -n {log} ] && ln -s {log} {d}/{id}.log || : > {d}/{id}.log; }} && "
     "{{ env -u {token} setsid nohup sh -c {watch} > /dev/null 2>&1 < /dev/null & }} && "
     "echo adopted || "
@@ -323,7 +341,7 @@ ADOPT_SCRIPT = IDENT_FN + (
 WATCH_SCRIPT = ": {d}/{id}.exit; " + IDENT_FN + (
     "until [ -e {d}/{id}.exit ]; do o=$(cat {d}/{id}.owner) || break; "
     "[ \"$(ident {pid})\" = \"$o\" ] || [ -e {d}/{id}.exit ] || "
-    "echo '(exit code unknown: adopted process)' > {d}/{id}.exit; sleep 1; done"
+    "echo '" + ADOPTED_EXIT + "' > {d}/{id}.exit; sleep 1; done"
 )
 
 
@@ -398,7 +416,9 @@ class ContainerJobs:
             "to block until it exits or its log matches, 'tail' for the current log, "
             "'kill' to stop it.")
 
-    def adopt(self, pid: int, command: str, log_path: str) -> tuple[str | None, str]:
+    def adopt(
+        self, pid: int, command: str, log_path: str, start: str = "",
+    ) -> tuple[str | None, str]:
         """Register the running process *pid* the agent left behind as a job.
 
         The job gets the files a started job has (command, pid, log, and
@@ -413,18 +433,23 @@ class ContainerJobs:
             log_path: The absolute path of the file its output goes to
                 (the target of its redirection), linked as the job's log so
                 a wait can match it; ``""`` when its output goes nowhere.
+            start: The start time the caller listed the process with (field
+                22 of ``/proc/<pid>/stat``): a pid that another process has
+                by now is not adopted.  ``""`` adopts whichever has it.
 
         Returns:
             ``(job id, report)``: the report is ``left running as job <id>
             (<command>, log <path>)`` (``no log`` without a path), or, with
             a ``None`` job id, a string starting with ``Error:`` (the pid
-            is not alive, or the job files could not be written).
+            is not alive or not the process listed, or the job files could
+            not be written).
         """
         job_id = uuid.uuid4().hex[:8]
         jobs_dir = self._new_job_dir()
         watch = WATCH_SCRIPT.format(d=jobs_dir, id=job_id, pid=int(pid))
         script = ADOPT_SCRIPT.format(d=jobs_dir, pid=int(pid), id=job_id,
                                      cmd=shlex.quote(command), log=shlex.quote(log_path),
+                                     start=shlex.quote(start),
                                      token=_EXEC_TOKEN_VAR, watch=shlex.quote(watch))
         out = self._run(script, f"adopt process {pid} as job {job_id}", QUICK_TIMEOUT,
                         2000).strip()
@@ -539,5 +564,6 @@ class ContainerJobs:
             script = report
         else:
             return f"Error: action must be one of wait, tail, kill; got {action!r}."
-        out = self._run(script, f"{action} background job {job_id}", timeout, max_output_chars)
+        out = self._run(SETTLE_FN.format(d=jobs_dir) + script,
+                        f"{action} background job {job_id}", timeout, max_output_chars)
         return f"Job {job_id}: {self.commands[job_id]}\n{out}"

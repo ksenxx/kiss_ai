@@ -21,8 +21,9 @@ Behaviours locked in:
 * F3  the prompt is idempotent: a repeated ``auth_required`` (the
   server dropping an idle socket while the user types) re-uses the
   open dialog, keeps the typed value and sends ONE ``auth`` frame.
-* F8  dialog markup: ``role="dialog"``, ``aria-modal``,
-  ``aria-labelledby``, a real ``<label>``, "Unlock" as the verb.
+* F8  the password view's markup: a region named by its title
+  (``aria-labelledby``) and no modal dialog, a real ``<label>``, the
+  error line as the field's description, "Unlock" as the verb.
 * F4  the connect overlay escalates after 8 s with the elapsed time,
   a plain hint and a working "Retry now" button.
 * F9  the lockout text counts down and does not blame the reader.
@@ -484,17 +485,22 @@ def test_pre_auth_error_replaces_the_spinner_text(_browser):
         context.close()
 
 
-def test_auth_modal_markup_is_a_labelled_dialog():
-    """F8: dialog semantics, a real label, 'Unlock' as the verb."""
+def test_auth_view_markup_is_a_labelled_region():
+    """F8: a named region and no modal dialog, a real label, 'Unlock' as the verb."""
     page = _build_html()
     modal = _auth_modal_markup()
-    assert 'role="dialog"' in modal
-    assert 'aria-modal="true"' in modal
+    assert 'role="region"' in modal
+    assert 'role="dialog"' not in modal
+    assert "aria-modal" not in modal
     assert 'aria-labelledby="auth-modal-title"' in modal
     assert 'id="auth-modal-title"' in modal
     assert '<label for="auth-modal-input"' in modal
     assert 'autocomplete="current-password"' in modal
     assert 'id="auth-modal-error" role="alert"' in modal
+    # The error line describes the field it is about, not the view.
+    field = modal[modal.index('<input type="password"'):]
+    assert 'aria-describedby="auth-modal-error"' in field[:field.index(">")]
+    assert modal.count("aria-describedby") == 1
     assert ">Unlock</button>" in modal
     assert ">OK</button>" not in modal
     assert page.count('id="auth-modal"') == 1

@@ -26,6 +26,7 @@ branches.
 from __future__ import annotations
 
 import logging
+import os
 import shutil
 import subprocess
 import tempfile
@@ -549,6 +550,9 @@ class TestReclaimSafetyGuards:
         assert reclaimed == 0
 
     def test_skips_when_preserve_marker_set(self) -> None:
+        """A marker that cannot be looked at is not one that is missing:
+        the work set aside for review was published when only the
+        folder of the markers had become unsearchable."""
         wt_dir = _plant_orphan_worktree(
             self.repo, "kiss/wt-1000-preserve", dirty_kind="staged",
         )
@@ -563,6 +567,21 @@ class TestReclaimSafetyGuards:
         assert GitWorktreeOps.branch_exists(
             self.repo, "kiss/wt-1000-preserve",
         )
+
+        markers = self.repo / ".git" / "kiss-preserve"
+        markers.chmod(0)
+        try:
+            searchable = os.access(markers, os.X_OK)  # still so for root, and on Windows
+            assert GitWorktreeOps.load_preserve_marker(self.repo, "kiss/wt-1000-preserve") is (
+                True if searchable else None
+            )
+            assert GitWorktreeOps.reclaim_orphaned_worktrees(self.repo) == 0
+        finally:
+            markers.chmod(0o755)
+        assert (wt_dir / "staged_file.txt").is_file()
+        assert not (self.repo / "staged_file.txt").exists()
+        # Nor is a marker missing where git names no git dir to look in.
+        assert GitWorktreeOps.load_preserve_marker(Path(self.tmpdir), "kiss/wt-x") is None
 
     def test_falls_back_to_current_branch_when_original_missing(self) -> None:
         # Create the WT WITHOUT saving kiss-original (reproduces the
@@ -685,6 +704,24 @@ class TestReclaimLegacySpare:
         assert GitWorktreeOps.branch_exists(self.repo, branch)
         assert GitWorktreeOps.head_sha(self.repo) == head_before
         assert not (self.repo / "external.txt").exists()
+
+    def test_a_spare_set_aside_for_review_is_kept(self) -> None:
+        """A stale spare flag does not outrank the preserve marker, read or unreadable:
+        the spare branch of the reclaim deleted the clean worktree before
+        its marker was looked at."""
+        branch = "kiss/wt-1000-spare-kept"
+        wt_dir = self._plant_spare(branch)
+        assert GitWorktreeOps.save_preserve_marker(self.repo, branch)
+        markers = self.repo / ".git" / "kiss-preserve"
+
+        for mode in (0o755, 0):  # root, and Windows, read the marker in both
+            markers.chmod(mode)
+            try:
+                assert GitWorktreeOps.reclaim_orphaned_worktrees(self.repo) == 0
+            finally:
+                markers.chmod(0o755)
+            assert wt_dir.is_dir()
+            assert GitWorktreeOps.branch_exists(self.repo, branch)
 
 
 class TestRegisteredWorktreesHelper:

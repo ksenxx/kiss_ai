@@ -138,7 +138,9 @@ class SshPeer:
         Args:
             name: The machine's registered name.
             ssh: Its login, ``user@host[:port]``.
-            control_dir: A private directory for the control socket.
+            control_dir: A private directory for the control socket, which
+                is named after *name* and *ssh*: two machines registered
+                with one login (a daemon each) have a connection each.
             python: The remote interpreter running shipped scripts.
             cancel: The event that stops the run the peer is part of; one
                 of its own, never set, when None.
@@ -150,7 +152,8 @@ class SshPeer:
         parts = urlsplit("ssh://" + ssh)
         self.port = str(parts.port) if parts.port else None
         self.login = f"{parts.username}@{parts.hostname}" if parts.username else str(parts.hostname)
-        self.socket = control_dir / hashlib.sha1(ssh.encode("utf-8")).hexdigest()[:10]  # noqa: S324
+        identity = f"{name}\0{ssh}".encode()
+        self.socket = control_dir / hashlib.sha1(identity).hexdigest()[:10]  # noqa: S324 - a name
 
     def open(self) -> None:
         """Start the master connection (one handshake); later commands reuse it.

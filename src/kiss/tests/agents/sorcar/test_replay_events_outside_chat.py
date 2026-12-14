@@ -30,10 +30,13 @@ to the canned implementation — no mocks, patches, or monkeypatching.
 
 from __future__ import annotations
 
+import json
+import os
 import shutil
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from types import FrameType
 from typing import Any
@@ -53,6 +56,8 @@ from kiss.agents.sorcar.persistence import (
 )
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 from kiss.core import tool_interrupt
+from kiss.core.file_lock import lock_exclusive
+from kiss.tests.conftest import is_root
 
 _SYNTHESIS_CODE = ChatSorcarAgent._persist_replay_events_if_missing.__code__
 _BATCH_INSERT_CODE = _write_event_batch_locked.__code__
@@ -144,6 +149,37 @@ def _restore(saved: tuple) -> None:
     th._DB_PATH, th._KISS_DIR = saved
 
 
+def _recorded_lines(task_id: str) -> list[str]:
+    """Return the journal lines of a prompt and a result that *task_id* recorded."""
+    return [
+        json.dumps({
+            "task_id": task_id,
+            "event_json": json.dumps({"type": kind, "text": f"recorded {kind}"}),
+            "timestamp": stamp,
+            "origin_db_path": str(th._DB_PATH),
+        }) + "\n"
+        for stamp, kind in ((1.0, "prompt"), (2.0, "result"))
+    ]
+
+
+def _synthesize(task_id: str) -> None:
+    """Run the final save's event synthesis for *task_id*."""
+    ChatSorcarAgent("offline")._persist_replay_events_if_missing(
+        task_id, "synthesized prompt", None, "synthesized result", usage=(0.0, 0, 0),
+    )
+
+
+def _replayed_events(task_id: str) -> list[dict[str, Any]]:
+    """Return the events of *task_id* once a flush has emptied the journal."""
+    _flush_chat_events()
+    assert not th._journal_has_pending_rows(th._failed_events_path(str(th._DB_PATH)))
+    loaded = _load_chat_events_by_task_id(task_id)
+    assert loaded is not None
+    events = loaded["events"]
+    assert isinstance(events, list)
+    return events
+
+
 class TestReplayEventsOutsideChat:
     """Runs outside a chat page must still be replayable."""
 
@@ -229,11 +265,175 @@ class TestReplayEventsOutsideChat:
             work_dir=str(self.tmpdir),
         )
         _flush_chat_events()
-        loaded = _load_latest_chat_events_by_chat_id(agent.chat_id)
+        latest = _load_latest_chat_events_by_chat_id(agent.chat_id)
+        assert latest is not None
+        loaded = _load_chat_events_by_task_id(str(latest["task_id"]))
         assert loaded is not None
         events = loaded.get("events")
         assert isinstance(events, list)
         assert any(e.get("type") == "result" for e in events), events
+
+    def test_synthesis_waits_behind_a_transcript_the_journal_still_holds(self) -> None:
+        """A recorded transcript whose replay is deferred is not shown twice.
+
+        The database refused the run's events, which wait in the
+        journal, and still refuses them as the run ends: the transcript
+        check finds no event in the database.  The synthesized prompt
+        and result used to be written at once, and the replay then
+        added the recorded ones behind them.  They wait behind the
+        journalled rows instead and are written only for a task those
+        rows gave no transcript (its settings alone), once.
+        """
+        recorded, _ = _add_task("recorded")
+        settings_only, _ = _add_task("settings only")
+        origin = str(th._DB_PATH)
+        th._journal_failed_events([
+            (recorded, json.dumps({"type": "prompt", "text": "recorded prompt"}), 1.0, origin),
+            (recorded, json.dumps({"type": "result", "text": "recorded result"}), 2.0, origin),
+            (settings_only, json.dumps({"type": "task_settings"}), 3.0, origin),
+        ], 4)
+        db = th._get_db()
+        db.execute(
+            "CREATE TRIGGER refuse_recorded BEFORE INSERT ON events "
+            "WHEN NEW.event_json LIKE '%recorded%' "
+            "BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END"
+        )
+        try:
+            for task_id in (recorded, settings_only, settings_only):  # the last: a retried save
+                _synthesize(task_id)
+        finally:
+            db.execute("DROP TRIGGER refuse_recorded")
+        for task_id, texts in (
+            (recorded, ["recorded prompt", "recorded result"]),
+            (settings_only, [None, "synthesized prompt", "synthesized result"]),
+        ):
+            assert [e.get("text") for e in _replayed_events(task_id)] == texts
+
+    @pytest.mark.skipif(os.name == "nt" or is_root(), reason="this user lists any directory")
+    def test_synthesis_waits_behind_a_journal_that_cannot_be_listed(self) -> None:
+        """A recording in a journal directory that cannot be listed is not shown twice.
+
+        A replayer claimed the recording, so no file is left under the
+        journal's own name, and the directory's names cannot be read as
+        the run ends.  That used to count as an empty journal: the
+        synthesized prompt and result were written at once, like an
+        event the run still queued, and the recorded ones followed them
+        once the names could be read again.  A directory that is not
+        there still holds no journal.
+        """
+        recorded, _ = _add_task("recorded")
+        sidecar = th._failed_events_path(str(th._DB_PATH))
+        th._spill_journal_lines(sidecar, _recorded_lines(recorded))
+        assert th._claim_journal_rows(sidecar)
+        os.chmod(th._KISS_DIR, 0o300)  # files open by name; the names cannot be read
+        try:
+            th._queue_chat_event({"type": "task_settings"}, recorded)
+            _synthesize(recorded)
+        finally:
+            os.chmod(th._KISS_DIR, 0o700)
+        texts = [e.get("text") for e in _replayed_events(recorded)]
+        assert texts == ["recorded prompt", "recorded result", None]
+        gone = th._KISS_DIR / "gone" / "history.db"
+        assert not th._journal_has_pending_rows(th._failed_events_path(str(gone)))
+
+    def test_synthesis_waits_behind_a_spill_stamped_ahead_of_the_clock(self) -> None:
+        """A recording spilled before the clock stepped back is not shown twice.
+
+        A peer process holds the journal lock as the run ends, so the
+        recording waits in a spill and the stub goes to one of its own.
+        Spills are claimed in the order of their stamps, which were the
+        wall clock's alone: after a step back the stub's was the lower
+        one, so it was claimed first, found no transcript and was
+        written ahead of the recorded one.
+        """
+        recorded, _ = _add_task("recorded")
+        sidecar = th._failed_events_path(str(th._DB_PATH))
+        ahead = time.time_ns() + 300 * 10**9
+        Path(f"{sidecar}{th._SPILL_SUFFIX}{ahead:020d}-1-recorded").write_text(
+            "".join(_recorded_lines(recorded)), encoding="utf-8",
+        )
+        with open(sidecar + ".lock", "a+", encoding="utf-8") as peer:
+            assert lock_exclusive(peer, blocking=False)
+            _synthesize(recorded)
+        texts = [e.get("text") for e in _replayed_events(recorded)]
+        assert texts == ["recorded prompt", "recorded result"]
+
+    @pytest.mark.skipif(os.name == "nt" or is_root(), reason="this user writes any directory")
+    def test_a_journal_that_can_take_nothing_holds_nothing_back(self) -> None:
+        """Events and the stub are written at once where no journal file can be made.
+
+        A journal directory that cannot be listed may hold rows, so new
+        rows wait in a spill behind them.  Where no spill can be made
+        either, waiting is losing: the events and the stub go to the
+        database as they come, as they did before such a directory
+        counted as a journal, and only rows the database refused as
+        well are given up.
+        """
+        task_id, _ = _add_task("no journal")
+        th._queue_chat_event({"type": "task_settings"}, task_id)
+        _flush_chat_events(task_id)  # the writer thread has its connection
+        refused = [(task_id, json.dumps({"type": "text"}), 1.0, str(th._DB_PATH))]
+        os.chmod(th._KISS_DIR, 0o100)  # files open by name; none is listed, none created
+        try:
+            th._queue_chat_event({"type": "attachments"}, task_id)
+            _synthesize(task_id)
+            assert th._journal_failed_events(refused, 4) == refused
+        finally:
+            os.chmod(th._KISS_DIR, 0o700)
+        kinds = [e.get("type") for e in _replayed_events(task_id)]
+        assert kinds == ["task_settings", "attachments", "prompt", "result"]
+
+    @pytest.mark.skipif(os.name == "nt" or is_root(), reason="this user writes any directory")
+    @pytest.mark.parametrize(
+        ("waits", "mode"), [("claimed", 0o100), ("live", 0o500), ("ahead", 0o300)],
+    )
+    def test_a_stub_written_ahead_of_its_recording_goes_when_the_recording_lands(
+        self, waits: str, mode: int,
+    ) -> None:
+        """A stub the journal could not order behind the recording is not shown beside it.
+
+        The recording waits in the journal as the run ends: in a
+        snapshot a replayer claimed, while the directory can be neither
+        listed nor written; in the live journal, while no spill can be
+        made beside it; or in a spill stamped ahead of the clock, while
+        the names cannot be read, so the stub's own spill gets the
+        lower stamp.  Each time the stub is written first, and it used
+        to stay there, the recorded prompt and result behind it.  The
+        totals a late charge adds to a task after its stub leave the
+        stub where it is.
+        """
+        recorded, _ = _add_task("recorded")
+        charged, _ = _add_task("charged late")
+        origin = str(th._DB_PATH)
+        sidecar = th._failed_events_path(origin)
+        lines = _recorded_lines(recorded)
+        if waits == "claimed":
+            th._spill_journal_lines(sidecar, lines)
+            assert th._claim_journal_rows(sidecar)
+        elif waits == "live":
+            Path(sidecar).write_text("".join(lines), encoding="utf-8")
+        else:
+            ahead = time.time_ns() + 300 * 10**9
+            Path(f"{sidecar}{th._SPILL_SUFFIX}{ahead:020d}-1-recorded").write_text(
+                "".join(lines), encoding="utf-8",
+            )
+        os.chmod(th._KISS_DIR, mode)
+        try:
+            for task_id in (recorded, charged):
+                _synthesize(task_id)
+        finally:
+            os.chmod(th._KISS_DIR, 0o700)
+        totals = json.dumps(th.usage_totals_event(charged, 7, 0.5, 1))
+        assert th._journal_failed_events([(charged, totals, time.time(), origin)], 4) == []
+        texts = [e.get("text") for e in _replayed_events(recorded)]
+        assert texts == ["recorded prompt", "recorded result"]
+        kinds = [e.get("type") for e in _replayed_events(charged)]
+        assert kinds == ["prompt", "result", "usage_info"]
+        assert th._delete_task(charged) == 1
+        noted = th._get_db().execute(
+            "SELECT count(*) FROM stub_transcripts WHERE task_id IN (?, ?)", (recorded, charged),
+        ).fetchone()[0]
+        assert noted == 0  # the note of a stub goes with the stub, or with its task
 
     def test_persist_replay_events_is_idempotent(self) -> None:
         agent = ChatSorcarAgent("wt")

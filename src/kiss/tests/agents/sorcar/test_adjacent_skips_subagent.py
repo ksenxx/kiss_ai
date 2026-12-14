@@ -13,8 +13,8 @@ overscroll-driven ``getAdjacentTask`` message) did not, so scrolling
 between two parent tasks A → C would surface the sub-agent row B in
 between.
 
-The navigation also steps over the tasks its asker may not see: a chat
-of which single tasks are shared is walked task by task.
+The navigation also steps over the tasks its asker may not see: the
+ones the asker's filter (``visible``) leaves out.
 """
 
 import json
@@ -122,22 +122,20 @@ class TestAdjacentSkipsSubagent:
 
     def test_prev_and_next_skip_the_tasks_the_asker_may_not_see(self):
         """With ``visible`` the neighbour is the nearest task of the chat the filter keeps."""
-        owner = access.Viewer("owner@example.org", True)
-        ann = access.Viewer("ann@example.org", False)
-        first, chat_id = th._add_task("first", extra={"user": owner.user})
-        second, _ = th._add_task("second", chat_id=chat_id, extra={"user": owner.user})
-        third, _ = th._add_task("third", chat_id=chat_id, extra={"user": owner.user})
-        for task_id in (first, third):
-            assert access.set_share(owner, "task", task_id, ann.user, "read", [ann.user]) == ""
-        anns = access.visible_tasks_sql(ann)
+        first, chat_id = th._add_task("first")
+        second, _ = th._add_task("second", chat_id=chat_id)
+        third, _ = th._add_task("third", chat_id=chat_id)
+        # A filter in the shape the access rules build, which keeps two of the three tasks.
+        kept = ("AND id IN (?, ?) ", [first, third])
 
-        nxt = th._get_adjacent_task_by_chat_id(chat_id, first, "next", visible=anns)
-        prev = th._get_adjacent_task_by_chat_id(chat_id, third, "prev", False, visible=anns)
+        nxt = th._get_adjacent_task_by_chat_id(chat_id, first, "next", visible=kept)
+        prev = th._get_adjacent_task_by_chat_id(chat_id, third, "prev", False, visible=kept)
         assert nxt is not None and prev is not None
         assert (nxt["task_id"], prev["task_id"]) == (third, first)
-        assert th._get_adjacent_task_by_chat_id(chat_id, third, "next", visible=anns) is None
-        # The chat's owner, like a caller that passes no filter, reaches the task in between.
-        for visible in (access.visible_tasks_sql(owner), th._EVERY_ROW):
+        assert th._get_adjacent_task_by_chat_id(chat_id, third, "next", visible=kept) is None
+        # The owner of the machine, like a caller that passes no filter, reaches the task
+        # in between.
+        for visible in (access.visible_tasks_sql(access.viewer_of({})), th._EVERY_ROW):
             between = th._get_adjacent_task_by_chat_id(chat_id, first, "next", visible=visible)
             assert between is not None and between["task_id"] == second
 

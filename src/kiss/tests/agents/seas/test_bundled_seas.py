@@ -7,7 +7,7 @@ the registry.  The hidden set is pinned literally rather than read
 through ``declares_hidden()`` (which the registry itself uses): a public
 SEA misclassified as hidden would otherwise pass this test while its
 slash command silently disappeared.  The SEA-specific extras (``/sync``
-with no text, ``/rsi7d`` needing task text, the ``write`` timeout, the
+with no text, the ``write`` timeout, the
 model-picker registration of the routers) stay in each SEA's own test file.
 """
 

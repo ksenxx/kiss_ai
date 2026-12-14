@@ -77,25 +77,39 @@
 #      anyway), ``tmp/``, build output.  A ``kiss/wt-*`` branch is never
 #      deployed: the agent treats such a branch as one of its own worktrees
 #      and reclaiming it would delete the deployment.
-#   4. Copy the API keys — only to a remote that has none.  A remote whose
-#      ~/.kiss/api_keys.env (or, on an older install, ~/.bashrc, ~/.zshrc or
-#      fish's config.fish) already holds a key — an earlier deploy, or keys
-#      saved in the settings panel of the web app running there — keeps its
-#      keys untouched: this machine's are not copied, so a re-deploy never
-#      rolls a rotated or added key back; a key file the probe
-#      (scripts/count-api-keys.sh, run on the remote) cannot read stops the
-#      deploy instead of passing for empty.  Otherwise the ~/*rc file that
-#      holds the API keys (the one with the most ``FOO_API_KEY=`` style
-#      lines) is copied into ~/.kiss/ — not into the remote's home
-#      directory, which has shell files of its own that a copy of this
-#      machine's would destroy — and those lines, overlaid with this
-#      machine's canonical ~/.kiss/api_keys.env (the store the settings panel
-#      writes), are distilled into the remote's ~/.kiss/api_keys.env.  That
-#      one file is the key store on every install: the kiss-web daemon parses
-#      it itself at startup, and scripts/install-api-keys.sh adds one
-#      delimited block to ~/.bashrc that sources it for interactive shells,
-#      keeping a copy of that file as it was and replacing it by an atomic
-#      rename.  Either way, install-api-keys.sh runs.
+#   4. Copy the API keys — only to a remote that has none.  The key store of
+#      an install is ~/.kiss/api_keys.env, ``export FOO_API_KEY=value`` lines
+#      as plain text, until its kiss-web daemon starts: the daemon seals
+#      that text in ~/.kiss/api_keys.env.kpq (src/kiss/core/key_store.py)
+#      and leaves in api_keys.env a loader without a key in it, which a
+#      shell sources and which gets the keys from
+#      ``~/.kiss/bin/kiss-keys export``.  (A machine that cannot seal, or a
+#      store its user keeps elsewhere behind a link, keeps the plain file.)
+#      A remote whose store, sealed or not (or, on an older install,
+#      ~/.bashrc, ~/.zshrc or fish's config.fish), already holds a key — an
+#      earlier deploy, or keys saved in the settings panel of the web app
+#      running there — keeps its keys untouched: this machine's are not
+#      copied, so a re-deploy never rolls a rotated or added key back; a key
+#      file the probe (scripts/count-api-keys.sh, run on the remote) cannot
+#      read stops the deploy instead of passing for empty, and a sealed
+#      store the remote cannot print is kept as it is while the deploy goes
+#      on (the install is what repairs the Python environment the printing
+#      needs).  Otherwise the ~/*rc file that holds
+#      the API keys (the one with the most ``FOO_API_KEY=`` style lines) is
+#      copied into ~/.kiss/ — not into the remote's home directory, which
+#      has shell files of its own that a copy of this machine's would
+#      destroy — and those lines, overlaid with this machine's own store
+#      (the one the settings panel writes: what its kiss-keys prints once it
+#      is sealed, then the plain lines of its api_keys.env), are distilled
+#      into the remote's ~/.kiss/api_keys.env; a sealed store here that
+#      cannot be printed stops the deploy rather than ship the rc lines
+#      alone.  The keys travel as that plain file, over ssh and readable by
+#      the remote account alone, as they always did: the kiss-web daemon
+#      there reads it when it starts, and seals it.
+#      scripts/install-api-keys.sh adds one delimited block to ~/.bashrc
+#      that sources api_keys.env — the keys or the loader — for interactive
+#      shells, keeping a copy of ~/.bashrc as it was and replacing it by an
+#      atomic rename.  Either way, install-api-keys.sh runs.
 #   4b. Sync the task database (~/.kiss/history.db) both ways on every run, so
 #      the History panel on *either* machine lists every task either machine
 #      ever ran, with the tasks that ran in one checkout re-pointed at the
@@ -132,8 +146,8 @@
 #      and does not travel; the next agent to open the memory rebuilds it
 #      from the pages.
 #   4d. Sync the autorouter's notes both ways: ~/.kiss/AUTOROUTER.md (the
-#      observed model evidence /rsi7d writes and the autorouter SEA splices
-#      into its prompt) and ~/.kiss/MODEL_DECISIONS.md (the routing ledger).
+#      observed model evidence the autorouter SEA splices into its prompt)
+#      and ~/.kiss/MODEL_DECISIONS.md (the routing ledger).
 #      src/kiss/scripts/sync_kiss_notes.py merges them by meaning -- the
 #      evidence with the later "refreshed" date wins, two copies of the same
 #      date unite their table rows and bullets, and the ledger becomes the
@@ -524,8 +538,8 @@ find_rc_file() {
 
 # Distil this machine's keys into the remote's canonical key store,
 # ~/.kiss/api_keys.env (bash syntax; the kiss-web daemon also parses it
-# itself at startup, so no systemd variant is needed).  Runs only for a
-# remote that has no key yet — see below.
+# itself at startup, and seals it then, so no systemd variant is needed).
+# Runs only for a remote that has no key yet — see below.
 copy_local_api_keys() {
     local rc_file local_keys_env key_count src
     rc_file="$(find_rc_file)"
@@ -533,17 +547,28 @@ copy_local_api_keys() {
     # path resolution api_keys_env_path() uses — so keys saved in the settings
     # panel of an install running with a custom KISS_HOME are deployed too.
     local_keys_env="${KISS_HOME:-$HOME/.kiss}/api_keys.env"
-    [[ -n "$rc_file" || -f "$local_keys_env" ]] \
+    [[ -n "$rc_file" || -f "$local_keys_env" || -e "$local_keys_env.kpq" ]] \
         || die "No API keys found — neither a ~/*rc file with keys nor $local_keys_env."
 
     TMP_DIR="$(mktemp -d)"
     trap 'rm -rf "$TMP_DIR"' EXIT
-    # The rc lines come first and this machine's own ~/.kiss/api_keys.env —
-    # the store the settings panel writes — second, then the last assignment
-    # of each variable wins: a key saved in the panel beats a stale rc line,
-    # and a key deleted there (which scrubs both files) is not shipped at all.
+    # Once the kiss-web daemon of this machine has started, the store is
+    # sealed in api_keys.env.kpq and api_keys.env is only the loader a shell
+    # sources (src/kiss/core/key_store.py): bin/kiss-keys of that home prints
+    # the sealed text.  A sealed store that cannot be printed stops the
+    # deploy: going on with the rc lines alone would ship keys the settings
+    # panel has since replaced or deleted.
+    if [[ -e "$local_keys_env.kpq" ]]; then
+        sh "${local_keys_env%/*}/bin/kiss-keys" export > "$TMP_DIR/sealed.env" \
+            || die "Could not read this machine's API keys: they are sealed in $local_keys_env.kpq and ${local_keys_env%/*}/bin/kiss-keys did not print them. Run 'uv run kiss-keys export' in $SCRIPT_DIR to see them or what is wrong with the store; nothing was copied."
+    fi
+    # The rc lines come first and this machine's own key store — the one the
+    # settings panel writes: the sealed text, then the lines api_keys.env
+    # itself holds — second, then the last assignment of each variable wins:
+    # a key saved in the panel beats a stale rc line, and a key deleted there
+    # (which scrubs both the store and the rc file) is not shipped at all.
     : > "$TMP_DIR/keys.raw"
-    for src in "$rc_file" "$local_keys_env"; do
+    for src in "$rc_file" "$TMP_DIR/sealed.env" "$local_keys_env"; do
         [[ -n "$src" && -f "$src" ]] || continue
         grep -E "$KEY_RE" "$src" \
             | sed -E 's/^[[:space:]]*//; s/^export[[:space:]]+//' \
@@ -578,7 +603,8 @@ ssh "$TARGET" 'mkdir -p "$HOME/.kiss" && chmod 700 "$HOME/.kiss" \
     && rm -f "$HOME/.kiss/api_keys.systemd.env"'
 # The keys the remote already has — the ones an earlier deploy shipped, or
 # the ones saved in the settings panel of the web app running there — live in
-# its ~/.kiss/api_keys.env, the one key store every install shares; on an
+# its ~/.kiss/api_keys.env, the one key store every install shares, or, once
+# the daemon there has sealed that store, in ~/.kiss/api_keys.env.kpq; on an
 # install older than that store they are export lines in its shell rc
 # (~/.bashrc, ~/.zshrc, fish's config.fish — the files the kiss-web daemon
 # migrates into the store at startup, see _migrate_legacy_rc_keys in
@@ -590,7 +616,11 @@ ssh "$TARGET" 'mkdir -p "$HOME/.kiss" && chmod 700 "$HOME/.kiss" \
 # deploy, or a key store emptied on purpose) gets this machine's keys, and
 # only then does this machine need any.  A file that cannot be read stops the
 # deploy rather than passing for empty: the one case a copy must never
-# happen in is the one where the remote's keys cannot be seen.
+# happen in is the one where the remote's keys cannot be seen.  A sealed
+# store that the remote cannot print (the probe's status 3) is a key store of
+# its own all the same: nothing is copied and the deploy goes on, because
+# what such a remote usually lacks is the Python environment its kiss-keys
+# runs, and the install below is what rebuilds that.
 step "Checking whether $TARGET already has API keys ..."
 # scripts/count-api-keys.sh does the counting on the remote.  The two
 # patterns go ahead of it as the first lines of the probe, quoted by printf %q
@@ -600,10 +630,12 @@ step "Checking whether $TARGET already has API keys ..."
 # this machine, which turned $FISH_RE into an unbound variable here.
 REMOTE_KEY_COUNT="$({ printf 'KEY_RE=%q\nFISH_RE=%q\n' "$KEY_LINE_RE" "$FISH_KEY_LINE_RE"
                       cat "$SCRIPT_DIR/scripts/count-api-keys.sh"; } | ssh "$TARGET" 'bash -s')" \
-    || REMOTE_KEY_COUNT=""
-[[ "$REMOTE_KEY_COUNT" =~ ^[0-9]+$ ]] \
-    || die "Could not tell whether $TARGET already has API keys (its ~/.kiss/api_keys.env or a shell rc file is unreadable, or the probe failed); nothing was copied."
-if ((REMOTE_KEY_COUNT > 0)); then
+    && PROBE_STATUS=0 || PROBE_STATUS=$?
+if ((PROBE_STATUS == 3)); then
+    warn "$TARGET keeps its API keys sealed and did not print them (the reason is above) — keeping them; this machine's are not copied.  If kiss-web there comes up without keys, 'uv run kiss-keys export' in its checkout says why."
+elif ((PROBE_STATUS != 0)) || [[ ! "$REMOTE_KEY_COUNT" =~ ^[0-9]+$ ]]; then
+    die "Could not tell whether $TARGET already has API keys (its key store in ~/.kiss or a shell rc file cannot be read, or the probe failed); nothing was copied."
+elif ((REMOTE_KEY_COUNT > 0)); then
     info "$TARGET already has API keys ($REMOTE_KEY_COUNT found) — keeping them; this machine's are not copied."
 else
     copy_local_api_keys
@@ -658,9 +690,9 @@ bash "$SCRIPT_DIR/scripts/sync-memory.sh" "$TARGET" \
 
 # ---------------------------------------------------------------------------
 # 4d. Sync the autorouter's notes both ways: ~/.kiss/AUTOROUTER.md (the
-#     observed model evidence /rsi7d measures from the task history and the
-#     autorouter SEA splices into its prompt) and ~/.kiss/MODEL_DECISIONS.md
-#     (the routing ledger every autorouter task appends to).  A copy would
+#     observed model evidence the autorouter SEA splices into
+#     its prompt) and ~/.kiss/MODEL_DECISIONS.md (the routing
+#     ledger every autorouter task appends to).  A copy would
 #     clobber what the other machine wrote, so src/kiss/scripts/sync_kiss_notes.py
 #     merges by meaning: the evidence with the later "refreshed" date wins
 #     (same date: the tables' rows are united by model, the bullets united),
@@ -739,6 +771,13 @@ rinfo "Running install.sh ..."
 KISS_SKIP_LAUNCH=1 bash "$REMOTE_DIR/install.sh" --non-interactive
 
 # --- 6a. Python environment ------------------------------------------------
+# ~/.cargo/bin, where an older installer of uv put it, is not on the PATH of
+# this shell.  With no uv on PATH, the one there is what install.sh has just
+# built the app's environment with (it would have put the current uv into
+# ~/.local/bin otherwise): it is taken, and none is downloaded.
+if ! command -v uv >/dev/null 2>&1 && [ -x "$HOME/.cargo/bin/uv" ]; then
+    PATH="$PATH:$HOME/.cargo/bin"
+fi
 if ! command -v uv >/dev/null 2>&1; then
     rinfo "Installing uv ..."
     curl -LsSf https://astral.sh/uv/install.sh | sh >/dev/null
@@ -748,8 +787,20 @@ if [ -d .venv ] && ! .venv/bin/python -c pass >/dev/null 2>&1; then
     rinfo "Removing an unusable .venv ..."
     rm -rf .venv
 fi
+# The first ``uv`` on PATH (~/.local/bin leads it) can be an older one than
+# the uv install.sh has just built the app's environment with in step 5c:
+# install.sh passes over a uv that has no Python the app runs on or cannot
+# read its lock file, for ~/.cargo/bin/uv when that one can (ensure_uv).
+# The older one fails here as well, with "No interpreter found" or, on a
+# lock file a newer uv wrote, "Failed to parse `uv.lock`"; ~/.cargo/bin/uv
+# then builds the environment, unless it is the uv that has just failed.
 rinfo "Building the Python environment (uv sync) ..."
-uv sync
+if ! uv sync; then
+    cargo_uv="$HOME/.cargo/bin/uv"
+    [ -x "$cargo_uv" ] && ! [ "$(command -v uv)" -ef "$cargo_uv" ] || exit 1
+    rinfo "Building it with $cargo_uv instead ..."
+    "$cargo_uv" sync
+fi
 [ -x .venv/bin/kiss-web ] || { echo "ERROR: uv sync did not produce .venv/bin/kiss-web" >&2; exit 1; }
 # Import the model SDKs now: a half-populated environment otherwise only
 # surfaces when a task fails with "Anthropic SDK not installed".
@@ -817,6 +868,18 @@ if ! grep -q "def load_api_keys" \
     ENV_FILE_LINE="EnvironmentFile=-%h/.kiss/api_keys.systemd.env"
     rinfo "Deployed branch predates the canonical key loader;" \
           "keeping the systemd EnvironmentFile for it."
+    # Keys that a newer daemon sealed on this host (api_keys.env.kpq, with
+    # api_keys.env the loader that holds none) are out of this branch's
+    # reach, and so out of the mirror's.  Nothing is exported here: the
+    # program that prints them, ~/.kiss/bin/kiss-keys, runs the source tree
+    # this branch has just replaced.  The service would start without them
+    # and say nothing, so this says it.
+    if [ -e "$HOME/.kiss/api_keys.env.kpq" ]; then
+        rinfo "WARNING: the API keys of this host are sealed in" \
+              "~/.kiss/api_keys.env.kpq, which the deployed branch cannot read:" \
+              "kiss-web starts without them.  'uv run kiss-keys export', run" \
+              "here in a checkout of a current branch, prints them."
+    fi
 fi
 cat > "$HOME/.config/systemd/user/kiss-web.service" <<UNIT
 [Unit]

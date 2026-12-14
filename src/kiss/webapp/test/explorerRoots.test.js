@@ -161,6 +161,23 @@ function addOtherFolder(win, posted, entries) {
     picker.querySelector('#folder-picker-title').textContent,
     'Add Folder to Explorer',
   );
+  // It opens in the flow of the side panel, at the top of the Explorer:
+  // a region named by its title, with nothing modal about it.
+  assert.deepStrictEqual(
+    [
+      picker.getAttribute('role'),
+      picker.getAttribute('aria-labelledby'),
+      picker.parentNode,
+      picker.nextElementSibling,
+    ],
+    [
+      'region',
+      'folder-picker-title',
+      byId(win, 'meta-explorer-pane'),
+      byId(win, 'explorer-tree'),
+    ],
+  );
+  assert.strictEqual(win.document.querySelector('[aria-modal]'), null);
   assert.strictEqual(
     picker.querySelector('.folder-picker-select').textContent,
     'Add Folder',
@@ -455,8 +472,19 @@ async function main() {
       picker.querySelector('#folder-picker-title').textContent,
       'Add Folder to Explorer',
     );
+    // The page beside it stays in use: a press outside it leaves it
+    // open and so does an Escape outside it; an Escape in it closes it
+    // and hands the keyboard back to the row its menu was opened on.
+    for (const type of ['pointerdown', 'mousedown', 'click'])
+      byId(win, 'output').dispatchEvent(new win.MouseEvent(type, {bubbles: true}));
+    key(win, win.document.body, 'Escape');
+    assert.ok(!picker.hidden, 'still open');
+    const pathBox = picker.querySelector('.folder-picker-input');
+    pathBox.focus();
+    assert.strictEqual(key(win, pathBox, 'Escape'), false, 'the Escape is taken');
+    assert.ok(picker.hidden, 'closed');
+    assert.strictEqual(win.document.activeElement, rootRows(win)[0]);
     // ... while the chat header's "Choose ..." keeps its own title.
-    key(win, win.document, 'Escape');
     pick(win, CHOOSE);
     assert.strictEqual(
       picker.querySelector('#folder-picker-title').textContent,
@@ -895,7 +923,8 @@ async function main() {
     assert.strictEqual(lastPickerListing(posted).path, A);
     click(win, picker.querySelector('.folder-picker-up'));
     assert.strictEqual(lastPickerListing(posted).path, '/tmp');
-    key(win, win.document, 'Escape');
+    key(win, picker.querySelector('.folder-picker-input'), 'Escape');
+    assert.ok(picker.hidden);
     win.close();
   });
 
@@ -927,7 +956,8 @@ async function main() {
       opens,
       'no folder was opened as a file',
     );
-    key(win, win.document, 'Escape');
+    key(win, picker.querySelector('.folder-picker-input'), 'Escape');
+    assert.ok(picker.hidden);
     win.close();
   });
 

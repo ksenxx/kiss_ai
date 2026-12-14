@@ -157,10 +157,15 @@ function testCssDockedRulesRequireAnOpenSidebar() {
 
 function testCssSettingsPanelStaysNarrow() {
   const win = styledPage(true, DESKTOP.media);
+  // The panel is a row of the chat pane; its form stops at the bound.
   assert.strictEqual(
-    computed(win, 'settings-panel').width,
-    'min(90vw, var(--settings-panel-w))',
-    'the settings drawer must stay a narrow fixed-width column',
+    win
+      .getComputedStyle(
+        win.document.querySelector('#settings-panel > .sidebar-section'),
+      )
+      .getPropertyValue('padding-right'),
+    'max(16px, calc(100% + 16px - var(--settings-panel-w, 100%)))',
+    'the settings form must stay a narrow fixed-width column',
   );
   assert.match(
     win.getComputedStyle(win.document.body).getPropertyValue('--settings-panel-w'),

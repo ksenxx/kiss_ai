@@ -33,7 +33,8 @@ def fetch_file_tree(
         session: A ``requests`` session carrying the Overleaf cookies.
         host: Overleaf base URL, e.g. ``https://www.overleaf.com``.
         project_id: The project id.
-        timeout: Seconds to wait for the handshake and each frame.
+        timeout: Seconds to wait for the handshake, for the connection,
+            and for the project document once connected.
 
     Returns:
         The ``project`` dict of the ``joinProjectResponse`` event; its
@@ -44,7 +45,8 @@ def fetch_file_tree(
             401 or a redirect to ``/login``).
         requests.HTTPError: The socket.io handshake failed otherwise.
         RuntimeError: The server sent a socket.io error frame.
-        TimeoutError: No frame arrived within *timeout* seconds.
+        TimeoutError: The project document did not arrive within
+            *timeout* seconds of connecting, whatever else did.
     """
     resp = session.get(
         f"{host}/socket.io/1/",
@@ -64,8 +66,14 @@ def fetch_file_tree(
     )
     cookie = "; ".join(f"{c.name}={c.value}" for c in session.cookies)
     with connect(ws_url, additional_headers={"Cookie": cookie}, open_timeout=timeout) as ws:
-        while True:
-            frame = ws.recv(timeout=timeout, decode=True)
+        # One budget for the join: the heartbeats and other events of a live
+        # connection must not renew it.
+        deadline = time.monotonic() + timeout
+        while (remaining := deadline - time.monotonic()) > 0:
+            try:
+                frame = ws.recv(timeout=remaining, decode=True)
+            except TimeoutError:
+                break
             assert isinstance(frame, str)
             if frame.startswith("7:"):
                 raise RuntimeError(f"Overleaf real-time error: {frame}")
@@ -77,6 +85,7 @@ def fetch_file_tree(
                 if event.get("name") == "joinProjectResponse":
                     project: dict[str, Any] = event["args"][0]["project"]
                     return project
+    raise TimeoutError(f"Overleaf did not send the project within {timeout} seconds")
 
 
 def flatten_tree(folder: dict[str, Any], prefix: str = "") -> list[dict[str, str]]:

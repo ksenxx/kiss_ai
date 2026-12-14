@@ -32,6 +32,7 @@ import gc
 import http.server
 import io
 import json
+import logging
 import os
 import shutil
 import signal
@@ -49,6 +50,7 @@ from typing import Any
 
 import pytest
 from PIL import Image, ImageChops, ImageStat
+from playwright.async_api import CDPSession
 from playwright.sync_api import sync_playwright
 
 from kiss.agents.sorcar import web_stealth
@@ -65,6 +67,9 @@ from kiss.server.browser_tab import (
     _CAST_RETRY_MAX,
     _CLOSE_TIMEOUT,
     _INTERRUPT_PROBE_TIMEOUT,
+    _MAX_VIEWPORT_SIDE,
+    _OPEN_TIMEOUT,
+    _TEARDOWN_TIMEOUT,
     _VIEW_RESTORES,
     BrowserTabService,
     _dispatch,
@@ -493,6 +498,9 @@ _DOCUMENTS = {
     "/still": _BOX_PAGE,
     # Black all over, where the pages above are white: told from them by its picture.
     "/dark": "<!doctype html><title>Dark</title><body style='margin:0;background:#000'></body>",
+    # Moves on to "/dark" by itself once the server has answered for "/held.css".
+    "/leaving": "<!doctype html><title>Leaving</title><script>"
+    "fetch('/held.css').then(() => { location.href = '/dark' })</script>",
     # Black too, and not painted before its stylesheet came, which the server holds back.
     "/late": "<!doctype html><link rel=stylesheet href=/held.css><title>Late</title>"
     "<body style='margin:0;background:#000'></body>",
@@ -1329,6 +1337,91 @@ def test_a_tab_shown_while_its_page_navigates_still_gets_frames(
         _wait(lambda: service._pages[tab_id].page.url == "about:blank", "the blank page")
 
 
+@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+def test_a_page_that_moves_on_while_its_state_is_read_is_not_told_under_the_title_it_left(
+    daemon: Any, page_server: str
+) -> None:
+    """The address of a page is never told with the title of the page before it.
+
+    A page's title and its history are asked for one after the other.
+    One that moved on in between used to be told as the new address
+    under the old title.
+    """
+    server, printer = daemon
+    _STYLE_SENT.clear()
+    leaving, dark = page_server + "leaving", page_server + "dark"
+    assert server.browser_tabs.open_for_user(leaving) is True
+    tab_id = _events(printer, "openBrowserTab")[0]["tab_id"]
+    _wait(lambda: _events(printer, "browserState", tab_id=tab_id, title="Leaving"), "the page")
+    asked = Pause(
+        CDPSession.send.__code__, lambda args: args["method"] == "Page.getNavigationHistory"
+    )
+    with asked:
+        # Within the document: its state is read again, the title first.
+        go = {"type": "browserNavigate", "tab_id": tab_id, "action": "go"}
+        server._handle_command({**go, "url": leaving + "#on"})
+        assert asked.paused.wait(30)
+        _STYLE_SENT.set()
+        time.sleep(1)  # the page moves on; the daemon's loop is held and hears of it later
+    _wait(lambda: _events(printer, "browserState", tab_id=tab_id, title="Dark"), "the next page")
+    assert not _events(printer, "browserState", tab_id=tab_id, url=dark, title="Leaving")
+
+
+@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+def test_a_screencast_chrome_will_not_change_is_tried_again_at_one_pace_however_often_it_was_asked(
+    daemon: Any, page_server: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The changes Chrome refused are not tried again each for itself.
+
+    The page's DevTools session is gone though the page is open, so
+    Chrome refuses every change of its screencast.  Each of the five
+    sizes its viewer reported meanwhile used to be tried again for as
+    long as the page was open, five times as often as one.
+    """
+    server, printer = daemon
+    service = server.browser_tabs
+    assert service.open_for_user(page_server) is True
+    tab_id = _events(printer, "openBrowserTab")[0]["tab_id"]
+    viewer = _Viewer(server, printer, tab_id, "c1")
+    viewer.show(500, 400)
+    _wait(viewer.frames, "a frame of the page")
+    session = service._pages[tab_id].cdp
+    assert service._loop is not None and session is not None
+    asyncio.run_coroutine_threadsafe(session.detach(), service._loop).result(10)
+    caplog.set_level(logging.DEBUG, logger="kiss.server.browser_tab")
+
+    def refused() -> int:
+        return len([r for r in caplog.records if "screencast toggle" in r.getMessage()])
+
+    for width in range(510, 560, 10):
+        viewer.show(width, 400)
+    time.sleep(5)  # tried again at the slowest pace by now
+    before, since = refused(), time.monotonic()
+    time.sleep(3 * _CAST_RETRY_MAX)
+    tries, took = refused() - before, time.monotonic() - since
+    assert 1 <= tries <= took / _CAST_RETRY_MAX + 1
+
+
+@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+def test_a_viewer_larger_than_any_screen_is_shown_the_largest_page_there_is(
+    daemon: Any, page_server: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A size the browser takes for no page is cut to the largest it is given.
+
+    Chrome refuses a viewport of more than 10,000,000 pixels a side.
+    The page then kept the size it had while the service took it for
+    the size reported, and no frame of that size ever came.
+    """
+    monkeypatch.setenv("KISS_HEADLESS", "1")
+    server, printer = daemon
+    assert server.browser_tabs.open_for_user(page_server) is True
+    viewer = _Viewer(server, printer, _events(printer, "openBrowserTab")[0]["tab_id"], "c1")
+    viewer.show(20_000_000, 400)
+    viewer.frame((_MAX_VIEWPORT_SIDE, 400), (_MAX_VIEWPORT_SIDE, 400))
+    viewer.show(500, 400)
+    viewer.frame((500, 400), (500, 400))
+
+
 def _hide_xvfb(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Leave the daemon no Xvfb to start: its browser then runs headless.
 
@@ -1884,8 +1977,10 @@ def test_an_interrupt_the_browser_does_not_answer_settles_and_closes_the_tab(
     close fallback, and the wedged tab (and the agent's blocked input
     call behind the watchdog) stayed that way.  Both requests are
     bounded by ``_INTERRUPT_PROBE_TIMEOUT`` now, so the recovery falls
-    through to the bounded close, which takes the page down once the
-    browser answers again.
+    through to the bounded close.  That close used to leave the tab to
+    a browser that might answer again; one that answers a question
+    needing no page no more than the page's is ended now, with its tab
+    (``test_a_browser_that_answers_no_more_is_ended_with_its_driver``).
     """
     server, printer = daemon
     service = server.browser_tabs
@@ -1898,13 +1993,15 @@ def test_an_interrupt_the_browser_does_not_answer_settles_and_closes_the_tab(
     os.kill(pid, signal.SIGSTOP)
     try:
         recovery = asyncio.run_coroutine_threadsafe(service._interrupt(tab_id), loop)
-        # Settled by the probe and close bounds, not by the test's patience.
-        recovery.result(_INTERRUPT_PROBE_TIMEOUT + 3 * _CLOSE_TIMEOUT + 10)
-        assert service._pages[tab_id].closing is True
+        # Settled by the probe, close and teardown bounds, not by the test's patience.
+        bounds = _INTERRUPT_PROBE_TIMEOUT + 3 * _CLOSE_TIMEOUT + 2 * _TEARDOWN_TIMEOUT
+        recovery.result(bounds + 10)
+        # The browser never answered again: it is gone, and so is its tab on every surface.
+        assert _events(printer, "closeBrowserTab", tab_id=tab_id) and not service._pages
+        _wait(lambda: not _runs(pid), "the browser that answers no more to be ended")
     finally:
-        os.kill(pid, signal.SIGCONT)
-    # The close sent to the stopped browser takes the tab down once it answers again.
-    _wait(lambda: _events(printer, "closeBrowserTab", tab_id=tab_id), "the wedged tab to close")
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGCONT)
 
 
 def test_shutdown_settles_an_outstanding_submission(daemon: Any) -> None:
@@ -2099,6 +2196,83 @@ def test_a_popup_that_arrives_while_a_tab_is_being_opened_is_announced_as_a_popu
     assert [
         (e["popup"], e["focus"]) for e in _events(printer, "openBrowserTab", tab_id=asked["tab_id"])
     ] == [(False, False), (False, True)]
+
+
+def _runs(pid: int) -> bool:
+    """Whether the process *pid* still runs: one that has exited does not, reaped or not."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+@pytest.mark.skipif(sys.platform != "linux", reason="SIGSTOP and /proc")
+@pytest.mark.parametrize(
+    ("silent", "then"),
+    [
+        ("driver", "close"),
+        ("driver", "close and shutdown"),
+        ("driver", "open"),
+        ("driver", "open and shutdown"),
+        ("browser", "close"),
+    ],
+)
+def test_a_browser_that_answers_no_more_is_ended_with_its_driver(
+    daemon: Any, page_server: str, monkeypatch: pytest.MonkeyPatch, silent: str, then: str
+) -> None:
+    """The next open launches a browser of its own; the stopped process is never resumed.
+
+    Playwright ends a call that is cancelled once its driver has
+    answered that it is aborted.  The overdue close of a tab waited for
+    that answer with the browser's lifecycle lock held, and a shutdown
+    for the lock.  Bounded, the close still left the page, the browser
+    and the driver the service's: the next open waited for that driver
+    to create its page with the lock held, the open's 90 s and longer
+    than a shutdown waits, and so did every open after it.  A driver
+    whose stop was overdue was left as it was: it kept its browser, and
+    the browser the profile, from any other launch.  Now the call to a
+    page that is overdue (the close of a tab, or an open's new page)
+    has the browser asked a question that needs no page; unanswered,
+    the browser is withdrawn with every tab, its driver killed, and the
+    browser exits with it, or (the one stopped itself) is killed too.
+    """
+    monkeypatch.setenv("KISS_HEADLESS", "1")
+    server, printer = daemon
+    service = server.browser_tabs
+    assert service.open_for_user(page_server) is True
+    assert service.open_for_user(page_server) is True
+    tabs = {event["tab_id"] for event in _events(printer, "openBrowserTab")}
+    browser = _browser_pid(service._profile_dir)
+    assert service._process is not None and service._process[0] == browser
+    driver = service._playwright._impl_obj._connection._transport._proc.pid
+    agent_thread = concurrent.futures.ThreadPoolExecutor(1)
+    stopped = driver if silent == "driver" else browser
+    os.kill(stopped, signal.SIGSTOP)
+    try:
+        started = time.monotonic()
+        opening = None
+        if then.startswith("close"):
+            server._handle_command({"type": "browserClose", "tab_id": min(tabs)})
+        else:
+            opening = agent_thread.submit(service.open_for_user, page_server)
+            _wait(lambda: service._creating, "the open to ask the driver for its page")
+        if then.endswith("shutdown"):
+            service.shutdown()
+        if opening is not None:
+            assert opening.result(_OPEN_TIMEOUT / 2) is False
+        _wait(lambda: not _runs(driver) and not _runs(browser), "the driver and its browser to go")
+        assert time.monotonic() - started < _OPEN_TIMEOUT / 2
+        # Both tabs are gone from every surface, the one not touched included.
+        assert {event["tab_id"] for event in _events(printer, "closeBrowserTab")} == tabs
+        assert service._context is None and not service._pages
+        if not then.endswith("shutdown"):
+            assert service.open_for_user(page_server) is True
+            assert len(service._pages) == 1 and _browser_pid(service._profile_dir) != browser
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(stopped, signal.SIGCONT)
+        agent_thread.shutdown()
 
 
 # ---------------------------------------------------------------------------

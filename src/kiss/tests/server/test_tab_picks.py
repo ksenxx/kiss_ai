@@ -30,6 +30,7 @@ from kiss.agents.sorcar.persistence import _load_model_usage
 from kiss.core.user_config import recent_work_dirs
 from kiss.server.tab_registry import TabRegistry
 from kiss.server.web_server import RemoteAccessServer
+from kiss.tests.server.pause import Pause, Pauses
 from kiss.tests.server.two_client_harness import Client, TwoClientHarness
 
 _HELP = {
@@ -39,6 +40,16 @@ _NEW = {
     "tabId": "t1", "chatId": "", "title": "new chat", "workDir": "", "scopeWorkDir": "",
     "taskId": "",
 }
+
+
+def _always(_locals: dict[str, Any]) -> bool:
+    """Hold whichever thread enters."""
+    return True
+
+
+def _drops_the_picks(frame_locals: dict[str, Any]) -> bool:
+    """Hold the ``TabRegistry.pick`` that drops a tab's folder and model, as a new chat does."""
+    return (frame_locals["work_dir"], frame_locals["model"]) == ("", "")
 
 
 class TestATabsPicks(TwoClientHarness):
@@ -101,7 +112,7 @@ class TestATabsPicks(TwoClientHarness):
 
     def _counted(self, uses: dict[str, int]) -> bool:
         """Whether the models picked were counted as *uses* (a pick is answered, then counted)."""
-        return _load_model_usage() == uses
+        return {model: count for model, (count, _last) in _load_model_usage().items()} == uses
 
     def _chat_of(self, tab_id: str) -> str:
         """The chat that *tab_id* shows."""
@@ -197,6 +208,92 @@ class TestATabsPicks(TwoClientHarness):
         self._pick_both()
         assert self._send(self.phone, type="closeTab", tabId="t1") is None
         assert self._send(self.phone, type="openTab", tabId="t1", title="new chat") == _NEW
+
+    def test_a_new_chat_asked_for_once_a_task_runs_in_the_tab_leaves_the_task_its_tab(self) -> None:
+        """The ``newChat`` of the page that opened ``t1`` is handled once the phone's task runs.
+
+        A page asks for the new chat of a tab right after the ``openTab``
+        that showed the tab on both pages, and the phone's task was
+        admitted in between: its run is held as it starts (``Pause``),
+        the desk's ``newChat`` is handled (the ``pong`` after it) and
+        the run is let go.  Put back to a blank chat then, the tab lost
+        the chat and the picks of the task running in it (and, of a
+        task that streams, every event it had still to send: the tab's
+        subscriptions go with its view).
+        """
+        self._pick_both()
+        server = self.server._agent_server
+        held = Pause(type(server)._run_task_inner.__code__, _always)
+        with held:
+            self.phone.send({"type": "run", "tabId": "t1"} | _HELP)
+            assert held.paused.wait(30.0), "the phone's task was admitted"
+            self.desk.send({"type": "newChat", "tabId": "t1"})
+            self.desk.send({"type": "ping"})
+            self.wait_event(self.desk, "pong")
+            held.release()
+            for page in (self.desk, self.phone):
+                self.wait_for(partial(self._told_the_end, page, "t1"), what=f"{page.name}: the run")
+        assert self._chat_of("t1") and server._tab_chat_views.get("t1") == self._chat_of("t1")
+        assert self.registry.picks("t1") == (self.folder, self.model)
+        assert not self.desk.of_type("showWelcome") + self.phone.of_type("showWelcome")
+
+    def _task_started_while_a_new_chat_is_held(self, held: Pause, admitted: bool) -> str:
+        """Hold the desk's ``newChat`` of ``t1`` at *held*; the phone picks and runs a task then.
+
+        Both pages have the phone's picks before its task is sent.  The
+        task is *admitted* while the new chat is held, or is given two
+        seconds to be (it is not while the new chat holds the daemon's
+        state); the new chat then goes on to its end, and the task to its.
+
+        Returns:
+            The folder the task ran in.
+        """
+        server = self.server._agent_server
+        started = Pause(type(server)._run_task_inner.__code__, _always)
+        with Pauses(held, started):
+            self.desk.send({"type": "newChat", "tabId": "t1"})
+            assert held.paused.wait(30.0), "the desk's new chat got as far as the hold"
+            self._send(self.phone, type="pickWorkDir", tabId="t1", workDir=self.folder)
+            self._send(self.phone, type="selectModel", tabId="t1", model=self.model)
+            for page in (self.desk, self.phone):
+                page.events.clear()
+            self.phone.send({"type": "run", "tabId": "t1"} | _HELP)
+            assert started.paused.wait(30.0 if admitted else 2.0) is admitted
+            held.release()
+            assert started.paused.wait(30.0), "the phone's task was admitted"
+            self.desk.send({"type": "ping"})
+            self.wait_event(self.desk, "pong")
+            started.release()
+            for page in (self.desk, self.phone):
+                self.wait_for(partial(self._told_the_end, page, "t1"), what=f"{page.name}: the run")
+        assert self._chat_of("t1") and server._tab_chat_views.get("t1") == self._chat_of("t1")
+        folder: str = self.phone.of_type("clear", tabId="t1")[-1]["workDir"]
+        return folder
+
+    def test_a_new_chat_drops_no_pick_of_a_task_admitted_since_it_put_the_tab_back(self) -> None:
+        """Sweep 2026-12-13, V5-R4: the picks were dropped after the step that put the tab back.
+
+        The phone's task, admitted between the two, lost the picks it
+        was started with.  Dropped in that one step, they are dropped
+        before the task is admitted or not at all: the tab's picks are
+        those its task ran with.
+        """
+        ran_in = self._task_started_while_a_new_chat_is_held(
+            Pause(TabRegistry.pick.__code__, _drops_the_picks), admitted=False,
+        )
+        kept = self.registry.picks("t1") == (self.folder, self.model)
+        assert kept is (ran_in == self.folder)
+
+    def test_a_new_chat_sends_no_welcome_over_a_task_admitted_while_the_model_was_read(
+        self,
+    ) -> None:
+        """Sweep 2026-12-13, V5-R4: the welcome of the blank chat came once the model was read."""
+        server = self.server._agent_server
+        ran_in = self._task_started_while_a_new_chat_is_held(
+            Pause(type(server)._refresh_default_model.__code__, _always), admitted=True,
+        )
+        assert (ran_in, self.registry.picks("t1")) == (self.folder, (self.folder, self.model))
+        assert not self.desk.of_type("showWelcome") + self.phone.of_type("showWelcome")
 
     def test_a_folder_that_cannot_be_picked_is_refused_to_the_page_that_picked_it(self) -> None:
         self._pick_both()

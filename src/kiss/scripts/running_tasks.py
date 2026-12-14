@@ -69,6 +69,11 @@ SQLITE_MAGIC = b"SQLite format 3\x00"
 UNFINISHED_RESULT = "Agent Failed Abruptly"
 
 
+def _open_without_waiting(path: str, flags: int) -> int:
+    """Opener for ``open``: a named pipe nobody writes to opens at once instead of never."""
+    return os.open(path, flags | getattr(os, "O_NONBLOCK", 0))
+
+
 def is_sqlite_file(path: str) -> bool | None:
     """Report whether a file starts with SQLite's format marker.
 
@@ -86,7 +91,11 @@ def is_sqlite_file(path: str) -> bool | None:
     try:
         if not stat.S_ISREG(os.stat(path).st_mode):
             return False
-        with open(path, "rb") as handle:
+        # What was opened is what is read: a pipe put at the path since the look
+        # above opens at once, and is no more a database than one found there.
+        with open(path, "rb", opener=_open_without_waiting) as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return False
             return handle.read(len(SQLITE_MAGIC)) == SQLITE_MAGIC
     except (FileNotFoundError, NotADirectoryError):
         return False

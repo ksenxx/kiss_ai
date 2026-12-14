@@ -8,11 +8,78 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from kiss.core import singularity
 from kiss.core.models.model_info import _OPENAI_PREFIXES
 
 # The web app's static files (``kiss/webapp/media``), served by the web
 # server and read by the standalone launcher for the app icon.
 MEDIA_DIR = Path(__file__).resolve().parent.parent / "webapp" / "media"
+
+
+def media_dirs() -> list[Path]:
+    """Return the folders the web app's files are in: the released one first.
+
+    An installation with private features (:mod:`kiss.core.singularity`)
+    has a second folder, of the files of those features.
+    """
+    private = singularity.module("webapp")
+    return [MEDIA_DIR] if private is None else [MEDIA_DIR, private.MEDIA]
+
+
+def media_file(name: str) -> Path:
+    """Return where the web app's file *name* is.
+
+    Args:
+        name: The file's path under a folder of :func:`media_dirs`.
+
+    Returns:
+        The file in the first folder that has it; where neither has it,
+        its path in the released folder, which is then no file.
+    """
+    for folder in media_dirs():
+        if (folder / name).is_file():
+            return folder / name
+    return MEDIA_DIR / name
+
+
+def media_sources(name: str) -> list[Path]:
+    """Return the files the content of the web app's file *name* is made of.
+
+    The file itself and, where a private feature has parts of its own
+    in it, the file of those parts: a change of either changes what
+    :func:`media_bytes` returns.
+    """
+    private = singularity.module("webapp")
+    sources = [media_file(name)]
+    if private is not None and (private.FRAGMENTS / name).is_file():
+        sources.append(private.FRAGMENTS / name)
+    return sources
+
+
+def filled_media(name: str, content: bytes) -> bytes:
+    """Return *content*, the bytes of the released file *name*, as a page is to get them.
+
+    A released file holds a line ``@@singularity:<id>@@`` wherever a
+    private feature has a part of its own; an installation with that
+    feature puts the part there, and one without serves the line, a
+    comment, as it is.
+    """
+    private = singularity.module("webapp")
+    return content if private is None else bytes(private.filled(name, content))
+
+
+def media_bytes(name: str) -> bytes:
+    """Return the content of the web app's file *name* as a page is to get it.
+
+    Raises:
+        OSError: There is no such file, or it cannot be read.
+    """
+    return filled_media(name, media_file(name).read_bytes())
+
+
+def media_text(name: str) -> str:
+    """Return :func:`media_bytes` of the text file *name* as a string (UTF-8)."""
+    return media_bytes(name).decode("utf-8")
 
 
 def clip_autocomplete_suggestion(query: str, suggestion: str) -> str:

@@ -16,7 +16,12 @@ from __future__ import annotations
 import ast
 import json
 import shutil
+import subprocess
+import sys
+import threading
+import time
 from pathlib import Path
+from shlex import quote
 from typing import Any
 
 import pytest
@@ -27,6 +32,7 @@ from kiss.agents.seas.skillopt.skillopt_sea import (
     ConstantTarget,
     Env,
     EvalTask,
+    InProcessEnv,
     OptimizeConfig,
     Patch,
     Rollout,
@@ -48,12 +54,14 @@ from kiss.agents.sorcar import sea_commands
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.sea_apply import apply_sea
 from kiss.agents.sorcar.sea_settings import WORKER_DEFAULTS, SeaError
+from kiss.core import stop_signal, tool_interrupt
 from kiss.core.context_compaction import COMPACTION_START_TOKENS, STUB_PREFIX
 from kiss.core.llm_reply import LLMReply, zero_usage
 from kiss.core.tool_verdict import ALLOW, end_run, refuse
 from kiss.tests.agents.seas.sea_contract import assert_worker_contract, tool_names
 from kiss.tests.agents.sorcar.local_model_server import (
     MODEL,
+    ScriptedHandler,
     finish_body,
     serve,
     text_body,
@@ -561,6 +569,21 @@ def test_load_evals_normalizes_and_validates(tmp_path: Path) -> None:
         load_evals(_evals(tmp_path, [{"id": "a", "prompt": "p", "split": "test"}]))
     with pytest.raises(ValueError, match="module:Class"):
         load_evals(_evals(tmp_path, [{"id": "a", "prompt": "p"}], env={"class": "nocolon"}))
+    # A rollout works in <batch>/<id>, beside the batch's rollouts.json: no two in one directory.
+    for ids in (
+        ["one", "./one"],
+        ["a/b", "a"],
+        ["One", "one"],
+        ["rollouts.json"],
+        ["../x"],
+        ["rollouts.json/../one"],  # mkdir makes ``rollouts.json`` on its way to ``one``
+        ["/x"],
+        ["."],
+    ):
+        with pytest.raises(ValueError, match="work directory"):
+            load_evals(_evals(tmp_path, [{"id": i, "prompt": "p"} for i in ids]))
+    with pytest.raises(ValueError, match="a: expect_regex does not compile"):
+        load_evals(_evals(tmp_path, [{"id": "a", "prompt": "p", "expect_regex": "["}]))
     real = load_evals(_EVALS)
     assert len(real.tasks) == 10 and real.rollout["web_tools"] is False
 
@@ -758,6 +781,13 @@ def test_one_round_accepts_a_candidate_that_passes_more_selection_tasks(tmp_path
     text = format_report(report)
     assert "proposal written to" in text and "+Return the exact output." in text
     assert skillopt_sea.status(str(out)).splitlines()[3:] == text.splitlines()[3:]
+    # ``fresh`` leaves a proposal that is not the file this run wrote: another run's, which
+    # accepted the same text for the target since and published it as a run does.
+    published = proposal.read_text(encoding="utf-8")
+    SeaTarget(sea).write_proposal(state["best_text"])
+    run_optimization(_config(tmp_path, sea, evals, "http://unused", max_cost=0.0, fresh=True))
+    assert proposal.read_text(encoding="utf-8") == published
+    assert not (out / "round_01").exists()
 
 
 class MarkerEnv(Env):
@@ -1416,3 +1446,518 @@ def test_analyst_spend_is_charged_to_the_task_under_the_optimizer_model(tmp_path
     assert split[MODEL][0] == pytest.approx(parent.budget_used)
     assert split[MODEL][1] == parent.total_tokens_used
     assert steps == 0  # not agent steps
+
+
+# --------------------------------------------------------------------------
+# Stop, failures inside a batch, and what a run owns in its out_dir
+# --------------------------------------------------------------------------
+
+
+def _gated_handler(held: int) -> Any:
+    """Return a handler class that answers its *held*-th request only once ``gate`` is set."""
+
+    class Gated(ScriptedHandler):
+        calls: list[str] = []
+        started = threading.Event()
+        gate = threading.Event()
+
+        def do_POST(self) -> None:  # noqa: N802
+            self.calls.append(self.path)
+            if len(self.calls) == held:
+                self.started.set()
+                self.gate.wait(60)
+            super().do_POST()
+
+    return Gated
+
+
+def _wait_for(path: Path) -> None:
+    """Wait until *path* exists, a minute at most."""
+    deadline = time.monotonic() + 60
+    while not path.exists():
+        assert time.monotonic() < deadline, f"{path} did not appear"
+        time.sleep(0.02)
+
+
+def _run_in_a_tool_call(stop: threading.Event, outcome: list[Any], fn: Any, *args: Any) -> None:
+    """Call ``fn(*args)`` as a task's thread runs a tool: its Stop bound, inside a tool call."""
+    stop_signal.set_thread_stop_event(stop)
+    token = tool_interrupt.new_tool_call("optimize")
+    tool_interrupt.register_tool_call(token)
+    try:
+        outcome.append(fn(*args))
+    except BaseException as exc:  # noqa: BLE001 - the Stop, which the test asserts on
+        outcome.append(exc)
+    finally:
+        tool_interrupt.unregister_tool_call(token)
+
+
+@pytest.mark.parametrize("signal", ["task", "tool call"])
+def test_a_stop_ends_the_batch_at_once_and_the_next_run_plays_the_round_again(
+    tmp_path: Path, signal: str
+) -> None:
+    """A Stop of the task, or of the tool call, reaches the rollouts on their pool threads.
+
+    Rollout a is done and the model call of rollout b in flight when the
+    Stop comes: the run ends without waiting for the reply, rollout c and
+    the analysts never start, and what a spent is saved.  The round is
+    not history: the next run plays it again, in work directories of
+    its own.
+    """
+    sea = _copy_sh_sea(tmp_path)
+    evals = _evals(tmp_path, [{"id": t, "prompt": f"echo {t}", "expect": [t]} for t in "abc"])
+    handler = _gated_handler(held=2)
+    stop = threading.Event()
+    outcome: list[Any] = []
+    with serve([finish_body("<p>a</p>")], handler) as (url, _):
+        cfg = _config(tmp_path, sea, evals, url)
+        args = (stop, outcome, run_optimization, cfg)
+        thread = threading.Thread(target=_run_in_a_tool_call, args=args)
+        thread.start()
+        try:
+            assert handler.started.wait(60)
+            if signal == "task":
+                stop.set()
+            else:
+                assert tool_interrupt.interrupt_tool_call(thread.ident or 0)
+            thread.join(20)
+            ended = not thread.is_alive()
+        finally:
+            handler.gate.set()
+            thread.join(120)
+    assert ended and len(handler.calls) == 2
+    expected = KeyboardInterrupt if signal == "task" else tool_interrupt.ToolCallInterrupted
+    assert isinstance(outcome[0], expected)
+    out = tmp_path / "out"
+    state = json.loads((out / "state.json").read_text(encoding="utf-8"))
+    assert state["rounds_done"] == 0 and state["history"] == [] and state["total_cost"] > 0
+    rollouts = json.loads((out / "round_01" / "train" / "rollouts.json").read_text())
+    assert [(r["passed"], r["error"]) for r in rollouts] == [
+        (True, ""),
+        (False, "stopped"),
+        (False, "stopped"),
+    ]
+
+    script = [finish_body(f"<p>{t}</p>") for t in "abc"] + [_patches_body()]
+    with serve(script) as (url, _):
+        report = run_optimization(_config(tmp_path, sea, evals, url))
+    assert report["rounds_done"] == 1 and len(report["rounds"]) == 1
+    assert report["rounds"][0]["best_score"] == 1.0
+    assert report["total_cost"] > state["total_cost"]
+    assert (out / "round_01_try2" / "train" / "rollouts.json").exists()
+
+
+def test_a_stop_kills_the_setup_or_the_check_that_is_running(tmp_path: Path) -> None:
+    """A task's command does not hold a stopped batch for as long as it likes to run."""
+    target = load_target(_copy_sh_sea(tmp_path))
+    work = tmp_path / "work"
+    setup = "touch started; sleep 20; touch late"
+    slow = EvalTask(id="slow", prompt="p", setup=setup, check="sleep 20")
+    stop = threading.Event()
+    outcome: list[Any] = []
+    began = time.monotonic()
+    with serve([finish_body("<p>x</p>")]) as (url, requests):
+        cfg = _config(tmp_path, target.path, tmp_path / "unused.json", url)
+        for call in ((run_rollout, target, slow, cfg, work), (verify, slow, "", True, work)):
+            thread = threading.Thread(target=_run_in_a_tool_call, args=(stop, outcome, *call))
+            thread.start()
+            _wait_for(work / "started")
+            stop.set()
+            thread.join(60)
+    assert outcome[0].error == "stopped" and outcome[0].cost == 0.0 and requests == []
+    assert isinstance(outcome[1], subprocess.TimeoutExpired)
+    assert time.monotonic() - began < 15 and not (work / "late").exists()
+
+
+@pytest.mark.parametrize("when", ["before the run", "while a setup runs"])
+def test_a_stop_starts_no_setup_and_no_agent(tmp_path: Path, when: str) -> None:
+    """After a Stop no setup starts, and no agent follows the setup that was running."""
+    release = tmp_path / "release"
+    setup = f"touch started; while [ ! -e {quote(str(release))} ]; do sleep 0.05; done"
+    tasks = [{"id": t, "prompt": "p", "setup": setup} for t in ("one", "two")]
+    stop = threading.Event()
+    outcome: list[Any] = []
+    with serve([finish_body("<p>x</p>")]) as (url, requests):
+        cfg = _config(tmp_path, _copy_sh_sea(tmp_path), _evals(tmp_path, tasks), url)
+        args = (stop, outcome, run_optimization, cfg)
+        thread = threading.Thread(target=_run_in_a_tool_call, args=args)
+        if when == "before the run":
+            stop.set()
+        thread.start()
+        try:
+            if when == "while a setup runs":
+                _wait_for(tmp_path / "out" / "round_01" / "train" / "one" / "started")
+            stop.set()
+        finally:
+            release.touch()
+            thread.join(60)
+    assert isinstance(outcome[0], KeyboardInterrupt) and requests == []
+    started = sorted(path.parent.name for path in (tmp_path / "out").rglob("started"))
+    assert started == ([] if when == "before the run" else ["one"])
+
+
+_GATED_PROMPT_SEA = """
+import os
+import time
+
+from kiss.agents.seas.base.base_sea import BaseSea
+
+
+def note(hook: str) -> None:
+    with open('TMP/hooks.log', 'a') as log:
+        log.write(hook + '\\n')
+
+
+class Sea(BaseSea):
+    def system_prompt(self, system_prompt):
+        note('system_prompt')
+        return 'p'
+
+    def settings(self, settings):
+        return settings | {'tool_profile': 'none'}
+
+    def tools(self, tools):
+        note('tools')
+        return tools
+
+    def prompt(self, prompt):
+        note('prompt')
+        open('TMP/prompt.held', 'w').close()
+        while not os.path.exists('TMP/gate'):
+            time.sleep(0.02)
+        return prompt
+"""
+
+
+def test_a_stop_starts_no_agent_after_the_prompt_hook_and_no_command(tmp_path: Path) -> None:
+    """A Stop pressed while the target's ``prompt()`` runs is seen before the agent starts:
+    none of its other hooks is called after it.  And no check is started after a Stop."""
+    sea = tmp_path / "gated_sea.py"
+    # ``as_posix``: the path goes into string literals, where ``C:\Users`` is a bad escape
+    sea.write_text(_GATED_PROMPT_SEA.replace("TMP", tmp_path.as_posix()), encoding="utf-8")
+    check = EvalTask(id="b", prompt="p", check="touch checked")
+    stop = threading.Event()
+    outcome: list[Any] = []
+    with serve([finish_body("<p>x</p>")]) as (url, requests):
+        cfg = _config(tmp_path, sea, tmp_path / "unused.json", url)
+        rollout = (run_rollout, load_target(sea), EvalTask(id="a", prompt="p"), cfg, tmp_path / "w")
+        thread = threading.Thread(target=_run_in_a_tool_call, args=(stop, outcome, *rollout))
+        thread.start()
+        try:
+            _wait_for(tmp_path / "prompt.held")
+            stop.set()
+        finally:
+            (tmp_path / "gate").touch()
+            thread.join(60)
+        graded = (stop, outcome, verify, check, "", True, tmp_path)
+        thread = threading.Thread(target=_run_in_a_tool_call, args=graded)
+        thread.start()
+        thread.join(60)
+    assert outcome[0].error == "stopped" and requests == []
+    assert (tmp_path / "hooks.log").read_text(encoding="utf-8").split()[-1] == "prompt"
+    assert isinstance(outcome[1], subprocess.TimeoutExpired)
+    assert not (tmp_path / "checked").exists()
+
+
+class SleepingEnv(InProcessEnv):
+    """An in-process env with a batch of its own, which knows nothing of a Stop: it sleeps."""
+
+    def __init__(self, log: str) -> None:
+        super().__init__()
+        self.log = Path(log)
+
+    def rollouts(
+        self, target: Target, tasks: list[EvalTask], cfg: OptimizeConfig, work_root: Path
+    ) -> list[Rollout]:
+        self.log.write_text("started", encoding="utf-8")
+        for _ in range(1200):
+            time.sleep(0.05)
+        return []
+
+
+def test_a_stop_ends_the_batch_of_an_env_that_does_not_watch_for_it(tmp_path: Path) -> None:
+    """The exception a Stop injects into the task's thread is not held back for such an env."""
+    log = tmp_path / "env.log"
+    env = {"class": f"{__name__}:SleepingEnv", "log": str(log)}
+    evals = _evals(tmp_path, [{"id": "a", "prompt": "p"}], env=env)
+    cfg = _config(tmp_path, _copy_sh_sea(tmp_path), evals, "http://unused")
+    outcome: list[Any] = []
+    args = (threading.Event(), outcome, run_optimization, cfg)
+    thread = threading.Thread(target=_run_in_a_tool_call, args=args, daemon=True)
+    thread.start()
+    _wait_for(log)
+    assert tool_interrupt.interrupt_tool_call(thread.ident or 0)
+    thread.join(30)
+    assert isinstance(outcome[0], tool_interrupt.ToolCallInterrupted)
+
+
+_HOLDING_SEA = """
+import os
+import time
+
+from kiss.agents.seas.base.base_sea import BaseSea
+
+
+def hold(gate: str) -> str:
+    '''Wait for the file *gate*, whatever Stop is pressed meanwhile.'''
+    open(gate + '.held', 'w').close()
+    while not os.path.exists(gate):
+        time.sleep(0.05)
+    return 'let go'
+
+
+class Sea(BaseSea):
+    def system_prompt(self, system_prompt):
+        return 'p'
+
+    def settings(self, settings):
+        return settings | {'tool_profile': 'none'}
+
+    def tools(self, tools):
+        return tools + [hold]
+"""
+
+
+def test_a_stop_ends_the_batch_whose_rollout_does_not_end_with_it(tmp_path: Path) -> None:
+    """A tool of the target that does not watch for a Stop holds its rollout, not the batch:
+    after the grace the rollout is reported as stopped and the run ends, the tool still held.
+
+    What the rollout's agent spent before the Stop is charged to the run.  The directory
+    the rollout works in is still its own: a fresh run leaves it while the tool is held,
+    and removes it once the rollout has ended, which asks nothing more of the model."""
+    sea = tmp_path / "holding_sea.py"
+    sea.write_text(_HOLDING_SEA, encoding="utf-8")
+    gate = tmp_path / "gate"
+    evals = _evals(tmp_path, [{"id": "a", "prompt": "Call hold."}])
+    stop = threading.Event()
+    outcome: list[Any] = []
+    out = tmp_path / "out"
+    script = [tool_call_body("hold", {"gate": str(gate)}, 500), finish_body("<p>x</p>")]
+    with serve(script) as (url, requests):
+        cfg = _config(tmp_path, sea, evals, url)
+        fresh = _config(tmp_path, sea, evals, url, max_cost=0.0, fresh=True)
+        args = (stop, outcome, run_optimization, cfg)
+        thread = threading.Thread(target=_run_in_a_tool_call, args=args)
+        thread.start()
+        try:
+            _wait_for(Path(f"{gate}.held"))
+            stop.set()
+            thread.join(skillopt_sea.STOP_GRACE_SECONDS + 30)
+            ended = not thread.is_alive()
+            state = json.loads((out / "state.json").read_text(encoding="utf-8"))
+            rollouts = json.loads((out / "round_01" / "train" / "rollouts.json").read_text())
+            run_optimization(fresh)
+            kept = (out / "round_01" / "train" / "a").is_dir()
+        finally:
+            gate.touch()
+            thread.join(60)
+        deadline = time.monotonic() + 60
+        while (out / "round_01").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+            run_optimization(fresh)
+    assert ended and isinstance(outcome[0], KeyboardInterrupt)
+    assert [(r["passed"], r["error"], r["tokens"]) for r in rollouts] == [(False, "stopped", 600)]
+    assert state["total_cost"] == rollouts[0]["cost"] > 0
+    assert kept and not (out / "round_01").exists() and len(requests) == 1
+    assert json.loads((out / "state.json").read_text(encoding="utf-8"))["total_cost"] == 0.0
+
+
+_STOPPED_CHILD = """
+import sys
+import threading
+import time
+from pathlib import Path
+
+from kiss.agents.seas.skillopt.skillopt_sea import OptimizeConfig, run_optimization
+from kiss.core import stop_signal
+
+
+def press(stop, held):
+    while not held.exists():
+        time.sleep(0.02)
+    stop.set()
+
+
+tmp, url, model = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+stop = threading.Event()
+stop_signal.set_thread_stop_event(stop)
+threading.Thread(target=press, args=(stop, tmp / 'gate.held'), daemon=True).start()
+cfg = OptimizeConfig(
+    target=tmp / 'holding_sea.py', evals=tmp / 'evals.json', out_dir=tmp / 'out', model=model,
+    model_config={'base_url': url, 'api_key': 'local'}, max_workers=1, max_steps=5,
+)
+try:
+    run_optimization(cfg)
+except KeyboardInterrupt:
+    print('stopped')
+"""
+
+
+def test_a_rollout_left_running_does_not_keep_its_process_from_exiting(tmp_path: Path) -> None:
+    """The process of a stopped run exits while the tool that ignored the Stop is still held.
+
+    (A child that does not exit is killed at the timeout, which fails the test.)"""
+    (tmp_path / "holding_sea.py").write_text(_HOLDING_SEA, encoding="utf-8")
+    _evals(tmp_path, [{"id": "a", "prompt": "Call hold."}])
+    gate = tmp_path / "gate"
+    script = [tool_call_body("hold", {"gate": str(gate)}, 500), finish_body("<p>x</p>")]
+    with serve(script) as (url, _):
+        child = subprocess.run(
+            [sys.executable, "-c", _STOPPED_CHILD, str(tmp_path), url, MODEL],
+            capture_output=True,
+            text=True,
+            timeout=skillopt_sea.STOP_GRACE_SECONDS + 90,
+        )
+    assert child.returncode == 0 and "stopped" in child.stdout, child.stderr
+    assert Path(f"{gate}.held").exists() and not gate.exists()
+
+
+def test_a_setup_or_a_check_that_fails_is_a_failed_rollout_of_a_batch_that_goes_on(
+    tmp_path: Path,
+) -> None:
+    """The batch's other rollouts are graded, and what every agent spent is counted."""
+    sea = _copy_sh_sea(tmp_path)
+    evals = _evals(
+        tmp_path,
+        [
+            {"id": "ok", "prompt": "echo ok", "expect": ["ok"]},
+            {"id": "no-setup", "prompt": "echo ok", "setup": "exit 3"},
+            {"id": "no-check", "prompt": "echo ok", "check": "true\0"},  # cannot be started
+        ],
+    )
+    script = [finish_body("<p>ok</p>"), finish_body("<p>ok</p>"), _patches_body()]
+    with serve(script) as (url, requests):
+        report = run_optimization(_config(tmp_path, sea, evals, url))
+    assert len(requests) == 4  # two agents (the setup that failed started none), two analysts
+    assert report["rounds"][0]["best_results"] == {"ok": True, "no-setup": False, "no-check": False}
+    rollouts = json.loads((tmp_path / "out" / "round_01" / "train" / "rollouts.json").read_text())
+    assert [r["verdict"].split(":")[0] for r in rollouts] == [
+        "pass",
+        "setup failed",
+        "check could not run",
+    ]
+    assert [r["cost"] > 0 for r in rollouts] == [True, False, True]
+    assert report["total_cost"] > rollouts[0]["cost"] + rollouts[2]["cost"]
+
+
+@pytest.mark.parametrize("same_path", [True, False])
+def test_a_changed_eval_set_starts_over_in_work_directories_of_its_own(
+    tmp_path: Path, same_path: bool
+) -> None:
+    """An eval set edited in place, or another one with the same ids, is measured from scratch.
+
+    Not resumed from the rounds and the spend of the earlier set, and not
+    graded on the files its tasks left in their work directories.
+    """
+    sea = _copy_sh_sea(tmp_path)
+    task = {"id": "simple", "prompt": "do nothing", "check": "test -f made"}
+    script = [finish_body("<p>done</p>"), _patches_body()]
+    with serve(script) as (url, _):
+        evals = _evals(tmp_path, [task | {"setup": "touch made"}])
+        first = run_optimization(_config(tmp_path, sea, evals, url))
+    changed = tmp_path / ("evals.json" if same_path else "other.json")
+    changed.write_text(json.dumps({"tasks": [task]}), encoding="utf-8")
+    with serve(script) as (url, requests):
+        second = run_optimization(
+            _config(tmp_path, sea, changed, url, max_cost=first["total_cost"])
+        )
+    assert first["rounds"][0]["best_score"] == 1.0 and len(requests) == 2
+    assert second["rounds_done"] == 1 and second["rounds"][0]["best_score"] == 0.0
+    log = (tmp_path / "out" / "log.txt").read_text(encoding="utf-8")
+    assert log.count(" target=") == 2 and "starting over" in log  # the log goes on, as before
+
+
+def test_fresh_removes_what_the_earlier_run_made_and_nothing_else(tmp_path: Path) -> None:
+    """``fresh`` clears a run's state, log and rounds, by the run's own record of what it
+    made; whatever else ``out_dir`` holds stays, a round's name or a log's notwithstanding."""
+    sea = _copy_sh_sea(tmp_path)
+    evals = _evals(tmp_path, [{"id": "a", "prompt": "echo a", "expect": ["a"]}])
+    out = tmp_path / "out"
+    others = ("round_notes", "round_01", "round_07")
+    for name in others:
+        (out / name).mkdir(parents=True)
+        (out / name / "mine.txt").write_text("keep", encoding="utf-8")
+    (out / "log.txt").write_text("someone else's\n", encoding="utf-8")
+    cfg = _config(tmp_path, sea, evals, "http://unused", max_cost=0.0, fresh=True)
+    assert run_optimization(cfg)["rounds_done"] == 0  # no earlier run: nothing to clear
+    assert run_optimization(cfg)["rounds_done"] == 0  # a run that made a log and no round
+    with serve([finish_body("<p>a</p>"), _patches_body()]) as (url, _):
+        report = run_optimization(_config(tmp_path, sea, evals, url))
+    assert report["rounds_done"] == 1  # in a directory of its own making: ``round_01`` is taken
+    assert (out / "round_01_try2" / "train" / "rollouts.json").exists()
+    assert run_optimization(cfg)["rounds_done"] == 0
+    names = ["log.txt", "log_2.txt", *sorted(others), "state.json"]  # a log of its own name
+    assert sorted(p.name for p in out.iterdir()) == names
+    assert [sorted(p.name for p in (out / name).iterdir()) for name in others] == [["mine.txt"]] * 3
+    assert (out / "log.txt").read_text(encoding="utf-8") == "someone else's\n"
+    assert len((out / "log_2.txt").read_text(encoding="utf-8").splitlines()) == 2  # the last run's
+    (out / "state.json").write_text("[]", encoding="utf-8")  # not a run's: someone else's file
+    with pytest.raises(ValueError, match="not the state of a SkillOpt run"):
+        run_optimization(cfg)
+    assert (out / "state.json").read_text(encoding="utf-8") == "[]"
+
+    # A log is the run's once the run has made it: a run that ended before its first line
+    # recorded no name for someone else's file to take.  And the log beside a state that
+    # lists none (of a version that kept no record) is not the run's either.
+    other = tmp_path / "other"
+    resumed = _config(tmp_path, sea, evals, "http://unused", max_cost=0.0, out_dir=other)
+    skillopt_sea.Optimizer(resumed)
+    state = json.loads((other / "state.json").read_text(encoding="utf-8"))
+    assert state.pop("made") == ["log.txt"] and (other / "log.txt").read_text() == ""
+    (other / "state.json").write_text(json.dumps(state), encoding="utf-8")
+    (other / "log.txt").write_text("someone else's\n", encoding="utf-8")
+    assert run_optimization(resumed)["rounds_done"] == 0
+    assert (other / "log.txt").read_text(encoding="utf-8") == "someone else's\n"
+    assert len((other / "log_2.txt").read_text(encoding="utf-8").splitlines()) == 2
+
+
+def _save_until(optimizer: Any, done: threading.Event, saves: list[int]) -> None:
+    """Thread body: save *optimizer*'s state until *done*; one entry of *saves* per save made."""
+    while not done.is_set():
+        optimizer._save()
+        saves.append(1)
+
+
+def test_one_run_at_a_time_per_out_dir_and_status_reads_a_whole_state(tmp_path: Path) -> None:
+    """A second run in an ``out_dir`` is refused; ``status`` never reads half a save."""
+    sea = _copy_sh_sea(tmp_path)
+    evals = _evals(tmp_path, [{"id": "a", "prompt": "echo a", "expect": ["a"]}])
+    handler = _gated_handler(held=1)
+    outcome: list[Any] = []
+    with serve([finish_body("<p>a</p>"), _patches_body()], handler) as (url, _):
+        cfg = _config(tmp_path, sea, evals, url)
+        args = (threading.Event(), outcome, run_optimization, cfg)
+        thread = threading.Thread(target=_run_in_a_tool_call, args=args)
+        thread.start()
+        try:
+            assert handler.started.wait(60)
+            (tmp_path / "link").symlink_to(tmp_path / "out")  # the same directory by another name
+            again = _config(tmp_path, sea, evals, url, max_cost=0.0, out_dir=tmp_path / "link")
+            with pytest.raises(ValueError, match="another optimization is running"):
+                run_optimization(again)
+            # Another directory, the same target: the two would write one ``.proposed``.
+            other = _config(tmp_path, sea, evals, url, max_cost=0.0, out_dir=tmp_path / "other")
+            with pytest.raises(ValueError, match="another optimization of .* is running"):
+                run_optimization(other)
+        finally:
+            handler.gate.set()
+            thread.join(120)
+    assert outcome[0]["rounds_done"] == 1
+
+    optimizer = skillopt_sea.Optimizer(cfg)
+    entry = dict(optimizer.state["history"][0], reason="r" * 500)
+    optimizer.state["history"] = [entry] * 2000
+    done = threading.Event()
+    saves: list[int] = []
+    saver = threading.Thread(target=_save_until, args=(optimizer, done, saves))
+    saver.start()
+    try:
+        deadline = time.monotonic() + 60
+        for read in range(1, 21):  # each after a save more, while the saver writes the next
+            while len(saves) < read and time.monotonic() < deadline:
+                time.sleep(0.001)
+            assert skillopt_sea.status(str(tmp_path / "out")).startswith("target: ")
+    finally:
+        done.set()
+        saver.join(60)
+    assert not saver.is_alive() and len(saves) >= 20  # a saver that failed saved no more

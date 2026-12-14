@@ -542,9 +542,10 @@ test('a double-click on an id selects it and leaves the message box as it was: t
   assert.strictEqual(inp.value, 'task-1');
   selection.removeAllRanges();
 
-  // An example command is a line to run, not a text to copy: a
-  // double-click leaves it in the box.
-  const example = doc.querySelector('#meta-schedule .meta-example-cmd');
+  // An example command (the Schedule tab's) is a line to run, not a
+  // text to copy: a double-click leaves it in the box.
+  doc.getElementById('meta-schedule-tab').click();
+  const example = doc.querySelector('#meta-schedule-pane .meta-example-cmd');
   inp.value = '';
   pointerClick(win, example);
   secondClick(example);
@@ -1560,6 +1561,33 @@ test('the Tags row follows the task, its machine and the daemon connection', () 
     [tagsRow(win).chips, tagsRow(win).locked],
     [['review'], false],
     'the new task\u2019s row is not locked by the edit of the task left',
+  );
+  // A new chat is opened on the machine picked in the header from the
+  // chat on it: the task left is asked of no daemon on the way, least of
+  // all this one, which holds no row of it and would answer "You do not
+  // have access to this.".
+  send(win, {
+    type: 'machines',
+    machines: [
+      {name: 'box-a', local: true, status: 'reachable'},
+      {name: 'remote-1', status: 'reachable'},
+    ],
+  });
+  send(win, {type: 'machineChanged', machine: 'remote-1'});
+  send(win, {
+    type: 'task_events',
+    tabId: wv.TAB,
+    chat_id: 'chat-2',
+    task_id: 'task-2',
+    task: 'a task',
+    events: [{type: 'task_settings', settings: Object.assign({}, SETTINGS, {task_id: 'task-2'})}],
+  });
+  const before = wv.posted.length;
+  click(win, doc.getElementById('new-chat-btn'));
+  assert.deepStrictEqual(
+    tagCommands(wv.posted.slice(before), 'getTaskTags'),
+    [],
+    'a new chat asks nobody for the tags of the task left',
   );
 });
 

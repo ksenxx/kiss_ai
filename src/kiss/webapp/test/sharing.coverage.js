@@ -3,31 +3,28 @@
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
 
-// Coverage gate of sharing: every byte of every code line of the
-// regions of media/main.js fenced by `// sharing-coverage:start` /
-// `// sharing-coverage:end` (the Share line of a row menu and its
-// dialog, the mark of a shared row, the projects the Sharing filter
-// lists, and the tab of a chat another user shared) must have run, so
-// an untaken arm of a `?:`, `||` or `&&` fails the gate as an untested
-// line does.
+// Coverage gate of the regions of media/main.js fenced by
+// `// sharing-coverage:start` / `// sharing-coverage:end`: the answers
+// a page sends to the question of a running task and holds for it,
+// what the page does with the `access` a daemon states for the chats,
+// tasks and projects it lists, and the two menus of the Chats panel
+// under a window that changes size.  Every byte of every code line of
+// the 24 regions must have run, so an untaken arm of a `?:`, `||` or
+// `&&` fails the gate as an untested line does.
 //
 // The functional jsdom suites are run in turn and their coverage is
-// added up: test/sharing.test.js (the menus, the dialog and the
-// marks), test/sharedTab.test.js (the tab) and
-// test/historySharingFilter.test.js (the filter).
+// added up: test/questionAnswers.test.js (the answers to a question)
+// and test/historyOwnItems.test.js (the items a daemon lists and the
+// menus).
 
 'use strict';
 
 const {gateRegions} = require('./coverage_gate');
 
 gateRegions({
-  testFile: [
-    'sharing.test.js',
-    'sharedTab.test.js',
-    'historySharingFilter.test.js',
-  ],
+  testFile: ['questionAnswers.test.js', 'historyOwnItems.test.js'],
   mark: 'sharing',
   label: 'sharing',
   everyByte: true,
-  targets: [{file: 'main.js', sourceUrl: 'sharing-main.js', regions: 32}],
+  targets: [{file: 'main.js', sourceUrl: 'sharing-main.js', regions: 24}],
 });

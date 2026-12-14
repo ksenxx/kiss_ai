@@ -730,11 +730,11 @@ function testRenamedTabKeepsAccessibleNameInSync() {
 }
 
 function testRemoteControlOrderAndThemeAccessibility() {
-  // The footer must read, in order: burger menu, Task info drawer
-  // toggle, New chat (+), the mic, then the "..." overflow control on
-  // the left; model picker, spinner, send, stop on the right.  The
-  // theme toggle lives in the "..." menu and must be a named,
-  // keyboard-activatable native button.
+  // The footer must read, in order: the button that folds the composer
+  // away, burger menu, Task info drawer toggle, New chat (+), the mic,
+  // then the "..." overflow control on the left; model picker,
+  // spinner, send, stop on the right.  The theme toggle lives in the
+  // "..." menu and must be a named, keyboard-activatable native button.
   const {win} = makePage();
 
   const tools = Array.from(
@@ -743,13 +743,14 @@ function testRemoteControlOrderAndThemeAccessibility() {
   assert.deepStrictEqual(
     tools,
     [
+      'input-drawer-btn',
       'menu-btn',
       'meta-drawer-btn',
       'new-chat-btn',
       'dictate-btn',
       'more-menu-wrap',
     ],
-    'footer tools must keep the order burger, Task info, +, mic, "..."',
+    'footer tools must keep the order fold, burger, Task info, +, mic, "..."',
   );
 
   const actions = Array.from(

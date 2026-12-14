@@ -13,7 +13,9 @@ used to have a way of taking something with it that nobody could get
 back.  The tests here drive the real scripts over real files and real
 databases and assert that nothing is lost:
 
-* ``scripts/install-api-keys.sh``          -- ~/.bashrc is edited, not overwritten;
+* ``scripts/install-api-keys.sh``          -- ~/.bashrc is edited, not overwritten,
+                                              and a sealed key store still
+                                              reaches the shell;
 * ``src/kiss/scripts/remote_config.py``    -- other settings survive, and a file
                                               json cannot read is kept;
 * ``src/kiss/scripts/running_tasks.py``    -- a running task is recognised, so a
@@ -27,6 +29,7 @@ databases and assert that nothing is lost:
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import shutil
@@ -35,16 +38,19 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import kiss.agents.sorcar.persistence as th
+from kiss.agents.sorcar import cron_agent
+from kiss.core import key_store
 from kiss.core.file_lock import lock_exclusive, unlock
 from kiss.core.remote_password import password_accepted
 from kiss.core.utils import atomic_write_text
-from kiss.scripts import running_tasks
+from kiss.scripts import db_fingerprint, running_tasks
 from kiss.tests.conftest import IS_WINDOWS, posix_only
 
 _ROOT = Path(__file__).resolve().parents[4]
@@ -162,6 +168,18 @@ class InstallApiKeysTest(unittest.TestCase):
         self.assertFalse((self.home / ".bashrc.sorcar-tmp").exists())
         self.assertEqual(
             (self.kiss / "api_keys.env").stat().st_mode & 0o077, 0)
+
+    def test_keys_the_daemon_has_sealed_reach_the_shell_through_the_loader(self) -> None:
+        """Once sealed, api_keys.env holds no key: the line in ~/.bashrc must still load them."""
+        key_store.write(self.kiss, "export FOO_API_KEY=secret\n")
+        loader = (self.kiss / "api_keys.env").read_bytes()
+        self.assertNotIn(b"secret", loader)
+
+        self._install()
+
+        self.assertEqual((self.kiss / "api_keys.env").read_bytes(), loader)
+        shell = _run("bash", "-c", '. "$HOME/.bashrc"; printf %s "$FOO_API_KEY"', env=self.env)
+        self.assertEqual((shell.returncode, shell.stdout, shell.stderr), (0, "secret", ""))
 
     def test_the_permissions_of_the_bashrc_are_preserved(self) -> None:
         """The rewrite goes through a copy, which must not change the mode."""
@@ -431,11 +449,45 @@ class RemoteConfigTest(unittest.TestCase):
             sorted(p.name for p in self.tmp.iterdir()),
             [".config.lock", "config.json"])
 
+    @posix_only("needs a named pipe")
+    def test_a_named_pipe_at_a_lock_path_stops_the_deploy_at_once(self) -> None:
+        """Audit K1-11: a lock file is opened for writing, which waits on a pipe for a reader.
+
+        Here the lock beside the file the link names, with the one beside the link
+        held meanwhile, which the web app's saves then waited for in turn.
+        """
+        real = self.tmp / "dotfiles" / "config.json"
+        real.parent.mkdir()
+        real.write_text('{"last_model": "claude-opus-5"}')
+        self.config.symlink_to(real)
+        os.mkfifo(real.parent / ".config.lock")
+
+        try:
+            done = _run(sys.executable, str(_REMOTE_CONFIG), str(self.config), _SERVER, timeout=30)
+        except subprocess.TimeoutExpired:
+            self.fail("remote_config.py blocked opening the pipe")
+
+        self.assertEqual((done.returncode, done.stdout), (1, ""), done.stderr)
+        self.assertIn(os.path.join("dotfiles", ".config.lock"), done.stderr)
+        self.assertEqual(real.read_text(), '{"last_model": "claude-opus-5"}')
+        self.assertEqual(
+            sorted(p.name for p in real.parent.iterdir()), [".config.lock", "config.json"])
+
 
 def _bytes_read() -> int:
     """Return the bytes this process has read so far, from disk or cache (``rchar`` of /proc)."""
     fields = dict(line.split(": ") for line in Path("/proc/self/io").read_text().splitlines())
     return int(fields["rchar"])
+
+
+def _swap_for_a_pipe_until(db: Path, stop: threading.Event) -> None:
+    """Until *stop*: put a named pipe where the database *db* is, and the database back."""
+    pipe, kept = db.with_name("pipe"), db.with_name("kept")
+    while not stop.is_set():
+        os.mkfifo(pipe)
+        os.link(db, kept)
+        os.replace(pipe, db)
+        os.replace(kept, db)
 
 
 class RunningTasksTest(unittest.TestCase):
@@ -622,6 +674,28 @@ class RunningTasksTest(unittest.TestCase):
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertEqual(done.stdout.splitlines()[0], "0", mode)
 
+    @posix_only("needs a named pipe")
+    def test_a_named_pipe_put_at_the_path_meanwhile_is_not_waited_on(self) -> None:
+        """Audit K1-11: the path was looked at, then opened; a pipe put there in between was
+        opened for a writer that never comes."""
+        self._make([("LIVE", 0, 2.0)])
+        looks = (
+            "import sys; from kiss.scripts import running_tasks; "
+            "print({running_tasks.is_sqlite_file(sys.argv[1]) for _ in range(30000)})"
+        )
+        stop = threading.Event()
+        swapper = threading.Thread(target=_swap_for_a_pipe_until, args=(self.db, stop))
+        swapper.start()
+        try:
+            done = _run(sys.executable, "-c", looks, str(self.db), timeout=60)
+        except subprocess.TimeoutExpired:
+            self.fail("is_sqlite_file blocked opening the pipe")
+        finally:
+            stop.set()
+            swapper.join()
+
+        self.assertEqual((done.returncode, done.stdout), (0, "{False, True}\n"), done.stderr)
+
     def test_the_wrong_number_of_arguments_is_a_usage_error(self) -> None:
         """A silent 0 would read as "nothing is running"."""
         done = _run(sys.executable, str(_RUNNING_TASKS))
@@ -695,6 +769,25 @@ class RunningTasksTest(unittest.TestCase):
         con.close()
         for mode in ((), ("--unfinished",)):
             self.assertEqual(self._count("300", *mode)[0], 0, mode)
+
+
+def _take_a_step(con: sqlite3.Connection) -> None:
+    """Commit one more step of task ``T1`` together with its tokens and its event."""
+    with con:
+        con.execute(
+            "UPDATE task_history SET steps = steps + 1, tokens = tokens + 10 WHERE id = 'T1'")
+        con.execute(
+            "INSERT INTO events(task_id, seq, event_json, timestamp)"
+            " SELECT 'T1', steps, '{}', steps FROM task_history WHERE id = 'T1'")
+
+
+def _step_until(db: Path, stop: threading.Event) -> None:
+    """Until *stop*: commit step after step of task ``T1``, as fast as SQLite takes them."""
+    con = sqlite3.connect(db, timeout=60)
+    con.execute("PRAGMA synchronous = OFF")
+    while not stop.is_set():
+        _take_a_step(con)
+    con.close()
 
 
 class FingerprintTest(unittest.TestCase):
@@ -817,6 +910,51 @@ class FingerprintTest(unittest.TestCase):
 
         self.assertEqual(done.returncode, 1)
         self.assertEqual(done.stdout.strip(), "")
+
+    @posix_only("a named pipe is made with mkfifo")
+    def test_a_named_pipe_is_not_waited_on(self) -> None:
+        """Audit K1-11: SQLite opened the pipe for reading and waited for a writer, for good."""
+        self.db.unlink()
+        os.mkfifo(self.db)
+
+        done = _run(sys.executable, str(_FINGERPRINT), str(self.db), timeout=60)
+
+        self.assertEqual((done.returncode, done.stdout), (1, ""))
+        self.assertIn("not a regular file", done.stderr)
+
+    def test_a_database_in_use_is_summarised_as_of_one_moment(self) -> None:
+        """Audit K1-6: each statement read a snapshot of its own, with commits in between.
+
+        The answer then described a database that never was: the steps of one moment
+        beside the events or the digest of a later one.
+        """
+        con = sqlite3.connect(self.db)
+        con.execute("PRAGMA journal_mode=WAL")  # the app's mode: a reader does not block it
+        con.close()
+        quiet = self.tmp / "quiet.db"
+        shutil.copy(self.db, quiet)
+        stop = threading.Event()
+        writer = threading.Thread(target=_step_until, args=(self.db, stop))
+        writer.start()
+        seen: list[str] = []
+        deadline = time.monotonic() + 60
+        try:
+            while len(seen) < 300 or seen[-1] == seen[0]:
+                self.assertLess(time.monotonic(), deadline, "the writer never committed")
+                seen.append(db_fingerprint.fingerprint(str(self.db)))
+        finally:
+            stop.set()
+            writer.join()
+        # Every answer is what a copy nobody else writes to says after as many commits.
+        con = sqlite3.connect(quiet)
+        con.execute("PRAGMA synchronous = OFF")
+        steps = 3
+        for answer in dict.fromkeys(seen):
+            for _ in range(int(answer.split()[1]) - steps):
+                _take_a_step(con)
+            steps = max(steps, int(answer.split()[1]))
+            self.assertEqual(answer, db_fingerprint.fingerprint(str(quiet)))
+        con.close()
 
     def test_a_database_without_a_column_it_reads_is_not_an_answer(self) -> None:
         """A missing column is not the text of its own name.
@@ -970,37 +1108,58 @@ class CarryOverTablesTest(unittest.TestCase):
         """Messages typed into running tasks feed autocomplete; no sync moves them.
 
         Who typed a message comes back with it: a guest's is not the
-        owner's in the replacement.
+        owner's in the replacement.  A message both databases hold is
+        whose it was typed by last (audit K1-7: the later time came back
+        alone, and gave the old machine's use to whoever typed the text
+        on the new one); typed in the same second, it stays whose it is.
         """
         self._make(self.old, {})
         self._make(self.new, {})
         con = sqlite3.connect(self.old)
         con.executemany(
             "INSERT INTO steer_inputs(text, timestamp, user) VALUES (?, ?, ?)",
-            [("focus on the tests", 10.0, "ann@example.org"), ("skip the docs", 20.0, "")],
+            [("focus on the tests", 10.0, "ann@example.org"), ("skip the docs", 20.0, ""),
+             ("rerun the suite", 200.0, "ann@example.org"), ("same second", 50.0, "")],
         )
         con.commit()
         con.close()
         con = sqlite3.connect(self.new)
-        con.execute(
-            "INSERT INTO steer_inputs(text, timestamp) VALUES (?, ?)",
-            ("skip the docs", 30.0),
+        con.executemany(
+            "INSERT INTO steer_inputs(text, timestamp, user) VALUES (?, ?, 'bob@example.org')",
+            [("skip the docs", 30.0), ("rerun the suite", 100.0), ("same second", 50.0)],
         )
         con.commit()
         con.close()
+        carried = [
+            ("focus on the tests", 10.0, "ann@example.org"),
+            ("rerun the suite", 200.0, "ann@example.org"),
+            ("same second", 50.0, "bob@example.org"),
+            ("skip the docs", 30.0, "bob@example.org"),
+        ]
 
+        self.assertIn("1 row(s) restored, 1 counter(s) raised", self._carry().stdout)
+        self.assertEqual(self._steer_inputs(), carried)
+        self.assertIn("0 row(s) restored, 0 counter(s) raised", self._carry().stdout)
+        self.assertEqual(self._steer_inputs(), carried)
+
+        # An old database from before messages recorded who typed them: its owner did.
+        con = sqlite3.connect(self.old)
+        con.execute("ALTER TABLE steer_inputs DROP COLUMN user")
+        con.execute("UPDATE steer_inputs SET timestamp = 300.0 WHERE text = 'skip the docs'")
+        con.commit()
+        con.close()
         self._carry()
+        self.assertEqual(self._steer_inputs(), [*carried[:3], ("skip the docs", 300.0, "")])
 
+    def _steer_inputs(self) -> list[tuple[object, ...]]:
+        """Return the new database's ``(text, timestamp, user)`` messages, by text."""
         con = sqlite3.connect(f"file:{self.new}?mode=ro", uri=True)
         try:
-            rows = con.execute(
+            return con.execute(
                 "SELECT text, timestamp, user FROM steer_inputs ORDER BY text"
             ).fetchall()
         finally:
             con.close()
-        self.assertEqual(rows, [
-            ("focus on the tests", 10.0, "ann@example.org"), ("skip the docs", 30.0, ""),
-        ])
 
     def test_a_tally_of_nothing_is_left_where_it_is(self) -> None:
         """A NULL key matches nothing, so copying it would repeat for ever.
@@ -1259,6 +1418,63 @@ class CarryOverTablesTest(unittest.TestCase):
             ("P1", "Paper", with_key, 1, 200.0), ("P2", "Renamed", "{}", 0, 300.0)])
         self.assertEqual(chats, [("IN", "P1")])
 
+    def _jobs(self, path: Path) -> list[tuple[str, str]]:
+        """Return the scheduled jobs of a database: its ``(id, job)`` rows in list order."""
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            return con.execute("SELECT id, job FROM cron ORDER BY rowid").fetchall()
+        finally:
+            con.close()
+
+    def test_the_scheduled_jobs_come_back(self) -> None:
+        """The jobs of ``kiss-cron`` are the machine's own: the rows of ``cron``.
+
+        No snapshot carries a job to another machine (it would fire on
+        both), so a replacement has none, and it may be from before the
+        jobs were kept in the database.  It gets the table and every job
+        of the replaced database in list order, two under one id
+        included.  A job holds a prompt or a command, so the replacement
+        is made its owner's alone before they are written.  Repeating
+        the carry-over adds nothing, nor does a replaced database from
+        before the table.
+        """
+        jobs = [
+            ("a1", '{"id": "a1", "name": "nightly", "prompt": "summarize the mail"}'),
+            ("b2", '{"id": "b2", "name": "one of a hand-made pair"}'),
+            ("b2", '{"id": "b2", "name": "the other of the pair"}'),
+        ]
+        self._make(self.old, {})
+        self._make(self.new, {})
+        con = sqlite3.connect(self.old)
+        con.executemany("INSERT INTO cron(id, job) VALUES (?, ?)", jobs)
+        con.commit()
+        con.close()
+        con = sqlite3.connect(self.new)
+        con.execute("DROP TABLE cron")
+        con.commit()
+        con.close()
+        os.chmod(self.new, 0o644)
+
+        self.assertIn("3 row(s) restored, 0 counter(s) raised", self._carry().stdout)
+        self.assertEqual(self._jobs(self.new), jobs)
+        if not IS_WINDOWS:  # Windows chmod carries no group/other bits
+            self.assertEqual(stat.S_IMODE(os.stat(self.new).st_mode), 0o600)
+        self.assertIn("0 row(s) restored, 0 counter(s) raised", self._carry().stdout)
+        con = sqlite3.connect(self.old)
+        con.execute("DROP TABLE cron")
+        con.commit()
+        con.close()
+        self.assertIn("0 row(s) restored, 0 counter(s) raised", self._carry().stdout)
+        self.assertEqual(self._jobs(self.new), jobs)
+        # The table the script made is the scheduler's: it lists the jobs.
+        home = self.tmp / "home"
+        home.mkdir()
+        os.replace(self.new, home / "history.db")
+        self.assertEqual(
+            [job["name"] for job in cron_agent.load_jobs(strict=True, home=home)],
+            ["nightly", "one of a hand-made pair", "the other of the pair"],
+        )
+
     def _columns(self, path: Path, table: str) -> list[tuple[object, ...]]:
         """Return the declaration of every column of a table (``PRAGMA table_info``)."""
         con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
@@ -1354,12 +1570,66 @@ class CarryOverTablesTest(unittest.TestCase):
             self.assertEqual(self._columns(self.new, table), self._columns(self.old, table))
         self.assertIn("0 row(s) restored, 0 counter(s) raised", self._carry().stdout)
 
+    def test_the_messages_that_wait_for_an_owner_come_back(self) -> None:
+        """Audit K1-2: a message written with ask starts no task, so its row is its only copy.
+
+        The rows of ``write_requests`` went with the replaced database.  Each comes
+        back whole for a chat that is there, not for one a deletion took, and not
+        over the message its sender has waiting in the replacement by then.  The
+        replacement here is from before the table existed.
+        """
+        self._make(self.old, {})
+        self._make(self.new, {})
+        waiting = [
+            ("KEPT", "bob@example.org", 0, 1, "r1", '{"prompt": "a guest asks"}', 7.0),
+            ("KEPT", "", 1, 0, "r2", '{"prompt": "the owner asks"}', 8.0),
+            ("GONE", "bob@example.org", 0, 0, "r3", '{"prompt": "of a deleted chat"}', 9.0),
+        ]
+        con = sqlite3.connect(self.old)
+        con.executemany("INSERT INTO write_requests VALUES (?, ?, ?, ?, ?, ?, ?)", waiting)
+        con.execute("INSERT INTO deleted_chats VALUES ('GONE', 5000.0)")
+        con.commit()
+        con.close()
+        con = sqlite3.connect(self.new)
+        con.execute("DROP TABLE write_requests")
+        con.executemany(
+            "INSERT INTO task_history(id, timestamp, task, chat_id) VALUES (?, 1.0, 't', ?)",
+            [("k1", "KEPT"), ("g1", "GONE")])
+        con.commit()
+        con.close()
+
+        done = self._carry()
+
+        # The deletion of a chat and the two messages of the chat that is there.
+        self.assertIn(
+            "3 row(s) restored, 0 counter(s) raised, 1 deleted task(s) removed", done.stdout)
+        self.assertEqual(self._waiting(), waiting[:2])
+        self.assertEqual(
+            self._columns(self.new, "write_requests"), self._columns(self.old, "write_requests"))
+        # The guest's message was answered and they wrote another: a repeat leaves it whole.
+        another = ("KEPT", "bob@example.org", 0, 0, "r9", '{"prompt": "another"}', 1.0)
+        con = sqlite3.connect(self.new)
+        con.execute("DELETE FROM write_requests WHERE id = 'r1'")
+        con.execute("INSERT INTO write_requests VALUES (?, ?, ?, ?, ?, ?, ?)", another)
+        con.commit()
+        con.close()
+        self.assertIn("0 row(s) restored, 0 counter(s) raised", self._carry().stdout)
+        self.assertEqual(self._waiting(), [waiting[1], another])
+
+    def _waiting(self) -> list[tuple[object, ...]]:
+        """Return the messages that wait in the new database for an owner, by id."""
+        con = sqlite3.connect(f"file:{self.new}?mode=ro", uri=True)
+        try:
+            return con.execute("SELECT * FROM write_requests ORDER BY id").fetchall()
+        finally:
+            con.close()
+
     def test_a_share_that_does_not_come_back_ends_what_it_allowed(self) -> None:
         """What was added after a task shared in full mode is not shared once that task is gone.
 
         Whoever was shared a task in full mode got a share in full mode
-        of each task they added to its chat after it, and the daemon
-        ends those with the share (``persistence._end_follow_up_shares``).
+        of each task they added to its chat after it, and a daemon that
+        serves several users ends those with the share.
         The replacement shares T1 with Bob, which a deletion the old
         database records takes; the old database shares T2 with him,
         which the replacement does not hold.  Bob's shares of what he
@@ -1460,6 +1730,10 @@ class CarryOverTablesTest(unittest.TestCase):
         took the old database's F -- with F itself, with its chat or
         with the task it was a sub-task of -- is another task, and the
         share of it stays.
+
+        All of it holds for T and F shared with everybody to write with
+        ask: F is not their sharer's (Cy's), so it was added through
+        the share of T as well.
         """
         legacy = (
             "CREATE TABLE task_history (id TEXT PRIMARY KEY, timestamp REAL NOT NULL,"
@@ -1479,8 +1753,14 @@ class CarryOverTablesTest(unittest.TestCase):
             (False, True, [], 0, []), (True, False, [], 0, []), (False, False, [], 1, back),
             (True, False, moved, 1, back),
             *((True, False, later + deletion, 0, back) for deletion in deletions))
-        for case, (old_says, new_says, changes, restored, shared) in enumerate(cases):
-            with self.subTest(old_says=old_says, new_says=new_says, changes=changes):
+        whom = (("bob@example.org", "full"), ("*", "ask"))
+        for case, ((old_says, new_says, changes, restored, bobs), (grantee, mode)) in enumerate(
+            itertools.product(cases, whom)
+        ):
+            shared = [(task_id, grantee) for task_id, _ in bobs]
+            with self.subTest(
+                old_says=old_says, new_says=new_says, changes=changes, grantee=grantee,
+            ):
                 self.old, self.new = self.tmp / f"old{case}.db", self.tmp / f"new{case}.db"
                 for path, says, users in (
                     (self.old, old_says, {"T": "cy@example.org", "F": "bob@example.org"}),
@@ -1503,14 +1783,15 @@ class CarryOverTablesTest(unittest.TestCase):
                 con = sqlite3.connect(self.new)
                 con.execute("ATTACH DATABASE ? AS old", (str(self.old),))
                 for change in changes:
-                    con.execute(change)
+                    con.execute(
+                        change.replace("'bob@example.org', 'full'", f"'{grantee}', '{mode}'"),
+                    )
                 con.commit()
                 con.close()
                 con = sqlite3.connect(self.old)
                 con.executemany(
-                    "INSERT INTO shares VALUES"
-                    " ('task', ?, 'bob@example.org', 'full', 'cy@example.org', 1.0)",
-                    [("T",), ("F",)])
+                    "INSERT INTO shares VALUES ('task', ?, ?, ?, 'cy@example.org', 1.0)",
+                    [("T", grantee, mode), ("F", grantee, mode)])
                 con.commit()
                 con.close()
 
@@ -2009,10 +2290,20 @@ class ReplacementNeverLosesTest(unittest.TestCase):
         self.assertFalse((self.remote_kiss / "history.db-wal").exists())
 
     def test_the_usage_counters_of_the_replaced_database_come_back(self) -> None:
-        """No sync moves them, so a replacement has to carry them over."""
+        """No sync moves them, so a replacement has to carry them over.
+
+        Nor does one move the scheduled jobs: the server keeps its own
+        and gets none of this machine's, which would fire on both.
+        """
         self._make_db(self.local_db, ["L1"], models={"gpt-5.6-sol": 2})
         self._make_db(self.remote_db, ["R1"], work_dir=_SERVER, drop_events=True,
                       models={"claude-opus-5": 40, "gpt-5.6-sol": 1})
+        for path, job_id in ((self.local_db, "laptop-job"), (self.remote_db, "server-job")):
+            con = sqlite3.connect(path)
+            con.execute(
+                "INSERT INTO cron(id, job) VALUES (?, ?)", (job_id, json.dumps({"id": job_id})))
+            con.commit()
+            con.close()
 
         result = self._sync()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -2020,8 +2311,13 @@ class ReplacementNeverLosesTest(unittest.TestCase):
         con = sqlite3.connect(f"file:{self.remote_db}?mode=ro", uri=True)
         tallies = {str(m): int(c) for m, c in
                    con.execute("SELECT model, count FROM model_usage")}
+        server_jobs = [str(row[0]) for row in con.execute("SELECT id FROM cron")]
+        con.close()
+        con = sqlite3.connect(f"file:{self.local_db}?mode=ro", uri=True)
+        laptop_jobs = [str(row[0]) for row in con.execute("SELECT id FROM cron")]
         con.close()
         self.assertEqual(tallies, {"claude-opus-5": 40, "gpt-5.6-sol": 2})
+        self.assertEqual((laptop_jobs, server_jobs), (["laptop-job"], ["server-job"]))
 
     def test_a_running_task_stops_the_replacement(self) -> None:
         """Stopping the web app for the swap would kill it mid-step.

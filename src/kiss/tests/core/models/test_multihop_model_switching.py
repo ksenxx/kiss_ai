@@ -127,11 +127,11 @@ def _make_v2() -> OpenAICompatibleModel2:
     """Build a live Responses-API model against api.openai.com.
 
     Returns:
-        An (uninitialized) ``OpenAICompatibleModel2`` for ``gpt-5-mini``
+        An (uninitialized) ``OpenAICompatibleModel2`` for ``gpt-5.4-mini``
         with low reasoning effort, so reasoning items appear in history.
     """
     return OpenAICompatibleModel2(
-        model_name="gpt-5-mini",
+        model_name="gpt-5.4-mini",
         base_url="https://api.openai.com/v1",
         api_key=os.environ["OPENAI_API_KEY"],
         model_config={"reasoning_effort": "low"},

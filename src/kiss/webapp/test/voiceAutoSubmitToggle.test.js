@@ -63,6 +63,20 @@ function caret(win, start, end) {
   inp.setSelectionRange(start, end === undefined ? start : end);
 }
 
+/** Tell the page that a sibling tab stored `value` as the setting. */
+function tellOfSiblingChange(win, value) {
+  const evt = new win.Event('storage');
+  evt.key = AUTO_SUBMIT_KEY;
+  evt.newValue = value;
+  win.dispatchEvent(evt);
+}
+
+/** A sibling tab stores `value` (the store is shared) and the page is told. */
+function storedElsewhere(win, value) {
+  win.localStorage.setItem(AUTO_SUBMIT_KEY, value);
+  tellOfSiblingChange(win, value);
+}
+
 async function main() {
   await test('the settings panel exposes an "Auto submit spoken task" select', () => {
     const {win} = makePage();
@@ -293,10 +307,7 @@ async function main() {
     const sel = toggle(win);
     assert.strictEqual(sel.value, 'on');
 
-    const evt = new win.Event('storage');
-    evt.key = AUTO_SUBMIT_KEY;
-    evt.newValue = 'off';
-    win.dispatchEvent(evt);
+    storedElsewhere(win, 'off');
     assert.strictEqual(sel.value, 'off', 'the select must follow the change');
 
     posted.length = 0;
@@ -304,12 +315,32 @@ async function main() {
     assert.strictEqual(posted.filter(m => m.type === 'submit').length, 0);
     assert.strictEqual(input(win).value, 'drafted elsewhere');
 
-    const back = new win.Event('storage');
-    back.key = AUTO_SUBMIT_KEY;
-    back.newValue = 'on';
-    win.dispatchEvent(back);
+    storedElsewhere(win, 'on');
     assert.strictEqual(sel.value, 'on');
   });
+
+  await test(
+    'a sibling tab\'s changes told late do not undo a newer choice made ' +
+      'here',
+    async () => {
+      const page = await makeLivePage();
+      const {win, posted} = page;
+      // The sibling turns the setting off and on again.  This tab is
+      // told of neither before its user turns the setting off: the last
+      // write, which no storage event reports to the tab that made it.
+      win.localStorage.setItem(AUTO_SUBMIT_KEY, 'off');
+      win.localStorage.setItem(AUTO_SUBMIT_KEY, 'on');
+      setToggle(win, 'off');
+      tellOfSiblingChange(win, 'off');
+      tellOfSiblingChange(win, 'on');
+      assert.strictEqual(toggle(win).value, 'off');
+      assert.strictEqual(win.localStorage.getItem(AUTO_SUBMIT_KEY), 'off');
+      posted.length = 0;
+      dictate(page, 'draft only');
+      assert.strictEqual(posted.filter(m => m.type === 'submit').length, 0);
+      assert.strictEqual(input(win).value, 'draft only');
+    },
+  );
 
   await test('an unrelated storage key never disturbs the setting', async () => {
     const page = await makeLivePage({stored: 'off'});

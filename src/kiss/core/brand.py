@@ -29,7 +29,7 @@ BRAND_FILE = _MEDIA_DIR / "brand.json"
 
 DEFAULT_BRAND: dict[str, str] = {
     "product_name": "KISS Sorcar",
-    "short_name": "KISS",
+    "short_name": "Sorcar",
     "tagline": "Your SI assistant. Ask me anything!",
     # The whole brand-specific part of the prompt's identity line: who the
     # agent is and where its code and website live.  A white-label brand

@@ -399,19 +399,20 @@ async function main() {
     });
     const btn = win.document.querySelector('.remote-url-copy');
     assert.ok(btn, 'the bar has its copy button');
-    // The icons as the DOM serializes them (self-closing tags expand).
-    const probe = win.document.createElement('span');
-    probe.innerHTML = win.PanelCopy.PANEL_COPY_SVG;
-    const copySvg = probe.innerHTML;
-    probe.innerHTML = win.PanelCopy.PANEL_CHECK_SVG;
-    const checkSvg = probe.innerHTML;
+    // Its icon is that of a panel's copy button, which is wired the
+    // same way.
+    const probe = win.document.createElement('div');
+    win.PanelCopy.addCopyButton(probe);
+    const copySvg = probe.querySelector('.panel-copy-btn').innerHTML;
+    assert.ok(copySvg.startsWith('<svg'), 'a copy button shows an icon');
     assert.strictEqual(btn.innerHTML, copySvg);
     assert.strictEqual(btn.getAttribute('aria-label'), 'Copy URL to clipboard');
     const timers = captureTimers(win);
     click(win, btn);
     await sleep(0);
     assert.deepStrictEqual(copied, ['https://words.trycloudflare.com']);
-    assert.strictEqual(btn.innerHTML, checkSvg);
+    assert.ok(btn.innerHTML.startsWith('<svg'), 'another icon says so');
+    assert.notStrictEqual(btn.innerHTML, copySvg);
     assert.ok(btn.classList.contains('copied'));
     // The 1500 ms revert timer is fired instead of waited for.
     timers.find(t => t.ms === 1500).cb();

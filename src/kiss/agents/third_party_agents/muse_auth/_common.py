@@ -16,6 +16,7 @@ import json
 import os
 import re
 import socket
+import time
 from pathlib import Path
 from typing import Any
 
@@ -132,31 +133,34 @@ def valid_token_endpoint(service: str, url: Any) -> bool:
         return True
     allowed = TOKEN_ENDPOINT_HOSTS.get(service)
     if allowed is None:
-        # Scratch validation enrollments (msteams-pending) pin the same
-        # token endpoints as their root service.
+        # An account's entry (msteams-work) and a scratch validation
+        # enrollment (msteams-pending) pin the same token endpoints as
+        # their root service.
         allowed = TOKEN_ENDPOINT_HOSTS.get(service_root(service), ())
     return parsed.scheme == "https" and host in allowed
-
-# Services that enroll one vault entry per workspace/account (slack)
-# or use a scratch ``<root>-pending`` enrollment to validate a
-# candidate credential without touching the live one (telegram,
-# msteams); a ``<root>-<suffix>`` service name inherits the root's
-# hosts, token endpoints, and action-classification rules.
-_WORKSPACE_SERVICE_ROOTS = ("slack", "telegram", "msteams")
 
 
 def service_root(service: str) -> str:
     """Return the base service a (possibly suffixed) name derives from.
 
+    Every connector enrolls one vault entry per account: ``<root>`` for
+    the account ``default`` and ``<root>-<account>`` for another one
+    (``telegram-work``; a Slack workspace is ``slack-<slug>-<hash>``),
+    and some use a scratch ``<root>-pending-<hex>`` enrollment to
+    validate a candidate credential without touching the live one.  No
+    root contains ``-``, so a ``<root>-<suffix>`` name inherits the
+    root's hosts, token endpoints, and action-classification rules.
+
     Args:
         service: Connector service name (e.g. ``"telegram-pending"``).
 
     Returns:
-        The root name when the prefix is a known workspace/scratch
-        root, else *service* unchanged.
+        The root name when the prefix is a known service (a key of
+        :data:`SERVICE_HOSTS` or :data:`TOKEN_ENDPOINT_HOSTS`), else
+        *service* unchanged.
     """
     root = service.split("-", 1)[0]
-    return root if root in _WORKSPACE_SERVICE_ROOTS else service
+    return root if root in SERVICE_HOSTS or root in TOKEN_ENDPOINT_HOSTS else service
 
 
 # The exact grammar a candidate-validation scratch service is minted
@@ -334,11 +338,18 @@ SURROGATE_PREFIX = "muse-sgt."
 # v8: the ``generation`` op, which an enrollment interrupted mid-store
 # asks to learn whether the store landed; v9: the ``token_status`` op
 # and the ``client_secret`` of an ``oauth2_refresh_token`` credential,
-# without which a v8 daemon's refresh of a Google token is refused).
+# without which a v8 daemon's refresh of a Google token is refused;
+# v10: Slack's ``users.conversations`` as a read, which a v9 daemon
+# classes as a write and so refuses the recent-messages reader on a
+# workspace without a write grant; v11: the ``generation`` of
+# ``clear_credentials``, which a v10 daemon ignores and so removes a
+# sign-in that was saved while a disconnect of the account ran; v12:
+# the ``deadline`` of a request, which a v11 daemon ignores and so
+# sends a write after its caller has timed out and reported a failure).
 # The client restarts a running daemon whose ``status`` reports an
 # older protocol, so a detached pre-upgrade daemon cannot serve new
 # clients.
-PROTOCOL_VERSION = 9
+PROTOCOL_VERSION = 12
 
 # One JSON object per line; requests carrying request/response bodies
 # are base64-encoded, so cap the frame to keep the daemon safe from
@@ -410,22 +421,54 @@ def muse_auth_dir() -> Path:
 def socket_path() -> Path:
     """Return the daemon's Unix socket path.
 
-    Unix socket paths are limited to ~104 bytes; when the natural
-    location under ``KISS_HOME`` is too long (deep pytest temp dirs),
-    fall back to a per-user, per-home path in ``/tmp`` derived from a
-    hash of ``KISS_HOME`` so client and daemon always agree.
+    Unix socket paths are limited to ~104 bytes (of the encoded path,
+    not characters: a home with non-ASCII names is longer than it
+    looks); when the natural location under ``KISS_HOME`` is too long
+    (deep pytest temp dirs), fall back to a per-user, per-home path in
+    ``/tmp`` derived from a hash of ``KISS_HOME`` so client and daemon
+    always agree.
 
     Returns:
         Path the daemon binds and clients connect to.
     """
     natural = muse_auth_dir() / "authd.sock"
-    if len(str(natural)) <= 90:
+    if len(os.fsencode(natural)) <= 90:
         return natural
-    digest = hashlib.sha256(str(kiss_home()).encode()).hexdigest()[:12]
+    digest = hashlib.sha256(os.fsencode(kiss_home())).hexdigest()[:12]
     # Windows has no os.getuid (and no Unix sockets): there the path is
     # only ever probed for existence, never bound.
     uid = os.getuid() if hasattr(os, "getuid") else 0
     return Path(f"/tmp/kiss-muse-{uid}-{digest}.sock")
+
+
+def listener_alive(path: Path) -> bool:
+    """Return whether a Unix listener is bound and listening at *path*.
+
+    One non-blocking connect, so the probe never waits: a blocking
+    connect to a listener whose accept backlog is full sleeps until the
+    listener accepts, with no deadline.  A full backlog answers
+    ``EAGAIN`` instead, which only a live listener does, so it counts
+    as alive; a socket file nobody listens on refuses the connect.
+
+    Args:
+        path: The socket path to probe.
+
+    Returns:
+        True when a listener accepted or queued the probe; False when
+        the path is absent, refuses, or the platform has no
+        Unix-domain sockets.
+    """
+    if not hasattr(socket, "AF_UNIX"):
+        return False
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        probe.setblocking(False)
+        try:
+            probe.connect(str(path))
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+    return True
 
 
 def canonical_host(host: str) -> str:
@@ -448,6 +491,14 @@ def canonical_host(host: str) -> str:
     return host.lower().removesuffix(".")
 
 
+# A ``host:port`` / ``[ipv6]:port`` allowlist entry.  The bracket
+# alternative accepts any IPv6 spelling — IPv4-mapped
+# (``::ffff:127.0.0.1``) and zone/scoped literals with RFC-6874
+# ZoneIDs (``fe80::1%25eth-0``); the daemon validates the bracket
+# contents as a real IP before enrolling it.
+HOST_PORT_RE = re.compile(r"(?P<host>\[[^\]]+\]|[^:]+):(?P<port>[0-9]{1,5})")
+
+
 def canonical_host_entry(entry: str) -> str:
     """Canonicalize an allowlist entry that may carry a ``:port`` suffix.
 
@@ -462,11 +513,7 @@ def canonical_host_entry(entry: str) -> str:
         The canonical entry.
     """
     lowered = entry.strip().lower()
-    # The bracket alternative accepts any IPv6 spelling — IPv4-mapped
-    # (``::ffff:127.0.0.1``) and zone/scoped literals with RFC-6874
-    # ZoneIDs (``fe80::1%25eth-0``); the daemon validates the bracket
-    # contents as a real IP before enrolling it.
-    match = re.fullmatch(r"(?P<host>\[[^\]]+\]|[^:]+):(?P<port>[0-9]{1,5})", lowered)
+    match = HOST_PORT_RE.fullmatch(lowered)
     if not match:
         return canonical_host(lowered)
     # Normalize the port to its integer form so a leading-zero entry
@@ -743,6 +790,7 @@ _SLACK_READ_API_METHODS = frozenset(
         "search.messages",
         "team.info",
         "usergroups.list",
+        "users.conversations",
         "users.info",
         "users.list",
         "users.lookupByEmail",
@@ -797,7 +845,10 @@ def request_action(service: str, method: str, path: str) -> str:
     Returns:
         ``"read"`` or ``"write"``.
     """
-    if service == "slack" or service.startswith("slack-"):
+    # The rules are the API's, so an account's entry (``discord-work``)
+    # is classified as its root service is.
+    service = service_root(service)
+    if service == "slack":
         api_method = path.rstrip("/").rsplit("/", 1)[-1]
         return "read" if api_method in _SLACK_READ_API_METHODS else "write"
     if service == "firecrawl":
@@ -832,7 +883,7 @@ def request_action(service: str, method: str, path: str) -> str:
         if method.upper() == "POST" and path.rstrip("/").endswith("/message/query"):
             return "read"
         return action_class(method)
-    if service_root(service) == "telegram":
+    if service == "telegram":
         # Telegram is RPC over the URL path: /bot<token>/<Method>
         # answers to ANY HTTP verb (GET sendMessage sends a message),
         # so the verb-based default would misclassify writes as reads.
@@ -860,22 +911,44 @@ def send_frame(sock: socket.socket, obj: dict[str, Any]) -> None:
     sock.sendall(json.dumps(obj, separators=(",", ":")).encode() + b"\n")
 
 
-def recv_frame(sock: socket.socket) -> dict[str, Any]:
+def time_left(deadline: float) -> float:
+    """Return the seconds until *deadline*: the timeout of the next step of an exchange.
+
+    Args:
+        deadline: ``time.monotonic()`` value the exchange must end by.
+
+    Raises:
+        TimeoutError: When *deadline* has passed.
+    """
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("the muse-auth exchange ran out of time")
+    return left
+
+
+def recv_frame(sock: socket.socket, deadline: float | None = None) -> dict[str, Any]:
     """Receive one newline-terminated JSON frame from *sock*.
 
     Args:
         sock: Connected Unix socket.
+        deadline: ``time.monotonic()`` value the whole frame must have
+            arrived by; ``None`` leaves every read to the socket's own
+            timeout, which a frame that comes in pieces gets again for
+            each piece.
 
     Returns:
         The decoded JSON object.
 
     Raises:
         ConnectionError: When the peer closes before a full frame arrives.
+        TimeoutError: When the frame has not arrived by *deadline*.
         ValueError: When the frame exceeds :data:`MAX_FRAME_BYTES`.
     """
     chunks: list[bytes] = []
     total = 0
     while True:
+        if deadline is not None:
+            sock.settimeout(time_left(deadline))
         chunk = sock.recv(1 << 16)
         if not chunk:
             raise ConnectionError("muse-auth peer closed the connection mid-frame")

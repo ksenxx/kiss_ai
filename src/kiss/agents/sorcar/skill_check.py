@@ -266,15 +266,26 @@ def _judge_finding(item: dict[str, Any], names: set[str]) -> Finding:
     )
 
 
+def _unfenced(reply: str) -> str:
+    """Return *reply* without the Markdown code fence (```` ```json ````) a model puts around JSON.
+
+    A reply with no fence at both ends, one cut off before its closing
+    fence included, is returned as it is.
+    """
+    text = reply.strip()
+    if len(text) >= 6 and text.startswith("```") and text.endswith("```"):
+        return text[3:-3].removeprefix("json").strip()
+    return reply
+
+
 def _reviewed(reply: str, model: str, names: set[str], what: str) -> list[Finding] | None:
     """Return the findings in *model*'s *reply*; ``None`` when it says it did not review the *what*.
 
     Raises:
         CheckError: The reply is not the JSON object asked for.
     """
-    fenced = re.fullmatch(r"\s*```(?:json)?\s*(.*?)\s*```\s*", reply, re.DOTALL)
     try:
-        answer = json.loads(fenced.group(1) if fenced else reply)
+        answer = json.loads(_unfenced(reply))
         if answer["reviewed"] is not True:
             return None
         items = answer["findings"]

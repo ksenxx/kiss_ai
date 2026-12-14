@@ -167,6 +167,26 @@ def test_lcov_default_test_name_from_filename():
     assert "other" not in redundant
 
 
+def test_the_smallest_method_goes_first_and_a_removal_keeps_the_next_one():
+    """Equal-sized methods are taken by name; what they covered alone with a third keeps it."""
+    tmpdir = tempfile.mkdtemp()
+    cov_file = _create_coverage_db(
+        source_code="x = 1\n",
+        test_code="def test_noop():\n    assert True\n",
+    )
+    lcov_path = os.path.join(tmpdir, "browser.info")
+    covered = {"t_d": (2, 3), "t_c": (1, 2), "t_b": (1,), "t_a": (1,)}
+    with open(lcov_path, "w") as f:
+        for test, lines in covered.items():
+            f.write(f"TN:{test}\nSF:/proj/src/handler.ts\n")
+            f.writelines(f"DA:{line},1\n" for line in lines)
+            f.write("end_of_record\n")
+
+    redundant = analyze_redundancy(cov_file, lcov_files=[lcov_path])
+    # Line 1 is covered three times: t_a and t_b go, which leaves it to t_c alone.
+    assert [test for test in redundant if test in covered] == ["t_a", "t_b"]
+
+
 def test_setup_teardown_arcs_grouped_with_method():
     """Setup/teardown arcs are merged into the method's arc set.
 

@@ -6,8 +6,16 @@
 // The machine drop-down at the top of the chat pane (#chat-machine):
 //
 // * hidden until a name is known; configData.machine is its first
-//   entry, the reachable registered machines of a `machines` reply
-//   follow (unreachable ones are left out);
+//   entry, every registered machine of a `machines` reply follows, in
+//   the registry's order: one that does not answer is listed too,
+//   marked "(not reachable)", and one the daemon has not pinged yet
+//   (`checking`) is listed as it is;
+// * the list follows every `machines` event at once, with no focus
+//   and no reload: a machine that was added is listed, one that was
+//   removed is gone, and a chat headed to a removed machine keeps its
+//   pick, marked "(removed)" and painted down;
+// * choosing a machine that does not answer says so: the header reads
+//   its marked entry and the tooltip gives the daemon's reason;
 // * a pick is ONE global setting: it is sent to the daemon
 //   (`setMachine`), which persists it (configData's `last_machine`)
 //   and broadcasts it (`machineChanged`) to every surface; a new chat
@@ -32,7 +40,6 @@
 //   tab forgets it;
 // * the drop-down turns `remote` (green) for a registered machine, and
 //   `down` (red) once the daemon reports that machine unreachable;
-//   a pick whose machine went down stays listed so it is not lost;
 // * a machine is listed by the `label` of the `machines` reply (its
 //   own host name when it was registered by its address), its value
 //   stays the registered name;
@@ -115,7 +122,15 @@ function runTask(win, posted, text) {
   return lastSubmit(posted);
 }
 
-function testListsThisMachineThenTheReachableOnes() {
+// The three registered machines of MACHINES as the drop-down lists
+// them: office does not answer.
+const LISTED = [
+  ['', 'laptop'],
+  ['gpu-box', 'gpu-box'],
+  ['office', 'office (not reachable)'],
+];
+
+function testListsThisMachineThenEveryRegisteredOne() {
   const {win} = makePage();
   assert.deepStrictEqual(
     options(win),
@@ -132,16 +147,120 @@ function testListsThisMachineThenTheReachableOnes() {
     'laptop',
   );
   send(win, {type: 'machines', machines: MACHINES, checkedAt: 1});
-  assert.deepStrictEqual(options(win), [
-    ['', 'laptop'],
-    ['gpu-box', 'gpu-box'],
-  ]);
+  assert.deepStrictEqual(
+    options(win),
+    LISTED,
+    'REGRESSION: a registered machine that does not answer was left out',
+  );
   assert.ok(!select(win).disabled);
   assert.ok(!select(win).classList.contains('remote'));
   win.close();
   console.log(
-    '  ok - lists this machine first, then the reachable registered machines',
+    '  ok - lists this machine first, then every registered machine',
   );
+}
+
+// The list follows the daemon's `machines` events as they come: the
+// page is neither focused nor reloaded in between, and asks nothing.
+function testTheListFollowsEveryMachinesEventAtOnce() {
+  const {win, posted, state} = readyPage();
+  posted.length = 0;
+  // A machine was registered (a `/machine add` task, the CLI, another
+  // page): the daemon lists it before it has pinged it.
+  const added = MACHINES.concat([
+    {name: 'new-box', status: 'checking', address: 'https://10.0.0.8:8787'},
+  ]);
+  send(win, {type: 'machines', machines: added, checkedAt: 2});
+  assert.deepStrictEqual(
+    options(win),
+    LISTED.concat([['new-box', 'new-box']]),
+    'listed at once, unmarked while the daemon has not pinged it',
+  );
+  // The ping: it does not answer.
+  const pinged = added.map(m =>
+    m.name === 'new-box'
+      ? Object.assign({}, m, {status: 'unreachable', error: 'timed out'})
+      : m,
+  );
+  send(win, {type: 'machines', machines: pinged, checkedAt: 3});
+  assert.deepStrictEqual(
+    options(win),
+    LISTED.concat([['new-box', 'new-box (not reachable)']]),
+  );
+  assert.deepStrictEqual(
+    posted.filter(m => m.type === 'getMachines'),
+    [],
+    'the page asked for no list: the events alone moved it',
+  );
+  // A chat headed to gpu-box, and gpu-box is removed: it is gone from
+  // the list at once; the chat keeps its pick, which says what
+  // happened, as a pick whose machine is gone always did.
+  pick(win, 'gpu-box');
+  const headed = win._testApi.getActiveTabId();
+  submit(win, 'train');
+  assert.deepStrictEqual(persistedPicks(state), {[headed]: 'gpu-box'});
+  win._testApi.createNewTab('');
+  const removed = pinged.filter(m => m.name !== 'gpu-box');
+  send(win, {type: 'machines', machines: removed, checkedAt: 4});
+  assert.deepStrictEqual(
+    options(win),
+    [
+      ['', 'laptop'],
+      ['office', 'office (not reachable)'],
+      ['new-box', 'new-box (not reachable)'],
+    ],
+    'a removed machine is gone at once',
+  );
+  win._testApi.switchToTab(headed);
+  assert.deepStrictEqual(options(win), [
+    ['', 'laptop'],
+    ['office', 'office (not reachable)'],
+    ['new-box', 'new-box (not reachable)'],
+    ['gpu-box', 'gpu-box (removed)'],
+  ]);
+  assert.strictEqual(select(win).value, 'gpu-box', 'the pick is kept');
+  assert.ok(select(win).classList.contains('down'));
+  assert.strictEqual(shown(win), 'gpu-box (removed)');
+  assert.strictEqual(
+    select(win).title,
+    'gpu-box is not registered on this machine',
+  );
+  win.close();
+  console.log('  ok - the list follows every machines event at once');
+}
+
+// A machine that does not answer can be chosen, and the choice says
+// that it does not: the header reads the marked entry, in red, and
+// the tooltip gives the reason of the failed ping.
+function testChoosingAMachineThatDoesNotAnswerSaysSo() {
+  const {win, posted} = readyPage();
+  const usual = select(win).title;
+  assert.strictEqual(usual, "The machine this chat's next task runs on");
+  pick(win, 'office');
+  assert.deepStrictEqual(setMachines(posted), ['office']);
+  assert.strictEqual(select(win).value, 'office');
+  assert.strictEqual(shown(win), 'office (not reachable)');
+  assert.ok(select(win).classList.contains('remote'));
+  assert.ok(select(win).classList.contains('down'));
+  assert.strictEqual(select(win).title, 'office does not answer: ssh exited');
+  // A failed ping that names no reason.
+  const silent = MACHINES.map(m =>
+    m.name === 'office' ? Object.assign({}, m, {error: ''}) : m,
+  );
+  send(win, {type: 'machines', machines: silent, checkedAt: 2});
+  assert.strictEqual(select(win).title, 'office does not answer');
+  // It answers again: nothing is left of the warning.
+  const back = MACHINES.map(m =>
+    m.name === 'office' ? Object.assign({}, m, {status: 'reachable'}) : m,
+  );
+  send(win, {type: 'machines', machines: back, checkedAt: 3});
+  assert.strictEqual(shown(win), 'office');
+  assert.ok(!select(win).classList.contains('down'));
+  assert.strictEqual(select(win).title, usual);
+  pick(win, '');
+  assert.strictEqual(select(win).title, usual);
+  win.close();
+  console.log('  ok - choosing a machine that does not answer says so');
 }
 function testAPickIsTheGlobalSettingOfEveryNewChat() {
   const {win, posted, state} = readyPage();
@@ -324,7 +443,8 @@ function testARemotePickIsGreenUntilTheDaemonReportsItDown() {
   assert.ok(select(win).classList.contains('down'), 'reported down');
   assert.deepStrictEqual(options(win), [
     ['', 'laptop'],
-    ['gpu-box', 'gpu-box'],
+    ['gpu-box', 'gpu-box (not reachable)'],
+    ['office', 'office (not reachable)'],
   ]);
   assert.strictEqual(
     select(win).value,
@@ -373,11 +493,7 @@ function testAnAddressNamedMachineIsListedByItsHostName() {
   const {win, posted} = makePage();
   send(win, {type: 'configData', config: {}, machine: 'laptop'});
   send(win, {type: 'machines', machines: rows, checkedAt: 1});
-  assert.deepStrictEqual(options(win), [
-    ['', 'laptop'],
-    ['gpu-box', 'gpu-box'],
-    ['10.0.0.7', 'rack-7'],
-  ]);
+  assert.deepStrictEqual(options(win), LISTED.concat([['10.0.0.7', 'rack-7']]));
   pick(win, '10.0.0.7');
   assert.strictEqual(shown(win), 'rack-7', 'the pick is the name shown');
   assert.strictEqual(
@@ -391,11 +507,7 @@ function testAnAddressNamedMachineIsListedByItsHostName() {
   send(win, {type: 'machines', machines: down, checkedAt: 2});
   assert.deepStrictEqual(
     options(win),
-    [
-      ['', 'laptop'],
-      ['gpu-box', 'gpu-box'],
-      ['10.0.0.7', 'rack-7'],
-    ],
+    LISTED.concat([['10.0.0.7', 'rack-7 (not reachable)']]),
     'the down pick keeps its label',
   );
   win.close();
@@ -416,11 +528,10 @@ function testAnAddressNamedMachineIsListedByItsHostName() {
   );
   assert.strictEqual(shown(again.win), '10.0.0.7');
   send(again.win, {type: 'machines', machines: rows, checkedAt: 3});
-  assert.deepStrictEqual(options(again.win), [
-    ['', 'laptop'],
-    ['gpu-box', 'gpu-box'],
-    ['10.0.0.7', 'rack-7'],
-  ]);
+  assert.deepStrictEqual(
+    options(again.win),
+    LISTED.concat([['10.0.0.7', 'rack-7']]),
+  );
   assert.strictEqual(shown(again.win), 'rack-7', 'the name shown follows');
   again.win.close();
   console.log('  ok - an address-named machine is listed by its host name');
@@ -521,10 +632,7 @@ function testReachingForTheDropDownAsksForAFreshList() {
     after.length === before.length && after.every((o, i) => o === before[i]),
     'an unchanged list keeps the option nodes (the open picker) as they are',
   );
-  assert.deepStrictEqual(options(win), [
-    ['', 'laptop'],
-    ['gpu-box', 'gpu-box'],
-  ]);
+  assert.deepStrictEqual(options(win), LISTED);
   const relabelled = MACHINES.map(m =>
     m.name === 'gpu-box' ? Object.assign({}, m, {label: 'gpu-host'}) : m,
   );
@@ -534,14 +642,19 @@ function testReachingForTheDropDownAsksForAFreshList() {
     [
       ['', 'laptop'],
       ['gpu-box', 'gpu-host'],
+      ['office', 'office (not reachable)'],
     ],
     'a relabelled machine is repainted',
   );
   send(win, {type: 'machines', machines: GPU_BOX_DOWN, checkedAt: 4});
   assert.deepStrictEqual(
     options(win),
-    [['', 'laptop']],
-    'a machine that went down (not picked) leaves the list',
+    [
+      ['', 'laptop'],
+      ['gpu-box', 'gpu-host (not reachable)'],
+      ['office', 'office (not reachable)'],
+    ],
+    'a machine that went down (not picked) stays listed, marked',
   );
   win.close();
   console.log(
@@ -999,7 +1112,9 @@ function testPlusOpensItsChatOnTheMachineTheDropDownShows() {
 }
 
 try {
-  testListsThisMachineThenTheReachableOnes();
+  testListsThisMachineThenEveryRegisteredOne();
+  testTheListFollowsEveryMachinesEventAtOnce();
+  testChoosingAMachineThatDoesNotAnswerSaysSo();
   testPlusOpensItsChatOnTheMachineTheDropDownShows();
   testAReadyAnswerNamesEveryBinding();
   testASubAgentTabShowsItsParentsMachine();

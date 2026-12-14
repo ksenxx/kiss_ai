@@ -66,6 +66,7 @@ else:  # pragma: no cover — Windows-only branch
 from kiss.core.config import machine_home
 from kiss.core.locked import locked_call
 from kiss.core.processes import (
+    child_environ,
     exited_unreaped,
     kill_process_group,
     popen_process_group,
@@ -118,7 +119,7 @@ def signin_hook() -> Path | None:
 
 def _hook_env() -> dict[str, str]:
     """The hook's environment: the daemon's, with ``KISS_HOME`` spelled out."""
-    return {**os.environ, "KISS_HOME": str(machine_home())}
+    return {**child_environ(), "KISS_HOME": str(machine_home())}
 
 
 def _parse(line: str) -> dict[str, Any]:
@@ -292,6 +293,8 @@ class SigninLogin:
         self._reply: Reply | None = None
         self._ending: list[threading.Thread] = []
         """The :meth:`_end` threads of ended hooks not yet gone, under ``_lock``."""
+        self._closed = False
+        """Set by :meth:`close`, under ``_lock``: no :meth:`start` runs a hook any more."""
 
     def start(self, provider: str, reply: Reply, owner: str = "", attempt: str = "") -> None:
         """Run ``signin login`` *provider*; relay its lines to *reply* from a thread.
@@ -300,7 +303,8 @@ class SigninLogin:
         as soon as the hook prints the page to open, then ``signinError``
         when the hook fails; ``signinDone`` (``email``) goes to every
         window.  A hook that cannot start, or whose relay thread cannot,
-        or that prints no URL first, is a ``signinError`` too.
+        or that prints no URL first, is a ``signinError`` too.  After
+        :meth:`close` no hook is run, and nothing is sent.
 
         Args:
             provider: The provider id from the ``signin`` event.
@@ -314,10 +318,13 @@ class SigninLogin:
                 :meth:`paste` naming another one is not for this login.
         """
         hook = signin_hook()
-        if hook is None:
-            reply({"type": "signinError", "provider": provider, "error": "no sign-in hook"}, False)
-            return
         with self._lock:
+            if self._closed:  # the daemon is shutting down: a hook would outlive it
+                return
+            if hook is None:  # nothing to run: the running login, if any, stays
+                error = {"type": "signinError", "provider": provider, "error": "no sign-in hook"}
+                reply(error, False)
+                return
             self._end_locked(owner)
             try:
                 # In a group of its own: a helper the hook starts (and
@@ -434,8 +441,20 @@ class SigninLogin:
         with self._lock:
             self._end_locked(owner)
 
+    def close(self) -> None:
+        """End the running login for good: no :meth:`start` runs a hook from here on.
+
+        For the daemon's shutdown, during which a click may still be
+        on its way to :meth:`start` (its thread not yet at the lock):
+        the hook it then ran would have no one left to end it.  Returns
+        at once, like :meth:`cancel`.
+        """
+        with self._lock:
+            self._closed = True
+            self._end_locked()
+
     def shutdown(self) -> None:
-        """End the running login and wait, bounded, until every ended hook is gone.
+        """End the running login for good and wait, bounded, until every ended hook is gone.
 
         For the daemon's shutdown: the :meth:`_end_locked` threads are
         daemon threads, which the interpreter's exit abandons, so a hook
@@ -443,7 +462,7 @@ class SigninLogin:
         with a pipe to nowhere.  Waits :data:`HOOK_END_TIMEOUT` seconds
         plus one for all of them together.
         """
-        self.cancel()
+        self.close()
         with self._lock:
             threads = list(self._ending)
         deadline = time.monotonic() + HOOK_END_TIMEOUT + 1.0

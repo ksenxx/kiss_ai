@@ -17,11 +17,13 @@ task deleted the branch under the merge.
 
 from __future__ import annotations
 
+import gc
 import subprocess
 from pathlib import Path
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.git_worktree import GitWorktreeOps, _WorktreeCleanupOutcome
+from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 from kiss.server import agent_state
 from kiss.server.json_printer import JsonPrinter
 
@@ -67,5 +69,40 @@ def test_sibling_setup_keeps_the_branch_of_a_merge_in_flight(tmp_path: Path) -> 
     finally:
         agent_state.unregister("sweep-live-merge", state)
         for agent in (starting, merging):
+            if agent.worktrees:
+                agent.discard()
+
+
+def test_setup_of_a_second_agent_without_a_server_keeps_the_first_agents_worktree(
+    tmp_path: Path,
+) -> None:
+    """Two agents of one process with no server between them spare each other's worktrees.
+
+    A script (or a headless run) has no agent-state registry, and the
+    owner stamp names this process for both agents: the second agent's
+    setup took the first one's worktree for an orphan, published its
+    unfinished file on ``main`` and deleted the worktree under it.  The
+    worktree of an agent that is gone is still an orphan.
+    """
+    repo = _make_repo(tmp_path / "repo")
+    first = SorcarAgent("first")
+    assert first._try_setup_worktree(repo, str(repo)) is not None
+    wt = first.worktrees[0]
+    (wt.wt_dir / "rough.txt").write_text("unfinished\n")
+    later = [SorcarAgent("second"), SorcarAgent("third")]
+    try:
+        assert later[0]._try_setup_worktree(repo, str(repo)) is not None
+
+        assert (wt.wt_dir / "rough.txt").read_text() == "unfinished\n"
+        assert GitWorktreeOps.branch_exists(repo, wt.branch)
+        assert not (repo / "rough.txt").exists()
+
+        del first
+        gc.collect()
+        assert later[1]._try_setup_worktree(repo, str(repo)) is not None
+        assert not wt.wt_dir.exists()
+        assert (repo / "rough.txt").read_text() == "unfinished\n"
+    finally:
+        for agent in later:
             if agent.worktrees:
                 agent.discard()

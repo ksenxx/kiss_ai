@@ -44,9 +44,15 @@ instead of mocked):
 from __future__ import annotations
 
 import base64
+import functools
 import importlib.util
+import inspect
 import json
 import os
+import threading
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, quote_plus, urlsplit
@@ -54,6 +60,16 @@ from urllib.parse import parse_qs, quote, quote_plus, urlsplit
 import pytest
 import requests
 
+from kiss.agents.sorcar.cron_agent import _deliver_to_channel
+from kiss.agents.third_party_agents._channel_agent_utils import (
+    ChannelConfig,
+    clear_enrollment,
+    config_file_lock,
+    delete_named_account,
+    enroll_credential,
+    save_json_config,
+    write_private_file,
+)
 from kiss.agents.third_party_agents.bluebubbles import bluebubbles_sea
 from kiss.agents.third_party_agents.bluebubbles.bluebubbles_sea import (
     BlueBubblesAgent,
@@ -75,7 +91,6 @@ from kiss.agents.third_party_agents.mattermost.mattermost_sea import (
     _base_url_from_config,
 )
 from kiss.agents.third_party_agents.mattermost.mattermost_sea import _config as mm_config
-from kiss.agents.third_party_agents.mattermost.mattermost_sea import _scrub_config_token as mm_scrub
 from kiss.agents.third_party_agents.muse_auth import __main__ as muse_cli
 from kiss.agents.third_party_agents.muse_auth._common import (
     insecure_origin_hosts,
@@ -98,6 +113,10 @@ from kiss.agents.third_party_agents.nextcloud.nextcloud_sea import (
     NextcloudTalkChannelBackend,
 )
 from kiss.agents.third_party_agents.nextcloud.nextcloud_sea import _config as nc_config
+from kiss.agents.third_party_agents.slack.slack_sea import (
+    _remove_workspace as slack_remove_workspace,
+)
+from kiss.agents.third_party_agents.slack.slack_sea import _token_path as slack_token_path
 from kiss.agents.third_party_agents.synology import synology_sea
 from kiss.agents.third_party_agents.synology.synology_sea import (
     SynologyChatAgent,
@@ -107,25 +126,29 @@ from kiss.agents.third_party_agents.synology.synology_sea import (
 )
 from kiss.agents.third_party_agents.synology.synology_sea import _config as syno_config
 from kiss.agents.third_party_agents.synology.synology_sea import _muse_authenticate as syno_auth
-from kiss.agents.third_party_agents.twitch.twitch_sea import (
-    TwitchAgent,
-    TwitchChannelBackend,
-    _scrub_config_secrets,
-)
+from kiss.agents.third_party_agents.twitch import twitch_sea
+from kiss.agents.third_party_agents.twitch.twitch_sea import TwitchAgent, TwitchChannelBackend
 from kiss.agents.third_party_agents.twitch.twitch_sea import _config as twitch_config
+from kiss.agents.third_party_agents.webhook.webhook_sea import WebhookChannelBackend
 from kiss.agents.third_party_agents.zalo import zalo_sea
 from kiss.agents.third_party_agents.zalo.zalo_sea import ZaloAgent, ZaloChannelBackend
 from kiss.agents.third_party_agents.zalo.zalo_sea import _config as zalo_config
-from kiss.agents.third_party_agents.zalo.zalo_sea import _scrub_config_token as zalo_scrub
 from kiss.tests.agents.third_party_agents.muse_test_utils import (
     MuseApiHandler,
     auth_tools,
+    held_at_config_lock,
     loopback_policy,
 )
 from kiss.tests.agents.third_party_agents.recording_http import (
     RecordingServer,
     serve_recording,
 )
+from kiss.tests.agents.third_party_agents.test_bughunt_irc_feishu_zalo_line import (
+    _line_event,
+    _line_signature,
+    _post_event,
+)
+from kiss.tests.server.pause import Pause, Pauses, on_thread
 
 _REAL_MM_TOKEN = "mm-real-secret"
 _REAL_TWITCH_TOKEN = "twitch-real-secret"
@@ -134,6 +157,22 @@ _REAL_LINE_TOKEN = "line-real-secret"
 _REAL_NC_PASSWORD = "nc-real-secret"
 _REAL_BB_PASSWORD = "bb-real-secret"
 _REAL_SYNO_TOKEN = "syno-real-secret"
+# The posts of the emulated Mattermost channels by number, the newest first; 151 is the bot's.
+_MM_CHANNEL_POSTS = {
+    "BACKLOG": list(range(151, 100, -1)),
+    "LONG": list(range(650, 100, -1)),
+    "LOOP": list(range(650, 100, -1)),
+    "SHRINK": list(range(302, 100, -1)),
+    "ENDLESS": [],
+}
+
+
+def _mm_created(channel: str, number: int) -> int:
+    """Return when post *number* of an emulated channel was created, in milliseconds.
+
+    In LONG and SHRINK two posts at a time were created in the same millisecond.
+    """
+    return number - number % 2 if channel in ("LONG", "SHRINK") else number
 
 
 def _require_linebot_absent() -> None:
@@ -204,6 +243,23 @@ class _MessagingApiHandler(MuseApiHandler):
                     },
                 }
             ).encode()
+        elif path.endswith("/posts") and path.split("/")[-2] in _MM_CHANNEL_POSTS:
+            channel = path.split("/")[-2]
+            found = self.server.mm_page(channel, parse_qs(urlsplit(self.path).query))
+            payload = json.dumps(
+                {
+                    "order": [f"P{n}" for n in found],
+                    "posts": {
+                        f"P{n}": {
+                            "id": f"P{n}",
+                            "message": f'post "{n}" ' + "\\ long " * 30,
+                            "user_id": "U1" if n == 151 else "U2",
+                            "create_at": _mm_created(channel, n),
+                        }
+                        for n in found
+                    },
+                }
+            ).encode()
         elif path.endswith("/api/v4/posts") and self.command == "POST":
             payload = json.dumps({"id": "P2"}).encode()
         elif path.endswith("/api/v4/users/me/typing"):
@@ -213,7 +269,7 @@ class _MessagingApiHandler(MuseApiHandler):
         elif path.endswith("/helix/streams"):
             payload = json.dumps({"data": []}).encode()
         elif path.endswith("/helix/chat/messages"):
-            payload = json.dumps({"data": [{"message_id": "tm1"}]}).encode()
+            payload = json.dumps({"data": [{"message_id": "tm1", "is_sent": True}]}).encode()
         elif path.endswith("/getoa"):
             payload = json.dumps({"error": 0, "data": {"name": "kiss-oa", "oa_id": "OA1"}}).encode()
         elif path.endswith("/message/text") and "/v2.0/oa" in path:
@@ -252,7 +308,7 @@ class _MessagingApiHandler(MuseApiHandler):
                     }
                 }
             ).encode()
-        elif path.endswith("/participants/active"):
+        elif path.endswith(("/participants/active", "/name")):
             payload = json.dumps({"ocs": {"meta": {"statuscode": 200}, "data": {}}}).encode()
         elif "/spreed/api/v4/chat/" in path and self.command == "POST":
             payload = json.dumps(
@@ -314,6 +370,32 @@ class _MessagingApiServer(RecordingServer):
         super().__init__(address, handler)
         # Redirect target served by /redirect-offsite.
         self.offsite_location: str = ""
+        self.mm_posts = {channel: list(posts) for channel, posts in _MM_CHANNEL_POSTS.items()}
+
+    def mm_page(self, channel: str, query: dict[str, list[str]]) -> list[int]:
+        """Return the numbers of the posts on the page of *channel* that *query* asks for.
+
+        As the server lists a channel: the newest posts first, a page at
+        a time, of all its posts or of those created before the
+        millisecond of the post ``before``.  LOOP has no end: every page
+        of it is the first one.  ENDLESS has none either: every page of
+        it holds posts not listed before.  SHRINK loses its newest post
+        when its first page has been served.
+        """
+        page = int(query.get("page", ["0"])[0])
+        per_page = int(query.get("per_page", ["60"])[0])
+        before = int(query.get("before", ["P0"])[0][1:])
+        if channel == "ENDLESS":
+            start = before or 10**9 - page * per_page
+            return list(range(start - 1, start - 1 - per_page, -1))
+        posts = self.mm_posts[channel]
+        if channel == "LOOP":
+            return posts[:per_page]
+        if before:
+            posts = [n for n in posts if _mm_created(channel, n) < _mm_created(channel, before)]
+        elif channel == "SHRINK" and page == 0:
+            self.mm_posts[channel] = posts[1:]
+        return posts[page * per_page : (page + 1) * per_page]
 
     def query(self, index: int = -1) -> dict[str, list[str]]:
         """Return a recorded request's parsed query parameters.
@@ -366,23 +448,32 @@ def test_mattermost_muse_driver_swap_and_scrub(
 ) -> None:
     """The Muse driver shim spends the real PAT only at the boundary."""
     _mm_config(api_server)
+    # Settings that are no strings: the migration wrote them back as text ("False", "None").
+    legacy = json.loads(mm_config.path.read_text()) | {
+        "port": api_server.server_address[1],
+        "notify": False,
+        "retries": 0,
+        "teams": [],
+        "nickname": None,
+    }
+    mm_config.path.write_text(json.dumps(legacy))
     backend = MattermostChannelBackend()
     assert backend.connect() is True
-    assert backend._muse is True
+    assert isinstance(backend._driver, mattermost_sea._MuseMattermostDriver)
     # The emulated server saw the REAL bearer; the agent holds a surrogate.
     assert api_server.header("Authorization") == f"Bearer {_REAL_MM_TOKEN}"
     assert backend._token.startswith("muse-sgt.mattermost.")
     assert "Authenticated as mmbot" in backend._connection_info
-    # The plaintext token is scrubbed; non-secret metadata survives.
-    stored = json.loads(mm_config.path.read_text())
-    assert "token" not in stored
-    assert stored["url"] == "127.0.0.1"
-    assert stored["scheme"] == "http"
+    # The plaintext token is scrubbed; the other settings survive as they were stored.
+    del legacy["token"]
+    assert json.loads(mm_config.path.read_text()) == legacy
     assert vault_has_credentials("mattermost")
     # Reads flow without grants: polling and every GET namespace method.
-    messages, cursor = backend.poll_messages("C1", "")
+    messages, cursor = backend.poll_messages("C1", "0")
     assert [m["text"] for m in messages] == ["hello"]
     assert cursor == "1700000000000"
+    # Without a cursor the poll starts at the connect: that post is older.
+    assert backend.poll_messages("C1", "") == ([], "")
     assert json.loads(backend.list_teams())["ok"] is True
     driver = backend._driver
     assert driver.get_users(params={"page": 0}) == {"ok": True}
@@ -477,7 +568,7 @@ def test_mattermost_muse_authenticate_rotation_rollback_clear(
     )
     assert "cleared" in tools["clear_mattermost_auth"]()
     assert not vault_has_credentials("mattermost")
-    assert agent._backend._muse is False
+    assert agent._backend._driver_obj is None
 
 
 def test_mattermost_wire_failure_paths(muse_env: Path) -> None:
@@ -494,6 +585,164 @@ def test_mattermost_wire_failure_paths(muse_env: Path) -> None:
     mm_config.save({"url": "127.0.0.1", "port": "443", "scheme": "https"})
     assert backend._wire_muse() is False
     assert "No Mattermost credential" in backend._connection_info
+    # An unreadable or non-dict config is no config, and is left as it is.
+    for text in ("not json", '["a list"]'):
+        mm_config.path.write_text(text)
+        assert backend._wire_muse() is False
+        assert "No Mattermost config found" in backend._connection_info
+        assert mm_config.path.read_text() == text
+
+
+def test_mattermost_poll_drains_a_backlog_oldest_first(
+    muse_env: Path, api_server: _MessagingApiServer
+) -> None:
+    """A backlog larger than a poll is delivered over the polls, each post once.
+
+    The poll kept the newest ``limit`` posts of the answer and moved the
+    cursor to the newest, so the older ones were never delivered; it
+    asked for the posts changed ``since`` the cursor, of which the
+    server answers only a part when there are many; and the gateway's
+    own posts were answered like anyone's, each reply starting the next
+    task.
+    """
+    _mm_config(api_server)
+    backend = MattermostChannelBackend()
+    assert backend.is_from_bot({"user": ""}) is False  # nobody is signed in yet
+    assert backend.connect() is True
+    first, cursor = backend.poll_messages("BACKLOG", "100", limit=50)
+    assert [m["id"] for m in first] == [f"P{n}" for n in range(101, 151)] and cursor == "150"
+    second, cursor = backend.poll_messages("BACKLOG", cursor, limit=50)
+    assert [m["id"] for m in second] == ["P151"] and cursor == "151"
+    assert backend.is_from_bot(second[0]) is True and backend.is_from_bot(first[0]) is False
+    # Nothing is left, and the cursor stays.
+    assert backend.poll_messages("BACKLOG", cursor, limit=50) == ([], "151")
+    # A backlog of several pages is read down to the cursor, so its oldest posts
+    # come first: the third page is the last one, and the second ends the read
+    # for a cursor in it.  Posts created in the same millisecond come together,
+    # on two pages too (P451 ends the first, P450 starts the second).
+    asked = len(api_server.requests)
+    first, cursor = backend.poll_messages("LONG", "100", limit=3)
+    assert [m["id"] for m in first] == ["P102", "P103", "P104", "P105"] and cursor == "104"
+    queries = [parse_qs(urlsplit(r["path"]).query) for r in api_server.requests[asked:]]
+    assert [query.get("before") for query in queries] == [None, ["P452"], ["P254"]]
+    tied, cursor = backend.poll_messages("LONG", "448", limit=1)
+    assert [m["id"] for m in tied] == ["P450", "P451"] and cursor == "450"
+    assert len(api_server.requests) == asked + 5
+    # A listing that serves the same page again has no end to read to: no cursor.
+    assert backend.poll_messages("LOOP", "100", limit=3) == ([], "100")
+    assert len(api_server.requests) == asked + 7
+    # Nor has a channel whose every page holds posts not read before: the poll ends
+    # after _POLL_PAGES pages.  It did not end, and held the tick of its gateway.
+    assert backend.poll_messages("ENDLESS", "100", limit=3) == ([], "100")
+    assert len(api_server.requests) == asked + 7 + mattermost_sea._POLL_PAGES
+    # The 51 posts are more than a tool result holds: it is cut to whole
+    # posts and stays valid JSON (it was cut in the middle of a string).
+    text = backend.list_channel_posts("BACKLOG", per_page=60)
+    listed = json.loads(text)
+    assert len(text) <= 8000 and listed["ok"] is True and listed["truncated"] is True
+    assert 0 < len(listed["posts"]) < 51
+
+
+def test_mattermost_first_poll_of_a_gateway_reads_the_newest_posts(
+    muse_env: Path, api_server: _MessagingApiServer
+) -> None:
+    """Without a cursor a poll returns the newest posts, and the next one what came since.
+
+    It read the channel from its first post on: a new gateway answered
+    the oldest fifty posts of the channel, and then the rest of its past.
+    """
+    _mm_config(api_server)
+    backend = MattermostChannelBackend()
+    assert backend.connect() is True
+    asked = len(api_server.requests)
+    first, cursor = backend.poll_messages("BACKLOG", "0", limit=50)
+    assert [m["id"] for m in first] == [f"P{n}" for n in range(102, 152)] and cursor == "151"
+    assert len(api_server.requests) == asked + 1 and api_server.query()["per_page"] == ["50"]
+    api_server.mm_posts["BACKLOG"].insert(0, 152)  # a post arrives
+    second, cursor = backend.poll_messages("BACKLOG", cursor, limit=50)
+    assert [m["id"] for m in second] == ["P152"] and cursor == "152"
+
+
+def test_mattermost_poll_loses_no_post_to_a_deletion_between_its_pages(
+    muse_env: Path, api_server: _MessagingApiServer
+) -> None:
+    """A post deleted while a poll reads the channel costs no other post its delivery.
+
+    The pages were asked for by their number.  SHRINK loses its newest
+    post once its first page (P302 to P103) is served: the second page
+    then began one post later, at P101, and P102, now the last post of
+    the first page, was never read while the cursor moved past it.  P102
+    and P103 were created in the same millisecond, so asking for the
+    posts before P103 would leave P102 out as well.
+    """
+    _mm_config(api_server)
+    backend = MattermostChannelBackend()
+    assert backend.connect() is True
+    messages, cursor = backend.poll_messages("SHRINK", "98", limit=50)
+    assert [m["id"] for m in messages] == [f"P{n}" for n in range(101, 152)] and cursor == "150"
+    assert api_server.query()["before"] == ["P104"]
+
+
+def test_mattermost_migration_and_a_config_save_do_not_interleave(
+    muse_env: Path, api_server: _MessagingApiServer
+) -> None:
+    """A config saved while its legacy token is migrated lands whole, after the migration.
+
+    The migration read the config, stored its token and then scrubbed the
+    token from whatever the file held by then: a config saved in between
+    lost its own token, which never reached the vault.
+    """
+    _mm_config(api_server)
+    replacement = {"url": "127.0.0.1", "token": "newer-token", "port": "8065", "scheme": "http"}
+    migrator = threading.Thread(target=MattermostChannelBackend()._wire_muse, daemon=True)
+    saver = threading.Thread(target=mm_config.save, args=(replacement,), daemon=True)
+    with Pause(store_credentials.__code__, functools.partial(_storing, "mattermost")) as pause:
+        migrator.start()
+        assert pause.paused.wait(10.0)
+        saver.start()
+        saver.join(0.5)
+        assert saver.is_alive()  # it waits for the migration instead of landing inside it
+        pause.release()
+        migrator.join(10.0)
+        saver.join(10.0)
+    assert not migrator.is_alive() and not saver.is_alive()
+    assert json.loads(mm_config.path.read_text()) == replacement
+
+
+def test_mattermost_migration_and_an_account_deletion_do_not_interleave(
+    muse_env: Path, api_server: _MessagingApiServer
+) -> None:
+    """An account deleted while a connect looks at its config stays deleted.
+
+    The migration looked whether there was a config and then took the
+    config's lock, which makes the lock file: a deletion in between
+    removed the account's folder, and the lock file brought it back.
+    """
+    _mm_config(api_server)
+    folder = mm_config.path.parent
+    clear = functools.partial(clear_enrollment, mm_config.path, "mattermost")
+    migrator = threading.Thread(target=mattermost_sea._migrate_legacy_token, daemon=True)
+    deleter = threading.Thread(
+        target=delete_named_account, args=(folder, clear, "mattermost"), daemon=True
+    )
+    taking_the_lock = inspect.unwrap(config_file_lock).__code__
+    with Pause(taking_the_lock, functools.partial(on_thread, migrator)) as pause:
+        migrator.start()
+        assert pause.paused.wait(10.0)
+        deleter.start()
+        deleter.join(0.5)
+        assert deleter.is_alive()  # it waits for the migration instead of landing inside it
+        pause.release()
+        migrator.join(10.0)
+        deleter.join(10.0)
+    assert not migrator.is_alive() and not deleter.is_alive()
+    assert not folder.exists() and not vault_has_credentials("mattermost")
+    # A config that is no JSON object has nothing to migrate.
+    folder.mkdir()
+    for text in ("not json", "[]"):
+        mm_config.path.write_text(text)
+        assert mattermost_sea._migrate_legacy_token() == {}
+        assert mm_config.path.read_text() == text
 
 
 # ------------------------------------------------------------------- Twitch
@@ -604,6 +853,7 @@ def test_zalo_write_grant_and_multipart_upload(
     zalo_config.save({"access_token": _REAL_ZALO_TOKEN})
     backend = ZaloChannelBackend(api_base=api_server.base_url + "/v2.0/oa")
     assert backend._wire_muse() is True
+    assert not zalo_config.path.exists()  # nothing but the migrated token was stored
     denied = json.loads(backend.send_text_message("U9", "hello"))
     assert denied["ok"] is False
     grant("zalo", "write", "session")
@@ -657,6 +907,87 @@ def test_zalo_muse_authenticate_rollback_and_clear(
     assert json.loads(zalo_config.path.read_text()) == stored
     assert "cleared" in tools["clear_zalo_auth"]()
     assert not vault_has_credentials("zalo")
+
+
+def _assert_waits_for(
+    first: Callable[[], object],
+    held_at: Callable[..., Any],
+    service: str,
+    second: Callable[[], object],
+) -> None:
+    """Hold *first* at its *held_at* call for *service*: *second* must wait until it is through."""
+    _assert_waits_at(first, held_at, functools.partial(_storing, service), second)
+
+
+def _assert_waits_at(
+    first: Callable[[], object],
+    held_at: Callable[..., Any],
+    matching: Callable[[dict[str, Any]], bool],
+    second: Callable[[], object],
+) -> None:
+    """Hold *first* at its *matching* call of *held_at*: *second* must wait until it is through."""
+    threads = [threading.Thread(target=target, daemon=True) for target in (first, second)]
+    with Pause(held_at.__code__, matching) as pause:
+        threads[0].start()
+        assert pause.paused.wait(10.0)
+        threads[1].start()
+        threads[1].join(0.5)
+        assert threads[1].is_alive()  # it waits instead of landing between the first one's steps
+        pause.release()
+        for thread in threads:
+            thread.join(10.0)
+    assert not any(thread.is_alive() for thread in threads)
+
+
+@pytest.mark.parametrize(
+    ("service", "agent_cls", "config"),
+    [("twitch", TwitchAgent, twitch_config), ("zalo", ZaloAgent, zalo_config)],
+)
+def test_migration_and_clear_are_one_step_for_other_config_writers(
+    muse_env: Path, service: str, agent_cls: Any, config: ChannelConfig
+) -> None:
+    """A config written while a token is migrated, or a sign-in cleared, lands whole after it.
+
+    The migration stored the token it had read and scrubbed whatever the
+    file held by then, and the clear removed the vault credential of a
+    sign-in that arrived after it had deleted the file.
+    """
+    agent = agent_cls()
+    config.save({"client_id": "cid1", "access_token": "old-token"})
+    newer = {"client_id": "cid2", "access_token": "new-token"}
+    save_newer = functools.partial(config.save, newer)
+    _assert_waits_for(agent._backend._wire_muse, store_credentials, service, save_newer)
+    assert json.loads(config.path.read_text()) == newer
+
+    credential = {"kind": "bearer", "token": "t"}
+    sign_in = functools.partial(
+        enroll_credential, config.path, {"client_id": "cid3"}, service, credential
+    )
+    clear = auth_tools(agent)[f"clear_{service}_auth"]
+    _assert_waits_for(clear, clear_credentials, service, sign_in)
+    assert json.loads(config.path.read_text()) == {"client_id": "cid3"}
+    assert vault_has_credentials(service)
+
+
+def _reading_oa_secret_key(frame_locals: dict[str, Any]) -> bool:
+    """Match the ``ChannelConfig.load_secret`` call that reads Zalo's OA secret key."""
+    return frame_locals.get("key") == "oa_secret_key"
+
+
+def test_zalo_renewal_reads_the_ids_and_the_key_of_one_config(
+    muse_env: Path, api_server: _MessagingApiServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A renewal keeps the key stored with the IDs it read: a config saved in between waits.
+
+    The IDs and the key came from two reads of config.json, so a config
+    saved between them paired one account's IDs with another's key.
+    """
+    monkeypatch.setenv("ZALO_API_BASE", api_server.base_url + "/v2.0/oa")
+    zalo_config.save({"oa_id": "OA1", "oa_secret_key": "key-1"})
+    renew = functools.partial(auth_tools(ZaloAgent())["authenticate_zalo"], _REAL_ZALO_TOKEN)
+    save_other = functools.partial(zalo_config.save, {"oa_id": "OA2", "oa_secret_key": "key-2"})
+    _assert_waits_at(renew, ChannelConfig.load_secret, _reading_oa_secret_key, save_other)
+    assert vault_has_credentials("zalo")
 
 
 # --------------------------------------------------------------------- LINE
@@ -729,6 +1060,111 @@ def test_line_muse_authenticate_rollback_and_clear(
     assert "cleared" in tools["clear_line_auth"]()
     assert not vault_has_credentials("line")
     assert agent._backend._api is None
+
+
+def test_line_migration_waits_for_an_enrollment(muse_env: Path) -> None:
+    """A backend migrating a legacy file and a sign-in elsewhere do not mix their halves.
+
+    The test is the sign-in of another process: holding the config lock,
+    as ``enroll_credential`` does, it writes the new secret and stores
+    the new token.  A backend wiring itself meanwhile must wait: the file
+    it scrubs is then the one that sign-in left, not the legacy file it
+    could read before, whose secret it would otherwise write back.
+    """
+    assert not vault_has_credentials("line")  # the daemon is up
+    line_config.save({"channel_access_token": "line-old", "channel_secret": "cs-old"})
+    backend = LineChannelBackend()
+    with held_at_config_lock(line_config.path, backend._wire_muse) as wiring:
+        write_private_file(line_config.path, json.dumps({"channel_secret": "cs-new"}))
+        store_credentials("line", {"kind": "bearer", "token": "line-new"}, [])
+    assert wiring.result(timeout=30) is True
+    assert json.loads(line_config.path.read_text()) == {"channel_secret": "cs-new"}
+
+
+def _asks_for_sign_in_lock(
+    after: Pause, asked: threading.Event, frame_locals: dict[str, Any]
+) -> bool:
+    """Note a call for LINE's sign-in lock made once *after* holds its thread.
+
+    A *matching* of :class:`Pause` on ``config_file_lock``.
+    """
+    if after.paused.is_set() and frame_locals.get("path") == line_config.account_path("sign_in"):
+        asked.set()
+    return False
+
+
+def test_line_older_clear_keeps_what_a_newer_sign_in_received(
+    muse_env: Path, api_server: _MessagingApiServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A clear removes sign-in and inbox as one step: no sign-in is saved in between.
+
+    The clear is held where it removes the inbox, and the sign-in made
+    then is seen asking for the lock the clear holds: it is saved after
+    the inbox is gone, so a message LINE sends for it next is kept.
+    """
+    monkeypatch.setenv("LINE_API_BASE", api_server.base_url)
+    tools = auth_tools(LineAgent())
+    assert json.loads(tools["authenticate_line"](_REAL_LINE_TOKEN, "cs1"))["ok"] is True
+    waiting = threading.Event()
+    dropping = Pause(line_sea.drop_account_inbox.__code__, lambda _locals: True)
+    asking = Pause(
+        config_file_lock.__wrapped__.__code__,  # type: ignore[attr-defined]
+        partial(_asks_for_sign_in_lock, dropping, waiting),
+    )
+    with ThreadPoolExecutor(2) as pool, Pauses(dropping, asking):
+        clear = pool.submit(tools["clear_line_auth"])
+        assert dropping.paused.wait(10) and not line_config.path.exists()
+        sign_in = auth_tools(LineAgent())["authenticate_line"]
+        signed_in = pool.submit(sign_in, _REAL_LINE_TOKEN, "cs2")
+        assert waiting.wait(10) and not line_config.path.exists()
+        dropping.release()
+        assert "cleared" in clear.result(10)
+        assert json.loads(signed_in.result(10))["ok"] is True
+    listener = LineChannelBackend()
+    assert listener._start_webhook_server(0) is True
+    try:
+        assert listener._webhook_server is not None
+        port = listener._webhook_server.server_address[1]
+        event = _line_event("first")
+        assert _post_event(port, "X-Line-Signature", event, _line_signature("cs2", event)) == 200
+    finally:
+        listener.disconnect()
+    polled = LineChannelBackend().poll_messages("", "")[0]
+    assert [m["event_id"] for m in polled] == ["first"]
+    assert line_config.load_secret("channel_secret") == "cs2"
+
+
+def test_line_delivery_needs_neither_the_secret_nor_the_webhook_port(
+    muse_env: Path, api_server: _MessagingApiServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cron job's result and a forwarded webhook are pushed by a sign-in that only sends.
+
+    A delivery gets the adapter ready and starts no listener: it needs
+    no channel secret, and works beside a gateway that listens on the
+    webhook port.  (Taking the fixed port 18081 here, to show the
+    latter, would fail the tests that bind it when run at the same time.)
+    """
+    monkeypatch.setenv("LINE_API_BASE", api_server.base_url)
+    line_config.save({"channel_access_token": _REAL_LINE_TOKEN})
+    assert LineChannelBackend()._wire_muse() is True
+    grant("line", "write", "session")
+    assert _deliver_to_channel("line", "U1", "from cron") == "sent to line:U1"
+    assert WebhookChannelBackend()._deliver(line_sea.__name__, "U1", "from a webhook") is True
+    pushes = [r for r in api_server.requests if r["path"].endswith("/v2/bot/message/push")]
+    texts = [json.loads(push["body"])["messages"][0]["text"] for push in pushes]
+    assert texts == ["from cron", "from a webhook"]
+
+
+def test_line_first_use_reads_the_sign_in_stored_then(
+    muse_env: Path, api_server: _MessagingApiServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The factory builds no adapter: a sign-in cleared before the first use is not sent with."""
+    monkeypatch.setenv("LINE_API_BASE", api_server.base_url)
+    line_config.save({"channel_access_token": _REAL_LINE_TOKEN})
+    backend = line_sea._make_backend()
+    assert "cleared" in auth_tools(LineAgent())["clear_line_auth"]()
+    assert backend._prepare_delivery() is False and backend.connect() is False
+    assert "No LINE credential" in backend._connection_info
 
 
 def test_line_wire_failure_without_credential(muse_env: Path) -> None:
@@ -846,6 +1282,33 @@ def test_nextcloud_wire_failure_paths(muse_env: Path) -> None:
     nc_config.save({"url": "https://cloud.example.com", "username": "bot", "password": ""})
     assert backend._wire_muse() is False
     assert "No Nextcloud credential" in backend._connection_info
+
+
+def test_nextcloud_migration_and_clear_are_one_step_for_other_config_writers(
+    muse_env: Path,
+) -> None:
+    """A sign-in made while a password is migrated, or a sign-in cleared, lands whole after it."""
+    agent = NextcloudTalkAgent()
+    nc_config.save({"url": "https://nc.example", "username": "alice", "password": "old-pw"})
+    newer = {"url": "https://nc2.example", "username": "bob", "password": "new-pw"}
+    save_newer = functools.partial(nc_config.save, newer)
+    _assert_waits_for(agent._backend._wire_muse, store_credentials, "nextcloud", save_newer)
+    assert json.loads(nc_config.path.read_text()) == newer
+
+    carol = {"url": "https://nc3.example", "username": "carol"}
+    credential = {"kind": "header", "header": "Authorization", "token": "Basic Y2Fyb2w6cHc="}
+    sign_in = functools.partial(
+        enroll_credential,
+        nc_config.path,
+        carol,
+        "nextcloud",
+        credential,
+        hosts=("nc3.example:443",),
+    )
+    clear = auth_tools(agent)["clear_nextcloud_auth"]
+    _assert_waits_for(clear, clear_credentials, "nextcloud", sign_in)
+    assert json.loads(nc_config.path.read_text()) == carol
+    assert vault_has_credentials("nextcloud")
 
 
 # -------------------------------------------------------------- BlueBubbles
@@ -1012,6 +1475,120 @@ def test_synology_webhook_token_extraction_and_send(
     assert json.loads(backend.send_file_message("hi", "http://f/1.png"))["ok"] is True
 
 
+def _land_while_synology_stores(first: threading.Thread, second: threading.Thread) -> None:
+    """Run *second* while *first* is held where it stores the Synology token, then let both end.
+
+    *second* must still be waiting half a second later: it lands after
+    what *first* is doing, not inside it.
+    """
+    with Pause(store_credentials.__code__, functools.partial(_storing, "synology")) as pause:
+        first.start()
+        assert pause.paused.wait(10.0)
+        second.start()
+        second.join(0.5)
+        assert second.is_alive()
+        pause.release()
+        first.join(10.0)
+        second.join(10.0)
+    assert not first.is_alive() and not second.is_alive()
+
+
+def test_synology_migration_and_a_config_save_do_not_interleave(muse_env: Path) -> None:
+    """A config saved while an embedded token is migrated lands whole, after the migration.
+
+    The wire-up read the stored URL and enrolled its token without the
+    file's lock, which it took for the scrub alone: a configuration
+    saved in between was left with the vault credential of the URL it
+    had replaced.
+    """
+    syno_config.save({"webhook_url": f"http://127.0.0.1:9/hook?token={_REAL_SYNO_TOKEN}"})
+    newer = {"webhook_url": "http://127.0.0.1:9/newer"}
+    migrator = threading.Thread(target=SynologyChatChannelBackend()._wire_muse, daemon=True)
+    saver = threading.Thread(target=syno_config.save, args=(newer,), daemon=True)
+    _land_while_synology_stores(migrator, saver)
+    assert json.loads(syno_config.path.read_text()) == newer
+
+
+def test_synology_enrollment_and_a_tokenless_setup_do_not_interleave(
+    muse_env: Path, api_server: _MessagingApiServer
+) -> None:
+    """A tokenless setup made while a webhook token is enrolled lands whole, after it.
+
+    The enrollment saved its settings, released the file's lock and
+    then stored the token: a tokenless setup in between cleared the
+    vault first and was left with the credential of the URL it had
+    replaced.
+    """
+    tokenless = api_server.base_url + "/webapi/entry.cgi?api=X"
+    setups = [
+        threading.Thread(
+            target=syno_auth, args=(SynologyChatChannelBackend(), webhook, ""), daemon=True
+        )
+        for webhook in (f"{tokenless}&token={_REAL_SYNO_TOKEN}", tokenless)
+    ]
+    _land_while_synology_stores(*setups)
+    assert json.loads(syno_config.path.read_text()) == {"webhook_url": tokenless}
+    assert not vault_has_credentials("synology")
+
+
+def test_synology_clear_and_a_setup_do_not_interleave(
+    muse_env: Path, api_server: _MessagingApiServer
+) -> None:
+    """A setup made while a clear empties the vault lands whole, after the clear.
+
+    The clear removed the config, released its locks and then cleared
+    the vault whatever it held by then: a setup enrolled in between was
+    left with its config and without its webhook token.
+    """
+    webhook = f"{api_server.base_url}/webapi/entry.cgi?api=X&token={_REAL_SYNO_TOKEN}"
+    tools = auth_tools(SynologyChatAgent())
+    assert json.loads(tools["authenticate_synology"](webhook))["ok"] is True
+    clear = threading.Thread(target=tools["clear_synology_auth"], daemon=True)
+    setup = threading.Thread(
+        target=syno_auth, args=(SynologyChatChannelBackend(), webhook, ""), daemon=True
+    )
+    with Pause(clear_credentials.__code__, functools.partial(on_thread, clear)) as pause:
+        clear.start()
+        assert pause.paused.wait(10.0)
+        setup.start()
+        setup.join(1.0)  # it ends here only where the clear is not one step
+        pause.release()
+        clear.join(10.0)
+        setup.join(10.0)
+    assert not clear.is_alive() and not setup.is_alive()
+    assert json.loads(syno_config.path.read_text())["muse"] == "1"
+    assert vault_has_credentials("synology")
+
+
+def test_synology_tokenless_setup_that_cannot_clear_the_vault_changes_nothing(
+    muse_env: Path, api_server: _MessagingApiServer
+) -> None:
+    """A tokenless setup whose vault clear fails puts back the stored config, or leaves none.
+
+    A file stands in the Muse directory's place during the setup, so
+    the daemon can be neither reached nor started.
+    """
+    tools = auth_tools(SynologyChatAgent())
+    tokenless = api_server.base_url + "/webapi/entry.cgi?api=X"
+    ensure_daemon()
+    muse_dir = muse_auth_dir()
+    hidden = muse_dir.with_name("muse_auth.hidden")
+    for enrolled in ("", f"{tokenless}&token={_REAL_SYNO_TOKEN}"):
+        if enrolled:
+            assert json.loads(tools["authenticate_synology"](enrolled))["ok"] is True
+        stored = syno_config.path.read_text() if enrolled else None
+        muse_dir.rename(hidden)
+        muse_dir.write_text("")
+        try:
+            answer = json.loads(tools["authenticate_synology"](tokenless))
+        finally:
+            muse_dir.unlink()
+            hidden.rename(muse_dir)
+        assert answer["ok"] is False
+        assert (syno_config.path.read_text() if syno_config.path.exists() else None) == stored
+    assert vault_has_credentials("synology")
+
+
 def test_synology_tokenless_webhook_stays_legacy(muse_env: Path) -> None:
     """A webhook URL with no embedded token keeps the legacy direct path."""
     syno_config.save({"webhook_url": "http://127.0.0.1:9/webapi/entry.cgi?api=X"})
@@ -1143,6 +1720,87 @@ def test_cli_import_messaging_services(muse_env: Path, api_server: _MessagingApi
     assert api_server.query().get("token") == [_REAL_SYNO_TOKEN]
 
 
+def _storing(service: str, frame_locals: dict[str, Any]) -> bool:
+    """Match the ``store_credentials`` call that enrolls *service*."""
+    return frame_locals.get("service") == service
+
+
+@pytest.mark.parametrize(
+    ("service", "old", "new"),
+    [
+        (
+            "nextcloud",
+            {"url": "https://nc.example", "username": "bot", "password": "old-pw"},
+            {"url": "https://nc2.example", "username": "bot2", "password": "new-pw"},
+        ),
+        (
+            "synology",
+            {"webhook_url": "https://syno.example/webapi/entry.cgi?api=X&token=old-token"},
+            {"webhook_url": "https://syno2.example/webapi/entry.cgi?api=X&token=new-token"},
+        ),
+        (
+            "zalo",
+            {"access_token": "old-token", "oa_id": "OA1"},
+            {"access_token": "new-token", "oa_id": "OA2"},
+        ),
+        ("slack", {"access_token": "xoxb-old-token"}, {"access_token": "xoxb-new-token"}),
+    ],
+)
+def test_cli_import_and_a_config_save_do_not_interleave(
+    muse_env: Path, service: str, old: dict[str, str], new: dict[str, str]
+) -> None:
+    """A config saved while its import is under way lands whole, after the import.
+
+    The import read the config, stored its secret and then scrubbed (for
+    Slack: deleted) whatever the file held by then: a config saved in
+    between lost its own secret, which never reached the vault.
+    """
+    path = muse_env / "third_party_agents" / service / "config.json"
+    if service == "slack":
+        path = slack_token_path("default")
+    save_json_config(path, old)
+    importer = threading.Thread(target=muse_cli.main, args=(["import", service],), daemon=True)
+    saver = threading.Thread(target=save_json_config, args=(path, new), daemon=True)
+    with Pause(store_credentials.__code__, functools.partial(_storing, service)) as pause:
+        importer.start()
+        assert pause.paused.wait(10.0)
+        saver.start()
+        saver.join(0.5)
+        assert saver.is_alive()  # it waits for the import instead of landing inside it
+        pause.release()
+        importer.join(10.0)
+        saver.join(10.0)
+    assert not importer.is_alive() and not saver.is_alive()
+    assert json.loads(path.read_text()) == new
+    assert vault_has_credentials(service)
+
+
+def test_cli_slack_import_of_the_flat_layout_waits_out_a_workspace_removal(muse_env: Path) -> None:
+    """A workspace removed while its flat legacy token file is imported goes after the import.
+
+    The import moved the old ``slack/token.json`` into the workspace's
+    folder before it took the lock that orders removals: a removal in
+    between took the folder away under the move, which failed.
+    """
+    folder = slack_token_path("default").parent
+    legacy = folder.parent / "token.json"
+    save_json_config(legacy, {"access_token": "xoxb-old-token"})
+    importer = threading.Thread(target=muse_cli.main, args=(["import", "slack"],), daemon=True)
+    remover = threading.Thread(target=slack_remove_workspace, args=("default",), daemon=True)
+    taking_the_lock = inspect.unwrap(config_file_lock).__code__
+    with Pause(taking_the_lock, functools.partial(on_thread, importer)) as pause:
+        importer.start()
+        assert pause.paused.wait(10.0)
+        remover.start()
+        remover.join(0.5)
+        assert remover.is_alive()  # it waits for the import instead of landing inside it
+        pause.release()
+        importer.join(10.0)
+        remover.join(10.0)
+    assert not importer.is_alive() and not remover.is_alive()
+    assert not legacy.exists() and not folder.exists() and not vault_has_credentials("slack")
+
+
 def test_cli_import_rejects_malformed_configs(muse_env: Path) -> None:
     """Imports fail closed on missing/invalid URLs and secrets."""
     # Mattermost: composed URL must validate.
@@ -1237,16 +1895,11 @@ def test_line_legacy_mode_unchanged(isolated_kiss_home: Path) -> None:
 
 def test_scrub_helpers_tolerate_malformed_configs(isolated_kiss_home: Path) -> None:
     """Scrub helpers no-op on unreadable, non-dict, or secret-free files."""
-    from kiss.agents.third_party_agents.bluebubbles.bluebubbles_sea import _scrub_config_password
-
     for cfg, scrub in (
-        (bb_config, _scrub_config_password),
         (line_config, _scrub_config_token),
-        (mm_config, mm_scrub),
-        (nc_config, nextcloud_sea._scrub_config_password),
         (syno_config, _scrub_config_webhook_token),
-        (twitch_config, _scrub_config_secrets),
-        (zalo_config, zalo_scrub),
+        (twitch_config, twitch_sea._migrate_legacy_token),
+        (zalo_config, zalo_sea._migrate_legacy_token),
     ):
         scrub()  # missing file
         cfg.path.parent.mkdir(parents=True, exist_ok=True)
@@ -1261,24 +1914,12 @@ def test_scrub_helpers_tolerate_malformed_configs(isolated_kiss_home: Path) -> N
         assert json.loads(cfg.path.read_text()) == {"other": "keep"}
         cfg.clear()
     # A config holding ONLY the secret is deleted outright.
-    mm_config.save({"url": "", "token": "t"})
-    mm_scrub()
-    assert not mm_config.path.exists()
-    zalo_config.save({"access_token": "t"})
-    zalo_scrub()
-    assert not zalo_config.path.exists()
-    twitch_config.save({"client_secret": "cs", "access_token": "t"})
-    _scrub_config_secrets()
+    twitch_config.save({"client_secret": "cs"})
+    twitch_sea._migrate_legacy_token()
     assert not twitch_config.path.exists()
     line_config.save({"channel_access_token": "t", "channel_secret": ""})
     _scrub_config_token()
     assert not line_config.path.exists()
-    nc_config.save({"password": "pw", "username": ""})
-    nextcloud_sea._scrub_config_password()
-    assert not nc_config.path.exists()
-    bb_config.save({"server_url": "", "password": "pw"})
-    _scrub_config_password()
-    assert not bb_config.path.exists()
 
 
 def test_base_url_from_config_edge_cases(muse_env: Path) -> None:
@@ -1370,12 +2011,38 @@ def test_make_backends_muse_mode(
     syno_config.save(
         {"webhook_url": api_server.base_url + f"/webapi/entry.cgi?api=X&token={_REAL_SYNO_TOKEN}"}
     )
-    assert mattermost_sea._make_backend()._muse is True
+    # Mattermost's factory leaves the wiring and the account lookup to the tick's connect().
+    made_mm = mattermost_sea._make_backend()
+    assert made_mm._driver_obj is None
+    assert made_mm.connect() is True
+    assert isinstance(made_mm._driver, mattermost_sea._MuseMattermostDriver)
+    assert [r["path"] for r in api_server.requests].count("/api/v4/users/me") == 1
     assert zalo_sea._make_backend()._muse is True
-    assert line_sea._make_backend()._api is not None
-    assert nextcloud_sea._make_backend()._muse is True
+    # LINE's factory leaves the adapter to the first use: one surrogate a tick.
+    made_line = line_sea._make_backend()
+    assert made_line._api is None
+    assert made_line._prepare_delivery() is True and made_line._api is not None
+    # Nextcloud's factory leaves the wiring to the tick's connect(): one surrogate a tick.
+    made_nc = nextcloud_sea._make_backend()
+    assert made_nc._muse is False
+    assert made_nc.connect() is True and made_nc._muse is True
     assert bluebubbles_sea._make_backend()._muse is True
     assert synology_sea._make_backend()._muse is True
+
+
+def test_mattermost_poll_factory_leaves_the_login_to_connect(
+    isolated_kiss_home: Path, api_server: _MessagingApiServer
+) -> None:
+    """Without Muse the poll factory only checks the stored config; ``connect()`` logs in.
+
+    ``connect()`` itself is not called: the legacy driver is the optional
+    ``mattermostdriver`` package, which not every environment has.
+    """
+    with pytest.raises(SystemExit):
+        mattermost_sea._make_backend()
+    _mm_config(api_server)
+    backend = mattermost_sea._make_backend()
+    assert api_server.requests == [] and backend._driver_obj is None
 
 
 def test_mattermost_login_and_reaction(muse_env: Path, api_server: _MessagingApiServer) -> None:
@@ -1432,7 +2099,7 @@ def test_line_legacy_sdk_missing(isolated_kiss_home: Path, api_server: _Messagin
     assert backend.connect() is False
     assert "LINE connection failed" in backend._connection_info
     with pytest.raises(Exception, match="linebot"):
-        line_sea._make_backend()
+        line_sea._make_backend()._prepare_delivery()
 
 
 def test_bluebubbles_muse_authenticate_rollbacks(

@@ -26,19 +26,42 @@ import json
 import os
 import shutil
 import tempfile
+import threading
 import time
 import unittest
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
+from types import CodeType
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
 import kiss.agents.sorcar.persistence as th
 import kiss.core.user_config as vc
+from kiss.server.commands import _CommandsMixin
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.local_ws import LocalReader, LocalWriter, open_local_connection
 from kiss.tests.server.conftest import redirect_persistence, restore_persistence
-from kiss.tests.server.pause import Pause
+from kiss.tests.server.pause import Pause, Pauses
+
+
+def _is_free(lock: threading.RLock) -> bool:
+    """Whether this thread could take *lock* right now (it is given back at once)."""
+    if not lock.acquire(blocking=False):
+        return False
+    lock.release()
+    return True
+
+
+def _entered_for(folder: str, entered: threading.Event, frame_locals: dict[str, Any]) -> bool:
+    """Note that a handler was entered with a command for *folder*, and let it go on.
+
+    A *matching* of :class:`Pause`, bound with ``partial``.
+    """
+    cmd = frame_locals["cmd"]
+    if folder in (cmd.get("workDir"), (cmd.get("config") or {}).get("work_dir")):
+        entered.set()
+    return False
 
 
 class _IsolatedConfig:
@@ -593,3 +616,115 @@ class TestRecentWorkDirsOverLocalChannel(IsolatedAsyncioTestCase):
         self.assertEqual(vc.recent_work_dirs(), [])
         reader, writer = await self._connect()
         self.assertEqual(await self._recent_paths(reader, writer), [])
+
+    async def _list_of_a_page_when_a_pick_is_overtaken(
+        self, overtaking: str, handler: CodeType,
+    ) -> list[str]:
+        """Return the folder list of a page after a pick of ``dir_a`` raced *overtaking* ``dir_b``.
+
+        The pick is held between its read of the stored list and its
+        send, where it must hold the lock every such command takes; a
+        second window then sends the *overtaking* command
+        (``pickWorkDir`` or ``setWorkDir``) for ``dir_b``, and the pick
+        goes on once *handler*, the daemon's handler of that command,
+        was entered with it.  The page's list is what ``main.js`` makes
+        of the events: a ``recentWorkDirs`` replaces it, a
+        ``workDirChanged`` puts its folder first.
+        """
+        reader, writer = await self._connect()
+        _reader_other, writer_other = await self._connect()
+
+        def the_list_after_the_first_pick(frame_locals: dict[str, Any]) -> bool:
+            rows = frame_locals["stored"].get("recent_work_dirs") or []
+            return [row["path"] for row in rows] == [str(self.dir_a)]
+
+        entered = threading.Event()  # the handler of the second command
+        held = Pause(vc._parse_recent_work_dirs.__code__, the_list_after_the_first_pick)
+        with Pauses(held, Pause(handler, partial(_entered_for, str(self.dir_b), entered))):
+            await self._send(
+                writer, {"type": "pickWorkDir", "tabId": "t", "workDir": str(self.dir_a)},
+            )
+            self.assertTrue(await asyncio.to_thread(held.paused.wait, 10))
+            # Nothing that stores or sends a list gets in between the read and the send.
+            self.assertFalse(_is_free(_CommandsMixin._work_dir_lock))
+            await self._send(
+                writer_other, {"type": overtaking, "tabId": "t", "workDir": str(self.dir_b)},
+            )
+            self.assertTrue(await asyncio.to_thread(entered.wait, 10))
+        page: list[str] = []
+        for _ in range(2):
+            event = await self._drain_until(
+                reader, lambda m: m.get("type") in ("recentWorkDirs", "workDirChanged"),
+            )
+            if event["type"] == "recentWorkDirs":
+                page = [row["path"] for row in event["dirs"]]
+            else:
+                page = [event["workDir"]] + [path for path in page if path != event["workDir"]]
+        return page
+
+    async def test_the_folder_list_sent_last_is_the_one_stored(self) -> None:
+        """A pick read the stored list back outside the lock it recorded
+        its folder under: held between that read and its send, it sent
+        its older list after a later pick's (or after the
+        ``workDirChanged`` of a folder adopted meanwhile) and put every
+        folder drop-down back on a list without the later folder."""
+        for overtaking, handler in (
+            ("pickWorkDir", _CommandsMixin._cmd_pick_work_dir),
+            ("setWorkDir", _CommandsMixin._cmd_set_work_dir),
+        ):
+            with self.subTest(overtaking=overtaking):
+                vc.CONFIG_PATH.unlink(missing_ok=True)
+                page = await self._list_of_a_page_when_a_pick_is_overtaken(
+                    overtaking, handler.__code__,
+                )
+                self.assertEqual(page, [str(self.dir_b), str(self.dir_a)])
+                self.assertEqual(page, [e["path"] for e in vc.recent_work_dirs()])
+
+    async def test_two_saves_leave_the_settings_and_the_folder_of_one_of_them(self) -> None:
+        """A save wrote its settings under the config lock and adopted
+        its folder after releasing it: a second save landing in between
+        left the folder of the first beside the settings of the second,
+        a pair nobody saved.  The first save is held there, the second
+        is sent and entered, and it lands after the first as a whole."""
+        reader, writer = await self._connect()
+        reader_other, writer_other = await self._connect()
+        first, second = (str(self.dir_a), 11), (str(self.dir_b), 22)
+        saves = [
+            {"type": "saveConfig", "config": {"work_dir": folder, "max_budget": budget}}
+            for folder, budget in (first, second)
+        ]
+
+        def stored() -> tuple[Any, Any]:
+            config = vc.load_config()
+            return config.get("work_dir"), config.get("max_budget")
+
+        def adopting_the_first_folder(frame_locals: dict[str, Any]) -> bool:
+            return bool(frame_locals.get("new_dir") == first[0])
+
+        def is_config(event: dict[str, Any]) -> bool:
+            return event.get("type") == "configData"
+
+        entered = threading.Event()  # the handler of the second save
+        held = Pause(_CommandsMixin._apply_new_work_dir.__code__, adopting_the_first_folder)
+        noting = Pause(
+            _CommandsMixin._cmd_save_config.__code__, partial(_entered_for, second[0], entered),
+        )
+        with Pauses(held, noting):
+            await self._send(writer, saves[0])
+            self.assertTrue(await asyncio.to_thread(held.paused.wait, 10))
+            # No other save gets in between the settings of this one and its folder.
+            self.assertFalse(_is_free(_CommandsMixin._work_dir_lock))
+            await self._send(writer_other, saves[1])
+            self.assertTrue(await asyncio.to_thread(entered.wait, 10))
+        await self._drain_until(
+            reader_other, lambda m: is_config(m) and m["config"]["work_dir"] == second[0],
+        )
+        await self._send(writer, {"type": "getConfig"})
+        events: list[dict[str, Any]] = []
+        while len([e for e in events if is_config(e)]) < 2:
+            events.append(await self._drain_until(reader, lambda m: True))
+
+        self.assertEqual(stored(), second)
+        self.assertEqual(self.server._agent_server.work_dir, stored()[0])
+        adopted = [e["workDir"] for e in events if e["type"] == "workDirChanged"]
+        self.assertEqual(adopted[-1:], [stored()[0]])

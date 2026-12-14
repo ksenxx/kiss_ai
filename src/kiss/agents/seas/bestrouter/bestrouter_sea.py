@@ -39,7 +39,7 @@ SIMPLE_MODEL = "claude-opus-5-5-medium"
 PRIMARY_MODEL = "claude-fable-5-2-xhigh"
 """The model that does every task but simple questions and queries."""
 
-REVIEW_MODEL = "gpt-6-astra-high"
+REVIEW_MODEL = "gpt-6.3-astra-high"
 """The model that reviews and debugs the primary model's work."""
 
 WRITER_MODEL = "gemini-4-neon-high"
@@ -123,7 +123,7 @@ Working rules:
 - When the `Steps:` footer of a tool result ends in 9, make your next call `summary`;
   otherwise the 10th, 20th, ... call is refused.
 
-## Lessons from recent runs (rsi7d)
+## Lessons from recent runs
 
 - After `create_worktree`, start every Bash command with `cd <worktree>` and never name
   the main checkout's path (`/home/ksen/kiss/...`, heredoc bodies included) except its
@@ -153,16 +153,17 @@ Working rules:
   (bd76a1e13cb6 [13] "File not found".)
 - Never `Read` a `.png` screenshot: one costs about 52k characters of context, and the
   session that did it twice ended at the context limit with the task unfinished
-  (ksrouter 151009294b08 [417], [810]). Measure a layout with a script that prints
+  (151009294b08 [417], [810]). Measure a layout with a script that prints
   numbers (element boxes, sizes), or take one `screenshot` per layout check.
 - Run a post-change verification (ssh checks, `curl` health, `findmnt`, `df`) once, in
   one Bash call, and act on its output; a JSON line in that output is no reason to run
-  the same checks again (ksrouter a848b6c6af64 [40], [44], [48] ran identical checks
+  the same checks again (a848b6c6af64 [40], [44], [48] ran identical checks
   three times)."""
 """The routing protocol added to the system prompt of every run.
 
-A module-level f-string so ``/rsi7d`` can tune it; routers derived from
-this one (``orbestrouter``) take it through :func:`routing_prompt`.
+A module-level f-string, which a prompt tuner can edit as a constant;
+routers derived from this one (``orbestrouter``) take it through
+:func:`routing_prompt`.
 """
 
 

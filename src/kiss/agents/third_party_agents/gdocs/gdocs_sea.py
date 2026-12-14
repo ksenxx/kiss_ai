@@ -11,8 +11,8 @@ Documents are read and edited through plain ``requests`` calls against
 ``files`` endpoint.
 
 The Docs REST API has no inbound message stream, so this adapter is
-outbound-only: ``poll_messages`` always returns no messages and poll
-mode is disabled (``main`` passes ``make_backend=None``).
+outbound-only: poll mode is disabled (``main`` passes
+``make_backend=None``).
 
 Usage::
 
@@ -32,12 +32,14 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     BaseChannelAgent,
     ToolMethodBackend,
     channel_main,
+    dump_bounded,
 )
 from kiss.agents.third_party_agents._google_oauth import GoogleSession, is_connected
 from kiss.agents.third_party_agents._google_oauth import (
     connection_status as google_connection_status,
 )
 from kiss.agents.third_party_agents._google_workspace_utils import (
+    bad_segment,
     google_auth_prompt,
     make_google_auth_tools,
 )
@@ -63,7 +65,7 @@ class GdocsSea(ChannelSea):
         return (
             "Creates, reads, edits and lists Google Docs through the Docs and Drive REST APIs "
             "with a direct Google sign-in (outbound only, no message polling); use it with "
-            "`run_agent(agent=\"gdocs\", task=...)` or the `kiss-gdocs -t \"<task>\"` CLI."
+            '`run_agent(agent="gdocs", task=...)` or the `kiss-gdocs -t "<task>"` CLI.'
         )
 
     def tools(self, tools: list[Any]) -> list[Any]:
@@ -79,28 +81,6 @@ class GdocsSea(ChannelSea):
     def system_prompt(self, system_prompt: str) -> str:
         """Return the channel guidance appended to the run's system prompt."""
         return system_prompt + "\n\n" + GoogleDocsAgent.channel_system_prompt
-
-
-def _bad_segment(value: str, name: str) -> str | None:
-    """Reject *value* if it cannot safely form a single URL path segment.
-
-    Values containing a path separator or a ``..`` sequence could
-    traverse out of the intended API endpoint, so they are refused up
-    front (defense in depth on top of ``quote(value, safe="")``).
-
-    Args:
-        value: Caller-supplied identifier destined for a URL path segment.
-        name: Parameter name used in the error message.
-
-    Returns:
-        An ``{"ok": false, "error": ...}`` JSON string if *value* is
-        unsafe, otherwise None.
-    """
-    if "/" in value or "\\" in value or ".." in value:
-        return json.dumps(
-            {"ok": False, "error": f"invalid {name}: must not contain path separators or '..'"}
-        )
-    return None
 
 
 def _escape_drive_query(query: str) -> str:
@@ -168,9 +148,7 @@ def _extract_tabs_text(tabs: list[Any]) -> list[str]:
             continue
         document_tab = tab.get("documentTab")
         if isinstance(document_tab, dict):
-            parts.extend(
-                _extract_content_text(document_tab.get("body", {}).get("content", []))
-            )
+            parts.extend(_extract_content_text(document_tab.get("body", {}).get("content", [])))
         child_tabs = tab.get("childTabs")
         if isinstance(child_tabs, list):
             parts.extend(_extract_tabs_text(child_tabs))
@@ -182,8 +160,7 @@ class GoogleDocsChannelBackend(ToolMethodBackend):
 
     Talks to ``docs.googleapis.com`` (and Drive v3 for listing) through
     a :class:`GoogleSession`, which signs each request with the user's
-    Google token.  Outbound-only: there is no inbound message stream, so
-    :meth:`poll_messages` always returns no messages.
+    Google token.  Outbound-only: there is no inbound message stream.
     """
 
     def __init__(self) -> None:
@@ -226,7 +203,10 @@ class GoogleDocsChannelBackend(ToolMethodBackend):
         """
         with self._request_lock:
             resp = self._http.request(
-                method, url, params=params, json=payload,
+                method,
+                url,
+                params=params,
+                json=payload,
                 timeout=_TIMEOUT,
             )
         if resp.status_code >= 400:
@@ -249,21 +229,6 @@ class GoogleDocsChannelBackend(ToolMethodBackend):
         """
         url = f"{self._base_url}/documents/{quote(document_id, safe='')}:batchUpdate"
         return self._request("POST", url, payload={"requests": requests_list})
-
-    def poll_messages(
-        self, channel_id: str, oldest: str, limit: int = 10
-    ) -> tuple[list[dict[str, Any]], str]:
-        """Return no messages: the Docs REST API has no inbound message stream.
-
-        Args:
-            channel_id: Ignored.
-            oldest: Cursor, returned unchanged.
-            limit: Ignored.
-
-        Returns:
-            ``([], oldest)``.
-        """
-        return [], oldest
 
     def gdocs_create_document(self, title: str) -> str:
         """Create a new blank Google Doc with the given title.
@@ -305,7 +270,7 @@ class GoogleDocsChannelBackend(ToolMethodBackend):
             across all tabs (truncated to 8000 characters).
         """
         try:
-            err = _bad_segment(document_id, "document_id")
+            err = bad_segment(document_id, "document_id")
             if err:
                 return err
             url = f"{self._base_url}/documents/{quote(document_id, safe='')}"
@@ -318,9 +283,7 @@ class GoogleDocsChannelBackend(ToolMethodBackend):
                 text = "".join(_extract_tabs_text(tabs))
             else:
                 text = "".join(_extract_content_text(doc.get("body", {}).get("content", [])))
-            return json.dumps(
-                {"ok": True, "title": doc.get("title", ""), "text": text[:8000]}
-            )
+            return json.dumps({"ok": True, "title": doc.get("title", ""), "text": text[:8000]})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -335,7 +298,7 @@ class GoogleDocsChannelBackend(ToolMethodBackend):
             JSON string with ok status.
         """
         try:
-            err = _bad_segment(document_id, "document_id")
+            err = bad_segment(document_id, "document_id")
             if err:
                 return err
             resp = self._batch_update(
@@ -344,9 +307,7 @@ class GoogleDocsChannelBackend(ToolMethodBackend):
             )
             if not resp["ok"]:
                 return json.dumps(resp)
-            return json.dumps(
-                {"ok": True, "document_id": resp["result"].get("documentId", "")}
-            )
+            return json.dumps({"ok": True, "document_id": resp["result"].get("documentId", "")})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -365,7 +326,7 @@ class GoogleDocsChannelBackend(ToolMethodBackend):
             JSON string with ok status and the number of occurrences changed.
         """
         try:
-            err = _bad_segment(document_id, "document_id")
+            err = bad_segment(document_id, "document_id")
             if err:
                 return err
             resp = self._batch_update(
@@ -402,7 +363,7 @@ class GoogleDocsChannelBackend(ToolMethodBackend):
             JSON string with ok status.
         """
         try:
-            err = _bad_segment(document_id, "document_id")
+            err = bad_segment(document_id, "document_id")
             if err:
                 return err
             resp = self._batch_update(
@@ -411,9 +372,7 @@ class GoogleDocsChannelBackend(ToolMethodBackend):
             )
             if not resp["ok"]:
                 return json.dumps(resp)
-            return json.dumps(
-                {"ok": True, "document_id": resp["result"].get("documentId", "")}
-            )
+            return json.dumps({"ok": True, "document_id": resp["result"].get("documentId", "")})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -434,7 +393,7 @@ class GoogleDocsChannelBackend(ToolMethodBackend):
             JSON string with ok status and the batchUpdate replies.
         """
         try:
-            err = _bad_segment(document_id, "document_id")
+            err = bad_segment(document_id, "document_id")
             if err:
                 return err
             try:
@@ -446,9 +405,9 @@ class GoogleDocsChannelBackend(ToolMethodBackend):
             resp = self._batch_update(document_id, requests_list)
             if not resp["ok"]:
                 return json.dumps(resp)
-            return json.dumps(
-                {"ok": True, "replies": resp["result"].get("replies", [])}
-            )[:8000]
+            return dump_bounded(
+                {"ok": True, "replies": resp["result"].get("replies", [])}, indent=None
+            )
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -478,9 +437,7 @@ class GoogleDocsChannelBackend(ToolMethodBackend):
             )
             if not resp["ok"]:
                 return json.dumps(resp)
-            return json.dumps(
-                {"ok": True, "files": resp["result"].get("files", [])}
-            )[:8000]
+            return dump_bounded({"ok": True, "files": resp["result"].get("files", [])}, indent=None)
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 

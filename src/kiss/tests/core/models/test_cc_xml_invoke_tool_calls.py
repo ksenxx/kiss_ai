@@ -31,6 +31,7 @@ import pytest
 
 from kiss.core.models.claude_code_model import ClaudeCodeModel
 from kiss.core.models.model import _parse_text_based_tool_calls
+from kiss.core.tool_schema import tool_schema
 from kiss.tests.conftest import install_cli_script
 
 _FAKE_CLAUDE = """#!/usr/bin/env python3
@@ -79,12 +80,28 @@ def pick(value: str | int, count: int | None = None) -> str:
     return "ok"
 
 
+@tool_schema(
+    {
+        "type": "object",
+        "properties": {
+            "anything": True,
+            "number_or_anything": {"anyOf": [{"type": "integer"}, True]},
+            "count": {"type": "integer"},
+        },
+    }
+)
+def save(anything: Any = None, number_or_anything: Any = None, count: int = 0) -> str:
+    """Save values."""
+    return "ok"
+
+
 _TOOLS: dict[str, Callable[..., Any]] = {
     "Bash": Bash,
     "Read": Read,
     "type_text": type_text,
     "finish": finish,
     "pick": pick,
+    "save": save,
 }
 
 
@@ -252,6 +269,15 @@ class TestInvokeTurns:
         )
         calls, _, _, _ = _turn(fake_claude, _delta_lines(text, 5))
         assert calls[0]["arguments"] == {"value": "null", "count": 3}
+
+        # ``true`` is JSON Schema's unconstrained schema: its string stays a string.
+        text = (
+            '<invoke name="save">\n<parameter name="anything">123</parameter>\n'
+            '<parameter name="number_or_anything">45</parameter>\n'
+            '<parameter name="count">6</parameter>\n</invoke>'
+        )
+        calls, _, _, _ = _turn(fake_claude, _delta_lines(text, 5))
+        assert calls[0]["arguments"] == {"anything": "123", "number_or_anything": "45", "count": 6}
 
     def test_unknown_tool_keeps_text_arguments(self, fake_claude: Path) -> None:
         text = '<invoke name="nope">\n<parameter name="n">5</parameter>\n</invoke>'

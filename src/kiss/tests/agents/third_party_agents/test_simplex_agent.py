@@ -12,24 +12,37 @@ doubles anywhere.
 
 from __future__ import annotations
 
+import contextlib
+import functools
+import itertools
 import json
 import os
 import stat
 import sys
 import threading
+import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 import pytest
+from websockets.exceptions import ConnectionClosed
 from websockets.sync.server import Server, ServerConnection, serve
 
+from kiss.agents.third_party_agents._account_inbox import INBOX_FILE, sign_in_id
+from kiss.agents.third_party_agents._channel_agent_utils import (
+    AccountDeletedError,
+    load_channel_state,
+    save_channel_state,
+)
 from kiss.agents.third_party_agents.simplex.simplex_sea import (
     SimpleXAgent,
     SimpleXChannelBackend,
     _config,
 )
 from kiss.tests.agents.third_party_agents.muse_test_utils import tools_by_name, wait_until
+from kiss.tests.server.pause import Pause, on_thread
 
 _NEW_CHAT_ITEMS_EVENT: dict[str, Any] = {
     "resp": {
@@ -186,13 +199,17 @@ def test_auth_persistence_and_clear(isolated_kiss_home: Path) -> None:
     check = json.loads(tools["check_simplex_auth"]())
     assert check == {"ok": True, "ws_url": "ws://127.0.0.1:5225"}
 
-    # Backend tool methods appear after authentication.
+    # Backend tool methods appear after authentication, and nothing else of the
+    # backend does: what points it at an endpoint is no tool of the model's.
     names = {t.__name__ for t in agent._get_tools()}
-    assert {
+    assert names == {
+        "check_simplex_auth",
+        "authenticate_simplex",
+        "clear_simplex_auth",
         "send_simplex_message",
         "list_simplex_contacts",
         "get_simplex_address",
-    } <= names
+    }
 
     # A fresh agent picks up the persisted config.
     assert SimpleXAgent()._is_authenticated() is True
@@ -287,9 +304,9 @@ def test_poll_filters_by_channel(simplex_server: str) -> None:
 
         assert wait_until(_polled_team_message, timeout=10.0)
         assert [m["text"] for m in polled] == ["hi from group"]
-        # The non-matching direct message was discarded; the queue is empty now.
+        # The direct message waits for the poll of its own chat's gateway.
         again, _ = backend.poll_messages("", "0", limit=10)
-        assert again == []
+        assert len(again) == 1 and again[0]["channel_id"] != "team"
     finally:
         backend.disconnect()
 
@@ -317,3 +334,201 @@ def test_connect_without_config() -> None:
     backend = SimpleXChannelBackend()
     assert backend.connect() is False
     assert "No SimpleX Chat config" in backend.connection_info
+
+
+def _event(text: str) -> str:
+    """Return the frame of one message received from alice."""
+    item = {
+        "chatInfo": {"contact": {"localDisplayName": "alice"}},
+        "chatItem": {"chatDir": {"type": "directRcv"}, "content": {"msgContent": {"text": text}}},
+    }
+    return json.dumps({"resp": {"type": "newChatItems", "chatItems": [item]}})
+
+
+class _Cli:
+    """A stand-in simplex-chat CLI, the handler of a real WebSocket server.
+
+    It pushes ``pushed`` numbered messages of alice to each new client,
+    ``pause`` seconds apart (``pushed=None``: until the client goes away),
+    and then answers every command with a contact list holding its ``name``.
+    """
+
+    def __init__(self, name: str = "cli", pushed: int | None = 0, pause: float = 0.0) -> None:
+        self.name = name
+        self.pushed = pushed
+        self.pause = pause
+        self.opened = 0
+        self.closed = threading.Event()
+
+    def __call__(self, conn: ServerConnection) -> None:
+        self.opened += 1
+        try:
+            for n in itertools.count():
+                if n == self.pushed:
+                    break
+                conn.send(_event(str(n)))
+                time.sleep(self.pause)
+            for raw in conn:
+                resp = {"type": "contactsList", "contacts": [{"localDisplayName": self.name}]}
+                conn.send(json.dumps({"corrId": json.loads(raw)["corrId"], "resp": resp}))
+        except ConnectionClosed:
+            pass
+        self.closed.set()
+
+
+@contextlib.contextmanager
+def _serve(cli: _Cli, **options: Any) -> Iterator[str]:
+    """Run *cli* on a free port and yield its ws URL (as ``simplex_server`` does)."""
+    server: Server = serve(cli, "127.0.0.1", 0, **options)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"ws://127.0.0.1:{server.socket.getsockname()[1]}"
+    finally:
+        server.shutdown()
+        thread.join(timeout=5.0)
+        if sys.platform != "win32":
+            os.close(server.shutdown_watcher)
+            os.close(server.shutdown_notifier)
+
+
+def _poll_one(backend: SimpleXChannelBackend, polled: list[dict[str, Any]]) -> None:
+    """Add what one poll for a single message of alice returns to *polled*."""
+    polled.extend(backend.poll_messages("alice", "0", limit=1)[0])
+
+
+@pytest.mark.parametrize("pause", [0.0, 0.05])
+def test_a_cli_that_keeps_sending_cannot_hold_a_poll(pause: float) -> None:
+    """A poll ends although frames keep coming, and what it read waits for later polls.
+
+    Without a pause between the frames the poll ends at its frame bound,
+    with one at its time bound.  The messages it read beyond its limit
+    are in the account's inbox, where the backend of the next gateway
+    tick (a new process) finds them, in order and without a gap.
+    """
+    with _serve(_Cli(pushed=None, pause=pause)) as url:
+        _authenticate(SimpleXAgent(), url)
+        backend = SimpleXChannelBackend()
+        assert backend.connect() is True
+        polled: list[dict[str, Any]] = []
+        poll = threading.Thread(target=_poll_one, args=(backend, polled), daemon=True)
+        poll.start()
+        try:
+            poll.join(timeout=10.0)
+            assert not poll.is_alive(), "the poll is still reading frames"
+        finally:
+            backend.disconnect()
+    later, _ = SimpleXChannelBackend().poll_messages("alice", "0", limit=1000)
+    texts = [m["text"] for m in polled + later]
+    assert len(polled) == 1 and later and texts == [str(n) for n in range(len(texts))]
+
+
+def _slow_handshake(conn: ServerConnection, request: Any) -> None:
+    """Hold the opening handshake long enough for two first commands to overlap."""
+    time.sleep(0.3)
+
+
+def test_commands_share_one_socket_and_follow_the_endpoint() -> None:
+    """Two first commands open one socket, and a new endpoint replaces it.
+
+    The messages kept from the first endpoint do not outlive the switch,
+    and a backend that was wired to it before (that of a tick still
+    running) neither takes the messages of the second one nor adds its
+    own to them.  Clearing the sign-in closes the socket and drops the
+    kept messages, and nothing is kept for a backend that has no sign-in.
+    """
+    first, second = _Cli("first", pushed=1), _Cli("second", pushed=1)
+    inbox = _config.account_path(INBOX_FILE)
+    with _serve(first, process_request=_slow_handshake) as url_a, _serve(second) as url_b:
+        agent = SimpleXAgent()
+        tools = _authenticate(agent, url_a)
+        with ThreadPoolExecutor(2) as pool:
+            together = [pool.submit(tools["list_simplex_contacts"]) for _ in range(2)]
+        assert [json.loads(f.result())["contacts"] for f in together] == [["first"], ["first"]]
+        assert first.opened == 1
+        assert inbox.exists()  # the message that ``first`` pushed
+        old = SimpleXChannelBackend()
+        old._use_endpoint(url_a, sign_in_id(_config))
+
+        tools = _authenticate(agent, url_b)
+        assert not inbox.exists()  # it is not handed on as one of ``second``
+        assert json.loads(tools["list_simplex_contacts"]())["contacts"] == ["second"]
+        assert first.closed.wait(5.0) and (first.opened, second.opened) == (1, 1)
+
+        assert inbox.exists()  # the message that ``second`` pushed
+        kept = inbox.read_text()
+        assert json.loads(old.list_simplex_contacts())["contacts"] == ["first"]
+        with pytest.raises(AccountDeletedError):
+            old.poll_messages("", "0")
+        old.disconnect()
+        assert inbox.read_text() == kept
+        tools["clear_simplex_auth"]()
+        assert not inbox.exists()
+        assert second.closed.wait(5.0)
+        stray = SimpleXChannelBackend()
+        stray._use_endpoint(url_a, "")
+        assert json.loads(stray.list_simplex_contacts())["contacts"] == ["first"]
+        stray.disconnect()
+        assert SimpleXChannelBackend().poll_messages("", "0") == ([], "0")
+
+
+def test_two_setups_leave_the_backend_on_the_stored_endpoint() -> None:
+    """A setup that another one overtakes before it wires the backend does not win.
+
+    The endpoint was saved under the sign-in's lock and published to
+    the backend after it: held in between, the first setup left the
+    backend on its endpoint with the second one's stored.
+    """
+    agent = SimpleXAgent()
+    tool = tools_by_name(agent)["authenticate_simplex"]
+    first, second = (
+        threading.Thread(target=tool, args=(f"ws://127.0.0.1:{port}",), daemon=True)
+        for port in (1, 2)
+    )
+    code = SimpleXChannelBackend._use_endpoint.__code__
+    with Pause(code, functools.partial(on_thread, first)) as pause:
+        first.start()
+        assert pause.paused.wait(10.0)
+        second.start()
+        second.join(1.0)  # it ends here only where the first setup is not one step
+        pause.release()
+        first.join(10.0)
+        second.join(10.0)
+    assert not first.is_alive() and not second.is_alive()
+    assert agent._backend._ws_url == (_config.load() or {})["ws_url"]
+
+
+def _stopped_tick(state_path: Path) -> list[dict[str, Any]]:
+    """Poll alice's messages as a gateway tick does, and stop before one is settled."""
+    state = load_channel_state(state_path)
+    backend = SimpleXChannelBackend()
+    assert backend.connect() is True
+    try:
+        backend.bind_channel_state(state)
+        messages, _ = backend.poll_messages("alice", "0")
+    finally:
+        backend.disconnect()
+    state["pending_envelopes"] = [*messages, *state["pending_envelopes"]]  # the runner's parking
+    save_channel_state(state_path, state)
+    return messages
+
+
+def test_a_stopped_tick_is_resumed_for_its_endpoint_alone(
+    simplex_server: str, tmp_path: Path
+) -> None:
+    """What a stopped tick had polled comes back as polled, unless the endpoint was replaced.
+
+    The stored message lost its ``thread_ts`` (the item id, under which
+    the task's chat is saved), and it outlived a change of the endpoint:
+    the message of one CLI was answered through the other.
+    """
+    state_path = tmp_path / "gateway.json"
+    agent = SimpleXAgent()
+    _authenticate(agent, simplex_server)
+    polled = _stopped_tick(state_path)[0]
+    assert (polled["text"], polled["thread_ts"]) == ("hello bot", "42")
+    again = _stopped_tick(state_path)[0]
+    assert (again["ts"], again["thread_ts"]) == (polled["ts"], "42")
+    with _serve(_Cli()) as other:
+        _authenticate(agent, other)
+        assert _stopped_tick(state_path) == []

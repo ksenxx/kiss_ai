@@ -16,11 +16,14 @@ from __future__ import annotations
 import ast
 import json
 import os
+import shutil
 import sys
 import textwrap
 import threading
 from collections.abc import Iterator
+from functools import partial
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -33,6 +36,7 @@ from kiss.agents.sorcar.sea_commands import sea_settings as sea_settings_of
 from kiss.agents.sorcar.sea_lint import (
     PROSE_FILES,
     Finding,
+    _rewrites,
     bundled_seas,
     default_targets,
     fix_sea,
@@ -42,6 +46,7 @@ from kiss.agents.sorcar.sea_lint import (
     registered_commands,
 )
 from kiss.agents.sorcar.sea_settings import (
+    RENAMED_SETTINGS,
     SeaError,
     _settings_entries,
     declares_channel,
@@ -49,8 +54,10 @@ from kiss.agents.sorcar.sea_settings import (
     settings_dicts,
 )
 from kiss.core.models.model_info import model
+from kiss.core.tool_verdict import Verdict
 from kiss.core.utils import replace_waiting_for_readers
 from kiss.tests.agents.sorcar.conftest import reset_sea_registry
+from kiss.tests.server.pause import Pause
 
 DESCRIPTION = """
 from kiss.agents.seas.base.base_sea import BaseSea
@@ -133,6 +140,31 @@ def test_renamed_and_removed_keys_are_fixable_and_fix_rewrites_them(tmp_path: Pa
         "use_web_tools": False,
         "use_memory": False,
     }
+
+
+def test_fix_leaves_a_renamed_key_whose_dict_sets_the_current_name_too(tmp_path: Path) -> None:
+    """``--fix`` does not rename a key into a second entry of a key its own dict sets.
+
+    Audit S10-13: ``{"auto_classify": True, "classify_tasks": False}`` became a dict with
+    ``auto_classify`` twice, of which Python keeps the later: the fix chose the setting,
+    and the script linted clean afterwards.
+    """
+    method = "\n    def settings(self, settings):\n        return settings | "
+    for old, new in RENAMED_SETTINGS.items():
+        for entries in (f"{new!r}: 1, {old!r}: 2", f"{old!r}: 2, {new!r}: 1"):
+            body = DESCRIPTION + f"{method}{{{entries}}}\n"
+            path = write_sea(tmp_path, body)
+            findings = lint_all([path])
+            assert findings == [Finding(path, "renamed-key", (
+                f"settings() key {old!r} is now {new!r}, which the same dict sets too: keep one"
+            ))]
+            assert fix_sea(path) == [] and path.read_text(encoding="utf-8") == body
+    # Dicts laid one over the other say themselves which value stands: each is renamed.
+    path = write_sea(tmp_path, DESCRIPTION + (
+        f"{method}{{'classify_tasks': False}} | {{'auto_classify': True}}\n"
+    ))
+    assert fix_sea(path) == [f"{path}:9: 'classify_tasks' -> 'auto_classify'"]
+    assert sea_settings_of(path)["auto_classify"] is True
 
 
 def test_fix_skips_a_script_it_cannot_parse_and_fixes_the_rest(
@@ -320,7 +352,7 @@ def test_settings_dicts_are_those_that_reach_the_return(tmp_path: Path) -> None:
         DESCRIPTION
         + """
     def settings(self, settings):
-        config = {"model_name": "gpt-5"}
+        config = {"model_name": "gpt-6-astra"}
         model = config["model_name"]
         config = {"model": model}
         if settings.get("hidden"):
@@ -329,16 +361,16 @@ def test_settings_dicts_are_those_that_reach_the_return(tmp_path: Path) -> None:
 """,
         "reassigned",
     )
-    assert sea_settings_of(reassigned)["model"] == "gpt-5"
+    assert sea_settings_of(reassigned)["model"] == "gpt-6-astra"
     assert codes(lint_all([reassigned])) == ["renamed-key"]
     assert [line.split(": ", 1)[1] for line in fix_sea(reassigned)] == [
         "'classify_tasks' -> 'auto_classify'",
     ]
     text = reassigned.read_text(encoding="utf-8")
-    assert 'config = {"model_name": "gpt-5"}' in text  # data, not settings
+    assert 'config = {"model_name": "gpt-6-astra"}' in text  # data, not settings
     assert 'config = config | {"auto_classify": False}' in text
     assert lint_all([reassigned]) == []
-    assert sea_settings_of(reassigned)["model"] == "gpt-5"
+    assert sea_settings_of(reassigned)["model"] == "gpt-6-astra"
 
 
 def test_a_dict_the_settings_reach_again_is_not_tracked_again_each_time(tmp_path: Path) -> None:
@@ -559,6 +591,59 @@ def test_fix_publishes_the_rewrite_atomically_under_a_concurrent_loader(tmp_path
     assert sorted(p.name for p in path.parent.iterdir()) == [path.name]  # no staging file left
 
 
+def _saves(path: Path, text: str | None, _locals: dict[str, Any]) -> bool:
+    """Save *text* to *path* (``None`` removes it) on the entering thread; never hold it."""
+    if text is None:
+        path.unlink()
+    else:
+        path.write_text(text, encoding="utf-8")
+    return False
+
+
+def _removes(folder: Path, _locals: dict[str, Any]) -> bool:
+    """Remove *folder* and what it holds on the entering thread; never hold it."""
+    shutil.rmtree(folder)
+    return False
+
+
+def test_fix_does_not_overwrite_a_script_saved_while_it_was_rewritten(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``--fix`` does not undo a save or a removal made while it computed the rewrite, or once
+    the rewrite was staged for the swap.
+
+    Audit S10-3: the rewrite of the script as read was written back whatever the file
+    held by then, and a script removed meanwhile came back.  Review S10-R2: the script was
+    read again before the rewrite was staged, not before it was swapped in.
+    """
+    stale = DESCRIPTION + (
+        "\n    def settings(self, settings):\n        return settings | {'classify_tasks': False}\n"
+    )
+    path = write_sea(tmp_path, stale)
+    saved = stale + "# NEW USER LINE\n"
+    why = f"{path}: saved or removed while it was rewritten; run the fix again"
+    fixed = stale.replace("classify_tasks", "auto_classify")
+    for moment in (_rewrites.__code__, replace_waiting_for_readers.__code__):
+        for meanwhile in (saved, None):
+            path.write_text(stale, encoding="utf-8")
+            with Pause(moment, partial(_saves, path, meanwhile)):
+                assert main(["lint", "--fix", str(path)]) == 1
+            assert capsys.readouterr().out.startswith(f"not fixed {why}\n{path}: ")
+            assert (path.read_text(encoding="utf-8") if path.exists() else None) == meanwhile
+            assert list(path.parent.iterdir()) == [path] * path.exists(), "a staged copy is left"
+        # A second ``--fix`` that published the same rewrite meanwhile is no change to undo.
+        path.write_text(stale, encoding="utf-8")
+        with Pause(moment, partial(_saves, path, fixed)):
+            assert fix_sea(path) == [f"{path}:9: 'classify_tasks' -> 'auto_classify'"]
+        assert path.read_text(encoding="utf-8") == fixed
+    # A script removed with its folder is reported the same, and no folder comes back.
+    path.write_text(stale, encoding="utf-8")
+    with Pause(_rewrites.__code__, partial(_removes, path.parent)):
+        assert main(["lint", "--fix", str(path)]) == 1
+    assert capsys.readouterr().out.startswith(f"not fixed {why}\n{path}: ")
+    assert not path.parent.exists()
+
+
 def test_literal_verdicts_are_fixable_and_fix_rewrites_them_to_verdicts(tmp_path: Path) -> None:
     """A ``tool_call_hook`` returning a literal ``None`` or string is flagged and rewritten.
 
@@ -615,6 +700,104 @@ def test_literal_verdicts_are_fixable_and_fix_rewrites_them_to_verdicts(tmp_path
 """, name="imported")
     assert fix_sea(again) == [f"{again}:9: None -> ALLOW"]
     assert again.read_text(encoding="utf-8").count("import ALLOW") == 1
+
+
+def test_fix_leaves_a_verdict_whose_name_the_script_binds_to_something_else(tmp_path: Path) -> None:
+    """``--fix`` writes ``ALLOW`` and ``refuse`` only where they name the ``base_sea`` objects.
+
+    Audit S10-14: any import that bound the name counted as the one the rewrite needs
+    (``from re import IGNORECASE as ALLOW``), and a variable of the hook was not looked
+    for, so the rewritten hook returned whatever the name held.  Each script binds one
+    of the two names; the literal that needs the other one is rewritten as before.
+    """
+    hook = """
+    def tool_call_hook(self, name, args):
+        refuse = len(name)
+        if refuse > 4:
+            return 'Blocked'
+        return None
+"""
+    unrelated = write_sea(
+        tmp_path,
+        "from re import IGNORECASE as ALLOW\n" + DESCRIPTION + hook.replace("refuse", "length"),
+        name="unrelated",
+    )
+    local = write_sea(tmp_path, DESCRIPTION + hook, name="local")
+    by_hand = ": import it from kiss.agents.seas.base.base_sea under another name by hand"
+    for path, taken, fixed, kept in (
+        (unrelated, "ALLOW", "'Blocked' -> refuse('Blocked')", "        return None\n"),
+        (local, "refuse", "None -> ALLOW", "            return 'Blocked'\n"),
+    ):
+        findings = [f for f in lint_all([path]) if f.code == "verdict"]
+        assert [f.fixable for f in findings] == [taken == "ALLOW", taken == "refuse"]
+        unfixable = next(f for f in findings if not f.fixable)
+        why = f"; the script binds {taken!r} to something else{by_hand}"
+        assert unfixable.message.endswith(why)
+        changed = [line.split(": ", 1)[1] for line in fix_sea(path)]
+        assert sorted(changed) == sorted([f"import {fixed.split('(')[0].split()[-1]}", fixed])
+        assert kept in path.read_text(encoding="utf-8")
+        # The finding that is left is the one to fix by hand (a line down, below the import).
+        left = [f for f in lint_all([path]) if f.code == "verdict"]
+        assert [(f.fixable, f.message.split(": ", 1)[1]) for f in left] == [
+            (False, unfixable.message.split(": ", 1)[1])
+        ]
+        assert fix_sea(path) == []
+    # What the rewritten hooks return is a verdict where one was written, not what the
+    # script's own name holds (a regex flag, an ``int`` that cannot be called).
+    assert load_sea(unrelated).tool_call_hook("Write", {}) == Verdict(False, "Blocked")
+    assert load_sea(unrelated).tool_call_hook("Read", {}) is None
+    assert load_sea(local).tool_call_hook("Read", {}) is ALLOW
+    assert load_sea(local).tool_call_hook("Write", {}) == "Blocked"
+
+
+def test_fix_judges_a_verdict_name_by_what_the_hook_reads_under_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``--fix`` writes a verdict's name where the hook reads the ``base_sea`` object under it.
+
+    Review S10-R6: a star import below the ``base_sea`` import (the script's, or the
+    one ``--fix`` adds under the leading imports) may rebind the name, and the
+    rewritten hook returned the other module's ``ALLOW``.  Review S10-R7: a binding the
+    hook cannot see (a parameter of another method, a method of its own class) refused
+    a rewrite that was safe.  A ``global`` statement of another function is seen.
+    Review S10-RR10: so is a ``:=`` in a default of another function or lambda, which runs
+    in the scope around it though the function's body is not looked into.
+    """
+    monkeypatch.syspath_prepend(tmp_path)
+    (tmp_path / "s10r6_names.py").write_text("ALLOW = 42\n", encoding="utf-8")
+    star = "from s10r6_names import *\n"
+    api = "from kiss.agents.seas.base.base_sea import ALLOW\n"
+    hook = """
+    def tool_call_hook(self, name, args):
+        if name == "Write":
+            return 'no'
+        return None
+"""
+    unseen = hook + """
+    def refuse(self, ALLOW):
+        return ALLOW
+"""
+    rebinds = "\ndef rebind():\n    global ALLOW\n    ALLOW = 42\n\nrebind()\n"
+    default = "\ndef other(x=(ALLOW := 42)):\n    pass\n\n"
+    for name, source, fixed in (
+        ("default", api + default + DESCRIPTION + hook, "refuse"),
+        ("lambda", api + "other = lambda *, x=(ALLOW := 42): x\n" + DESCRIPTION + hook, "refuse"),
+        ("after", api + star + DESCRIPTION + hook, "refuse"),
+        ("trailing", DESCRIPTION + hook + star, ""),
+        ("global", DESCRIPTION + hook + rebinds, "refuse"),
+        ("before", star + api + DESCRIPTION + hook, "ALLOW refuse"),
+        ("leading", star + DESCRIPTION + hook, "ALLOW refuse"),
+        ("unseen", DESCRIPTION + unseen, "ALLOW refuse"),
+    ):
+        path = write_sea(tmp_path, source, name=name)
+        changed = [line.split(": ", 1)[1] for line in fix_sea(path)]
+        assert ("None -> ALLOW" in changed) == ("ALLOW" in fixed), name
+        assert ("'no' -> refuse('no')" in changed) == ("refuse" in fixed), name
+        sea = load_sea(path)
+        # What the hook returns after the rewrite: the verdict, never the other ``ALLOW``.
+        assert sea.tool_call_hook("Read", {}) is (ALLOW if "ALLOW" in fixed else None), name
+        refused = Verdict(False, "no") if "refuse" in fixed else "no"
+        assert sea.tool_call_hook("Write", {}) == refused, name
 
 
 def test_channel_kind_is_fixable_and_fix_rewrites_the_base_class(tmp_path: Path) -> None:
@@ -1401,6 +1584,16 @@ def test_a_prose_claim_is_checked_against_the_bundled_command(
     sea_commands.refresh_registry()
     assert sea_commands.get_command("sh") == shadow != bundled
     assert lint_prose(root) == []
+    # Prose after a block that lost its closing marker is prose still (audit S10-12: it
+    # was skipped as a part of the table, up to the closing marker of the next block).
+    page.write_text(
+        "<!-- sea-docs: bases -->\nold\nsee ~/.kiss/notes\n"
+        "<!-- sea-docs: options -->\n~/.kiss/ in a table\n<!-- /sea-docs -->\n",
+        encoding="utf-8",
+    )
+    assert [finding.message for finding in lint_prose(root)] == [
+        "line 3: a `~/.kiss/` home path; write `$KISS_HOME/`"
+    ]
 
 
 def test_a_bundled_script_is_linted_against_the_bundled_commands(
@@ -1471,5 +1664,5 @@ def test_bundled_tree_is_clean() -> None:
     assert any(
         script.name == "cron_agent.py" for script in scripts
     )  # the built-in /cron is linted too
-    assert os.path.join("agents", "seas") in str(scripts[0])
+    assert any(os.path.join("agents", "seas") in str(script) for script in scripts)
     assert lint_all(scripts) == []

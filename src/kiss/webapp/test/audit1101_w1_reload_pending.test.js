@@ -182,6 +182,42 @@ async function testEditsTypedWhileTheReloadIsPendingSurvive() {
   }
 }
 
+// W2 audit 2026-12-13: the reload remembers its buffer's version, a
+// number every editor counts from one.  An open's reply that replaced
+// the clean editor while the reload was pending left it armed, and one
+// edit typed into the new editor reached the remembered number: the
+// reload's reply took the editor for unedited and dropped the edit.
+async function testAReloadAskedOfAReplacedEditorKeepsTheNewEdit() {
+  const ctx = makePage();
+  const {win, posted, created} = ctx;
+  try {
+    setUp(ctx);
+    reply(win);
+    await sleep(0);
+    created[0].editor._type('typed and saved');
+    click(win, win.document.querySelector('.content-save-btn'));
+    const save = posted.filter(m => m.type === 'saveFile').pop();
+    send(win, {type: 'fileSaved', token: save.token, ok: true, version: 'v2'});
+    click(win, win.document.querySelector('.content-refresh-btn'));
+    const reload = lastOpenFile(posted);
+    // Somebody else wrote the file, and the reply of the chat's own
+    // open of it comes before the reload's.
+    reply(win, {content: 'disk v3', version: 'v3'});
+    await sleep(0);
+    assert.strictEqual(created.length, 2, 'the open replaces a clean editor');
+    const editor = created[1].editor;
+    editor._type('important new edit');
+    reply(win, {token: reload.token, content: 'disk v3', version: 'v3'});
+    await sleep(0);
+    assert.strictEqual(created.length, 2, 'BUG - the old reload replaced it');
+    assert.strictEqual(editor.getModel().getValue(), 'important new edit');
+    assert.ok(win.document.querySelector('.chat-tab-dirty'), 'still dirty');
+    assert.ok(!win.document.querySelector('.content-save-btn').disabled);
+  } finally {
+    win.close();
+  }
+}
+
 async function testAnotherMachinesErrorKeepsTheLocalReload() {
   const ctx = makePage();
   const {win, created} = ctx;
@@ -390,6 +426,8 @@ async function testCloseRecordsOutliveAnyNumberOfCloses() {
   console.log(
     '  ok - edits typed while the reload is pending survive its reply',
   );
+  await testAReloadAskedOfAReplacedEditorKeepsTheNewEdit();
+  console.log('  ok - a reload asked of a replaced editor keeps the new edit');
   await testAnotherMachinesErrorKeepsTheLocalReload();
   console.log("  ok - another machine's error keeps the local reload armed");
   await testTheReplyOfAClosedTabsReloadIsDropped();

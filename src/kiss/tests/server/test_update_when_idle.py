@@ -258,3 +258,43 @@ class TestUpdateWhenIdle(_UpdateCheckTestBase):
         self.busy.is_task_active = False
         await self._settle()
         self.assertEqual(self._launches(), 0)
+
+    async def test_a_server_that_stops_installs_nothing(self) -> None:
+        """Neither the poller armed before a stop nor one asked for during it installs.
+
+        The stop waits for a start in flight (the lifecycle lock, held
+        here the way that start holds it) before it sweeps the server's
+        loops and tasks.  The armed poller woke in that wait, found the
+        last task ended and the sweep not begun, and started an
+        installer on a server that stops.  An ``updateWhenIdle`` handled
+        in it (a command read just before) started a new poller that
+        nothing cancelled.
+        """
+        agent_state.register(self.busy)
+        reader, writer = await self._client()
+        await self._wait_pending_idle(reader, False)
+        await self._send(writer, {"type": "updateWhenIdle"})
+        await self._wait_pending_idle(reader, True)
+        async with self.server._lifecycle_lock:
+            stop = asyncio.ensure_future(self.server.stop_async())
+            await asyncio.sleep(0)  # the stop runs up to its first wait
+            self.busy.is_task_active = False
+            await self.server._handle_update_when_idle()
+            await self._settle()
+            self.assertFalse(stop.done(), "the stop did not wait for the lifecycle lock")
+        await stop
+        self.assertIsNone(self.server._update_when_idle_task)
+        self.assertFalse(self.server._update_when_idle_armed)
+        await self._settle()
+        self.assertEqual(self._launches(), 0)
+
+    async def test_update_handled_as_the_server_stops_installs_nothing(self) -> None:
+        """A ``runUpdate`` read before the stop and handled once it began starts no installer."""
+        stop = asyncio.ensure_future(self.server.stop_async())
+        update = asyncio.ensure_future(self.server._handle_run_update())
+        await asyncio.gather(stop, update)
+        # Its guards are released: neither an installer in progress nor tasks refused.
+        self.assertFalse(self.server._update_in_progress())
+        self.assertFalse(self.server._agent_server._update_installing)
+        await self._settle()
+        self.assertEqual(self._launches(), 0)

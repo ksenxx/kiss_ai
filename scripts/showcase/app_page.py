@@ -7,9 +7,11 @@
 ``app_html`` is the product's chat page (``web_server._build_html``)
 with ``daemon.js`` and the ``daemon_<area>.js`` handlers in place of
 ``media/transport.js``; the handlers answer the page's commands from the
-data that the ``data_<area>.py`` modules build.  ``new_context`` opens
-the browser context it is shown in, whose clock, time zone and language
-are fixed, so every run shows the same times and dates.
+data that the ``data_<area>.py`` modules build.  An installation with
+private features (:mod:`kiss.core.singularity`) has the areas that show
+them, which follow the released ones.  ``new_context`` opens the browser
+context the page is shown in, whose clock, time zone and language are
+fixed, so every run shows the same times and dates.
 """
 
 from __future__ import annotations
@@ -26,29 +28,36 @@ from showcase import (
     data_history,
     data_panels,
     data_run,
-    data_users,
     world,
 )
 
+from kiss.core import singularity
+
 HERE = Path(__file__).resolve().parent
 
-# The areas of the page, each with a data module and a handler script.
-AREAS = ("history", "composer", "panels", "content", "run", "users")
+# The areas of the page, each with a handler script.  All but ``share``, which
+# answers from what the page sends, have a data module too.
+AREAS = ("history", "composer", "panels", "content", "run", "share")
+
+private_areas = singularity.module("showcase")
+"""The areas of the private features (:mod:`kiss.core.singularity`); None in a release."""
 
 
 def showcase_data() -> dict[str, Any]:
-    """Return the made-up data of every area, keyed by area name.
+    """Return the made-up data of every area that has any, keyed by area name.
 
     The handler scripts read it as ``window.__daemon.data.<area>``.
     """
-    return {
+    data: dict[str, Any] = {
         "history": data_history.build(),
         "composer": data_composer.build(),
         "panels": data_panels.build(),
         "content": data_content.build(),
         "run": data_run.build(),
-        "users": data_users.build(),
     }
+    if private_areas is not None:
+        data.update(private_areas.showcase_data(world.NOW_MS))
+    return data
 
 
 def app_html() -> str:
@@ -57,6 +66,8 @@ def app_html() -> str:
     data = json.dumps(showcase_data()).replace("</", "<\\/")
     scripts = [f"window.__SHOWCASE_DATA__ = {data};", (HERE / "daemon.js").read_text()]
     scripts += [(HERE / f"daemon_{area}.js").read_text() for area in AREAS]
+    if private_areas is not None:
+        scripts += private_areas.handler_scripts()
     return shots.remote_page_html("\n".join(scripts))
 
 

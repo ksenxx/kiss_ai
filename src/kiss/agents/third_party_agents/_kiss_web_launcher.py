@@ -41,7 +41,10 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 
-from kiss.agents.third_party_agents._channel_agent_utils import BaseChannelAgent
+from kiss.agents.third_party_agents._channel_agent_utils import (
+    BaseChannelAgent,
+    check_tick_account,
+)
 from kiss.core import user_context
 
 if TYPE_CHECKING:
@@ -257,10 +260,6 @@ class KissWebChatAgent(BaseChannelAgent):
         """The daemon chat-session identifier carried across launches."""
         return self._chat_id
 
-    def new_chat(self) -> None:
-        """Start a fresh chat: the next launch gets a new daemon chat id."""
-        self._chat_id = ""
-
     def resume_chat_by_id(self, chat_id: str) -> None:
         """Resume an existing chat session on the next launch.
 
@@ -347,6 +346,8 @@ def run_agent_via_kiss_web(
         ValueError: When ``agent.sea_path`` is not the path of an
             existing Python file.
         ConnectionError: When the daemon cannot be reached.
+        AccountDeletedError: In a gateway tick whose account was deleted
+            since the tick started: nothing is launched.
         PermissionError: When called for a guest
             (:mod:`kiss.core.user_context`): the launcher's server and
             its endpoint are one for the process and submit every task
@@ -376,6 +377,9 @@ def run_agent_via_kiss_web(
     # module as the run's SEA and runs its tools() method;
     # the daemon-built agent supplies the standard tools itself.
     endpoint = _ENDPOINT_FILE_OVERRIDE or _ensure_api_server()
+    # The daemon finds the account by its name: a gateway tick launches nothing once its
+    # account went, though it went while the tick set the task up or the server started.
+    check_tick_account()
     # The workspace travels on the wire; the daemon holds it (and
     # publishes it to ``KISS_CHANNEL_WORKSPACE``) for the run's lifetime,
     # exactly as it does for ``/slack ...`` and ``run_agent("slack")``.

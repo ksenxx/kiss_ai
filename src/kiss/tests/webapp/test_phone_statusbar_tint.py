@@ -147,9 +147,9 @@ def test_strip_is_on_top_at_the_sampled_point_whatever_is_on_screen(browser, har
         assert _top_band(page) == with_strip, "the strip paints over the page"
         page.evaluate(_SET_STRIP_VISIBILITY_JS, "")
 
-        # The task-info drawer, then the sheet its Settings button opens,
-        # over its scrim.  The last swipe rests before it lifts: a tap
-        # follows it.
+        # The task-info drawer over its scrim, then the panel its
+        # Settings button opens under the chat header.  The last swipe
+        # rests before it lifts: a tap follows it.
         _swipe_left(cdp)
         _wait_screen(page, "chat")
         _swipe_left(cdp, rest=True)

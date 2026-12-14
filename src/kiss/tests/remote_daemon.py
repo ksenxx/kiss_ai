@@ -32,15 +32,43 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from kiss.agents.sorcar import local_endpoint
+
+
+def _python(script: str) -> str:
+    """Return the command line that runs *script* with this interpreter."""
+    return shlex.join([sys.executable, "-c", script])
+
+
+MARKING_REBOOT = _python(
+    "import os, tempfile; "
+    "home = os.environ.get('KISS_HOME') or tempfile.gettempdir(); "
+    "open(os.path.join(home, 'kiss-reboot-marker'), 'a').write('rebooted\\n')"
+)
+"""The session's ``KISS_REBOOT_COMMAND``: a line in ``kiss-reboot-marker`` of the daemon's home.
+
+The root ``conftest.py`` builds the same line before anything of the
+package is imported; ``test_conftest_reboot_command.py`` compares the two.
+"""
+FAILING_REBOOT = _python(
+    "import sys; sys.stderr.write('sudo: a password is required\\n'); sys.exit(1)"
+)
+"""A ``KISS_REBOOT_COMMAND`` that restarts nothing and fails as ``sudo -n`` without the right."""
+SLEEPING_REBOOT = _python("import time; time.sleep(15)")
+"""A ``KISS_REBOOT_COMMAND`` that restarts nothing and does not end while a test looks."""
+HARMLESS_REBOOTS = frozenset({MARKING_REBOOT, FAILING_REBOOT, SLEEPING_REBOOT})
+"""Every ``KISS_REBOOT_COMMAND`` a test daemon may start with (:func:`require_harmless_reboot`)."""
 
 _STDERR_FILE = "daemon-stderr.log"
 """The file of a daemon's home its stderr goes to (:func:`start_remote_daemon`)."""
@@ -82,6 +110,64 @@ def _kill(process: subprocess.Popen[str]) -> None:
     process.stdout.close()
 
 
+def require_test_home() -> Path:
+    """Return the KISS home of this machine; fail unless it is a test's own.
+
+    The session ``conftest.py`` of ``src/kiss/tests`` points ``KISS_HOME``
+    at a temporary home.  A test file run from anywhere else does not
+    load it, and what such a test does to "this machine" (emptying its
+    list of machines, linking it to a test daemon) would then happen to
+    the home of whoever runs it.
+
+    Returns:
+        The home (where ``machines.json`` and the pins are kept), a
+        directory under the temp directory.
+
+    Raises:
+        AssertionError: When the home is not under the temp directory.
+    """
+    from kiss.core.config import machine_home
+
+    home = Path(machine_home()).resolve()
+    assert Path(tempfile.gettempdir()).resolve() in home.parents, (
+        f"{home} is not a test home: run this from src/kiss/tests, or set KISS_HOME "
+        "to a directory under the temp directory"
+    )
+    return home
+
+
+def require_harmless_reboot(env: Mapping[str, str]) -> None:
+    """Fail unless a daemon started with *env* would run a command known to restart nothing.
+
+    Asked to reboot (the Machines pane's button), a daemon runs the
+    command of ``KISS_REBOOT_COMMAND``, and the platform's own when the
+    variable is missing or blank
+    (:func:`kiss.server.machine_reboot.reboot_commands`): a test daemon
+    that ran that one would restart the machine the suite runs on.
+    Only the complete commands of :data:`HARMLESS_REBOOTS` are let
+    through: the session's (the root ``conftest.py`` names it, the
+    child inherits it) and the two a test of a reboot that fails or
+    hangs hands over.  Any other value is refused whatever it runs,
+    another script of this interpreter included, which could ask for
+    a restart as well as any program.  The check compares the value
+    and starts nothing.
+
+    Args:
+        env: The environment the daemon would be started with.
+
+    Raises:
+        AssertionError: When the value is none of those commands.
+            Raised, not asserted: ``python -O`` must not take the
+            check away.
+    """
+    command = env.get("KISS_REBOOT_COMMAND", "")
+    if command not in HARMLESS_REBOOTS:
+        raise AssertionError(
+            f"KISS_REBOOT_COMMAND is {command!r}, none of the commands known to restart "
+            "nothing (HARMLESS_REBOOTS): asked to reboot, the daemon could restart this machine"
+        )
+
+
 def start_remote_daemon(
     home: Path, *, password: str = "", seed: list[dict[str, Any]] | None = None,
     certfile: Path | None = None, keyfile: Path | None = None, timeout: float = 60.0,
@@ -104,7 +190,9 @@ def start_remote_daemon(
             ended, in milliseconds), ``pinned`` and ``chat_pinned``
             (true: the task, its chat, is pinned in the CHATS panel)
             and ``running`` (true: the daemon holds the task as
-            running until it is stopped).
+            running until it is stopped; ``"later"``: from the moment
+            the test makes the file ``run-<task id>`` in *home*, which
+            the daemon answers with ``run-<task id>.done``).
         certfile: Serve this certificate instead of a generated local CA.
         keyfile: The key of *certfile*.
         timeout: Seconds to wait for the child to publish its endpoint.
@@ -120,10 +208,19 @@ def start_remote_daemon(
 
     Raises:
         RuntimeError: When the child exits or never publishes its endpoint.
+        AssertionError: When this process itself does not run on a test
+            home (:func:`require_test_home`): the tests that start a
+            second daemon link this machine to it.  Or when the child,
+            asked to reboot, would run anything but a command known to
+            restart nothing (:func:`require_harmless_reboot`): the root
+            ``conftest.py`` names one, which the child inherits.
+            Nothing is made or started then.
     """
+    require_test_home()
+    child_env = dict(os.environ, **(env or {}), KISS_HOME=str(home))
+    require_harmless_reboot(child_env)
     home.mkdir(parents=True, exist_ok=True)
     endpoint_file = home / local_endpoint.LOCAL_ENDPOINT_FILE
-    child_env = dict(os.environ, **(env or {}), KISS_HOME=str(home))
     # The child runs in *home*: a ``PYTHONPATH`` naming the checkout
     # under test relative to the test's cwd (``src``) is resolved for
     # it, or the child would import the venv's installed copy instead
@@ -193,6 +290,36 @@ def _run_until_stopped(state: Any, stop: threading.Event) -> None:
     state.is_task_active = False
 
 
+def _hold_running(task_id: str, chat_id: str) -> None:
+    """Register what a run registers: its state, a thread parked until a stop as its worker."""
+    from kiss.server import agent_state
+
+    stop = threading.Event()
+    state = agent_state.AgentState(
+        task_id, tab_id="seeded-" + task_id, chat_id=chat_id, server_owned=True,
+        stop_event=stop, is_task_active=True,
+    )
+    state.task_thread = threading.Thread(
+        target=_run_until_stopped, args=(state, stop), daemon=True,
+    )
+    state.task_thread.start()
+    agent_state.register(state)
+
+
+def _hold_running_when_told(home: Path, task_id: str, chat_id: str) -> None:
+    """Hold a seeded task as running from the moment a test makes ``run-<task_id>`` in *home*.
+
+    Until then its row is a task that is over with no end on record,
+    which is what a daemon's history says of a task that starts while
+    it is read.  ``run-<task_id>.done`` tells the test the task runs.
+    """
+    told = home / f"run-{task_id}"
+    while not told.exists():
+        time.sleep(0.02)
+    _hold_running(task_id, chat_id)
+    told.with_suffix(".done").touch()
+
+
 def _watch_database_redirect(home: Path, original: Path) -> None:
     """Apply a test-requested database path and publish an acknowledgement."""
     from kiss.agents.sorcar import persistence as th
@@ -231,8 +358,7 @@ def main() -> None:
     from kiss.agents.sorcar import persistence as th
     from kiss.core.config import kiss_home
     from kiss.core.user_config import save_config
-    from kiss.server import agent_state
-    from kiss.server.web_server import RemoteAccessServer
+    from kiss.server.web_server import server_class
 
     home = kiss_home()
     save_config({"remote_password": args.password, **json.loads(args.config)})
@@ -265,25 +391,23 @@ def main() -> None:
             th._set_task_pinned(task_id, True)
         if row.get("chat_pinned"):
             th._set_chat_pinned(chat_id, True)
-        if row.get("running"):
-            # What a run registers: its state, a thread parked until a stop as its worker.
-            stop = threading.Event()
-            state = agent_state.AgentState(
-                task_id, tab_id="seeded-" + task_id, chat_id=chat_id, server_owned=True,
-                stop_event=stop, is_task_active=True,
-            )
-            state.task_thread = threading.Thread(
-                target=_run_until_stopped, args=(state, stop), daemon=True,
-            )
-            state.task_thread.start()
-            agent_state.register(state)
+        if row.get("running") == "later":
+            threading.Thread(
+                target=_hold_running_when_told, args=(home, task_id, chat_id), daemon=True,
+            ).start()
+        elif row.get("running"):
+            _hold_running(task_id, chat_id)
         task_ids[f"{chat_id}/{row['task']}"] = task_id
     th._close_thread_db()
     threading.Thread(
         target=_watch_database_redirect, args=(home, Path(th._DB_PATH)), daemon=True,
     ).start()
     print(json.dumps({"tasks": task_ids, "pid": os.getpid()}), flush=True)
-    server = RemoteAccessServer(
+    # The daemon of this installation, as ``kiss-web`` builds it: the
+    # one that serves several users where the private features are
+    # installed, the one-user daemon elsewhere (and under
+    # ``KISS_SINGULARITY=0``).
+    server = server_class()(
         host=args.host, port=args.port, certfile=args.certfile, keyfile=args.keyfile,
         url_file=home / "remote-url.json",
         local_endpoint_file=home / local_endpoint.LOCAL_ENDPOINT_FILE,

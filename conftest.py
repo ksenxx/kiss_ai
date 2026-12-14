@@ -28,12 +28,16 @@ concurrent UDS sockets and subprocesses, surfacing as
 invocation — CI, local, parallel splits, IDE — gets the higher cap without
 relying on anyone remembering to run ``ulimit -n 4096`` in their shell.
 
-Every run begins with the interpreter it runs on (:func:`pytest_sessionstart`).
+A session that inherits ``SIGINT`` ignored gets Python's handler back, and
+every run begins with the interpreter it runs on (:func:`pytest_sessionstart`).
 """
 
 import os
 import platform
+import shlex
+import signal
 import sys
+import threading
 
 import pytest
 
@@ -49,6 +53,47 @@ pytest_plugins = ["kiss.tests.subprocess_reaper"]
 # value like "0" or "" must not defeat the gate.  The classifier's own
 # tests re-enable it explicitly.
 os.environ["KISS_DISABLE_TASK_CLASSIFIER"] = "1"
+
+# The Machines pane restarts the operating system of a machine
+# (kiss.server.machine_reboot).  No test may ever do that to the machine
+# the suite runs on: a daemon runs this command in place of the
+# platform's, in this process and in every daemon a test starts, which
+# inherits the variable.  The command appends a line to
+# ``kiss-reboot-marker`` in the KISS home of the daemon that ran it (the
+# temp directory when it has none), which the tests of the reboot look
+# for.  Set unconditionally, like the gate above: an inherited empty value
+# would bring the platform's command back, and an inherited command may
+# be a real one.  A test of a reboot that fails names one of the other
+# commands the harness knows to restart nothing
+# (kiss.tests.remote_daemon.HARMLESS_REBOOTS, which has this line too:
+# a daemon is started with no other).
+_REBOOT_MARKER_SCRIPT = (
+    "import os, tempfile; "
+    "home = os.environ.get('KISS_HOME') or tempfile.gettempdir(); "
+    "open(os.path.join(home, 'kiss-reboot-marker'), 'a').write('rebooted\\n')"
+)
+os.environ["KISS_REBOOT_COMMAND"] = shlex.join([sys.executable, "-c", _REBOOT_MARKER_SCRIPT])
+
+# No task of this session has entered a channel workspace yet
+# (kiss.agents.sorcar.channel_workspace).  A session started from a
+# shell that carries the variable, as every command of a daemon older
+# than 2026-12-13 does while one of its channel tasks runs, would find
+# one held that is never left, and the tests of the hold would fail.
+os.environ.pop("KISS_CHANNEL_WORKSPACE", None)
+
+# A Ctrl-C interrupts this session and the programs its tests start.  A
+# session started as a background job of a shell without job control
+# (``pytest ... &`` in a script, a CI step) inherits the signal ignored,
+# and Python leaves an ignored one alone: the tests of an interrupt (five
+# in the full run of 2026-12-13) then wait for a ``KeyboardInterrupt``
+# that is never raised, here or in a program they start, which inherits
+# what this process has.  With Python's handler put back, such a program
+# starts with the signal's default.  (Only the main thread may set one.)
+if (
+    signal.getsignal(signal.SIGINT) == signal.SIG_IGN
+    and threading.current_thread() is threading.main_thread()
+):
+    signal.signal(signal.SIGINT, signal.default_int_handler)
 
 # Target soft limit for RLIMIT_NOFILE. 4096 comfortably covers the full test
 # suite (~4200 tests with sockets, subprocesses, tempfiles) while staying well

@@ -18,10 +18,12 @@ deterministically and in one call:
 2. ``git fetch <remote> +refs/heads/<branch>:refs/remotes/<remote>/<branch>``
    for the ref to merge (``origin/main`` by default; the explicit
    refspec updates the tracking ref also in a single-branch clone);
-3. ``git merge --no-edit <remote>/<branch>`` when the current branch is
-   behind it (a fast-forward when it has no commits of its own);
-4. ``git push <remote> HEAD`` — the current branch to the remote branch
-   of the same name.
+3. ``git merge --no-edit`` of the commit fetched when the current
+   branch is behind it (a fast-forward when it has no commits of its
+   own), unless it would write over an ignored file of this checkout;
+4. ``git push <remote> <commit>:refs/heads/<branch>`` — the commit the
+   merge left the current branch at, to the remote branch of the same
+   name.
 
 A merge that stops on conflicts is left in progress and reported with
 the conflicted files, so the agent can resolve them, ``git add`` and
@@ -30,6 +32,13 @@ finds nothing new, and pushes).  A push the remote rejects because the
 branch moved there in the meantime is retried, after merging the
 remote's copy of the branch, up to :data:`PUSH_ATTEMPTS` rounds;
 nothing is ever forced.
+
+Every step runs at the top of the checkout, whichever of its folders
+the sync was called in.  The two local steps, the commit and the merge,
+each hold the locks the other writers of the repository take
+(:func:`_writing`); the fetch and the push, which wait on the network,
+hold none.  Once the task or the tool call was stopped, no git command
+starts and the one running is killed (:func:`_git`).
 
 A sync sent to another machine names the repository by its remote URL
 rather than by a path: the checkout lives wherever that machine keeps
@@ -45,10 +54,21 @@ has opened (:func:`locate_checkout`) instead.
 
 from __future__ import annotations
 
+import functools
+import os
 import re
 import socket
+import stat
 import subprocess
-from pathlib import Path
+from collections.abc import Callable
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from kiss.agents.sorcar.git_worktree import _reclaim_process_lock, repo_lock
+from kiss.core import stop_signal, tool_interrupt
+from kiss.core.kiss_error import KISSError
+from kiss.core.locked import ACQUIRE_SLICE_SECONDS, LockTimeoutError, locked_call
+from kiss.core.processes import run_process_group
 
 PUSH_ATTEMPTS = 3
 """How many fetch → merge → push rounds a push race (the remote moved again) gets."""
@@ -70,43 +90,122 @@ class GitSyncError(Exception):
     """A step of :func:`sync` failed; the message is the report for the agent."""
 
 
+def _raise_if_stopped(what: str) -> None:
+    """Raise when the task, or the tool call the sync runs in, was stopped.
+
+    Args:
+        what: What the Stop kept from happening, for the report.
+
+    Raises:
+        ToolCallInterrupted: When the Stop of the tool call itself was pressed.
+        GitSyncError: When the task was stopped.
+    """
+    interrupt = tool_interrupt.current_tool_interrupt_event()
+    if stop_signal.stop_requested() or (interrupt is not None and interrupt.is_set()):
+        tool_interrupt.raise_if_interrupted()
+        raise GitSyncError(f"{what}: the sync was stopped.")
+
+
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
     """Run ``git *args`` in *repo* and return the completed process (never raises on exit code).
 
-    The output is decoded as UTF-8, which is how git writes paths and
-    messages on every platform (``text=True`` alone would use the ANSI
-    code page on Windows and garble a non-ASCII file name).
+    Git runs in a process group of its own
+    (:func:`kiss.core.processes.run_process_group`): at
+    :data:`GIT_TIMEOUT_SECONDS`, or once the task or the tool call was
+    stopped, it is ended together with the hook or transport it
+    started, ``SIGTERM`` first: git then removes the lock files it
+    holds (``index.lock``), which a killed ``git add`` left behind for
+    every later command to fail on.  The output is decoded as UTF-8,
+    which is how git writes paths and messages on every platform.
 
     Raises:
         GitSyncError: When git cannot be run at all (not installed, or a
-            command exceeded :data:`GIT_TIMEOUT_SECONDS`).
+            command exceeded :data:`GIT_TIMEOUT_SECONDS`), or the task
+            was stopped before the command started or while it ran.
+        ToolCallInterrupted: When the Stop of the tool call itself was
+            pressed before the command started or while it ran.
     """
+    command = f"git {' '.join(args)}"
+    _raise_if_stopped(f"{command} was not run")
     try:
-        return subprocess.run(
-            ["git", *args],
-            cwd=repo,
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            timeout=GIT_TIMEOUT_SECONDS,
+        return run_process_group(
+            ["git", "-C", str(repo), *args],
+            GIT_TIMEOUT_SECONDS,
+            between_slices=functools.partial(_raise_if_stopped, f"{command} was killed"),
+            graceful=True,
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
-        raise GitSyncError(f"git {' '.join(args)} could not run: {exc}") from exc
+        raise GitSyncError(f"{command} could not run: {exc}") from exc
+
+
+def _stdout(repo: Path, *args: str, ok: tuple[int, ...] = (0,)) -> str:
+    """Return the stdout of ``git *args`` as printed; raise :class:`GitSyncError` on failure.
+
+    A failure is an exit code not in *ok*.
+    """
+    proc = _git(repo, *args)
+    if proc.returncode not in ok:
+        raise GitSyncError(f"git {' '.join(args)} failed:\n{(proc.stderr or proc.stdout).strip()}")
+    return proc.stdout
 
 
 def _output(repo: Path, *args: str) -> str:
     """Return the stripped stdout of ``git *args``; raise :class:`GitSyncError` on failure."""
-    proc = _git(repo, *args)
-    if proc.returncode != 0:
-        raise GitSyncError(f"git {' '.join(args)} failed:\n{(proc.stderr or proc.stdout).strip()}")
-    return proc.stdout.strip()
+    return _stdout(repo, *args).strip()
 
 
-def _paths(repo: Path, command: str, *args: str) -> list[str]:
-    """Return the paths ``git <command> -z *args`` prints: NUL-separated, never quoted."""
-    proc = _git(repo, command, "-z", *args)
-    return [name for name in proc.stdout.split("\0") if name] if proc.returncode == 0 else []
+def _paths(repo: Path, command: str, *args: str, ok: tuple[int, ...] = (0,)) -> list[str]:
+    """Return the paths ``git <command> -z *args`` prints: NUL-separated, never quoted.
+
+    Raises:
+        GitSyncError: When the command fails (an exit code not in *ok*):
+            a ``git status`` that could not run is not a clean tree.
+    """
+    return [name for name in _stdout(repo, command, "-z", *args, ok=ok).split("\0") if name]
+
+
+def _writing[T](top: Path, step: Callable[..., T], *args: Any) -> T:
+    """Run ``step(*args)``, a local step of the sync, holding the locks of the repository at *top*.
+
+    The two locks every writer of a repository's main tree takes for its
+    whole transaction (:func:`kiss.agents.sorcar.git_worktree.repo_lock`,
+    then the cross-process one): another sync of the checkout, a task's
+    merge or an auto-commit cannot run between a step's checks and its
+    ``git add`` or ``git merge``.  The first lock is waited for in
+    slices (:func:`kiss.core.locked.locked_call`), between which a Stop
+    ends the wait: a writer may keep the checkout for minutes.  So it
+    does between two probes of the second lock, which another process
+    may keep as long.
+
+    Raises:
+        GitSyncError: When another process keeps the repository's lock,
+            or the task was stopped while a writer held the checkout.
+        ToolCallInterrupted: When the tool call was stopped meanwhile.
+    """
+    lock = repo_lock(top)
+    try:
+        while True:
+            try:
+                done: T = locked_call(
+                    lock,
+                    _under_process_lock,
+                    top,
+                    step,
+                    *args,
+                    acquire_timeout=ACQUIRE_SLICE_SECONDS,
+                )
+                return done
+            except LockTimeoutError:
+                _raise_if_stopped(f"The checkout {top} is in use by another writer")
+    except KISSError as exc:
+        raise GitSyncError(f"The checkout {top} is in use: {exc}") from exc
+
+
+def _under_process_lock[T](top: Path, step: Callable[..., T], *args: Any) -> T:
+    """Run ``step(*args)`` holding the cross-process lock of the repository at *top*."""
+    waiting = f"The checkout {top} is in use by another process"
+    with _reclaim_process_lock(top, functools.partial(_raise_if_stopped, waiting)):
+        return step(*args)
 
 
 def _split_ref(ref: str) -> tuple[str, str]:
@@ -208,12 +307,7 @@ def _toplevel(path: Path) -> str:
     Raises:
         GitSyncError: When *path* is not inside a git checkout.
     """
-    proc = _git(path, "rev-parse", "--show-toplevel")
-    if proc.returncode != 0:
-        raise GitSyncError(
-            f"git rev-parse --show-toplevel failed:\n{(proc.stderr or proc.stdout).strip()}"
-        )
-    return proc.stdout.removesuffix("\n")
+    return _stdout(path, "rev-parse", "--show-toplevel").removesuffix("\n")
 
 
 def _hostname() -> str:
@@ -224,34 +318,101 @@ def _hostname() -> str:
         return "unknown"
 
 
-def _merge(repo: Path, ref: str) -> str:
-    """Merge *ref* into the current branch and return the report line.
+def _in_the_place_of(repo: Path, name: str) -> str | None:
+    """Return what the checkout *repo* holds where a file *name* would be written, if anything.
+
+    *name* itself when something is there (a directory goes with all its
+    files), else the file that is where one of the directories above
+    *name* would be; ``None`` when the place is free.
+    """
+    path = PurePosixPath(name)
+    for held in (*reversed(path.parents[:-1]), path):
+        try:
+            mode = os.lstat(repo / held).st_mode
+        except OSError:
+            return None
+        if not stat.S_ISDIR(mode):
+            return str(held)
+    return name
+
+
+def _ignored_in_the_way(repo: Path, tip: str) -> list[str]:
+    """Return the ignored files of the checkout *repo* that merging the commit *tip* would replace.
+
+    ``git merge`` writes a file of the other side over an ignored file
+    in its place without a word (``--no-overwrite-ignore`` stops a
+    fast-forward only).  The files in question are the ones the other
+    side added or changed since the common ancestor that ``HEAD`` does
+    not have; in their place is a file of that name, the files of a
+    directory of that name, or a file named like a directory above
+    (:func:`_in_the_place_of`).
+    """
+    names = ("diff", "--name-only", "--no-renames")
+    theirs = set(_paths(repo, *names, "--diff-filter=AMT", f"HEAD...{tip}"))
+    absent = _paths(repo, *names, "--diff-filter=A", "HEAD", tip)
+    places = (_in_the_place_of(repo, name) for name in absent if name in theirs)
+    local = sorted({f":(literal){place}" for place in places if place is not None})
+    if not local:
+        return []
+    return _paths(repo, "ls-files", "--others", "--ignored", "--exclude-standard", "--", *local)
+
+
+def _merge(repo: Path, ref: str, tip: str, branch: str) -> str:
+    """Merge the commit *tip* into *branch*, the current one of the checkout whose top is *repo*.
+
+    Args:
+        repo: The top-level directory of the checkout.
+        ref: The ``<remote>/<branch>`` *tip* was fetched as, as the
+            report and the merge commit show it.
+        tip: The commit to merge.  The commit and not a name for it:
+            what was checked for ignored files is what is merged,
+            whatever a fetch makes of the tracking ref meanwhile.
+        branch: The current branch.
+
+    Returns:
+        The report line.
 
     Raises:
         GitSyncError: The merge stopped on conflicts (left in progress,
             the conflicted files listed) or did not start (for example an
             ignored file would be overwritten).
     """
+    ignored = _ignored_in_the_way(repo, tip)
+    if ignored:
+        raise GitSyncError(
+            f"Merging {ref} would overwrite {len(ignored)} ignored file(s) of this checkout: "
+            + _listed(ignored)
+            + "\nNothing was merged. Move them away (or delete them), then "
+            "call git_sync again."
+        )
     before = _output(repo, "rev-parse", "HEAD")
-    proc = _git(repo, "merge", "--no-edit", ref)
+    # The subject git gives the merge of a tracking branch by its name.
+    subject = f"Merge remote-tracking branch '{ref}'"
+    if branch not in ("main", "master"):
+        subject += f" into {branch}"
+    proc = _git(repo, "merge", "--no-edit", "--no-overwrite-ignore", "-m", subject, tip)
     if proc.returncode != 0:
         conflicted = _paths(repo, "diff", "--name-only", "--diff-filter=U")
         if conflicted:
             raise GitSyncError(
                 f"Merging {ref} stopped on {len(conflicted)} conflicted file(s); the merge is "
-                "left in progress:\n  " + "\n  ".join(conflicted)
-                + "\nResolve every conflict, `git add` the files, `git commit --no-edit`, "
-                "then call git_sync again to push."
+                "left in progress:\n  "
+                + "\n  ".join(conflicted)
+                + f"\nResolve every conflict (the files are in {repo.as_posix()}), `git add` "
+                "the files, `git commit --no-edit`, then call git_sync again to push."
             )
         detail = (proc.stderr or proc.stdout).strip()
         raise GitSyncError(f"git merge {ref} did not start:\n{detail}")
     after = _output(repo, "rev-parse", "HEAD")
     changed = _paths(repo, "diff", "--name-only", before, after)
-    kind = "Fast-forwarded to" if after == _output(repo, "rev-parse", ref) else "Merged"
+    kind = "Fast-forwarded to" if after == tip else "Merged"
     line = f"{kind} {ref}: now at {after[:12]} ({len(changed)} files changed)."
     with_markers = []
     if changed:
-        with_markers = _paths(repo, "grep", "-l", "-E", _CONFLICT_MARKER_PATTERN, "--", *changed)
+        # ``git grep`` exits with 1 when no file matches.
+        with_markers = _paths(
+            repo, "grep", "-l", "-E", _CONFLICT_MARKER_PATTERN, "--", *changed, ok=(0, 1)
+        )
     if with_markers:
         line += (
             "\nWARNING: conflict markers are committed in the merged files (they came from "
@@ -260,20 +421,50 @@ def _merge(repo: Path, ref: str) -> str:
     return line
 
 
-def _fetch_and_merge(repo: Path, remote: str, name: str, branch: str, report: list[str]) -> None:
+def _fetch_and_merge(repo: Path, remote: str, name: str, branch: str, report: list[str]) -> str:
     """Fetch ``<remote>/<name>`` and merge it into *branch* (the current one) when behind.
 
-    Appends the fetch and merge lines to *report*; the merge's errors
-    propagate (see :func:`_merge`).
+    *repo* is the top-level directory of the checkout.  Appends the
+    fetch and merge lines to *report*; the merge's errors propagate
+    (see :func:`_merge`).
+
+    Returns:
+        The commit *branch* is at afterwards: the one to push.
     """
     ref = f"{remote}/{name}"
-    _output(repo, "fetch", remote, f"+refs/heads/{name}:refs/remotes/{remote}/{name}")
-    ahead, behind = _output(repo, "rev-list", "--left-right", "--count", f"HEAD...{ref}").split()
+    tracking = f"refs/remotes/{ref}"
+    _output(repo, "fetch", remote, f"+refs/heads/{name}:{tracking}")
+    return _writing(repo, _merge_fetched, repo, ref, tracking, branch, report)
+
+
+def _merge_fetched(repo: Path, ref: str, tracking: str, branch: str, report: list[str]) -> str:
+    """Merge the commit *tracking* names into *branch* when behind it; the locked half of the step.
+
+    The tracking ref is read once, under its full name (a local tag
+    called ``<remote>/<name>`` is not it): the fetch of another sync, or
+    of the user, may move it at any time, and the commit compared, the
+    one checked for ignored files and the one merged must be the same.
+
+    Returns:
+        The commit *branch* is at afterwards.
+
+    Raises:
+        GitSyncError: As :func:`_merge`, or when the checkout was moved
+            off *branch* since the sync named it.
+    """
+    if _git(repo, "symbolic-ref", "HEAD").stdout.strip() != f"refs/heads/{branch}":
+        raise GitSyncError(
+            f"The checkout is not on {branch} any more: something switched it during the "
+            "sync. Nothing was merged. Call git_sync again to sync the branch it is on now."
+        )
+    tip = _output(repo, "rev-parse", "--verify", f"{tracking}^{{commit}}")
+    ahead, behind = _output(repo, "rev-list", "--left-right", "--count", f"HEAD...{tip}").split()
     report.append(f"Fetched {ref}: {branch} is {ahead} ahead and {behind} behind.")
     if int(behind):
-        report.append(_merge(repo, ref))
+        report.append(_merge(repo, ref, tip, branch))
     else:
         report.append(f"Nothing to merge: {ref} is already part of {branch}.")
+    return _output(repo, "rev-parse", f"refs/heads/{branch}")
 
 
 _WINDOWS_DRIVE = re.compile(r"^[A-Za-z]:([\\/]|$)")
@@ -522,25 +713,16 @@ def _sync_checkout(
         GitSyncError: As :func:`sync`.
     """
     top = _toplevel(path)
-    branch = _output(path, "symbolic-ref", "--short", "HEAD")
-    if _git(path, "rev-parse", "-q", "--verify", "MERGE_HEAD").returncode == 0:
-        raise GitSyncError(
-            "A merge is already in progress in this checkout. Resolve its conflicts "
-            "(`git diff --name-only --diff-filter=U`), `git add` the files and "
-            "`git commit --no-edit`, then call git_sync again."
-        )
-    where = _remote_url(path, remote)
-    shown = public_url(where) if where else "no URL"
-    report.append(f"Checkout {top}, branch {branch}, syncing with {ref} ({remote} = {shown}).")
-    committed = _commit_changes(Path(top), branch)
+    root = Path(top)
+    branch, committed = _writing(root, _name_branch_and_commit, root, ref, remote, report)
     if committed:
         report.append(committed)
 
-    def fetch_and_merge(name: str) -> None:
+    def fetch_and_merge(name: str) -> str:
         # A merge that fails after the commit says so first: the agent
         # (and the summary) must know the changes are on the branch now.
         try:
-            _fetch_and_merge(path, remote, name, branch, report)
+            return _fetch_and_merge(root, remote, name, branch, report)
         except GitSyncError as exc:
             if committed:
                 raise GitSyncError(f"{committed}\n{exc}") from None
@@ -549,8 +731,10 @@ def _sync_checkout(
     attempt = 0
     while True:
         attempt += 1
-        fetch_and_merge(remote_branch)
-        push = _git(path, "push", remote, "HEAD")
+        head = fetch_and_merge(remote_branch)
+        # The commit the merge step left the branch at, not ``HEAD``: what
+        # the checkout is on by now is not this sync's to push.
+        push = _git(root, "push", remote, f"{head}:refs/heads/{branch}")
         error = (push.stderr or push.stdout).strip()
         if push.returncode == 0:
             last_line = error.splitlines()[-1] if error else "done"
@@ -564,3 +748,36 @@ def _sync_checkout(
                 fetch_and_merge(branch)
             continue
         raise GitSyncError("\n".join(report) + f"\ngit push {remote} HEAD failed:\n{error}")
+
+
+def _name_branch_and_commit(
+    root: Path, ref: str, remote: str, report: list[str]
+) -> tuple[str, str | None]:
+    """Name the branch of the checkout at *root* and commit its changes; the sync's first step.
+
+    Appends the line naming the checkout, its branch and its remote to
+    *report*.
+
+    Returns:
+        The current branch, and the report of the commit (``None`` when
+        the tree was clean; see :func:`_commit_changes`).
+
+    Raises:
+        GitSyncError: On a detached HEAD or a merge in progress, and as
+            :func:`_commit_changes`.
+    """
+    # The branch's own name: ``--short`` prints ``heads/<branch>`` for
+    # a branch a tag is named like.
+    branch = _output(root, "symbolic-ref", "HEAD").removeprefix("refs/heads/")
+    if _git(root, "rev-parse", "-q", "--verify", "MERGE_HEAD").returncode == 0:
+        raise GitSyncError(
+            "A merge is already in progress in this checkout. Resolve its conflicts "
+            "(`git diff --name-only --diff-filter=U`), `git add` the files and "
+            "`git commit --no-edit`, then call git_sync again."
+        )
+    where = _remote_url(root, remote)
+    shown = public_url(where) if where else "no URL"
+    report.append(
+        f"Checkout {root.as_posix()}, branch {branch}, syncing with {ref} ({remote} = {shown})."
+    )
+    return branch, _commit_changes(root, branch)

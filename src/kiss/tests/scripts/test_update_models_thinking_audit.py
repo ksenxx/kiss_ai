@@ -107,7 +107,7 @@ class TestThinkingScaleDispatch:
     """``_thinking_scale_for`` must return the correct ladder per family."""
 
     def test_openai_family_uses_openai_ladder(self) -> None:
-        """Every OpenAI catalog key (direct + OpenRouter) uses OPENAI_LEVELS."""
+        """Every OpenAI catalog key (direct + OpenRouter) uses OPENAI_LEVELS plus ``max``."""
         import kiss.scripts.update_models as mod
 
         for name in (
@@ -124,7 +124,7 @@ class TestThinkingScaleDispatch:
             "openrouter/openai/gpt-oss-20b",
             "openrouter/openai/gpt-oss-safeguard-20b",
         ):
-            assert mod._thinking_scale_for(name) == OPENAI_LEVELS, name
+            assert mod._thinking_scale_for(name) == (*OPENAI_LEVELS, "max"), name
 
     def test_moonshot_family_uses_moonshot_ladder(self) -> None:
         """Every Moonshot spelling (K2, K3, OpenRouter, ~mirror).
@@ -242,6 +242,23 @@ class TestDetectThinkingLevelGateHolds:
         ``reasoning_effort`` to ``output_config.effort``); see
         :class:`TestAnthropicEffortLadder`.
         """
+        import kiss.scripts.update_models as mod
+
+        assert mod.detect_thinking_level(name) is None
+        assert gate_probe.calls == [], f"Gate leaked for {name}"
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "openrouter/openai/gpt-6.3-astra",
+            "openrouter/openai/gpt-oss-120b",
+            "openrouter/~openai/gpt-sol-latest",
+        ],
+    )
+    def test_openrouter_openai_routes_are_gated_out(
+        self, gate_probe: _RecordingModelStub, name: str
+    ) -> None:
+        """OpenRouter answers 200 at every level for OpenAI models: the listing has the ladder."""
         import kiss.scripts.update_models as mod
 
         assert mod.detect_thinking_level(name) is None
@@ -833,26 +850,22 @@ class TestProbeFallbackBehavior:
             f"must never be probed; attempted {attempts}"
         )
 
-    # --- gpt-oss (OpenAI ladder; vendor rejects xhigh, tops at high) -------
+    # --- OpenAI's own models (five levels; ``max`` over /v1/responses only) ---
 
-    def test_openrouter_gpt_oss_accepts_only_low(
+    def test_openai_on_the_responses_route_walks_down_from_max(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Only 'low' accepted → full descending walk down the OpenAI ladder."""
-        level, attempts = _probe_with_stub(
-            monkeypatch, "openrouter/openai/gpt-oss-120b", accepted_levels=("low",)
-        )
+        level, attempts = _probe_with_stub(monkeypatch, "gpt-6.3-astra", accepted_levels=("low",))
         assert level == "low"
-        assert attempts == ["xhigh", "high", "medium", "low"]
+        assert attempts == ["max", "xhigh", "high", "medium", "low"]
 
-    def test_openrouter_gpt_oss_rejects_xhigh_falls_back_to_high(
+    def test_openai_on_chat_completions_is_not_asked_for_max(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Gap D route: OpenRouter gpt-oss walks the same ladder."""
+        """A model the catalog has no Responses flag for starts at xhigh: Chat has no max."""
         level, attempts = _probe_with_stub(
-            monkeypatch,
-            "openrouter/openai/gpt-oss-20b",
-            accepted_levels=("low", "medium", "high"),
+            monkeypatch, "gpt-7-unlisted", accepted_levels=("low", "medium", "high", "max")
         )
         assert level == "high"
         assert attempts == ["xhigh", "high"]

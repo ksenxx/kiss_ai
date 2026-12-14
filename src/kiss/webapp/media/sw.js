@@ -3,7 +3,7 @@
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
 
-/* global self, caches, Headers, Response, __KISS_SW_SHELL__ */
+/* global self, caches, AbortController, Headers, Response, __KISS_SW_SHELL__ */
 
 // Service worker of the KISS Sorcar remote webapp.  It keeps the app
 // shell — the page and the /media assets it loads — available when the
@@ -20,11 +20,12 @@
 // Strategies:
 //   * /media/* (content-hashed URLs): cache first, network fallback.
 //   * navigations to "/" (the app page): network first; when the
-//     network fails, answers with a 5xx (the tunnel is down) or stays
-//     silent for NAV_TIMEOUT_MS, the cached page is served instead
-//     (tagged with a <meta name="kiss-offline-shell"> so it reloads
-//     itself once the server answers again) and the network answer, if
-//     it arrives later, refreshes the cache.
+//     network fails, answers with a 5xx (the tunnel is down) or has not
+//     delivered the whole page within NAV_TIMEOUT_MS, the cached page
+//     is served instead (tagged with a <meta name="kiss-offline-shell">
+//     so it reloads itself once the server answers again) and the
+//     network answer, if it arrives within NAV_ABORT_MS, refreshes the
+//     cache.
 //   * everything else (/ws, /api/*, /trajectories, the voice model) is
 //     not intercepted.
 (function () {
@@ -35,6 +36,7 @@
   const CACHE_NAME = CACHE_PREFIX + SHELL.version;
   const APP_PAGE = '/';
   const NAV_TIMEOUT_MS = 4000;
+  const NAV_ABORT_MS = 30000;
 
   function putInCache(key, response) {
     return caches.open(CACHE_NAME).then(cache => cache.put(key, response));
@@ -63,20 +65,38 @@
   }
 
   // Network first for the app page.  `network` settles with the server's
-  // response; the race below gives up on it after NAV_TIMEOUT_MS (or on
-  // error / 5xx) and serves the cached page.  The worker is kept alive
+  // response once its body is complete (read on a copy): a link that
+  // stalls or breaks after the headers has delivered no page, and the
+  // start of one, handed to the browser, never loads the scripts that
+  // reconnect.  The race below gives up on it after NAV_TIMEOUT_MS (or
+  // on error / 5xx) and serves the cached page.  The worker is kept alive
   // until the network answers so the cached page is refreshed even when
-  // the timeout already answered the navigation.  The request skips the
+  // the timeout already answered the navigation.  A request that has
+  // not delivered the page after NAV_ABORT_MS is aborted: a link that
+  // stalled for good keeps neither the worker alive nor, with no cached
+  // page to serve, the navigation waiting.  The request skips the
   // browser's HTTP cache (the server forbids storing the page anyway):
   // Chromium's lets one request per URL through at a time, so the reload
   // of the cached page would wait behind the request the worker gave up
   // on, time out as well, and leave the page on its cached copy.
   function networkFirstPage(event) {
     let refresh = null;
-    const network = fetch(event.request, {cache: 'no-store'}).then(response => {
-      if (response.ok) refresh = putInCache(APP_PAGE, response.clone());
-      return response;
-    });
+    const stalled = new AbortController();
+    const giveUp = setTimeout(() => stalled.abort(), NAV_ABORT_MS);
+    const network = fetch(event.request, {
+      cache: 'no-store',
+      signal: stalled.signal,
+    })
+      .then(response =>
+        response
+          .clone()
+          .arrayBuffer()
+          .then(() => {
+            if (response.ok) refresh = putInCache(APP_PAGE, response.clone());
+            return response;
+          }),
+      )
+      .finally(() => clearTimeout(giveUp));
     event.waitUntil(network.then(() => refresh).catch(() => null));
     const usable = network
       .then(response => (response.status < 500 ? response : null))
@@ -138,4 +158,6 @@
       event.respondWith(cacheFirstMedia(event));
     }
   });
+
+  // @@singularity:notice-click@@
 })();

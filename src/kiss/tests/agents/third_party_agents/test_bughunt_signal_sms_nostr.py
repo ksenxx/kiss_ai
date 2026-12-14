@@ -28,11 +28,13 @@ Covers:
 - nostr_sea.py: ``is_from_bot`` must key on the message contract key ``user``
   (with a ``pubkey`` fallback); the pynostr publish flow (skipif-guarded) is
   driven against a loopback WebSocket relay, and publishing with no relay
-  configured is refused instead of reported as delivered.
+  configured is refused instead of reported as delivered.  A relay edit is
+  one step on the stored list of the backend's own sign-in.
 """
 
 from __future__ import annotations
 
+import calendar
 import contextlib
 import json
 import os
@@ -45,15 +47,19 @@ import unittest
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from email.utils import formatdate
 from functools import partial
 from importlib.util import find_spec
+from operator import itemgetter
 from pathlib import Path
 from types import FrameType
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import pytest
 from websockets.sync.server import ServerConnection, serve
 
+from kiss.agents.third_party_agents._account_inbox import account_inbox
 from kiss.core.tool_interrupt import (
     ToolCallInterrupted,
     inject_async_exception,
@@ -65,6 +71,7 @@ from kiss.core.tool_interrupt import (
 from kiss.tests.agents.third_party_agents.conftest import install_cli_on_path
 from kiss.tests.agents.third_party_agents.recording_http import (
     RecordingHandler,
+    RecordingServer,
     recording_server,
 )
 from kiss.tests.agents.third_party_agents.signal_cli import FAKE_SIGNAL_CLI
@@ -230,6 +237,11 @@ class TestSignalBackend(unittest.TestCase):
         self._received = signal_sea._config.path.parent / "received"
         self._forced = 0  # the events forced by the trace functions below
 
+    def _kept(self) -> list[tuple[str, str]]:
+        """Sender and text of what the account's inbox keeps for the gateways of other chats."""
+        with account_inbox(self._sea._config) as kept:
+            return [(e["user"], e["text"]) for e in kept]
+
     def _receive_printed(self, lines: list[str], cut: str = "") -> dict[str, Any]:
         """Return the receive_messages result for a signal-cli that prints *lines*.
 
@@ -310,24 +322,34 @@ class TestSignalBackend(unittest.TestCase):
         self.assertEqual(len(messages), 2)
 
     def test_poll_with_state_parks_foreign_and_overflow(self) -> None:
-        """Bound state receives the foreign sender and the overflow.
+        """Bound state receives the overflow, and the account's inbox the foreign sender.
 
         With ``limit=1`` only the first matching envelope is delivered;
-        the second matching one and the foreign sender's are parked in
-        ``pending_envelopes`` so the destructive read loses nothing.
+        the second matching one is parked in ``pending_envelopes`` and the
+        foreign sender's is kept in the account's inbox, for the gateway
+        of that chat, so the destructive read loses nothing.  The
+        matching ones are in the inbox too until the runner has saved
+        the state (``poll_saved``): the file signal-cli printed them
+        into is gone by then.
         """
         state: dict = {"pending_envelopes": []}
         self._backend.bind_channel_state(state)
         messages, _ = self._backend.poll_messages("+1AAA", "", limit=1)
         self.assertEqual([m["text"] for m in messages], ["hello A1"])
-        parked = state["pending_envelopes"]
-        self.assertEqual(
-            [(e["user"], e["text"]) for e in parked],
-            [("+1AAA", "hello A2"), ("+1BBB", "hello B")],
-        )
+        parked = [(e["user"], e["text"]) for e in state["pending_envelopes"]]
+        self.assertEqual(parked, [("+1AAA", "hello A2")])
+        ours = [("+1AAA", "hello A1"), ("+1AAA", "hello A2")]
+        self.assertEqual(self._kept(), [*ours, ("+1BBB", "hello B")])
+        self.assertEqual(list(self._received.glob("gateway-*")), [])
+        self.assertTrue(self._backend.poll_saved())
+        self.assertEqual(self._kept(), [("+1BBB", "hello B")])
 
     def test_poll_with_state_delivers_queued_matching_first(self) -> None:
-        """Envelopes parked on an earlier tick are delivered before new ones."""
+        """Envelopes parked on an earlier tick are delivered before new ones.
+
+        One of another chat, which an earlier version parked in this
+        gateway's state, moves to the account's inbox.
+        """
         state: dict = {
             "pending_envelopes": [
                 {"ts": "100", "user": "+1AAA", "text": "parked A0"},
@@ -337,10 +359,9 @@ class TestSignalBackend(unittest.TestCase):
         self._backend.bind_channel_state(state)
         messages, _ = self._backend.poll_messages("+1AAA", "", limit=10)
         self.assertEqual([m["text"] for m in messages], ["parked A0", "hello A1", "hello A2"])
-        self.assertEqual(
-            [(e["user"], e["text"]) for e in state["pending_envelopes"]],
-            [("+1CCC", "parked C"), ("+1BBB", "hello B")],
-        )
+        self.assertEqual(state["pending_envelopes"], [])
+        self.assertTrue(self._backend.poll_saved())  # the runner's step after its save
+        self.assertEqual(self._kept(), [("+1CCC", "parked C"), ("+1BBB", "hello B")])
 
     def test_poll_empty_channel_returns_all_senders(self) -> None:
         """An empty channel_id keeps messages from every sender."""
@@ -702,6 +723,13 @@ class TestSignalBackend(unittest.TestCase):
         contact = {"number": "+1AAA", "name": "Anoop M", "profile_name": "Anoop", "username": None}
         result = json.loads(self._backend.list_contacts())
         self.assertEqual(result, {"ok": True, "contacts": [contact]})
+        # A list beyond the result cap is cut between contacts and says so.
+        for n in range(40):
+            self._backend.update_contact(f"+2{n:03}", "N" * 300)
+        text = self._backend.list_contacts()
+        cut = json.loads(text)
+        self.assertLessEqual(len(text), 8000)
+        self.assertTrue(cut["truncated"] and 0 < len(cut["contacts"]) < 41)
 
     def test_update_contact_failure_reports_stderr(self) -> None:
         """A nonzero signal-cli exit is reported with its stderr."""
@@ -723,6 +751,102 @@ class TestSignalBackend(unittest.TestCase):
         """list_groups asks for JSON the way signal-cli accepts it and parses the groups."""
         result = json.loads(self._backend.list_groups())
         self.assertEqual(result, {"ok": True, "groups": [{"id": "G1", "name": "Family"}]})
+
+
+# The second the stand-in Twilio's first message is sent after.
+_T0 = 1_700_000_000
+
+
+class _TwilioHandler(RecordingHandler):
+    """Twilio's list of an account's messages: newest first, a page at a time.
+
+    ``inbox`` holds ``(sid, second sent, from, body)``.  ``To``/``From``,
+    ``DateSent>`` and ``DateSent<`` (on or after and on or before, as
+    Twilio reads them), ``PageSize`` and ``PageToken`` (here
+    ``PA<index of the page's first row>``) are honoured, a page holds at
+    most ``page_cap`` rows, and ``next_page_uri`` repeats the filters
+    the way Twilio's does.
+    """
+
+    inbox: list[tuple[str, int, str, str]] = []
+    page_cap = 1000
+
+    def do_GET(self) -> None:  # noqa: N802
+        """Answer one page of the Messages list."""
+        split = urlsplit(self.path)
+        query = dict(parse_qsl(split.query))
+        self.record_request(None)
+        since = _second(query.get("DateSent>", "1970-01-01T00:00:00Z"))
+        until = _second(query.get("DateSent<", "9999-12-31T23:59:59Z"))
+        rows = [
+            {
+                "sid": sid,
+                "from": sender,
+                "to": "+1BOT",
+                "body": body,
+                "status": "received",
+                "direction": "inbound",
+                "date_sent": formatdate(at, usegmt=True),
+            }
+            for sid, at, sender, body in sorted(self.inbox, key=itemgetter(1, 0), reverse=True)
+            if query.get("From", sender) == sender and since <= at <= until
+        ]
+        start = int(query.get("PageToken", "PA0")[2:])
+        size = min(int(query.get("PageSize", 50)), self.page_cap)
+        following = urlencode({**query, "PageToken": f"PA{start + size}"})
+        more = start + size < len(rows)
+        self._json(
+            200,
+            {
+                "messages": rows[start : start + size],
+                "next_page_uri": f"{split.path}?{following}" if more else None,
+                "page": start // size,
+                "page_size": size,
+                "uri": self.path,
+            },
+        )
+
+
+def _second(stamp: str) -> int:
+    """Return the epoch second of a ``DateSent`` filter's ISO 8601 *stamp*."""
+    return calendar.timegm(time.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ"))
+
+
+def _twilio(inbox: list[tuple[str, int, str, str]], page_cap: int = 1000) -> type[_TwilioHandler]:
+    """Return a :class:`_TwilioHandler` that serves *inbox* in pages of at most *page_cap*."""
+    return type("_Twilio", (_TwilioHandler,), {"inbox": inbox, "page_cap": page_cap})
+
+
+def _sms_backend(server: RecordingServer) -> Any:
+    """Return a fresh SMS backend whose real Twilio SDK client talks to *server*.
+
+    The SDK is routed through its supported ``http_client`` parameter: a
+    subclass of the real ``TwilioHttpClient`` that re-hosts each request
+    URL onto the local server and performs a real HTTP round trip.
+    """
+    import importlib
+
+    from kiss.agents.third_party_agents.sms.sms_sea import SMSChannelBackend
+
+    twilio_rest = importlib.import_module("twilio.rest")
+    twilio_http = importlib.import_module("twilio.http.http_client")
+    netloc = f"127.0.0.1:{server.server_address[1]}"
+
+    class LocalTwilioHttpClient(twilio_http.TwilioHttpClient):  # type: ignore[misc, name-defined]
+        """Real Twilio transport re-hosted onto the local emulator."""
+
+        def request(self, method: str, url: str, **kwargs: Any) -> Any:
+            """Swap the URL's host for the emulator and really send."""
+            parts = urlsplit(url)
+            local = urlunsplit(("http", netloc, parts.path, parts.query, parts.fragment))
+            return super().request(method, local, **kwargs)
+
+    backend = SMSChannelBackend()
+    backend._client = twilio_rest.Client(
+        "AC" + "0" * 32, "invalid-token", http_client=LocalTwilioHttpClient(timeout=10)
+    )
+    backend._from_number = "+1BOT"
+    return backend
 
 
 @pytest.mark.usefixtures("isolated_kiss_home")
@@ -760,13 +884,6 @@ class TestSMSBackend(unittest.TestCase):
         HTTP round trip.  No DNS, egress, or api.twilio.com dependency;
         the finite transport timeout stays as defense in depth.
         """
-        import importlib
-        from urllib.parse import urlsplit, urlunsplit
-
-        from kiss.agents.third_party_agents.sms.sms_sea import SMSChannelBackend
-
-        twilio_rest = importlib.import_module("twilio.rest")
-        twilio_http = importlib.import_module("twilio.http.http_client")
 
         class Handler(RecordingHandler):
             def do_GET(self) -> None:  # noqa: N802
@@ -783,47 +900,8 @@ class TestSMSBackend(unittest.TestCase):
                 ).encode("utf-8")
                 self._reply(401, body)
 
-        class LocalTwilioHttpClient(twilio_http.TwilioHttpClient):  # type: ignore[misc, name-defined]
-            """Real Twilio transport re-hosted onto the local emulator."""
-
-            local_netloc = ""
-
-            def request(  # noqa: PLR0913
-                self,
-                method: str,
-                url: str,
-                params: dict | None = None,
-                data: dict | None = None,
-                headers: dict | None = None,
-                auth: tuple | None = None,
-                timeout: float | None = None,
-                allow_redirects: bool = False,
-            ):
-                """Swap the URL's host for the emulator and really send."""
-                parts = urlsplit(url)
-                local = urlunsplit(
-                    ("http", self.local_netloc, parts.path, parts.query, parts.fragment)
-                )
-                return super().request(
-                    method,
-                    local,
-                    params=params,
-                    data=data,
-                    headers=headers,
-                    auth=auth,
-                    timeout=timeout,
-                    allow_redirects=allow_redirects,
-                )
-
         with recording_server(Handler) as server:
-            LocalTwilioHttpClient.local_netloc = f"127.0.0.1:{server.server_address[1]}"
-            backend = SMSChannelBackend()
-            backend._client = twilio_rest.Client(
-                "AC" + "0" * 32,
-                "invalid-token",
-                http_client=LocalTwilioHttpClient(timeout=10),
-            )
-            backend._from_number = "+1BOT"
+            backend = _sms_backend(server)
             messages, cursor = backend.poll_messages("+1AAA", "123.0", limit=5)
             self.assertEqual(messages, [])
             self.assertEqual(cursor, "123.0")
@@ -831,6 +909,103 @@ class TestSMSBackend(unittest.TestCase):
             self.assertTrue(server.requests, "the emulator never received the request")
             self.assertIn("/2010-04-01/Accounts/AC", server.requests[0]["path"])
             self.assertIn("/Messages.json", server.requests[0]["path"])
+
+    @unittest.skipIf(find_spec("twilio") is None, "twilio not installed")
+    def test_backlog_larger_than_a_batch_is_delivered_oldest_first(self) -> None:
+        """51 unread messages reach two ticks as 50 and 1; a later one of the same second is kept.
+
+        Twilio lists newest first, in pages (20 here) smaller than the
+        batch.  The poll used to return the newest 50 and move the
+        cursor past all 51, and to drop every later message that carried
+        the timestamp of the cursor.
+        """
+        inbox = [(f"SM{at:02d}", _T0 + at, "+1AAA", "hi") for at in range(1, 52)]
+        with recording_server(_twilio(inbox, page_cap=20)) as server:
+            first, cursor = _sms_backend(server).poll_messages("+1AAA", f"{_T0}.0", limit=50)
+            self.assertEqual([m["sid"] for m in first], [row[0] for row in inbox[:50]])
+            self.assertEqual(cursor, f"{_T0 + 50}.0:SM50")
+            second, cursor = _sms_backend(server).poll_messages("+1AAA", cursor, limit=50)
+            self.assertEqual([(m["sid"], m["ts"]) for m in second], [("SM51", f"{_T0 + 51}.0")])
+            inbox.append(("SM52", _T0 + 51, "+1AAA", "same second as SM51"))
+            inbox.append(("SM53", _T0 + 51, "+1BBB", "another sender"))
+            third, cursor = _sms_backend(server).poll_messages("+1AAA", cursor, limit=50)
+            self.assertEqual([m["sid"] for m in third], ["SM52"])
+            self.assertEqual(cursor, f"{_T0 + 51}.0:SM51,SM52")
+            self.assertEqual(_sms_backend(server).poll_messages("+1AAA", cursor), ([], cursor))
+            # The first poll of a gateway (cursor "0") reads the recent messages only.
+            recent, _ = _sms_backend(server).poll_messages("", "0", limit=3)
+            self.assertEqual([m["sid"] for m in recent], ["SM51", "SM52", "SM53"])
+            self.assertNotIn("DateSent>", server.requests[-1]["query"])
+
+    def _polled(self, server: RecordingServer, cursor: str, polls: int) -> list[list[str]]:
+        """Return the SIDs that *polls* ticks hand on, each a new backend from the last cursor."""
+        handed_on: list[list[str]] = []
+        for _ in range(polls):
+            messages, cursor = _sms_backend(server).poll_messages("+1AAA", cursor, limit=50)
+            handed_on.append([m["sid"] for m in messages])
+        return handed_on
+
+    @unittest.skipIf(find_spec("twilio") is None, "twilio not installed")
+    def test_backlog_beyond_the_list_cap_is_read_on_by_the_next_polls(self) -> None:
+        """A list cut at 5000 messages hands on nothing; the next polls reach the oldest.
+
+        The poll used to hand on the oldest of the newest 5000 and move
+        the cursor past them: the 60 messages before them were never
+        read.  When those were deleted meanwhile, the poll after the
+        cut goes on from where the list ended.
+        """
+        inbox = [(f"SM{at:04d}", _T0 + at, "+1AAA", "hi") for at in range(1, 5061)]
+        sids = [row[0] for row in inbox]
+        with recording_server(_twilio(inbox)) as server:
+            handed_on = self._polled(server, f"{_T0}.0", 4)
+            self.assertEqual(handed_on, [[], sids[:50], sids[50:62], sids[62:112]])
+            self.assertEqual(server.requests[5]["query"]["DateSent<"], ["2023-11-14T22:14:22Z"])
+            cut, cursor = _sms_backend(server).poll_messages("+1AAA", f"{_T0}.0", limit=50)
+            del inbox[:62]
+            self.assertEqual((cut, cursor), ([], f"{_T0}.0/{_T0 + 62}.0"))
+            self.assertEqual(self._polled(server, cursor, 2), [[], sids[62:112]])
+
+    @unittest.skipIf(find_spec("twilio") is None, "twilio not installed")
+    def test_a_cut_list_of_one_second_is_handed_on_with_a_warning(self) -> None:
+        """5000 messages of one second cannot be read past: they are handed on, and it is logged.
+
+        What was sent before that second is listed and handed on first:
+        the poll after the cut handed on the first of the 5000 instead,
+        and the cursor it returned was past the earlier message for good.
+        """
+        inbox = [("SM0000", _T0 + 5, "+1AAA", "before them")]
+        inbox += [(f"SM{n:04d}", _T0 + 10, "+1AAA", "hi") for n in range(1, 5001)]
+        with recording_server(_twilio(inbox)) as server:
+            with self.assertLogs("kiss.agents.third_party_agents.sms.sms_sea", "WARNING") as logs:
+                handed_on = self._polled(server, f"{_T0}.0", 9)
+        self.assertEqual(handed_on[:3], [[], [], ["SM0000"]])
+        self.assertEqual(sum(handed_on[3:], []), [f"SM{n:04d}" for n in range(1, 101)])
+        self.assertEqual(len(logs.output), 2)
+        self.assertIn("More than 5000 unread messages were sent within two seconds", logs.output[0])
+
+    @unittest.skipIf(find_spec("twilio") is None, "twilio not installed")
+    def test_list_messages_follows_its_page_token_and_cuts_whole_rows(self) -> None:
+        """``page_token`` asks for the page after the one that named it; a long page stays JSON.
+
+        The tool ignored its ``page_token`` (every call returned the
+        first page, which named no next one) and cut the JSON text at
+        8000 characters.
+        """
+        inbox = [(f"SM{at:02d}", _T0 + at, "+1AAA", 'é"' * 150) for at in range(1, 41)]
+        with recording_server(_twilio(inbox)) as server:
+            backend = _sms_backend(server)
+            first = json.loads(backend.list_messages(limit=2))
+            self.assertEqual([m["sid"] for m in first["messages"]], ["SM40", "SM39"])
+            second = json.loads(backend.list_messages(limit=2, page_token=first["next_page_token"]))
+            self.assertEqual([m["sid"] for m in second["messages"]], ["SM38", "SM37"])
+            self.assertEqual(server.requests[-1]["query"]["PageToken"], [first["next_page_token"]])
+            last = json.loads(backend.list_messages(to="+1BOT", from_="+1AAA", limit=40))
+            text = backend.list_messages(limit=40)
+            self.assertNotIn("next_page_token", last)
+            kept = json.loads(text)
+            self.assertLessEqual(len(text), 8000)
+            self.assertTrue(kept["truncated"] and 0 < len(kept["messages"]) < 40)
+            self.assertEqual({m["body"] for m in kept["messages"]}, {'é"' * 150})
 
 
 @contextmanager
@@ -930,6 +1105,49 @@ class TestNostrBackend(unittest.TestCase):
         result = json.loads(backend.publish_note("bughunt test note"))
         self.assertFalse(result["ok"], result)
         self.assertEqual(result["error"], "no relays configured")
+
+
+def test_nostr_relay_edits_are_one_step_on_the_stored_list(isolated_kiss_home: Path) -> None:
+    """Two agents' relay edits are both kept; another sign-in's list, or none, is left alone.
+
+    The publish flow's cleanup after a failed publish needs pynostr, which
+    cannot be installed for this Python (its ``coincurve`` does not build),
+    so only the flows that need no key object are driven here.
+    """
+    from kiss.agents.third_party_agents._channel_agent_utils import config_lock_path
+    from kiss.agents.third_party_agents.nostr.nostr_sea import NostrAgent, _config
+
+    key = "ab" * 32
+    _config.save({"private_key": key, "relays": "wss://one", "note": "kept"})
+    first, second = NostrAgent()._backend, NostrAgent()._backend
+    assert json.loads(second.list_relays())["relays"] == ["wss://one"]
+    assert json.loads(first.add_relay("wss://two"))["relays"] == ["wss://one", "wss://two"]
+    assert json.loads(second.add_relay("wss://three")) == {
+        "ok": True,
+        "relays": ["wss://one", "wss://two", "wss://three"],
+    }
+    assert json.loads(first.remove_relay("wss://one"))["relays"] == ["wss://two", "wss://three"]
+    stored = {"private_key": key, "relays": "wss://two,wss://three", "note": "kept"}
+    assert _config.load() == stored
+
+    # A list that cannot be stored (its lock file cannot be opened) is not the backend's.
+    lock = config_lock_path(_config.path)
+    lock.unlink()
+    lock.mkdir()
+    assert json.loads(first.add_relay("wss://four"))["ok"] is False
+    lock.rmdir()
+    assert json.loads(first.list_relays())["relays"] == ["wss://two", "wss://three"]
+    assert _config.load() == stored
+
+    # The list of another sign-in, and no sign-in, are left as they are.
+    refused = {"ok": False, "error": "Not authenticated"}
+    _config.save({"private_key": "cd" * 32, "relays": "wss://other"})
+    assert json.loads(first.add_relay("wss://four")) == refused
+    assert _config.load() == {"private_key": "cd" * 32, "relays": "wss://other"}
+    _config.clear()
+    assert json.loads(first.remove_relay("wss://two")) == refused
+    assert not _config.path.exists()
+    assert json.loads(first.list_relays())["relays"] == ["wss://two", "wss://three"]
 
 
 if __name__ == "__main__":

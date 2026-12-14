@@ -76,9 +76,30 @@ marks its WebSocket connection to the daemon (``/ws?appWindow=1``,
 :data:`APP_WINDOW_WS_QUERY`), the daemon counts those connections
 (:func:`app_window_event`) and quits the browser whose last one
 closed with its page and that has no window left
-(:func:`quit_closed_app`): the next click starts the app afresh.  A
-browser whose popup closed while the daemon was down (a restart) is
-caught by the daemon's periodic sweep (:func:`sweep_windowless_app`).
+(:func:`quit_closed_app`): the next click starts the app afresh.  It
+must be quick about it: for as long as the browser runs on without a
+window, a click on the icon gets that empty window (or the browser's
+profile picker, which :func:`disable_profile_picker` turns off for
+the app's profile).  So the popup names its window's bounds as it
+connects (:func:`app_window_bounds`); the daemon notes the browser
+that holds the app's profile at that moment
+(:func:`app_browser_pid`), which is that connection's browser until
+it ends, finds the window by its bounds on the window server's list
+of that browser's windows (:func:`find_app_window`) and from then on
+knows it by its number: minimized, hidden or on another desktop the
+window stays on that list, closed it is gone from it.  When the
+popup's last connection ends, however it ends (a window closed while
+the daemon sends to it leaves a broken connection, not a page's
+"going away"), the daemon watches that connection's browser for a
+grace period and quits it as soon as its popup windows are closed
+(:func:`quit_closed_window`); while one is on that list or still
+being looked up, nothing quits the browser, and no browser but the
+one the popup ran in is quit for it.  A browser with a popup window
+that was not found is taken for windowless only when the page went
+away, did not connect again within the grace period and left nothing
+on screen.  A browser whose popup closed while the daemon was down
+(a restart) is caught by the daemon's periodic sweep
+(:func:`sweep_windowless_app`).
 ``kiss-app`` asks the daemon whether the popup is connected
 (:data:`APP_WINDOW_API`, :func:`app_window_closed`) before it trusts a
 reopen, and hands its command line to a running browser without a
@@ -100,6 +121,7 @@ page instead.
 from __future__ import annotations
 
 import argparse
+import errno
 import functools
 import http.client
 import json
@@ -111,6 +133,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -123,13 +146,17 @@ from pathlib import Path
 from typing import IO
 from xml.parsers.expat import ExpatError
 
+from kiss.agents.sorcar import http_deadline
 from kiss.core.brand import BRAND
 from kiss.core.config import machine_home, read_remote_urls, remote_url_file
-from kiss.core.file_lock import exclusive_file_lock
-from kiss.core.processes import run_process_group
-from kiss.core.utils import atomic_write_text
+from kiss.core.file_lock import exclusive_file_lock, lock_exclusive
+from kiss.core.processes import child_environ, pid_alive, run_process_group
+from kiss.core.utils import (
+    atomic_write_text,
+    read_bytes_waiting_for_writer,
+    replace_waiting_for_readers,
+)
 from kiss.server.helpers import MEDIA_DIR
-from kiss.server.speech import _WatchedHandler
 
 ICON_FILE = MEDIA_DIR / "kiss-icon.png"
 PROFILE_DIR_NAME = "webapp-profile"
@@ -207,9 +234,8 @@ def _app_window_answer(url: str, timeout: float, body: bool) -> bytes:
     time kept the probe waiting for as long as it sent, and ``kiss-app``
     with it, which asks before it opens its window.  So the connection's
     socket is shut down *timeout* seconds from now, wherever the exchange
-    is (:class:`~kiss.server.speech._WatchedHandler`, the watch of a
-    model download), and an answer not over by then is a
-    ``TimeoutError``, whatever arrived of it.
+    is (:class:`~kiss.agents.sorcar.http_deadline.Deadline`), and an
+    answer not over by then is a ``TimeoutError``, whatever arrived of it.
 
     Args:
         url: The daemon's URL.
@@ -221,17 +247,16 @@ def _app_window_answer(url: str, timeout: float, body: bool) -> bytes:
     Returns:
         The body (``b""`` unless *body*).
     """
-    watch = _WatchedHandler(time.monotonic() + timeout)
-    cut_off = threading.Timer(timeout, watch.expire)
-    cut_off.daemon = True
-    cut_off.start()
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), watch)
+    deadline = http_deadline.Deadline(timeout)
+    opener = http_deadline.opener(
+        deadline, urllib.request.HTTPRedirectHandler(), first_party=False, direct=True
+    )
     try:
         with opener.open(urllib.parse.urljoin(url, APP_WINDOW_API), timeout=timeout) as answer:
             return answer.read() if body else b""
     finally:
-        cut_off.cancel()
-        if watch.passed():
+        deadline.close()
+        if deadline.expired:
             # Whatever the cut-off connection made of the exchange: headers
             # that end where they were cut parse, and so may a body.
             raise TimeoutError(f"no answer from {url} within {timeout:g}s")
@@ -263,9 +288,10 @@ def wait_for_url(url_file: Path, url: str | None, timeout: float) -> str | None:
     deadline = time.monotonic() + timeout
     while True:
         url = url or read_loopback_url(url_file)
-        if url or time.monotonic() >= deadline:
+        remaining = deadline - time.monotonic()
+        if url or remaining <= 0:
             return url
-        time.sleep(0.5)
+        time.sleep(min(0.5, remaining))
 
 
 APP_START_PAGE = MEDIA_DIR / "appStart.html"
@@ -324,11 +350,14 @@ def playwright_chromium() -> Path | None:
     driver that stays silent is given up on, and killed with that
     child, after :data:`PLAYWRIGHT_TIMEOUT_SECS`.  Cached: both
     :func:`find_browser` and :func:`sandboxed` need the answer in one
-    ``kiss-app`` run (conc1018 H1-F2).
+    ``kiss-app`` run (conc1018 H1-F2).  The child runs with ``-P``: a
+    ``python -c`` imports from the working directory first, and it is
+    the installed ``playwright`` that is asked, not a module somebody
+    left in that folder.
     """
     try:
         result = run_process_group(
-            [sys.executable, "-c", _PLAYWRIGHT_LOOKUP], PLAYWRIGHT_TIMEOUT_SECS
+            [sys.executable, "-P", "-c", _PLAYWRIGHT_LOOKUP], PLAYWRIGHT_TIMEOUT_SECS
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -484,6 +513,123 @@ def app_command(
     return command
 
 
+def profile_browser_pid(profile_dir: Path) -> int | None:
+    """Return the pid of the browser running on the user-data directory *profile_dir*, or None.
+
+    Chromium holds its directory by a ``SingletonLock`` in it, a
+    symbolic link to ``<host>-<pid>``, from its start until it exits,
+    whatever executable it runs from (the brand bundle's clone, or
+    the browser itself).  Reading the link starts no command, so it
+    tells the browser at once.  None when there is no such link (no
+    browser; Windows, which locks another way), when it names no pid,
+    or when that process is gone (a browser that crashed leaves its
+    link behind).
+    """
+    try:
+        pid = int(os.readlink(profile_dir / "SingletonLock").rpartition("-")[2])
+    except (OSError, ValueError):
+        return None
+    return pid if pid_alive(pid) else None
+
+
+def disable_profile_picker(profile_dir: Path) -> bool:
+    """Turn off the browser's profile picker for the user-data directory *profile_dir*.
+
+    The command line names the app's profile, but a window the browser
+    opens on its own (a click on the app's icon while it has no window)
+    shows the "Who's using Chrome?" picker instead when the directory
+    holds more than one profile, unless ``profile.show_picker_on_startup``
+    in its ``Local State`` is false.  Called under the directory's
+    launch lock (:func:`prepare_profile`), which keeps another launch
+    from starting a browser meanwhile.  The file is the next browser's to
+    read: nothing is written while a browser runs on the directory
+    (:func:`profile_browser_pid`), as that one has read the file and
+    writes its own copy over it, nor over a file that changed since it
+    was read here (the browser of a launch that gave up waiting for the
+    lock has started); both are asked with the new file written out,
+    right before it is renamed into place (:func:`_refuse_taken_profile`),
+    so a write that stalls replaces nothing a browser wrote meanwhile.
+    A browser takes no lock of the launcher's: one that starts in the
+    instant between that look and the rename reads either file whole
+    and goes on from it.  A ``Local State`` that is missing (a browser
+    that never ran has one profile at most), not a regular file, not a
+    JSON object or not writable is left alone too: the app starts all
+    the same.  Whether the file was written.
+    """
+    path = profile_dir / "Local State"
+    try:
+        read = read_bytes_waiting_for_writer(path, regular_only=True)
+        state = json.loads(read)
+        profile = state.get("profile") if isinstance(state, dict) else None
+        if not isinstance(profile, dict) or profile.get("show_picker_on_startup") is False:
+            return False
+        profile["show_picker_on_startup"] = False
+        atomic_write_text(
+            path,
+            json.dumps(state),
+            guard=functools.partial(_refuse_taken_profile, profile_dir, read),
+        )
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _refuse_taken_profile(profile_dir: Path, read: bytes) -> None:
+    """Raise ``OSError`` when a browser has *profile_dir* or its ``Local State`` is not *read*.
+
+    The guard of :func:`disable_profile_picker`'s write: called with the
+    new file staged, it leaves the file a browser reads or wrote alone.
+    """
+    if (
+        profile_browser_pid(profile_dir) is not None
+        or read_bytes_waiting_for_writer(profile_dir / "Local State", regular_only=True) != read
+    ):
+        raise OSError(errno.EBUSY, "a browser has the profile", str(profile_dir))
+
+
+PROFILE_LOCK_SECS = 10.0
+"""How long a launch waits for another one that is starting a browser on the same profile."""
+
+
+def prepare_profile(
+    profile_dir: Path, foreground: bool, timeout: float = PROFILE_LOCK_SECS
+) -> int | None:
+    """Prepare *profile_dir* for the browser about to start; return its launch lock's descriptor.
+
+    One launch at a time prepares the directory
+    (:func:`disable_profile_picker`) and starts its browser, under an
+    exclusive lock on a file next to the directory: a browser another
+    launch started between this one's last look at ``Local State`` and
+    its write had its own copy of the file replaced.  The caller keeps
+    the descriptor open until its browser has the directory: until
+    :func:`launch` has returned (the browser's first seconds are over),
+    and for good when the browser is started in the *foreground*, where
+    it replaces this process and inherits the descriptor.
+
+    None, and nothing prepared, when a browser has the directory, or
+    takes it while this launch waits; when another launch still holds
+    the lock after *timeout* seconds; when the lock file cannot be
+    opened.  The browser is started all the same.
+    """
+    try:
+        lock = os.open(
+            profile_dir.with_name(f".{profile_dir.name}.lock"), os.O_RDWR | os.O_CREAT, 0o600
+        )
+    except OSError:
+        return None
+    deadline = time.monotonic() + timeout
+    while profile_browser_pid(profile_dir) is None:
+        if lock_exclusive(lock, blocking=False):
+            disable_profile_picker(profile_dir)
+            os.set_inheritable(lock, foreground)
+            return lock
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.05)
+    os.close(lock)
+    return None
+
+
 STARTUP_GRACE_SECS = 2.0
 """How long a detached browser must survive to count as started."""
 
@@ -499,13 +645,21 @@ def launch(command: list[str], log: Path, *, foreground: bool) -> bool:
     already runs this profile and exits at once); False when it died
     with an error (no display, say), its last words in *log*.  In the
     foreground this call does not return.  ``OSError`` when *command*
-    cannot be executed or *log* cannot be written: the caller reports it.
+    cannot be executed or *log* cannot be written (it is no regular file,
+    say): the caller reports it.
     """
     if foreground:
         os.execv(command[0], command)
     log.parent.mkdir(parents=True, exist_ok=True)
-    with log.open("wb") as stderr:
+    with open(log, "wb", opener=_open_without_waiting) as stderr:
+        if not stat.S_ISREG(os.fstat(stderr.fileno()).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", str(log))
         return start_detached(command, stderr)
+
+
+def _open_without_waiting(path: str, flags: int) -> int:
+    """Opener for ``open``: a named pipe nobody reads fails or opens at once instead of never."""
+    return os.open(path, flags | getattr(os, "O_NONBLOCK", 0), 0o666)
 
 
 def start_detached(command: list[str], stderr: IO[bytes] | int) -> bool:
@@ -682,18 +836,23 @@ def write_ico(png: Path, ico: Path) -> bool:
     """Convert *png* to the Windows icon file *ico*; True on success.
 
     Uses Pillow, which the app's environment has through its
-    dependencies.  False (and no file) without it or when *png* cannot
-    be converted, in which case the shortcut is written without an icon
-    of its own.
+    dependencies.  False (and no file of this call's) without it or when
+    *png* cannot be converted, in which case the shortcut is written
+    without an icon of its own.  The icon is converted beside *ico* and
+    takes its name once whole: one that another install wrote there, and
+    names in its shortcut, is replaced by a whole icon or left alone.
     """
+    scratch = ico.with_name(f"{ico.name}.{os.getpid()}-{threading.get_ident()}.tmp")
     try:
         from PIL import Image
 
         ico.parent.mkdir(parents=True, exist_ok=True)
         with Image.open(png) as image:
-            image.save(ico, format="ICO", sizes=[(s, s) for s in (16, 24, 32, 48, 64, 128, 256)])
+            sizes = [(s, s) for s in (16, 24, 32, 48, 64, 128, 256)]
+            image.save(scratch, format="ICO", sizes=sizes)
+        replace_waiting_for_readers(scratch, ico)
     except (ImportError, OSError, ValueError):
-        ico.unlink(missing_ok=True)
+        scratch.unlink(missing_ok=True)
         return False
     return True
 
@@ -733,7 +892,7 @@ def write_windows_launcher(
     ico = kiss_home / f"{brand_slug(brand)}.ico"
     shortcut.parent.mkdir(parents=True, exist_ok=True)
     env = {
-        **os.environ,
+        **child_environ(),
         "KISS_SHORTCUT": str(shortcut),
         "KISS_SHORTCUT_TARGET": str(target),
         "KISS_SHORTCUT_ARGUMENTS": subprocess.list2cmdline(arguments),
@@ -837,15 +996,14 @@ def macos_bundle_plist(
 def read_plist(path: Path) -> dict[str, object] | None:
     """Return the dictionary of the property list at *path*.
 
-    None when the file is missing, cut short, not a property list, or
-    one that is damaged: ``plistlib`` raises ``ValueError`` for a value
-    or a key it cannot place and ``AttributeError`` for a date it
-    cannot read, and loads a list or a string root as readily as a
-    dictionary.
+    None when the file is missing, no regular file, cut short, not a
+    property list, or one that is damaged: ``plistlib`` raises
+    ``ValueError`` for a value or a key it cannot place and
+    ``AttributeError`` for a date it cannot read, and loads a list or a
+    string root as readily as a dictionary.
     """
     try:
-        with path.open("rb") as f:
-            info = plistlib.load(f)
+        info = plistlib.loads(read_bytes_waiting_for_writer(path, regular_only=True))
     except (OSError, ValueError, AttributeError, ExpatError):
         return None
     return info if isinstance(info, dict) else None
@@ -856,7 +1014,9 @@ def plist_version(info: dict[str, object]) -> tuple[object, object]:
     return (info.get("CFBundleShortVersionString"), info.get("CFBundleVersion"))
 
 
-def macos_bundle_browser(bundle: Path, browser: Path) -> Path | None:
+def macos_bundle_browser(
+    bundle: Path, browser: Path, browser_info: dict[str, object] | None = None
+) -> Path | None:
     """Return the bundle's copy of *browser* when the clone is current, else None.
 
     Current means ``Contents/MacOS/<browser name>`` and
@@ -865,6 +1025,8 @@ def macos_bundle_browser(bundle: Path, browser: Path) -> Path | None:
     browser's when it was cloned, carries the browser's present version.
     A browser updated in place or replaced by a new Playwright revision
     changes its version; a different browser has a different name.
+    *browser_info* is the browser's ``Info.plist`` when the caller has
+    read it: a writer judges the clone by the copy it stamps it with.
     """
     browser_bundle = macos_browser_bundle(browser)
     if browser_bundle is None:
@@ -876,7 +1038,8 @@ def macos_bundle_browser(bundle: Path, browser: Path) -> Path | None:
     if frameworks.is_symlink() or not frameworks.is_dir():
         return None
     info = read_plist(bundle / "Contents" / "Info.plist")
-    browser_info = read_plist(browser_bundle / "Contents" / "Info.plist")
+    if browser_info is None:
+        browser_info = read_plist(browser_bundle / "Contents" / "Info.plist")
     if info is None or browser_info is None:
         return None
     version = plist_version(browser_info)
@@ -893,8 +1056,20 @@ handler; a stuck command must not hang either.
 """
 
 
+_sweep = threading.local()
+"""``deadline``, on the thread of a watchdog sweep: when its probes must all have answered."""
+
+
 def _probe(command: list[str], timeout: float) -> subprocess.CompletedProcess[str] | None:
-    """Run *command* with *timeout*; None when it did not come back in time or cannot start."""
+    """Run *command* with *timeout*; None when it did not come back in time or cannot start.
+
+    The probes of a sweep (:func:`sweep_windowless_app`) share the time
+    the sweep has: each gets what is left of it, and none is started
+    once it is over.
+    """
+    timeout = min(timeout, getattr(_sweep, "deadline", math.inf) - time.monotonic())
+    if timeout <= 0:
+        return None
     try:
         return subprocess.run(command, capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired):
@@ -936,11 +1111,30 @@ def macos_bundle_in_use(bundle: Path) -> bool | None:
 
 
 def macos_bundle_pid(bundle: Path) -> int | None:
-    """Return the pid of the browser started from *bundle*; None when none or ``ps`` cannot tell."""
+    """Return the pid of this home's browser started from *bundle*, or None.
+
+    The one that holds the app's profile (:func:`app_browser_pid`) and
+    whose command line names it (``--user-data-dir``, which
+    :func:`app_command` always passes): the daemon of another home (a
+    benchmark's, on its own profile) shares the brand bundle, and the
+    browser of that one's app, minimized and so without a window on
+    screen, is not this daemon's to quit.  A browser that crashed
+    leaves its pid in this profile's ``SingletonLock``, and the pid can
+    go to the browser another home starts from the same bundle, or to
+    one started by hand that names no profile: neither is this home's.
+    ``ps`` lists a command line with its arguments run together, so
+    the profile's path must end where the next option begins or the
+    line ends: the profile of a home under ``<this profile> backup/``
+    is another one.  None too when ``ps`` cannot tell.
+    """
+    holder = app_browser_pid()
+    if holder is None:
+        return None
     prefix = f"{bundle / 'Contents' / 'MacOS'}/"
+    profile = re.escape(str(machine_home() / PROFILE_DIR_NAME))
     for pid, command in macos_bundle_processes(bundle) or []:
-        if command.startswith(prefix):
-            return pid
+        if pid == holder and command.startswith(prefix):
+            return pid if re.search(f" --user-data-dir={profile}(?: --|$)", command) else None
     return None
 
 
@@ -979,6 +1173,50 @@ def macos_windows_on_screen(pid: int, timeout: float = PROBE_TIMEOUT_SECS) -> in
     return int(result.stdout)
 
 
+_WINDOWS_JXA = """
+ObjC.import('CoreGraphics');
+function run(argv) {
+  var ref = $.CGWindowListCopyWindowInfo($.kCGWindowListOptionAll, $.kCGNullWindowID);
+  var list = ObjC.deepUnwrap(ObjC.castRefToObject(ref));
+  var windows = {};
+  for (var i = 0; i < list.length; i++) {
+    var w = list[i];
+    if (w.kCGWindowOwnerPID === parseInt(argv[0], 10) && w.kCGWindowLayer === 0) {
+      var b = w.kCGWindowBounds;
+      windows[w.kCGWindowNumber] = [b.X, b.Y, b.Width, b.Height, w.kCGWindowIsOnscreen ? 1 : 0];
+    }
+  }
+  return JSON.stringify(windows);
+}
+"""
+
+
+def macos_windows(
+    pid: int, timeout: float = PROBE_TIMEOUT_SECS
+) -> dict[int, tuple[int, int, int, int, int]] | None:
+    """Return the windows of process *pid* by number: ``(left, top, width, height, on screen)``.
+
+    Unlike :func:`macos_windows_on_screen` this lists the windows that
+    are off screen too: a minimized one, one of a hidden app or on
+    another desktop keeps its number and its bounds for as long as it
+    exists, so a window that is no longer listed is closed.  Chromium's
+    helper windows, never on screen, are listed as well (one of them is
+    as large as a small window), so their count says nothing: a window
+    is known by its number.  None when ``osascript`` fails, does not
+    answer within *timeout* seconds or answers anything else.
+    """
+    result = _probe(["osascript", "-l", "JavaScript", "-e", _WINDOWS_JXA, str(pid)], timeout)
+    if result is None or result.returncode != 0:
+        return None
+    try:
+        return {
+            int(number): (int(left), int(top), int(width), int(height), int(on_screen))
+            for number, (left, top, width, height, on_screen) in json.loads(result.stdout).items()
+        }
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
 APP_WINDOW_API = "/api/app-window"
 """The daemon route that tells ``kiss-app`` whether the popup window is open."""
 
@@ -988,6 +1226,9 @@ APP_WINDOW_WS_QUERY = "appWindow=1"
 APP_WINDOW_QUIT_GRACE_SECS = 2.0
 """How long after the popup's page went away the daemon waits before quitting the browser."""
 
+APP_WINDOW_CLOSE_POLL_SECS = 0.1
+"""How often the popup's window is looked for once its last connection ended."""
+
 APP_WINDOW_GONE_CLOSE_CODE = 1001
 """The WebSocket close code (going away) Chromium sends when the popup's page is gone."""
 
@@ -995,7 +1236,8 @@ APP_WINDOW_SWEEP_STRIKES = 3
 """How many sweeps in a row must find the browser without popup and window before it is quit."""
 
 _app_lock = threading.Lock()
-"""Guards :data:`_app_windows` and :data:`_quit_armings`, and the quit decided against them."""
+"""Guards :data:`_app_windows`, :data:`_quit_armings` and :data:`_app_browser`, and the quit
+decided against them."""
 
 _app_windows = 0
 """How many WebSocket connections of the daemon come from the popup (0: no popup, or none yet)."""
@@ -1008,56 +1250,245 @@ _windowless: tuple[int | None, int, int] = (None, 0, 0)
 """The browser pid the last sweep found without popup and window, :data:`_quit_armings` as it
 began to look, and how many sweeps in a row found the two so."""
 
+_app_browser: tuple[int, frozenset[int] | None, int] | None = None
+"""What is known of the browser the popup connected from last: its pid, the numbers of the
+windows its popups were found in (None once one was not found: its windows are not known then,
+for as long as it runs), and how many of its popups are still being looked up (the numbers are
+not all there until none is).  None until a popup connects from the browser of the app's
+profile."""
+
 
 def app_window_state() -> dict[str, bool]:
     """Return what the daemon serves at :data:`APP_WINDOW_API`: whether the popup is open."""
     return {"open": _app_windows > 0}
 
 
-def app_window_event(event: str) -> bool:
+def app_window_query(query: str) -> bool:
+    """Whether *query*, of a WebSocket URL, marks the connection as the popup's.
+
+    :data:`APP_WINDOW_WS_QUERY` comes first; the window's bounds may
+    follow (:func:`app_window_bounds`).
+    """
+    return query.partition("&")[0] == APP_WINDOW_WS_QUERY
+
+
+def app_window_bounds(query: str) -> tuple[int, int, int, int] | None:
+    """Return the window bounds the popup names in the *query* of its WebSocket URL, or None.
+
+    ``appWindow=1&bounds=<left>,<top>,<width>,<height>``, in screen
+    points as the page reads them (``media/transport.js``, and the
+    Baby TV page's ``api.js``); they are what the window server lists
+    the window with, also while it is minimized.  None when the query
+    names none (a page of an older release) or not four integers.
+    """
+    named = urllib.parse.parse_qs(query).get("bounds", [""])[0].split(",")
+    try:
+        left, top, width, height = (int(value) for value in named)
+    except ValueError:
+        return None
+    return left, top, width, height
+
+
+def app_browser_pid() -> int | None:
+    """Return the pid of the browser that runs the app now, or None when none does.
+
+    The one that holds the app's profile (:func:`profile_browser_pid`:
+    no command to wait for, so a popup that connects right now runs
+    in it, not in one started later).  The daemon asks as a popup
+    connects and names the answer with each event of that connection
+    (:func:`app_window_event`): by the time the connection ends,
+    another browser may run the app.
+    """
+    return profile_browser_pid(machine_home() / PROFILE_DIR_NAME)
+
+
+def app_window_event(
+    event: str, bounds: tuple[int, int, int, int] | None = None, browser: int | None = None
+) -> bool:
     """Count the popup's *event*; return whether it was one of the known ones.
 
     The events are the popup's WebSocket connections: ``open`` when one
     opens, ``closing`` when one closes because its page went away (the
     window closed, or reloaded: the browser started the close, with
     code :data:`APP_WINDOW_GONE_CLOSE_CODE`), ``dropped`` when one
-    closes any other way (the daemon's keepalive timed out, or the
-    daemon started the close and the page answered with that code)
-    while the page lives on and will connect again.  The ``closing``
-    that leaves none arranges :func:`quit_closed_app` for the brand
-    bundle (:func:`macos_bundle_path`, as of now) after
-    :data:`APP_WINDOW_QUIT_GRACE_SECS`, by when a reload has connected
-    again; a ``dropped`` one does not, as the page is still there (the
-    window may be minimized, which the quit check cannot tell from
-    closed), and leaves the browser to :func:`sweep_windowless_app`.
-    Only macOS needs either: elsewhere Chromium quits by itself when
-    its last window closes.  Each arming counts (:data:`_quit_armings`):
-    the timer of a ``closing`` acts only while it is the latest, so a
-    reload's timer cannot cut short the grace period of a later reload.
-    Each ``open`` counts too: a timer armed before the popup connected
-    again quits nothing when that connection is ``dropped``.
+    closes any other way: the daemon's keepalive timed out, or the
+    daemon started the close and the page answered with that code,
+    while the page lives on and will connect again; or the window
+    closed while the daemon was sending to it, which resets the
+    connection before the page's close arrives.
+
+    Only macOS needs the rest: elsewhere Chromium quits by itself when
+    its last window closes.  *browser* is the browser the connection's
+    popup runs in, the same for each of its events
+    (:func:`app_browser_pid` as it connected; None: no browser of the
+    app's, so nothing to look up or quit).  An ``open`` has the
+    popup's window looked up among that browser's by the *bounds* the
+    connection named (:func:`app_window_bounds`, :func:`_note_popup`).
+    The ``closing`` or ``dropped`` that leaves no connection has that
+    browser watched for :data:`APP_WINDOW_QUIT_GRACE_SECS`, and quit
+    as soon as the windows of its popups are closed
+    (:func:`quit_closed_window`, every
+    :data:`APP_WINDOW_CLOSE_POLL_SECS`).  At the end of that period,
+    by when a reload has connected again, a ``closing`` also arranges
+    :func:`quit_closed_app`, for windows that are not known; a
+    ``dropped`` one does not, as the page may still be there (its
+    window minimized, which that check cannot tell from closed), and
+    leaves the browser to :func:`sweep_windowless_app`.  Both quit the
+    browser the connection's popup ran in and no other: one started
+    since (the user quit the app and started it again), its own popup
+    connected or not, is not the one whose window closed.  Each arming
+    counts (:data:`_quit_armings`): the timer of a
+    ``closing`` acts only while it is the latest, so a reload's timer
+    cannot cut short the grace period of a later reload.  Each ``open``
+    counts too: a timer armed before the popup connected again quits
+    nothing when that connection is ``dropped``.
     """
     global _app_windows, _quit_armings
+    macos = platform.system() == "Darwin"
     with _app_lock:
         if event == "open":
             _app_windows += 1
             _quit_armings += 1
+            if macos and browser is not None:
+                _note_popup(browser, bounds)
         elif event in ("closing", "dropped"):
             _app_windows -= 1
-            if event == "closing" and _app_windows == 0:
-                _quit_armings += 1
-                if platform.system() == "Darwin":
-                    timer = threading.Timer(
-                        APP_WINDOW_QUIT_GRACE_SECS,
-                        quit_closed_app,
-                        args=(macos_bundle_path(), _quit_armings),
-                    )
+            if _app_windows == 0:
+                if event == "closing":
+                    _quit_armings += 1
+                if macos and browser is not None:
                     # A daemon's exit must not wait out the grace period.
-                    timer.daemon = True
-                    timer.start()
+                    _start(
+                        threading.Thread(
+                            target=_quit_after_close,
+                            args=(macos_bundle_path(), browser, _quit_armings, event == "closing"),
+                            daemon=True,
+                        )
+                    )
         else:
             return False
     return True
+
+
+def _start(thread: threading.Thread) -> bool:
+    """Start *thread*; False when the process has no thread left to start.
+
+    :func:`app_window_event` counts on the daemon's event loop, where
+    an error would end the popup's connection with its count kept.  A
+    window not looked up counts as not found, and a browser not quit
+    now is left to :func:`sweep_windowless_app`.
+    """
+    try:
+        thread.start()
+    except RuntimeError:
+        return False
+    return True
+
+
+def _note_popup(pid: int, bounds: tuple[int, int, int, int] | None) -> None:
+    """Note that a popup connected from browser *pid*, and have the popup's window looked up.
+
+    :func:`app_window_event` calls this under :data:`_app_lock`.  A
+    browser other than the one known starts with no window known.
+    The window server is slow to ask, so the lookup runs on a thread
+    of its own (:func:`_find_popup`); a popup that named no *bounds*,
+    or whose lookup cannot start, leaves the browser's windows
+    unknown.
+    """
+    global _app_browser
+    numbers: frozenset[int] | None = frozenset()
+    lookups = 0
+    if _app_browser is not None and _app_browser[0] == pid:
+        _, numbers, lookups = _app_browser
+    looking = bounds is not None and _start(
+        threading.Thread(target=_find_popup, args=(pid, bounds), daemon=True)
+    )
+    _app_browser = (pid, numbers, lookups + 1) if looking else (pid, None, lookups)
+
+
+def _find_popup(pid: int, bounds: tuple[int, int, int, int]) -> None:
+    """Look the popup of browser *pid* up by its *bounds*; add the outcome to what is known.
+
+    The thread :func:`_note_popup` starts.  The window's number joins
+    those found for that browser before; a window not found leaves the
+    browser's windows unknown from then on.  So what is known does not
+    depend on the order in which the lookups of several connections
+    finish.  Nothing is kept once a popup connected from another
+    browser: this one is gone.
+    """
+    global _app_browser
+    number = find_app_window(pid, bounds)
+    with _app_lock:
+        if _app_browser is None or _app_browser[0] != pid:
+            return
+        _, numbers, lookups = _app_browser
+        found = None if number is None or numbers is None else numbers | {number}
+        _app_browser = (pid, found, lookups - 1)
+
+
+def _quit_after_close(bundle: Path, pid: int, armed: int, page_gone: bool) -> None:
+    """Quit browser *pid*, running from *bundle*, once the windows of its popups are closed.
+
+    The thread :func:`app_window_event` starts when the last popup
+    connection ended, for the browser that popup ran in:
+    :func:`quit_closed_window` every :data:`APP_WINDOW_CLOSE_POLL_SECS`
+    for :data:`APP_WINDOW_QUIT_GRACE_SECS`, and at the end of that
+    period, with *page_gone* (a ``closing``), :func:`quit_closed_app`,
+    both for that browser alone.  A later ``closing`` or connection
+    (*armed* no longer the latest) ends it.
+    """
+    deadline = time.monotonic() + APP_WINDOW_QUIT_GRACE_SECS
+    while time.monotonic() < deadline:
+        if armed != _quit_armings or quit_closed_window(bundle, armed, pid):
+            return
+        time.sleep(APP_WINDOW_CLOSE_POLL_SECS)
+    if page_gone:
+        quit_closed_app(bundle, armed, pid)
+
+
+def find_app_window(pid: int, bounds: tuple[int, int, int, int]) -> int | None:
+    """Return the number of the window of process *pid* that has *bounds*, or None.
+
+    The window server lists a popup, on screen or not, with the bounds
+    its page reads (each edge within a point: a window may sit on a
+    half point).  None when the window server cannot be asked or lists
+    no window of the process (it is gone), and when no window or more
+    than one has the bounds (the window was being moved; another sits
+    at the same place): the popup is not told from the others then.
+    """
+    windows = macos_windows(pid) or {}
+    found = [
+        number
+        for number, at in windows.items()
+        if all(abs(edge - named) <= 1 for edge, named in zip(at, bounds))
+    ]
+    return found[0] if len(found) == 1 else None
+
+
+def quit_closed_window(bundle: Path, armed: int | None = None, pid: int | None = None) -> bool:
+    """Quit the browser running from *bundle* if the windows its popups were found in are closed.
+
+    Closed means that the window server no longer lists any of them
+    (:data:`_app_browser`).  Nothing happens, and False is returned,
+    while one is listed (minimized too), while a popup is connected or
+    still being looked up, while the browser has another window on
+    screen, when the windows of this browser are not known and when
+    the window server cannot be asked.  Otherwise the browser gets
+    SIGTERM and True is returned (False when it exited meanwhile).
+    *armed* and *pid* are as for :func:`quit_closed_app`.
+    """
+    known = _app_browser
+    if known is None or _app_windows > 0 or pid not in (None, known[0]):
+        return False
+    pid, numbers, lookups = known
+    if not numbers or lookups or macos_bundle_pid(bundle) != pid:
+        return False
+    windows = macos_windows(pid)
+    if windows is None or not numbers.isdisjoint(windows):
+        return False
+    if any(on_screen for *_, on_screen in windows.values()):
+        return False
+    return _quit_if_still_windowless(bundle, pid, armed)
 
 
 def windowless_app_pid(bundle: Path) -> int | None:
@@ -1065,21 +1496,32 @@ def windowless_app_pid(bundle: Path) -> int | None:
 
     None when the popup is connected, when no browser runs from the
     bundle, when the browser has a window on screen (a page the popup
-    moved to; the popup itself, between connections) or when the
-    window server cannot be asked.
+    moved to; the popup itself, between connections), when one of its
+    popups is still being looked up or a window one was found in is
+    still listed (:data:`_app_browser`: it is minimized, between
+    connections) or when the window server cannot be asked.
     """
     if _app_windows > 0:
         return None
     pid = macos_bundle_pid(bundle)
     if pid is None or macos_windows_on_screen(pid) != 0:
         return None
+    known = _app_browser
+    if known is not None and known[0] == pid:
+        _, numbers, lookups = known
+        if lookups:
+            return None
+        if numbers:
+            windows = macos_windows(pid)
+            if windows is None or not numbers.isdisjoint(windows):
+                return None
     if _app_windows > 0:
         # The popup connected while the processes and windows were listed.
         return None
     return pid
 
 
-def quit_closed_app(bundle: Path, armed: int | None = None) -> bool:
+def quit_closed_app(bundle: Path, armed: int | None = None, pid: int | None = None) -> bool:
     """Quit the browser running from *bundle* (the brand bundle) if its app window closed.
 
     Nothing happens, and False is returned, unless the browser has
@@ -1088,13 +1530,16 @@ def quit_closed_app(bundle: Path, armed: int | None = None) -> bool:
     quit, and True is returned (False when it exited meanwhile).
     *armed* is the arming of the quit timer calling (see
     :func:`app_window_event`): an older one than the latest quits
-    nothing.
+    nothing.  Nor is a browser other than *pid*, when given, quit:
+    that one started after the timer was armed.
     """
-    pid = windowless_app_pid(bundle)
-    return pid is not None and _quit_if_still_windowless(pid, armed)
+    found = windowless_app_pid(bundle)
+    if found is None or pid not in (None, found):
+        return False
+    return _quit_if_still_windowless(bundle, found, armed)
 
 
-def _quit_if_still_windowless(pid: int, armed: int | None) -> bool:
+def _quit_if_still_windowless(bundle: Path, pid: int, armed: int | None) -> bool:
     """SIGTERM *pid*, found without popup and window, unless the popup connected since.
 
     Decided under :data:`_app_lock`, the one :func:`app_window_event`
@@ -1104,7 +1549,14 @@ def _quit_if_still_windowless(pid: int, armed: int | None) -> bool:
     :data:`_quit_armings` as the quit timer was armed or as the sweep
     began to look, a ``closing`` or ``open`` since then leaves nothing
     to quit either (:func:`app_window_event`).
+
+    The look at the windows takes seconds: a browser that exited
+    meanwhile has left its pid to any process started since.  So the
+    processes are listed once more, before the lock, and nothing is
+    signalled unless *pid* still is this home's browser from *bundle*.
     """
+    if macos_bundle_pid(bundle) != pid:
+        return False
     with _app_lock:
         if _app_windows > 0 or (armed is not None and armed != _quit_armings):
             return False
@@ -1134,20 +1586,37 @@ def sweep_windowless_app(bundle: Path) -> bool:
     sweeps count from the popup's last connection
     (:data:`_quit_armings`): one that connected between two sweeps, or
     while one looked, is there, and has the whole span again once its
-    connection drops.  True when the browser was quit.
+    connection drops.  A browser whose popup window is known to be
+    closed (:func:`quit_closed_window`: the user closed it between two
+    connections) is quit by the first sweep, and one whose popup
+    window is known to be there by none.  True when the browser was
+    quit.
+
+    The watchdog waits for the sweep before its next tick, whose ping
+    every idle page must get within 45 seconds: the probes of one sweep
+    (``ps`` and the window server, several times) get
+    :data:`PROBE_TIMEOUT_SECS` together.  A sweep that runs out of time
+    could not tell: it quits nothing and counts no strike.
     """
     global _windowless
     armed = _quit_armings  # before the (slow) look: a popup connecting from here on voids it
-    pid = windowless_app_pid(bundle)
-    if pid is None:
+    _sweep.deadline = time.monotonic() + PROBE_TIMEOUT_SECS
+    try:
+        if quit_closed_window(bundle, armed):
+            _windowless = (None, 0, 0)
+            return True
+        pid = windowless_app_pid(bundle)
+        if pid is None:
+            _windowless = (None, 0, 0)
+            return False
+        strikes = _windowless[2] + 1 if _windowless[:2] == (pid, armed) else 1
+        if strikes < APP_WINDOW_SWEEP_STRIKES:
+            _windowless = (pid, armed, strikes)
+            return False
         _windowless = (None, 0, 0)
-        return False
-    strikes = _windowless[2] + 1 if _windowless[:2] == (pid, armed) else 1
-    if strikes < APP_WINDOW_SWEEP_STRIKES:
-        _windowless = (pid, armed, strikes)
-        return False
-    _windowless = (None, 0, 0)
-    return _quit_if_still_windowless(pid, armed)
+        return _quit_if_still_windowless(bundle, pid, armed)
+    finally:
+        del _sweep.deadline
 
 
 def ask_app_window_open(url: str, timeout: float = 2.0) -> bool | None:
@@ -1244,6 +1713,54 @@ def clone_macos_browser(contents: Path, browser: Path, identifier: str) -> Path 
     return exe_copy
 
 
+CLONE_TREE_ENTRIES = 100_000
+"""How many entries of a browser's ``Frameworks`` a clone is checked by; a larger one is not kept.
+
+Many times what a browser ships (a few thousand), so that a tree no
+launch should walk gives the bundle its launcher alone.
+"""
+
+
+def macos_browser_state(browser: Path, browser_bundle: Path) -> tuple[object, ...] | None:
+    """What a clone of *browser* is copied from, to tell an update of *browser_bundle* meanwhile.
+
+    The bundle's plist, the executable, and every entry of the
+    ``Frameworks`` tree as it is found there (:func:`_entry_state`: a
+    link is not followed).  An update replaces or rewrites some of
+    them, and one that rewrites a helper deep in the tree changes
+    nothing at its top.  None when one of them cannot be read, and for
+    a tree of more than :data:`CLONE_TREE_ENTRIES` entries.
+    """
+    info = read_plist(browser_bundle / "Contents" / "Info.plist")
+    if info is None:
+        return None
+    frameworks = str(browser_bundle / "Contents" / "Frameworks")
+    try:
+        executable = os.stat(browser)
+        entries = {frameworks: _entry_state(frameworks)}
+        for folder, folders, files in os.walk(frameworks, onerror=_reraise):
+            for name in (*folders, *files):
+                path = os.path.join(folder, name)
+                entries[path] = _entry_state(path)
+            if len(entries) > CLONE_TREE_ENTRIES:
+                return None
+    except OSError:
+        return None
+    return (info, (executable.st_ino, executable.st_size, executable.st_mtime_ns), entries)
+
+
+def _entry_state(path: str) -> tuple[object, ...]:
+    """Kind, inode, size and time of the last change of the entry at *path*, and a link's target."""
+    status = os.lstat(path)
+    target = os.readlink(path) if stat.S_ISLNK(status.st_mode) else None
+    return (status.st_mode, status.st_ino, status.st_size, status.st_mtime_ns, target)
+
+
+def _reraise(error: OSError) -> None:
+    """``onerror`` of ``os.walk``: a folder that cannot be listed ends the walk with *error*."""
+    raise error
+
+
 def write_macos_launcher(
     apps_dir: Path,
     brand: dict[str, str],
@@ -1273,7 +1790,8 @@ def write_macos_launcher(
     unless a window still runs from it, in which case the bundle is
     left as it is until a later launch (deleting the copy would take
     the helper executables away from that window).  Without a browser
-    bundle (no browser, a bare binary, a clone that failed) the bundle
+    bundle (no browser, a bare binary, a clone that failed, a browser
+    updated while it was copied: :func:`macos_browser_state`) the bundle
     is the launcher alone and the Dock shows the browser's icon.
     *in_use* is whether a window runs from the bundle when the caller
     already listed the processes: True is trusted, anything else is
@@ -1299,13 +1817,16 @@ def write_macos_launcher(
     contents = bundle / "Contents"
     identifier = macos_bundle_identifier(brand)
     browser_bundle = macos_browser_bundle(browser) if browser else None
-    browser_info = None
-    if browser_bundle:
-        browser_info = read_plist(browser_bundle / "Contents" / "Info.plist")
-    # The browser to clone: one in a bundle whose plist can be read.
-    source = browser if browser_info is not None else None
     with exclusive_file_lock(apps_dir / f".{bundle.name}.lock", timeout=SETUP_TIMEOUT_SECS):
-        clone = macos_bundle_browser(bundle, source) if source else None
+        # Read under the lock, and the one copy the clone is judged by and
+        # stamped with: a writer that read it before stamped the clone that
+        # another had built from the updated browser with the old version.
+        browser_info = None
+        if browser_bundle:
+            browser_info = read_plist(browser_bundle / "Contents" / "Info.plist")
+        # The browser to clone: one in a bundle whose plist can be read.
+        source = browser if browser_info is not None else None
+        clone = macos_bundle_browser(bundle, source, browser_info) if source else None
         if clone is None:
             # Anything but a current clone is rebuilt from scratch, unless a
             # window still runs from the bundle, or might: an inconclusive
@@ -1320,8 +1841,24 @@ def write_macos_launcher(
                 )
                 return None
             shutil.rmtree(bundle, ignore_errors=True)
-            if source:
+            if source and browser_bundle:
+                copied = macos_browser_state(source, browser_bundle)
                 clone = clone_macos_browser(contents, source, identifier)
+                if clone and (
+                    copied is None
+                    or copied[0] != browser_info
+                    or macos_browser_state(source, browser_bundle) != copied
+                ):
+                    # The browser was updated while it was copied: the copy may mix
+                    # two versions, and none of them is the one read above.
+                    print(
+                        f"{browser_bundle} changed while it was cloned; "
+                        f"{bundle} is rewritten at the next launch.",
+                        file=sys.stderr,
+                    )
+                    shutil.rmtree(contents / "Frameworks", ignore_errors=True)
+                    clone.unlink(missing_ok=True)
+                    clone = None
         (contents / "MacOS").mkdir(parents=True, exist_ok=True)
         (contents / "Resources").mkdir(exist_ok=True)
         info = macos_bundle_plist(brand, browser_info if clone and browser_info else {})
@@ -1422,6 +1959,9 @@ def uninstall_launcher(
     The macOS bundle goes as a writer replaces it
     (:func:`write_macos_launcher`): under the bundle's lock, so that no
     launch starts its clone meanwhile, and not from under a window.
+    The launcher of another system is a file: one that another
+    uninstall removed first did not exist, and a folder at its path is
+    not the installer's to empty.
 
     Raises:
         OSError: The bundle is in use, or may be (``ps`` does not
@@ -1429,17 +1969,22 @@ def uninstall_launcher(
             :data:`SETUP_TIMEOUT_SECS`; the launcher cannot be deleted.
     """
     path = launcher_path(brand, home, system)
-    if path is None or not path.exists():
+    if path is None:
         return None
-    if path.is_dir():
-        with exclusive_file_lock(path.parent / f".{path.name}.lock", timeout=SETUP_TIMEOUT_SECS):
-            if not path.exists():  # another uninstall removed it while this one waited
-                return None
-            if macos_bundle_in_use(path) is not False:
-                raise OSError(f"{path} may be in use; quit {brand['product_name']} first")
-            shutil.rmtree(path)
-    else:
-        path.unlink()
+    if system != "Darwin":
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            return None
+        return path
+    if not path.exists():
+        return None
+    with exclusive_file_lock(path.parent / f".{path.name}.lock", timeout=SETUP_TIMEOUT_SECS):
+        if not path.exists():  # another uninstall removed it while this one waited
+            return None
+        if macos_bundle_in_use(path) is not False:
+            raise OSError(f"{path} may be in use; quit {brand['product_name']} first")
+        shutil.rmtree(path)
     return path
 
 
@@ -1521,20 +2066,26 @@ def _lock_shared(path: Path) -> int | None:
 
     Launches hold the lock of a bundle's writers together, never with a
     writer, which locks the file (created when missing) exclusively.
-    None when the file cannot be opened or the system refuses to lock
-    it: the launch then goes ahead unlocked, as every launch once did.
+    None when the file is missing and cannot be created (no writer has
+    made it either) or the system refuses to lock it: the launch then
+    goes ahead unlocked, as every launch once did.  ``OSError`` when the
+    file is there and cannot be opened, or is no regular file: a writer
+    that had it open before may hold it, and nothing is started.
     TimeoutError when a writer holds it past :data:`SETUP_TIMEOUT_SECS`.
     """
     import fcntl  # POSIX only, like the macOS launch this is for
 
-    try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_CREAT, 0o600)
-    except OSError:
-        # No writer can open the file then either; one that already had it open is not kept out.
-        return None
     deadline = time.monotonic() + SETUP_TIMEOUT_SECS
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_CREAT | os.O_NONBLOCK, 0o600)
+    except OSError:
+        if os.path.lexists(path):
+            raise
+        return None
     locked = False
     try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", str(path))
         while True:
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
@@ -1566,7 +2117,8 @@ def launch_app(
     replaced the clone meanwhile, by another browser's at the same path
     too; the browser was updated) is chosen again, no lock held, three
     attempts in all; *browser* itself is not started in its place, nor
-    anything while a writer holds the lock at the deadline.  ``exec``
+    anything while a writer holds the lock at the deadline or the lock
+    file cannot be opened (:func:`_lock_shared`).  ``exec``
     in the foreground releases the lock: its descriptor is not inherited.
     """
     bundle = macos_bundle_path(home)
@@ -1581,7 +2133,7 @@ def launch_app(
             command = [str(chosen), *command[1:]]
         try:
             lock = _lock_shared(bundle.parent / f".{bundle.name}.lock")
-        except TimeoutError as exc:
+        except OSError as exc:  # a writer holds it at the deadline, or it cannot be opened
             reason = str(exc)
             break
         try:
@@ -1722,9 +2274,8 @@ def main(argv: list[str] | None = None) -> int:
     # printed command names the app itself.
     if not args.print_command and not daemon_answers(daemon_url):
         url = start_page_url(url, daemon_url, popup=macos)
-    command = app_command(
-        browser, url, machine_home() / PROFILE_DIR_NAME, brand_slug(), sandbox=sandbox, popups=macos
-    )
+    profile_dir = machine_home() / PROFILE_DIR_NAME
+    command = app_command(browser, url, profile_dir, brand_slug(), sandbox=sandbox, popups=macos)
     if args.print_command:
         # Quoted for the platform's shell: a browser or profile path with
         # a space ("Google Chrome.app") must paste as one argument.
@@ -1740,6 +2291,9 @@ def main(argv: list[str] | None = None) -> int:
     ):
         print(f"{BRAND['product_name']} is already open; its window was brought to the front.")
         return 0
+    # For the browser about to start, which is started under the profile's
+    # launch lock: nothing is written under one that runs or starts.
+    profile_lock = prepare_profile(profile_dir, args.foreground) if macos else None
     log = machine_home() / "kiss-app.log"
     try:
         # macOS starts the clone under its bundle's lock; None: nothing started, the reason printed.
@@ -1752,10 +2306,18 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if started is None:
             return 1
-        last_words = log.read_text(encoding="utf-8", errors="replace").strip().splitlines()[-5:]
+        last_words = (
+            read_bytes_waiting_for_writer(log, regular_only=True)
+            .decode("utf-8", errors="replace")
+            .strip()
+            .splitlines()[-5:]
+        )
     except OSError as exc:  # the browser cannot be executed, or its log not written or read
         print(f"Could not start {browser}: {exc}", file=sys.stderr)
         return 1
+    finally:
+        if profile_lock is not None:
+            os.close(profile_lock)
     print(
         f"The browser exited at once ({browser}); its stderr is in {log}:",
         *(f"    {line}" for line in last_words),

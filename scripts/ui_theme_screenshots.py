@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import functools
 import http.server
+import mimetypes
 import re
 import sys
 import tempfile
@@ -38,9 +39,8 @@ from playwright.sync_api import Page, sync_playwright
 from werkzeug.serving import make_server
 
 from kiss.server import web_server
+from kiss.server.helpers import media_bytes
 from kiss.viz_trajectory import server as viz_server
-
-MEDIA_DIR = Path(web_server.MEDIA_DIR)
 
 STUB_API_JS = """
 window.__posted = [];
@@ -109,13 +109,23 @@ TRANSCRIPT_JS = r"""
 """
 
 
-class _QuietHandler(http.server.SimpleHTTPRequestHandler):
-    """Static file handler that serves ``/media/*`` and logs nothing."""
+class _QuietHandler(http.server.BaseHTTPRequestHandler):
+    """Handler that serves ``/media/*`` as the daemon does and logs nothing."""
 
-    def translate_path(self, path: str) -> str:
-        """Map ``/media/<name>?v=...`` onto the media directory."""
-        name = path.split("?", 1)[0].rsplit("/", 1)[-1]
-        return str(MEDIA_DIR / name)
+    def do_GET(self) -> None:  # noqa: N802
+        """Answer ``/media/<name>?v=...`` with that file of the web app, as a page gets it."""
+        name = self.path.split("?", 1)[0].rsplit("/", 1)[-1]
+        try:
+            body = media_bytes(name)
+        except OSError:
+            self.send_error(404)
+            return
+        kind = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        self.send_response(200)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         """Silence per-request logging."""
@@ -134,7 +144,7 @@ class _MediaServer(http.server.ThreadingHTTPServer):
 
 
 def start_media_server() -> tuple[http.server.ThreadingHTTPServer, str]:
-    """Serve ``MEDIA_DIR`` on a free localhost port.
+    """Serve the web app's media files on a free localhost port.
 
     Returns:
         The running server and its base URL.

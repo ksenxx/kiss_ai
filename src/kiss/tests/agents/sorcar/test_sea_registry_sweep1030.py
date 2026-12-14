@@ -30,7 +30,7 @@ from typing import Any
 import pytest
 
 from kiss.agents.sorcar import sea_commands
-from kiss.agents.sorcar.sea_settings import parsed_sea
+from kiss.agents.sorcar.sea_settings import SEA_BASES, parsed_sea
 from kiss.core.config import kiss_home
 from kiss.core.locked import locked_call
 from kiss.tests.agents.sorcar.conftest import isolated_sea_registry
@@ -155,3 +155,23 @@ def test_a_script_too_deep_to_parse_does_not_break_the_registry(tmp_path: Path) 
     assert parsed.stamp is not None
     assert (parsed.bases, parsed.literals) == (set(), {})
     assert parsed_sea(deep) is parsed  # the next scan does not parse the revision again
+
+
+def test_a_base_too_deep_to_render_does_not_break_the_registry(tmp_path: Path) -> None:
+    """A computed base the parser reads and ``ast.unparse`` cannot render (it nests deeper
+    per operator) raised ``RecursionError`` out of every registry read, for every command
+    (audit 2026-12-13, S11-4).  It still counts as a base that may register the script as
+    a model: the script is loaded for the picker and inherits the registration."""
+    folder = tmp_path / "seas"
+    registers = "def register_as_model(self):\n        return True"
+    _write_sea(folder, "picker", _SEA.replace("pass", registers))
+    chain = _write_sea(
+        folder, "chain",
+        "from kiss.agents.sorcar.sea_commands import sea_class\n\n\n"
+        f"class Chain({' + '.join(['0'] * 400)} or sea_class('picker')):\n    pass\n",
+    )
+    _register_folder(folder)
+    assert {"chain", "picker"} <= set(sea_commands.refresh_registry())
+    assert {"chain", "picker"} <= set(sea_commands.list_commands())
+    assert parsed_sea(chain).bases.difference(SEA_BASES)
+    assert sea_commands.model_seas()["chain"] == chain.resolve()

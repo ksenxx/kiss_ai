@@ -30,6 +30,7 @@ from kiss.agents.third_party_agents.email.email_sea import (
     _message_body_text,
     _normalize_mail,
     _quote_mailbox,
+    _reply_route,
     _store_result,
     _truncate_text,
 )
@@ -71,40 +72,27 @@ class TestReplyToPreference:
         assert normalized["reply_to"] == "alice.work@corp.example"
         assert normalized["user"] == "alice@example.com"
 
-    def test_cached_thread_prefers_reply_to(self) -> None:
-        """The thread cache routes replies to Reply-To, not From."""
-        backend = EmailChannelBackend()
+    def test_reply_route_prefers_reply_to(self) -> None:
+        """A reply is routed to Reply-To, not From, and answers the mail's Message-ID."""
         msg = email.message_from_bytes(raw_plain(**{"Reply-To": "alice.work@corp.example"}))
-        backend._cache_thread(_normalize_mail(msg, "INBOX"))
-        to, subject = backend._resolve_outbound("INBOX", "<abc123@example.com>")
-        assert (to, subject) == ("alice.work@corp.example", "Hello there")
+        assert _reply_route(_normalize_mail(msg, "INBOX")) == {
+            "from": "alice.work@corp.example",
+            "subject": "Hello there",
+            "message_id": "<abc123@example.com>",
+        }
 
-    def test_cached_thread_falls_back_to_from(self) -> None:
-        """Without Reply-To, the From address is cached as the recipient."""
-        backend = EmailChannelBackend()
-        backend._cache_thread(_normalize_mail(email.message_from_bytes(raw_plain()), "INBOX"))
-        to, _ = backend._resolve_outbound("INBOX", "<abc123@example.com>")
-        assert to == "alice@example.com"
+    def test_reply_route_falls_back_to_from(self) -> None:
+        """Without Reply-To, the From address is the recipient."""
+        route = _reply_route(_normalize_mail(email.message_from_bytes(raw_plain()), "INBOX"))
+        assert route["from"] == "alice@example.com"
 
 
 class TestMissingMessageId:
-    """Fix 3: no-Message-ID mail is cached by ts; bogus recipients raise."""
-
-    def test_cache_thread_keys_by_ts_when_no_message_id(self) -> None:
-        """Without a Message-ID the thread is cached by ts and thread_ts=ts."""
-        backend = EmailChannelBackend()
-        normalized = _normalize_mail(
-            email.message_from_bytes(raw_plain(**{"Message-ID": ""})), "INBOX"
-        )
-        assert normalized["thread_ts"] == ""
-        backend._cache_thread(normalized)
-        assert normalized["thread_ts"] == normalized["ts"] != ""
-        to, subject = backend._resolve_outbound("INBOX", normalized["ts"])
-        assert (to, subject) == ("alice@example.com", "Hello there")
+    """Fix 3: bogus recipients raise."""
 
     @pytest.mark.parametrize(
         "channel_id,thread_ts,match",
-        [("INBOX", "", "INBOX"), ("Sent Items", "1704110400.0", "no valid recipient")],
+        [("INBOX", "", "INBOX"), ("Sent Items", "<gone@example.com>", "no valid recipient")],
         ids=["mailbox_without_thread", "mailbox_with_uncached_thread"],
     )
     def test_send_message_raises_on_mailbox_recipient(
@@ -112,7 +100,7 @@ class TestMissingMessageId:
     ) -> None:
         """send_message raises RuntimeError instead of mailing a mailbox name.
 
-        Neither a bare mailbox nor an uncached thread ts resolves to a recipient.
+        Neither a bare mailbox nor a Message-ID resolves to a recipient.
         """
         backend = EmailChannelBackend()
         backend._cfg = {"email_address": "bot@example.com"}

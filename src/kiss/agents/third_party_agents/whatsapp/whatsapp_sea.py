@@ -48,6 +48,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -57,15 +59,26 @@ from kiss.agents.seas.base.base_sea import ChannelSea
 from kiss.agents.third_party_agents._channel_agent_utils import (
     BaseChannelAgent,
     ChannelConfig,
+    NotDone,
     ToolMethodBackend,
     channel_main,
+    config_file_lock,
+    dump_bounded,
     tools_for_current_user,
+    write_private_file,
 )
 from kiss.core import guest
 from kiss.core.browser_handoff import BROWSER_TAB, DEFAULT_BROWSER, open_for_user
 from kiss.core.config import kiss_home
-from kiss.core.processes import kill_process_group, popen_process_group
-from kiss.core.processes import pid_alive as _pid_alive
+from kiss.core.processes import (
+    IS_WINDOWS,
+    child_environ,
+    kill_process_group,
+    pid_alive,
+    popen_process_group,
+    process_identity,
+    terminate_process_group,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +93,14 @@ _QR_TIMEOUT_MARKER = "Timeout waiting for QR code scan"
 # qrterminal.GenerateHalfBlock output: QR-dark modules are SPACES, QR-light
 # modules are full/half blocks, so a QR line contains only these 4 chars.
 _QR_LINE_CHARS = frozenset("█▀▄ ")
+# Words the start time takes at the head of a process identity; the command line follows.
+_IDENTITY_START_WORDS = 1 if IS_WINDOWS else 5
+_UNINSPECTED = (
+    "The recorded bridge process could not be inspected, so it may still be running. "
+    "Nothing was changed; try again."
+)
+# The most rows one tool call reads: more would not fit its bounded answer.
+_MAX_ROWS = 200
 _config = ChannelConfig(_WHATSAPP_DIR, ())
 _GUEST_REFUSAL = (
     "WhatsApp is the owner's on this machine in this version and is not available to a "
@@ -97,7 +118,7 @@ class WhatsappSea(ChannelSea):
             "Sends messages, files and audio and searches contacts, chats and message history on a "
             "personal WhatsApp account through the locally built lharries/whatsapp-mcp Go bridge, "
             "pairing once by scanning a QR code from the phone; use it with "
-            "`run_agent(agent=\"whatsapp\", task=\"Send 'Hello!' to +1234567890\")` or the "
+            '`run_agent(agent="whatsapp", task="Send \'Hello!\' to +1234567890")` or the '
             "`kiss-whatsapp -t '<task>'` CLI (`kiss-whatsapp --channel <chat>` runs one poll tick)."
         )
 
@@ -150,27 +171,68 @@ def _apply_config(backend: WhatsAppChannelBackend) -> None:
         logger.warning("Ignoring invalid bridge_port in %s", _config.path)
 
 
-def _dump_clipped(payload: dict[str, Any], *list_keys: str) -> str:
-    """Serialize *payload* to JSON, bounded to roughly 8000 characters.
+def _stored_backend() -> WhatsAppChannelBackend:
+    """Return a backend of the stored setup: the saved clone and port, else the defaults."""
+    backend = WhatsAppChannelBackend()
+    _apply_config(backend)
+    return backend
 
-    Unlike slicing the encoded text (which cuts inside JSON tokens), this
-    drops trailing items from the named list values until the result fits,
-    marking the payload with ``"truncated": true``.
+
+def _setup(backend: WhatsAppChannelBackend) -> tuple[Path, int]:
+    """Return the clone and the port of *backend*: what a setup stores."""
+    return backend.repo_dir, backend._bridge_port
+
+
+def _follow_stored_setup(backend: WhatsAppChannelBackend) -> WhatsAppChannelBackend:
+    """Move *backend* to the stored setup and return it; the caller holds the lifecycle lock.
+
+    Another agent or process may have set up another clone since the
+    agent's backend was built, and it is the stored clone whose bridge is
+    started and whose session an unpairing deletes.
+    """
+    stored = _stored_backend()
+    backend._repo_dir, backend._bridge_port = stored._repo_dir, stored._bridge_port
+    return backend
+
+
+def _page_bounds(limit: int, page: int = 0) -> tuple[int, int]:
+    """Return the SQL ``LIMIT`` and ``OFFSET`` of page *page* of *limit* rows.
+
+    SQLite reads a negative ``LIMIT`` as "no limit" and would hand the
+    whole table over, so a negative count is refused and a page holds at
+    most ``_MAX_ROWS`` rows.
 
     Args:
-        payload: The response dict to serialize.
-        *list_keys: Keys of list values that may be shortened.
+        limit: The rows asked for.
+        page: The zero-based page number.
 
     Returns:
-        Valid JSON text.
+        Tuple of (limit, offset).
+
+    Raises:
+        ValueError: *limit* or *page* is negative.
     """
-    text = json.dumps(payload, indent=2)
-    lists = [payload[k] for k in list_keys if isinstance(payload.get(k), list)]
-    while len(text) > 7900 and any(lists):
-        max(lists, key=len).pop()
-        payload["truncated"] = True
-        text = json.dumps(payload, indent=2)
-    return text
+    if limit < 0 or page < 0:
+        raise ValueError("A row count or page number must not be negative.")
+    limit = min(limit, _MAX_ROWS)
+    return limit, page * limit
+
+
+def _open_read_only(path: Path) -> sqlite3.Connection:
+    """Open the SQLite database *path* read-only.
+
+    ``Path.as_uri`` escapes the path: written into a ``file:`` URI as it
+    is, a ``#``, ``?`` or ``%XX`` in a folder name starts the fragment,
+    the query or an escape, and SQLite opens (or, the ``mode=ro`` lost
+    with the query, creates) another file.
+
+    Args:
+        path: The database file.
+
+    Returns:
+        The open connection, for the caller to close.
+    """
+    return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)
 
 
 def _parse_time_bound(value: str) -> tuple[str, str]:
@@ -188,8 +250,7 @@ def _parse_time_bound(value: str) -> tuple[str, str]:
         return datetime.fromisoformat(value).isoformat(sep=" "), ""
     except ValueError:
         return "", (
-            f"Invalid date format: {value!r}. Use ISO-8601 (UTC), "
-            "e.g. '2026-09-10 10:00:00'."
+            f"Invalid date format: {value!r}. Use ISO-8601 (UTC), e.g. '2026-09-10 10:00:00'."
         )
 
 
@@ -299,7 +360,7 @@ class WhatsAppChannelBackend(ToolMethodBackend):
         if not self.session_db.exists():
             return False
         try:
-            conn = sqlite3.connect(f"file:{self.session_db}?mode=ro", uri=True, timeout=10)
+            conn = _open_read_only(self.session_db)
             try:
                 rows = conn.execute("SELECT count(*) FROM whatsmeow_device").fetchone()
             finally:
@@ -339,9 +400,7 @@ class WhatsAppChannelBackend(ToolMethodBackend):
         try:
             resp = requests.post(self._api_url("send"), json=payload, timeout=60)
         except requests.RequestException as e:
-            return False, (
-                f"Bridge not reachable: {e}. Start it with start_whatsapp_bridge()."
-            )
+            return False, (f"Bridge not reachable: {e}. Start it with start_whatsapp_bridge().")
         try:
             result = resp.json()
         except ValueError:
@@ -368,7 +427,7 @@ class WhatsAppChannelBackend(ToolMethodBackend):
                 "(check_whatsapp_auth() explains the steps) and give the "
                 "bridge a few minutes to sync history."
             )
-        conn = sqlite3.connect(f"file:{self.messages_db}?mode=ro", uri=True, timeout=10)
+        conn = _open_read_only(self.messages_db)
         try:
             return conn.execute(sql, params).fetchall()
         finally:
@@ -402,8 +461,7 @@ class WhatsAppChannelBackend(ToolMethodBackend):
             return False
         if not self._bridge_running():
             self._connection_info = (
-                "WhatsApp bridge is not running. "
-                "Run: kiss-whatsapp -t 'start the whatsapp bridge'"
+                "WhatsApp bridge is not running. Run: kiss-whatsapp -t 'start the whatsapp bridge'"
             )
             return False
         self._connection_info = f"WhatsApp bridge connected (repo: {self.repo_dir})"
@@ -447,19 +505,24 @@ class WhatsAppChannelBackend(ToolMethodBackend):
         where_sql = ("WHERE " + " AND ".join(where)) if where else ""
         # With a cursor, take the OLDEST unseen rows so a burst larger
         # than *limit* is delivered across ticks instead of being skipped;
-        # without one, seed from the most recent rows.
-        order = "ASC" if has_cursor else "DESC"
+        # without one, seed from the most recent rows, which the outer
+        # query puts back in (timestamp, id) order: the cursor is the last
+        # row, and of the rows sharing its timestamp that must be the
+        # largest id delivered, or the next poll serves the others again.
+        select = (
+            "SELECT id, chat_jid, sender, content, timestamp, is_from_me, media_type "
+            f"FROM messages {where_sql} ORDER BY timestamp"
+        )
+        sql = (
+            f"{select}, id LIMIT ?"
+            if has_cursor
+            else f"SELECT * FROM ({select} DESC, id LIMIT ?) ORDER BY timestamp, id"
+        )
         try:
-            rows = self._query(
-                "SELECT id, chat_jid, sender, content, timestamp, is_from_me, media_type "
-                f"FROM messages {where_sql} ORDER BY timestamp {order}, id LIMIT ?",
-                (*params, limit),
-            )
+            rows = self._query(sql, (*params, limit))
         except (FileNotFoundError, sqlite3.Error) as e:
             logger.warning("WhatsApp poll failed: %s", e)
             return [], oldest
-        if not has_cursor:
-            rows = list(reversed(rows))
         # Rows are in (timestamp, id) order, so the last one is the newest.
         new_cursor = f"{rows[-1][4] or ''}|{rows[-1][0] or ''}" if rows else oldest
         messages: list[dict[str, Any]] = []
@@ -488,15 +551,62 @@ class WhatsAppChannelBackend(ToolMethodBackend):
         Raises:
             RuntimeError: If the bridge reports failure or is unreachable.
         """
-        ok, message = self._api_send(
-            {"recipient": _rest_recipient(channel_id), "message": text}
-        )
+        ok, message = self._api_send({"recipient": _rest_recipient(channel_id), "message": text})
         if not ok:
             raise RuntimeError(f"WhatsApp send failed: {message}")
 
     def is_from_bot(self, msg: dict[str, Any]) -> bool:
         """Return True for messages sent from this paired account."""
         return bool(msg.get("is_from_me"))
+
+    def recent_messages(self, since: float, limit: int) -> list[dict[str, Any]]:
+        """List the messages of every chat since *since*, from the bridge's local database.
+
+        One read-only query of the SQLite mirror: no request reaches
+        WhatsApp and nothing is marked as read.  SQLite's ``datetime``
+        compares whole seconds, so the query starts at the second
+        *since* falls in; the caller drops what is older
+        (:func:`kiss.agents.third_party_agents.recent_messages.channel_messages`)
+        by a message's time, which keeps its milliseconds.
+        A media message without text is named by its media type
+        (``[image]``).  The contacts' status posts, which the bridge
+        stores as messages of the chat ``status@broadcast``, are left
+        out.
+
+        Args:
+            since: Epoch seconds from which messages are wanted.
+            limit: Most messages to return.
+
+        Returns:
+            ``{"time", "sender", "where", "text", "mine"}`` dicts, newest
+            first; ``where`` is the chat's name (see
+            :mod:`kiss.agents.third_party_agents.recent_messages`).
+
+        Raises:
+            FileNotFoundError: The message database does not exist yet.
+            sqlite3.Error: The database could not be read.
+        """
+        # The time: %s is the epoch second; %f and %S are the second of the minute with and
+        # without its milliseconds.
+        rows = self._query(
+            "SELECT strftime('%s', m.timestamp) + strftime('%f', m.timestamp) "
+            "- strftime('%S', m.timestamp), m.sender, c.name, m.content, "
+            "m.is_from_me, m.media_type FROM messages m JOIN chats c ON m.chat_jid = c.jid "
+            "WHERE datetime(m.timestamp) >= datetime(?, 'unixepoch') "
+            "AND m.chat_jid != 'status@broadcast' "
+            "ORDER BY 1 DESC LIMIT ?",
+            (since // 1, limit),
+        )
+        return [
+            {
+                "time": seconds or 0.0,
+                "sender": sender or "",
+                "where": chat or "",
+                "text": content or (f"[{media_type}]" if media_type else ""),
+                "mine": bool(from_me),
+            }
+            for seconds, sender, chat, content, from_me, media_type in rows
+        ]
 
     # ------------------------------------------------------------------
     # Agent tools (public methods are exposed automatically)
@@ -523,7 +633,7 @@ class WhatsAppChannelBackend(ToolMethodBackend):
                 {"jid": jid, "name": name, "phone_number": str(jid).split("@")[0]}
                 for jid, name in rows
             ]
-            return _dump_clipped({"ok": True, "contacts": contacts}, "contacts")
+            return dump_bounded({"ok": True, "contacts": contacts})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -573,10 +683,10 @@ class WhatsAppChannelBackend(ToolMethodBackend):
             order = "chats.last_message_time DESC" if sort_by == "last_active" else "chats.name"
             rows = self._query(
                 f"{select} {where} {group_by} ORDER BY {order} LIMIT ? OFFSET ?",
-                (*params, limit, page * limit),
+                (*params, *_page_bounds(limit, page)),
             )
             chats = [self._chat_dict(row, include_last_message) for row in rows]
-            return _dump_clipped({"ok": True, "chats": chats}, "chats")
+            return dump_bounded({"ok": True, "chats": chats})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -637,13 +747,17 @@ class WhatsAppChannelBackend(ToolMethodBackend):
             JSON string with the chat metadata, or an error.
         """
         try:
-            digits = re.sub(r"\D", "", sender_phone_number)
+            if not re.search(r"\d", sender_phone_number):
+                return json.dumps(
+                    {"ok": False, "error": f"Not a phone number: {sender_phone_number!r}"}
+                )
+            # The whole number: a number that merely contains these digits is another contact.
             rows = self._query(
                 "SELECT c.jid, c.name, c.last_message_time, m.content, m.sender, "
                 "m.is_from_me FROM chats c LEFT JOIN messages m ON c.jid = m.chat_jid "
                 "AND c.last_message_time = m.timestamp "
-                "WHERE c.jid LIKE ? AND c.jid NOT LIKE '%@g.us' LIMIT 1",
-                (f"%{digits}%",),
+                "WHERE c.jid = ? AND c.jid NOT LIKE '%@g.us' LIMIT 1",
+                (_to_jid(sender_phone_number),),
             )
             if not rows:
                 return json.dumps(
@@ -670,10 +784,10 @@ class WhatsAppChannelBackend(ToolMethodBackend):
                 "FROM chats c JOIN messages m ON c.jid = m.chat_jid "
                 "WHERE m.sender IN (?, ?) OR c.jid = ? "
                 "ORDER BY c.last_message_time DESC LIMIT ? OFFSET ?",
-                (*_sender_forms(jid), jid, limit, page * limit),
+                (*_sender_forms(jid), jid, *_page_bounds(limit, page)),
             )
             chats = [self._chat_dict(row, False) for row in rows]
-            return _dump_clipped({"ok": True, "chats": chats}, "chats")
+            return dump_bounded({"ok": True, "chats": chats})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -781,18 +895,15 @@ class WhatsAppChannelBackend(ToolMethodBackend):
                 params.append(normalized)
             where_sql = ("WHERE " + " AND ".join(where)) if where else ""
             rows = self._query(
-                f"{self._MESSAGE_SELECT} {where_sql} "
-                "ORDER BY m.timestamp DESC LIMIT ? OFFSET ?",
-                (*params, limit, page * limit),
+                f"{self._MESSAGE_SELECT} {where_sql} ORDER BY m.timestamp DESC LIMIT ? OFFSET ?",
+                (*params, *_page_bounds(limit, page)),
             )
             messages = [self._message_dict(row) for row in rows]
-            return _dump_clipped({"ok": True, "messages": messages}, "messages")
+            return dump_bounded({"ok": True, "messages": messages})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
-    def get_whatsapp_message_context(
-        self, message_id: str, before: int = 5, after: int = 5
-    ) -> str:
+    def get_whatsapp_message_context(self, message_id: str, before: int = 5, after: int = 5) -> str:
         """Get the messages surrounding a specific message in its chat.
 
         Args:
@@ -804,9 +915,8 @@ class WhatsAppChannelBackend(ToolMethodBackend):
             JSON string with before/message/after message lists.
         """
         try:
-            target = self._query(
-                f"{self._MESSAGE_SELECT} WHERE m.id = ? LIMIT 1", (message_id,)
-            )
+            before, after = _page_bounds(before)[0], _page_bounds(after)[0]
+            target = self._query(f"{self._MESSAGE_SELECT} WHERE m.id = ? LIMIT 1", (message_id,))
             if not target:
                 return json.dumps({"ok": False, "error": f"Message not found: {message_id}"})
             msg = self._message_dict(target[0])
@@ -824,15 +934,13 @@ class WhatsAppChannelBackend(ToolMethodBackend):
                 "ORDER BY m.timestamp ASC, m.id ASC LIMIT ?",
                 (msg["chat_jid"], msg["timestamp"], msg["timestamp"], msg["id"], after),
             )
-            return _dump_clipped(
+            return dump_bounded(
                 {
                     "ok": True,
                     "before": [self._message_dict(r) for r in reversed(before_rows)],
                     "message": msg,
                     "after": [self._message_dict(r) for r in after_rows],
-                },
-                "before",
-                "after",
+                }
             )
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
@@ -851,9 +959,7 @@ class WhatsAppChannelBackend(ToolMethodBackend):
         """
         if not recipient.strip():
             return json.dumps({"ok": False, "error": "recipient is required"})
-        ok, status = self._api_send(
-            {"recipient": _rest_recipient(recipient), "message": message}
-        )
+        ok, status = self._api_send({"recipient": _rest_recipient(recipient), "message": message})
         return json.dumps({"ok": ok, "message": status})
 
     def send_whatsapp_file(self, recipient: str, media_path: str) -> str:
@@ -899,9 +1005,24 @@ class WhatsAppChannelBackend(ToolMethodBackend):
             fd, converted = tempfile.mkstemp(suffix=".ogg", prefix="kiss-whatsapp-voice.")
             os.close(fd)
             cmd = [
-                "ffmpeg", "-i", str(path), "-c:a", "libopus", "-b:a", "32k",
-                "-ar", "24000", "-application", "voip", "-vbr", "on",
-                "-compression_level", "10", "-frame_duration", "60", "-y",
+                "ffmpeg",
+                "-i",
+                str(path),
+                "-c:a",
+                "libopus",
+                "-b:a",
+                "32k",
+                "-ar",
+                "24000",
+                "-application",
+                "voip",
+                "-vbr",
+                "on",
+                "-compression_level",
+                "10",
+                "-frame_duration",
+                "60",
+                "-y",
                 converted,
             ]
             try:
@@ -1023,6 +1144,64 @@ def _modernize_bridge_source(bridge_dir: Path) -> str:
     return ""
 
 
+def _clone_and_build(candidate: WhatsAppChannelBackend, rebuild: bool) -> str:
+    """Clone *candidate*'s whatsapp-mcp and build its bridge where either is missing.
+
+    The caller holds the clone's setup lock (:func:`_clone_setup`), in
+    the folder the clone goes into.
+
+    Args:
+        candidate: The backend of the clone to set up.
+        rebuild: Upgrade whatsmeow and build even when a bridge binary exists.
+
+    Returns:
+        "" on success, or an error message.
+    """
+    repo = candidate.repo_dir
+    if not (repo / "whatsapp-bridge" / "main.go").exists():
+        if shutil.which("git") is None:
+            return "git is not installed."
+        clone = subprocess.run(
+            ["git", "clone", "--depth", "1", _BRIDGE_REPO_URL, str(repo)],
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+        if clone.returncode != 0:
+            return f"git clone failed: {clone.stderr[-1000:]}"
+    binary = candidate.bridge_dir / _BRIDGE_BINARY_NAME
+    if not rebuild and binary.exists():
+        return ""
+    if shutil.which("go") is None:
+        return (
+            "Go is not installed. Install the latest Go "
+            "(https://go.dev/doc/install; macOS: brew install go) "
+            "and gcc (the bridge uses go-sqlite3, a CGO package), "
+            "then call authenticate_whatsapp() again."
+        )
+    error = _modernize_bridge_source(candidate.bridge_dir)
+    if error:
+        return error
+    # Built beside the binary, under a name of this build alone, and moved over it on
+    # success: a failed rebuild leaves the bridge that works.
+    staged = binary.with_name(f"{binary.name}.{uuid.uuid4().hex}.new")
+    try:
+        build = subprocess.run(
+            ["go", "build", "-o", staged.name, "."],
+            cwd=str(candidate.bridge_dir),
+            capture_output=True,
+            text=True,
+            timeout=900,
+            env={**child_environ(), "CGO_ENABLED": "1"},
+        )
+        if build.returncode != 0:
+            return f"go build failed: {build.stderr[-2000:]}"
+        os.replace(staged, binary)
+    finally:
+        staged.unlink(missing_ok=True)
+    return ""
+
+
 def _bridge_log_path() -> Path:
     """Return the bridge stdout/stderr log path."""
     return _channel_dir() / "bridge.log"
@@ -1038,12 +1217,147 @@ def _qr_html_path() -> Path:
     return _channel_dir() / "qr.html"
 
 
-def _bridge_pid() -> int:
-    """Return the recorded bridge PID, or 0 if none/invalid."""
+def _bridge_record() -> tuple[int, str]:
+    """Return the recorded bridge ``(pid, identity)``; ``(0, "")`` without a readable record.
+
+    ``bridge.pid`` holds ``{"pid": N, "identity": "<start time and command>"}``
+    (:func:`_record_bridge`).  A bare number is the record of an earlier
+    version, which has no identity.
+    """
     try:
-        return int(_bridge_pid_path().read_text(encoding="utf-8").strip())
-    except (OSError, ValueError):
+        record = json.loads(_bridge_pid_path().read_text(encoding="utf-8"))
+        if isinstance(record, int):
+            return record, ""
+        return int(record["pid"]), str(record["identity"])
+    except (OSError, ValueError, TypeError, KeyError):
+        return 0, ""
+
+
+def _record_bridge(pid: int) -> str:
+    """Record the process *pid* as the running bridge and return the record's text.
+
+    The identity is empty when the process could not be inspected; the
+    record then counts like the bare PID of an earlier version.
+    """
+    record = json.dumps({"pid": pid, "identity": process_identity(pid, utc=True) or ""})
+    write_private_file(_bridge_pid_path(), record)
+    return record
+
+
+def _owned_bridge_pid(backend: WhatsAppChannelBackend) -> int | None:
+    """Return the recorded PID while its process is the recorded bridge, 0 once it is not.
+
+    A PID outlives its process: once the bridge has exited the number may
+    be any other program's, which is neither the bridge nor to be
+    signalled.  So the process must still have the identity (start time
+    and command) recorded with the PID; the bare PID of an earlier
+    version counts only while the whole command of its process is
+    *backend*'s bridge binary (the bridge takes no arguments).
+
+    Args:
+        backend: The backend whose bridge it is.
+
+    Returns:
+        The PID, 0, or ``None`` when a process with the recorded PID exists
+        but could not be inspected: the bridge may still run then, so it is
+        neither started again nor taken for stopped.
+    """
+    pid, identity = _bridge_record()
+    if pid <= 0:
         return 0
+    current = process_identity(pid, utc=True)
+    if not current:
+        # No answer is the answer for a process that is gone, too.
+        return None if pid_alive(pid) else 0
+    if identity:
+        return pid if current == identity else 0
+    command = current.split(None, _IDENTITY_START_WORDS)[_IDENTITY_START_WORDS:]
+    return pid if command == [str(backend.bridge_dir / _BRIDGE_BINARY_NAME)] else 0
+
+
+@contextlib.contextmanager
+def _bridge_lifecycle() -> Iterator[None]:
+    """Hold the lock under which the bridge is set up, started, stopped and unpaired.
+
+    It serializes these steps across threads and processes: without it
+    two starts each find no bridge and launch one, a stop removes the
+    record a newer start has just written, and an unpairing removes the
+    setup or the QR page another agent has just published.  The bridge
+    log and the QR page are read and written under it as well, so they
+    are those of the recorded bridge.  It is never held across a wait
+    for the user or a build.
+    """
+    _channel_dir().mkdir(parents=True, exist_ok=True)
+    with config_file_lock(_bridge_pid_path()):
+        yield
+
+
+@contextlib.contextmanager
+def _clone_setup(repo: Path) -> Iterator[None]:
+    """Hold the lock under which the clone *repo* is cloned, upgraded and built.
+
+    Two setups of one clone, in threads or in processes, would otherwise
+    run ``git`` and ``go`` on the same sources at the same time.  The
+    lock file is beside the clone (``<clone>.lock``), whose folder the
+    caller has made: the setups of every ``KISS_HOME`` that name the
+    clone, by whatever path, take the same one.
+    """
+    with config_file_lock(repo.resolve()):
+        yield
+
+
+def _is_recorded(record: str) -> bool:
+    """Return whether the bridge record is still *record*, the one a launch wrote."""
+    try:
+        return _bridge_pid_path().read_text(encoding="utf-8") == record
+    except OSError:
+        return False
+
+
+def _stop_bridge(backend: WhatsAppChannelBackend, grace: float) -> str:
+    """Stop the recorded bridge and wait until it has exited; the caller holds the lifecycle lock.
+
+    Only a process that is still the recorded bridge is signalled
+    (:func:`_owned_bridge_pid`).  The record is removed once no such
+    process runs and kept while one does, so that a bridge that would
+    not stop can still be found and stopped later.
+
+    Args:
+        backend: The backend whose bridge it is.
+        grace: Seconds the bridge is given to exit.
+
+    Returns:
+        "" when the recorded bridge does not run (any more), else why it still does.
+    """
+    pid = _owned_bridge_pid(backend)
+    if pid is None:
+        return _UNINSPECTED
+    if pid:
+        try:
+            kill_process_group(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass  # It exited between the look and the signal.
+        except OSError as e:
+            return f"Could not stop bridge: {e}"
+        deadline = time.monotonic() + grace
+        # A bridge that could not be inspected has not been seen to exit.
+        while _owned_bridge_pid(backend) != 0:
+            if time.monotonic() >= deadline:
+                return f"Bridge (pid {pid}) is still running {grace:g}s after it was asked to stop."
+            time.sleep(0.1)
+    _bridge_pid_path().unlink(missing_ok=True)
+    return ""
+
+
+def _bridge_gone(log_text: str) -> str:
+    """Return the tool answer for a bridge log whose bridge no longer runs."""
+    return json.dumps(
+        {
+            "ok": False,
+            "error": "The bridge process is no longer running. Call "
+            f"start_whatsapp_bridge() again. Log tail: {log_text[-1000:]}",
+        }
+    )
 
 
 def _is_qr_line(line: str) -> bool:
@@ -1110,7 +1424,7 @@ def _write_qr_html(qr_text: str) -> Path:
         "&rarr; Link a device &mdash; then scan this code:</p>"
         "<pre style=\"font-family:'DejaVu Sans Mono','Menlo','Consolas',"
         "monospace;font-size:12px;line-height:1;letter-spacing:0;"
-        "display:inline-block;background:#000;color:#fff\">"
+        'display:inline-block;background:#000;color:#fff">'
         f"{escape(qr_text)}</pre>"
         "<p>This page reloads itself; when the code expires a fresh one "
         "replaces it. After scanning, the page reports success within a "
@@ -1206,6 +1520,10 @@ class WhatsAppAgent(BaseChannelAgent):
         )
     """
 
+    one_account = "WhatsApp works with one paired phone, so it has one account on this machine."
+    # Seconds a bridge that was asked to stop is given to exit before the stop has failed.
+    stop_grace = 10.0
+
     channel_system_prompt = (
         "\n\n## WhatsApp Pairing\n"
         "WhatsApp pairing flow (only when check_whatsapp_auth() reports "
@@ -1224,8 +1542,7 @@ class WhatsAppAgent(BaseChannelAgent):
 
     def __init__(self) -> None:
         super().__init__("WhatsApp Agent")
-        self._backend = WhatsAppChannelBackend()
-        _apply_config(self._backend)
+        self._backend = _stored_backend()
 
     def _is_authenticated(self) -> bool:
         """Return True if a WhatsApp device session exists (QR pairing done).
@@ -1300,71 +1617,60 @@ class WhatsAppAgent(BaseChannelAgent):
             Returns:
                 JSON string with the setup result and the next step.
             """
-            backend = agent._backend
-            if repo_dir.strip():
-                backend._repo_dir = repo_dir.strip()
+            # The setup works on a candidate that starts from the stored setup: the
+            # agent's backend moves to the new clone and port only once they are built
+            # and saved, so a failed setup leaves it on the configured clone.
+            before = _config.load()  # read first: a save between the two reads is refused below
+            stored = _stored_backend()
+            candidate = WhatsAppChannelBackend(
+                repo_dir.strip() or stored._repo_dir, stored._bridge_port
+            )
             if bridge_port.strip():
                 try:
-                    backend._bridge_port = int(bridge_port)
+                    candidate._bridge_port = int(bridge_port)
                 except ValueError:
-                    return json.dumps(
-                        {"ok": False, "error": f"Invalid bridge_port: {bridge_port}"}
-                    )
-            repo = backend.repo_dir
-            if not (repo / "whatsapp-bridge" / "main.go").exists():
-                if shutil.which("git") is None:
-                    return json.dumps({"ok": False, "error": "git is not installed."})
-                try:
-                    repo.parent.mkdir(parents=True, exist_ok=True)
-                except OSError as e:
-                    return json.dumps(
-                        {"ok": False, "error": f"Cannot create {repo.parent}: {e}"}
-                    )
-                clone = subprocess.run(
-                    ["git", "clone", "--depth", "1", _BRIDGE_REPO_URL, str(repo)],
-                    capture_output=True,
-                    text=True,
-                    timeout=600,
-                )
-                if clone.returncode != 0:
-                    return json.dumps(
-                        {"ok": False, "error": f"git clone failed: {clone.stderr[-1000:]}"}
-                    )
-            binary = backend.bridge_dir / _BRIDGE_BINARY_NAME
-            if rebuild:
-                binary.unlink(missing_ok=True)
-            if not binary.exists():
-                if shutil.which("go") is None:
+                    return json.dumps({"ok": False, "error": f"Invalid bridge_port: {bridge_port}"})
+            repo = candidate.repo_dir
+            try:
+                repo.parent.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                return json.dumps({"ok": False, "error": f"Cannot create {repo.parent}: {e}"})
+            with _clone_setup(repo):
+                error = _clone_and_build(candidate, rebuild)
+            if error:
+                return json.dumps({"ok": False, "error": error})
+            setup = {"repo_dir": str(repo), "bridge_port": str(candidate._bridge_port)}
+            # Saved and taken over as one step with the starts, stops and unpairings,
+            # and only over the config this one started from (or its own, saved by a
+            # twin): what another agent saved or cleared during the build stays.
+            with _bridge_lifecycle():
+                current = _config.load()
+                if current not in (before, setup):
                     return json.dumps(
                         {
                             "ok": False,
-                            "error": "Go is not installed. Install the latest Go "
-                            "(https://go.dev/doc/install; macOS: brew install go) "
-                            "and gcc (the bridge uses go-sqlite3, a CGO package), "
-                            "then call authenticate_whatsapp() again.",
+                            "error": "The WhatsApp setup was changed elsewhere while this "
+                            "one was built. Call authenticate_whatsapp() again.",
                         }
                     )
-                error = _modernize_bridge_source(backend.bridge_dir)
-                if error:
-                    return json.dumps({"ok": False, "error": error})
-                build = subprocess.run(
-                    ["go", "build", "-o", _BRIDGE_BINARY_NAME, "."],
-                    cwd=str(backend.bridge_dir),
-                    capture_output=True,
-                    text=True,
-                    timeout=900,
-                    env={**os.environ, "CGO_ENABLED": "1"},
-                )
-                if build.returncode != 0:
+                # The recorded bridge, its log and its session are those of the stored
+                # setup: it moves to another clone or port only while no bridge runs.
+                if (
+                    current != setup
+                    and _setup(candidate) != _setup(stored)
+                    and _owned_bridge_pid(stored) != 0
+                ):
                     return json.dumps(
-                        {"ok": False, "error": f"go build failed: {build.stderr[-2000:]}"}
+                        {
+                            "ok": False,
+                            "error": "The bridge of the current WhatsApp setup is running. "
+                            "Call stop_whatsapp_bridge(), then authenticate_whatsapp() again.",
+                        }
                     )
-            _config.save(
-                {
-                    "repo_dir": str(repo),
-                    "bridge_port": str(backend._bridge_port),
-                }
-            )
+                _config.save(setup)
+                backend = agent._backend
+                backend._repo_dir = candidate._repo_dir
+                backend._bridge_port = candidate._bridge_port
             return json.dumps(
                 {
                     "ok": True,
@@ -1384,76 +1690,94 @@ class WhatsAppAgent(BaseChannelAgent):
                 JSON string with the bridge status; when pairing is needed
                 it includes qr_page (a file path to open in the browser).
             """
-            backend = agent._backend
-            if backend._bridge_running():
-                return json.dumps({"ok": True, "message": "Bridge already running."})
-            pid = _bridge_pid()
-            if _pid_alive(pid):
-                # The bridge opens its REST port only after pairing, so a
-                # live PID without a REST answer means pairing is pending.
-                return json.dumps(
-                    {
-                        "ok": True,
-                        "message": f"Bridge (pid {pid}) is already starting or waiting "
-                        "for its QR scan. Call get_whatsapp_qr_code() and "
-                        "wait_for_whatsapp_pairing() instead of starting it again.",
-                    }
-                )
-            binary = backend.bridge_dir / _BRIDGE_BINARY_NAME
-            if not binary.exists():
-                return json.dumps(
-                    {
-                        "ok": False,
-                        "error": "Bridge not built. Call authenticate_whatsapp() first.",
-                    }
-                )
             log_path = _bridge_log_path()
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            log_path.write_text("", encoding="utf-8")
-            with open(log_path, "ab") as log_fp:
-                proc = popen_process_group(
-                    [str(binary)],
-                    cwd=str(backend.bridge_dir),
-                    stdout=log_fp,
-                    stderr=subprocess.STDOUT,
-                    stdin=subprocess.DEVNULL,
-                )
-            _bridge_pid_path().write_text(str(proc.pid), encoding="utf-8")
-            deadline = time.time() + 60
-            while time.time() < deadline:
+            # Checked, launched and recorded as one step: of two starts the second
+            # finds the bridge of the first instead of launching another.
+            with _bridge_lifecycle():
+                backend = _follow_stored_setup(agent._backend)
+                if backend._bridge_running():
+                    return json.dumps({"ok": True, "message": "Bridge already running."})
+                pid = _owned_bridge_pid(backend)
+                if pid is None:
+                    return json.dumps({"ok": False, "error": _UNINSPECTED})
+                if pid:
+                    # The bridge opens its REST port only after pairing, so a
+                    # live bridge without a REST answer means pairing is pending.
+                    return json.dumps(
+                        {
+                            "ok": True,
+                            "message": f"Bridge (pid {pid}) is already starting or waiting "
+                            "for its QR scan. Call get_whatsapp_qr_code() and "
+                            "wait_for_whatsapp_pairing() instead of starting it again.",
+                        }
+                    )
+                binary = backend.bridge_dir / _BRIDGE_BINARY_NAME
+                if not binary.exists():
+                    return json.dumps(
+                        {
+                            "ok": False,
+                            "error": "Bridge not built. Call authenticate_whatsapp() first.",
+                        }
+                    )
+                log_path.write_text("", encoding="utf-8")
+                with open(log_path, "ab") as log_fp:
+                    proc = popen_process_group(
+                        [str(binary)],
+                        cwd=str(backend.bridge_dir),
+                        stdout=log_fp,
+                        stderr=subprocess.STDOUT,
+                        stdin=subprocess.DEVNULL,
+                    )
+                try:
+                    record = _record_bridge(proc.pid)
+                except BaseException:
+                    # A bridge without a record could be neither found nor stopped again.
+                    terminate_process_group(proc)
+                    raise
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline:
                 time.sleep(1)
-                text = log_path.read_text(encoding="utf-8", errors="replace")
-                if _CONNECTED_MARKER in text or _PAIRED_MARKER in text:
-                    return json.dumps(
-                        {"ok": True, "message": "Bridge started and connected to WhatsApp."}
-                    )
-                qr = _extract_last_qr(text)
-                if qr:
-                    page = _write_qr_html(qr)
-                    return json.dumps(
-                        {"ok": True, "pairing_needed": True, **_qr_handoff(page)}
-                    )
-                if "Client outdated" in text:
-                    with contextlib.suppress(OSError):
-                        kill_process_group(proc.pid, signal.SIGTERM)
-                    _bridge_pid_path().unlink(missing_ok=True)
-                    return json.dumps(
-                        {
-                            "ok": False,
-                            "error": "WhatsApp rejected the bridge as outdated. Call "
-                            "authenticate_whatsapp(rebuild=True) to upgrade whatsmeow "
-                            "and rebuild, then start_whatsapp_bridge() again.",
-                        }
-                    )
-                if proc.poll() is not None:
-                    _bridge_pid_path().unlink(missing_ok=True)
-                    return json.dumps(
-                        {
-                            "ok": False,
-                            "error": f"Bridge exited (code {proc.returncode}). "
-                            f"Log tail: {text[-2000:]}",
-                        }
-                    )
+                # One look per round with the lifecycle lock held: the log and the QR
+                # page are this launch's only while its record stands, and what the
+                # log says of a bridge counts only while that bridge runs.
+                with _bridge_lifecycle():
+                    if not _is_recorded(record):
+                        return json.dumps(
+                            {
+                                "ok": False,
+                                "error": "The bridge was stopped or replaced while it was "
+                                "starting. Call start_whatsapp_bridge() again.",
+                            }
+                        )
+                    text = log_path.read_text(encoding="utf-8", errors="replace")
+                    if "Client outdated" in text:
+                        terminate_process_group(proc)
+                        _bridge_pid_path().unlink(missing_ok=True)
+                        return json.dumps(
+                            {
+                                "ok": False,
+                                "error": "WhatsApp rejected the bridge as outdated. Call "
+                                "authenticate_whatsapp(rebuild=True) to upgrade whatsmeow "
+                                "and rebuild, then start_whatsapp_bridge() again.",
+                            }
+                        )
+                    if proc.poll() is not None:
+                        _bridge_pid_path().unlink(missing_ok=True)
+                        return json.dumps(
+                            {
+                                "ok": False,
+                                "error": f"Bridge exited (code {proc.returncode}). "
+                                f"Log tail: {text[-2000:]}",
+                            }
+                        )
+                    if _CONNECTED_MARKER in text or _PAIRED_MARKER in text:
+                        return json.dumps(
+                            {"ok": True, "message": "Bridge started and connected to WhatsApp."}
+                        )
+                    qr = _extract_last_qr(text)
+                    page = _write_qr_html(qr) if qr else None
+                if page:
+                    return json.dumps({"ok": True, "pairing_needed": True, **_qr_handoff(page)})
             return json.dumps(
                 {
                     "ok": False,
@@ -1477,20 +1801,28 @@ class WhatsAppAgent(BaseChannelAgent):
                 return json.dumps(
                     {"ok": False, "error": "No bridge log. Call start_whatsapp_bridge() first."}
                 )
-            text = log_path.read_text(encoding="utf-8", errors="replace")
-            if _PAIRED_MARKER in text or _CONNECTED_MARKER in text:
-                _write_paired_html()
-                return json.dumps({"ok": True, "message": "Already paired and connected."})
-            qr = _extract_last_qr(text)
-            if not qr:
-                return json.dumps(
-                    {
-                        "ok": False,
-                        "error": "No QR code in the bridge log (yet). "
-                        f"Log tail: {text[-1000:]}",
-                    }
-                )
-            page = _write_qr_html(qr)
+            # The log outlives its bridge: what it says, a QR code included, holds while
+            # that bridge runs.  Looked at, read and published as one step.
+            with _bridge_lifecycle():
+                text = log_path.read_text(encoding="utf-8", errors="replace")
+                running = _owned_bridge_pid(_follow_stored_setup(agent._backend))
+                if running is None:
+                    return json.dumps({"ok": False, "error": _UNINSPECTED})
+                if not running:
+                    return _bridge_gone(text)
+                if _PAIRED_MARKER in text or _CONNECTED_MARKER in text:
+                    _write_paired_html()
+                    return json.dumps({"ok": True, "message": "Already paired and connected."})
+                qr = _extract_last_qr(text)
+                if not qr:
+                    return json.dumps(
+                        {
+                            "ok": False,
+                            "error": "No QR code in the bridge log (yet). "
+                            f"Log tail: {text[-1000:]}",
+                        }
+                    )
+                page = _write_qr_html(qr)
             return json.dumps({"ok": True, **_qr_handoff(page)})
 
         def wait_for_whatsapp_pairing(timeout: int = 120) -> str:
@@ -1513,36 +1845,51 @@ class WhatsAppAgent(BaseChannelAgent):
                     {"ok": False, "error": "No bridge log. Call start_whatsapp_bridge() first."}
                 )
             last_qr = ""
-            deadline = time.time() + max(timeout, 1)
+            launch: tuple[int, str] | None = None  # the record of the bridge waited for
+            deadline = time.monotonic() + max(timeout, 1)
             while True:
-                text = log_path.read_text(encoding="utf-8", errors="replace")
-                if _PAIRED_MARKER in text or _CONNECTED_MARKER in text:
-                    _write_paired_html()
-                    return json.dumps(
-                        {"ok": True, "message": "WhatsApp paired and connected. Message "
-                         "history now syncs in the background (takes a few minutes)."}
-                    )
-                if _QR_TIMEOUT_MARKER in text:
-                    return json.dumps(
-                        {
-                            "ok": False,
-                            "error": "The bridge timed out waiting for the QR scan. "
-                            "Call start_whatsapp_bridge() to get a fresh QR code.",
-                        }
-                    )
-                if not _pid_alive(_bridge_pid()):
-                    return json.dumps(
-                        {
-                            "ok": False,
-                            "error": "The bridge process is no longer running. Call "
-                            f"start_whatsapp_bridge() again. Log tail: {text[-1000:]}",
-                        }
-                    )
-                qr = _extract_last_qr(text)
-                if qr and qr != last_qr:
-                    _write_qr_html(qr)
-                    last_qr = qr
-                if time.time() >= deadline:
+                # The log outlives its bridge: its "connected" and its QR code hold while
+                # that bridge runs.  One look per round with the lifecycle lock held
+                # (never across the sleep), so a stop or a restart cannot fall between
+                # the reading of the log and the look at the bridge.
+                with _bridge_lifecycle():
+                    text = log_path.read_text(encoding="utf-8", errors="replace")
+                    running = _owned_bridge_pid(_follow_stored_setup(agent._backend))
+                    if running:
+                        record = _bridge_record()
+                        if launch not in (None, record):
+                            return json.dumps(
+                                {
+                                    "ok": False,
+                                    "error": "The bridge was restarted while this call waited "
+                                    "for its pairing. Call wait_for_whatsapp_pairing() again.",
+                                }
+                            )
+                        launch = record
+                    if running and (_PAIRED_MARKER in text or _CONNECTED_MARKER in text):
+                        _write_paired_html()
+                        return json.dumps(
+                            {
+                                "ok": True,
+                                "message": "WhatsApp paired and connected. Message "
+                                "history now syncs in the background (takes a few minutes).",
+                            }
+                        )
+                    if _QR_TIMEOUT_MARKER in text:
+                        return json.dumps(
+                            {
+                                "ok": False,
+                                "error": "The bridge timed out waiting for the QR scan. "
+                                "Call start_whatsapp_bridge() to get a fresh QR code.",
+                            }
+                        )
+                    if running == 0:
+                        return _bridge_gone(text)
+                    qr = _extract_last_qr(text)
+                    if running and qr and qr != last_qr:
+                        _write_qr_html(qr)
+                        last_qr = qr
+                if time.monotonic() >= deadline:
                     return json.dumps(
                         {
                             "ok": False,
@@ -1551,7 +1898,7 @@ class WhatsAppAgent(BaseChannelAgent):
                             "get_whatsapp_qr_code() to refresh the page.",
                         }
                     )
-                time.sleep(max(0.0, min(2.0, deadline - time.time())))
+                time.sleep(max(0.0, min(2.0, deadline - time.monotonic())))
 
         def stop_whatsapp_bridge() -> str:
             """Stop the WhatsApp bridge process.
@@ -1562,17 +1909,16 @@ class WhatsAppAgent(BaseChannelAgent):
             Returns:
                 JSON string with the stop result.
             """
-            pid = _bridge_pid()
-            if pid <= 0:
-                return json.dumps({"ok": False, "error": "No recorded bridge PID."})
-            try:
-                kill_process_group(pid, signal.SIGTERM)
-            except ProcessLookupError:
-                _bridge_pid_path().unlink(missing_ok=True)
+            with _bridge_lifecycle():
+                if _bridge_record()[0] <= 0:
+                    return json.dumps({"ok": False, "error": "No recorded bridge PID."})
+                backend = _follow_stored_setup(agent._backend)
+                pid = _owned_bridge_pid(backend)
+                error = _stop_bridge(backend, agent.stop_grace)
+            if error:
+                return json.dumps({"ok": False, "error": error})
+            if not pid:
                 return json.dumps({"ok": True, "message": "Bridge was not running."})
-            except OSError as e:
-                return json.dumps({"ok": False, "error": f"Could not stop bridge: {e}"})
-            _bridge_pid_path().unlink(missing_ok=True)
             return json.dumps({"ok": True, "message": f"Bridge (pid {pid}) stopped."})
 
         def clear_whatsapp_auth() -> str:
@@ -1586,30 +1932,31 @@ class WhatsAppAgent(BaseChannelAgent):
             Returns:
                 Status message.
             """
-            backend = agent._backend
-            pid = _bridge_pid()
-            if backend._bridge_running() and not _pid_alive(pid):
-                return (
-                    "Refusing to clear: a WhatsApp bridge is running on port "
-                    f"{backend._bridge_port} that this agent did not start (e.g. the "
-                    "connectors bridge). Stop it first, then call "
-                    "clear_whatsapp_auth() again."
-                )
-            if pid > 0:
-                with contextlib.suppress(OSError):
-                    kill_process_group(pid, signal.SIGTERM)
-                deadline = time.time() + 5
-                while _pid_alive(pid) and time.time() < deadline:
-                    time.sleep(0.2)
-                _bridge_pid_path().unlink(missing_ok=True)
-            store = backend.bridge_dir / "store"
-            try:
-                if store.exists():
-                    shutil.rmtree(store)
-            except OSError as e:
-                return f"Could not fully delete {store}: {e}"
-            _qr_html_path().unlink(missing_ok=True)
-            _config.clear()
+            # An answer that leaves the session is a NotDone: the disconnect keeps the account.
+            # The whole unpairing is one step with the setups and starts, and it is the
+            # stored setup that it removes.
+            with _bridge_lifecycle():
+                backend = _follow_stored_setup(agent._backend)
+                if backend._bridge_running() and _owned_bridge_pid(backend) == 0:
+                    return NotDone(
+                        "Refusing to clear: a WhatsApp bridge is running on port "
+                        f"{backend._bridge_port} that this agent did not start (e.g. the "
+                        "connectors bridge). Stop it first, then call "
+                        "clear_whatsapp_auth() again."
+                    )
+                # A bridge that still runs keeps writing its store: the session is
+                # deleted only once the bridge is known to have exited.
+                error = _stop_bridge(backend, agent.stop_grace)
+                if error:
+                    return NotDone(f"{error} The WhatsApp session was kept.")
+                store = backend.bridge_dir / "store"
+                try:
+                    if store.exists():
+                        shutil.rmtree(store)
+                except OSError as e:
+                    return NotDone(f"Could not fully delete {store}: {e}")
+                _qr_html_path().unlink(missing_ok=True)
+                _config.clear()
             return (
                 "WhatsApp session cleared. Also remove this device on the phone: "
                 "WhatsApp -> Settings -> Linked devices."
@@ -1631,8 +1978,7 @@ class WhatsAppAgent(BaseChannelAgent):
 
 def _make_backend() -> WhatsAppChannelBackend:
     """Create a configured backend for channel poll mode."""
-    backend = WhatsAppChannelBackend()
-    _apply_config(backend)
+    backend = _stored_backend()
     if not backend._is_paired():
         print("Not paired. Run: kiss-whatsapp -t 'authenticate whatsapp'")
         sys.exit(1)

@@ -127,6 +127,30 @@ def peeking_bash(
     return result
 
 
+def meddled_bash(folder: Path, how: str, command: str, description: str) -> str:
+    """Run *command*; after the first of two pieces, do to *folder* what *how* names.
+
+    What another writer may do to the directory a Write stages its
+    pieces in: remove the staging file, cut it, replace the directory
+    by another of its name, or put a FIFO where the target was.
+    """
+    result = host_bash(command, description)
+    if description.endswith("(part 1/2)"):
+        (stage,) = folder.glob(".kiss-partial-*")
+        if how == "removed":
+            stage.unlink()
+        elif how == "cut":
+            stage.write_bytes(b"first")
+        elif how == "replaced":
+            folder.rename(folder.with_name("aside"))
+            folder.mkdir()
+            (folder / "f.txt").write_text("kept", encoding="utf-8")
+        else:
+            (folder / "f.txt").unlink()
+            os.mkfifo(folder / "f.txt")
+    return result
+
+
 def pausing_bash(
     events: list[str], entered: threading.Event, release: threading.Event,
     command: str, description: str,
@@ -240,6 +264,13 @@ def _read_bytes_then_rewrite(rewritten: bytes, path: str) -> bytes:
     """The bytes of *path*, which holds *rewritten* once they are read: a writer in between."""
     data = Path(path).read_bytes()
     Path(path).write_bytes(rewritten)
+    return data
+
+
+def _read_bytes_then_grow(path: str) -> bytes:
+    """The bytes of *path*, which gains a first line once they are read: a writer at every fetch."""
+    data = Path(path).read_bytes()
+    Path(path).write_bytes(b"one more\n" + data)
     return data
 
 
@@ -635,6 +666,18 @@ class TestDockerToolsWithoutDocker(unittest.TestCase):
         unmade = tools.Edit(str(target), "absent", "x")
         self.assertTrue(unmade.startswith("Error: "), unmade)
         self.assertIn("String not found in file", unmade)
+        # The success line is the outcome only in a result that is no error:
+        # the closest region a failed edit quotes may hold such a line, and
+        # the batch went on to its next edit (audit S3-8).
+        body = "Successfully replaced 3 occurrence(s) in ui.txt\nline2\n"
+        target.write_text(body, encoding="utf-8")
+        quoting = DockerTools(host_bash, _read_bytes).Edit(str(target), edits=json.dumps([
+            {"old_string": "Successfully replaced 5 occurrence(s) in ui.txt", "new_string": "x"},
+            {"old_string": "line2", "new_string": "altered"},
+        ]))
+        self.assertTrue(quoting.startswith("Error: edit 1: String not found"), quoting)
+        self.assertNotIn("edit 2", quoting)
+        self.assertEqual(target.read_text(encoding="utf-8"), body)
 
     @gnu_coreutils_only
     def test_both_editors_replace_the_matched_lines_where_they_are(self) -> None:
@@ -643,9 +686,11 @@ class TestDockerToolsWithoutDocker(unittest.TestCase):
         The matched lines went to the editors as text to find: a longer
         line holding the same text made the one match "appear 2 times".
         The place is counted in bytes (the "\u00e9" before it is two); when
-        the file changed since it was fetched (other bytes at the place,
-        or the file ending before it), the text is searched for as
-        before.
+        the file changed since it was fetched, its new text is fetched
+        and matched again (audit S3-2): the stale match was searched for
+        as text, or replaced at its old place, and a line that merely
+        held it (or one of two that now matched) was edited.  A file
+        that changes at every fetch is left as it is.
         """
         target = self.dir / "span.txt"
         for bash in (host_bash, host_bash_without_python):
@@ -669,6 +714,25 @@ class TestDockerToolsWithoutDocker(unittest.TestCase):
                     target.read_text(encoding="utf-8"),
                     rewritten.replace("  one  two", "  changed"),
                 )
+            for rewritten, why in (
+                ("notes: alpha   beta is fine\n", "The closest region is lines 1-1"),
+                ("alpha   beta is longer now\n", "The closest region is lines 1-1"),
+                ("alpha   beta\nalpha   beta\n", "it matches 2 places"),
+            ):
+                target.write_text("alpha   beta\n", encoding="utf-8")
+                tools = DockerTools(
+                    bash, functools.partial(_read_bytes_then_rewrite, rewritten.encode()),
+                )
+                result = tools.Edit(str(target), "alpha beta", "done")
+                self.assertTrue(result.startswith("Error: String not found"), result)
+                self.assertIn(why, result)
+                self.assertEqual(target.read_text(encoding="utf-8"), rewritten)
+            target.write_text("alpha   beta\n", encoding="utf-8")
+            result = DockerTools(bash, _read_bytes_then_grow).Edit(str(target), "alpha beta", "x")
+            self.assertTrue(result.startswith("Error: File changed since it was read"), result)
+            self.assertEqual(
+                target.read_text(encoding="utf-8"), "one more\n" * 3 + "alpha   beta\n",
+            )
 
     @gnu_coreutils_only
     def test_write_keeps_a_newline_at_the_end_of_a_path(self) -> None:
@@ -831,6 +895,33 @@ class TestDockerToolsWithoutDocker(unittest.TestCase):
         self.assertEqual(
             sorted(p.name for p in self.dir.iterdir()), ["adir", "first", "link", "second"],
         )
+
+    @gnu_coreutils_only
+    def test_a_write_whose_staged_pieces_were_lost_publishes_nothing(self) -> None:
+        """Only the bytes that were sent are published, as a file (audit S3-1).
+
+        The last piece was appended to whatever the staging path held
+        and the result published: with the first piece gone (the staging
+        file removed or cut, its directory replaced by another of that
+        name) the file became the data's tail, reported as a write of
+        all of it.  A FIFO put where the target was became a regular
+        file: the target's kind was checked by the first command only.
+        """
+        content = "A" * _CHUNK_BYTES + "tail"
+        for how in ("removed", "cut", "replaced", "fifo"):
+            folder = self.dir / how
+            folder.mkdir()
+            target = folder / "f.txt"
+            target.write_text("kept", encoding="utf-8")
+            tools = DockerTools(functools.partial(meddled_bash, folder, how))
+            result = tools.Write(str(target), content)
+            self.assertEqual([p.name for p in folder.iterdir()], ["f.txt"], how)
+            if how == "fifo":
+                self.assertIn("is not a regular file", result)
+                self.assertTrue(stat.S_ISFIFO(target.stat().st_mode))
+            else:
+                self.assertTrue(result.startswith("Error: the staged pieces"), result)
+                self.assertEqual(target.read_text(encoding="utf-8"), "kept", how)
 
     @gnu_coreutils_only
     def test_both_editors_publish_to_the_file_they_read(self) -> None:

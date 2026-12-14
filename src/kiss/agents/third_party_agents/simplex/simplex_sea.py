@@ -21,21 +21,30 @@ from __future__ import annotations
 
 import json
 import logging
-import queue
 import sys
 import threading
 import time
+from contextlib import suppress
+from operator import methodcaller
 from typing import Any
 
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import connect as ws_connect
 
 from kiss.agents.seas.base.base_sea import ChannelSea
-from kiss.agents.third_party_agents._backend_utils import drain_queue_messages
+from kiss.agents.third_party_agents._account_inbox import (
+    InboxBackend,
+    account_inbox,
+    clear_sign_in_files,
+    replace_sign_in,
+    sign_in_change,
+    sign_in_id,
+    trim_inbox,
+)
 from kiss.agents.third_party_agents._channel_agent_utils import (
+    AccountDeletedError,
     BaseChannelAgent,
     ChannelConfig,
-    ToolMethodBackend,
     channel_main,
 )
 from kiss.core.config import kiss_home
@@ -44,7 +53,15 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_WS_URL = "ws://127.0.0.1:5225"
 _COMMAND_TIMEOUT = 15.0
+# A poll reads the waiting frames until the socket stays idle for
+# _PUMP_TIMEOUT seconds, and never more than _PUMP_FRAMES frames or for
+# longer than _PUMP_SECONDS: a CLI that keeps sending is read on by the
+# next poll instead of holding this one (and the socket's lock) for good.
 _PUMP_TIMEOUT = 0.2
+_PUMP_SECONDS = 2.0
+_PUMP_FRAMES = 200
+# Most received messages kept for later polls (:func:`.trim_inbox`).
+_MAX_KEPT = 1000
 
 _SIMPLEX_DIR = kiss_home() / "third_party_agents" / "simplex"
 _config = ChannelConfig(_SIMPLEX_DIR, ("ws_url",))
@@ -129,71 +146,117 @@ def _find_address(obj: Any) -> str:
     return ""
 
 
-class SimpleXChannelBackend(ToolMethodBackend):
+def _keep(messages: list[dict[str, Any]], sign_in: str | None) -> None:
+    """Add received messages to the account's inbox file, for a poll to take.
+
+    The CLI pushes a message once, and a gateway tick polls once and
+    exits: what that poll does not return waits in the file for the poll
+    of a later tick's backend.  Nothing is kept once the configuration
+    was cleared or names another CLI than the one that sent them.  At
+    the cap the messages of chats no gateway watches go first
+    (:func:`.trim_inbox`).
+
+    Args:
+        messages: Normalized messages, oldest first (may be empty).
+        sign_in: The :func:`.sign_in_id` of the configuration that named
+            the CLI that sent them.
+    """
+    if messages:
+        with suppress(AccountDeletedError), account_inbox(_config, sign_in) as inbox:
+            inbox += messages
+            trim_inbox(_config, inbox, _MAX_KEPT, methodcaller("get", "channel_id"))
+
+
+class SimpleXChannelBackend(InboxBackend):
     """Channel backend for the simplex-chat CLI WebSocket API.
 
-    Maintains a single synchronous WebSocket connection, a monotonically
-    increasing ``corrId`` counter for command/response matching, and a
-    queue of normalized inbound messages built from unsolicited
-    ``newChatItems`` events.
+    Maintains a single synchronous WebSocket connection and a monotonically
+    increasing ``corrId`` counter for command/response matching.  The
+    normalized inbound messages of unsolicited ``newChatItems`` events are
+    kept in the account's inbox file (:func:`_keep`) until a poll takes them.
     """
+
+    _inbox_config = _config
+    _inbox_chat_key = "channel_id"
+    _inbox_keeps_other_chats = True
 
     def __init__(self) -> None:
         self._ws_url: str = ""
         self._ws: Any = None
         self._corr_id: int = 0
-        self._message_queue: queue.Queue[dict[str, Any]] = queue.Queue()
+        # Held to open the socket, for every send and receive on it, to
+        # close it and to change the endpoint: one command at a time.
         self._io_lock = threading.Lock()
         self._connection_info: str = ""
 
     def connect(self) -> bool:
         """Load SimpleX config and open the WebSocket connection."""
+        sign_in = sign_in_id(_config)  # read first: a later replacement makes it stale
         cfg = _config.load()
         if not cfg:  # pragma: no branch
             self._connection_info = "No SimpleX Chat config found."
             return False
-        self._ws_url = cfg["ws_url"]
+        self._use_endpoint(cfg["ws_url"], sign_in)
         try:
-            self._ws = ws_connect(self._ws_url, open_timeout=10)
-            self._connection_info = f"Connected to simplex-chat at {self._ws_url}"
+            with self._io_lock:
+                self._socket()
             return True
         except Exception as e:
             self._connection_info = f"SimpleX connect failed: {e}"
             logger.warning("Could not connect to simplex-chat: %s", e)
-            self._ws = None
             return False
 
-    def _ensure_connected(self) -> None:
-        """Open the WebSocket if it is not already open.
+    def _use_endpoint(self, ws_url: str, sign_in: str) -> None:
+        """Make *ws_url* the CLI to talk to, closing a socket open to another one.
+
+        Args:
+            ws_url: WebSocket URL of the simplex-chat CLI ("" for none).
+            sign_in: The :func:`.sign_in_id` of the configuration that names it.
+        """
+        with self._io_lock:
+            if ws_url != self._ws_url:
+                self._close()
+                self._ws_url = ws_url
+            self._sign_in = sign_in
+
+    def _socket(self) -> Any:
+        """Return the WebSocket, opening it first when needed; ``_io_lock`` is held.
 
         Raises:
-            RuntimeError: If no ws_url is configured or the connection fails.
+            RuntimeError: If no ws_url is configured.
+            Exception: If the connection fails.
         """
-        if self._ws is not None:
-            return
-        if not self._ws_url:
-            raise RuntimeError("SimpleX Chat not configured (no ws_url).")
-        self._ws = ws_connect(self._ws_url, open_timeout=10)
-        self._connection_info = f"Connected to simplex-chat at {self._ws_url}"
+        if self._ws is None:
+            if not self._ws_url:
+                raise RuntimeError("SimpleX Chat not configured (no ws_url).")
+            self._ws = ws_connect(self._ws_url, open_timeout=10)
+            self._connection_info = f"Connected to simplex-chat at {self._ws_url}"
+        return self._ws
 
-    def _handle_event(self, frame: dict[str, Any]) -> None:
-        """Queue normalized inbound messages from an unsolicited event frame.
+    def _close(self) -> None:
+        """Close the WebSocket if one is open; ``_io_lock`` is held."""
+        if self._ws is not None:
+            try:
+                self._ws.close()
+            except Exception:
+                logger.debug("SimpleX close failed", exc_info=True)
+            self._ws = None
+
+    def _received(self, frame: dict[str, Any]) -> list[dict[str, Any]]:
+        """Return the normalized inbound messages of an unsolicited event frame.
 
         Only ``newChatItems`` events with received-direction chat items
-        (``directRcv`` / ``groupRcv``) are queued.
+        (``directRcv`` / ``groupRcv``) carry any.
 
         Args:
             frame: Decoded JSON frame without a matching ``corrId``.
         """
         resp = _resp_of(frame)
         if resp.get("type") != "newChatItems":
-            return
-        for entry in resp.get("chatItems", []):
-            if not isinstance(entry, dict):
-                continue
-            msg = self._normalize_chat_item(entry)
-            if msg is not None:
-                self._message_queue.put(msg)
+            return []
+        entries = [e for e in resp.get("chatItems", []) if isinstance(e, dict)]
+        messages = [self._normalize_chat_item(entry) for entry in entries]
+        return [msg for msg in messages if msg is not None]
 
     def _normalize_chat_item(self, entry: dict[str, Any]) -> dict[str, Any] | None:
         """Normalize one ``newChatItems`` entry into a message dict.
@@ -235,7 +298,9 @@ class SimpleXChannelBackend(ToolMethodBackend):
     def _send_cmd(self, cmd: str, timeout: float = _COMMAND_TIMEOUT) -> dict[str, Any]:
         """Send a command frame and wait for its correlated response.
 
-        Unsolicited event frames received while waiting are queued.
+        The socket is opened first when needed, and stays this command's
+        for the whole exchange.  The messages of unsolicited event frames
+        received while waiting are kept (:func:`_keep`).
 
         Args:
             cmd: simplex-chat command string (e.g. ``"/contacts"``).
@@ -245,54 +310,63 @@ class SimpleXChannelBackend(ToolMethodBackend):
             The full response frame.
 
         Raises:
-            RuntimeError: If not connected, the connection drops, or the
-                response does not arrive within *timeout*.
+            RuntimeError: If no ws_url is configured, the connection drops,
+                or the response does not arrive within *timeout*.
+            Exception: If the connection cannot be opened.
         """
+        received: list[dict[str, Any]] = []
         with self._io_lock:
-            if self._ws is None:
-                raise RuntimeError("Not connected to simplex-chat.")
+            ws = self._socket()
             self._corr_id += 1
             corr_id = str(self._corr_id)
-            self._ws.send(json.dumps({"corrId": corr_id, "cmd": cmd}))
+            ws.send(json.dumps({"corrId": corr_id, "cmd": cmd}))
             deadline = time.monotonic() + timeout
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise RuntimeError(f"SimpleX response timeout for command: {cmd!r}")
-                try:
-                    raw = self._ws.recv(timeout=remaining)
-                except TimeoutError:
-                    raise RuntimeError(f"SimpleX response timeout for command: {cmd!r}") from None
-                except ConnectionClosed as e:
-                    self._ws = None
-                    raise RuntimeError(f"SimpleX connection closed: {e}") from e
-                frame = self._decode_frame(raw)
-                if frame is None:
-                    continue
-                if str(frame.get("corrId", "")) == corr_id:
-                    return frame
-                self._handle_event(frame)
+            try:
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise RuntimeError(f"SimpleX response timeout for command: {cmd!r}")
+                    frame = self._decode_frame(ws.recv(timeout=remaining))
+                    if frame is None:
+                        continue
+                    if str(frame.get("corrId", "")) == corr_id:
+                        return frame
+                    received += self._received(frame)
+            except TimeoutError:
+                raise RuntimeError(f"SimpleX response timeout for command: {cmd!r}") from None
+            except ConnectionClosed as e:
+                self._ws = None
+                raise RuntimeError(f"SimpleX connection closed: {e}") from e
+            finally:
+                _keep(received, self._sign_in)
 
-    def _pump_events(self, timeout: float = _PUMP_TIMEOUT) -> None:
-        """Read pending frames non-blockingly and queue unsolicited events.
+    def _pump_events(self) -> None:
+        """Keep the messages of the event frames that wait on the open socket.
 
-        Args:
-            timeout: Per-read timeout; the pump stops on the first idle read.
+        Reading ends at the first read that stays idle for
+        ``_PUMP_TIMEOUT`` seconds, and in any case after ``_PUMP_FRAMES``
+        frames (whatever they hold) or ``_PUMP_SECONDS`` seconds.
         """
+        received: list[dict[str, Any]] = []
         with self._io_lock:
-            if self._ws is None:
+            ws = self._ws
+            if ws is None:
                 return
-            while True:
-                try:
-                    raw = self._ws.recv(timeout=timeout)
-                except TimeoutError:
-                    return
-                except ConnectionClosed:
-                    self._ws = None
-                    return
-                frame = self._decode_frame(raw)
-                if frame is not None:
-                    self._handle_event(frame)
+            deadline = time.monotonic() + _PUMP_SECONDS
+            try:
+                for _ in range(_PUMP_FRAMES):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    frame = self._decode_frame(ws.recv(timeout=min(_PUMP_TIMEOUT, remaining)))
+                    if frame is not None:
+                        received += self._received(frame)
+            except TimeoutError:
+                pass
+            except ConnectionClosed:
+                self._ws = None
+            finally:
+                _keep(received, self._sign_in)
 
     @staticmethod
     def _decode_frame(raw: str | bytes) -> dict[str, Any] | None:
@@ -313,9 +387,12 @@ class SimpleXChannelBackend(ToolMethodBackend):
     def poll_messages(
         self, channel_id: str, oldest: str, limit: int = 10
     ) -> tuple[list[dict[str, Any]], str]:
-        """Pump pending frames, then drain queued inbound messages.
+        """Pump pending frames, then take up to ``limit`` kept messages.
 
-        Drained messages not matching ``channel_id`` are discarded.
+        Kept messages of other chats than ``channel_id`` (when given)
+        stay in the account's inbox for the gateways of those chats, and
+        matching ones beyond ``limit`` for the next poll
+        (:meth:`.InboxBackend.poll_messages`).
 
         Args:
             channel_id: Contact or group display name filter ("" for all).
@@ -326,12 +403,7 @@ class SimpleXChannelBackend(ToolMethodBackend):
             Tuple of (normalized message dicts, unchanged cursor).
         """
         self._pump_events()
-        messages = drain_queue_messages(
-            self._message_queue,
-            limit=limit,
-            keep=lambda msg: not channel_id or msg.get("channel_id") == channel_id,
-        )
-        return messages, oldest
+        return super().poll_messages(channel_id, oldest, limit)
 
     def send_message(self, channel_id: str, text: str, thread_ts: str = "") -> None:
         """Send a text message to a contact or group.
@@ -346,7 +418,6 @@ class SimpleXChannelBackend(ToolMethodBackend):
         Raises:
             RuntimeError: If the CLI reports a command error.
         """
-        self._ensure_connected()
         frame = self._send_cmd(f"@'{channel_id}' {text}")
         rtype = str(_resp_of(frame).get("type", ""))
         if "chatCmdError" in rtype:
@@ -365,13 +436,9 @@ class SimpleXChannelBackend(ToolMethodBackend):
         return str(msg.get("direction", "")).endswith("Snd")
 
     def disconnect(self) -> None:
-        """Close the WebSocket connection."""
-        if self._ws is not None:
-            try:
-                self._ws.close()
-            except Exception:
-                logger.debug("SimpleX close failed", exc_info=True)
-            self._ws = None
+        """Close the WebSocket connection, once the command under way has ended."""
+        with self._io_lock:
+            self._close()
 
     def send_simplex_message(self, contact: str, text: str) -> str:
         """Send a text message to a SimpleX contact or group.
@@ -396,7 +463,6 @@ class SimpleXChannelBackend(ToolMethodBackend):
             JSON string with ok status and a list of contact display names.
         """
         try:
-            self._ensure_connected()
             resp = _resp_of(self._send_cmd("/contacts"))
             contacts = [
                 str(c.get("localDisplayName", ""))
@@ -417,7 +483,6 @@ class SimpleXChannelBackend(ToolMethodBackend):
             JSON string with ok status and the contact address.
         """
         try:
-            self._ensure_connected()
             resp = _resp_of(self._send_cmd("/address"))
             if "chatCmdError" in str(resp.get("type", "")):
                 resp = _resp_of(self._send_cmd("/show_address"))
@@ -444,6 +509,7 @@ class SimpleXAgent(BaseChannelAgent):
     def __init__(self) -> None:
         super().__init__("SimpleX Agent")
         self._backend = SimpleXChannelBackend()
+        self._backend._sign_in = sign_in_id(_config)
         cfg = _config.load()
         if cfg:  # pragma: no branch
             self._backend._ws_url = cfg["ws_url"]
@@ -483,8 +549,9 @@ class SimpleXAgent(BaseChannelAgent):
             """
             if not ws_url.strip():  # pragma: no branch
                 return "ws_url cannot be empty."
-            agent._backend._ws_url = ws_url.strip()
-            _config.save({"ws_url": ws_url.strip()})
+            with sign_in_change(_config):  # saved and published as one step
+                replace_sign_in(_config, {"ws_url": ws_url.strip()}, "ws_url")
+                agent._backend._use_endpoint(ws_url.strip(), sign_in_id(_config))
             return json.dumps({"ok": True, "message": "SimpleX Chat configured."})
 
         def clear_simplex_auth() -> str:
@@ -493,9 +560,9 @@ class SimpleXAgent(BaseChannelAgent):
             Returns:
                 Status message.
             """
-            _config.clear()
-            agent._backend.disconnect()
-            agent._backend._ws_url = ""
+            with sign_in_change(_config):
+                clear_sign_in_files(_config)
+                agent._backend._use_endpoint("", sign_in_id(_config))
             return "SimpleX Chat configuration cleared."
 
         return [check_simplex_auth, authenticate_simplex, clear_simplex_auth]
@@ -504,6 +571,7 @@ class SimpleXAgent(BaseChannelAgent):
 def _make_backend() -> SimpleXChannelBackend:
     """Create a configured backend for channel poll mode."""
     backend = SimpleXChannelBackend()
+    backend._sign_in = sign_in_id(_config)
     cfg = _config.load()
     if not cfg:  # pragma: no branch
         print("Not configured. Run: kiss-simplex -t 'authenticate'")

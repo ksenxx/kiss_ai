@@ -18,7 +18,7 @@ entry is refused unless the client confirmed the replacement
 "name copy" suffix VS Code uses.
 
 The actions that change the tree run one at a time
-(:data:`_mutation_lock`): each checks that its destination is free and
+(:data:`MUTATION_LOCK`): each checks that its destination is free and
 creates it in a separate step, and two unconfirmed requests for one
 name (two surfaces' Explorers run on separate threads) that both found
 it free would otherwise both create it, the second silently
@@ -40,7 +40,7 @@ import threading
 import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from kiss.core import guest
 from kiss.core.locked import locked
@@ -71,8 +71,16 @@ _TOOL_TIMEOUT_S = 30
 
 _FIND_EXCLUDED_DIRS = (".git", ".svn", ".hg", "node_modules", ".venv", "__pycache__")
 
-_mutation_lock = threading.RLock()
-"""Held by every action that changes the tree, from its checks to its last step."""
+_COPY_CHUNK = 1024 * 1024
+"""Bytes of a file :func:`_copy_file` reads at a time."""
+
+MUTATION_LOCK = threading.RLock()
+"""Held by every action that changes the tree, from its checks to its last step.
+
+The editor's save (``RemoteAccessServer._handle_save_file``) holds it too,
+from its version check to its publish: a rename or a paste onto the file
+between the two would report success and then lose its entry to the save.
+"""
 
 
 def fs_action(
@@ -208,7 +216,7 @@ def _safe_name(name: str) -> str:
     return "/".join(parts)
 
 
-@locked(_mutation_lock)
+@locked(MUTATION_LOCK)
 def _new_entry(parent: str, name: str, is_dir: bool, root: str) -> dict[str, Any]:
     """Create a file or folder named *name* under *parent*, a folder of the workspace *root*."""
     if not os.path.isdir(parent):
@@ -389,7 +397,7 @@ def _named(fd: int, folder: str | Path) -> Iterator[Path]:
         os.close(fd)
 
 
-@locked(_mutation_lock)
+@locked(MUTATION_LOCK)
 def _rename(path: str, dest: str, overwrite: bool, root: str) -> dict[str, Any]:
     """Rename *path* to *dest* (an absolute path in the same folder).
 
@@ -431,16 +439,26 @@ def _rename(path: str, dest: str, overwrite: bool, root: str) -> dict[str, Any]:
     return done
 
 
+class _RetainedError(OSError):
+    """An entry taken under a name of the action's own got no name back: it stays there."""
+
+
 def _rename_noreplace(src: Path, target: Path) -> None:
     """Rename an entry without replacing a concurrently created target.
 
     Atomically, with the platform's rename that refuses an existing
     target.  Where there is none (NFS, 9p, CephFS and eCryptfs take no
-    rename flag; a C library without ``renameat2``) the entry gets the
-    new name as a hard link, which refuses an existing target too, and
-    then loses the old one.  What takes no hard link (a folder, any
-    entry on FAT) is renamed after a look at the target: nothing better
-    exists there, and ``rename`` replaces no folder that holds anything.
+    rename flag; a C library without ``renameat2``) the entry is first
+    taken under a name of the rename's own and gets the new name from
+    there (:func:`_link_or_rename`): the name it loses is then not one
+    an editor has saved to since.  An entry that cannot get the new
+    name gets the old one back.
+
+    Raises:
+        FileExistsError: *target* exists.
+        _RetainedError: The entry got neither name, the old one being taken
+            since: it stays where the message says.
+        OSError: The rename failed otherwise.
     """
     if os.name == "nt":
         try:
@@ -468,18 +486,41 @@ def _rename_noreplace(src: Path, target: Path) -> None:
         code = ctypes.get_errno()
     if code not in (errno.EINVAL, errno.ENOSYS, errno.ENOTSUP):
         raise OSError(code, os.strerror(code), str(target))
+    claim = src.with_name(f".kiss-rename-{uuid.uuid4().hex}")
     try:
-        os.link(src, target, follow_symlinks=False)
-    except OSError as exc:
-        if isinstance(exc, FileExistsError) or os.path.lexists(target):
-            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(target)) from None
-        os.rename(src, target)
-        return
+        os.rename(src, claim)
+    except OSError as exc:  # said of the target, as above, not of the claim
+        raise OSError(exc.errno, exc.strerror, str(target)) from None
     try:
-        os.unlink(src)
-    except OSError:
-        os.unlink(target)  # not left under both names
+        _link_or_rename(claim, target)
+    except BaseException:
+        try:
+            _link_or_rename(claim, src)
+        except OSError as exc:
+            raise _RetainedError(f"Source changed; retained entry at {claim}: {exc}") from exc
         raise
+
+
+def _link_or_rename(claim: Path, name: Path) -> None:
+    """Rename *claim*, an entry under a name of the action's own, to *name* unless that is taken.
+
+    As a hard link, which refuses an existing *name*, and the claim
+    then goes.  What takes no hard link (a folder, any entry on FAT) is
+    renamed after a look at *name*: nothing better exists there, and
+    ``rename`` replaces no folder that holds anything.  An error is
+    said of *name*, not of the claim.
+    """
+    try:
+        try:
+            os.link(claim, name, follow_symlinks=False)
+        except OSError as exc:
+            if isinstance(exc, FileExistsError) or os.path.lexists(name):
+                raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST)) from None
+            os.rename(claim, name)
+        else:
+            os.unlink(claim)
+    except OSError as exc:
+        raise OSError(exc.errno, exc.strerror, str(name)) from None
 
 
 def _is_same_entry(src: Path, target: Path) -> bool:
@@ -512,10 +553,7 @@ def _rename_case(src: Path, target: Path) -> None:
     try:
         _rename_noreplace(aside, target)
     except BaseException:
-        try:
-            _rename_noreplace(aside, src)
-        except OSError as exc:
-            raise OSError(f"Source changed; retained entry at {aside}: {exc}") from exc
+        _give_back(aside, src)
         raise
 
 
@@ -527,14 +565,15 @@ def _remove(target: Path) -> None:
         shutil.rmtree(str(target))  # as a str: its error names the folder the way it was given
 
 
-def _replace(target: Path, operation: Callable[..., Path | OSError | None], *args: Any) -> None:
+def _replace(target: Path, operation: Callable[..., _Copied | OSError | None], *args: Any) -> None:
     """Run ``operation(*args, target)`` -- which creates *target* -- over an existing *target*.
 
     The old entry is first renamed aside (same folder, so atomic) and
     only deleted once the operation succeeded. Operations publish atomically;
     on failure the old entry is put back only if the name is still free.
     Otherwise the backup is retained and named in the error, never restored
-    over a concurrent writer's entry.
+    over a concurrent writer's entry; the error keeps what the operation
+    said, which may name an entry the operation retained itself.
 
     Once *target* is complete the old entry and the source a move had to
     copy (the operation's result, see :func:`_finish_move`) are deleted.
@@ -545,11 +584,12 @@ def _replace(target: Path, operation: Callable[..., Path | OSError | None], *arg
     os.rename(target, backup)
     try:
         moved = operation(*args, target)
-    except BaseException:
+    except BaseException as failed:
         try:
             _rename_noreplace(backup, target)
         except OSError as exc:
-            raise OSError(f"Replacement failed; retained entry at {backup}: {exc}") from exc
+            kept = f"Replacement failed; retained entry at {backup}: {exc}"
+            raise OSError(f"{kept}; {failed}" if isinstance(failed, OSError) else kept) from exc
         raise
     try:
         _remove(backup)
@@ -562,7 +602,7 @@ def _replace(target: Path, operation: Callable[..., Path | OSError | None], *arg
     _finish_move(moved)
 
 
-@locked(_mutation_lock)
+@locked(MUTATION_LOCK)
 def _delete(path: str, root: str) -> dict[str, Any]:
     """Delete *path*, an entry of a folder of *root*, permanently (the remote host has no trash)."""
     target = Path(path)
@@ -592,7 +632,7 @@ def _copy_name(dest_dir: Path, src: Path) -> Path:
     return candidate
 
 
-@locked(_mutation_lock)
+@locked(MUTATION_LOCK)
 def _paste(path: str, dest_dir: str, move: bool, overwrite: bool, root: str) -> dict[str, Any]:
     """Copy or move *path* into the folder *dest_dir*; both folders pinned, and in *root*."""
     src = Path(path)
@@ -717,13 +757,19 @@ def _copy_file(src: str | Path, dst: str | Path) -> None:
     ``shutil.copy2`` looks whether *src* is a pipe and then opens it by
     name: a pipe an external writer puts there in between is opened all
     the same, and without a writer that open never returns -- under
-    :data:`_mutation_lock`, so every later action waits behind it.  Here
+    :data:`MUTATION_LOCK`, so every later action waits behind it.  Here
     the file is opened without waiting and without following a link, and
     read only if what was opened is a regular file.  *dst* is created, so
     a link put where it goes is not written through.  The times and
     permissions go from the file that was read to the file that was
     written, by descriptor (:func:`_named`): a link put at either name
     since is not followed.
+
+    Nor is the file read to its end as ``copyfileobj`` reads it: one a
+    program appends to faster than it is read has none while the
+    program writes.  A file that has grown is copied as far as it went
+    when it was opened.  Its size alone ends no copy: procfs says 0 of
+    a file that holds text.
     """
     if os.name == "nt":  # no pipe can take a file's place there
         shutil.copy2(src, dst, follow_symlinks=False)
@@ -734,12 +780,17 @@ def _copy_file(src: str | Path, dst: str | Path) -> None:
         return
     fd = os.open(src, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     try:
-        mode = os.fstat(fd).st_mode
-        if not stat.S_ISREG(mode):
-            what = "a named pipe" if stat.S_ISFIFO(mode) else "not a regular file"
+        status = os.fstat(fd)
+        if not stat.S_ISREG(status.st_mode):
+            what = "a named pipe" if stat.S_ISFIFO(status.st_mode) else "not a regular file"
             raise shutil.SpecialFileError(f"`{src}` is {what}")
         with open(fd, "rb", closefd=False) as fsrc, open(dst, "xb") as fdst:
-            shutil.copyfileobj(fsrc, fdst)
+            left = status.st_size  # of what the file held when it was opened
+            while data := fsrc.read(min(left, _COPY_CHUNK) if left else _COPY_CHUNK):
+                if not left and os.fstat(fd).st_size > status.st_size:
+                    break  # the rest was appended since
+                fdst.write(data)
+                left = max(left - len(data), 0)
             fdst.flush()  # a write after this would change the times set now
             if _PINS:
                 with _named(os.dup(fd), src) as old, _named(os.dup(fdst.fileno()), dst) as new:
@@ -750,18 +801,45 @@ def _copy_file(src: str | Path, dst: str | Path) -> None:
         os.close(fd)
 
 
-def _rename_or_copy(src: Path, target: Path) -> Path | OSError | None:
-    """Rename, or copy an owned source; return its cleanup path or deferred error.
+class _Copied(NamedTuple):
+    """The source a move had to copy, kept until the destination is committed."""
+
+    claimed: Path  # where it is kept: a name of the move's own, in its folder
+    src: Path  # the name it had
+    signature: int  # what it was when it was copied, see _signature
+
+
+def _signature(entry: Path) -> int:
+    """A number that a change of *entry*, or of anything below it, changes.
+
+    The sum, over the entry and all below it, of a hash of its file, its
+    size and its times: a tree of any size is told in one number.  No
+    link is followed: a folder is listed through a descriptor of it
+    (:func:`_opened`).
+    """
+    status = os.lstat(entry)
+    state = (status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns, status.st_ctime_ns)
+    signature = hash(state)
+    if stat.S_ISDIR(status.st_mode):
+        with _opened(entry) as folder:
+            signature += sum(_signature(folder / name) for name in os.listdir(folder))
+    return signature
+
+
+def _rename_or_copy(src: Path, target: Path) -> _Copied | OSError | None:
+    """Rename, or copy an owned source; return what is left to delete or a deferred error.
 
     Not ``shutil.move``, which deletes the source it had to copy at once:
     under :func:`_replace` a failed deletion would roll back *target*, by
     then the only complete copy.  The copied source is deleted by
     :func:`_finish_move`, once *target* is committed.  Until then it has
     a name of the move's own, so that what is deleted is what was copied
-    and not an entry saved at *src* since.  The name is in the source's
-    own folder, which the caller pinned: a folder made for it is reached
-    by name, and a link put in that folder's place had its entry copied
-    and deleted.
+    and not an entry saved at *src* since.  What it was when the copy
+    began goes along (:func:`_signature`): a source written to since,
+    through a file opened before the move, is not deleted either.  The
+    name is in the source's own folder, which the caller pinned: a
+    folder made for it is reached by name, and a link put in that
+    folder's place had its entry copied and deleted.
 
     A folder closed to writing (:func:`_is_closed_folder`) moves by that
     rename or not at all: copied, it would be left under the move's name
@@ -770,7 +848,7 @@ def _rename_or_copy(src: Path, target: Path) -> Path | OSError | None:
     try:
         _rename_noreplace(src, target)
         return None
-    except FileExistsError:
+    except (FileExistsError, _RetainedError):
         raise
     except OSError as exc:
         if _is_closed_folder(src):
@@ -784,23 +862,51 @@ def _rename_or_copy(src: Path, target: Path) -> Path | OSError | None:
         _transfer(False, src, target)
         return exc
     try:
+        copied = _Copied(claimed, src, _signature(claimed))
         _transfer(False, claimed, target)
     except BaseException:
         if os.path.lexists(claimed):
-            try:
-                _rename_noreplace(claimed, src)
-            except OSError as exc:
-                raise OSError(f"Source changed; retained entry at {claimed}: {exc}") from exc
+            _give_back(claimed, src)
         raise
-    return claimed
+    return copied
 
 
-def _finish_move(copied: Path | OSError | None) -> None:
-    """Clean only an owned copied source, after the destination is committed."""
+def _give_back(claimed: Path, src: Path) -> None:
+    """Rename *claimed*, an entry an action took, back to *src* unless that name was taken since.
+
+    Raises:
+        OSError: It was, or the rename failed otherwise: the entry
+            stays at *claimed*, which the message names.
+    """
+    try:
+        _rename_noreplace(claimed, src)
+    except OSError as exc:
+        raise OSError(f"Source changed; retained entry at {claimed}: {exc}") from exc
+
+
+def _finish_move(copied: _Copied | OSError | None) -> None:
+    """Delete the source a move had to copy, once the destination is committed.
+
+    Only the source that was copied: one that changed since (a writer
+    that had a file of it open, a program at work in the folder) gets
+    its name back and fails the move, beside the copy at the
+    destination.  So does one that cannot be looked at again (an entry
+    of it went between its listing and the look at it).  What changes
+    it after this look is lost with it, as in any move between two
+    file systems.
+    """
     if isinstance(copied, OSError):
         raise copied
-    if copied is not None:
-        _remove(copied)
+    if copied is None:
+        return
+    try:
+        changed = _signature(copied.claimed) != copied.signature
+    except OSError:
+        changed = True
+    if changed:
+        _give_back(copied.claimed, copied.src)
+        raise OSError(f"Source changed while it was copied; retained entry at {copied.src}")
+    _remove(copied.claimed)
 
 
 #: Stderr bytes :func:`find_in_folder` and :func:`compare_files` keep

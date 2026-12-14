@@ -17,6 +17,7 @@ import json
 import os
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -392,6 +393,66 @@ def test_nothing_happens_without_a_legacy_file_or_with_both(tmp_path: Path) -> N
     config.adopt_legacy_file(tmp_path / "new.db", "old.db")
     assert (tmp_path / "new.db").read_bytes() == b"new"
     assert (tmp_path / "old.db").read_bytes() == b"old"
+
+
+_ADOPT_A_DATABASE = (
+    "import sys; from pathlib import Path; from kiss.core import config; "
+    "config.adopt_legacy_file(Path(sys.argv[1]), 'old.db', ('-wal', '-shm', ''),"
+    " stale=config.is_pre_2026_04_db)"
+)
+
+
+@posix_only("a named pipe is made with mkfifo")
+def test_a_named_pipe_under_either_name_is_no_database_and_is_not_waited_on(
+    tmp_path: Path,
+) -> None:
+    """The web app's side of audit K1-11 (``legacy_task_db.py``): a pipe was opened like a
+    database, under the rename lock, for a writer that never came."""
+    adopt = [sys.executable, "-c", _ADOPT_A_DATABASE, str(tmp_path / "new.db")]
+    os.mkfifo(tmp_path / "old.db")
+    subprocess.run(adopt, check=True, timeout=30)
+    assert [p.name for p in tmp_path.iterdir()] == ["old.db"]  # no lock taken, nothing renamed
+    os.replace(tmp_path / "old.db", tmp_path / "new.db")
+    (tmp_path / "old.db").write_bytes(b"old")
+    subprocess.run(adopt, check=True, timeout=30)
+    assert (tmp_path / "new.db").is_fifo() and (tmp_path / "old.db").read_bytes() == b"old"
+
+
+def test_a_name_that_is_taken_is_neither_staged_over_nor_set_aside_over(tmp_path: Path) -> None:
+    """The web app's side of audit K1-12: the adoption removed whatever was called
+    ``<name>.link`` to stage its links there, and set the leftover aside over the backup an
+    adoption of the same second had made."""
+    files = {"new.db": b"leftover", "new.db-wal": b"old wal", "old.db": b"old"}
+    files["old.db-shm"] = b"shm"
+    for name, content in files.items():
+        (tmp_path / name).write_bytes(content)
+    taken = [tmp_path / name for name in ("new.db.link", "new.db-shm.link", "old.db.link")]
+    now = time.time()
+    for ahead in range(60):  # every second the adoption can run in; only the WAL's name is taken
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now + ahead))
+        taken.append(tmp_path / f"new.db.stale-{stamp}-wal")
+    for path in taken:
+        path.write_text("somebody's")
+    # ``bool``: whatever has the new name is the leftover.
+    config.adopt_legacy_file(tmp_path / "new.db", "old.db", ("-wal", "-shm", ""), stale=bool)
+    [kept] = tmp_path.glob("new.db.stale-*Z+")
+    assert kept.read_bytes() == b"leftover"
+    assert kept.with_name(kept.name + "-wal").read_bytes() == b"old wal"
+    assert [path.read_text() for path in taken] == ["somebody's"] * len(taken)
+    assert (tmp_path / "new.db").read_bytes() == b"old"
+    assert (tmp_path / "new.db-shm").read_bytes() == b"shm"
+    assert not list(tmp_path.glob("*.link+"))  # the links it staged beside them are in place
+
+
+@posix_only("links are staged only where the old name becomes one")
+def test_the_links_an_attempt_that_died_left_staged_are_taken_up_again(tmp_path: Path) -> None:
+    """They are this adoption's own, so they do not stay behind as a third name of the file."""
+    (tmp_path / "old.db").write_bytes(b"old")
+    os.link(tmp_path / "old.db", tmp_path / "new.db.link")
+    os.symlink("new.db", tmp_path / "old.db.link")
+    config.adopt_legacy_file(tmp_path / "new.db", "old.db")
+    assert os.readlink(tmp_path / "old.db") == "new.db"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["new.db", "new.db.rename.lock", "old.db"]
 
 
 def test_a_concurrent_process_that_renamed_first_wins(tmp_path: Path) -> None:

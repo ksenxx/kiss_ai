@@ -13,9 +13,10 @@ for:
    message, so that visiting the website does not trigger a password
    prompt as long as the cached password still matches the server's
    ``remote_password`` setting.
-2. Falling back to ``window.prompt()`` when the server replies with
-   ``auth_required``, and persisting the user-provided value for the
-   next visit.
+2. Asking for the password in the page's own password view (never
+   with ``window.prompt()``) when the server replies with
+   ``auth_required``, and persisting the accepted value for the next
+   visit.
 3. Storing the cached password in ``localStorage`` (not
    ``sessionStorage``) so the value survives tab and browser restarts.
 4. Clearing the cached password when the server rejects it, so that
@@ -122,12 +123,12 @@ class TestShimEmbeddedInHtml(unittest.TestCase):
 
 
 class TestCustomAuthModal(unittest.TestCase):
-    """The password dialog is a compact in-page modal, not native prompt().
+    """The password is asked in a view of the page, not by native prompt().
 
-    The browser-native ``prompt()`` renders an elongated dialog with
-    wasted vertical space below the OK/Cancel buttons on Chrome,
-    Safari and Firefox.  The auth UI must therefore be a custom HTML
-    modal sized tightly around its contents.
+    The browser-native ``prompt()`` is a modal window of the browser,
+    rendered tall with wasted space below its buttons on Chrome,
+    Safari and Firefox.  The auth UI is therefore markup of the page
+    (``#auth-modal``), which the shim shows as the page's own content.
     """
 
     def test_html_carries_auth_modal_container(self) -> None:
@@ -151,28 +152,18 @@ class TestCustomAuthModal(unittest.TestCase):
         self.assertIn("_showAuthModal", _TRANSPORT_JS)
         self.assertRegex(_TRANSPORT_JS, r"_showAuthModal\(\)\.then\(")
 
-    def test_shim_keeps_prompt_only_as_fallback(self) -> None:
-        """``prompt()`` remains only as the modal-absent fallback path.
+    def test_shim_never_asks_through_the_native_prompt(self) -> None:
+        """The shim has no ``prompt()`` call, not even as a fallback.
 
-        The shim is still loaded by tests that don't render the HTML
-        body, so the fallback must exist; but it must NOT be the path
-        used when the modal nodes are present.  We pin this by
-        verifying that every occurrence of ``prompt(`` in the shim
-        appears after the modal-presence guard.
+        A page without the password view's nodes has nowhere to ask:
+        the shim keeps it gated (the guard below settles the question
+        with no answer) instead of opening the browser's own dialog.
         """
-        idx_guard = _TRANSPORT_JS.find("if (!modal || !input")
-        self.assertGreater(
-            idx_guard, -1,
-            "Shim must contain a modal-presence guard before falling "
-            "back to prompt().",
+        self.assertIn("if (!modal || !input", _TRANSPORT_JS)
+        self.assertNotRegex(
+            _TRANSPORT_JS, r"""prompt\(['"]""",
+            "the shim must not ask for the password with prompt()",
         )
-        import re
-        for match in re.finditer(r"""prompt\(['"]""", _TRANSPORT_JS):
-            self.assertGreater(
-                match.start(), idx_guard,
-                "prompt() may only be invoked as the fallback path "
-                "inside _showAuthModal, after the modal-presence guard.",
-            )
 
 
 class TestCachedPasswordReauthenticates(IsolatedAsyncioTestCase):

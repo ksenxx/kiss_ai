@@ -52,11 +52,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from kiss.agents.sorcar import http_deadline
 from kiss.core import pqc
 from kiss.core.config import machine_home
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.utils import atomic_write_text
-from kiss.server import http_deadline
 
 logger = logging.getLogger(__name__)
 

@@ -545,10 +545,12 @@ def test_msteams_write_needs_grant_and_agent_wires_from_vault(
     agent._backend = _ms_backend(api_server)
     assert agent._backend._wire_muse() is True
     assert agent._is_authenticated() is True
-    # Poll mode wires the same way; the default-base backend still
-    # mints (its Graph base is the real cloud host).
-    wired = ms_make_backend()
-    assert wired._access_token.startswith("muse-sgt.msteams.")
+    # Poll mode leaves the wiring to the tick's connect(), which starts with it: the
+    # factory minted a surrogate of its own that connect() replaced.
+    made = ms_make_backend()
+    assert made._access_token == ""
+    assert made._wire_muse() is True
+    assert made._access_token.startswith("muse-sgt.msteams.")
 
 
 def test_msteams_make_backend_exits_when_unenrolled(muse_env: Path) -> None:

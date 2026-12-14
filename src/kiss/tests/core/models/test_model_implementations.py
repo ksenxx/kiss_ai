@@ -281,10 +281,11 @@ class TestCachePricing:
         assert calculate_cost("gpt-4.1-mini", 0, 0, 0, 10_000) == pytest.approx(0.004)
 
     def test_openai_gpt41_and_o3_cache_read_is_quarter(self):
-        # o3-deep-research left the catalog in the 2026-09-22 refresh and
-        # o4-mini in the 2026-11-05 one (OpenAI no longer lists them), so
-        # they are no longer part of this set.
-        for name in ("gpt-4.1", "gpt-4.1-mini", "o3"):
+        # o3-deep-research left the catalog in the 2026-09-22 refresh,
+        # o4-mini in the 2026-11-05 one (OpenAI no longer lists them) and o3
+        # in the 2026-12-11 one (shut down that day), so they are no longer
+        # part of this set.
+        for name in ("gpt-4.1", "gpt-4.1-mini"):
             info = MODEL_INFO[name]
             assert info.cache_read_price_per_1M == pytest.approx(info.input_price_per_1M * 0.25)
 
@@ -355,11 +356,13 @@ class TestCachePricing:
         q = MODEL_INFO["openrouter/qwen/qwen3.8-max-0902"]
         assert q.cache_read_price_per_1M == pytest.approx(0.25)
         assert q.cache_write_price_per_1M is None
-        assert MODEL_INFO["openrouter/qwen/qwen3.7-plus"].cache_read_price_per_1M == pytest.approx(
-            0.064
-        )
+        # qwen3.7-plus became a multi-provider average in the 2026-12-11
+        # refresh (0.064 on 0.32 -> 0.0448 on 0.2208): the discount is pinned.
+        p = MODEL_INFO["openrouter/qwen/qwen3.7-plus"]
+        assert p.cache_read_price_per_1M is not None
+        assert 0 < p.cache_read_price_per_1M < p.input_price_per_1M
         # Kimi's cache-read price is another multi-provider average
-        # (0.07 → 0.15 in the same sync); pin the discount, not the number.
+        # (0.07 → 0.15 in the 2026-10-13 sync); pin the discount, not the number.
         # k2.6: OpenRouter lists none for k2.5 since the 2026-11-28 sync.
         k = MODEL_INFO["openrouter/moonshotai/kimi-k2.6"]
         assert k.cache_read_price_per_1M is not None
@@ -429,7 +432,7 @@ class TestCachePricing:
     def test_calculate_cost_numeric_per_family(self):
         assert calculate_cost("gpt-5.5", 0, 0, 1_000_000, 0) == pytest.approx(1.00)
         assert calculate_cost("gpt-4o", 0, 0, 1_000_000, 0) == pytest.approx(1.25)
-        assert calculate_cost("o3", 0, 0, 1_000_000, 0) == pytest.approx(0.50)
+        assert calculate_cost("gpt-4.1", 0, 0, 1_000_000, 0) == pytest.approx(0.50)
         # 1M cached tokens is a prompt over 200K: gemini-3.1-pro-preview reads its cache
         # at $0.40 there ($0.20 up to 200K).  gemini-2.5-pro, which Google serves and
         # bills as gemini-3.8-flash since 2026-12-01, reads it at $0.075 at any size.

@@ -111,7 +111,10 @@ def test_stopped_merge_gives_the_task_its_worktree_back(tmp_path: Path) -> None:
         runner.start()
         deadline = time.monotonic() + 60
         while not marker.exists():
-            assert time.monotonic() < deadline, "the merge commit never started"
+            # A run that ended, or one still short of the merge, says where it is (F2 of 12-14).
+            reached = f"the merge commit never started after {len(requests)} model calls"
+            assert runner.is_alive(), f"the run ended: {reached}"
+            assert time.monotonic() < deadline, reached
             time.sleep(0.01)
         assert runner.ident is not None
         assert interrupt_tool_call(runner.ident, "commit_and_merge")

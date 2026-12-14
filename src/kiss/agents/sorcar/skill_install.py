@@ -29,6 +29,7 @@ import os
 import shutil
 import tempfile
 import threading
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any
 
@@ -37,11 +38,11 @@ from kiss.agents.sorcar.skill_rules import Finding
 from kiss.agents.sorcar.skills import (
     Skill,
     _parse_skill_file,
-    agents_user_skills_dir,
-    claude_user_skills_dir,
     discover_skills,
+    skill_dirs,
     user_skills_dir,
 )
+from kiss.core.file_lock import exclusive_file_lock
 
 logger = logging.getLogger(__name__)
 
@@ -53,11 +54,18 @@ _MAX_INSTALLS = 4
 _installing: set[str] = set()
 _installing_lock = threading.Lock()
 # What the last ``review`` reply said about a skill id (or about a
-# package): the digest of the files it was about, and its findings.
-# ``force`` installs those files and no others, because a repository
-# can change between the review and the user's answer to it.
+# package): the digest of the files it was about, its findings and
+# the reply's ``review``, which names the three together
+# (:func:`_review_id`).  The user's answer names that review and
+# installs those files and no others: a repository can change between
+# the review and the answer to it, and what a later check found, for
+# another page, is not what this user answered unless it found the
+# same.  A check that finds a serious problem leaves none.
 _MAX_REVIEWS = 64
-_reviews: dict[str, tuple[str, list[Finding]]] = {}
+_reviews: dict[str, tuple[str, list[Finding], str]] = {}
+# How long an install about to put its skill in place waits for
+# another change of the skills.
+_CHANGE_LOCK_SECONDS = 30.0
 
 
 def _skill_name(skill: Skill) -> str:
@@ -78,25 +86,40 @@ def _discover(work_dir: str) -> dict[str, Skill]:
     return discover_skills(work_dir)
 
 
-def _skills_dirs(work_dir: str) -> dict[str, Path]:
-    """Return the skills directory of each source whose skills the user may delete.
+def _changing(wait: bool) -> AbstractContextManager[bool]:
+    """Return the lock that whoever changes which skills there are holds meanwhile.
 
-    The user's own and those of the project in *work_dir*; not the
-    skills that come with Sorcar, an extension or a plugin.
+    A delete holds it from looking its skill up to removing it, an
+    install from its last look at the names in use to putting its
+    skill in place, in whichever process: a delete removes the folder
+    it found and not one installed under the name since, and an
+    install does not put its skill beside one that took the name
+    while it was checked.
+
+    Args:
+        wait: Whether to wait for another change that holds the lock,
+            for :data:`_CHANGE_LOCK_SECONDS` at most (``OSError``
+            after that).  An install does: it only adds, and looks at
+            what is there once it holds the lock.  A delete does not:
+            what it found after the wait could be a skill installed
+            since it was asked for, which nobody asked it to remove.
+
+    Returns:
+        The lock; its block gets whether it holds it, ``False`` only
+        without *wait*.
     """
-    project = Path(work_dir)
-    return {
-        "claude-user": claude_user_skills_dir(),
-        "agents-user": agents_user_skills_dir(),
-        "user": user_skills_dir(),
-        "claude-project": project / ".claude" / "skills",
-        "agents-project": project / ".agents" / "skills",
-        "project": project / ".kiss" / "skills",
-    }
+    return exclusive_file_lock(
+        Path(f"{user_skills_dir()}.lock"), blocking=wait, timeout=_CHANGE_LOCK_SECONDS,
+    )
 
 
 def _deletable(skill: Skill, directories: dict[str, Path]) -> bool:
-    """Return whether *skill* is a folder directly inside the skills directory of its source."""
+    """Return whether *skill* is a folder directly inside the skills directory of its source.
+
+    One of *directories* (:func:`~kiss.agents.sorcar.skills.skill_dirs`):
+    the user's own and the project's, not the skills that come with
+    Sorcar, an extension or a plugin.
+    """
     directory = directories.get(skill.source)
     return directory is not None and skill.directory == directory / skill.name
 
@@ -135,10 +158,10 @@ def skills_reply(work_dir: str) -> dict[str, Any]:
     """
     try:
         skills = sorted(_discover(work_dir).values(), key=_skill_name)
+        directories = skill_dirs(work_dir)
     except (OSError, ValueError):
         message = "The skills could not be listed: the path of the work folder is not usable."
         return {"type": "skills", "skills": [], "error": message}
-    directories = _skills_dirs(work_dir)
     rows = [
         {
             "name": skill.name, "description": skill.description, "source": skill.source,
@@ -165,22 +188,32 @@ def delete_reply(name: str, source: str, work_dir: str) -> dict[str, Any]:
         symbolic link is unlinked, what it names is left alone), else
         ``message`` says why not: no such skill, a skill that comes
         with Sorcar, an extension or a plugin, a folder that could not
-        be removed, or a *work_dir* that is no usable path.
+        be removed, a *work_dir* that is no usable path, or another
+        delete or an install that is changing the skills right now.
+        The skill is looked up and removed with no other delete and no
+        install putting a skill in place in between
+        (:func:`_changing`): the folder that goes is the one that was
+        found.
     """
     ok = False
     shown = skill_check._one_line(name, 80)  # a name that is no skill's may be any text
     try:
-        skill = _discover(work_dir).get(name)
-        if skill is None or skill.source != source:
-            message = f"There is no skill named {shown} to delete."
-        elif not _deletable(skill, _skills_dirs(work_dir)):
-            message = (
-                f"The skill {shown} cannot be deleted: it comes with Sorcar, an extension or a "
-                "plugin."
-            )
-        else:
-            _remove(skill.directory)
-            ok, message = True, f"Deleted the skill {shown}."
+        with _changing(wait=False) as alone:
+            skill = _discover(work_dir).get(name) if alone else None
+            if not alone:
+                message = (
+                    f"The skill {shown} was not deleted: the skills are being changed. Try again."
+                )
+            elif skill is None or skill.source != source:
+                message = f"There is no skill named {shown} to delete."
+            elif not _deletable(skill, skill_dirs(work_dir)):
+                message = (
+                    f"The skill {shown} cannot be deleted: it comes with Sorcar, an extension "
+                    "or a plugin."
+                )
+            else:
+                _remove(skill.directory)
+                ok, message = True, f"Deleted the skill {shown}."
     except (OSError, ValueError) as error:
         message = f"The skill {shown} could not be deleted ({error})."
     logger.info("skill delete %s (%s): %s", shown, skill_check._one_line(source, 80), message)
@@ -198,31 +231,34 @@ def search_reply(query: str, work_dir: str) -> dict[str, Any]:
     Returns:
         ``{"type": "skillSearch", "query", "results", "error"}``: the
         rows of :func:`~kiss.agents.sorcar.skill_registry.search`, each
-        with ``installed`` (a skill of that name is available already),
-        or no rows and the ``error`` sentence of the registry or of
-        :func:`skills_reply`.
+        with ``installed`` (a skill of that name is available once
+        the registry has answered), or no rows and the ``error``
+        sentence of the registry or of :func:`skills_reply`.
     """
-    listed = skills_reply(work_dir)
-    error = listed["error"]
+    error = skills_reply(work_dir)["error"]
     rows: list[dict[str, Any]] = []
     if not error:
         try:
             rows = skill_registry.search(query)
         except skill_registry.RegistryError as failure:
             error = str(failure)
-    available = {row["name"] for row in listed["skills"]}
-    for row in rows:
-        row["installed"] = row["name"] in available
+    if rows:
+        # Listed anew: the registry may take a while to answer, and a skill
+        # deleted or installed meanwhile is not what the rows are shown beside.
+        available = {row["name"] for row in skills_reply(work_dir)["skills"]}
+        for row in rows:
+            row["installed"] = row["name"] in available
     return {"type": "skillSearch", "query": query, "results": rows, "error": error}
 
 
 def _reply(
-    skill: str, status: str, name: str, message: str, findings: list[Finding],
+    skill: str, status: str, name: str, message: str, findings: list[Finding], review: str = "",
 ) -> dict[str, Any]:
-    """Return the ``skillInstall`` event."""
+    """Return the ``skillInstall`` event; a ``review`` one names itself (:func:`_refusal`)."""
     return {
         "type": "skillInstall", "id": skill, "status": status, "name": name, "message": message,
         "findings": [dataclasses.asdict(finding) for finding in findings],
+        **({"review": review} if status == "review" else {}),
     }
 
 
@@ -243,13 +279,18 @@ def _digest(files: dict[str, bytes]) -> str:
     return digest.hexdigest()
 
 
-def _remember_review(skill: str, digest: str, findings: list[Finding]) -> None:
-    """Keep what a ``review`` reply said about *skill* for the ``force`` that may answer it."""
-    with _installing_lock:
-        _reviews.pop(skill, None)
-        _reviews[skill] = (digest, findings)
-        if len(_reviews) > _MAX_REVIEWS:
-            del _reviews[next(iter(_reviews))]  # the oldest
+def _review_id(key: str, digest: str, findings: list[Finding]) -> str:
+    """Return the ``review`` of a ``review`` reply about *key*: its files (*digest*) and *findings*.
+
+    Two checks of the same files need not find the same, so the files
+    alone do not say which review a user answers; and the same files
+    with the same findings are another review as another kind of
+    package (*key* says which), which the answer to this one is not for.
+    """
+    review = hashlib.sha256(f"{len(key.encode())} {key} {digest}".encode())
+    for finding in findings:
+        review.update(repr(dataclasses.astuple(finding)).encode())
+    return review.hexdigest()
 
 
 def _begin(key: str, name: str) -> str:
@@ -272,48 +313,68 @@ def _end(key: str) -> None:
         _installing.discard(key)
 
 
-def _reviewed(key: str, digest: str, force: bool) -> list[Finding] | None:
-    """Return the findings of the review that *force* answers, ``None`` when it answers none.
+def _reviewed(key: str, digest: str, review: str) -> list[Finding] | None:
+    """Return the findings of the review that the user answered, ``None`` when it answered none.
 
-    ``force`` answers the last ``review`` reply about *key*: the files
-    that reply was about (*digest*) are installed as they were checked,
-    any others are checked first.
+    *review* is the ``review`` of the reply the user answered (``""``
+    for a request that answers none).  It counts when it is the last
+    ``review`` reply about *key* and that one was about the files at
+    hand (*digest*): those files are installed as they were checked.
+    Any others, and the files of a review that a later check replaced,
+    are checked first.
     """
-    review = _reviews.get(key)
-    return review[1] if force and review and review[0] == digest else None
+    with _installing_lock:
+        remembered = _reviews.get(key)
+    if remembered and remembered[0] == digest and review == remembered[2]:
+        return remembered[1]
+    return None
 
 
 def _refusal(
-    key: str, name: str, digest: str, force: bool, approved: bool, findings: list[Finding],
-) -> tuple[str, str]:
-    """Return the status and the message of the reply when *findings* keep *name* out.
+    key: str, name: str, digest: str, review: str, approved: bool, findings: list[Finding],
+) -> tuple[str, str, str]:
+    """Return the status, message and ``review`` of the reply when *findings* keep *name* out.
 
     Args:
         key: What a review of the files is remembered under.
         name: What the message calls them.
         digest: The digest of the files.
-        force: The user answered a ``review`` reply.
+        review: The ``review`` of the reply the user answered, ``""``
+            for none.
         approved: That reply was about these files (:func:`_reviewed`).
         findings: What the check found, or what that reply had found.
 
     Returns:
-        ``("blocked", message)``, ``("review", message)`` (the review
-        is then remembered for the ``force`` that may answer it), or
-        ``("", "")`` when the findings allow the install.
+        ``("blocked", message, "")``, ``("review", message, review)``
+        (the review is then remembered for the answer that may follow
+        it), or ``("", "", "")`` when the findings allow the install.
+        A check that ran replaces what was remembered about *key*,
+        whatever it found: the answer to an earlier review that found
+        something else is checked again.
     """
+    if approved:
+        return "", "", ""
     status = skill_check.verdict(findings)
+    asked = _review_id(key, digest, findings) if status == "review" else ""
+    with _installing_lock:
+        replaced = _reviews.pop(key, None)
+        if asked:
+            _reviews[key] = (digest, findings, asked)
+            if len(_reviews) > _MAX_REVIEWS:
+                del _reviews[next(iter(_reviews))]  # the oldest
     if status == "blocked":
-        return status, f"{name} was not installed: the security check found a serious problem."
-    if status == "review" and not approved:
-        changed = force and key in _reviews
-        _remember_review(key, digest, findings)
-        return status, (
-            f"{name} was not installed: it changed after your review, and the security check "
+        return status, f"{name} was not installed: the security check found a serious problem.", ""
+    if not asked:
+        return "", "", ""
+    if not review or replaced is None:
+        message = f"{name} was not installed: the security check found something to review."
+    else:
+        what = "changed" if replaced[0] != digest else "was checked again"
+        message = (
+            f"{name} was not installed: it {what} after your review, and the security check "
             "found something to review again."
-            if changed else
-            f"{name} was not installed: the security check found something to review."
         )
-    return "", ""
+    return status, message, asked
 
 
 def _installed(name: str, approved: bool) -> str:
@@ -323,7 +384,7 @@ def _installed(name: str, approved: bool) -> str:
     return f"Installed {name}: the security check passed."
 
 
-def _install(skill: str, source: str, name: str, force: bool, work_dir: str) -> dict[str, Any]:
+def _install(skill: str, source: str, name: str, review: str, work_dir: str) -> dict[str, Any]:
     """Install the skill *name* of repository *source* (the body of :func:`install_reply`)."""
     listed = skills_reply(work_dir)
     if listed["error"]:
@@ -331,8 +392,9 @@ def _install(skill: str, source: str, name: str, force: bool, work_dir: str) -> 
     dest = user_skills_dir() / name
     # A name the agent already has, from any source, is what a search
     # row calls installed: the new skill would replace it unasked.
+    taken = f"A skill named {name} is already installed."
     if os.path.lexists(dest) or any(row["name"] == name for row in listed["skills"]):
-        return _reply(skill, "error", name, f"A skill named {name} is already installed.", [])
+        return _reply(skill, "error", name, taken, [])
     dest.parent.mkdir(parents=True, exist_ok=True)
     # Cleanup errors ignored: a leftover must not turn an install into a failure.
     with tempfile.TemporaryDirectory(
@@ -342,28 +404,35 @@ def _install(skill: str, source: str, name: str, force: bool, work_dir: str) -> 
             folder = skill_registry.fetch_skill(source, name, Path(staging))
             files = _staged_files(folder)
             digest = _digest(files)
-            findings = _reviewed(skill, digest, force)
+            findings = _reviewed(skill, digest, review)
             approved = findings is not None
             if findings is None:
                 findings = skill_check.check_skill(skill, files)
         except (skill_registry.RegistryError, skill_check.CheckError) as error:
             return _reply(skill, "error", name, str(error), [])
-        status, message = _refusal(skill, name, digest, force, approved, findings)
+        status, message, asked = _refusal(skill, name, digest, review, approved, findings)
         # Only now, after the rules bounded its frontmatter, is SKILL.md
         # parsed: a skill that discovery would skip is not installed.
         if not status and _parse_skill_file(folder / "SKILL.md", name, "user") is None:
             status = "error"
             message = "The skill's SKILL.md cannot be read or has no description."
         if not status:
-            # Fails when a file or a directory with files took the name
-            # while the check ran; an empty directory is replaced, and
-            # nothing is lost with it.
-            os.rename(folder, dest)
-            status, message = "installed", _installed(name, approved)
-    return _reply(skill, status, name, message, findings)
+            with _changing(wait=True):
+                # The check took a while: a skill that got the name from
+                # another source since would be replaced unasked, or hide
+                # the new one.
+                if name in _discover(work_dir):
+                    status, message = "error", taken
+                else:
+                    # Fails when a file or a directory with files took the name
+                    # while the check ran; an empty directory is replaced, and
+                    # nothing is lost with it.
+                    os.rename(folder, dest)
+                    status, message = "installed", _installed(name, approved)
+    return _reply(skill, status, name, message, findings, asked)
 
 
-def install_reply(skill: str, force: bool, work_dir: str) -> dict[str, Any]:
+def install_reply(skill: str, review: str, work_dir: str) -> dict[str, Any]:
     """Fetch, check and install a registry skill; return the ``skillInstall`` event.
 
     The skill's folder is unpacked from its GitHub repository into a
@@ -374,10 +443,12 @@ def install_reply(skill: str, force: bool, work_dir: str) -> dict[str, Any]:
 
     Args:
         skill: The registry id, ``owner/repo/skill``.
-        force: The user's answer to a ``review`` reply: install the
-            files that reply was about, without a second check.  Files
-            that changed since, or that no ``review`` reply of this
-            process was about, are checked as without *force*.  A
+        review: The user's answer to a ``review`` reply, that reply's
+            ``review``: install the files it was about, without a
+            second check.  ``""`` answers none.  Files that changed
+            since, or that the last ``review`` reply of this process
+            about the skill was not about (another page was shown a
+            later one), are checked as without an answer.  A
             ``blocked`` skill is never installed.
         work_dir: The folder whose project skills count as installed.
 
@@ -390,7 +461,8 @@ def install_reply(skill: str, force: bool, work_dir: str) -> dict[str, Any]:
         installs at once, a failed download, a skills directory that
         cannot be written, the check could not run, a ``SKILL.md`` the
         agent could not load); ``findings`` are the check's, the most
-        severe first.
+        severe first.  A ``review`` reply also has ``review``, which
+        names the files it is about for the request that answers it.
     """
     parsed = skill_registry.parse_skill_id(skill)
     if parsed is None:
@@ -403,7 +475,7 @@ def install_reply(skill: str, force: bool, work_dir: str) -> dict[str, Any]:
     if busy:
         return _reply(skill, "error", name, busy, [])
     try:
-        reply = _install(skill, source, name, force, work_dir)
+        reply = _install(skill, source, name, review, work_dir)
     # Whatever fails (a skills directory that cannot be written, a bug
     # in a check), nothing was installed and the page is told so.
     except Exception as error:  # noqa: BLE001

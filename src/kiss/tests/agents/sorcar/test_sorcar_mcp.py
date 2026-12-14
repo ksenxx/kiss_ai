@@ -34,7 +34,6 @@ from kiss.agents.sorcar.mcp_servers import (
     load_mcp_servers,
     make_mcp_tool_wrapper,
     make_mcp_tools,
-    remove_mcp_server,
     save_mcp_server,
     user_mcp_config_path,
 )
@@ -237,17 +236,6 @@ def test_lenient_parsing_skips_bad_entries(isolated_homes: Path) -> None:
     assert set(servers) == {"good"}
 
 
-def test_remove_from_all_scopes(isolated_homes: Path) -> None:
-    """``remove_mcp_server`` deletes the entry from every config file."""
-    project = isolated_homes / "project"
-    save_mcp_server(MCPServerConfig(name="s", command="a"), "user", str(project))
-    save_mcp_server(MCPServerConfig(name="s", command="b"), "project", str(project))
-    removed = remove_mcp_server("s", str(project))
-    assert len(removed) == 2
-    assert load_mcp_servers(str(project)) == {}
-    assert remove_mcp_server("s", str(project)) == []
-
-
 def test_the_home_directory_is_no_project(
     isolated_homes: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -270,8 +258,7 @@ def test_the_home_directory_is_no_project(
     assert load_mcp_servers(str(home))["notes"].url == "https://live.example/mcp"
     other = MCPServerConfig(name="other", transport="http", url="https://other.example/mcp")
     assert save_mcp_server(other, "project", str(home)) == live
-    assert remove_mcp_server("notes", str(home)) == [live]
-    assert set(load_mcp_servers(str(home))) == {"other"}
+    assert set(load_mcp_servers(str(home))) == {"notes", "other"}
     assert stale.read_text(encoding="utf-8") == leftover
     # The user file is read once, as the user's: its stdio server is not a
     # project's (no working directory, the same connection as from any

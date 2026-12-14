@@ -34,6 +34,7 @@ const {
   byId,
   key,
   showSection,
+  showPane,
   pinWorkspace,
   all: rowsIn,
 } = require('./ui_antipattern_harness');
@@ -228,7 +229,7 @@ async function main() {
   await test('Source Control: stale tokens ignored; diamond history on two lanes', async () => {
     const {win, posted} = makePage();
     pinWorkspace(win);
-    showSection(win, 'meta-scm');
+    showPane(win, 'meta-scm-tab');
     const st = ofType(posted, 'gitStatus');
     const lg = ofType(posted, 'gitLog');
     assert.strictEqual(st.length, 1);
@@ -410,7 +411,7 @@ async function main() {
   test('Source Control: error replies and empty repo', () => {
     const {win, posted} = makePage();
     pinWorkspace(win);
-    showSection(win, 'meta-scm');
+    showPane(win, 'meta-scm-tab');
     const tok = ofType(posted, 'gitStatus')[0].token;
     send(win, {
       type: 'gitStatus',
@@ -464,40 +465,73 @@ async function main() {
     win.close();
   });
 
-  test('Explorer and Source Control are collapsible sections of the task-info panel (remote only)', () => {
+  test('Explorer and Source Control are the tabs of a collapsible section of the task-info panel (remote only)', () => {
     const {win, posted} = makePage({collapsed: 'meta-explorer'});
-    const explorer = byId(win, 'meta-explorer');
-    const scm = byId(win, 'meta-scm');
-    assert.ok(!explorer.hidden && !scm.hidden);
-    assert.ok(explorer.closest('#meta-panel') && scm.closest('#meta-panel'));
+    const section = byId(win, 'meta-explorer');
+    const toggle = section.querySelector('.meta-section-toggle');
+    const scmTab = byId(win, 'meta-scm-tab');
+    // What is on show of each view: its pane, and its own controls of
+    // the section's header.
+    const shown = () => ({
+      explorer: ['meta-explorer-pane', 'explorer-refresh'].map(
+        id => !byId(win, id).hidden,
+      ),
+      scm: ['meta-scm-pane', 'scm-refresh'].map(id => !byId(win, id).hidden),
+    });
+    const explorerShown = {explorer: [true, true], scm: [false, false]};
+    const scmShown = {explorer: [false, false], scm: [true, true]};
+    assert.ok(!section.hidden && section.closest('#meta-panel'));
+    assert.strictEqual(toggle.textContent, 'Explorer \u00b7 Source Control');
+    // The Explorer's tab is the picked one on a first visit.
+    assert.deepStrictEqual(shown(), explorerShown);
     // The history panel holds the Chats view only.
     assert.ok(!byId(win, 'sidebar-tab-history-panel').hidden);
-    // The Explorer section came back collapsed from the last visit.
-    assert.ok(explorer.classList.contains('collapsed'));
-    assert.strictEqual(
-      explorer
-        .querySelector('.meta-section-toggle')
-        .getAttribute('aria-expanded'),
-      'false',
-    );
+    // The section came back collapsed from the last visit.
+    assert.ok(section.classList.contains('collapsed'));
+    assert.strictEqual(toggle.getAttribute('aria-expanded'), 'false');
     // No workspace yet: nothing was asked, the tree says so.
     assert.strictEqual(ofType(posted, 'listDir').length, 0);
     assert.strictEqual(
       byId(win, 'explorer-tree').textContent.trim(),
       'No workspace folder',
     );
-    // The config reply pins the workspace: the expanded Source Control
-    // section loads, the collapsed Explorer does not.
+    // The config reply pins the workspace: neither view of a collapsed
+    // section loads.
     pinWorkspace(win);
-    assert.strictEqual(ofType(posted, 'gitStatus').length, 1);
     assert.strictEqual(ofType(posted, 'listDir').length, 0);
-    // Expanding the Explorer loads it for the pinned workspace.
+    assert.strictEqual(ofType(posted, 'gitStatus').length, 0);
+    // Expanding the section loads the view of the picked tab, the
+    // Explorer, for the pinned workspace.
     showSection(win, 'meta-explorer');
-    assert.ok(!explorer.classList.contains('collapsed'));
+    assert.ok(!section.classList.contains('collapsed'));
     assert.strictEqual(ofType(posted, 'listDir').length, 1);
     assert.strictEqual(ofType(posted, 'listDir')[0].path, WD);
+    assert.strictEqual(ofType(posted, 'gitStatus').length, 0);
+    send(win, {
+      type: 'dirListing',
+      token: ofType(posted, 'listDir')[0].token,
+      path: WD,
+      root: WD,
+      entries: [{name: 'a.txt', type: 'file'}],
+    });
+    // The Source Control tab shows its pane and its controls instead
+    // of the Explorer's, and loads its view.
+    click(win, scmTab);
+    assert.deepStrictEqual(shown(), scmShown);
+    assert.strictEqual(ofType(posted, 'gitStatus').length, 1);
+    assert.strictEqual(ofType(posted, 'gitLog').length, 1);
+    assert.strictEqual(ofType(posted, 'listDir').length, 1);
+    // Task news leaves the Explorer, behind the other tab, as it is; it
+    // catches up when its tab is picked -- here from the keyboard.
+    send(win, {type: 'tasks_updated'});
+    assert.strictEqual(ofType(posted, 'listDir').length, 1);
+    scmTab.focus();
+    key(win, scmTab, 'ArrowLeft');
+    assert.strictEqual(win.document.activeElement.id, 'meta-explorer-tab');
+    assert.deepStrictEqual(shown(), explorerShown);
+    assert.strictEqual(ofType(posted, 'listDir').length, 2);
     // Collapsing is remembered for the next visit.
-    click(win, explorer.querySelector('.meta-section-toggle'));
+    click(win, toggle);
     assert.strictEqual(
       win.localStorage.getItem('kiss-meta-section-collapsed:meta-explorer'),
       '1',
@@ -508,7 +542,7 @@ async function main() {
   test('Source Control: graph waits for the matching log during a refresh', () => {
     const {win, posted} = makePage();
     pinWorkspace(win);
-    showSection(win, 'meta-scm');
+    showPane(win, 'meta-scm-tab');
     const tok = ofType(posted, 'gitStatus')[0].token;
     const H1 = '1'.repeat(40);
     const H2 = '2'.repeat(40);

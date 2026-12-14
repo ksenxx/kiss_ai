@@ -6,8 +6,7 @@
 // End-to-end tests for the right sidebar's Schedule, Apps (headed
 // "Connectors" on the page), Spend and Recommendations subpanels and
 // for the machine registry of the chat header's drop-down, which is
-// asked with them (the sidebarpanels block of media/main.js; the Users
-// subpanel has its own suite, usersPanel.test.js):
+// asked with them (the sidebarpanels block of media/main.js):
 //
 // * a daemon (re)connect requests getCronJobs + getMachines +
 //   getAppsStatus + getSkills and a getPackages for the extensions
@@ -23,17 +22,25 @@
 //   run, tooltip with the prompt or command and the last outcome) or
 //   the empty-state hint;
 // * appsStatus replies render a grid of logo tiles, connected apps
-//   first: a brand's glyph on its colour or a monogram, greyed out and
-//   a button for an app that is not connected; the status line is the
-//   "N of M connected" count or the failure hint, and names the tile
-//   under the pointer or with the keyboard focus;
+//   first: each a button with a brand's glyph on its colour or a
+//   monogram, greyed out for an app that is not connected; the status
+//   line is the "N of M connected" count or the failure hint, and
+//   names the tile under the pointer or with the keyboard focus;
 // * the refresh buttons re-request (apps with refresh: true, spinning
 //   until the reply);
-// * clicking an app that is not connected launches the connect task:
-//   a new internal tab that submits the prompt (drawer closed); while
-//   the app waits to be connected (at most 30 minutes) polls re-probe.
-//   A finger cannot hover: its first tap names the app and its second
-//   connects it, also on a page whose mouse can.
+// * a click on a tile (a finger's first tap too) opens the window of
+//   the app's accounts in the grid, under the tile's row: a row per
+//   account with "Stop channel" or "Use for tasks" and the trash,
+//   whose Delete / Cancel question disconnects that account
+//   (appAction, on that account alone), each row keeping its question,
+//   its buttons and the keyboard while what it shows stays the same;
+//   what went wrong with an action is told of its account until the
+//   account is acted on again or found changed;
+// * "Add account" asks for the account's name and launches the
+//   connect task: a new internal tab that submits the prompt (drawer
+//   closed), which names an account other than `default` as JSON
+//   text; while an account waits to be connected (at most 30 minutes)
+//   polls re-probe.
 
 'use strict';
 
@@ -82,7 +89,9 @@ const test = withTeardown(runTest, closeWindows);
  * when the browser could not fetch it.
  */
 function makePage(opts) {
-  const {desktop = true, sockets, logos = true} = opts || {};
+  // `pane`: the page has a place for the Machines pane
+  // (#meta-machines-pane), and, when 'mounted', the pane's script.
+  const {desktop = true, sockets, logos = true, pane} = opts || {};
   let intervals;
   let tick;
   // jsdom has no ResizeObserver: record the observers so a test can
@@ -90,11 +99,17 @@ function makePage(opts) {
   const observers = [];
   const {win, posted} = makeChatPage({
     bodyClass: 'remote-chat',
-    extraScripts: logos
+    extraScripts: (logos
       ? ['marked.min.js', 'connectorLogos.js']
-      : ['marked.min.js'],
+      : ['marked.min.js']
+    ).concat(pane === 'mounted' ? ['machinesPane.js'] : []),
     sourceUrl: 'sidebarpanels-main.js',
     beforeScripts(win) {
+      if (pane) {
+        const place = win.document.createElement('div');
+        place.id = 'meta-machines-pane';
+        win.document.body.appendChild(place);
+      }
       stubRaf(win);
       freezeClock(win, NOW);
       ({intervals, tick} = fakeIntervals(win));
@@ -145,12 +160,12 @@ function rowButtonLabels(row) {
 }
 
 /**
- * The buttons of subpanel *id*'s header, in order: the fold toggle by
- * its text, the others by their aria-label.
+ * The buttons on show in the header of section *id*, in order: the
+ * fold toggle by its text, the others by their aria-label.
  */
 function headerButtons(win, id) {
   return Array.from(
-    el(win, id).querySelectorAll('.meta-section-hdr button'),
+    el(win, id).querySelectorAll('.meta-section-hdr button:not([hidden])'),
     b => b.getAttribute('aria-label') || b.textContent.trim(),
   );
 }
@@ -166,50 +181,86 @@ function slackButton(win) {
 }
 
 /**
- * The question the Connectors grid asks about a connected app: its box
- * in the grid (null when nothing is asked).
+ * The window of an app's accounts: its box in the Connectors grid
+ * (null when none is open).
  */
-function appQuestion(win) {
-  return win.document.querySelector('#meta-apps-list > .app-ask');
+function appWindow(win) {
+  return win.document.querySelector('#meta-apps-list > .app-accounts');
 }
 
-/** The question's buttons, in order. */
-function questionButtons(win) {
-  return Array.from(appQuestion(win).querySelectorAll('button'));
+/** Click the tile of app *name*; the window that is open after it. */
+function clickApp(win, name) {
+  appTile(win, name).firstChild.click();
+  return appWindow(win);
 }
 
-/** The labels of the question's buttons, in order. */
-function questionLabels(win) {
-  return questionButtons(win).map(b => b.textContent);
+/** The open window's control of class *cls* (its close button, "Add account", a line of it). */
+function inWindow(win, cls) {
+  return appWindow(win).querySelector('.' + cls);
 }
 
-/** Press the question's button labelled *label*. */
-function pressQuestion(win, label) {
-  questionButtons(win)
-    .find(b => b.textContent === label)
-    .click();
+/**
+ * What the open window lists: per row the account, the line under it
+ * and the texts of its buttons that are on show (the trash, which has
+ * none, as "trash").
+ */
+function accountRows(win) {
+  return Array.from(appWindow(win).querySelectorAll('.app-account'), row => [
+    row.dataset.rowKey,
+    row.children.length > 1 ? row.lastChild.textContent : '',
+    Array.from(row.querySelectorAll('button'))
+      .filter(b => ![b, b.parentElement].some(e => e.style.display === 'none'))
+      .map(b => b.textContent || 'trash'),
+  ]);
+}
+
+/** The row of *account* in the open window (undefined when it has none). */
+function accountRow(win, account) {
+  return Array.from(appWindow(win).querySelectorAll('.app-account')).find(
+    row => row.dataset.rowKey === account,
+  );
+}
+
+/** The button with *text* ('' for the trash) in the row of *account*. */
+function accountButton(win, account, text) {
+  return Array.from(accountRow(win, account).querySelectorAll('button')).find(
+    b => b.textContent === text,
+  );
+}
+
+/**
+ * "Add account" in the open window, then the form's Add, with *name*
+ * typed first unless it is left as the form has it; the form.  An
+ * app that holds one account has no form (null): the button itself
+ * launched the sign-in.
+ */
+function addAccount(win, name) {
+  inWindow(win, 'app-accounts-add').click();
+  const form = appWindow(win).querySelector('form');
+  if (!form) return null;
+  if (name !== undefined) typeAccount(win, name);
+  form.querySelector('.sidebar-inline-form-save').click();
+  return form;
+}
+
+/** Type *text* as the name in the open window's form; the form's hint. */
+function typeAccount(win, text) {
+  const field = appWindow(win).querySelector('form').elements.account;
+  field.value = text;
+  field.dispatchEvent(new win.Event('input', {bubbles: true}));
+  return inWindow(win, 'app-account-hint').textContent;
+}
+
+/** Press Escape where the keyboard is. */
+function pressEscape(win) {
+  win.document.activeElement.dispatchEvent(
+    new win.KeyboardEvent('keydown', {key: 'Escape', bubbles: true}),
+  );
 }
 
 /** The Connectors status line's text. */
 function appsStatus(win) {
   return el(win, 'meta-apps-status').textContent;
-}
-
-/**
- * Click *target* with a pointer of *pointerType* ('mouse', 'touch' for
- * a finger, 'pen'): the pointer goes down, then the click a browser
- * makes of it (its first, so `detail` is 1; a key's click has 0).
- */
-function pointerClick(win, target, pointerType) {
-  target.dispatchEvent(
-    new win.PointerEvent('pointerdown', {bubbles: true, pointerType}),
-  );
-  target.dispatchEvent(new win.MouseEvent('click', {bubbles: true, detail: 1}));
-}
-
-/** Tap *target* as a finger does. */
-function tap(win, target) {
-  pointerClick(win, target, 'touch');
 }
 
 /**
@@ -246,10 +297,9 @@ function iso(offsetMinutes) {
   return NOW + offsetMinutes * 60000;
 }
 
-// The Schedule subpanel's Pacific-time rendering of a run time.
-function pt(t) {
+// The Schedule subpanel's rendering of a run time: the viewer's own zone.
+function runTime(t) {
   return new Intl.DateTimeFormat('en-US', {
-    timeZone: 'America/Los_Angeles',
     weekday: 'short',
     month: 'short',
     day: 'numeric',
@@ -286,9 +336,10 @@ const APPS = [
 ];
 
 /**
- * APPS with Slack connected, as the daemon reports an app that has a
- * gateway mode (`gateway`) with its task channel: *channel* is the
- * chats it takes tasks from and its last check's error, or null.
+ * APPS with Slack connected, as a daemon older than accounts reports
+ * an app that has a gateway mode (`gateway`) with its task channel:
+ * *channel* is the chats it takes tasks from and its last check's
+ * error, or null.
  */
 function appsWithSlack(channel) {
   return APPS.map(a =>
@@ -296,6 +347,26 @@ function appsWithSlack(channel) {
       ? {...a, authenticated: true, gateway: true, channel: channel}
       : a,
   );
+}
+
+/**
+ * APPS as a daemon reports them with their accounts: Slack, which has
+ * a gateway mode, with *accounts* ([name, channel] each, the channel
+ * as for appsWithSlack), connected when it has one; any other app
+ * with `default` when it is connected.
+ */
+function appsWithAccounts(...accounts) {
+  return APPS.map(a => {
+    const slack = a.name === 'slack';
+    const own = slack ? accounts : a.authenticated ? [['default', null]] : [];
+    return {
+      ...a,
+      authenticated: slack ? own.length > 0 : a.authenticated,
+      gateway: slack,
+      oneAccount: '',
+      accounts: own.map(([name, channel]) => ({name, channel})),
+    };
+  });
 }
 
 const MACHINES = [
@@ -523,12 +594,18 @@ async function main() {
     const {win} = makePage();
     send(win, {type: 'cronJobs', jobs: []});
     // A job is scheduled by asking for it in the chat: the header has
-    // no add button for the hint to point at.
+    // no add button for the hint to point at.  Of the section's three
+    // refresh buttons it shows the one of the tab that is picked.
     assert.strictEqual(
       el(win, 'meta-schedule-status').textContent,
       'No scheduled jobs. Ask Sorcar to schedule one, e.g. "every morning at 9 summarize my email".',
     );
-    eq(headerButtons(win, 'meta-schedule'), ['Schedule', 'Refresh schedule']);
+    const TITLE = 'Connectors \u00b7 Schedule \u00b7 Spend';
+    eq(headerButtons(win, 'meta-apps'), [TITLE, 'Refresh connectors']);
+    el(win, 'meta-schedule-tab').click();
+    eq(headerButtons(win, 'meta-apps'), [TITLE, 'Refresh schedule']);
+    el(win, 'meta-spend-tab').click();
+    eq(headerButtons(win, 'meta-apps'), [TITLE, 'Refresh spend']);
     assert.strictEqual(el(win, 'meta-schedule-list').children.length, 0);
     send(win, {type: 'cronJobs', jobs: 'bogus'});
     assert.match(
@@ -579,7 +656,7 @@ async function main() {
       rows[0].querySelector('.sidebar-panel-name').textContent,
       'Digest',
     );
-    assert.strictEqual(sub(rows[0]), `next ${pt(times.a)} (in 5m)`);
+    assert.strictEqual(sub(rows[0]), `next ${runTime(times.a)} (in 5m)`);
     assert.strictEqual(rows[0].dataset.tooltip, 'do it\n\nLast run: ok');
     assert.strictEqual(
       rows[0].title,
@@ -588,32 +665,55 @@ async function main() {
     );
     assert.strictEqual(badge(rows[0]), '');
     assert.strictEqual(badge(rows[1]), 'running');
-    assert.strictEqual(sub(rows[1]), `next ${pt(times.b)} (in 3h)`);
+    assert.strictEqual(sub(rows[1]), `next ${runTime(times.b)} (in 3h)`);
     assert.strictEqual(rows[1].dataset.tooltip, '$ rsync -a src dst');
-    assert.strictEqual(sub(rows[2]), `next ${pt(times.c)} (in 3d)`);
-    assert.strictEqual(sub(rows[3]), `next ${pt(times.d)} (now)`);
+    assert.strictEqual(sub(rows[2]), `next ${runTime(times.c)} (in 3d)`);
+    assert.strictEqual(sub(rows[3]), `next ${runTime(times.d)} (now)`);
     assert.strictEqual(sub(rows[4]), null, 'no next run: no second line');
     assert.ok(rows[5].classList.contains('paused'));
     assert.strictEqual(badge(rows[5]), 'paused');
-    assert.strictEqual(sub(rows[5]), `last ${pt(times.f)} (2h ago)`);
+    assert.strictEqual(sub(rows[5]), `last ${runTime(times.f)} (2h ago)`);
     assert.strictEqual(sub(rows[6]), null, 'never ran: no second line');
   });
 
-  await test('Schedule run times are Pacific time whatever the viewer zone', () => {
-    const {win} = makePage();
-    // 2026-09-27 12:00 UTC is 5:00 AM PDT; 2026-12-01 17:00 UTC is 9:00 AM PST.
-    send(win, {
-      type: 'cronJobs',
-      jobs: [
-        job({id: 's', name: 'Summer', nextRunAt: Date.UTC(2026, 8, 27, 12, 0)}),
-        job({id: 'w', name: 'Winter', nextRunAt: Date.UTC(2026, 11, 1, 17, 0)}),
+  await test("Schedule run times are shown in the viewer's time zone, with its name", () => {
+    // 2026-09-27 12:00 UTC is 5:00 AM PDT and 9:00 PM in Tokyo;
+    // 2026-12-01 17:00 UTC is 9:00 AM PST and 2:00 AM the next day in Tokyo.
+    const zones = [
+      [
+        'America/Los_Angeles',
+        /^next Sun, Sep 27, 5:00\s?AM PDT \(/,
+        /^next Tue, Dec 1, 9:00\s?AM PST \(/,
       ],
-    });
-    const subs = Array.from(el(win, 'meta-schedule-list').children).map(
-      r => r.querySelector('.sidebar-panel-sub').textContent,
-    );
-    assert.match(subs[0], /^next Sun, Sep 27, 5:00\s?AM PDT \(/);
-    assert.match(subs[1], /^next Tue, Dec 1, 9:00\s?AM PST \(/);
+      [
+        'Asia/Tokyo',
+        /^next Sun, Sep 27, 9:00\s?PM GMT\+9 \(/,
+        /^next Wed, Dec 2, 2:00\s?AM GMT\+9 \(/,
+      ],
+    ];
+    const savedTz = process.env.TZ;
+    try {
+      for (const [zone, summer, winter] of zones) {
+        process.env.TZ = zone; // a page reads its zone when its script loads
+        const {win} = makePage();
+        send(win, {
+          type: 'cronJobs',
+          jobs: [
+            job({id: 's', name: 'Summer', nextRunAt: Date.UTC(2026, 8, 27, 12, 0)}),
+            job({id: 'w', name: 'Winter', nextRunAt: Date.UTC(2026, 11, 1, 17, 0)}),
+          ],
+        });
+        const subs = Array.from(el(win, 'meta-schedule-list').children).map(
+          r => r.querySelector('.sidebar-panel-sub').textContent,
+        );
+        assert.match(subs[0], summer, zone);
+        assert.match(subs[1], winter, zone);
+        win.close();
+      }
+    } finally {
+      if (savedTz === undefined) delete process.env.TZ;
+      else process.env.TZ = savedTz;
+    }
   });
 
   await test('Schedule rows: edit, run now, pause / resume, copy and delete buttons', () => {
@@ -781,6 +881,43 @@ async function main() {
       el(win, 'meta-schedule-list').querySelector('.sidebar-item-confirm'),
       null,
     );
+    // W3 audit 2026-12-13: two removals on their way at once.  A
+    // rebuild kept the first open question alone, so a poll's reply,
+    // or the reply to the first job's removal, gave the second row a
+    // live trash again and its job a second removal.  The question of
+    // a third row, not answered yet, is withdrawn under the others.
+    const three = ['a', 'b', 'c'].map(id => job({id}));
+    send(win, {type: 'cronJobs', jobs: three});
+    const rowOf = id =>
+      Array.from(el(win, 'meta-schedule-list').children).find(
+        r => r.dataset.rowKey === id,
+      );
+    const yes = id => rowOf(id).querySelector('.sidebar-confirm-yes');
+    posted.length = 0;
+    for (const id of ['a', 'b']) {
+      button(rowOf(id), 'Delete the job').click();
+      yes(id).click();
+    }
+    button(rowOf('c'), 'Delete the job').click();
+    send(win, {type: 'cronJobs', jobs: three});
+    assert.ok(yes('a').disabled, 'the first stays spent across a poll');
+    assert.ok(yes('b').disabled, 'BUG - a poll re-armed the second removal');
+    assert.strictEqual(
+      rowOf('c').querySelector('.sidebar-item-confirm').style.display,
+      'none',
+    );
+    const others = {type: 'cronJobs', jobs: three.slice(1), action: 'remove'};
+    send(win, {...others, jobId: 'a'});
+    assert.ok(yes('b').disabled, "BUG - another job's reply re-armed it");
+    yes('b').click();
+    eq(
+      ofType(posted, 'cronAction').map(m => m.jobId),
+      ['a', 'b'],
+      'each removal is posted once',
+    );
+    // Its own refusal alone gives it a live Delete back.
+    send(win, {...others, jobId: 'b', error: 'job is already running'});
+    assert.ok(!yes('b').disabled);
   });
 
   await test('Schedule rows: the edit button opens an in-place editor that saves or cancels', () => {
@@ -1194,6 +1331,90 @@ async function main() {
     assert.strictEqual(form(), null, 'the reply closes the editor');
   });
 
+  // W3 audit 2026-12-13: the fields of an editor are live while the
+  // daemon is away.  An update saved as the connection went is sent
+  // once it is back; its reply locked and then closed the editor,
+  // with what the user had typed into it since.
+  await test('Schedule: an editor changed while the daemon was away outlives the reply to the update saved before', async () => {
+    const sockets = [];
+    const {win} = makePage({sockets});
+    sockets[0].fireOpen();
+    sockets[0].fireMessage({type: 'auth_ok'});
+    sockets[0].fireMessage({type: 'pong'});
+    await settle();
+    const listing = name => ({
+      type: 'cronJobs',
+      jobs: [job({id: 'a', name})],
+    });
+    const reply = (name, generation) => ({
+      ...listing(name),
+      action: 'update',
+      jobId: 'a',
+      error: '',
+      generation,
+    });
+    const list = el(win, 'meta-schedule-list');
+    const sent = () =>
+      sockets
+        .flatMap(frames)
+        .filter(f => f.type === 'cronAction')
+        .map(f => [f.name, f.generation]);
+    const form = () => list.querySelector('form.sidebar-inline-form');
+    const save = () => form().querySelector('.sidebar-inline-form-save');
+    sockets[0].fireMessage(listing('Digest'));
+    list.querySelector('[aria-label="Edit the job"]').click();
+    form().elements.name.value = 'Nightly';
+    // Saved as the socket closes: the update waits in the transport.
+    sockets[0].readyState = win.WebSocket.CLOSING;
+    save().click();
+    sockets[0].fireClose();
+    form().elements.name.value = 'Evening';
+    win.dispatchEvent(new win.Event('focus'));
+    sockets[1].fireOpen();
+    sockets[1].fireMessage({type: 'auth_ok'});
+    sockets[1].fireMessage({type: 'pong'});
+    eq(sent(), [['Nightly', 1]], 'what was saved goes out, once');
+    assert.ok(
+      !save().disabled && !form().elements.name.disabled,
+      'BUG - the newer draft is locked behind the older update',
+    );
+    // Neither a poll's reply nor the older update's closes the draft.
+    sockets[1].fireMessage(listing('Digest'));
+    sockets[1].fireMessage(reply('Nightly', 1));
+    assert.ok(form(), 'BUG - the reply to the older update closed the draft');
+    eq(form().elements.name.value, 'Evening');
+    eq(list.querySelector('.sidebar-panel-name').textContent, 'Nightly');
+    save().click();
+    eq(
+      sent(),
+      [
+        ['Nightly', 1],
+        ['Evening', 2],
+      ],
+      'the draft is saved in its turn',
+    );
+    sockets[1].fireMessage(reply('Evening', 2));
+    assert.strictEqual(form(), null, 'its own reply closes the editor');
+    // Nor is the editor opened in place of one cancelled meanwhile the
+    // update's: its reply leaves that one alone as well.
+    list.querySelector('[aria-label="Edit the job"]').click();
+    form().elements.name.value = 'Morning';
+    sockets[1].readyState = win.WebSocket.CLOSING;
+    save().click();
+    sockets[1].fireClose();
+    form().querySelector('[data-inline-cancel]').click();
+    list.querySelector('[aria-label="Edit the job"]').click();
+    win.dispatchEvent(new win.Event('focus'));
+    sockets[2].fireOpen();
+    sockets[2].fireMessage({type: 'auth_ok'});
+    sockets[2].fireMessage({type: 'pong'});
+    eq(sent()[2], ['Morning', 3]);
+    assert.ok(!save().disabled);
+    sockets[2].fireMessage(reply('Morning', 3));
+    assert.ok(form() && !save().disabled, 'the editor opened since stays');
+    eq(list.querySelector('.sidebar-panel-name').textContent, 'Morning');
+  });
+
   await test('each Schedule row copies its exact task and shows it in the tooltip', async () => {
     const {win} = makePage();
     const {writes} = stubClipboard(win);
@@ -1201,7 +1422,7 @@ async function main() {
     // clipboard and the tooltip get it verbatim, never a summary.
     const prompt =
       'Call the run_agent tool IMMEDIATELY with:\n' +
-      "  agent = 'src/kiss/agents/seas/rsi7d_sea.py'\n" +
+      "  agent = 'src/kiss/agents/seas/sweep_sea.py'\n" +
       '  task  = "all. Work inside this checkout."\n\n' +
       "Use 'claude-fable-5-1' for all tasks.";
     send(win, {
@@ -1209,7 +1430,7 @@ async function main() {
       jobs: [
         job({
           id: 'p',
-          name: 'Weekly rsi7d',
+          name: 'Weekly sweep',
           what: prompt,
           lastStatus: 'ok in 12m',
         }),
@@ -1354,15 +1575,15 @@ async function main() {
   // this case keeps its code (the focus refresh and a chat's own pick
   // included) under the sidebarPanels.coverage.js gate, which runs this
   // file alone.
-  await test('Machines: the chat header drop-down lists the reachable ones, marks a remote pick, and a focus refreshes the list', () => {
+  await test('Machines: the chat header drop-down lists every registered one, marks a remote pick, and a focus refreshes the list', () => {
     const {win, posted} = makePage();
     const select = el(win, 'chat-machine');
     send(win, {type: 'configData', config: {}, machine: 'laptop'});
     send(win, {type: 'machines', machines: MACHINES, checkedAt: 1});
     eq(
       Array.from(select.options).map(o => o.value),
-      ['', 'gpu-box'],
-      'this machine, then the reachable registered ones',
+      ['', 'gpu-box', 'office'],
+      'this machine, then every registered one',
     );
     pickMachine(win, 'gpu-box');
     assert.ok(select.classList.contains('remote'));
@@ -1413,6 +1634,150 @@ async function main() {
     );
   });
 
+  await test('Machines: the drop-down marks a machine that does not answer or is gone, and says why once it is chosen', () => {
+    const {win} = makePage();
+    const select = el(win, 'chat-machine');
+    const usual = select.title;
+    const texts = () => Array.from(select.options).map(o => o.textContent);
+    const office = fields =>
+      MACHINES.map(m => (m.name === 'office' ? {...m, ...fields} : m));
+    // The pick restored at load is not presumed dead before a reply.
+    send(win, {
+      type: 'configData',
+      config: {last_machine: 'office'},
+      machine: 'laptop',
+    });
+    eq(texts(), ['laptop', 'office']);
+    assert.ok(!select.classList.contains('down'));
+    assert.strictEqual(select.title, usual);
+    send(win, {type: 'machines', machines: MACHINES, checkedAt: 1});
+    eq(texts(), ['laptop', 'gpu-box', 'office-pc (not reachable)']);
+    assert.ok(select.classList.contains('down'));
+    assert.strictEqual(
+      select.title,
+      'office-pc does not answer: office: ssh exited',
+    );
+    send(win, {type: 'machines', machines: office({error: ''}), checkedAt: 2});
+    assert.strictEqual(select.title, 'office-pc does not answer');
+    // Listed by the daemon before its ping: no verdict yet.
+    send(win, {
+      type: 'machines',
+      machines: office({status: 'checking', error: ''}),
+      checkedAt: 3,
+    });
+    eq(texts(), ['laptop', 'gpu-box', 'office-pc']);
+    assert.ok(!select.classList.contains('down'));
+    assert.strictEqual(select.title, usual);
+    // Removed from the registry: gone from the list, but the pick of
+    // the chat on screen is kept and says what happened.
+    send(win, {
+      type: 'machines',
+      machines: MACHINES.filter(m => m.name !== 'office'),
+      checkedAt: 4,
+    });
+    eq(texts(), ['laptop', 'gpu-box', 'office-pc (removed)']);
+    assert.ok(select.classList.contains('down'));
+    assert.strictEqual(
+      select.title,
+      'office-pc is not registered on this machine',
+    );
+    pickMachine(win, '');
+    eq(texts(), ['laptop', 'gpu-box']);
+    assert.strictEqual(select.title, usual);
+  });
+
+  await test('Machines: a machine that is renamed keeps the chat that was headed to it', () => {
+    const {win} = makePage();
+    const select = el(win, 'chat-machine');
+    send(win, {type: 'configData', config: {}, machine: 'laptop'});
+    send(win, {type: 'machines', machines: MACHINES, checkedAt: 1});
+    // A new chat the daemon bound to office, for which gpu-box is
+    // picked: the pick is the page's to remember until a task is sent.
+    const fresh = win._testApi.getActiveTabId();
+    send(win, {type: 'tabMachine', tabId: fresh, machine: 'office'});
+    pickMachine(win, 'gpu-box');
+    assert.strictEqual(win._testApi.getActiveTabId(), fresh);
+    assert.strictEqual(select.value, 'gpu-box');
+    // The daemon tells every page of the rename with the list.
+    const renamed = MACHINES.map(m =>
+      m.name === 'gpu-box' ? {...m, name: 'lab'} : m,
+    );
+    send(win, {
+      type: 'machines',
+      machines: renamed,
+      renamed: {name: 'gpu-box', newName: 'lab'},
+    });
+    assert.strictEqual(select.value, 'lab');
+    eq(
+      Array.from(select.options).map(o => o.textContent),
+      ['laptop', 'lab', 'office-pc (not reachable)'],
+    );
+    // The rename of another machine leaves the chat's alone.
+    send(win, {
+      type: 'machines',
+      machines: renamed,
+      renamed: {name: 'office', newName: 'den'},
+    });
+    assert.strictEqual(select.value, 'lab');
+  });
+
+  await test('Machines: the pane is mounted where the page has a place for it, is fed every list and told when the daemon is away', () => {
+    // A place without the pane's script stays empty, and the page
+    // works as it does without one.
+    const bare = makePage({pane: 'place'});
+    send(bare.win, {type: 'machines', machines: MACHINES, checkedAt: 1});
+    send(bare.win, {type: 'daemonStatus', connected: false});
+    eq(el(bare.win, 'meta-machines-pane').childElementCount, 0);
+    eq(el(bare.win, 'chat-machine').options.length, 3);
+
+    const {win, posted} = makePage({pane: 'mounted'});
+    const pane = el(win, 'meta-machines-pane');
+    const names = () =>
+      Array.from(pane.querySelectorAll('.machines-name'), n => n.textContent);
+    const add = pane.querySelector('.machines-add');
+    const gpu = () => pane.querySelector('[data-machine="gpu-box"]');
+    assert.ok(add.hidden, 'nothing to change before the daemon lists');
+    // The daemon lists its registry for the owner alone: a page it
+    // refuses has no button that changes anything.
+    send(win, {type: 'machines', error: 'Owner only.'});
+    assert.ok(add.hidden);
+    eq(pane.querySelector('.machines-list-error').textContent, 'Owner only.');
+    send(win, {type: 'machines', machines: MACHINES, checkedAt: 1});
+    eq(names(), ['laptop', 'gpu-box', 'office (office-pc)']);
+    assert.ok(!add.hidden);
+    assert.ok(!gpu().querySelector('.machines-actions').hidden);
+    // The registry of a registered machine is not this pane's list.
+    send(win, {
+      type: 'machines',
+      machines: [],
+      forwarded: true,
+      machine: 'gpu-box',
+    });
+    eq(names().length, 3);
+    // What a row asks for goes to the daemon as the page's command,
+    // with the number the pane tells its answers by.
+    gpu().querySelector('[data-act="reboot"]').click();
+    gpu().querySelector('[data-act="yes"]').click();
+    eq(ofType(posted, 'machineAction'), [
+      {
+        type: 'machineAction',
+        action: 'reboot',
+        name: 'gpu-box',
+        address: 'ssh me@gpu',
+        generation: 1,
+      },
+    ]);
+    // An example goes into the chat's text box, which takes the keyboard.
+    pane.querySelector('.machines-example button').click();
+    eq(el(win, 'task-input').value, '/machine add user@host');
+    // The daemon away: the row stops waiting for its answer.
+    send(win, {type: 'daemonStatus', connected: false});
+    eq(
+      gpu().querySelector('.machines-error').textContent,
+      'The daemon of this machine went away before it answered.',
+    );
+  });
+
   await test('Connectors: a grid of logo tiles, connected first; the count; the failure hint', () => {
     const {win} = makePage();
     send(win, {type: 'appsStatus', apps: APPS, checkedAt: 1790000000000});
@@ -1427,8 +1792,8 @@ async function main() {
         ['slack', 'app-tile disconnected'],
       ],
     );
-    // A connected app is a button too: its click asks what to do with
-    // the app (an app without a gateway mode can only be disconnected).
+    // Every tile is a button: its click opens the window of the
+    // app's accounts, which is closed so far.
     const brave = tiles[0].firstChild;
     assert.strictEqual(tiles[0].children.length, 1);
     assert.strictEqual(brave.tagName, 'BUTTON');
@@ -1436,9 +1801,10 @@ async function main() {
     assert.strictEqual(brave.className, 'app-tile-main');
     assert.strictEqual(
       brave.title,
-      'Brave Search: connected. Click to disconnect',
+      'Brave Search: connected. Click to manage its accounts',
     );
     assert.strictEqual(brave.getAttribute('aria-label'), brave.title);
+    assert.strictEqual(brave.getAttribute('aria-expanded'), 'false');
     assert.strictEqual(brave.querySelector('.app-channel-badge'), null);
     // The tile shows the brand's glyph on the brand's colour, no name.
     const brand = win.ConnectorLogos.get('brave');
@@ -1452,13 +1818,13 @@ async function main() {
     assert.strictEqual(svg.getAttribute('aria-hidden'), 'true');
     assert.strictEqual(svg.querySelector('path').getAttribute('d'), brand.path);
     assert.strictEqual(brave.textContent, '');
-    // Any other app is a button that connects it.
+    // An app without an account says so.
     const matrix = tiles[2].firstChild;
     assert.strictEqual(matrix.tagName, 'BUTTON');
     assert.strictEqual(matrix.type, 'button');
     assert.strictEqual(
       matrix.title,
-      'Matrix: status unknown (TimeoutError). Click to connect in a new task',
+      'Matrix: status unknown (TimeoutError). Click to add an account',
     );
     assert.strictEqual(matrix.getAttribute('aria-label'), matrix.title);
     const slack = tiles[3].firstChild;
@@ -1466,7 +1832,7 @@ async function main() {
     assert.ok(!slack.hasAttribute('role'));
     assert.strictEqual(
       slack.title,
-      'Slack: not connected. Click to connect in a new task',
+      'Slack: not connected. Click to add an account',
     );
     assert.strictEqual(slack.getAttribute('aria-label'), slack.title);
 
@@ -1506,7 +1872,7 @@ async function main() {
     // The tile still says the whole name.
     assert.strictEqual(
       appTile(win, 'app2').firstChild.title,
-      'Phone Control: connected. Click to disconnect',
+      'Phone Control: connected. Click to manage its accounts',
     );
     // A page that could not load the logos shows every app that way.
     const bare = makePage({logos: false}).win;
@@ -1572,8 +1938,8 @@ async function main() {
       list.dispatchEvent(
         new win.PointerEvent('pointerleave', {pointerType: 'mouse'}),
       );
-    const SLACK = 'Slack: not connected. Click to connect in a new task';
-    const GMAIL = 'Gmail: connected. Click to disconnect';
+    const SLACK = 'Slack: not connected. Click to add an account';
+    const GMAIL = 'Gmail: connected. Click to manage its accounts';
     // The pointer on a tile, on its glyph too, names the tile ...
     pointAt(win, appTile(win, 'gmail').querySelector('path'));
     assert.strictEqual(line.textContent, GMAIL);
@@ -1587,9 +1953,12 @@ async function main() {
     pointAt(win, appTile(win, 'matrix'));
     assert.strictEqual(
       line.textContent,
-      'Matrix: status unknown (TimeoutError). Click to connect in a new task',
+      'Matrix: status unknown (TimeoutError). Click to add an account',
     );
-    // ... and beside the tiles, or off the grid, the line counts.
+    // ... and beside the tiles, or off the grid, the line counts.  A
+    // finger cannot hover: its pointer names nothing.
+    pointAt(win, list);
+    pointAt(win, slackButton(win), 'touch');
     pointAt(win, list);
     assert.strictEqual(line.textContent, '2 of 4 connected');
     assert.ok(!line.classList.contains('names-tile'));
@@ -1613,16 +1982,22 @@ async function main() {
     tabTo(win, slackButton(win));
     assert.strictEqual(line.textContent, SLACK);
     // ... a connected app's too: its logo is all the tile shows of it,
-    // so the Tab key stops there.  Its click connects nothing: it asks
-    // what to do with the app, and Cancel hands the focus back.
+    // so the Tab key stops there.  Its click connects nothing: it
+    // opens the window of the app's accounts, where the focus and the
+    // pointer are on no tile, and closing it hands the focus back.
     const gmail = appTile(win, 'gmail').firstChild;
     assert.strictEqual(gmail.tabIndex, 0);
     tabTo(win, gmail);
     assert.strictEqual(line.textContent, GMAIL);
     gmail.click();
     assert.strictEqual(ofType(posted, 'submit').length, 0);
-    pressQuestion(win, 'Cancel');
+    assert.strictEqual(line.textContent, '2 of 4 connected');
+    pointAt(win, slackButton(win));
+    pointAt(win, inWindow(win, 'app-accounts-title'));
+    assert.strictEqual(line.textContent, '2 of 4 connected');
+    inWindow(win, 'app-accounts-close').click();
     assert.strictEqual(win.document.activeElement, gmail);
+    assert.strictEqual(line.textContent, GMAIL);
     win.document.activeElement.blur();
     assert.strictEqual(line.textContent, '2 of 4 connected');
     // ... and the pointer's tile comes before it.
@@ -1630,16 +2005,9 @@ async function main() {
     pointAt(win, appTile(win, 'gmail'));
     assert.strictEqual(line.textContent, GMAIL);
     win.document.activeElement.blur();
-    // A mouse points with its position: a button of it or a finger
-    // going down elsewhere (which ends a tap's pointing, below) changes
-    // nothing, and no more does a finger leaving the grid.
+    // A mouse points with its position: a finger leaving the grid
+    // changes nothing.
     pointAt(win, slackButton(win));
-    for (const pointerType of ['mouse', 'touch']) {
-      el(win, 'task-input').dispatchEvent(
-        new win.PointerEvent('pointerdown', {bubbles: true, pointerType}),
-      );
-      assert.strictEqual(line.textContent, SLACK);
-    }
     list.dispatchEvent(
       new win.PointerEvent('pointerleave', {pointerType: 'touch'}),
     );
@@ -1674,190 +2042,1031 @@ async function main() {
     assert.ok(!line.classList.contains('is-error'));
   });
 
-  await test("Connectors: a finger's first tap names an app and its second connects it, on a page with a mouse too", () => {
-    // Review 2026-11-29: the two taps were asked of a page whose
-    // primary pointer cannot hover (a phone's), so a finger on the
-    // screen of a laptop connected an app it had seen the logo of and
-    // no more.  This page is the desktop's: its mouse hovers.
+  await test("Connectors: a click on a tile opens the window of the app's accounts under it; Escape, its close button or a second click closes it", () => {
     const {win, posted} = makePage();
-    send(win, {type: 'appsStatus', apps: APPS, checkedAt: 1});
-    const line = el(win, 'meta-apps-status');
-    const pointed = () =>
-      appTiles(win)
-        .filter(t => t.classList.contains('is-tapped'))
-        .map(t => t.dataset.app);
-    const submits = () => ofType(posted, 'submit').length;
-    const matrix = appTile(win, 'matrix').querySelector('button');
-    const SLACK_TAPPED = 'Slack is not connected. Tap again to connect.';
-    // A finger's pointer events and the mouse events a browser makes
-    // of a tap point at nothing: the tap's click does.
-    pointAt(win, slackButton(win), 'touch');
-    assert.strictEqual(line.textContent, '2 of 4 connected');
-    tap(win, slackButton(win));
-    assert.strictEqual(submits(), 0, 'a first tap launches no task');
-    assert.strictEqual(line.textContent, SLACK_TAPPED);
-    eq(pointed(), ['slack']);
-    // A tap on another tile moves the selection there ...
-    tap(win, matrix);
+    const general = {chats: ['#general'], error: ''};
+    send(win, {
+      type: 'appsStatus',
+      apps: appsWithAccounts(['default', general], ['work', null]),
+      checkedAt: 1,
+    });
+    assert.strictEqual(appWindow(win), null);
     assert.strictEqual(
-      line.textContent,
-      'Matrix: status unknown (TimeoutError). Tap again to connect.',
+      slackButton(win).title,
+      'Slack: takes tasks from #general. Click to manage its accounts',
     );
-    eq(pointed(), ['matrix']);
-    // ... a connected app's tile is named too, and its first tap asks
-    // what to do with the app: the question names it and costs nothing ...
-    tap(win, appTile(win, 'gmail').firstChild);
-    assert.strictEqual(line.textContent, 'Gmail: connected');
-    eq(pointed(), ['gmail']);
-    eq(questionLabels(win), ['Disconnect', 'Cancel']);
-    pressQuestion(win, 'Cancel');
-    assert.strictEqual(appQuestion(win), null);
-    eq(posted.filter(m => m.type === 'appAction' || m.type === 'submit'), []);
-    // ... and a tap beside the tiles, or elsewhere on the page, ends it.
-    tap(win, el(win, 'meta-apps-list'));
-    assert.strictEqual(line.textContent, '2 of 4 connected');
-    eq(pointed(), []);
-    tap(win, el(win, 'meta-apps-list'));
-    tap(win, slackButton(win));
-    tap(win, el(win, 'task-input'));
-    assert.strictEqual(line.textContent, '2 of 4 connected');
-    eq(pointed(), []);
-    tap(win, matrix);
-    tap(win, slackButton(win));
-    assert.strictEqual(submits(), 0, 'two taps on two tiles launch no task');
-    // The mouse over the tapped tile takes the pointing over (the ring
-    // goes).  A tap there is a first one all the same: the status line
-    // named the app for the mouse, and the finger's user may not have
-    // read it.
-    pointAt(win, slackButton(win));
-    eq(pointed(), []);
+    // The window is in the grid, right after the app's tile: a group
+    // named by its title.  The tile is drawn open and says so, and
+    // the close button has the keyboard.  No notification asks.
+    tabTo(win, slackButton(win));
+    const box = clickApp(win, 'slack');
+    assert.strictEqual(box.previousElementSibling, appTile(win, 'slack'));
+    assert.strictEqual(win.document.querySelector('.kiss-notification'), null);
+    const group = box.querySelector('[role="group"]');
     assert.strictEqual(
-      line.textContent,
-      'Slack: not connected. Click to connect in a new task',
+      el(win, group.getAttribute('aria-labelledby')).textContent,
+      'Slack accounts',
     );
-    tap(win, slackButton(win));
-    assert.strictEqual(submits(), 0, 'a first tap on the tile under the mouse');
-    assert.strictEqual(line.textContent, SLACK_TAPPED);
-    eq(pointed(), ['slack']);
-    // A pen taps like a finger: on another tile it points there.
-    pointerClick(win, matrix, 'pen');
-    assert.strictEqual(submits(), 0);
-    eq(pointed(), ['matrix']);
-    // The second tap on the same tile connects its app.
-    tap(win, slackButton(win));
-    tap(win, slackButton(win));
-    assert.strictEqual(submits(), 1);
-    assert.ok(slackButton(win).disabled);
-    assert.strictEqual(line.textContent, 'A task is connecting Slack');
-    tap(win, slackButton(win));
-    assert.strictEqual(submits(), 1);
-    // The mouse points by being over a tile, so its first click
-    // connects, after a finger was down on the page too ...
-    pointAt(win, matrix);
-    eq(pointed(), []);
-    pointerClick(win, matrix, 'mouse');
-    assert.strictEqual(submits(), 2);
-    // ... and so does a key's click on the tile with the focus (a
-    // click no pointer made).
-    const other = makePage();
-    send(other.win, {type: 'appsStatus', apps: APPS, checkedAt: 1});
-    tap(other.win, el(other.win, 'task-input'));
-    slackButton(other.win).click();
-    assert.strictEqual(ofType(other.posted, 'submit').length, 1);
+    assert.ok(appTile(win, 'slack').classList.contains('is-open'));
+    assert.strictEqual(slackButton(win).getAttribute('aria-expanded'), 'true');
+    const close = inWindow(win, 'app-accounts-close');
+    assert.strictEqual(
+      close.getAttribute('aria-label'),
+      'Close Slack accounts',
+    );
+    assert.strictEqual(win.document.activeElement, close);
+    // A row per account: its name, what it does and its buttons, each
+    // named for the account and the app.
+    eq(accountRows(win), [
+      ['default', 'takes tasks from #general', ['Stop channel', 'trash']],
+      ['work', '', ['Use for tasks', 'trash']],
+    ]);
+    eq(
+      Array.from(box.querySelectorAll('.app-account button'), b =>
+        b.getAttribute('aria-label'),
+      ),
+      [
+        'Stop the task channel of the account default of Slack',
+        'Delete the account default of Slack',
+        'Delete the account default of Slack',
+        'Keep the account default of Slack',
+        'Use the account work of Slack for tasks',
+        'Delete the account work of Slack',
+        'Delete the account work of Slack',
+        'Keep the account work of Slack',
+      ],
+    );
+    assert.ok(inWindow(win, 'app-accounts-empty').hidden);
+    assert.ok(inWindow(win, 'app-accounts-reason').hidden);
+    const add = inWindow(win, 'app-accounts-add');
+    assert.strictEqual(add.textContent, 'Add account');
+    assert.strictEqual(add.getAttribute('aria-label'), 'Add a Slack account');
+    // Escape closes the window: its tile has the focus again and is
+    // drawn as any other.
+    pressEscape(win);
+    assert.strictEqual(appWindow(win), null);
+    assert.strictEqual(win.document.activeElement, slackButton(win));
+    assert.strictEqual(slackButton(win).getAttribute('aria-expanded'), 'false');
+    assert.strictEqual(appTile(win, 'slack').className, 'app-tile connected');
+    // So does Escape on a tile, where the focus stays; with no window
+    // open the key is not the grid's.
+    clickApp(win, 'slack');
+    appTile(win, 'gmail').firstChild.focus();
+    pressEscape(win);
+    assert.strictEqual(appWindow(win), null);
+    assert.strictEqual(
+      win.document.activeElement,
+      appTile(win, 'gmail').firstChild,
+    );
+    const unused = new win.KeyboardEvent('keydown', {
+      key: 'Escape',
+      bubbles: true,
+      cancelable: true,
+    });
+    assert.ok(slackButton(win).dispatchEvent(unused));
+    // A second click on the tile closes it too, and a click on
+    // another tile moves it there.  An app without a gateway mode has
+    // no task channel to offer.
+    clickApp(win, 'slack');
+    assert.strictEqual(clickApp(win, 'slack'), null);
+    clickApp(win, 'slack');
+    const gmail = clickApp(win, 'gmail');
+    assert.strictEqual(
+      win.document.querySelectorAll('.app-accounts').length,
+      1,
+    );
+    assert.strictEqual(gmail.previousElementSibling, appTile(win, 'gmail'));
+    assert.ok(!appTile(win, 'slack').classList.contains('is-open'));
+    assert.strictEqual(
+      inWindow(win, 'app-accounts-title').textContent,
+      'Gmail accounts',
+    );
+    eq(accountRows(win), [['default', '', ['trash']]]);
+    // Of an app that could not be checked the window says why, and of
+    // one that is not connected that it has no account.
+    clickApp(win, 'matrix');
+    eq(accountRows(win), []);
+    const empty = inWindow(win, 'app-accounts-empty');
+    assert.ok(!empty.hidden);
+    assert.strictEqual(
+      empty.textContent,
+      'The accounts could not be checked (TimeoutError).',
+    );
+    send(win, {type: 'appsStatus', apps: appsWithAccounts(), checkedAt: 2});
+    clickApp(win, 'slack');
+    assert.strictEqual(
+      inWindow(win, 'app-accounts-empty').textContent,
+      'No account is connected yet.',
+    );
+    // A click in the window or beside the tiles is no tile's, and the
+    // close button leaves the focus where the user has moved it.
+    inWindow(win, 'app-accounts-title').click();
+    el(win, 'meta-apps-list').click();
+    assert.ok(appWindow(win));
+    el(win, 'task-input').focus();
+    inWindow(win, 'app-accounts-close').click();
+    assert.strictEqual(appWindow(win), null);
+    assert.strictEqual(win.document.activeElement, el(win, 'task-input'));
+    eq(
+      posted.filter(m => m.type === 'appAction' || m.type === 'submit'),
+      [],
+    );
   });
 
-  await test('Connectors: a tile is disabled while its task runs; a second click launches nothing', () => {
-    // Audit 2026-10-18: the app stayed an enabled "Connect" after the
-    // click, so a second click (or one on the tile the next probe
-    // repainted) opened a second connect chat for the same app.
+  await test('Connectors: the trash of an account asks Delete or Cancel; Delete disconnects that account, beside an action on another', () => {
     const {win, posted} = makePage();
-    send(win, {type: 'appsStatus', apps: APPS, checkedAt: 1});
-    const connecting = name =>
-      appTile(win, name).classList.contains('connecting');
-    assert.ok(!connecting('slack'));
-    slackButton(win).click();
+    const general = {chats: ['#general'], error: ''};
+    const both = appsWithAccounts(['default', general], ['work', null]);
+    const idle = appsWithAccounts(['default', null], ['work', null]);
+    send(win, {type: 'appsStatus', apps: idle});
+    const line = el(win, 'meta-apps-status');
+    const refresh = el(win, 'meta-apps-refresh');
+    const work = text => accountButton(win, 'work', text);
     assert.strictEqual(
-      ofType(posted, 'submit').length,
-      1,
-      'the first click opens the connect chat',
+      slackButton(win).title,
+      'Slack: 2 accounts connected. Click to manage its accounts',
+    );
+    clickApp(win, 'slack');
+    // The trash asks in its place, Cancel focused.  Escape there
+    // folds the question back, not the window: the trash has the focus.
+    work('').click();
+    eq(accountRows(win)[1], [
+      'work',
+      '',
+      ['Use for tasks', 'Delete', 'Cancel'],
+    ]);
+    assert.strictEqual(win.document.activeElement, work('Cancel'));
+    pressEscape(win);
+    assert.ok(appWindow(win));
+    eq(accountRows(win)[1], ['work', '', ['Use for tasks', 'trash']]);
+    assert.strictEqual(win.document.activeElement, work(''));
+    // Each account asks its own question.  A reply that paints a row
+    // more, or one less, leaves the rows of both as they are: the
+    // questions stay, and so does the keyboard (review D: a repaint
+    // asked the first question again and no other, and gave the
+    // keyboard to the close button).
+    const ASKS = ['Use for tasks', 'Delete', 'Cancel'];
+    accountButton(win, 'default', '').click();
+    work('').click();
+    const asking = ['default', 'work'].map(name => accountRow(win, name));
+    send(win, {
+      type: 'appsStatus',
+      apps: appsWithAccounts(['default', null], ['team', null], ['work', null]),
+    });
+    eq(accountRows(win), [
+      ['default', '', ASKS],
+      ['team', '', ['Use for tasks', 'trash']],
+      ['work', '', ASKS],
+    ]);
+    eq(
+      ['default', 'work'].map(name => accountRow(win, name) === asking.shift()),
+      [true, true],
+    );
+    assert.strictEqual(win.document.activeElement, work('Cancel'));
+    send(win, {type: 'appsStatus', apps: idle});
+    eq(accountRows(win), [
+      ['default', '', ASKS],
+      ['work', '', ASKS],
+    ]);
+    assert.strictEqual(win.document.activeElement, work('Cancel'));
+    accountButton(win, 'default', 'Cancel').click();
+    // Delete sends the action on that account.  Until its reply the
+    // row's buttons are disabled, the Delete spent, the line says so
+    // and the refresh button spins.
+    posted.length = 0;
+    work('Delete').click();
+    eq(posted, [
+      {type: 'appAction', action: 'disconnect', app: 'slack', account: 'work'},
+    ]);
+    assert.strictEqual(line.textContent, 'Disconnecting Slack (work)\u2026');
+    assert.strictEqual(line.getAttribute('aria-live'), 'polite');
+    assert.ok(refresh.disabled && refresh.classList.contains('spinning'));
+    assert.ok(work('Delete').disabled && work('Use for tasks').disabled);
+    assert.ok(!accountButton(win, 'default', '').disabled);
+    assert.strictEqual(win.document.activeElement, work('Cancel'));
+    // A poll's reply meanwhile, also one that paints the rows anew,
+    // leaves the question, the line and the spin to the action.
+    send(win, {type: 'appsStatus', apps: both});
+    eq(accountRows(win), [
+      ['default', 'takes tasks from #general', ['Stop channel', 'trash']],
+      ['work', '', ['Use for tasks', 'Delete', 'Cancel']],
+    ]);
+    assert.ok(work('Delete').disabled);
+    assert.strictEqual(win.document.activeElement, work('Cancel'));
+    assert.strictEqual(line.textContent, 'Disconnecting Slack (work)\u2026');
+    assert.ok(refresh.classList.contains('spinning'));
+    // An action on another account runs beside it: the line tells of
+    // the one sent last.
+    accountButton(win, 'default', 'Stop channel').click();
+    eq(posted.slice(-1), [
+      {
+        type: 'appAction',
+        action: 'stopChannel',
+        app: 'slack',
+        account: 'default',
+      },
+    ]);
+    assert.strictEqual(
+      line.textContent,
+      'Stopping the task channel of Slack\u2026',
+    );
+    // The reply to the first: its row is gone, the close button takes
+    // the focus the row held, and the Schedule subpanel, which listed
+    // the account's channel job, is asked again.  The other action is
+    // still under way.
+    posted.length = 0;
+    const one = appsWithAccounts(['default', general]);
+    send(win, {
+      type: 'appsStatus',
+      apps: one,
+      action: 'disconnect',
+      app: 'slack',
+      account: 'work',
+    });
+    eq(accountRows(win), [
+      ['default', 'takes tasks from #general', ['Stop channel', 'trash']],
+    ]);
+    assert.strictEqual(
+      win.document.activeElement,
+      inWindow(win, 'app-accounts-close'),
+    );
+    assert.ok(accountButton(win, 'default', 'Stop channel').disabled);
+    assert.strictEqual(
+      line.textContent,
+      'Stopping the task channel of Slack\u2026',
+    );
+    assert.ok(refresh.classList.contains('spinning'));
+    eq(posted, [{type: 'getCronJobs'}]);
+    // The reply to the second says what went wrong, in the error
+    // colour, and the row has its buttons back.
+    const refused = 'PermissionError: the schedule is read-only';
+    send(win, {
+      type: 'appsStatus',
+      apps: one,
+      action: 'stopChannel',
+      app: 'slack',
+      account: 'default',
+      error: refused,
+    });
+    assert.strictEqual(line.textContent, refused);
+    assert.ok(line.classList.contains('is-error'));
+    assert.ok(!refresh.disabled && !refresh.classList.contains('spinning'));
+    assert.ok(!accountButton(win, 'default', 'Stop channel').disabled);
+    // A disconnect that did not go through leaves the question open,
+    // its Delete armed again.
+    accountButton(win, 'default', '').click();
+    accountButton(win, 'default', 'Delete').click();
+    assert.strictEqual(line.textContent, 'Disconnecting Slack\u2026');
+    assert.ok(!line.classList.contains('is-error'));
+    const kept = 'Slack still shows as connected after the disconnect.';
+    send(win, {
+      type: 'appsStatus',
+      apps: one,
+      action: 'disconnect',
+      app: 'slack',
+      account: 'default',
+      error: kept,
+    });
+    assert.strictEqual(line.textContent, kept);
+    assert.ok(line.classList.contains('is-error'));
+    assert.ok(!accountButton(win, 'default', 'Delete').disabled);
+    accountButton(win, 'default', 'Cancel').click();
+    eq(accountRows(win)[0][2], ['Stop channel', 'trash']);
+    // The row of an account that is deleted goes, and the rows under
+    // it come up to where its Delete was pressed.  A question that
+    // one of them asks is withdrawn at that press: the second click
+    // of a double click would answer it, and delete its account too.
+    // The question of a row over it stays, and a row without buttons
+    // has none.
+    send(win, {
+      type: 'appsStatus',
+      apps: appsWithAccounts(['default', general], ['team', null], ['work', null]),
+    });
+    addAccount(win, 'zed');
+    for (const name of ['default', 'team', 'work'])
+      accountButton(win, name, '').click();
+    accountButton(win, 'team', 'Delete').click();
+    const CONNECTING = ['zed', 'A task is connecting this account\u2026', []];
+    const ASKED = ['Stop channel', 'Delete', 'Cancel'];
+    eq(accountRows(win), [
+      ['default', 'takes tasks from #general', ASKED],
+      ['team', '', ASKS],
+      ['work', '', ['Use for tasks', 'trash']],
+      CONNECTING,
+    ]);
+    assert.ok(!accountButton(win, 'default', 'Delete').disabled);
+    assert.ok(accountButton(win, 'team', 'Delete').disabled);
+    assert.strictEqual(
+      win.document.activeElement,
+      accountButton(win, 'team', 'Cancel'),
+    );
+    send(win, {
+      type: 'appsStatus',
+      apps: appsWithAccounts(['default', general], ['work', null]),
+      action: 'disconnect',
+      app: 'slack',
+      account: 'team',
+    });
+    eq(accountRows(win), [
+      ['default', 'takes tasks from #general', ASKED],
+      ['work', '', ['Use for tasks', 'trash']],
+      CONNECTING,
+    ]);
+    assert.strictEqual(
+      win.document.activeElement,
+      inWindow(win, 'app-accounts-close'),
+    );
+  });
+
+  await test('Connectors: the line tells of an app action and of its failure whatever tile the mouse rests on, until a tile is pointed at or focused', () => {
+    const {win, posted} = makePage();
+    const apps = appsWithAccounts(['default', null]);
+    send(win, {type: 'appsStatus', apps});
+    const line = el(win, 'meta-apps-status');
+    const GMAIL = 'Gmail: connected. Click to manage its accounts';
+    const disconnect = () => {
+      accountButton(win, 'default', '').click();
+      accountButton(win, 'default', 'Delete').click();
+    };
+    const reply = {
+      type: 'appsStatus',
+      apps,
+      action: 'disconnect',
+      app: 'slack',
+      account: 'default',
+    };
+    const failed = {
+      ...reply,
+      error: 'PermissionError: cannot remove the sign-in',
+    };
+    // The mouse rests on a tile, which the line names, while the
+    // keyboard is in the window: the line tells of the action all the
+    // same, then what went wrong with it.
+    clickApp(win, 'slack');
+    pointAt(win, appTile(win, 'gmail'));
+    assert.strictEqual(line.textContent, GMAIL);
+    disconnect();
+    assert.strictEqual(line.textContent, 'Disconnecting Slack\u2026');
+    send(win, failed);
+    assert.strictEqual(line.textContent, failed.error);
+    assert.ok(line.classList.contains('is-error'));
+    assert.strictEqual(line.getAttribute('aria-live'), 'polite');
+    // A poll that was in flight during the action is read right after
+    // it and brings no news: the failure stays on the line.
+    send(win, {type: 'appsStatus', apps});
+    assert.strictEqual(line.textContent, failed.error);
+    assert.ok(line.classList.contains('is-error'));
+    // The focus on a tile names a tile again; the failure is back
+    // when the focus and the pointer have left the tiles.
+    tabTo(win, appTile(win, 'gmail').firstChild);
+    assert.strictEqual(line.textContent, GMAIL);
+    assert.ok(!line.classList.contains('is-error'));
+    win.document.activeElement.blur();
+    el(win, 'meta-apps-list').dispatchEvent(
+      new win.PointerEvent('pointerleave', {pointerType: 'mouse'}),
+    );
+    assert.strictEqual(line.textContent, failed.error);
+    // So does the mouse over a tile.
+    disconnect();
+    send(win, failed);
+    pointAt(win, appTile(win, 'gmail'));
+    assert.strictEqual(line.textContent, GMAIL);
+    // The reply of an action that went through leaves the line to the
+    // tiles again: here to the one the mouse rests on (the reply
+    // changes no tile, so none is built anew).
+    disconnect();
+    assert.strictEqual(line.textContent, 'Disconnecting Slack\u2026');
+    send(win, reply);
+    assert.strictEqual(line.textContent, GMAIL);
+    // The count is back with a reply that finds a tile changed.
+    send(win, {type: 'appsStatus', apps: appsWithAccounts()});
+    assert.strictEqual(line.textContent, '2 of 4 connected');
+    assert.ok(!line.classList.contains('is-error'));
+
+    // What went wrong with an action is its account's.  The line
+    // tells it as soon as it is known, whatever tile the mouse rests
+    // on and also while an action on another account is under way,
+    // and that one's success leaves it there (review D: the action
+    // under way hid the failure, and its success put the count in
+    // its place).
+    const refresh = el(win, 'meta-apps-refresh');
+    const general = {chats: ['#general'], error: ''};
+    const ops = {chats: ['#ops'], error: ''};
+    const on = appsWithAccounts(['default', general], ['work', ops]);
+    const workOff = appsWithAccounts(['default', general], ['work', null]);
+    const stop = account => accountButton(win, account, 'Stop channel');
+    const answer = (action, account, apps, error) => ({
+      type: 'appsStatus',
+      apps,
+      action,
+      app: 'slack',
+      account,
+      error: error || '',
+    });
+    const leaveTiles = () =>
+      el(win, 'meta-apps-list').dispatchEvent(
+        new win.PointerEvent('pointerleave', {pointerType: 'mouse'}),
+      );
+    const REFUSED = 'PermissionError: the schedule is read-only';
+    const STOPPING = 'Stopping the task channel of Slack (work)\u2026';
+    send(win, {type: 'appsStatus', apps: on});
+    // The button pressed with the keyboard is disabled while its
+    // action is under way: the close button takes the keyboard.
+    stop('default').focus();
+    stop('default').click();
+    assert.strictEqual(
+      win.document.activeElement,
+      inWindow(win, 'app-accounts-close'),
+    );
+    stop('work').click();
+    assert.strictEqual(line.textContent, STOPPING);
+    pointAt(win, appTile(win, 'brave'));
+    send(win, answer('stopChannel', 'default', on, REFUSED));
+    assert.strictEqual(line.textContent, REFUSED + ' \u00b7 ' + STOPPING);
+    assert.ok(line.classList.contains('is-error'));
+    assert.ok(refresh.classList.contains('spinning'));
+    assert.ok(!stop('default').disabled && stop('work').disabled);
+    send(win, answer('stopChannel', 'work', workOff));
+    assert.strictEqual(line.textContent, REFUSED);
+    assert.ok(line.classList.contains('is-error'));
+    assert.ok(!refresh.classList.contains('spinning'));
+    // Nor does the news of another app take it off the line, which
+    // names a tile pointed at as ever.
+    const gmailOut = workOff.map(a =>
+      a.name === 'gmail' ? {...a, authenticated: false, accounts: []} : a,
+    );
+    send(win, {type: 'appsStatus', apps: gmailOut});
+    assert.strictEqual(line.textContent, REFUSED);
+    pointAt(win, appTile(win, 'gmail'));
+    assert.strictEqual(
+      line.textContent,
+      'Gmail: not connected. Click to add an account',
+    );
+    leaveTiles();
+    assert.strictEqual(line.textContent, REFUSED);
+    // A button of another account pressed while the daemon is away
+    // sends nothing.  The line says so next to the failure, which is
+    // the account's still when the daemon is back (review D2: the
+    // press took it off the line for good).
+    const AWAY = 'Not connected. Try again when the connection is back.';
+    send(win, {type: 'daemonStatus', connected: false, reconnecting: true});
+    posted.length = 0;
+    accountButton(win, 'work', '').click();
+    accountButton(win, 'work', 'Delete').click();
+    eq(ofType(posted, 'appAction'), []);
+    assert.strictEqual(line.textContent, REFUSED + ' \u00b7 ' + AWAY);
+    send(win, {type: 'daemonStatus', connected: true});
+    send(win, {type: 'appsStatus', apps: gmailOut});
+    assert.strictEqual(line.textContent, REFUSED);
+    assert.ok(line.classList.contains('is-error'));
+    // An action sent after it is told of next to it while it is under
+    // way (review D2: it took the failure's place meanwhile).  When
+    // that one fails too the line tells both, and once what the two
+    // say alike.
+    const KEPT =
+      'The account "work" of Slack still shows as connected after the disconnect.';
+    accountButton(win, 'work', '').click();
+    accountButton(win, 'work', 'Delete').click();
+    assert.strictEqual(
+      line.textContent,
+      REFUSED + ' \u00b7 Disconnecting Slack (work)\u2026',
+    );
+    assert.ok(line.classList.contains('is-error'));
+    send(win, answer('disconnect', 'work', gmailOut, KEPT));
+    assert.strictEqual(line.textContent, REFUSED + ' \u00b7 ' + KEPT);
+    assert.ok(line.classList.contains('is-error'));
+    accountButton(win, 'work', 'Delete').click();
+    send(win, answer('disconnect', 'work', gmailOut, REFUSED));
+    assert.strictEqual(line.textContent, REFUSED);
+    // The failure of an account is told until the account is acted
+    // on again: here the other's is left, with the action that went
+    // through ...
+    const alone = gmailOut.map(a =>
+      a.name === 'slack' ? {...a, accounts: a.accounts.slice(0, 1)} : a,
+    );
+    accountButton(win, 'work', 'Delete').click();
+    send(win, answer('disconnect', 'work', alone));
+    assert.strictEqual(line.textContent, REFUSED);
+    assert.ok(line.classList.contains('is-error'));
+    // ... or until a reply finds the account changed.  What an action
+    // raised comes without apps, which the daemon did not read: it is
+    // said of the account as the first reply painted after it lists
+    // it.  That one shows what the action did before it raised (it
+    // had stopped the channel) and leaves it on the line; the next
+    // one that finds the account changed (it takes tasks again) has
+    // the count back.
+    const RAISED = 'OSError: the sign-in could not be cleared';
+    const idle = alone.map(a =>
+      a.name === 'slack' ? {...a, accounts: [{name: 'default', channel: null}]} : a,
+    );
+    accountButton(win, 'default', '').click();
+    accountButton(win, 'default', 'Delete').click();
+    send(win, {
+      type: 'appsStatus',
+      action: 'disconnect',
+      app: 'slack',
+      account: 'default',
+      error: RAISED,
+    });
+    assert.strictEqual(line.textContent, RAISED);
+    send(win, {type: 'appsStatus', apps: idle});
+    assert.strictEqual(line.textContent, RAISED);
+    assert.ok(line.classList.contains('is-error'));
+    send(win, {type: 'appsStatus', apps: alone});
+    assert.strictEqual(line.textContent, '2 of 4 connected');
+    assert.ok(!line.classList.contains('is-error'));
+    // ... or gone: here with every app, which the machine could not
+    // read.  What its reply says of that is then on the line.
+    accountButton(win, 'default', 'Delete').click();
+    send(win, answer('disconnect', 'default', idle, KEPT));
+    assert.strictEqual(line.textContent, KEPT);
+    const UNREAD = 'OSError: the connectors could not be read';
+    send(win, {type: 'appsStatus', apps: [], error: UNREAD});
+    assert.strictEqual(appWindow(win), null);
+    assert.strictEqual(line.textContent, UNREAD);
+    assert.ok(line.classList.contains('is-error'));
+  });
+
+  await test('Connectors: Use for tasks launches the set-up task of that account; its channel shows in its row and on the tile; Stop channel stops it', () => {
+    const {win, posted, intervals} = makePage();
+    const general = {chats: ['#general'], error: ''};
+    const idle = appsWithAccounts(['default', null], ['work', null]);
+    send(win, {type: 'appsStatus', apps: idle, checkedAt: 1});
+    const line = el(win, 'meta-apps-status');
+    const badge = () => appTile(win, 'slack').querySelector('.app-channel-badge');
+    const firstTab = win._testApi.getActiveTabId();
+    assert.strictEqual(badge(), null);
+    clickApp(win, 'slack');
+    accountButton(win, 'default', 'Use for tasks').click();
+    // The set-up runs as a task in a new chat: it asks for the chat
+    // and the senders and hands the gateway to the cron agent.
+    const submit = ofType(posted, 'submit')[0];
+    const setupTab = win._testApi.getActiveTabId();
+    assert.notStrictEqual(setupTab, firstTab);
+    assert.strictEqual(submit.tabId, setupTab);
+    assert.match(submit.prompt, /^Set up my Slack app as a task channel for /);
+    assert.match(submit.prompt, /Which Slack chat takes the tasks/);
+    assert.match(submit.prompt, /Who may send tasks there\? By default only me/);
+    assert.match(
+      submit.prompt,
+      /Use the "slack" agent \(run_agent with agent "slack"\) to list my chats/,
+    );
+    assert.match(submit.prompt, /run_agent with agent "cron"/);
+    assert.match(submit.prompt, /an always-on slack gateway on that chat id/);
+    assert.doesNotMatch(submit.prompt, /workspace/);
+    assert.match(
+      submit.prompt,
+      /a click on it lists the accounts of Slack, where "Stop channel" stops the channel\.$/,
+    );
+    // Meanwhile the tile is drawn working, and the account's row says
+    // what the task is doing and offers no second set-up.
+    assert.ok(appTile(win, 'slack').classList.contains('connecting'));
+    assert.strictEqual(
+      slackButton(win).title,
+      'A task is setting up Slack as a task channel. Click to manage its accounts',
+    );
+    const SETTING_UP = 'A task is setting this account up for tasks\u2026';
+    eq(accountRows(win), [
+      ['default', SETTING_UP, ['trash']],
+      ['work', '', ['Use for tasks', 'trash']],
+    ]);
+    // The task of an account other than `default` names the account
+    // to every run of the app's agent, and to the cron agent.
+    accountButton(win, 'work', 'Use for tasks').click();
+    const named = ofType(posted, 'submit')[1].prompt;
+    assert.match(
+      named,
+      /^Set up the account "work" of my Slack app as a task channel for /,
+    );
+    assert.match(
+      named,
+      /\n\nThis is about the account "work", one of the accounts KISS Sorcar keeps of Slack on this machine: pass options \{"workspace": "work"\} to every run_agent of the "slack" agent \(a run without them works on the account "default"\)\. The gateway belongs to that account too: have the cron agent schedule it with the workspace "work"\.\n\n/,
+    );
+    assert.match(
+      named,
+      /\(run_agent with agent "slack" and options \{"workspace": "work"\}\) to list my chats/,
+    );
+    assert.match(
+      named,
+      /an always-on slack gateway of the workspace "work" on that chat id/,
+    );
+    // A reply without the channels leaves both waiting; the poll asks
+    // for no new probe (a channel is read from the schedule).
+    send(win, {type: 'appsStatus', apps: idle, checkedAt: 2});
+    eq(accountRows(win), [
+      ['default', SETTING_UP, ['trash']],
+      ['work', SETTING_UP, ['trash']],
+    ]);
+    posted.length = 0;
+    intervals.find(i => i.ms === 30000).cb();
+    eq(ofType(posted, 'getAppsStatus'), [{type: 'getAppsStatus'}]);
+    // The reply that reports the channel of an account ends that
+    // account's wait: its row says which chat takes the tasks, and
+    // the logo carries the badge.  The row is built anew, and its
+    // trash takes over the keyboard that the old row's had; the row
+    // of the other account is the one it was.
+    const waiting = accountRow(win, 'work');
+    accountButton(win, 'default', '').focus();
+    send(win, {
+      type: 'appsStatus',
+      apps: appsWithAccounts(['default', general], ['work', null]),
+      checkedAt: 3,
+    });
+    eq(accountRows(win), [
+      ['default', 'takes tasks from #general', ['Stop channel', 'trash']],
+      ['work', SETTING_UP, ['trash']],
+    ]);
+    assert.strictEqual(
+      win.document.activeElement,
+      accountButton(win, 'default', ''),
+    );
+    assert.strictEqual(accountRow(win, 'work'), waiting);
+    assert.ok(appTile(win, 'slack').classList.contains('connecting'));
+    assert.strictEqual(badge().className, 'app-channel-badge');
+    assert.strictEqual(badge().parentElement.className, 'app-logo');
+    assert.ok(badge().querySelector('svg[aria-hidden="true"]'));
+    // A channel whose last check failed has the badge in the error
+    // colour, and the tile and the account's row say so.
+    const failing = {chats: ['#ops', 'D42'], error: 'not_in_channel'};
+    const two = appsWithAccounts(['default', general], ['work', failing]);
+    send(win, {type: 'appsStatus', apps: two, checkedAt: 4});
+    assert.ok(!appTile(win, 'slack').classList.contains('connecting'));
+    assert.strictEqual(badge().className, 'app-channel-badge is-failing');
+    assert.strictEqual(
+      slackButton(win).title,
+      'Slack: its task channel is failing. Click to manage its accounts',
+    );
+    eq(accountRows(win)[1], [
+      'work',
+      'takes tasks from #ops, D42. Its last check failed: not_in_channel',
+      ['Stop channel', 'trash'],
+    ]);
+    eq(
+      Array.from(
+        appWindow(win).querySelectorAll('.is-failing'),
+        e => e.closest('.app-account').dataset.rowKey,
+      ),
+      ['work'],
+    );
+    // Stop channel stops the channel of its account, and no other.
+    posted.length = 0;
+    accountButton(win, 'work', 'Stop channel').click();
+    eq(posted, [
+      {type: 'appAction', action: 'stopChannel', app: 'slack', account: 'work'},
+    ]);
+    assert.strictEqual(
+      line.textContent,
+      'Stopping the task channel of Slack (work)\u2026',
+    );
+    send(win, {
+      type: 'appsStatus',
+      apps: appsWithAccounts(['default', general], ['work', null]),
+      action: 'stopChannel',
+      app: 'slack',
+      account: 'work',
+    });
+    assert.strictEqual(badge().className, 'app-channel-badge');
+    assert.strictEqual(
+      slackButton(win).title,
+      'Slack: takes tasks from #general. Click to manage its accounts',
+    );
+    eq(accountRows(win)[1], ['work', '', ['Use for tasks', 'trash']]);
+    assert.strictEqual(line.textContent, '3 of 4 connected');
+    // A name from before the names had a rule (a Slack workspace's)
+    // may hold a quote or a backslash.  The prompt names the account
+    // as JSON text, so the options it tells Sorcar to pass parse to
+    // that name (review D: the name went in as it was, and the
+    // options were no JSON).
+    const legacy = 'Team "North" \\ West';
+    const asJson = JSON.stringify(legacy);
+    const listed = appsWithAccounts(['default', general], [legacy, null]);
+    send(win, {type: 'appsStatus', apps: listed, checkedAt: 5});
+    accountButton(win, legacy, 'Use for tasks').click();
+    const quoted = ofType(posted, 'submit').pop().prompt;
+    eq(
+      quoted.match(/\{"workspace": .*?\}/g).map(options => JSON.parse(options)),
+      [{workspace: legacy}, {workspace: legacy}],
     );
     assert.ok(
-      slackButton(win).disabled,
-      'the tile is disabled while the task runs',
+      quoted.startsWith(
+        `Set up the account ${asJson} of my Slack app as a task channel for `,
+      ),
+      quoted,
     );
-    assert.ok(connecting('slack'));
-    assert.strictEqual(slackButton(win).title, 'A task is connecting Slack');
+    assert.ok(
+      quoted.includes(
+        `\n\nThis is about the account ${asJson}, one of the accounts KISS Sorcar keeps of Slack on this machine: pass options {"workspace": ${asJson}} to every run_agent of the "slack" agent (a run without them works on the account "default"). The gateway belongs to that account too: have the cron agent schedule it with the workspace ${asJson}.\n\n`,
+      ),
+      quoted,
+    );
+    assert.ok(
+      quoted.includes(
+        `(run_agent with agent "slack" and options {"workspace": ${asJson}}) to list my chats`,
+      ),
+      quoted,
+    );
+    assert.ok(
+      quoted.includes(
+        `an always-on slack gateway of the workspace ${asJson} on that chat id`,
+      ),
+      quoted,
+    );
+    // What a reply lists without a name is no account: it has no row.
+    const nameless = [null, {name: 42, channel: null}, {name: '', channel: null}];
+    send(win, {
+      type: 'appsStatus',
+      apps: listed.map(a =>
+        a.name === 'slack' ? {...a, accounts: [...a.accounts, ...nameless]} : a,
+      ),
+      checkedAt: 6,
+    });
+    eq(
+      accountRows(win).map(row => row[0]),
+      ['default', legacy],
+    );
     assert.strictEqual(
-      slackButton(win).getAttribute('aria-label'),
-      'A task is connecting Slack',
+      slackButton(win).title,
+      'A task is setting up Slack as a task channel. Click to manage its accounts',
     );
-    // A scripted activation of the disabled tile (a `click()` is a
-    // no-op on it), or a click that lands on its cell, launches
-    // nothing either.
-    slackButton(win).dispatchEvent(
-      new win.MouseEvent('click', {bubbles: true}),
-    );
-    appTile(win, 'slack').click();
-    assert.strictEqual(
-      ofType(posted, 'submit').length,
-      1,
-      'REGRESSION: a second click launched another task',
-    );
-    // The next probe repaints the tile still waiting ...
-    send(win, {type: 'appsStatus', apps: APPS, checkedAt: 2});
-    assert.ok(slackButton(win).disabled);
-    assert.ok(connecting('slack'));
-    slackButton(win).click();
-    assert.strictEqual(ofType(posted, 'submit').length, 1);
-    // ... and the other apps' tiles are untouched.
-    assert.ok(!appTile(win, 'matrix').querySelector('button').disabled);
-    assert.ok(!connecting('matrix'));
-    // Slack found connected ends the wait: its tile can be clicked
-    // again, and the click asks instead of launching a task.
-    const connected = APPS.map(a =>
-      a.name === 'slack' ? Object.assign({}, a, {authenticated: true}) : a,
-    );
-    send(win, {type: 'appsStatus', apps: connected, checkedAt: 3});
-    assert.ok(!slackButton(win).disabled);
-    assert.strictEqual(appTile(win, 'slack').className, 'app-tile connected');
-    slackButton(win).click();
-    assert.strictEqual(ofType(posted, 'submit').length, 1);
-    pressQuestion(win, 'Cancel');
-    // Disconnected again later (a revoked token): connecting works again.
-    send(win, {type: 'appsStatus', apps: APPS, checkedAt: 4});
-    assert.ok(!slackButton(win).disabled);
-    assert.ok(!connecting('slack'));
-    slackButton(win).click();
-    assert.strictEqual(ofType(posted, 'submit').length, 2);
   });
 
-  await test('Connectors: a click while the daemon is away launches nothing and connecting works after the reconnect', () => {
-    // Review 2026-10-18: the click marked the app as connecting although
+  await test('Connectors: Add account asks for a name, made as it is typed into one a machine accepts, and launches the sign-in of that account', () => {
+    const {win, posted} = makePage();
+    send(win, {type: 'appsStatus', apps: appsWithAccounts(), checkedAt: 1});
+    clickApp(win, 'slack');
+    const form = () => appWindow(win).querySelector('form');
+    const save = () => form().querySelector('.sidebar-inline-form-save');
+    const enter = () =>
+      form().elements.account.dispatchEvent(
+        new win.KeyboardEvent('keydown', {key: 'Enter', bubbles: true}),
+      );
+    // The form opens in the button's place, with `default` while that
+    // account is not connected, selected so that typing replaces it.
+    const add = inWindow(win, 'app-accounts-add');
+    add.click();
+    const field = form().elements.account;
+    assert.ok(add.hidden);
+    assert.strictEqual(form().nextElementSibling, add);
+    assert.strictEqual(field.value, 'default');
+    assert.strictEqual(win.document.activeElement, field);
+    eq([field.selectionStart, field.selectionEnd], [0, 7]);
+    assert.strictEqual(
+      field.getAttribute('aria-label'),
+      'Name of the new Slack account',
+    );
+    const hint = inWindow(win, 'app-account-hint');
+    assert.strictEqual(hint.getAttribute('role'), 'status');
+    assert.strictEqual(hint.textContent, 'It will be called "default".');
+    assert.strictEqual(save().textContent, 'Add');
+    const adds = () => save().getAttribute('aria-label');
+    assert.strictEqual(adds(), 'Add the account default of Slack');
+    assert.strictEqual(
+      form().querySelector('[data-inline-cancel]').getAttribute('aria-label'),
+      'Cancel adding a Slack account',
+    );
+    // The name: lower case, every run of other characters one "_", a
+    // letter or a digit first, 32 characters at most.
+    for (const [typed, name] of [
+      ['  My Work-Space! ', 'my_work_space'],
+      ['__2nd', '2nd'],
+      ['a'.repeat(40), 'a'.repeat(32)],
+      ['team_a', 'team_a'],
+    ])
+      assert.strictEqual(
+        typeAccount(win, typed),
+        `It will be called "${name}".`,
+      );
+    assert.ok(!save().disabled);
+    assert.strictEqual(adds(), 'Add the account team_a of Slack');
+    // A text with no name in it cannot be added: Add is disabled and
+    // Enter does nothing.
+    assert.strictEqual(
+      typeAccount(win, ' !? '),
+      'Give the account a name of letters, digits and "_".',
+    );
+    assert.ok(save().disabled);
+    assert.strictEqual(adds(), 'Add an account of Slack');
+    enter();
+    assert.strictEqual(ofType(posted, 'submit').length, 0);
+    // Escape in the form closes the form, not the window: "Add
+    // account" is back, with the focus.  Cancel, clicked with the
+    // focus elsewhere on the page, leaves it there.
+    pressEscape(win);
+    assert.strictEqual(form(), null);
+    assert.ok(appWindow(win) && !add.hidden);
+    assert.strictEqual(win.document.activeElement, add);
+    add.click();
+    el(win, 'task-input').focus();
+    form().querySelector('[data-inline-cancel]').click();
+    assert.strictEqual(form(), null);
+    assert.strictEqual(win.document.activeElement, el(win, 'task-input'));
+    // Enter, or Add, launches the sign-in of the account in a new
+    // chat.  The task of an account other than `default` names it to
+    // every run of the app's agent.
+    add.click();
+    typeAccount(win, 'Work');
+    enter();
+    const prompt = ofType(posted, 'submit')[0].prompt;
+    assert.ok(
+      prompt.startsWith(
+        'Connect the account "work" of my Slack app: authenticate the "slack" third-party agent (run_agent with agent "slack" and options {"workspace": "work"}).\n\n' +
+          'This is about the account "work", one of the accounts KISS Sorcar keeps of Slack on this machine: pass options {"workspace": "work"} to every run_agent of the "slack" agent (a run without them works on the account "default"). ' +
+          'Other accounts of Slack may be connected already: do not reuse the sign-in of one of them, and ask me which Slack account (which user, workspace or bot) this one is when you cannot tell.\n\n' +
+          'Do everything you can yourself;',
+      ),
+      prompt,
+    );
+    // The form is closed, the account has a row that says so, and the
+    // tile is drawn working.
+    const CONNECTING = 'A task is connecting this account\u2026';
+    assert.strictEqual(form(), null);
+    eq(accountRows(win), [['work', CONNECTING, []]]);
+    assert.ok(inWindow(win, 'app-accounts-empty').hidden);
+    assert.ok(appTile(win, 'slack').classList.contains('connecting'));
+    assert.strictEqual(
+      slackButton(win).title,
+      'A task is connecting Slack. Click to add an account',
+    );
+    // The account is offered no second task meanwhile, also after a
+    // probe's reply.
+    add.click();
+    assert.strictEqual(
+      typeAccount(win, 'work'),
+      'A task is connecting the account "work".',
+    );
+    assert.ok(save().disabled);
+    send(win, {type: 'appsStatus', apps: appsWithAccounts(), checkedAt: 2});
+    eq(accountRows(win), [['work', CONNECTING, []]]);
+    assert.ok(save().disabled);
+    // The reply that finds it connected ends its wait: the row has
+    // its buttons, and the open form, which keeps the keyboard and
+    // what is typed, says of the name what holds now.
+    form().elements.account.focus();
+    send(win, {
+      type: 'appsStatus',
+      apps: appsWithAccounts(['work', null]),
+      checkedAt: 3,
+    });
+    eq(accountRows(win), [['work', '', ['Use for tasks', 'trash']]]);
+    assert.ok(!appTile(win, 'slack').classList.contains('connecting'));
+    assert.strictEqual(win.document.activeElement, form().elements.account);
+    assert.strictEqual(
+      inWindow(win, 'app-account-hint').textContent,
+      'The account "work" is connected already.',
+    );
+    assert.ok(save().disabled);
+    // The task of `default` names no account, as before accounts.
+    typeAccount(win, 'default');
+    save().click();
+    assert.ok(
+      ofType(posted, 'submit')[1].prompt.startsWith(
+        'Connect my Slack app: authenticate the "slack" third-party agent (run_agent with agent "slack").\n\nDo everything you can yourself;',
+      ),
+    );
+    // With `default` connected the form opens empty.
+    send(win, {
+      type: 'appsStatus',
+      apps: appsWithAccounts(['default', null], ['work', null]),
+      checkedAt: 4,
+    });
+    add.click();
+    assert.strictEqual(form().elements.account.value, '');
+    assert.ok(save().disabled);
+  });
+
+  await test('Connectors: an app that holds one account on its machine, and every app of a daemon older than accounts, is offered that account alone', () => {
+    const {win, posted} = makePage();
+    const reason = 'WhatsApp links one phone number to this machine.';
+    const whatsapp = accounts => [
+      {
+        name: 'whatsapp',
+        label: 'WhatsApp',
+        authenticated: accounts.length > 0,
+        error: '',
+        gateway: true,
+        oneAccount: reason,
+        accounts,
+      },
+    ];
+    send(win, {type: 'appsStatus', apps: whatsapp([]), checkedAt: 1});
+    clickApp(win, 'whatsapp');
+    const add = inWindow(win, 'app-accounts-add');
+    const why = inWindow(win, 'app-accounts-reason');
+    assert.ok(!add.hidden && !why.hidden);
+    assert.strictEqual(why.textContent, reason);
+    // "Add account" is away once the account is connected (here from
+    // another page): the close button takes the focus it had.
+    add.focus();
+    send(win, {
+      type: 'appsStatus',
+      apps: whatsapp([{name: 'default', channel: null}]),
+      checkedAt: 2,
+    });
+    eq(accountRows(win), [['default', '', ['Use for tasks', 'trash']]]);
+    assert.ok(add.hidden && !why.hidden);
+    assert.strictEqual(
+      win.document.activeElement,
+      inWindow(win, 'app-accounts-close'),
+    );
+    // There is no name to ask for: "Add account" launches the sign-in
+    // of `default` at once, and is away while that task runs.
+    send(win, {type: 'appsStatus', apps: whatsapp([]), checkedAt: 3});
+    add.click();
+    assert.strictEqual(appWindow(win).querySelector('form'), null);
+    assert.ok(
+      ofType(posted, 'submit')[0].prompt.startsWith('Connect my WhatsApp app:'),
+    );
+    eq(accountRows(win), [
+      ['default', 'A task is connecting this account\u2026', []],
+    ]);
+    assert.ok(add.hidden && !why.hidden);
+
+    // A daemon older than accounts names none: its connected app has
+    // `default`, with the app's task channel, and can hold no other.
+    const old = makePage();
+    const general = {chats: ['#general'], error: ''};
+    send(old.win, {type: 'appsStatus', apps: appsWithSlack(general)});
+    clickApp(old.win, 'slack');
+    eq(accountRows(old.win), [
+      ['default', 'takes tasks from #general', ['Stop channel', 'trash']],
+    ]);
+    assert.ok(inWindow(old.win, 'app-accounts-add').hidden);
+    assert.strictEqual(
+      inWindow(old.win, 'app-accounts-reason').textContent,
+      'This machine runs an older version of KISS Sorcar, which keeps one account per connector.',
+    );
+    // Its reply to an action names no account: it acted on `default`.
+    accountButton(old.win, 'default', 'Stop channel').click();
+    eq(ofType(old.posted, 'appAction'), [
+      {
+        type: 'appAction',
+        action: 'stopChannel',
+        app: 'slack',
+        account: 'default',
+      },
+    ]);
+    send(old.win, {
+      type: 'appsStatus',
+      apps: appsWithSlack(null),
+      action: 'stopChannel',
+      app: 'slack',
+    });
+    assert.ok(!el(old.win, 'meta-apps-refresh').classList.contains('spinning'));
+    eq(accountRows(old.win), [['default', '', ['Use for tasks', 'trash']]]);
+    // Its app that is not connected is offered `default`, at once.
+    send(old.win, {type: 'appsStatus', apps: APPS});
+    eq(accountRows(old.win), []);
+    inWindow(old.win, 'app-accounts-add').click();
+    assert.ok(
+      ofType(old.posted, 'submit')[0].prompt.startsWith(
+        'Connect my Slack app:',
+      ),
+    );
+    eq(accountRows(old.win), [
+      ['default', 'A task is connecting this account\u2026', []],
+    ]);
+  });
+
+  await test('Connectors: while the daemon is away the window launches and sends nothing and the line says so; all of it works after the reconnect', () => {
+    // Review 2026-10-18: a click marked an app as connecting although
     // sendMessage holds prompts back while the daemon is away, so no
     // task existed and the app stayed "Connecting…" until the 30 min
     // wait lapsed; it also left the prompt in a new chat's composer.
     const {win, posted} = makePage();
-    send(win, {type: 'appsStatus', apps: APPS, checkedAt: 1});
+    const apps = appsWithAccounts([
+      'default',
+      {chats: ['#general'], error: ''},
+    ]);
+    send(win, {type: 'appsStatus', apps, checkedAt: 1});
+    const line = el(win, 'meta-apps-status');
+    const refresh = el(win, 'meta-apps-refresh');
+    const stop = () => accountButton(win, 'default', 'Stop channel');
     send(win, {type: 'daemonStatus', connected: false, reconnecting: true});
     const activeTab = win._testApi.getActiveTabId();
-    slackButton(win).click();
+    posted.length = 0;
+    // The window opens all the same: it shows what the page knows.
+    clickApp(win, 'slack');
+    const AWAY = 'Not connected. Try again when the connection is back.';
+    stop().click();
+    assert.strictEqual(line.textContent, AWAY);
+    assert.ok(line.classList.contains('is-error'));
+    assert.ok(!refresh.classList.contains('spinning') && !stop().disabled);
+    // A Delete that sent nothing folds its question back.
+    accountButton(win, 'default', '').click();
+    accountButton(win, 'default', 'Delete').click();
+    eq(accountRows(win)[0][2], ['Stop channel', 'trash']);
     assert.strictEqual(
-      ofType(posted, 'submit').length,
-      0,
-      'nothing is submitted while the daemon is away',
+      win.document.activeElement,
+      accountButton(win, 'default', ''),
     );
-    assert.ok(
-      !slackButton(win).disabled,
-      'REGRESSION: the tile says it is connecting without a task',
-    );
-    assert.strictEqual(
-      appTile(win, 'slack').className,
-      'app-tile disconnected',
-    );
-    assert.strictEqual(
-      slackButton(win).title,
-      'Slack: not connected. Click to connect in a new task',
-    );
+    // An Add that launched nothing leaves its form as it is.
+    const form = addAccount(win, 'work');
+    assert.strictEqual(appWindow(win).querySelector('form'), form);
+    assert.strictEqual(form.elements.account.value, 'work');
+    assert.ok(!form.querySelector('.sidebar-inline-form-save').disabled);
+    assert.strictEqual(accountRows(win).length, 1);
+    assert.ok(!appTile(win, 'slack').classList.contains('connecting'));
+    eq(posted, []);
     assert.strictEqual(
       win._testApi.getActiveTabId(),
       activeTab,
@@ -1868,278 +3077,176 @@ async function main() {
       '',
       'the composer is untouched',
     );
-    // The reconnect's probe leaves the tile enabled, and a click connects.
+    // The reconnect's reply rewrites the line, also when it finds no
+    // tile changed, and Add works.
     send(win, {type: 'daemonStatus', connected: true});
-    send(win, {type: 'appsStatus', apps: APPS, checkedAt: 2});
-    assert.ok(!slackButton(win).disabled);
-    slackButton(win).click();
-    assert.strictEqual(
-      ofType(posted, 'submit').length,
-      1,
-      'REGRESSION: Connect stayed dead after the reconnect',
-    );
-    assert.ok(slackButton(win).disabled);
-  });
-
-  await test('Connectors: a click on a connected app asks whether to use it for tasks or to disconnect it', () => {
-    const {win, posted} = makePage();
-    send(win, {type: 'appsStatus', apps: appsWithSlack(null), checkedAt: 1});
-    const line = el(win, 'meta-apps-status');
-    const refresh = el(win, 'meta-apps-refresh');
-    const sent = () =>
-      posted.filter(m => m.type === 'appAction' || m.type === 'submit');
-    const message = () =>
-      appQuestion(win).querySelector('.app-ask-message').textContent;
-    assert.strictEqual(
-      slackButton(win).title,
-      'Slack: connected. Click to use it for tasks or disconnect',
-    );
-    assert.strictEqual(appQuestion(win), null);
-    // An app with a gateway mode can take tasks: the question offers
-    // that, disconnecting and Cancel, which has the focus.  It is
-    // asked in the grid, right after the app's tile, and by no
-    // notification.
-    tabTo(win, slackButton(win));
-    slackButton(win).click();
-    assert.strictEqual(
-      appQuestion(win).previousElementSibling,
-      appTile(win, 'slack'),
-    );
-    assert.strictEqual(win.document.querySelector('.kiss-notification'), null);
-    assert.strictEqual(
-      appQuestion(win).querySelector('.app-ask-title').textContent,
-      'Slack',
-    );
-    assert.match(
-      message(),
-      /^Slack is connected\. Use it to send tasks to .+ and receive the results there, or disconnect it\?$/,
-    );
-    eq(questionLabels(win), ['Use for tasks', 'Disconnect', 'Cancel']);
-    assert.strictEqual(win.document.activeElement, questionButtons(win)[2]);
-    // The choices are the question's: a screen reader reads it with
-    // the one in focus.  A click beside them takes none.
-    assert.strictEqual(
-      win.document.activeElement.getAttribute('aria-describedby'),
-      appQuestion(win).querySelector('.app-ask-message').id,
-    );
-    appQuestion(win).querySelector('.app-ask-message').click();
-    assert.ok(appQuestion(win));
-    // Escape cancels: nothing is sent and the tile has the focus again.
-    win.document.activeElement.dispatchEvent(
-      new win.KeyboardEvent('keydown', {key: 'Escape', bubbles: true}),
-    );
-    assert.strictEqual(appQuestion(win), null);
-    assert.strictEqual(win.document.activeElement, slackButton(win));
-    // An app without a gateway mode can only be disconnected, and
-    // asking about another app moves the question there.
-    appTile(win, 'gmail').firstChild.click();
-    eq(questionLabels(win), ['Disconnect', 'Cancel']);
-    assert.strictEqual(message(), 'Gmail is connected. Disconnect it?');
-    assert.strictEqual(
-      appQuestion(win).previousElementSibling,
-      appTile(win, 'gmail'),
-    );
-    slackButton(win).click();
-    assert.strictEqual(win.document.querySelectorAll('.app-ask').length, 1);
-    assert.strictEqual(
-      appQuestion(win).previousElementSibling,
-      appTile(win, 'slack'),
-    );
-    eq(sent(), []);
-    // Disconnect goes to the daemon; until its reply the status line
-    // says so and the refresh button spins.
-    posted.length = 0;
-    pressQuestion(win, 'Disconnect');
-    assert.strictEqual(appQuestion(win), null);
-    eq(posted, [{type: 'appAction', action: 'disconnect', app: 'slack'}]);
-    assert.strictEqual(line.textContent, 'Disconnecting Slack\u2026');
-    assert.ok(refresh.classList.contains('spinning'));
-    // The reply is the fresh status.  The Schedule subpanel listed the
-    // app's channel job, so it is asked again.
-    posted.length = 0;
-    send(win, {type: 'appsStatus', apps: APPS, action: 'disconnect', app: 'slack'});
-    assert.strictEqual(
-      appTile(win, 'slack').className,
-      'app-tile disconnected',
-    );
-    assert.strictEqual(line.textContent, '2 of 4 connected');
-    assert.ok(!refresh.classList.contains('spinning'));
-    eq(posted, [{type: 'getCronJobs'}]);
-    // A disconnect that did not go through says why, in the error colour.
-    const kept = 'Slack still shows as connected after the disconnect.';
-    send(win, {
-      type: 'appsStatus',
-      apps: appsWithSlack(null),
-      action: 'disconnect',
-      app: 'slack',
-      error: kept,
-    });
-    assert.strictEqual(line.textContent, kept);
-    assert.ok(line.classList.contains('is-error'));
-    assert.strictEqual(appTile(win, 'slack').className, 'app-tile connected');
-    // While the daemon is away no answer could be acted on: a click
-    // asks nothing, and a question left open sends nothing.
-    slackButton(win).click();
-    send(win, {type: 'daemonStatus', connected: false, reconnecting: true});
-    posted.length = 0;
-    pressQuestion(win, 'Disconnect');
-    slackButton(win).click();
-    assert.strictEqual(appQuestion(win), null);
-    eq(sent(), []);
-    // An action under way when the daemon goes away is over for the
-    // page: its reply will not come.  The button rests, and the line
-    // keeps saying what was under way until the reconnect's reply,
-    // which rewrites it also when it finds no tile changed.
-    send(win, {type: 'daemonStatus', connected: true});
-    slackButton(win).click();
-    pressQuestion(win, 'Disconnect');
-    assert.ok(refresh.classList.contains('spinning'));
-    send(win, {type: 'daemonStatus', connected: false, reconnecting: true});
-    assert.ok(!refresh.classList.contains('spinning'));
-    assert.strictEqual(line.textContent, 'Disconnecting Slack\u2026');
+    send(win, {type: 'appsStatus', apps, checkedAt: 2});
+    assert.strictEqual(line.textContent, '3 of 4 connected');
     assert.ok(!line.classList.contains('is-error'));
-    send(win, {type: 'daemonStatus', connected: true});
-    send(win, {type: 'appsStatus', apps: appsWithSlack(null)});
-    assert.strictEqual(line.textContent, '3 of 4 connected');
-  });
-
-  await test('Connectors: Use for tasks launches the set-up task; the badge shows the channel and its click stops it', () => {
-    const {win, posted, intervals} = makePage();
-    send(win, {type: 'appsStatus', apps: appsWithSlack(null), checkedAt: 1});
-    const line = el(win, 'meta-apps-status');
-    const badge = () => appTile(win, 'slack').querySelector('.app-channel-badge');
-    const firstTab = win._testApi.getActiveTabId();
-    assert.strictEqual(badge(), null);
-    slackButton(win).click();
-    pressQuestion(win, 'Use for tasks');
-    assert.strictEqual(appQuestion(win), null);
-    // The set-up runs as a task in a new chat: it asks for the chat
-    // and the senders and hands the gateway to the cron agent.
-    const submit = ofType(posted, 'submit')[0];
-    const setupTab = win._testApi.getActiveTabId();
-    assert.notStrictEqual(setupTab, firstTab);
-    assert.strictEqual(submit.tabId, setupTab);
-    assert.match(submit.prompt, /^Set up my Slack app as a task channel for /);
-    assert.match(submit.prompt, /Which Slack chat takes the tasks/);
-    assert.match(submit.prompt, /Who may send tasks there\? By default only me/);
-    assert.match(submit.prompt, /run_agent with agent "cron"/);
-    assert.match(submit.prompt, /an always-on slack gateway on that chat id/);
-    // Meanwhile the tile is drawn working and cannot be clicked.
-    const SETTING_UP = 'A task is setting up Slack as a task channel';
-    assert.ok(slackButton(win).disabled);
-    assert.ok(appTile(win, 'slack').classList.contains('connecting'));
-    assert.strictEqual(slackButton(win).title, SETTING_UP);
-    slackButton(win).click();
-    assert.strictEqual(appQuestion(win), null);
-    // A reply without the channel leaves it waiting; the poll asks
-    // for no new probe (the channel is read from the schedule).
-    send(win, {type: 'appsStatus', apps: appsWithSlack(null), checkedAt: 2});
-    assert.ok(slackButton(win).disabled);
-    posted.length = 0;
-    intervals.find(i => i.ms === 30000).cb();
-    eq(ofType(posted, 'getAppsStatus'), [{type: 'getAppsStatus'}]);
-    // The reply that reports the channel ends the wait: the logo
-    // carries the badge and the tile says which chat takes the tasks.
-    const channel = {chats: ['#general'], error: ''};
-    send(win, {type: 'appsStatus', apps: appsWithSlack(channel), checkedAt: 3});
-    assert.ok(!slackButton(win).disabled);
-    assert.ok(!appTile(win, 'slack').classList.contains('connecting'));
-    assert.strictEqual(badge().className, 'app-channel-badge');
-    assert.strictEqual(badge().parentElement.className, 'app-logo');
-    assert.ok(badge().querySelector('svg[aria-hidden="true"]'));
-    assert.strictEqual(
-      slackButton(win).title,
-      'Slack: takes tasks from #general. Click to stop the channel',
-    );
-    assert.strictEqual(line.textContent, '3 of 4 connected');
-    // A click on the badged tile asks whether to stop the channel.
-    tabTo(win, slackButton(win));
-    slackButton(win).click();
-    eq(questionLabels(win), ['Stop channel', 'Cancel']);
-    assert.match(
-      appQuestion(win).querySelector('.app-ask-message').textContent,
-      /takes tasks from #general on Slack and replies there with the results\. Stop this channel\?$/,
-    );
-    posted.length = 0;
-    pressQuestion(win, 'Stop channel');
-    eq(posted, [{type: 'appAction', action: 'stopChannel', app: 'slack'}]);
+    form.querySelector('.sidebar-inline-form-save').click();
+    assert.strictEqual(ofType(posted, 'submit').length, 1);
+    eq(accountRows(win)[1], [
+      'work',
+      'A task is connecting this account\u2026',
+      [],
+    ]);
+    // An action under way when the daemon goes away is over for the
+    // page: its reply will not come.  The buttons rest, and the line
+    // keeps saying what was under way until the reconnect's reply.
+    stop().click();
+    assert.ok(refresh.classList.contains('spinning') && stop().disabled);
+    send(win, {type: 'daemonStatus', connected: false, reconnecting: true});
+    assert.ok(!refresh.classList.contains('spinning') && !stop().disabled);
     assert.strictEqual(
       line.textContent,
       'Stopping the task channel of Slack\u2026',
     );
-    // The reply has no channel: the badge is gone, and the tile built
-    // in place of the one the question was asked from has the focus.
+    assert.ok(!line.classList.contains('is-error'));
+    // An action the transport still owes holds no row here when it is
+    // another machine's, or its app is not in the grid.
+    const owed = {type: 'appAction', action: 'stopChannel', account: 'default'};
+    send(win, {
+      type: 'daemonStatus',
+      connected: true,
+      unconfirmed: [
+        {...owed, app: 'slack', machine: 'gpu-box'},
+        {...owed, app: 'gone'},
+      ],
+    });
+    assert.ok(!refresh.classList.contains('spinning') && !stop().disabled);
+    send(win, {type: 'appsStatus', apps, checkedAt: 3});
+    assert.strictEqual(line.textContent, '3 of 4 connected');
+    // What went wrong with an action is its account's still when the
+    // connection has dropped and is back.
+    const refused = 'PermissionError: the schedule is read-only';
+    stop().click();
     send(win, {
       type: 'appsStatus',
-      apps: appsWithSlack(null),
+      apps,
       action: 'stopChannel',
       app: 'slack',
+      account: 'default',
+      error: refused,
     });
-    assert.strictEqual(badge(), null);
-    assert.strictEqual(win.document.activeElement, slackButton(win));
-    assert.strictEqual(
-      slackButton(win).title,
-      'Slack: connected. Click to use it for tasks or disconnect',
-    );
-    // A channel whose last check failed has its badge in the error
-    // colour, and the tile and the question say so.
-    const failing = {chats: ['#general', 'D42'], error: 'not_in_channel'};
-    send(win, {type: 'appsStatus', apps: appsWithSlack(failing), checkedAt: 4});
-    assert.strictEqual(badge().className, 'app-channel-badge is-failing');
-    assert.strictEqual(
-      slackButton(win).title,
-      'Slack: its task channel is failing. Click to stop the channel',
-    );
-    slackButton(win).click();
-    assert.match(
-      appQuestion(win).querySelector('.app-ask-message').textContent,
-      /takes tasks from #general, D42 on Slack .+\n\nIts last check failed: not_in_channel$/,
-    );
-    pressQuestion(win, 'Cancel');
+    send(win, {type: 'daemonStatus', connected: false, reconnecting: true});
+    send(win, {type: 'daemonStatus', connected: true});
+    send(win, {type: 'appsStatus', apps, checkedAt: 4});
+    assert.strictEqual(line.textContent, refused);
+    assert.ok(line.classList.contains('is-error'));
   });
 
-  await test("Connectors: the end of an app's task ends its wait and asks for the outcome", () => {
+  // W3 audit 2026-12-13: an app action pressed as the socket closes
+  // waits in the transport and goes out on the next connection.  The
+  // drop freed its row all the same, so a second press sent it twice.
+  await test('Connectors: an app action pressed as the connection goes is sent once it is back, its row waiting again until the answer', async () => {
+    const sockets = [];
+    const {win} = makePage({sockets});
+    sockets[0].fireOpen();
+    sockets[0].fireMessage({type: 'auth_ok'});
+    sockets[0].fireMessage({type: 'pong'});
+    await settle();
+    const apps = appsWithAccounts([
+      'default',
+      {chats: ['#general'], error: ''},
+    ]);
+    const line = el(win, 'meta-apps-status');
+    const refresh = el(win, 'meta-apps-refresh');
+    const stop = () => accountButton(win, 'default', 'Stop channel');
+    const sent = () =>
+      sockets
+        .flatMap(frames)
+        .filter(f => f.type === 'appAction')
+        .map(f => [f.action, f.app, f.account]);
+    sockets[0].fireMessage({type: 'appsStatus', apps, checkedAt: 1});
+    clickApp(win, 'slack');
+    sockets[0].readyState = win.WebSocket.CLOSING;
+    stop().click();
+    eq(sent(), [], 'the action waits in the transport');
+    sockets[0].fireClose();
+    assert.ok(!stop().disabled, 'the row rests while the daemon is away');
+    win.dispatchEvent(new win.Event('focus'));
+    sockets[1].fireOpen();
+    sockets[1].fireMessage({type: 'auth_ok'});
+    assert.ok(
+      stop().disabled && refresh.classList.contains('spinning'),
+      'BUG - the row offers the action that is on its way again',
+    );
+    assert.strictEqual(
+      line.textContent,
+      'Stopping the task channel of Slack\u2026',
+    );
+    stop().click();
+    sockets[1].fireMessage({type: 'pong'});
+    eq(sent(), [['stopChannel', 'slack', 'default']], 'sent once');
+    // A poll's reply leaves it under way; its own reply ends it.
+    sockets[1].fireMessage({type: 'appsStatus', apps, checkedAt: 2});
+    assert.ok(stop().disabled);
+    sockets[1].fireMessage({
+      type: 'appsStatus',
+      apps: appsWithAccounts(['default', null]),
+      checkedAt: 3,
+      action: 'stopChannel',
+      app: 'slack',
+      account: 'default',
+    });
+    eq(accountRows(win), [['default', '', ['Use for tasks', 'trash']]]);
+    assert.ok(!accountButton(win, 'default', 'Use for tasks').disabled);
+    assert.ok(!refresh.classList.contains('spinning'));
+  });
+
+  await test("Connectors: the end of an account's task ends its wait and asks for the outcome", () => {
     const {win, posted, intervals} = makePage();
-    send(win, {type: 'appsStatus', apps: appsWithSlack(null), checkedAt: 1});
-    const matrix = () => appTile(win, 'matrix').querySelector('button');
+    const apps = appsWithAccounts(['default', null]);
+    send(win, {type: 'appsStatus', apps, checkedAt: 1});
+    const connecting = name =>
+      appTile(win, name).classList.contains('connecting');
+    const IDLE = [['default', '', ['Use for tasks', 'trash']]];
     // A set-up that was abandoned: its task ends without a channel.
-    slackButton(win).click();
-    pressQuestion(win, 'Use for tasks');
+    clickApp(win, 'slack');
+    accountButton(win, 'default', 'Use for tasks').click();
     const setupTab = win._testApi.getActiveTabId();
-    matrix().click();
+    clickApp(win, 'matrix');
+    addAccount(win);
     const connectTab = win._testApi.getActiveTabId();
-    assert.ok(slackButton(win).disabled && matrix().disabled);
+    assert.ok(connecting('slack') && connecting('matrix'));
     // Another task's end is not theirs.
     posted.length = 0;
     send(win, {type: 'task_done', tabId: 'another-tab', startTs: 1, endTs: 2});
     eq(ofType(posted, 'getAppsStatus'), []);
     // The set-up task's end asks the daemon at once (the channel is
     // read from the schedule, so the cached probe will do), and the
-    // reply leaves the tile to be clicked again.
+    // reply offers the set-up again.
     send(win, {type: 'task_stopped', tabId: setupTab, startTs: 1, endTs: 2});
     eq(ofType(posted, 'getAppsStatus'), [{type: 'getAppsStatus'}]);
-    send(win, {type: 'appsStatus', apps: appsWithSlack(null), checkedAt: 2});
-    assert.ok(!slackButton(win).disabled);
-    assert.ok(matrix().disabled, 'the other task is still running');
-    slackButton(win).click();
-    eq(questionLabels(win), ['Use for tasks', 'Disconnect', 'Cancel']);
-    pressQuestion(win, 'Cancel');
+    send(win, {type: 'appsStatus', apps, checkedAt: 2});
+    assert.ok(!connecting('slack'));
+    assert.ok(connecting('matrix'), 'the other task is still running');
+    clickApp(win, 'slack');
+    eq(accountRows(win), IDLE);
     // A connect task's end asks for a new probe: the sign-in changed.
+    // The news is Matrix's.  The window of Slack's accounts keeps its
+    // rows, and the keyboard in them (review D: every app's wait was
+    // part of what the rows were painted from, so they were built
+    // anew and the close button took the keyboard).
+    const use = accountButton(win, 'default', 'Use for tasks');
+    use.focus();
     posted.length = 0;
     send(win, {type: 'task_done', tabId: connectTab, startTs: 1, endTs: 2});
     eq(ofType(posted, 'getAppsStatus'), [{type: 'getAppsStatus', refresh: true}]);
-    send(win, {type: 'appsStatus', apps: appsWithSlack(null), checkedAt: 3});
-    assert.ok(!matrix().disabled);
-    // A set-up that never ends stops holding the tile after 30 minutes.
-    slackButton(win).click();
-    pressQuestion(win, 'Use for tasks');
-    assert.ok(slackButton(win).disabled);
+    send(win, {type: 'appsStatus', apps, checkedAt: 3});
+    assert.ok(!connecting('matrix'));
+    assert.strictEqual(accountButton(win, 'default', 'Use for tasks'), use);
+    assert.strictEqual(win.document.activeElement, use);
+    // A set-up that never ends stops holding the account after 30 minutes.
+    accountButton(win, 'default', 'Use for tasks').click();
+    assert.ok(connecting('slack'));
     const realNow = win.Date.now;
     win.Date.now = () => realNow() + 31 * 60000;
     intervals.find(i => i.ms === 30000).cb();
     win.Date.now = realNow;
-    send(win, {type: 'appsStatus', apps: appsWithSlack(null), checkedAt: 4});
-    assert.ok(!slackButton(win).disabled);
+    send(win, {type: 'appsStatus', apps, checkedAt: 4});
+    assert.ok(!connecting('slack'));
+    eq(accountRows(win), IDLE);
   });
 
   await test('Connectors and Schedule show the same jobs: an action in one asks the other again', () => {
@@ -2159,239 +3266,164 @@ async function main() {
     eq(posted, []);
   });
 
-  await test('Connectors: an app action tells its progress and its failure on the status line, also with the focus back on the tile', () => {
-    const {win} = makePage();
-    send(win, {type: 'appsStatus', apps: appsWithSlack(null)});
-    const line = el(win, 'meta-apps-status');
-    const refresh = el(win, 'meta-apps-refresh');
-    const SLACK = 'Slack: connected. Click to use it for tasks or disconnect';
-    // By keyboard: Tab to the tile, Enter, Tab to Disconnect, Enter.
-    // The question hands the focus back to the tile, which the line
-    // names while it has the keyboard's focus.
-    tabTo(win, slackButton(win));
-    assert.strictEqual(line.textContent, SLACK);
-    slackButton(win).click();
-    tabTo(win, questionButtons(win)[1]);
-    win.document.activeElement.click();
-    assert.strictEqual(win.document.activeElement, slackButton(win));
-    assert.ok(slackButton(win).matches(':focus-visible'));
-    // The line tells of the action all the same, as a live region ...
-    assert.strictEqual(line.textContent, 'Disconnecting Slack\u2026');
-    assert.strictEqual(line.getAttribute('aria-live'), 'polite');
-    // ... until the action's own reply.  A poll's reply meanwhile, also
-    // one that builds the tile with the focus anew, leaves the line and
-    // the spinning refresh button alone, and no other app is asked
-    // about: the action may be changing it.
-    send(win, {
-      type: 'appsStatus',
-      apps: appsWithSlack({chats: ['#general'], error: ''}),
-    });
-    assert.strictEqual(win.document.activeElement, slackButton(win));
-    assert.strictEqual(line.textContent, 'Disconnecting Slack\u2026');
-    assert.ok(refresh.disabled && refresh.classList.contains('spinning'));
-    appTile(win, 'gmail').firstChild.click();
-    assert.strictEqual(appQuestion(win), null);
-    // ... and then what went wrong with it, in the error colour.
-    const failed = {
-      type: 'appsStatus',
-      apps: appsWithSlack(null),
-      action: 'disconnect',
-      app: 'slack',
-      error: 'PermissionError: cannot remove the sign-in',
-    };
-    send(win, failed);
-    assert.strictEqual(win.document.activeElement, slackButton(win));
-    assert.strictEqual(line.textContent, failed.error);
-    assert.ok(line.classList.contains('is-error'));
-    assert.strictEqual(line.getAttribute('aria-live'), 'polite');
-    assert.ok(!refresh.disabled && !refresh.classList.contains('spinning'));
-    // A poll that was in flight during the action is read right after
-    // it and brings no news: the failure stays on the line.
-    send(win, {type: 'appsStatus', apps: appsWithSlack(null)});
-    assert.strictEqual(line.textContent, failed.error);
-    assert.ok(line.classList.contains('is-error'));
-    // The focus on another tile names that tile again, and so does the
-    // mouse over one; the failure is back when the pointer has left.
-    tabTo(win, appTile(win, 'gmail').firstChild);
-    assert.strictEqual(line.textContent, 'Gmail: connected. Click to disconnect');
-    assert.ok(!line.classList.contains('is-error'));
-    tabTo(win, slackButton(win));
-    slackButton(win).click();
-    tabTo(win, questionButtons(win)[1]);
-    win.document.activeElement.click();
-    send(win, failed);
-    assert.strictEqual(line.textContent, failed.error);
-    pointAt(win, appTile(win, 'gmail'));
-    assert.strictEqual(line.textContent, 'Gmail: connected. Click to disconnect');
-    win.document.activeElement.blur();
-    el(win, 'meta-apps-list').dispatchEvent(
-      new win.PointerEvent('pointerleave', {pointerType: 'mouse'}),
-    );
-    assert.strictEqual(line.textContent, failed.error);
-    // The count is back with a reply that finds a tile changed.
-    send(win, {type: 'appsStatus', apps: APPS});
-    assert.strictEqual(line.textContent, '2 of 4 connected');
-    assert.ok(!line.classList.contains('is-error'));
-    send(win, {type: 'appsStatus', apps: appsWithSlack(null)});
-    assert.strictEqual(line.textContent, '3 of 4 connected');
-    // The reply of an action that went through leaves the line to the
-    // tiles again: here to the one the mouse rests on (the reply
-    // changes no tile, so none is built anew).
-    pointAt(win, appTile(win, 'gmail'));
-    tabTo(win, slackButton(win));
-    slackButton(win).click();
-    tabTo(win, questionButtons(win)[1]);
-    win.document.activeElement.click();
-    assert.strictEqual(line.textContent, 'Disconnecting Slack\u2026');
-    send(win, {
-      type: 'appsStatus',
-      apps: appsWithSlack(null),
-      action: 'disconnect',
-      app: 'slack',
-    });
-    assert.strictEqual(line.textContent, 'Gmail: connected. Click to disconnect');
-    // A failure is told with the mouse at rest on a tile too, and
-    // while the app is asked about again: the focus on a choice of the
-    // question is on no tile.  Back on the tile, the line names tiles.
-    slackButton(win).click();
-    tabTo(win, questionButtons(win)[1]);
-    win.document.activeElement.click();
-    send(win, failed);
-    assert.strictEqual(line.textContent, failed.error);
-    slackButton(win).click();
-    assert.strictEqual(win.document.activeElement, questionButtons(win)[2]);
-    assert.strictEqual(line.textContent, failed.error);
-    pressQuestion(win, 'Cancel');
-    assert.strictEqual(line.textContent, 'Gmail: connected. Click to disconnect');
-  });
-
-  await test('Connectors: a reply read before the one shown is dropped, and a question goes when its app has changed', () => {
+  await test('Connectors: a reply read before the one shown is dropped; the window outlives a reply and goes with its app', () => {
     const {win, posted} = makePage();
     const channel = {chats: ['#general'], error: ''};
+    const on = appsWithAccounts(['default', channel]);
+    const off = appsWithAccounts(['default', null]);
     const badge = () => appTile(win, 'slack').querySelector('.app-channel-badge');
     const status = (apps, serial, more) =>
       Object.assign({type: 'appsStatus', apps, run: 'run-a', serial}, more);
-    send(win, status(appsWithSlack(channel), 7));
-    slackButton(win).click();
-    pressQuestion(win, 'Stop channel');
+    const stopped = {action: 'stopChannel', app: 'slack', account: 'default'};
+    const disconnected = {
+      action: 'disconnect',
+      app: 'slack',
+      account: 'default',
+    };
+    const stop = () => accountButton(win, 'default', 'Stop channel').click();
+    const disconnect = account => {
+      accountButton(win, account, '').click();
+      accountButton(win, account, 'Delete').click();
+    };
+    send(win, status(on, 7));
+    clickApp(win, 'slack');
+    stop();
     // The daemon numbers its replies in the order it read the apps in.
     // A poll read before the action and delivered after the action's
     // own reply (another lane to a remote machine) is dropped whole:
     // the badge of the stopped channel stays away.
-    send(
-      win,
-      status(appsWithSlack(null), 9, {action: 'stopChannel', app: 'slack'}),
-    );
+    send(win, status(off, 9, stopped));
     assert.strictEqual(badge(), null);
     posted.length = 0;
-    send(win, status(appsWithSlack(channel), 8));
+    send(win, status(on, 8));
     assert.strictEqual(badge(), null);
     assert.strictEqual(appsStatus(win), '3 of 4 connected');
     // A later reading is shown, and so are the first one of a daemon
     // that started anew, whatever its number, and one without a
     // number (an older daemon's).
-    send(win, status(appsWithSlack(channel), 10));
+    send(win, status(on, 10));
     assert.ok(badge());
-    send(win, {type: 'appsStatus', apps: appsWithSlack(null), run: 'run-b', serial: 1});
+    send(win, {type: 'appsStatus', apps: off, run: 'run-b', serial: 1});
     assert.strictEqual(badge(), null);
-    send(win, {type: 'appsStatus', apps: appsWithSlack(channel)});
+    send(win, {type: 'appsStatus', apps: on});
     assert.ok(badge());
-    send(win, {type: 'appsStatus', apps: appsWithSlack(null), run: 'run-b', serial: 1});
+    send(win, {type: 'appsStatus', apps: off, run: 'run-b', serial: 1});
     assert.strictEqual(badge(), null);
 
     // The other order: a poll read after the action arrives before the
     // action's own reply.  None of the older reply's apps are painted
     // (the badge the poll found stays), but it still is the action's
-    // outcome: the action is over, its error is on the line and the
-    // Schedule subpanel is asked again, once.
+    // outcome: the action is over, its error is on the line, the row
+    // has its buttons back and the Schedule subpanel is asked again,
+    // once.
     const line = el(win, 'meta-apps-status');
     const refresh = el(win, 'meta-apps-refresh');
     const runB = (apps, serial, more) =>
       Object.assign({type: 'appsStatus', apps, run: 'run-b', serial}, more);
-    slackButton(win).click();
-    pressQuestion(win, 'Disconnect');
-    send(win, runB(appsWithSlack(channel), 3));
+    disconnect('default');
+    send(win, runB(on, 3));
     assert.ok(badge());
     assert.strictEqual(line.textContent, 'Disconnecting Slack\u2026');
     posted.length = 0;
-    const failure = {action: 'disconnect', app: 'slack', error: 'no such sign-in'};
-    send(win, runB(APPS, 2, failure));
+    send(
+      win,
+      runB(appsWithAccounts(), 2, {...disconnected, error: 'no such sign-in'}),
+    );
     assert.ok(badge());
-    assert.strictEqual(line.textContent, failure.error);
+    assert.strictEqual(line.textContent, 'no such sign-in');
     assert.ok(line.classList.contains('is-error'));
     assert.ok(!refresh.classList.contains('spinning'));
+    assert.ok(!accountButton(win, 'default', 'Delete').disabled);
     eq(posted, [{type: 'getCronJobs'}]);
     // Without an error the line is back at the count of the apps shown:
     // the failure of the action before is told no more once another
     // is sent, also when the poll in between brought no news.
-    slackButton(win).click();
-    pressQuestion(win, 'Stop channel');
-    send(win, runB(appsWithSlack(channel), 5));
+    stop();
+    send(win, runB(on, 5));
     posted.length = 0;
-    send(
-      win,
-      runB(appsWithSlack(null), 4, {action: 'stopChannel', app: 'slack'}),
-    );
+    send(win, runB(off, 4, stopped));
     assert.ok(badge());
     assert.strictEqual(line.textContent, '3 of 4 connected');
     assert.ok(!line.classList.contains('is-error'));
     assert.ok(!refresh.classList.contains('spinning'));
     eq(posted, [{type: 'getCronJobs'}]);
-    send(win, runB(appsWithSlack(null), 6));
     // A daemon whose action raised answers without apps: none are
     // painted, and what was raised is told all the same.
-    slackButton(win).click();
-    pressQuestion(win, 'Disconnect');
+    disconnect('default');
     posted.length = 0;
     const raised = 'PermissionError: the schedule is read-only';
-    send(win, {type: 'appsStatus', action: 'disconnect', app: 'slack', error: raised});
+    send(win, {type: 'appsStatus', ...disconnected, error: raised});
     assert.strictEqual(appTiles(win).length, 4);
     assert.strictEqual(line.textContent, raised);
     assert.ok(!refresh.classList.contains('spinning'));
     eq(posted, [{type: 'getCronJobs'}]);
+    accountButton(win, 'default', 'Cancel').click();
+    // An action that is over while another is under way leaves the
+    // line and the spin to that one.
+    send(win, runB(appsWithAccounts(['default', channel], ['work', null]), 6));
+    stop();
+    disconnect('work');
+    send(win, runB(off, 5, stopped));
+    assert.strictEqual(line.textContent, 'Disconnecting Slack (work)\u2026');
+    assert.ok(refresh.classList.contains('spinning'));
+    assert.ok(!accountButton(win, 'default', 'Stop channel').disabled);
+    assert.ok(accountButton(win, 'work', 'Delete').disabled);
+    send(win, runB(on, 7, {...disconnected, account: 'work'}));
+    assert.ok(!refresh.classList.contains('spinning'));
     posted.length = 0;
 
-    // A question is about an app as its tile was.  A reply that leaves
-    // the app as it was leaves the question open ...
-    tabTo(win, slackButton(win));
-    slackButton(win).click();
-    eq(questionLabels(win), ['Use for tasks', 'Disconnect', 'Cancel']);
-    send(win, runB(appsWithSlack(null), 7));
-    assert.ok(appQuestion(win));
-    // ... and one that finds the channel set up (from another page)
-    // closes it: its Use for tasks would set up a second channel.  The
-    // focus is on the tile built in place of the one it was opened from.
-    send(win, runB(appsWithSlack(channel), 8));
-    assert.strictEqual(appQuestion(win), null);
-    assert.strictEqual(win.document.activeElement, slackButton(win));
-    // So does one that finds the app disconnected.
-    slackButton(win).click();
-    eq(questionLabels(win), ['Stop channel', 'Cancel']);
-    send(win, runB(APPS, 9));
-    assert.strictEqual(appQuestion(win), null);
-    // A reply that changes another app builds the tiles anew around
-    // the question, which keeps its place after its app's tile and the
-    // focus it holds.
-    const gmail = () => appTile(win, 'gmail').firstChild;
-    gmail().click();
-    send(win, runB(appsWithSlack(null), 10));
+    // The window outlives a reply.  One that leaves its app as it was
+    // leaves its rows alone, with the question a row asks ...
+    accountButton(win, 'default', '').click();
+    const row = appWindow(win).querySelector('.app-account');
+    send(win, runB(on, 8));
+    assert.strictEqual(appWindow(win).querySelector('.app-account'), row);
+    eq(accountRows(win)[0][2], ['Stop channel', 'Delete', 'Cancel']);
+    // ... one that changes its app paints them anew, the question
+    // asked again where the keyboard was ...
+    send(win, runB(off, 9));
+    assert.notStrictEqual(appWindow(win).querySelector('.app-account'), row);
+    eq(accountRows(win)[0][2], ['Use for tasks', 'Delete', 'Cancel']);
+    assert.strictEqual(
+      win.document.activeElement,
+      accountButton(win, 'default', 'Cancel'),
+    );
+    // ... and one that changes another app builds the tiles anew
+    // around the window, which keeps its place after its app's tile
+    // and the focus it holds.
+    const signedOut = off.map(a =>
+      a.name === 'gmail' ? {...a, authenticated: false, accounts: []} : a,
+    );
+    send(win, runB(signedOut, 10));
     eq(
       Array.from(
         el(win, 'meta-apps-list').children,
         li => li.dataset.app || li.className,
       ),
-      ['brave', 'gmail', 'app-ask', 'slack', 'matrix'],
+      ['brave', 'slack', 'app-accounts', 'gmail', 'matrix'],
     );
-    assert.strictEqual(win.document.activeElement, questionButtons(win)[1]);
-    // A question that closes while the focus is elsewhere on the page
-    // leaves it there.
-    el(win, 'task-input').focus();
-    const signedOut = appsWithSlack(null).map(a =>
-      a.name === 'gmail' ? {...a, authenticated: false} : a,
+    assert.ok(appTile(win, 'slack').classList.contains('is-open'));
+    assert.strictEqual(
+      win.document.activeElement,
+      accountButton(win, 'default', 'Cancel'),
     );
-    send(win, runB(signedOut, 11));
-    assert.strictEqual(appQuestion(win), null);
-    assert.strictEqual(win.document.activeElement, el(win, 'task-input'));
+    // A tile built in place of the one with the focus takes it over.
+    tabTo(win, appTile(win, 'gmail').firstChild);
+    send(win, runB(off, 11));
+    assert.strictEqual(
+      win.document.activeElement,
+      appTile(win, 'gmail').firstChild,
+    );
+    // The window of an app the reply does not name goes with its tile.
+    send(
+      win,
+      runB(
+        off.filter(a => a.name !== 'slack'),
+        12,
+      ),
+    );
+    assert.strictEqual(appWindow(win), null);
+    assert.strictEqual(el(win, 'meta-apps-list').style.minHeight, '');
     eq(posted, []);
   });
 
@@ -2406,8 +3438,9 @@ async function main() {
     send(win, {type: 'error', text: 'Unknown command: appAction'});
     assert.strictEqual(line.textContent, '3 of 4 connected');
     assert.ok(!line.classList.contains('is-error'));
-    slackButton(win).click();
-    pressQuestion(win, 'Disconnect');
+    clickApp(win, 'slack');
+    accountButton(win, 'default', '').click();
+    accountButton(win, 'default', 'Delete').click();
     // A daemon updated on disk and not yet restarted serves this page
     // and does not know the command: it sends an error and no
     // `appsStatus`.  Another error is not the action's answer.
@@ -2421,6 +3454,7 @@ async function main() {
     );
     assert.ok(line.classList.contains('is-error'));
     assert.ok(!refresh.classList.contains('spinning'));
+    assert.ok(!accountButton(win, 'default', 'Delete').disabled);
   });
 
   await test('refresh buttons re-request; the connectors one spins until the reply', () => {
@@ -2836,7 +3870,7 @@ async function main() {
     eq(tipText(win), ['unknown \u00b7 $0.00 \u00b7 5 tok \u00b7 1 task']);
   });
 
-  await test('clicking an app that is not connected submits a connect task in a new tab', () => {
+  await test('adding an account to an app submits a connect task in a new tab', () => {
     const {win, posted, intervals} = makePage();
     const inp = el(win, 'task-input');
     inp.value = 'my draft';
@@ -2849,7 +3883,8 @@ async function main() {
       [firstTab],
     );
     posted.length = 0;
-    slackButton(win).click();
+    clickApp(win, 'slack');
+    addAccount(win);
     const submit = posted.find(m => m.type === 'submit');
     assert.ok(submit, 'a submit must be posted');
     assert.ok(
@@ -2929,7 +3964,8 @@ async function main() {
 
     // A connect task that never completes stops forcing re-probes
     // after 30 minutes.
-    appTile(win, 'matrix').querySelector('button').click();
+    clickApp(win, 'matrix');
+    addAccount(win);
     const realNow = win.Date.now;
     win.Date.now = () => realNow() + 31 * 60000;
     posted.length = 0;
@@ -2975,10 +4011,10 @@ async function main() {
     const above = Array.from(
       el(win, 'meta-panel').querySelectorAll('.meta-section:not([hidden])'),
     ).filter(s => s !== section);
-    eq(pinStarts(), ['meta-spend']);
-    el(win, 'meta-spend').hidden = true;
-    send(win, {type: 'recommendations', tasks: FIVE_TASKS.slice(1)});
     eq(pinStarts(), ['meta-apps']);
+    el(win, 'meta-apps').hidden = true;
+    send(win, {type: 'recommendations', tasks: FIVE_TASKS.slice(1)});
+    eq(pinStarts(), ['meta-skills']);
     // ... and the section's own header when no section shows above it.
     for (const s of above) s.hidden = true;
     send(win, {type: 'recommendations', tasks: FIVE_TASKS.slice(2)});
@@ -2986,7 +4022,7 @@ async function main() {
     assert.ok(section.firstElementChild.classList.contains('meta-pin-start'));
     for (const s of above) s.hidden = false;
     send(win, {type: 'recommendations', tasks: FIVE_TASKS});
-    eq(pinStarts(), ['meta-spend']);
+    eq(pinStarts(), ['meta-apps']);
     // The section holds its header (the chevron that folds it) and its
     // body, the cards between the two step buttons: no position
     // counter, no refresh button, no status line.
@@ -3069,6 +4105,18 @@ async function main() {
     assert.strictEqual(inp.value, FIVE_TASKS[1], 'the task is in the composer');
     assert.ok(!posted.some(m => m.type === 'submit'), 'nothing is submitted');
     eq(
+      posted.filter(m => m.type === 'recommendationClicked'),
+      [
+        {
+          type: 'recommendationClicked',
+          task: FIVE_TASKS[1],
+          position: 2,
+          shown: 5,
+        },
+      ],
+      'the daemon is told which row was opened, and where it stood',
+    );
+    eq(
       chatTabs(win).map(t => t.id),
       [firstTab, newTab],
     );
@@ -3095,6 +4143,46 @@ async function main() {
       !posted.some(m => m.type === 'submit'),
       'still nothing submitted',
     );
+    eq(
+      posted
+        .filter(m => m.type === 'recommendationClicked')
+        .map(m => [m.task, m.position, m.shown]),
+      [
+        [FIVE_TASKS[2], 3, 5],
+        [FIVE_TASKS[3], 4, 5],
+      ],
+    );
+  });
+
+  await test('Recommendations: task news asks for the list again at once, as the poll would', () => {
+    const {win, posted} = makePage();
+    send(win, {type: 'daemonStatus', connected: true});
+    send(win, {type: 'recommendations', tasks: FIVE_TASKS});
+    const asked = () => posted.filter(m => m.type === 'getRecommendations');
+    // The user sent the first suggestion: the daemon's news of the new
+    // task brings the list without it, not the poll up to 30 s later.
+    posted.length = 0;
+    send(win, {type: 'tasks_updated'});
+    eq(asked(), [{type: 'getRecommendations'}]);
+    send(win, {type: 'recommendations', tasks: FIVE_TASKS.slice(1)});
+    eq(
+      recommendationRows(win).map(r => r.dataset.task),
+      FIVE_TASKS.slice(1),
+    );
+    // Like the poll, nothing is asked while the daemon is away or the
+    // page is hidden.
+    send(win, {type: 'daemonStatus', connected: false});
+    posted.length = 0;
+    send(win, {type: 'tasks_updated'});
+    eq(asked(), [], 'the daemon is away');
+    send(win, {type: 'daemonStatus', connected: true});
+    Object.defineProperty(win.document, 'hidden', {
+      value: true,
+      configurable: true,
+    });
+    posted.length = 0;
+    send(win, {type: 'tasks_updated'});
+    eq(asked(), [], 'the page is hidden');
   });
 
   await test('Recommendations: one task is on show; the next slides in every 30 seconds, the first after the last', () => {
@@ -3679,6 +4767,34 @@ async function main() {
     assert.strictEqual(update.jobId, 'g1');
     assert.strictEqual(update.machine, 'gpu-box');
     assert.strictEqual(update.name, 'Nightly');
+    // A suggestion of the machine's list is opened: the click is for
+    // the machine to record.
+    send(win, {
+      type: 'recommendations',
+      forwarded: true,
+      machine: 'gpu-box',
+      tasks: FIVE_TASKS.slice(0, 2),
+    });
+    from = posted.length;
+    // Task news asks the machine for its list again.
+    send(win, {type: 'tasks_updated'});
+    eq(
+      posted.slice(from).filter(m => m.type === 'getRecommendations'),
+      [{type: 'getRecommendations', machine: 'gpu-box'}],
+    );
+    recommendationRows(win)[0].click();
+    eq(
+      posted.slice(from).filter(m => m.type === 'recommendationClicked'),
+      [
+        {
+          type: 'recommendationClicked',
+          task: FIVE_TASKS[0],
+          position: 1,
+          shown: 2,
+          machine: 'gpu-box',
+        },
+      ],
+    );
   });
 
   await test('Machines: a machine that did not answer is reported on each status line; the Recommendations card goes', () => {
@@ -3773,7 +4889,8 @@ async function main() {
     });
     const firstTab = win._testApi.getActiveTabId();
     let from = posted.length;
-    slackButton(win).click();
+    clickApp(win, 'slack');
+    addAccount(win);
     const submit = posted.slice(from).find(m => m.type === 'submit');
     assert.strictEqual(
       submit.machine,
@@ -3800,7 +4917,7 @@ async function main() {
     eq(panelRequests(posted, from), []);
   });
 
-  await test("Machines: a connected app's question acts on the shown machine; a machine change closes it", () => {
+  await test("Machines: an account's buttons act on the shown machine; a machine change closes the window of accounts", () => {
     const {win, posted} = pageShowingThisMachine();
     pickMachine(win, 'gpu-box');
     const channel = {chats: ['#gpu'], error: ''};
@@ -3811,14 +4928,15 @@ async function main() {
       apps: appsWithSlack(channel),
       checkedAt: 2,
     });
-    slackButton(win).click();
+    clickApp(win, 'slack');
     let from = posted.length;
-    pressQuestion(win, 'Stop channel');
+    accountButton(win, 'default', 'Stop channel').click();
     eq(posted.slice(from), [
       {
         type: 'appAction',
         action: 'stopChannel',
         app: 'slack',
+        account: 'default',
         machine: 'gpu-box',
       },
     ]);
@@ -3838,18 +4956,16 @@ async function main() {
       null,
     );
     // The set-up task runs on that machine.
-    slackButton(win).click();
     from = posted.length;
-    pressQuestion(win, 'Use for tasks');
+    accountButton(win, 'default', 'Use for tasks').click();
     assert.strictEqual(
       posted.slice(from).find(m => m.type === 'submit').machine,
       'gpu-box',
     );
-    // A question about an app of the machine left behind is void.
-    appTile(win, 'gmail').firstChild.click();
-    assert.ok(appQuestion(win));
+    // The window of an app of the machine left behind is void.
+    assert.ok(clickApp(win, 'gmail'));
     pickMachine(win, '');
-    assert.strictEqual(appQuestion(win), null);
+    assert.strictEqual(appWindow(win), null);
     // So is an action under way there: this daemon's reply has the
     // count and a resting refresh button, and the action's late reply,
     // the left machine's, is dropped whole.
@@ -3861,8 +4977,9 @@ async function main() {
       apps: appsWithSlack(null),
       checkedAt: 3,
     });
-    appTile(win, 'gmail').firstChild.click();
-    pressQuestion(win, 'Disconnect');
+    clickApp(win, 'gmail');
+    accountButton(win, 'default', '').click();
+    accountButton(win, 'default', 'Delete').click();
     assert.strictEqual(appsStatus(win), 'Disconnecting Gmail\u2026');
     pickMachine(win, '');
     send(win, {type: 'appsStatus', apps: APPS, checkedAt: 4});
@@ -4089,7 +5206,8 @@ async function main() {
     el(win, 'task-input').dispatchEvent(
       new win.Event('input', {bubbles: true}),
     );
-    slackButton(win).click();
+    clickApp(win, 'slack');
+    addAccount(win);
     // The connect chat (on gpu-box) is shown: its polls re-probe gpu-box.
     const connectTab = win._testApi.getActiveTabId();
     let from = posted.length;
@@ -4304,7 +5422,7 @@ async function main() {
   await test("Machines: the drop-down lists this daemon's registry, never a picked machine's own", () => {
     const {win, posted} = pageShowingThisMachine();
     const options = dropDownOptions(win);
-    eq(options, ['laptop', 'gpu-box']);
+    eq(options, ['laptop', 'gpu-box', 'office-pc (not reachable)']);
     const from = posted.length;
     pickMachine(win, 'gpu-box');
     // gpu-box's registry (a reply an older page asked for, or a push it
@@ -4329,9 +5447,10 @@ async function main() {
       action: '',
       error: '',
     });
-    eq(dropDownOptions(win), ['laptop', 'gpu-box', 'new-box']);
+    const listed = options.concat(['new-box']);
+    eq(dropDownOptions(win), listed);
     send(win, gpuMachines({machine: 'office', machines: MACHINES}));
-    eq(dropDownOptions(win), ['laptop', 'gpu-box', 'new-box']);
+    eq(dropDownOptions(win), listed);
     // Back on this machine.  The registry was asked of this daemon each
     // time, never of gpu-box.
     pickMachine(win, '');
@@ -4340,7 +5459,7 @@ async function main() {
       [{type: 'getMachines'}, {type: 'getMachines'}],
     );
     send(win, gpuMachines());
-    eq(dropDownOptions(win), ['laptop', 'gpu-box', 'new-box']);
+    eq(dropDownOptions(win), listed);
   });
 
   report('sidebarPanels');

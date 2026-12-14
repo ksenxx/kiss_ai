@@ -20,7 +20,9 @@ version replays it.  That process (kept working by the ``sorcar.db``
 symlink the database rename leaves) commits the snapshot's rows with a
 marker under the legacy name; a snapshot renamed between its read and
 that commit carried no marker to the new name, and the next replay under
-the new name inserted the same rows again.
+the new name inserted the same rows again.  An event this version
+records for the same task meanwhile is journalled behind the snapshot:
+written live, it took the seq before the snapshot's older rows for good.
 """
 
 from __future__ import annotations
@@ -33,12 +35,14 @@ import subprocess
 import sys
 import tempfile
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 
 import kiss.agents.sorcar.persistence as th
-from kiss.tests.conftest import posix_only
+from kiss.tests.conftest import IS_WINDOWS, is_root, made_unreadable, posix_only
 from kiss.tests.persistence_helpers import close_db
 
 # A process of the version before 2026.10.2: its database is ``sorcar.db`` (argv[1]).
@@ -164,6 +168,9 @@ def test_a_snapshot_a_previous_version_is_replaying_is_left_to_it(
 
     A replayer killed before its commit never lands them: the lock it held is free, and the
     next flush of the connection that waited adopts and replays the snapshot (S9-3).
+
+    An event this version records for the task while the replayer holds the snapshot waits
+    in the journal behind it, whichever of the two lands the snapshot's rows.
     """
     th._DB_PATH = kiss_dir / "history.db"
     task_id, _chat = th._add_task("legacy replay")
@@ -191,6 +198,8 @@ def test_a_snapshot_a_previous_version_is_replaying_is_left_to_it(
         try:
             assert replayer.stdout.readline() == "claimed\n"  # "" once it died or was killed
             waited = th._get_db()  # this version's new connection, the snapshot uncommitted
+            th._queue_chat_event({"type": "result", "text": "later"}, task_id)
+            th._flush_chat_events(task_id)
             if replayer_dies:
                 replayer.kill()  # where it is parked; the kernel frees the lock it held
             replayer.communicate("\n")
@@ -205,9 +214,12 @@ def test_a_snapshot_a_previous_version_is_replaying_is_left_to_it(
         close_db()
         th._replay_failed_events()  # on a new connection, which adopts what is left to adopt
     db = th._get_db()
-    stored = db.execute("SELECT COUNT(*) FROM events WHERE task_id = ?", (task_id,)).fetchone()
-    assert stored[0] == 1
+    stored = db.execute(
+        "SELECT event_json FROM events WHERE task_id = ? ORDER BY seq", (task_id,)
+    ).fetchall()
+    assert [json.loads(row[0])["text"] for row in stored] == ["x", "later"]
     assert list(kiss_dir.glob("*.failed_events.jsonl.consumed-*")) == []
+    assert not th._journal_has_pending_rows(th._failed_events_path(str(th._DB_PATH)))
     assert db.execute("SELECT snapshot FROM replayed_journals").fetchall() == []
 
 
@@ -240,6 +252,63 @@ def test_a_flush_that_cannot_open_the_database_leaves_the_snapshot_to_the_next(
     th._flush_chat_events()
     stored = th._get_db().execute("SELECT COUNT(*) FROM events WHERE task_id = ?", (task_id,))
     assert stored.fetchone()[0] == 1
+    assert list(kiss_dir.glob("*.failed_events.jsonl.consumed-*")) == []
+
+
+@contextmanager
+def _rename_refused(snapshot: Path) -> Iterator[None]:
+    """Make every rename of *snapshot* fail for the block; its directory still lists it.
+
+    POSIX: the directory takes no change (mode ``0o500``).  A mode denies
+    nothing on Windows, which renames no file that is open.
+    """
+    if IS_WINDOWS:
+        with open(snapshot, encoding="utf-8"):
+            yield
+    else:
+        snapshot.parent.chmod(0o500)
+        try:
+            yield
+        finally:
+            snapshot.parent.chmod(0o700)
+
+
+@pytest.mark.skipif(is_root(), reason="root renames and lists in a directory of any mode")
+@pytest.mark.parametrize("listed", [True, False], ids=["no-rename", "no-listing"])
+def test_a_snapshot_the_directory_refuses_to_rename_or_show_is_not_adopted(
+    kiss_dir: Path, listed: bool
+) -> None:
+    """A legacy snapshot that cannot be renamed, or seen, holds the newer snapshots back.
+
+    The refused rename was taken for another process's adoption (and an
+    unlistable directory for one without snapshots): the flush replayed
+    the snapshot under the new name, and the legacy one's older rows
+    followed it for good once the directory allowed the rename.
+    """
+    th._DB_PATH = kiss_dir / "history.db"
+    task_id, _chat = th._add_task("legacy replay")
+    db = th._get_db()
+    for age, base, text in ((1, "sorcar.db", "old legacy"), (2, "history.db", "new current")):
+        event = {
+            "task_id": task_id,
+            "event_json": json.dumps({"type": "result", "text": text}),
+            "timestamp": float(age),
+            "origin_db_path": str(kiss_dir / base),
+        }
+        snapshot = f"{base}.failed_events.jsonl.consumed-{age:020d}-{os.getpid()}-" + "f" * 32
+        (kiss_dir / snapshot).write_text(json.dumps(event) + "\n")
+        (kiss_dir / f"{base}.failed_events.jsonl.lock").touch()  # no file can be made below
+    legacy = next(kiss_dir.glob("sorcar.db.failed_events.jsonl.consumed-*"))
+    with _rename_refused(legacy) if listed else made_unreadable(kiss_dir):
+        assert not th._adopt_legacy_journal_snapshots(db, str(th._DB_PATH))
+        th._replay_failed_events()
+        stored = db.execute("SELECT COUNT(*) FROM events WHERE task_id = ?", (task_id,))
+        assert stored.fetchone()[0] == 0
+    th._replay_failed_events()
+    stored = db.execute(
+        "SELECT event_json FROM events WHERE task_id = ? ORDER BY seq", (task_id,)
+    )
+    assert [json.loads(row[0])["text"] for row in stored] == ["old legacy", "new current"]
     assert list(kiss_dir.glob("*.failed_events.jsonl.consumed-*")) == []
 
 

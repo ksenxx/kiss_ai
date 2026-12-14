@@ -13,6 +13,12 @@ credentials follow AWS's naming (``AWS_BEARER_TOKEN_BEDROCK``,
 ``sorcar-docker`` forwards an explicit allowlist of variables into the
 container; the five ``AWS_*`` settings are on it.
 
+A remote whose daemon has sealed its key store (``kiss.core.key_store``:
+``api_keys.env.kpq``, with ``api_keys.env`` a loader that holds no key) is
+counted through its ``bin/kiss-keys export``; a sealed store that cannot be
+printed is exit status 2, never a count.  A deployed branch too old to read
+the sealed store gets a warning from ``rsorcar``'s remote script.
+
 Each test executes the launcher's own bash block (cut out of the real file)
 against temporary homes and environments.
 
@@ -29,6 +35,8 @@ import sys
 from pathlib import Path
 
 import pytest
+
+from kiss.core import key_store
 
 # Both launchers are POSIX shell scripts run from a Unix shell; Windows has
 # no bash on PATH and never runs them.
@@ -50,7 +58,6 @@ _OLD_KEYS = (
     "GH_TOKEN",
     "KISS_WEB_PASSWORD",
     "ANTHROPIC_API_KEY",
-    "ANTHROPIC_WORKSPACE_ID",
     "OPENAI_API_KEY",
     "GEMINI_API_KEY",
     "OPENROUTER_API_KEY",
@@ -83,6 +90,33 @@ def _rc_probe(tmp_path: Path, rc_text: str) -> tuple[str, int]:
     )
     rc_file, count = result.stdout.splitlines()  # an empty first line: no rc file found
     return rc_file, int(count)
+
+
+def _count_keys(home: Path) -> subprocess.CompletedProcess[str]:
+    """Run ``scripts/count-api-keys.sh`` with ``rsorcar``'s two patterns on the home *home*."""
+    script = (
+        _rsorcar_key_block()
+        + 'export KEY_RE="$KEY_LINE_RE" FISH_RE="$FISH_KEY_LINE_RE"\n'
+        + f'bash "{COUNT_SCRIPT}"\n'
+    )
+    return subprocess.run(
+        ["bash", "-c", script],
+        env={**os.environ, "HOME": str(home)},
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+def _sealed_home(tmp_path: Path) -> Path:
+    """Return a home whose ``~/.kiss`` holds two keys, sealed as the kiss-web daemon seals them."""
+    home = tmp_path / "home"
+    (home / ".kiss").mkdir(mode=0o700, parents=True)
+    key_store.write(
+        home / ".kiss",
+        "export ANTHROPIC_API_KEY=sk-sealed\nexport GH_TOKEN='ghp sealed'\nexport EDITOR=vim\n",
+    )
+    return home
 
 
 @pytest.mark.parametrize(
@@ -124,19 +158,66 @@ def test_rsorcar_fish_pattern_recognises_bedrock_credentials(tmp_path: Path) -> 
         "set -gx AWS_REGION us-east-1\n",
         encoding="utf-8",
     )
-    script = (
-        _rsorcar_key_block()
-        + 'export KEY_RE="$KEY_LINE_RE" FISH_RE="$FISH_KEY_LINE_RE"\n'
-        + f'bash "{COUNT_SCRIPT}"\n'
-    )
-    result = subprocess.run(
-        ["bash", "-c", script],
-        env={**os.environ, "HOME": str(home)},
-        text=True,
-        capture_output=True,
-        check=True,
-    )
-    assert result.stdout.strip() == "2"
+    counted = _count_keys(home)
+    assert (counted.returncode, counted.stdout) == (0, "2\n")
+
+
+def test_count_api_keys_counts_a_sealed_store(tmp_path: Path) -> None:
+    """The keys of a sealed store count, and so does a line written beside the seal."""
+    home = _sealed_home(tmp_path)
+    loader = home / ".kiss" / "api_keys.env"
+    assert "sk-sealed" not in loader.read_text(encoding="utf-8")  # the file holds no key
+    counted = _count_keys(home)
+    assert (counted.returncode, counted.stdout, counted.stderr) == (0, "2\n", "")
+    with loader.open("a", encoding="utf-8") as file:
+        file.write("export OPENAI_API_KEY=sk-plain\n")
+    counted = _count_keys(home)
+    assert (counted.returncode, counted.stdout) == (0, "3\n")
+
+
+@pytest.mark.parametrize("missing", ["bin/kiss-keys", "keys/machine.kem"])
+def test_count_api_keys_says_that_a_sealed_store_was_not_printed(
+    tmp_path: Path, missing: str
+) -> None:
+    """Without its program, or with one that cannot open the store: status 3, no number
+    and no key.  The machine has a key store of its own, which ``rsorcar`` then keeps."""
+    home = _sealed_home(tmp_path)
+    (home / ".kiss" / missing).unlink()
+    counted = _count_keys(home)
+    assert (counted.returncode, counted.stdout) == (3, "")
+    assert f"the keys sealed in {home}/.kiss/api_keys.env.kpq were not printed" in counted.stderr
+    assert "sk-sealed" not in counted.stderr and "ghp sealed" not in counted.stderr
+
+
+def _old_branch_block() -> str:
+    """Return what ``rsorcar``'s remote script runs for a branch without ``load_api_keys``."""
+    source = RSORCAR.read_text(encoding="utf-8")
+    rinfo = source[source.index("rinfo() {") :].split("\n", 1)[0]
+    start = source.index('ENV_FILE_LINE=""')
+    return rinfo + "\n" + source[start : source.index('cat > "$HOME/.config/systemd', start)]
+
+
+def test_rsorcar_warns_when_the_deployed_branch_cannot_read_the_sealed_keys(
+    tmp_path: Path,
+) -> None:
+    """The systemd mirror of an old branch holds the keys of a plain store; a sealed one warns."""
+    sealed = _sealed_home(tmp_path)
+    plain = tmp_path / "plain"
+    (plain / ".kiss").mkdir(parents=True)
+    (plain / ".kiss" / "api_keys.env").write_text("export GH_TOKEN=ghp-plain\n", encoding="utf-8")
+    for home, is_sealed in ((sealed, True), (plain, False)):
+        done = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", _old_branch_block()],
+            env={**os.environ, "HOME": str(home), "REMOTE_DIR": str(tmp_path / "old-checkout")},
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        mirror = (home / ".kiss" / "api_keys.systemd.env").read_text(encoding="utf-8")
+        assert ("GH_TOKEN=" in mirror) is not is_sealed, mirror
+        said = "WARNING: the API keys of this host are sealed in ~/.kiss/api_keys.env.kpq"
+        assert (said in done.stdout) is is_sealed, done.stdout
+        assert ("'uv run kiss-keys export'" in done.stdout) is is_sealed, done.stdout
 
 
 def _docker_env_args(env: dict[str, str]) -> list[str]:

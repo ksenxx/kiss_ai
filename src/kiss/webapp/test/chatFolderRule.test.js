@@ -49,6 +49,8 @@ const {
   fireTimers,
   installXtermStub,
   settle,
+  twoTabs,
+  sendTabsState,
 } = require('./simplify2_harness');
 const {makeRunner, showSection} = require('./ui_antipattern_harness');
 const {
@@ -518,6 +520,71 @@ test('a prompt sent while a pick is being checked goes out behind the check, in 
   });
 });
 
+// Audit 2026-12 (W6-5): a question parks the chat's prompt and makes the
+// composer its answer box.  The check's answer still sent "the prompt
+// that waited" when the box read the same: the answer being typed went
+// out as the question's answer, without an Enter.
+test('a question that reaches the chat while its prompt waits for the folder ends that send; the prompt another chat of the machine holds keeps waiting', () => {
+  const {win, posted} = openPage();
+  const box = byId(win, 'task-input');
+  const tabId = win._testApi.getActiveTabId();
+  pick(win, '/work/other');
+  pressSend(win, 'yes');
+  // The question of a run the page has not been told of: the daemon
+  // announces a pending question again after every replay.
+  send(win, {type: 'askUser', question: 'Approve?', tabId});
+  typeInto(win, box, 'yes');
+  answerWorkDirCheck(win, posted, '/work/other');
+  assert.deepStrictEqual(ofType(posted, 'userAnswer'), []);
+  assert.strictEqual(box.value, 'yes', 'the answer waits for its Enter');
+  send(win, {type: 'askUserDone', tabId});
+  assert.strictEqual(box.value, 'yes\nyes', 'the prompt is a draft again');
+  assert.deepStrictEqual(ofType(posted, 'appendUserMessage'), []);
+  assert.strictEqual(lastMsg(posted, 'submit'), null);
+
+  // A registered machine has one folder, and one check, for all its
+  // chats: a question of another chat there is not this chat's.
+  send(win, {type: 'machines', machines: MACHINES, checkedAt: 1});
+  win._testApi.createNewTab();
+  const asked = win._testApi.getActiveTabId();
+  pickMachine(win, 'gpu-box');
+  win._testApi.createNewTab();
+  const holder = win._testApi.getActiveTabId();
+  pickMachine(win, 'gpu-box');
+  send(win, {
+    type: 'machineWorkDirs',
+    machine: 'gpu-box',
+    workDir: '/gpu/ws',
+    recentWorkDirs: [
+      {path: '/gpu/ws', ts: NOW},
+      {path: '/gpu/data', ts: NOW - 60},
+    ],
+  });
+  pick(win, '/gpu/data');
+  pressSend(win, 'train');
+  // The question brings its chat on screen; the user comes back.
+  send(win, {type: 'askUser', question: 'Approve?', tabId: asked});
+  win._testApi.switchToTab(holder);
+  const check = folderChecks(posted).pop();
+  send(win, {
+    type: 'dirListing',
+    token: check.token,
+    machine: 'gpu-box',
+    path: '/gpu/data',
+    entries: [],
+  });
+  // The prompt goes out once gpu-box works in the folder (W4-1).
+  send(win, {
+    type: 'machineWorkDirs',
+    machine: 'gpu-box',
+    workDir: '/gpu/data',
+    recentWorkDirs: [{path: '/gpu/data', ts: NOW}],
+    set: true,
+    token: lastMsg(posted, 'setWorkDir').token,
+  });
+  assert.strictEqual(lastMsg(posted, 'submit').prompt, 'train');
+});
+
 test('a folder check the daemon does not answer is given up after ten seconds: it is said, the chat stays where it was with its prompt in the box, and the late answer is dropped', () => {
   const {win, posted} = openPage();
   // The timers that give an unanswered check up, fired by hand.
@@ -551,6 +618,88 @@ test('a folder check the daemon does not answer is given up after ten seconds: i
   fireTimers(timers);
   assert.strictEqual(errorNotifications(win).length, 1);
   assert.strictEqual(currentDir(win), '/work/third');
+});
+
+// Audit 2026-12-13 (W4-2): a prompt that waits for a folder check was
+// tied to its tab's id and its text alone: it went out wherever its
+// chat was headed when the check was answered.
+test('a prompt that waits for a folder check goes out where it was sent, or stays in the box: a chat headed for another machine, or in a project, by the time the check is answered keeps it', () => {
+  const {win, posted} = openPage();
+  send(win, {type: 'machines', machines: MACHINES, checkedAt: 1});
+  send(win, {type: 'projects', projects: [PAPER, SITE], chatProjects: {}});
+  const box = byId(win, 'task-input');
+
+  // Another surface moves the machine of the new chats (the daemon's
+  // `machineChanged`), which this chat, a new one, follows.
+  pick(win, '/work/other');
+  pressSend(win, 'write it');
+  send(win, {type: 'machineChanged', machine: 'gpu-box'});
+  send(win, {
+    type: 'machineWorkDirs',
+    machine: 'gpu-box',
+    workDir: '/gpu/ws',
+    recentWorkDirs: [{path: '/gpu/ws', ts: NOW}],
+  });
+  answerWorkDirCheck(win, posted, '/work/other');
+  assert.strictEqual(
+    lastMsg(posted, 'submit'),
+    null,
+    'BUG - the prompt went to a machine it was not sent to',
+  );
+  assert.strictEqual(box.value, 'write it');
+  send(win, {type: 'machineChanged', machine: ''});
+  assert.deepStrictEqual(headerShows(win), ['', '/work/other']);
+
+  // The chat joins a project while its prompt waits: the folder that
+  // was picked is not the chat's, and the prompt was not sent there.
+  pick(win, '/work/third');
+  click(win, byId(win, 'send-btn'));
+  pickProject(win, 'p1');
+  answerWorkDirCheck(win, posted, '/work/third');
+  assert.strictEqual(
+    lastMsg(posted, 'submit'),
+    null,
+    'BUG - the prompt went to a project it was not sent in',
+  );
+  assert.strictEqual(box.value, 'write it');
+  assert.strictEqual(currentDir(win), '/work/paper');
+});
+
+// Audit 2026-12-13 (W4-6): the folder check of a chat outlived the
+// chat's tab: its answer recorded a pick for the closed tab with the
+// daemon, and without an answer it was given up aloud.
+test('a chat that is closed takes its folder check with it: the answer records no pick for its tab, and an answer that does not come is not missed', () => {
+  const {win, posted} = openPage();
+  const timers = recordTimers(win, 10000);
+  const {api, first, second} = twoTabs(win);
+  sendTabsState(win, [{tabId: first}, {tabId: second}]);
+
+  // Closed in another window: the daemon lists the tab no more.
+  pick(win, '/work/other');
+  sendTabsState(win, [{tabId: first}]);
+  assert.strictEqual(api.getActiveTabId(), first);
+  answerWorkDirCheck(win, posted, '/work/other');
+  assert.strictEqual(
+    lastMsg(posted, 'pickWorkDir'),
+    null,
+    'BUG - a folder was picked for a tab that is closed',
+  );
+
+  // The same, and the daemon does not answer the check.
+  api.createNewTab();
+  sendTabsState(win, [{tabId: first}, {tabId: api.getActiveTabId()}]);
+  pick(win, '/work/third');
+  sendTabsState(win, [{tabId: first}]);
+  assert.strictEqual(api.getActiveTabId(), first);
+  // A check of the chat that is left runs out with it, as a control:
+  // the ten seconds do pass for both, and only that one is told.
+  pick(win, '/work/other');
+  fireTimers(timers);
+  assert.deepStrictEqual(
+    errorNotifications(win).map(t => /'(\/work\/\w+)'/.exec(t)[1]),
+    ['/work/other'],
+    'BUG - the check of a closed chat was given up aloud',
+  );
 });
 
 test('a tab that comes to show another chat is on that chat\u2019s defaults once the daemon, which keeps the picks with the tabs, lists it without the pick', () => {
@@ -630,6 +779,8 @@ test('a chat of a registered machine runs on that machine, in the folder the hea
     machine: 'gpu-box',
     workDir: '/gpu/data',
     recentWorkDirs: [{path: '/gpu/data', ts: NOW}],
+    set: true,
+    token: lastMsg(posted, 'setWorkDir').token,
   });
   assert.deepStrictEqual(headerShows(win), ['gpu-box', '/gpu/data']);
   const sent = submit(win, posted, 'train');
@@ -666,4 +817,28 @@ test('a terminal opened from a chat starts in that chat\u2019s folder, and the p
     ofType(posted, 'checkPaths').map(m => `${m.paths.join()} in ${m.workDir}`),
     ['src/a.py in /home/u', 'src/b.py in /work/other'],
   );
-}).then(() => report('chatFolderRule'));
+})
+  // Review of W4-6 (W4-R3): the closed chat's check once more on the
+  // page's own clock, no timer fired by hand.  The check of the chat
+  // that is left, started after it, is the control: once its ten
+  // seconds have passed and it is given up aloud, the closed chat's
+  // have passed too, unmissed.
+  .then(() =>
+    test('the ten seconds of a closed chat\u2019s folder check pass unnoticed on the real clock', async () => {
+      const {win} = openPage();
+      const {api, first, second} = twoTabs(win);
+      sendTabsState(win, [{tabId: first}, {tabId: second}]);
+      pick(win, '/work/third');
+      sendTabsState(win, [{tabId: first}]);
+      assert.strictEqual(api.getActiveTabId(), first);
+      pick(win, '/work/other');
+      const deadline = Date.now() + 15000;
+      while (!errorNotifications(win).length && Date.now() < deadline)
+        await new Promise(resolve => setTimeout(resolve, 100));
+      assert.deepStrictEqual(
+        errorNotifications(win).map(t => /'(\/work\/\w+)'/.exec(t)[1]),
+        ['/work/other'],
+      );
+    }),
+  )
+  .then(() => report('chatFolderRule'));

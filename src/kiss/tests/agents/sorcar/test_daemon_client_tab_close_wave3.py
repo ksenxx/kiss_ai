@@ -61,7 +61,7 @@ class _ScriptedDaemon:
     ``taskId`` in place of :data:`RUN_TOKEN`.  A ``stop`` command
     is answered with *on_stop* (a confirmation, when the test wants
     one).  :attr:`disconnected` is set once the client closed, when
-    every command it sent is recorded.
+    every command it sent is recorded (the ``run`` itself in :attr:`run`).
     """
 
     def __init__(
@@ -72,6 +72,7 @@ class _ScriptedDaemon:
         self.on_stop = on_stop or []
         self._dir = Path(tempfile.mkdtemp(prefix="kiss_tab_close_"))
         self.endpoint_file = self._dir / "sorcar-local.json"
+        self.run: dict[str, Any] = {}
         self.commands: list[dict[str, Any]] = []
         self.disconnected = threading.Event()
         self._ready = threading.Event()
@@ -92,7 +93,7 @@ class _ScriptedDaemon:
     async def _handle(self, ws: ServerConnection) -> None:
         """Serve one authenticated client connection."""
         try:
-            run = json.loads(await ws.recv())
+            run = self.run = json.loads(await ws.recv())
             tab_id = run["tabId"]
             for event in self.script:
                 if event.get("taskId") == RUN_TOKEN:
@@ -169,11 +170,18 @@ def test_timeout_after_the_result_keeps_the_tab() -> None:
 
 
 def test_a_failed_task_closes_the_tab_once_its_terminal_status_arrived() -> None:
-    """The terminal status ends the task whatever its ``result``: the tab closes."""
+    """The terminal status ends the task whatever its ``result``: the tab closes.
+
+    The close names the run by its token, as a stop does (audit S3-6):
+    another run may be started in the tab before the daemon reads it,
+    and a close that named no run closed that run's tab.
+    """
     daemon = _ScriptedDaemon([RUNNING, FAILED, {"type": "status", "running": False}])
     try:
         result = daemon_client.run("failing", endpoint_file=daemon.endpoint_file, timeout=30.0)
         assert not result.success and daemon.sent() == ["closeTab"]
+        token = daemon.run["taskId"]
+        assert token and daemon.commands[0]["taskId"] == token, daemon.commands
     finally:
         daemon.close()
 

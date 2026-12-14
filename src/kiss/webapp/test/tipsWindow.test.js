@@ -14,7 +14,12 @@ const projectRoot = path.resolve(__dirname, '..');
 const {JSDOM} = require('jsdom');
 const {makeRunner} = require('./ui_antipattern_harness');
 const {stubClipboard} = require('./simplify2_harness');
-const {panelParts, THREE_TIPS} = require('./tips_helpers');
+const {
+  panelParts,
+  assertTipsInline,
+  assertPageTakesClick,
+  THREE_TIPS,
+} = require('./tips_helpers');
 const {test, report} = makeRunner();
 
 // A page with tips.js (and its PanelCopy dependency) loaded over
@@ -23,8 +28,12 @@ const {test, report} = makeRunner();
 //
 // The style tests below read the stylesheet text the component embeds
 // in its shadow root: jsdom neither cascades a shadow root's <style>
-// into getComputedStyle (`.tips-panel` reads `position: static`) nor
+// into getComputedStyle (`.tips-panel` reads `display: block`) nor
 // exposes it as a CSSStyleSheet (`style.sheet` is null).
+//
+// This bare page has no #chat-panels host (chat.html), so the tips the
+// config opens at load are a child of <body>; where they open in the
+// real page is pinned by tipsSettingsButton.test.js.
 function loadTipsDom(
   cfg,
   {withMarked = true, withConfig = true, withStorage = false, seenVersion} = {},
@@ -50,13 +59,17 @@ function loadTipsDom(
   return dom.window;
 }
 
-test('tips panel auto-mounts centered and renders markdown as HTML', () => {
+test('tips auto-mount in the flow of the page and render markdown as HTML', () => {
   const win = loadTipsDom({tips: THREE_TIPS, show: true});
-  const {root, body, counter, prev, next} = panelParts(win);
-  const css = root.querySelector('style').textContent;
-  assert.ok(css.includes('position: fixed'), 'overlay must be fixed');
-  assert.ok(css.includes('justify-content: center'), 'centered horizontally');
-  assert.ok(css.includes('align-items: center'), 'centered vertically');
+  const {host, body, counter, prev, next} = panelParts(win);
+  assert.strictEqual(host.parentElement, win.document.body);
+  // A region of the page, not a window over it: this page has no
+  // dialog at all, and a click beside the tips is the page's.
+  assertTipsInline(win, []);
+  const beside = win.document.body.appendChild(
+    win.document.createElement('button'),
+  );
+  assertPageTakesClick(win, beside);
   assert.ok(
     body.innerHTML.includes('<h2') && body.innerHTML.includes('<li>'),
     `tip markdown must render to HTML, got: ${body.innerHTML}`,
@@ -148,42 +161,58 @@ function copyButtons(body) {
   return Array.from(body.querySelectorAll('button.tips-copy'));
 }
 
-test('tips panel has a fixed, viewport-capped width and height', () => {
+test('tips region is as wide as its container, at a fixed viewport-capped height', () => {
   const win = loadTipsDom({tips: THREE_TIPS, show: true});
   const {root} = panelParts(win);
   const css = root.querySelector('style').textContent;
   const panelDecls = css.split('.tips-panel {')[1].split('}')[0];
-  // The size is a fixed pixel size capped by the viewport (`min(Npx,
-  // Mvw)` / `min(Npx, Mvh)`), never a content-driven or unbounded one;
-  // the exact pixels are the designer's, but both terms must be positive
-  // and the viewport term at most 100% so the cap really is the viewport.
-  for (const [axis, unit] of [
-    ['width', 'vw'],
-    ['height', 'vh'],
-  ]) {
-    const m = new RegExp(
-      String.raw`(?:^|[^-])${axis}:\s*min\((\d+)px,\s*(\d+)${unit}\)`,
-    ).exec(panelDecls);
-    assert.ok(m, `fixed, viewport-capped panel ${axis}`);
-    const [px, viewport] = [Number(m[1]), Number(m[2])];
-    assert.ok(px > 0, `positive pixel ${axis}: ${m[0].trim()}`);
-    assert.ok(
-      viewport > 0 && viewport <= 100,
-      `${axis} viewport cap must be in (0, 100]${unit}: ${m[0].trim()}`,
-    );
-  }
+  // The height is a fixed pixel size capped by the viewport (`min(Npx,
+  // Mvh)`), never a content-driven or unbounded one: paging to a longer
+  // or shorter tip moves neither the buttons nor the page under the
+  // region.  The exact pixels are the designer's, but both terms must
+  // be positive and the viewport term at most half of it: the region
+  // shares the window with the page it sits in.
+  const m = /(?:^|[^-])height:\s*min\((\d+)px,\s*(\d+)vh\)/.exec(panelDecls);
+  assert.ok(m, 'fixed, viewport-capped region height');
+  const [px, viewport] = [Number(m[1]), Number(m[2])];
+  assert.ok(px > 0, `positive pixel height: ${m[0].trim()}`);
+  assert.ok(
+    viewport > 0 && viewport <= 50,
+    `height viewport cap must be in (0, 50]vh: ${m[0].trim()}`,
+  );
+  // The width is the container's (the settings column, the chat pane):
+  // the region names none of its own.
+  assert.doesNotMatch(panelDecls, /width/, 'no width of its own');
   assert.doesNotMatch(
     panelDecls,
-    /(max|min)-(width|height)/,
-    'no min/max bounds: the size is fixed',
+    /(max|min)-height/,
+    'no min/max bounds: the height is fixed',
   );
   assert.ok(
     panelDecls.includes('box-sizing: border-box'),
-    'fixed size must include the panel border',
+    'fixed size must include the region border',
+  );
+  // In #chat-panels, a flex column that shrinks its children when the
+  // window is short (main.css), the host is a shrinking item that
+  // passes the squeeze on to the region, whose body scrolls (below).
+  const hostDecls = css.split(':host {')[1].split('}')[0];
+  for (const decl of [
+    'display: flex',
+    'flex-direction: column',
+    'flex: 0 1 auto',
+    'min-height: 0',
+  ]) {
+    assert.ok(hostDecls.includes(decl), `host must declare ${decl}`);
+  }
+  // Squeezed under its header and footer, the region scrolls as one
+  // (measured in Chromium: tests/webapp/test_tips_window.py).
+  assert.ok(
+    panelDecls.includes('overflow: auto'),
+    'a scrolling flex item may shrink below its content',
   );
 });
 
-test('tips body scrolls when the content overflows the fixed panel', () => {
+test('tips body scrolls when the content overflows the fixed region', () => {
   const win = loadTipsDom({tips: THREE_TIPS, show: true});
   const {root, body} = panelParts(win);
   const css = root.querySelector('style').textContent;
@@ -191,24 +220,27 @@ test('tips body scrolls when the content overflows the fixed panel', () => {
   assert.ok(bodyRule, '.tips-body rule must exist');
   const decls = bodyRule.split('}')[0];
   assert.ok(decls.includes('overflow: auto'), 'body must scroll on overflow');
-  assert.ok(decls.includes('flex: 1 1 auto'), 'body fills the fixed panel');
-  assert.ok(
-    decls.includes('min-height: 0'),
+  assert.ok(decls.includes('flex: 1 1 auto'), 'body fills the fixed region');
+  // A flex item's automatic minimum is its content, so the body names
+  // a smaller one: three lines of text (the line-height is 1.5), under
+  // which the region scrolls instead.
+  assert.match(
+    decls,
+    /min-height:\s*4\.5em/,
     'body must be allowed to shrink so overflow: auto can engage',
   );
   assert.strictEqual(body.className, 'tips-body');
 });
 
-test('tips panel is styled from the shared design tokens, never a fixed palette', () => {
+test('tips region is styled from the shared design tokens, never a fixed palette', () => {
   const win = loadTipsDom({tips: THREE_TIPS, show: true});
   const {root} = panelParts(win);
   const css = root.querySelector('style').textContent;
   // The tokens main.css defines on :root (and remote-codex.css
   // re-derives for the remote light theme) inherit into the shadow
-  // root, so the panel follows both remote themes.  Each of these
+  // root, so the region follows both remote themes.  Each of these
   // must be read through var().
   for (const token of [
-    '--menu-bg',
     '--surface2',
     '--code-bg',
     '--fg',
@@ -218,10 +250,8 @@ test('tips panel is styled from the shared design tokens, never a fixed palette'
     '--border-input',
     '--hover',
     '--accent',
-    '--scrim',
-    '--radius-2xl',
-    '--shadow-lg',
-    '--z-dialog',
+    '--radius-lg',
+    '--space-3',
     '--dur-slow',
     '--primary-bg',
     '--primary-fg',
@@ -253,9 +283,14 @@ test('tips panel is styled from the shared design tokens, never a fixed palette'
     [],
     `colours outside var() fallbacks: ${literalColors.join(', ')}`,
   );
-  // The dialog layer sits above the settings drawer (z-drawer) that
-  // opens it and below toasts.
-  assert.ok(css.includes('z-index: var(--z-dialog, 300)'));
+  // The region is a hairline box on the field surface, like the
+  // question and the help that unfold in Settings (main.css
+  // .config-question): it reads none of the tokens of a window over
+  // the page (its layer, its scrim, its raised card).
+  for (const token of ['--z-dialog', '--scrim', '--shadow-lg', '--menu-bg']) {
+    assert.ok(!css.includes(token), `token ${token} must not be read`);
+  }
+  assert.ok(!css.includes('z-index'), 'the region takes no layer');
 });
 
 test('header shows the lightbulb icon and the reading progress grows per tip', () => {
@@ -272,26 +307,35 @@ test('header shows the lightbulb icon and the reading progress grows per tip', (
   assert.strictEqual(pct(), 100);
 });
 
-test('Left/Right arrow keys page through the tips', () => {
+test('Left/Right arrow keys page through the tips while the focus is in them', () => {
   const win = loadTipsDom({tips: THREE_TIPS, show: true});
-  const {counter} = panelParts(win);
-  const key = k =>
-    win.document.dispatchEvent(
+  const {counter, close} = panelParts(win);
+  // A key pressed on `el`, as the keyboard sends it: the event crosses
+  // the shadow boundary (composed).  True unless something consumed it.
+  const key = (el, k) =>
+    el.dispatchEvent(
       new win.KeyboardEvent('keydown', {
         key: k,
         bubbles: true,
         cancelable: true,
+        composed: true,
       }),
     );
-  key('ArrowRight');
+  // The tips cover nothing: an arrow key pressed in the page beside
+  // them (the caret of the composer) is the page's, not theirs.
+  assert.strictEqual(key(win.document.body, 'ArrowRight'), true);
+  assert.strictEqual(key(win.document.body, 'ArrowLeft'), true);
+  assert.strictEqual(counter.textContent, '1 / 3', 'the page keeps its keys');
+  close.focus();
+  assert.strictEqual(key(close, 'ArrowRight'), false, 'the tips take it');
   assert.strictEqual(counter.textContent, '2 / 3');
-  key('ArrowRight');
-  key('ArrowRight');
+  key(close, 'ArrowRight');
+  key(close, 'ArrowRight');
   assert.strictEqual(counter.textContent, '3 / 3', 'clamped at the last tip');
-  key('ArrowLeft');
+  key(close, 'ArrowLeft');
   assert.strictEqual(counter.textContent, '2 / 3');
-  key('ArrowLeft');
-  key('ArrowLeft');
+  key(close, 'ArrowLeft');
+  key(close, 'ArrowLeft');
   assert.strictEqual(counter.textContent, '1 / 3', 'clamped at the first tip');
 });
 
@@ -357,11 +401,39 @@ test('with a version, the tips auto-open once per version per browser', () => {
   );
 });
 
-test('without localStorage the version gate degrades to the host verdict', () => {
+/**
+ * The open tips of *cfg* are closed, stay closed when the daemon sends
+ * *cfg* again (it does at every reconnect) and open for a new version.
+ */
+function assertOncePerVersionOnThePage(win, cfg) {
+  const {host} = panelParts(win);
+  host.close();
+  win.__kissApplyTipsConfig(cfg);
+  assert.strictEqual(
+    win.document.querySelector('kiss-tips-panel'),
+    null,
+    'the tips the user closed stay closed',
+  );
+  win.__kissApplyTipsConfig({...cfg, version: cfg.version + '.1'});
+  assert.ok(win.document.querySelector('kiss-tips-panel'), 'a new version');
+}
+
+test('without localStorage the version gate degrades to the host verdict, once per version on a page', () => {
   // loadTipsDom runs on an opaque origin where localStorage throws.
-  const win = loadTipsDom({tips: THREE_TIPS, show: true, version: '1.2.3'});
+  const cfg = {tips: THREE_TIPS, show: true, version: '1.2.3'};
+  const win = loadTipsDom(cfg);
   assert.throws(() => win.localStorage, 'precondition: no storage here');
   assert.ok(win.document.querySelector('kiss-tips-panel'), 'still opens');
+  assertOncePerVersionOnThePage(win, cfg);
+
+  // A storage that reads and takes no more (jsdom keeps five million
+  // characters for an origin, as browsers do) is no better.
+  const full = loadTipsDomWithStorage({tips: [], show: false, version: ''});
+  full.localStorage.setItem('k', 'x'.repeat(4999999));
+  assert.throws(() => full.localStorage.setItem('more', '1'), 'precondition');
+  full.__kissApplyTipsConfig(cfg);
+  assert.strictEqual(full.localStorage.getItem('kissTipsSeenVersion'), null);
+  assertOncePerVersionOnThePage(full, cfg);
 });
 
 test('each fenced code block gets a copy button', () => {

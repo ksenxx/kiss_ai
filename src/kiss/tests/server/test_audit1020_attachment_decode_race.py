@@ -81,9 +81,9 @@ class _RecordingRunsServer(AgentServer):
         super().__init__(printer=printer)
         self.runs: list[dict[str, Any]] = []
 
-    def _cmd_run(self, cmd: dict[str, Any]) -> None:
+    def _cmd_run(self, cmd: dict[str, Any], allowed_chat: str = "") -> None:
         self.runs.append(dict(cmd))
-        super()._cmd_run(cmd)
+        super()._cmd_run(cmd, allowed_chat)
 
 
 class _CapturingPrinter(JsonPrinter):

@@ -45,6 +45,11 @@ thread could still block past its deadline or leak a reaper:
    failing output callback) was caught for the retry of the
    cancellation and then dropped: ``Bash`` raised the error, not the
    Stop.  A Stop that cuts the cleanup short is the one raised.
+9. (audit S3-3) The reaper waited for the end of a kill sweep however
+   long that took, ahead of its watch for a start that comes late.  A
+   sweep is an exec nobody attaches to now, given up as one that did not
+   run to its end after ``_KILL_SWEEP_S``; the reaper waits for it again
+   at its next round and starts no other beside it (review S3-R2).
 
 Each test runs a real exec in a real container; the latency shims
 replace a method on the real docker-py client or container object,
@@ -66,6 +71,7 @@ import requests
 
 from kiss.agents.sorcar.docker_manager import (
     _EXEC_TOKEN_VAR,
+    _KILL_SWEEP_S,
     _KILL_WAIT_S,
     DockerManager,
     _ExecRun,
@@ -205,10 +211,9 @@ class TestExecCancelBounded(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.env.stop_event = None
-        for owner, name in ((self.api, "exec_create"), (self.api, "exec_start"),
-                            (self.api, "exec_inspect"), (self.container, "exec_run")):
-            if name in vars(owner):
-                delattr(owner, name)
+        for name in ("exec_create", "exec_start", "exec_inspect"):
+            if name in vars(self.api):
+                delattr(self.api, name)
 
     def _wait_until_no_process(self, needle_head: str, needle_tail: str) -> None:
         """Poll the container until no process matches the needle."""
@@ -228,9 +233,9 @@ class TestExecCancelBounded(unittest.TestCase):
 
         The shims below act on that exec only.  The reaper of an earlier
         command outlives its ``Bash`` call: it keeps polling
-        ``exec_inspect`` and sweeping through ``exec_run`` on the same
-        ``api``/``container`` objects, and the previous test's last
-        reaper is still at it when this test's shims go in (deterministic
+        ``exec_inspect`` and sweeping through ``exec_create`` on the same
+        ``api`` object, and the previous test's last reaper is still at
+        it when this test's shims go in (deterministic
         for the sweep that follows a timed-out ``sleep 1.1``; wider on a
         loaded machine, where the polls back off up to 5 s).  A shim that
         acted on its first call, whoever made it, was spent by that
@@ -251,21 +256,21 @@ class TestExecCancelBounded(unittest.TestCase):
 
         self.api.exec_create = recording_exec_create
 
-    def _slow_exec_run(self, seconds: float) -> None:
-        """Make the watched exec's first kill sweep (``container.exec_run``) take *seconds*."""
-        real_exec_run = self.container.exec_run
+    def _slow_kill_sweep(self, seconds: float) -> None:
+        """Make the watched exec's first kill sweep (its ``exec_create``) take *seconds*."""
+        self._watch_next_exec()
+        recording_exec_create = self.api.exec_create
         first_call = self.first_call
 
-        def delayed_exec_run(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        def delayed_exec_create(container: Any, cmd: Any, *args: Any, **kwargs: Any) -> Any:
             # The sweep script names the token of the tree it kills.
             token = self.watched_token
             if token and token in str(cmd) and not first_call.is_set():
                 first_call.set()
                 time.sleep(seconds)
-            return real_exec_run(cmd, *args, **kwargs)
+            return recording_exec_create(container, cmd, *args, **kwargs)
 
-        self._watch_next_exec()
-        self.container.exec_run = delayed_exec_run
+        self.api.exec_create = delayed_exec_create
 
     def _slow_exec_start(self, seconds: float, pause_container: bool = False) -> None:
         """Delay the first ``exec_start`` by *seconds*; optionally pause the container first.
@@ -352,7 +357,7 @@ class TestExecCancelBounded(unittest.TestCase):
 
     def test_timeout_returns_before_a_slow_kill_sweep_finishes(self) -> None:
         """(1) A kill sweep the daemon withholds does not hold ``Bash`` past its deadline."""
-        self._slow_exec_run(5)
+        self._slow_kill_sweep(5)
         start = time.monotonic()
         result = self.env.Bash("sleep 60", "hang", timeout_seconds=1)
         elapsed = time.monotonic() - start
@@ -363,7 +368,7 @@ class TestExecCancelBounded(unittest.TestCase):
     def test_forced_interrupt_during_the_kill_still_reaps_a_delayed_start(self) -> None:
         """(2) A Stop forced during the kill leaves a reaper behind for a start delayed past it."""
         self._slow_exec_start(3)
-        self._slow_exec_run(3)
+        self._slow_kill_sweep(3)
         outcome: dict[str, Any] = {}
         thread = threading.Thread(
             target=_run_bash_recording, args=(self.env, "sleep 47", 1, outcome),
@@ -484,6 +489,82 @@ class TestExecCancelBounded(unittest.TestCase):
         cast(Any, env.container).kill()
         reapers[0].join(timeout=15)
         self.assertFalse(reapers[0].is_alive(), "the reaper outlived its container's processes")
+
+    def _lose_sweep_start_answers(self) -> None:
+        """Let the daemon start every detached exec (a kill sweep) and lose its answer."""
+        real_exec_start = self.api.exec_start
+
+        def unanswered_exec_start(exec_id: str, *args: Any, **kwargs: Any) -> Any:
+            stream = real_exec_start(exec_id, *args, **kwargs)
+            if kwargs.get("detach"):
+                raise ConnectionError("the answer to the start was lost")
+            return stream
+
+        self.api.exec_start = unanswered_exec_start
+
+    def _assert_stalled_sweeps_stay_two(self, lost_answers: bool) -> None:
+        """The sweeps of one timed-out command, in a container whose sweeps do not end.
+
+        ``/bin/sh``, which runs the sweep, sleeps in this test's own
+        container while ``/hang`` exists, and the daemon starts the
+        command 13 s late.  The reaper is back at its watch within
+        ``_KILL_SWEEP_S`` of its first sweep, which stays the only one
+        until the exec has started; the one sweep begun on that news
+        joins it and no third follows in the rounds after (one more per
+        round piled up, review S3-R2).  Once the second has ended
+        (killed, the shell working again) the next sweeps kill the
+        command and the reaper retires while the first is still stalled.
+        """
+        env = DockerManager("python:3.11-slim", workdir="/tmp", mount_shared_volume=False)
+        env.open()
+        self.addCleanup(env.close)
+        env.Bash(
+            "printf '#!/bin/bash\\n[ -e /hang ] && exec sleep 143\\nexec %s \"$@\"\\n'"
+            ' "$(readlink -f /bin/sh)" > /bin/hang && chmod +x /bin/hang'
+            " && touch /hang && ln -sf /bin/hang /bin/sh",
+            "make every sweep hang",
+        )
+        self.api = cast(Any, env.client.api)  # the shims go on this container's client
+        if lost_answers:
+            self._lose_sweep_start_answers()
+        self._slow_exec_start(13)
+        before = set(threading.enumerate())
+        result = env.Bash("sleep 480", "late start, hung sweeps", timeout_seconds=1)
+        self.assertIn("timed out", result)
+        (reaper,) = (
+            thread
+            for thread in threading.enumerate()
+            if thread not in before and thread.name.startswith("docker-exec-reaper-")
+        )
+        count_sweeps = _count_processes_script("sle", "ep 143")
+        sweeps: list[str] = []
+        deadline = time.monotonic() + 3 * _KILL_SWEEP_S + 3
+        while time.monotonic() < deadline:
+            sweeps.append(env.Bash(count_sweeps, "count the sweeps").strip().splitlines()[-1])
+            time.sleep(0.5)
+        self.assertEqual(set(sweeps), {"1", "2"}, sweeps)
+        self.assertTrue(self.started.is_set(), "the delayed exec_start never returned")
+        env.Bash(
+            "rm /hang; newest=0; for d in /proc/[0-9]*; do"
+            " case \"$(tr '\\0' ' ' < $d/cmdline 2>/dev/null)\" in"
+            ' *"sle""ep 143"*) [ "${d#/proc/}" -gt "$newest" ] && newest="${d#/proc/}";;'
+            ' esac; done; kill -9 "$newest"',
+            "end the newer hung sweep",
+        )
+        reaper.join(timeout=30)
+        self.assertFalse(reaper.is_alive(), "the reaper did not sweep again after the hung sweep")
+        late = env.Bash(_count_processes_script("sle", "ep 480"), "count the late command")
+        self.assertEqual(late.strip().splitlines()[-1], "0")
+        stalled = env.Bash(count_sweeps, "count the sweeps")
+        self.assertEqual(stalled.strip().splitlines()[-1], "1")
+
+    def test_a_sweep_stalled_before_a_late_start_is_joined_by_one_that_kills_it(self) -> None:
+        """(9) A sweep that does not end is waited for; the exec's start gets one more (S3-RR3)."""
+        self._assert_stalled_sweeps_stay_two(lost_answers=False)
+
+    def test_sweeps_whose_start_went_unanswered_are_not_started_over(self) -> None:
+        """(9b) A sweep the daemon started stays the run's sweep though no answer came (S3-RR2)."""
+        self._assert_stalled_sweeps_stay_two(lost_answers=True)
 
     def test_timeout_wins_over_a_slow_exit_code_inspect(self) -> None:
         """(3) A deadline that expires while the exit code is awaited is a timeout.

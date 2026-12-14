@@ -39,6 +39,7 @@
 
 from __future__ import annotations
 
+import math
 import socket
 import sys
 import threading
@@ -258,6 +259,34 @@ def test_the_sdks_retry_sleep_does_not_hold_an_embeddings_request(stop: bool) ->
         assert len(server.requests) == 1, "the request given up was sent again"
 
 
+@pytest.mark.parametrize("already_set", [True, False])
+def test_an_embedding_ends_at_a_stop_set_before_it_or_just_before_its_reply(
+    already_set: bool,
+) -> None:
+    """A Stop set before the call sends nothing; one set as the endpoint replies is still raised.
+
+    The Stop used to be looked at only when the request failed, so a
+    stopped call whose reply came back whole sent its request and
+    returned the vector.
+    """
+    stop = threading.Event()
+
+    def respond(request: Request) -> Reply:
+        stop.set()
+        return _embeddings_reply(request)
+
+    if already_set:
+        stop.set()
+    with ScriptedOpenAIServer(respond) as server:
+        model = OpenAICompatibleModel(
+            "text-embedding-3-small", base_url=server.base_url, api_key="sk-test"
+        )
+        outcome: dict[str, Any] = {}
+        _embed_into(model, outcome, "x", stop)
+    assert isinstance(outcome.get("error"), KeyboardInterrupt), outcome
+    assert len(server.requests) == (0 if already_set else 1), "sent after the Stop"
+
+
 @pytest.mark.parametrize("timeout", [httpx.Timeout(5.0, connect=2.0), None])
 def test_a_configured_timeout_object_is_sent_as_is(timeout: httpx.Timeout | None) -> None:
     """Only a plain number gets the connect cap; an ``httpx.Timeout`` or ``None`` goes as is."""
@@ -269,6 +298,20 @@ def test_a_configured_timeout_object_is_sent_as_is(timeout: httpx.Timeout | None
             model_config={"timeout": timeout},
         )
         assert model.get_embedding("x") == [0.5, 0.0]
+
+
+def test_an_embeddings_timeout_that_is_not_finite_is_refused() -> None:
+    """No clock reaches a ``nan`` deadline: the request is refused instead of sent unbounded."""
+    with ScriptedOpenAIServer(_embeddings_reply) as server:
+        model = OpenAICompatibleModel(
+            "text-embedding-3-small",
+            base_url=server.base_url,
+            api_key="sk-test",
+            model_config={"timeout": httpx.Timeout(2.0, read=math.nan)},
+        )
+        with pytest.raises(KISSError, match="Embedding generation failed.*finite"):
+            model.get_embedding("x")
+    assert server.requests == [], "the request without a deadline was sent"
 
 
 def _silent_bound_socket() -> socket.socket:

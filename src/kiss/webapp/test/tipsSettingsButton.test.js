@@ -4,8 +4,10 @@
 // add your name here
 
 // The Tips button in the settings panel of chat.html: placement,
-// icon/label, and the tips window it opens through tips.js (navigation,
-// single panel, empty state, Markdown fallback).
+// icon/label, and the tips it unfolds through tips.js: a region right
+// under the button's row, which the button toggles and says so
+// (aria-expanded), where the daemon's tips open under the chat header
+// instead (navigation, single panel, empty state, Markdown fallback).
 
 'use strict';
 
@@ -14,7 +16,14 @@ const fs = require('fs');
 const path = require('path');
 const {newDom, MEDIA} = require('./simplify2_harness');
 const {makeRunner} = require('./ui_antipattern_harness');
-const {panelParts, THREE_TIPS, tipsHost: panel} = require('./tips_helpers');
+const {
+  panelParts,
+  pageDialogs,
+  assertTipsInline,
+  assertPageTakesClick,
+  THREE_TIPS,
+  tipsHost: panel,
+} = require('./tips_helpers');
 const {test, report} = makeRunner();
 
 // The real chat.html markup with its placeholders blanked and its script
@@ -74,11 +83,27 @@ test('rendered HTML contains exactly one #tips-btn', () => {
   );
 });
 
-test('clicking the bulb shows the tips window with the tips', () => {
+test('clicking the bulb unfolds the tips right under its row, in the settings', () => {
   const win = loadChatDom({tips: THREE_TIPS, show: false});
   assert.strictEqual(panel(win), null, 'no panel before the click');
-  win.document.getElementById('tips-btn').click();
-  const {body, counter, prev, next} = panelParts(win);
+  const btn = win.document.getElementById('tips-btn');
+  const dialogsBefore = pageDialogs(win);
+  btn.click();
+  const {host, body, counter, prev, next} = panelParts(win);
+  assert.strictEqual(
+    host.previousElementSibling,
+    btn.closest('.config-update-row'),
+    'the tips follow the row of their button',
+  );
+  assert.ok(
+    win.document.getElementById('settings-panel').contains(host),
+    'the tips are part of the settings panel',
+  );
+  assertTipsInline(win, dialogsBefore);
+  // The rest of the page stays in use: the button's neighbour in the
+  // row, and the composer.
+  assertPageTakesClick(win, win.document.getElementById('cfg-update-btn'));
+  assertPageTakesClick(win, win.document.getElementById('task-input'));
   assert.strictEqual(counter.textContent, '1 / 3');
   assert.ok(
     body.innerHTML.includes('<h2') && body.innerHTML.includes('<li>'),
@@ -88,16 +113,32 @@ test('clicking the bulb shows the tips window with the tips', () => {
   assert.strictEqual(next.disabled, false, 'Next enabled on first tip');
 });
 
-test('clicking the bulb twice does not stack a second panel', () => {
+test('the bulb toggles the tips and says whether they show', () => {
   const win = loadChatDom({tips: THREE_TIPS, show: false});
   const btn = win.document.getElementById('tips-btn');
+  const panels = () => win.document.querySelectorAll('kiss-tips-panel');
+  // tips.js names what the button controls and that it is folded
+  // (chat.html ships neither attribute).
+  assert.strictEqual(btn.getAttribute('aria-expanded'), 'false');
+  const controlled = btn.getAttribute('aria-controls');
+  assert.ok(controlled, 'the button names the region it toggles');
   btn.click();
+  assert.strictEqual(panels().length, 1);
+  assert.strictEqual(btn.getAttribute('aria-expanded'), 'true');
+  assert.strictEqual(panel(win).id, controlled, 'aria-controls is the tips');
+  btn.click();
+  assert.strictEqual(panels().length, 0, 'a second press folds the tips');
+  assert.strictEqual(btn.getAttribute('aria-expanded'), 'false');
   btn.click();
   assert.strictEqual(
-    win.document.querySelectorAll('kiss-tips-panel').length,
+    panels().length,
     1,
     'only one tips panel instance may exist at a time',
   );
+  assert.strictEqual(btn.getAttribute('aria-expanded'), 'true');
+  // Their own close button folds them too, and the button follows.
+  panelParts(win).close.click();
+  assert.strictEqual(btn.getAttribute('aria-expanded'), 'false');
 });
 
 test('after Close the bulb reopens the tips window from the first tip', () => {
@@ -114,17 +155,46 @@ test('after Close the bulb reopens the tips window from the first tip', () => {
   assert.strictEqual(second.counter.textContent, '1 / 3');
 });
 
-test('bulb also dismisses-and-reopens after a fresh-install auto-show', () => {
+test("the daemon's tips open under the chat header; the bulb folds and reopens them", () => {
+  const pristine = pageDialogs(loadChatDom({tips: [], show: false}));
   const win = loadChatDom({tips: THREE_TIPS, show: true});
-  const btn = win.document.getElementById('tips-btn');
-  btn.click();
-  assert.strictEqual(
-    win.document.querySelectorAll('kiss-tips-panel').length,
-    1,
+  const doc = win.document;
+  const btn = doc.getElementById('tips-btn');
+  // A fresh install's tips: a row of the host under the chat header,
+  // above the transcript (chat.html #chat-panels), not of the settings.
+  const host = panelParts(win).host;
+  const chatPanels = doc.getElementById('chat-panels');
+  assert.strictEqual(host.parentElement, chatPanels);
+  // (The host is the sign-in panel's too: chat.html.)
+  const others = [...chatPanels.children].filter(el => el !== host);
+  assert.strictEqual(chatPanels.previousElementSibling.id, 'chat-header');
+  assert.ok(
+    chatPanels.compareDocumentPosition(doc.getElementById('output')) &
+      win.Node.DOCUMENT_POSITION_FOLLOWING,
+    'the transcript follows the tips',
   );
-  panelParts(win).close.click();
+  assertTipsInline(win, pristine);
+  assertPageTakesClick(win, doc.getElementById('task-input'));
+  // There is one set of tips and the bulb toggles it, wherever it is.
+  assert.strictEqual(btn.getAttribute('aria-expanded'), 'true');
+  assert.strictEqual(host.id, btn.getAttribute('aria-controls'));
   btn.click();
-  assert.strictEqual(panelParts(win).counter.textContent, '1 / 3');
+  assert.strictEqual(doc.querySelectorAll('kiss-tips-panel').length, 0);
+  assert.strictEqual(btn.getAttribute('aria-expanded'), 'false');
+  assert.deepStrictEqual(
+    [...chatPanels.children],
+    others,
+    'the tips leave nothing behind in the host',
+  );
+  // Pressed again, it unfolds them where it is: under its own row.
+  btn.click();
+  const reopened = panelParts(win);
+  assert.strictEqual(reopened.counter.textContent, '1 / 3');
+  assert.strictEqual(
+    reopened.host.previousElementSibling,
+    btn.closest('.config-update-row'),
+  );
+  assert.strictEqual(doc.querySelectorAll('kiss-tips-panel').length, 1);
 });
 
 test('bulb opens an empty, closeable panel when there are no tips', () => {

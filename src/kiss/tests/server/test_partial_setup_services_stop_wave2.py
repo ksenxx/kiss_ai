@@ -17,6 +17,12 @@ password, so the startup waits) holding one helper that ignores SIGTERM.
 A ticker coroutine on the same loop records how long the loop stalls
 while the cancelled startup unwinds.
 
+V11-R2: a page that asked for a restart (``serverReset``) just before the
+cancel had its timer run out during those 5 s, on a server that had not
+yet been marked as stopping, and the ``SIGTERM`` ended the embedder's
+process.  The child asks for one over a real connection and has no
+handler for the signal: it must live to print its report.
+
 A22-4 (audit 2026-11-07): the same rollback after a LATE failure.
 ``_bind_listeners`` arms the watchdog, version-check, machine-registry
 and deferred-restart loops and subscribes to the SEA registry, then
@@ -38,25 +44,29 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
-from kiss.server import agent_state, web_server
+from kiss.core import browser_handoff
+from kiss.server import agent_state, user_browser
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.conftest import posix_only
 from kiss.tests.server.conftest import find_free_port
 
+# Ends by itself once its home is gone: a child that died left it running for good.
 STUBBORN = """#!/bin/sh
 trap '' TERM
 echo $$ > "$KISS_HOME/stubborn.tmp"
 mv "$KISS_HOME/stubborn.tmp" "$KISS_HOME/stubborn.pid"
-while :; do sleep 0.1; done
+while [ -d "$KISS_HOME" ]; do sleep 0.1; done
 """
 
 CHILD = """
 import asyncio, json, os, sys, time
 from pathlib import Path
 from kiss.server.web_server import RemoteAccessServer
+from kiss.tests.local_ws import connect_local
 
 tmp, home = Path(sys.argv[1]), Path(sys.argv[2])
 
@@ -89,9 +99,15 @@ async def main():
         assert time.monotonic() < deadline, "the stubborn service never started"
         await asyncio.sleep(0.02)
     pid = int(marker.read_text())
+    page = await connect_local(server)
     stamps = []
     ticker = asyncio.create_task(tick(stamps))
     await asyncio.sleep(0.3)
+    # The page's restart is acknowledged once its timer (0.4 s) runs: cancel at once.
+    await page.send(json.dumps({"type": "serverReset"}))
+    acknowledged = ""
+    while acknowledged != "server-reset-restarting":
+        acknowledged = json.loads(await asyncio.wait_for(page.recv(), 30)).get("id")
     cancelled_at = time.monotonic()
     setup.cancel()
     try:
@@ -129,6 +145,9 @@ class TestCancelledStartupStopsServicesOffTheLoop(unittest.TestCase):
                 [sys.executable, "-c", CHILD, tmp, str(home)],
                 env=env, capture_output=True, text=True, timeout=120,
             )
+            # The restart the page asked for was called off with the start
+            # (-15: its SIGTERM ended the child while the helper was stopped).
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             lines = [line for line in result.stdout.splitlines() if line.startswith("{")]
             self.assertTrue(lines, result.stdout + result.stderr)
             report = json.loads(lines[-1])
@@ -141,7 +160,27 @@ class TestCancelledStartupStopsServicesOffTheLoop(unittest.TestCase):
             self.assertFalse(report["service_alive"], report)
 
 
-class _FlagClaimFailingServer(RemoteAccessServer):
+RESULT = "task-result"
+"""The file a task writes into the server's work dir as it ends."""
+
+
+class _GuestServer(RemoteAccessServer):
+    """A server with guests' services: each stop of them notes whether the task's result is there.
+
+    They are stopped once nothing works for a user any more: a guest's
+    store is sealed there, and what a task writes into it later is lost.
+    The guests are simulated (these two hooks are what a server that has
+    guests overrides); the task's thread, its stop and its write are real.
+    """
+
+    def _start_guest_services(self) -> None:
+        self.result_at_guest_stop: list[bool] = []
+
+    def _stop_guest_services(self) -> None:
+        self.result_at_guest_stop.append(Path(self.work_dir, RESULT).exists())
+
+
+class _FlagClaimFailingServer(_GuestServer):
     """A server whose reset-flag claim, the last step of setup, raises.
 
     The claim runs after every background loop is armed.  No filesystem
@@ -165,17 +204,24 @@ class TestLateSetupFailureRollsBackTheLoops(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="kiss-late-setup-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        # A registered agent task that runs until it is told to stop.
+        # A registered agent task that runs until it is told to stop, then writes its result.
         self.stop = threading.Event()
         state = agent_state.AgentState(
             "late-setup-task", chat_id="late-setup-chat", tab_id="late-setup-tab",
             server_owned=True, stop_event=self.stop, is_task_active=True,
         )
-        state.task_thread = self.worker = threading.Thread(target=self.stop.wait, daemon=True)
+        state.task_thread = self.worker = threading.Thread(target=self._work, daemon=True)
         agent_state.register(state)
         self.addCleanup(agent_state.unregister, "late-setup-task", state)
+        self.addCleanup(self.worker.join, 10)
         self.addCleanup(self.stop.set)
         self.worker.start()
+
+    def _work(self) -> None:
+        """Run until told to stop, then write the result: the last write takes a while."""
+        self.stop.wait()
+        time.sleep(0.3)
+        (self.tmp / RESULT).write_text("done")
 
     def _server(self, cls: type[RemoteAccessServer], port: int) -> RemoteAccessServer:
         return cls(
@@ -191,19 +237,29 @@ class TestLateSetupFailureRollsBackTheLoops(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(busy.close)
         busy.bind(("127.0.0.1", 0))
         busy.listen(1)
-        self.addCleanup(
-            setattr, web_server, "_BIND_RETRY_ATTEMPTS", web_server._BIND_RETRY_ATTEMPTS,
-        )
-        web_server._BIND_RETRY_ATTEMPTS = 1
-        server = self._server(RemoteAccessServer, busy.getsockname()[1])
+        server = self._server(_GuestServer, busy.getsockname()[1])
         with self.assertRaises(SystemExit):
             await server.start_async()
         self.assertFalse(self.stop.is_set(), "a server that never listened stopped a task")
+        # Its guests' services, started before the bind, are stopped all the same.
+        assert isinstance(server, _GuestServer)
+        self.assertEqual(server.result_at_guest_stop, [False])
 
     async def test_failed_startup_leaves_no_loop_or_subscriber_behind(self) -> None:
         server = self._server(_FlagClaimFailingServer, find_free_port())
+        starting = asyncio.ensure_future(server.start_async())
+        # Every step of the loop: the setup fails a few steps after it listens.
+        async with asyncio.timeout(60):
+            while not (server._listened or starting.done()):
+                await asyncio.sleep(0)
+        self.assertFalse(starting.done(), "the start ended before its listener took a command")
+        self.assertIs(user_browser._daemon, server.user_browser)
+        # A page's "Update when idle", taken while the setup goes on: it waits for the task.
+        await server._handle_update_when_idle()
+        self.assertIsNotNone(server._update_when_idle_task)
         with self.assertRaises(PermissionError):
-            await server.start_async()
+            await starting
+        self.assertIsNone(server._update_when_idle_task)
         self.assertTrue(self.stop.is_set(), "the failed start left an agent task running")
         self.worker.join(5)
         self.assertFalse(self.worker.is_alive())
@@ -223,6 +279,12 @@ class TestLateSetupFailureRollsBackTheLoops(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(live, [], "background loops survived the failed start")
         self.assertFalse(server._sea_command_subscribed, "the SEA subscriber was left behind")
+        self.assertIsNone(user_browser._daemon, "the browser hand-offs were left behind")
+        self.assertIsNone(browser_handoff._browser_tab_opener)
+        # The guests' services went last, once, after the task's last write: stopped by
+        # the setup's own rollback first, a store was sealed under a task still writing.
+        assert isinstance(server, _GuestServer)
+        self.assertEqual(server.result_at_guest_stop, [True])
 
 
 if __name__ == "__main__":

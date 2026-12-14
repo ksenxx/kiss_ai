@@ -15,11 +15,13 @@ Usage::
 
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import sys
 import threading
 import time
+from operator import itemgetter
 from typing import Any
 
 import requests
@@ -30,9 +32,13 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     ChannelConfig,
     ToolMethodBackend,
     channel_main,
+    clear_enrollment,
+    config_file_lock,
+    dump_bounded,
     enroll_credential,
     probe_credential,
-    save_json_config,
+    state_changes,
+    write_private_file,
 )
 from kiss.core.brand import HOME_DIR
 from kiss.core.config import kiss_home
@@ -109,24 +115,172 @@ def _base_url_from_config(cfg: dict[str, Any]) -> str:
     return f"{scheme}://{host}:{port}"
 
 
-def _scrub_config_token() -> None:
-    """Remove a vault-migrated ``token`` from config.json.
+def _muse_sign_in_stored() -> bool:
+    """Return True when a server URL plus a vault (or not yet migrated) token is stored."""
+    from kiss.agents.third_party_agents.muse_auth.client import vault_has_credentials
 
-    Finishes the Muse migration automatically: the non-secret ``url``/
-    ``port``/``scheme`` metadata is kept and the file is deleted when
-    nothing but the token was stored.
+    cfg = _config.load_metadata() or {}
+    return bool(_base_url_from_config(cfg)) and (
+        vault_has_credentials("mattermost") or bool(cfg.get("token"))
+    )
+
+
+def _migrate_legacy_token() -> dict[str, Any]:
+    """Return config.json's settings, after moving a legacy plaintext ``token`` into the vault.
+
+    The read, the store and the rewrite without the token are one step
+    for every other writer of the config (``config_file_lock``): a save,
+    an enrollment or a clear lands whole before the read (and is what
+    gets migrated) or whole after the rewrite (and survives it).  The
+    token was read first and scrubbed from whatever the file held later,
+    so a config saved in between lost its own token and settings.
+
+    The look whether there is a config and the making of its lock file
+    are one step for the deletion of the account (``state_changes``): a
+    lock file made after the deletion brought the account's folder back.
+
+    A config whose server URL is not valid is left as it is: its token
+    must not be enrolled for a host Sentinel can never match, nor
+    scrubbed.  Every other setting is written back as stored, a number
+    as a number.
+
+    Returns:
+        The settings as stored (the token included when there was one);
+        empty when there is no readable config.
     """
-    try:
-        cfg = json.loads(_config.path.read_text())
-    except (OSError, ValueError):
-        return
-    if not isinstance(cfg, dict) or "token" not in cfg:
-        return
-    kept = {k: str(v) for k, v in cfg.items() if k != "token" and v}
-    if kept:
-        save_json_config(_config.path, kept)
-    else:
-        _config.clear()
+    from kiss.agents.third_party_agents.muse_auth._common import (
+        insecure_origin_hosts,
+        origin_hosts,
+        valid_http_url,
+    )
+    from kiss.agents.third_party_agents.muse_auth.client import store_credentials
+
+    with state_changes():
+        # Nothing is made for an account without a config, not its lock file either.
+        if not _config.path.exists():
+            return {}
+        with config_file_lock(_config.path):
+            try:
+                cfg = json.loads(_config.path.read_text())
+            except (OSError, ValueError, RecursionError):
+                cfg = None
+            if not isinstance(cfg, dict):
+                return {}
+            base = _base_url_from_config(cfg)
+            token = cfg.get("token")
+            if token and isinstance(token, str) and valid_http_url(base):
+                store_credentials(
+                    "mattermost",
+                    {"kind": "bearer", "token": token},
+                    [],
+                    hosts=origin_hosts(base),
+                    insecure_hosts=insecure_origin_hosts(base),
+                )
+                kept = {key: value for key, value in cfg.items() if key != "token"}
+                # The raw primitive: the lock is held, and it is not reentrant.
+                write_private_file(_config.path, json.dumps(kept, indent=2))
+    return cfg
+
+
+def _creation(post: dict[str, Any]) -> tuple[int, str]:
+    """Return when a post was created (epoch milliseconds) and its id: the order of a poll."""
+    return int(post.get("create_at") or 0), str(post.get("id", ""))
+
+
+# Most channels whose posts are read in one run (one request each), and the posts asked of
+# each, the most the server puts on a page: the system posts and the posts without text
+# that are left out must not use up the page.
+_MAX_HISTORY_CHANNELS = 40
+_HISTORY_PAGE = 200
+
+# A poll that has not reached its cursor after _POLL_PAGES pages or _POLL_SECONDS gives
+# up, so that a channel whose history never ends cannot hold a gateway's tick for good.
+_POLL_PAGES = 500
+_POLL_SECONDS = 300.0
+
+
+def _oldest_after(since: int, posts: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    """Return the oldest *limit* of *posts* created after *since*, each once, oldest first.
+
+    The posts created in the same millisecond as the last of them come
+    with it: the cursor of a poll is a millisecond, and would pass them.
+    """
+    after = {post["id"]: post for post in posts if _creation(post)[0] > since}
+    new = sorted(after.values(), key=_creation)
+    end = limit
+    while 0 < end < len(new) and _creation(new[end])[0] == _creation(new[end - 1])[0]:
+        end += 1
+    return new[:end]
+
+
+def _anchor(posts: list[dict[str, Any]]) -> dict[str, Any]:
+    """Return the post of a page (newest first) to ask the server for the posts before.
+
+    The server lists the posts created before the millisecond of the
+    post it is given.  Given the last post of the page it would leave out
+    the posts of that millisecond the page had no room for, so it is
+    given the post before those of the last millisecond, and lists them
+    again.  (A page of one millisecond has no such post: its last is it.)
+    """
+    last = _creation(posts[-1])[0]
+    return next((post for post in reversed(posts) if _creation(post)[0] > last), posts[-1])
+
+
+def _active_channels(driver: Any, since_ms: int) -> list[dict[str, Any]]:
+    """List the signed-in user's channels that have a post since *since_ms*.
+
+    The channel list of a team holds the team's public and private
+    channels the user is a member of and, in every team again, the
+    user's direct and group channels, so a channel is kept once.  The
+    lists are asked team by team: a user on no team has no channel here.
+
+    Args:
+        driver: The Mattermost driver.
+        since_ms: Epoch milliseconds from which posts are wanted.
+
+    Returns:
+        The channel objects, the most recently active first, at most
+        :data:`_MAX_HISTORY_CHANNELS`.
+    """
+    channels: dict[str, dict[str, Any]] = {}
+    for team in driver.teams.get_user_teams("me"):
+        for channel in driver.channels.get_channels_for_user("me", team["id"]):
+            if channel["last_post_at"] >= since_ms:
+                channels[channel["id"]] = channel
+    active = sorted(channels.values(), key=itemgetter("last_post_at"), reverse=True)
+    return active[:_MAX_HISTORY_CHANNELS]
+
+
+def _channel_label(channel: dict[str, Any]) -> str:
+    """Name a channel: its display name, a direct message or a group chat.
+
+    Args:
+        channel: A channel object of the REST API.
+    """
+    if channel.get("type") == "D":
+        return "direct message"
+    if channel.get("type") == "G":
+        return "group chat"
+    return str(channel.get("display_name") or channel.get("name", ""))
+
+
+def _display_name(user: dict[str, Any]) -> str:
+    """Return the full name of a user object of the REST API, else the username."""
+    full_name = f"{user.get('first_name', '')} {user.get('last_name', '')}".strip()
+    return full_name or user.get("username", "")
+
+
+def _user_name(driver: Any, user_id: str, names: dict[str, str]) -> str:
+    """Return the name of the Mattermost user with id *user_id*.
+
+    Args:
+        driver: The Mattermost driver.
+        user_id: A user id.
+        names: Names already looked up, by id; the answer is added to it.
+    """
+    if user_id not in names:
+        names[user_id] = _display_name(driver.users.get_user(user_id))
+    return names[user_id]
 
 
 class _MuseMattermostDriver:
@@ -206,6 +360,10 @@ class _MuseMattermostDriver:
         """Return the teams visible to the authenticated user."""
         return self._call("GET", "/teams")
 
+    def get_user_teams(self, user_id: str) -> Any:
+        """Return the teams a user is a member of."""
+        return self._call("GET", f"/users/{user_id}/teams")
+
     def get_channels_for_user(
         self, user_id: str, team_id: str, params: dict[str, Any] | None = None
     ) -> Any:
@@ -223,7 +381,7 @@ class _MuseMattermostDriver:
     def get_posts_for_channel(
         self, channel_id: str, params: dict[str, Any] | None = None
     ) -> Any:
-        """Return a channel's posts page (``since``/``page`` params)."""
+        """Return a channel's posts page (``page``/``per_page``/``before`` params)."""
         return self._call("GET", f"/channels/{channel_id}/posts", params=params)
 
     def create_post(self, options: Any) -> Any:
@@ -259,7 +417,8 @@ class MattermostChannelBackend(ToolMethodBackend):
         self._base_url: str = base_url.rstrip("/")
         self._token: str = token
         self._http: Any = requests
-        self._muse: bool = False
+        # The id of the signed-in user, whose own posts are not answered.
+        self._bot_user_id: str = ""
 
     def _wire_deferred(self) -> None:
         """Run the Muse wiring :class:`MattermostAgent` deferred, once, before the first request.
@@ -308,49 +467,29 @@ class MattermostChannelBackend(ToolMethodBackend):
         Returns:
             True when the backend holds a surrogate and boundary driver.
         """
-        from kiss.agents.third_party_agents.muse_auth._common import (
-            insecure_origin_hosts,
-            origin_hosts,
-            valid_http_url,
-        )
+        from kiss.agents.third_party_agents.muse_auth._common import valid_http_url
         from kiss.agents.third_party_agents.muse_auth.client import (
             MuseBoundarySession,
             mint_surrogate,
-            store_credentials,
         )
 
-        cfg = _config.load_metadata() or {}
-        base = _base_url_from_config(cfg)
+        base = _base_url_from_config(_migrate_legacy_token())
         if not base:
             self._connection_info = "No Mattermost config found."
             return False
-        # Validate before any credential state changes: a malformed
-        # legacy URL must not auto-migrate the token into a host scope
-        # Sentinel can never match, nor scrub the plaintext copy.
         if not valid_http_url(base):
             self._connection_info = (
                 f"Mattermost server URL {base!r} is not a valid http(s):// URL; "
                 "fix config.json and reconnect."
             )
             return False
-        token = cfg.get("token", "")
-        if token:
-            store_credentials(
-                "mattermost",
-                {"kind": "bearer", "token": token},
-                [],
-                hosts=origin_hosts(base),
-                insecure_hosts=insecure_origin_hosts(base),
-            )
         handle = mint_surrogate("mattermost")
         if handle is None:
             self._connection_info = "No Mattermost credential in the Muse vault or config."
             return False
-        _scrub_config_token()
         self._base_url = base
         self._token = handle.token
         self._http = MuseBoundarySession("mattermost")
-        self._muse = True
         # Published last (see ``_wire_deferred``).
         self._driver = _MuseMattermostDriver(base, handle.token)
         return True
@@ -365,9 +504,7 @@ class MattermostChannelBackend(ToolMethodBackend):
             if not self._wire_muse():
                 return False
             try:
-                me = self._driver.users.get_user("me")
-                self._connection_info = f"Authenticated as {me.get('username', '')}"
-                self._last_post_time = int(time.time() * 1000)
+                self._signed_in(self._driver.users.get_user("me"))
                 return True
             except Exception as e:
                 self._connection_info = f"Mattermost connection failed: {e}"
@@ -392,46 +529,104 @@ class MattermostChannelBackend(ToolMethodBackend):
                 }
             )
             self._driver.login()
-            me = self._driver.users.get_user("me")
-            self._connection_info = f"Authenticated as {me.get('username', '')}"
-            self._last_post_time = int(time.time() * 1000)
+            self._signed_in(self._driver.users.get_user("me"))
             return True
         except Exception as e:
             self._connection_info = f"Mattermost connection failed: {e}"
             return False
 
+    def _signed_in(self, me: dict[str, Any]) -> None:
+        """Record the signed-in user *me* (``/users/me``) and start the poll clock."""
+        self._bot_user_id = str(me.get("id") or "")
+        self._connection_info = f"Authenticated as {me.get('username', '')}"
+        self._last_post_time = int(time.time() * 1000)
+
+    def is_from_bot(self, msg: dict[str, Any]) -> bool:
+        """Return whether *msg* was posted by the signed-in user.
+
+        The gateway's own replies come back from the next poll like any
+        other post: answered, each reply started the next task.
+
+        Args:
+            msg: Message dict from :meth:`poll_messages`.
+        """
+        return bool(self._bot_user_id) and msg.get("user") == self._bot_user_id
+
     def poll_messages(
         self, channel_id: str, oldest: str, limit: int = 10
     ) -> tuple[list[dict[str, Any]], str]:
-        """Poll Mattermost channel for new posts."""
+        """Return the channel's posts created after the cursor *oldest*, oldest first.
+
+        The channel is read a page at a time, the newest posts first,
+        down to a page that holds a post no newer than the cursor or is
+        the last one: a poll that read less would move the cursor past
+        the posts it had not read.  Each page is asked for as the posts
+        before one of the page read last (:func:`_anchor`), not by its
+        number: a post deleted or added meanwhile moves the numbered
+        pages, and a post with them from one page to another that is
+        not read.  (The server's ``since`` answer is no use here: of a
+        long list of changed posts it holds only a part and does not say
+        so.)  Of the posts created after the cursor the oldest *limit*
+        are returned with those created in the same millisecond as the
+        last one; the cursor moves to that millisecond, so a backlog is
+        drained over the following polls and the cursor never moves
+        back.  Without a cursor (``"0"``) only the newest *limit* posts
+        are read, so a gateway starts at them and not at the first post
+        of the channel.
+
+        Args:
+            channel_id: Channel ID.
+            oldest: ``create_at`` of the last post already returned, in
+                milliseconds; ``"0"`` for none, empty for the time of the
+                connect.
+            limit: Most posts to return.
+
+        Returns:
+            The posts as message dicts and the new cursor; nothing and
+            the same cursor when the request fails, the server lists
+            posts that are not older than asked for, or the cursor is
+            not reached within ``_POLL_PAGES`` pages and
+            ``_POLL_SECONDS``.
+        """
         if not self._driver or not channel_id:  # pragma: no branch
             return [], oldest
         try:
             since = int(oldest) if oldest else self._last_post_time
-            posts = self._driver.posts.get_posts_for_channel(
-                channel_id, params={"since": since, "per_page": limit}
-            )
-            order = posts.get("order", [])
-            posts_data = posts.get("posts", {})
-            messages: list[dict[str, Any]] = []
-            new_oldest = oldest
-            for post_id in reversed(order[:limit]):  # pragma: no branch
-                post = posts_data.get(post_id, {})
-                ts = str(post.get("create_at", ""))
-                new_oldest = ts
-                messages.append(
-                    {
-                        "ts": ts,
-                        "thread_ts": post.get("root_id") or post.get("id", ""),
-                        "user": post.get("user_id", ""),
-                        "text": post.get("message", ""),
-                        "id": post.get("id", ""),
-                    }
-                )
-            if messages:  # pragma: no branch
-                self._last_post_time = int(new_oldest) + 1
-            return messages, new_oldest
+            params: dict[str, Any] = {
+                "per_page": _HISTORY_PAGE if since else min(limit, _HISTORY_PAGE)
+            }
+            before = sys.maxsize  # the posts of the page asked for were created before this
+            deadline = time.monotonic() + _POLL_SECONDS
+            batch: list[dict[str, Any]] = []
+            for page in itertools.count(1):
+                listed = self._driver.posts.get_posts_for_channel(channel_id, params=params)
+                posts = [listed["posts"][post_id] for post_id in listed["order"]]
+                if posts and _creation(posts[0])[0] >= before:
+                    raise RuntimeError(f"Mattermost page {page} of {channel_id} is no older")
+                batch = _oldest_after(since, [*posts, *batch], limit)
+                if not since or len(posts) < params["per_page"] or _creation(posts[-1])[0] <= since:
+                    break
+                if page == _POLL_PAGES or time.monotonic() > deadline:
+                    raise RuntimeError(f"Mattermost {channel_id}: no cursor after {page} pages")
+                anchor = _anchor(posts)
+                before = _creation(anchor)[0]
+                params = {"per_page": _HISTORY_PAGE, "before": anchor["id"]}
+            if not batch:
+                return [], oldest
+            self._last_post_time = _creation(batch[-1])[0]
+            messages = [
+                {
+                    "ts": str(post.get("create_at", "")),
+                    "thread_ts": post.get("root_id") or post.get("id", ""),
+                    "user": post.get("user_id", ""),
+                    "text": post.get("message", ""),
+                    "id": post.get("id", ""),
+                }
+                for post in batch
+            ]
+            return messages, str(self._last_post_time)
         except Exception:
+            logger.warning("Mattermost poll of %s failed", channel_id, exc_info=True)
             return [], oldest
 
     def send_message(self, channel_id: str, text: str, thread_ts: str = "") -> None:
@@ -479,6 +674,73 @@ class MattermostChannelBackend(ToolMethodBackend):
         except Exception:
             logger.debug("Mattermost typing indicator failed", exc_info=True)
 
+    def recent_messages(self, since: float, limit: int) -> list[dict[str, Any]]:
+        """List the newest posts of the channels the signed-in user is a member of.
+
+        Reads only: no channel is marked as viewed and the cursor of
+        :meth:`poll_messages` stays where it is.  Each channel with a
+        post since *since* (:func:`_active_channels`) is asked for its
+        newest :data:`_HISTORY_PAGE` posts, whatever *limit* is; the
+        ``since`` parameter of that request is not used, because it
+        selects posts by when they last changed and ignores the page
+        size.  The channels are listed team by team, so a user who is on
+        no team gets no post, direct and group messages included.
+        System posts (joins, leaves, header changes) and posts without
+        text are left out.  The senders of the newest *limit* posts are
+        named with one request per user; a webhook's post goes by the
+        name the webhook gives itself and is not the user's own.
+
+        Args:
+            since: Epoch seconds from which posts are wanted.
+            limit: Most posts to return.
+
+        Returns:
+            ``{"time", "sender", "where", "text", "mine"}`` dicts, the
+            newest first (see
+            :mod:`kiss.agents.third_party_agents.recent_messages`).
+
+        Raises:
+            RuntimeError: No Mattermost credential is stored, or the
+                server refused a request made through Muse-auth.
+            requests.RequestException: A request made through
+                ``mattermostdriver`` failed.
+        """
+        driver = self._driver
+        if driver is None:
+            raise RuntimeError("no Mattermost credential is stored")
+        me = driver.users.get_user("me")
+        since_ms = int(since * 1000)
+        found: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
+        for channel in _active_channels(driver, since_ms):
+            page = driver.posts.get_posts_for_channel(
+                channel["id"], params={"per_page": _HISTORY_PAGE}
+            )
+            for post_id in page["order"]:
+                post = page["posts"][post_id]
+                if (
+                    post["create_at"] >= since_ms
+                    and (post.get("message") or "").strip()
+                    and not post.get("type", "").startswith("system_")
+                ):
+                    found.append((post["create_at"], channel, post))
+        found.sort(key=itemgetter(0), reverse=True)
+        names = {me["id"]: _display_name(me)}
+        messages: list[dict[str, Any]] = []
+        for created, channel, post in found[:limit]:
+            props = post.get("props") or {}
+            webhook = props.get("from_webhook") == "true"
+            sender = props.get("override_username") if webhook else ""
+            messages.append(
+                {
+                    "time": created / 1000,
+                    "sender": sender or _user_name(driver, post["user_id"], names),
+                    "where": _channel_label(channel),
+                    "text": post["message"],
+                    "mine": post["user_id"] == me["id"] and not webhook,
+                }
+            )
+        return messages
+
     def list_teams(self) -> str:
         """List Mattermost teams.
 
@@ -496,7 +758,7 @@ class MattermostChannelBackend(ToolMethodBackend):
                 }
                 for t in teams
             ]
-            return json.dumps({"ok": True, "teams": result}, indent=2)[:8000]
+            return dump_bounded({"ok": True, "teams": result})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -525,7 +787,7 @@ class MattermostChannelBackend(ToolMethodBackend):
                 }
                 for c in channels
             ]
-            return json.dumps({"ok": True, "channels": result}, indent=2)[:8000]
+            return dump_bounded({"ok": True, "channels": result})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -541,7 +803,7 @@ class MattermostChannelBackend(ToolMethodBackend):
         assert self._driver is not None
         try:
             channel = self._driver.channels.get_channel(channel_id)
-            return json.dumps({"ok": True, **channel}, indent=2)[:8000]
+            return dump_bounded({"ok": True, **channel})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -573,7 +835,7 @@ class MattermostChannelBackend(ToolMethodBackend):
                 for post_id in order
                 if post_id in posts_data
             ]
-            return json.dumps({"ok": True, "posts": result}, indent=2)[:8000]
+            return dump_bounded({"ok": True, "posts": result})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -675,7 +937,7 @@ class MattermostChannelBackend(ToolMethodBackend):
                 }
                 for u in users
             ]
-            return json.dumps({"ok": True, "users": result}, indent=2)[:8000]
+            return dump_bounded({"ok": True, "users": result})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -825,14 +1087,7 @@ class MattermostAgent(BaseChannelAgent):
         backend = self._backend
         if backend._driver_obj is not None:
             return True
-        if not backend._lazy_muse:
-            return False
-        from kiss.agents.third_party_agents.muse_auth.client import vault_has_credentials
-
-        cfg = _config.load_metadata() or {}
-        return bool(_base_url_from_config(cfg)) and (
-            vault_has_credentials("mattermost") or bool(cfg.get("token"))
-        )
+        return backend._lazy_muse and _muse_sign_in_stored()
 
     def _get_auth_tools(self) -> list:
         """Return channel-specific authentication tool functions."""
@@ -923,48 +1178,30 @@ class MattermostAgent(BaseChannelAgent):
             Returns:
                 Status message.
             """
-            _config.clear()
+            # One clear: an enrollment lands whole before it or whole after.
+            clear_enrollment(_config.path, "mattermost")
             agent._backend._driver = None
             agent._backend._token = ""
             agent._backend._http = requests
-            agent._backend._muse = False
-            from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
-
-            if muse_auth_enabled():
-                from kiss.agents.third_party_agents.muse_auth.client import clear_credentials
-
-                clear_credentials("mattermost")
             return "Mattermost authentication cleared."
 
         return [check_mattermost_auth, authenticate_mattermost, clear_mattermost_auth]
 
 
 def _make_backend() -> MattermostChannelBackend:
-    """Create a configured backend for channel poll mode."""
-    backend = MattermostChannelBackend()
+    """Create a backend for channel poll mode.
+
+    Only the stored sign-in is checked here.  The caller's ``connect()``
+    wires the Muse boundary or logs the driver in, once: done here too,
+    every tick minted a second surrogate and asked the server twice whom
+    the token belongs to.
+    """
     from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
 
-    if muse_auth_enabled():
-        if backend.connect():
-            return backend
-        print("Not authenticated. Run: kiss-mattermost -t 'authenticate'")
-        sys.exit(1)
-    cfg = _config.load()
-    if not cfg:  # pragma: no branch
-        print("Not authenticated. Run: kiss-mattermost -t 'authenticate'")
-        sys.exit(1)
-    from mattermostdriver import Driver
-
-    backend._driver = Driver(
-        {
-            "url": cfg["url"],
-            "token": cfg["token"],
-            "port": int(cfg.get("port", 443)),
-            "scheme": cfg.get("scheme", "https"),
-        }
-    )
-    backend._driver.login()
-    return backend
+    if _muse_sign_in_stored() if muse_auth_enabled() else _config.load():
+        return MattermostChannelBackend()
+    print("Not authenticated. Run: kiss-mattermost -t 'authenticate'")
+    sys.exit(1)
 
 
 def main() -> None:

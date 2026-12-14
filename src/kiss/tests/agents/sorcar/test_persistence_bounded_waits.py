@@ -68,6 +68,7 @@ from kiss.agents.sorcar.history_columns import (
 from kiss.agents.sorcar.task_metadata import backfill_task_metadata
 from kiss.core.tool_interrupt import inject_async_exception
 from kiss.tests.agents.sorcar import rwlock_probe
+from kiss.tests.conftest import is_root, made_unreadable
 from kiss.tests.persistence_helpers import close_db
 
 _HOLD_WRITE_SCRIPT = """
@@ -549,10 +550,10 @@ def test_a_batch_journalled_during_a_slow_replay_is_still_replayed(kiss_home: Pa
         _PAUSED_REPLAY_SCRIPT, str(kiss_home), str(paused), str(go), paused=paused,
     )
     opened, resume = threading.Event(), threading.Event()
-    journal_code = persistence._journal_failed_events.__code__
+    append_code = persistence._append_journal_lines.__code__  # where the sidecar is opened
 
     def pause_after_opening_the_sidecar(frame: object, event: str, arg: object) -> None:
-        if event == "c_return" and arg is open and getattr(frame, "f_code") is journal_code:
+        if event == "c_return" and arg is open and getattr(frame, "f_code") is append_code:
             opened.set()
             resume.wait(60)
 
@@ -590,6 +591,40 @@ def failed_event_batch(
     """Return a one-event failed-events batch for *task_id* against the active database."""
     origin = str(persistence._DB_PATH)
     return [(task_id, json.dumps({"type": "text", "text": text}), timestamp, origin)]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="RLIMIT_FSIZE is POSIX")
+def test_a_journal_append_cut_short_leaves_no_line_behind(kiss_home: Path) -> None:
+    """A failed-events append that fails part-way takes back the lines it wrote.
+
+    Its rows all go back to the caller, which writes them itself.  The
+    first line, appended whole before the file size limit cut the
+    second, stayed in the sidecar and was replayed behind them: twice
+    in the transcript (S9-RR3).
+    """
+    import resource
+
+    persistence._get_db()
+    task_id, _chat = persistence._add_task("cut short task")
+    origin = str(persistence._DB_PATH)
+    sidecar = Path(persistence._failed_events_path(origin))
+    # Longer than every other file this process writes meanwhile: the
+    # limit below cuts the sidecar alone.
+    waiting = json.dumps({"filler": "x" * (8 << 20)}) + "\n"
+    sidecar.write_text(waiting, encoding="utf-8")
+    batch = failed_event_batch(task_id, "first", 1.0) + failed_event_batch(task_id, "second", 2.0)
+    line = json.dumps({
+        "task_id": task_id, "event_json": batch[0][1], "timestamp": 1.0,
+        "origin_db_path": origin,
+    }) + "\n"
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (len(waiting) + len(line) + 4, hard))
+    try:
+        unjournalled = persistence._journal_failed_events(batch, 0)
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+    assert unjournalled == batch
+    assert sidecar.stat().st_size == len(waiting)
 
 
 def test_a_failed_batch_spills_when_a_peer_keeps_the_journal_lock(kiss_home: Path) -> None:
@@ -654,12 +689,53 @@ def test_a_spill_alone_is_found_and_replayed(kiss_home: Path) -> None:
         persistence._JOURNAL_APPEND_TIMEOUT_S = saved
     assert not sidecar.exists()
     assert persistence._journal_has_pending_rows(str(sidecar))
+    # A batch the writer gets while the directory cannot be listed waits
+    # behind the spill it cannot see: written live, it kept the lower
+    # seq for good.
+    with made_unreadable(kiss_home):
+        persistence._persist_batch_with_retry(failed_event_batch(task_id, "later", 2.0))
     persistence._flush_chat_events()
     rows = persistence._get_db().execute(
-        "SELECT event_json FROM events WHERE task_id = ?", (task_id,),
+        "SELECT event_json FROM events WHERE task_id = ? ORDER BY seq", (task_id,),
     ).fetchall()
-    assert [json.loads(r[0])["text"] for r in rows] == ["lone"]
+    assert [json.loads(r[0])["text"] for r in rows] == ["lone", "later"]
     assert persistence._journal_spills(str(sidecar)) == []
+    assert not persistence._journal_has_pending_rows(str(sidecar))
+
+
+@pytest.mark.skipif(is_root(), reason="root lists a directory of any mode")
+def test_a_batch_goes_behind_the_spills_it_cannot_claim(kiss_home: Path) -> None:
+    """Rows journalled while the spills cannot be claimed go to a spill of their own.
+
+    Appended to the live sidecar instead, they were replayed with its
+    older rows, ahead of the spilled rows written before them, and
+    kept those seqs for good.  Here the journal directory cannot be
+    listed, so whether a spill waits is not known.  A rename that
+    fails takes the same path, and stops the claim at its file so
+    that no younger one is claimed past it; no rename of one file
+    among others fails for an unprivileged user without a test double.
+    """
+    persistence._get_db()
+    task_id, _chat = persistence._add_task("unclaimed spill task")
+    sidecar = Path(persistence._failed_events_path(str(persistence._DB_PATH)))
+    persistence._journal_failed_events(failed_event_batch(task_id, "first", 1.0), 4)
+    saved = persistence._JOURNAL_APPEND_TIMEOUT_S
+    persistence._JOURNAL_APPEND_TIMEOUT_S = 0.2
+    child = hold_journal_lock_in_subprocess(Path(str(sidecar) + ".lock"), 120.0)
+    try:
+        persistence._journal_failed_events(failed_event_batch(task_id, "second", 2.0), 4)
+    finally:
+        child.kill()
+        child.wait()
+        persistence._JOURNAL_APPEND_TIMEOUT_S = saved
+    with made_unreadable(kiss_home):  # files open by name; the names cannot be read
+        persistence._journal_failed_events(failed_event_batch(task_id, "third", 3.0), 4)
+    assert len(persistence._journal_spills(str(sidecar))) == 2
+    persistence._flush_chat_events()
+    rows = persistence._get_db().execute(
+        "SELECT event_json FROM events WHERE task_id = ? ORDER BY seq", (task_id,),
+    ).fetchall()
+    assert [json.loads(r[0])["text"] for r in rows] == ["first", "second", "third"]
     assert not persistence._journal_has_pending_rows(str(sidecar))
 
 

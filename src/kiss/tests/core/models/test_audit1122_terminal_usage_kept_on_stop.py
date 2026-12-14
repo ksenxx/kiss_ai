@@ -47,6 +47,7 @@ from kiss.core.models.claude_code_model import _find_claude_cli
 from kiss.core.models.model import _CLIProcess
 from kiss.core.models.model_info import calculate_cost
 from kiss.core.tool_interrupt import inject_async_exception
+from kiss.core.utils import finish
 from kiss.tests.conftest import install_cli_script
 from kiss.tests.core.models.anthropic_sse_harness import ScriptedAnthropicServer, sse
 from kiss.tests.server.pause import Pause
@@ -217,6 +218,45 @@ def test_cc_normal_return_bills_once_and_stages_nothing(
 ) -> None:
     agent = KISSAgent("terminal usage kept on stop")
     agent.run(verbose=False, **_cc_run(tmp_path, monkeypatch, [_CC_MESSAGE_START, *_CC_TURN]))
+    _assert_billed_once(agent)
+
+
+def _cc_tool_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """Return the ``KISSAgent.run`` arguments of an agentic turn the CLI answers with ``finish``."""
+    finish_call = json.dumps(
+        {
+            "tool_calls": [
+                {"name": "finish", "arguments": {"success": True, "summary_in_html": "ok"}}
+            ]
+        }
+    )
+    events = [
+        _CC_TURN[0],
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": finish_call}]}},
+        {"type": "result", "result": finish_call, "usage": _FINAL_USAGE},
+    ]
+    return {**_cc_run(tmp_path, monkeypatch, events), "is_agentic": True, "tools": [finish]}
+
+
+def test_cc_stop_as_a_finished_turn_is_read_for_its_tool_calls_bills_the_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A forced Stop landing as the finished turn's text is parsed for tool calls bills the turn.
+
+    The text-tool wrapper dropped the staged response before it read the
+    calls out of the answer, so a Stop (or a parser error) there left a
+    turn the CLI had completed and reported billed as $0.
+    """
+    parse = cc_module.ClaudeCodeModel._parse_tool_calls.__code__
+    agent = _stopped_at(parse, True, _cc_tool_run(tmp_path, monkeypatch))
+    _assert_billed_once(agent)
+
+
+def test_cc_tool_turn_normal_return_bills_once_and_stages_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent = KISSAgent("terminal usage kept on stop")
+    assert "ok" in agent.run(verbose=False, **_cc_tool_run(tmp_path, monkeypatch))
     _assert_billed_once(agent)
 
 

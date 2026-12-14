@@ -23,22 +23,27 @@ cannot fire during another.
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from kiss.agents.sorcar import sea_commands, sea_settings
+from kiss.agents.sorcar import local_endpoint, sea_commands, sea_settings
+from kiss.core import config as config_module
 from kiss.core.config import kiss_home
 from kiss.core.tool_interrupt import inject_async_exception
 from kiss.tests.agents.sorcar.conftest import isolated_sea_registry, reset_sea_registry
 from kiss.tests.conftest import is_root, posix_only
-from kiss.tests.lock_injection import stop_as_it_takes_its_lock
+from kiss.tests.lock_injection import stop_as_it_takes_its_lock, stranded_threads
+from kiss.tests.remote_daemon import RemoteDaemon, start_remote_daemon
 from kiss.tests.server.pause import Pause
 
 
@@ -646,6 +651,84 @@ def test_a_lookup_miss_inside_a_subscriber_leaves_later_subscribers_on_the_newes
     assert seen == [sea_commands.list_commands()] and "later" in seen[0], seen
 
 
+def _there_and_back(folder: Path, done: list[bool], _names: list[str]) -> None:
+    """A subscriber that, the first time, changes the sources to another list and back again,
+    and rescans after each change."""
+    if done:
+        return
+    done.append(True)
+    (folder / "one" / "one_sea.py").unlink()
+    two = _touch_sea(folder, "two")
+    sea_commands.refresh_registry()
+    two.unlink()
+    _touch_sea(folder, "one")
+    sea_commands.refresh_registry()
+
+
+def test_a_delivery_is_not_resumed_when_its_names_are_published_again(tmp_path: Path) -> None:
+    """A delivery ends once a later snapshot is published, one of its own names included.
+
+    Audit S10-6: a subscriber whose rescans went to another list and back had delivered
+    both to every subscriber by the time it returned; the delivery it interrupted compared
+    the names, found its own again and went on, so the subscribers after that one
+    received the list a second time.
+    """
+    folder = tmp_path / "seas"
+    _touch_sea(folder, "one")
+    _write_seas_md([str(folder)])
+    seen: list[list[str]] = []
+    sea_commands.subscribe(partial(_there_and_back, folder, []))
+    sea_commands.subscribe(seen.append)
+    sea_commands.refresh_registry()
+    assert [[name for name in names if name in ("one", "two")] for names in seen] == [
+        ["two"], ["one"],
+    ]
+
+
+def _hold(entered: threading.Event, release: threading.Event, _names: list[str]) -> None:
+    """A subscriber that waits: the subscribers after it are still to be called meanwhile."""
+    entered.set()
+    assert release.wait(10)
+
+
+def test_a_subscriber_removed_during_a_delivery_is_not_called(tmp_path: Path) -> None:
+    """A snapshot does not reach a subscriber removed since it was published.
+
+    Audit S10-5: a delivery went through the subscribers as they were when its snapshot
+    was published, so one unsubscribed while an earlier callback ran (a server that shuts
+    down) was still called.  Nor is the delivery for a subscription made since, of the
+    same callback or another.
+    """
+    folder = tmp_path / "seas"
+    _write_seas_md([str(folder)])
+    sea_commands.refresh_registry()
+    entered, release = threading.Event(), threading.Event()
+    seen: list[list[str]] = []
+    record = seen.append
+    sea_commands.subscribe(partial(_hold, entered, release))
+    sea_commands.subscribe(record)
+    _touch_sea(folder, "unsub")
+    rescan = threading.Thread(target=sea_commands.refresh_registry)
+    rescan.start()
+    try:
+        assert entered.wait(10), "the first subscriber was never called"
+        sea_commands.unsubscribe(record)
+        sea_commands.subscribe(record)
+    finally:
+        release.set()
+        rescan.join(10)
+    assert not rescan.is_alive() and seen == []
+    # The subscription made meanwhile is told of the next change, once.
+    _touch_sea(folder, "next")
+    sea_commands.refresh_registry()
+    assert len(seen) == 1 and {"unsub", "next"} <= set(seen[0])
+    sea_commands.unsubscribe(record)
+    sea_commands.unsubscribe(record)  # silent when absent
+    _touch_sea(folder, "last")
+    sea_commands.refresh_registry()
+    assert len(seen) == 1
+
+
 _DATACLASS_SEA = '''\
 """SEA whose module-level dataclass needs ``sys.modules[__name__]``."""
 
@@ -927,7 +1010,8 @@ def test_a_replaced_queued_check_and_its_listing_follow_the_repaired_revision(
     An ordinary load holds the old import, checker A queues behind it, and an edit starts
     checker B. B must import the repair without the old import returning. A's listing must
     follow B, not wait for A or return its default False. An ordinary load of the repair
-    takes its turn; when A eventually gets its turn it cannot overlap that same revision.
+    takes its turn, and so does A, which follows the edit instead of staying parked behind
+    the old import (audit 2026-12-13, S11-1): it cannot overlap that same revision.
     The script's exclusive marker makes any overlapping initialization an actual failure.
     """
     path = _write_router(tmp_path, "queued", _EXCLUSIVE_IMPORT_SEA.replace("TAG", "old"))
@@ -962,7 +1046,9 @@ def test_a_replaced_queued_check_and_its_listing_follow_the_repaired_revision(
             assert not thread.is_alive(), "a listing kept waiting for the replaced queued check"
         assert old_listing == new_listing == [True]
         assert [type(result).__name__ for result in loads] == ["Sea"], loads
-        assert original.is_alive() and checks[0].is_alive()
+        checks[0].join(5)
+        assert original.is_alive() and not checks[0].is_alive()
+        assert (folder / "entered_repaired").read_text() == "xxx"
     finally:
         for gate in ("release_old", "release_repaired"):
             (folder / gate).touch()
@@ -1141,6 +1227,40 @@ def test_reverting_to_an_import_still_running_reuses_its_revision_gate(tmp_path:
                 assert not thread.is_alive()
     assert [type(outcome).__name__ for outcome in outcomes] == ["Sea"] * 3, outcomes
     assert (folder / "entered_old").read_text() == "xx"
+
+
+def test_a_load_queued_behind_a_stuck_import_follows_an_edit_of_the_script(tmp_path: Path) -> None:
+    """A load queued behind an import that does not end waited for it whatever the file held
+    since: the repaired text, which a load started later ran at once, never reached the load
+    already queued (audit 2026-12-13, S11-1).  A queued load reads the file again at every
+    recheck of its wait and moves to the gate of the text it finds; while the text is the
+    one being imported it stays queued (a second import of it would fail on its marker)."""
+    path = _write_router(tmp_path, "queued", _EXCLUSIVE_IMPORT_SEA.replace("TAG", "old"))
+    folder = path.parent
+    outcomes: list[object] = []
+    stuck, queued = (
+        threading.Thread(target=_load_into, args=(path, outcomes), daemon=True) for _ in range(2)
+    )
+    try:
+        stuck.start()
+        _wait_for(_log_reads(folder / "entered_old", "x"))
+        queued.start()
+        _wait_for(lambda: sea_settings._waited_module(queued.ident) is not None)
+        queued.join(1.5 * sea_settings._EXECUTING_RECHECK_SECONDS)  # past a recheck, unchanged
+        assert queued.is_alive() and not outcomes
+        path.write_bytes(_EXCLUSIVE_IMPORT_SEA.replace("TAG", "repaired").encode("utf-8"))
+        (folder / "release_repaired").touch()
+        queued.join(10)
+        assert not queued.is_alive(), "the queued load still waits for the old text's import"
+        assert stuck.is_alive() and [type(outcome).__name__ for outcome in outcomes] == ["Sea"]
+    finally:
+        for gate in ("release_old", "release_repaired"):
+            (folder / gate).touch()
+        for thread in (stuck, queued):
+            if thread.ident is not None:
+                thread.join(10)
+    assert [type(outcome).__name__ for outcome in outcomes] == ["Sea", "Sea"], outcomes
+    assert (folder / "entered_old").read_text() == (folder / "entered_repaired").read_text() == "x"
 
 
 _CROSS_LOADING_SEA = '''\
@@ -1457,6 +1577,250 @@ def test_named_commands_help_lists_the_commands_the_texts_name(tmp_path: Path) -
     assert sea_commands.named_commands_help("/unknown, then /echo").splitlines()[2:] == [echo]
 
 
+_GATED_DESCRIPTION = '''\
+"""SEA whose ``description()`` notes each call and reads a byte the test has yet to write."""
+
+import os
+from pathlib import Path
+
+from kiss.agents.seas.base.base_sea import BaseSea
+
+
+class Sea(BaseSea):
+    def description(self):
+        with open(Path(__file__).with_name("asked"), "a") as log:
+            log.write("x\\n")
+        os.read(GATE, 1)  # in C: no Stop of this thread is raised before the byte comes
+        return "Waits."
+'''
+
+
+def _named_help_into(earlier: str, outcomes: list[object]) -> None:
+    """Thread body: record the lines a prompt describes the commands *earlier* names with, or
+    the Stop that ended it."""
+    try:
+        outcomes.append(sea_commands.named_commands_help("Next step?", [earlier]).splitlines()[2:])
+    except KeyboardInterrupt:
+        outcomes.append("stopped")
+
+
+def _describers() -> list[threading.Thread]:
+    """The threads that are reading a description now."""
+    return [t for t in threading.enumerate() if isinstance(t, sea_commands._Describer)]
+
+
+def _joining_a_describer(prompt: threading.Thread) -> bool:
+    """Whether *prompt* is waiting in ``Thread.join`` for a thread reading a description."""
+    frame = sys._current_frames().get(prompt.ident or 0)
+    while frame is not None:
+        joined = frame.f_locals.get("self")
+        if frame.f_code is threading.Thread.join.__code__ and joined in _describers():
+            return True
+        frame = frame.f_back
+    return False
+
+
+def test_a_named_command_whose_description_does_not_answer_is_left_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A prompt waits a bounded time for the scripts of the commands it names, all together,
+    and a script that has not answered holds one thread however many prompts name it.
+
+    Audit S10-2: every task of a chat that once named a command ran that script's
+    ``description()`` on its own thread: one that did not return held each of them, deaf to
+    its Stop.  Review S10-R4: each named command was waited for anew, so three of them held
+    a prompt three times as long.  Review S10-R3: a script repaired since was not described
+    while the thread on its old text had not returned.
+
+    Two branches of the fix are not reached here, nothing short of a test double stages
+    them: a process out of threads (``Thread.start()`` raising ``RuntimeError``), and a
+    thread replaced before it got going (a Ctrl-C cutting ``Thread.start()``).  A command
+    left out for a guest is in ``singularity/tests/agents/sorcar/test_guest_tools.py``.
+    """
+    folder = tmp_path / "seas"
+    gate, release = os.pipe()
+    given_up, unasked, waited_for = (
+        _touch_sea(folder, name) for name in ("stucka", "stuckb", "stuckc")
+    )
+    for script in (given_up, unasked, waited_for):
+        script.write_text(_GATED_DESCRIPTION.replace("GATE", str(gate)), encoding="utf-8")
+    _touch_sea(folder, "echo").write_text(_DESCRIBED_SEA, encoding="utf-8")
+    _write_seas_md([str(folder)])
+    sea_commands.refresh_registry()
+    echo = "Echoes the task back; use it as /echo <text>."
+    outcomes: list[object] = []
+    prompts = [
+        threading.Thread(target=_named_help_into, args=(earlier, outcomes), daemon=True)
+        for earlier in ("Use /stucka, then /stuckb.", "Use /stucka, then /echo.", "Use /stuckc.")
+    ]
+    try:
+        # The time is the prompt's: spent on one script, the next is not even started.  A
+        # prompt kept from running for all of its 0.2 s asks no script (review S10-RR11):
+        # the stuck thread the next steps need is there once a prompt did ask.
+        monkeypatch.setattr(sea_commands, "DESCRIPTION_TIMEOUT_SECONDS", 0.2)
+        while not _describers():
+            outcomes.clear()
+            prompts[0] = threading.Thread(
+                target=_named_help_into, args=("Use /stucka, then /stuckb.", outcomes), daemon=True
+            )
+            prompts[0].start()
+            prompts[0].join(5)
+            assert not prompts[0].is_alive(), "the prompt waited for the script itself"
+        _wait_for(_logged(given_up.with_name("asked")))
+        (stuck,) = _describers()
+        # The next prompt neither waits for that script again nor starts a second thread on it.
+        monkeypatch.setattr(sea_commands, "DESCRIPTION_TIMEOUT_SECONDS", 15.0)
+        prompts[1].start()
+        prompts[1].join(5)
+        assert not prompts[1].is_alive(), "the prompt waited for the script again"
+        assert outcomes == [[], [f"- `/echo`: {echo}"]] and _describers() == [stuck]
+        # The script repaired is described, though the thread on its old text never returns.
+        given_up.write_text(_DESCRIBED_SEA, encoding="utf-8")
+        assert sea_commands.named_commands_help("", ["/stucka"]).endswith(f"- `/stucka`: {echo}")
+        # A prompt that waits for a script within the deadline hears the Stop of its thread.
+        prompts[2].start()
+        _wait_for(_logged(waited_for.with_name("asked")))
+        _wait_for(partial(_joining_a_describer, prompts[2]))
+        assert inject_async_exception(prompts[2].ident or 0, KeyboardInterrupt) == 1
+        prompts[2].join(5)
+        assert not prompts[2].is_alive(), "the Stop waited for the script"
+        assert outcomes[2:] == ["stopped"]
+        # A script that has answered is described again.
+        os.write(release, b"x" * 3)  # the two threads that wait, and the one asked next
+        _wait_for(lambda: not _describers())
+        assert sea_commands.named_commands_help("", ["/stuckc"]).endswith("- `/stuckc`: Waits.")
+        assert given_up.with_name("asked").read_text() == "x\n", "the script ran a second time"
+        assert not unasked.with_name("asked").exists(), "started with the prompt's time spent"
+    finally:
+        os.write(release, b"x" * 8)  # a byte for each call there may have been
+        for thread in (*prompts, *_describers()):
+            if thread.ident is not None:
+                thread.join(10)
+        os.close(gate)
+        os.close(release)
+
+
+def _holds_the_registry(held: threading.Event, let_go: threading.Event) -> None:
+    """Thread body: hold the lock of the registry until *let_go*, ten seconds at most."""
+    with sea_commands._lock:
+        held.set()
+        let_go.wait(10)
+
+
+def _outlasts(seconds: float, _locals: dict[str, object]) -> bool:
+    """Keep the entering thread for *seconds*, then let it go on; never hold it."""
+    time.sleep(seconds)
+    return False
+
+
+def test_a_description_that_does_not_answer_is_bounded_in_waits_and_in_threads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review S10-RR8: a prompt waited for the registry's lock past its deadline, then started
+    the script it had no time left to hear.  Review S10-RR7: every edit of a script whose
+    description did not answer left one more thread waiting in it."""
+    folder = tmp_path / "seas"
+    gate, release = os.pipe()
+    script = _touch_sea(folder, "stuck")
+    source = _GATED_DESCRIPTION.replace("GATE", str(gate))
+    script.write_text(source, encoding="utf-8")
+    _write_seas_md([str(folder)])
+    sea_commands.refresh_registry()
+    held, let_go = threading.Event(), threading.Event()
+    holder = threading.Thread(target=_holds_the_registry, args=(held, let_go), daemon=True)
+    try:
+        holder.start()
+        assert held.wait(10)
+        assert sea_commands._description_by(script, time.monotonic() + 0.2) is None
+        let_go.set()
+        holder.join(10)
+        # Nor does a prompt whose turn under the lock comes after its deadline.
+        with Pause(sea_commands._describer.__code__, partial(_outlasts, 0.3)):
+            assert sea_commands._description_by(script, time.monotonic() + 0.2) is None
+        assert not _describers() and not script.with_name("asked").exists()
+        # Two texts of the script are read at a time; the next waits for one to answer.
+        monkeypatch.setattr(sea_commands, "DESCRIPTION_TIMEOUT_SECONDS", 0.2)
+        for edits, threads in ((0, 1), (1, 2), (2, 2), (3, 2)):
+            script.write_text(source + "# edited\n" * edits, encoding="utf-8")
+            assert sea_commands.named_commands_help("", ["/stuck"]) == ""
+            while len(_describers()) < threads:  # the prompt was kept from running: again
+                assert sea_commands.named_commands_help("", ["/stuck"]) == ""
+            assert len(_describers()) == threads
+        os.write(release, b"xxx")  # the two threads that wait, and the one asked next
+        _wait_for(lambda: not _describers())
+        monkeypatch.setattr(sea_commands, "DESCRIPTION_TIMEOUT_SECONDS", 15.0)
+        assert sea_commands.named_commands_help("", ["/stuck"]).endswith("- `/stuck`: Waits.")
+        assert script.with_name("asked").read_text() == "x\n" * 3
+    finally:
+        let_go.set()
+        os.write(release, b"x" * 8)  # a byte for each call there may have been
+        for thread in (holder, *_describers()):
+            if thread.ident is not None:
+                thread.join(10)
+        os.close(gate)
+        os.close(release)
+
+
+_RUN_DESCRIPTION = '''\
+"""SEA whose ``description()`` notes each call, reads a byte the test has yet to write and
+names the refusal fallback model of the run that asks."""
+
+import os
+from pathlib import Path
+
+from kiss.agents.seas.base.base_sea import BaseSea
+from kiss.core.config import DEFAULT_CONFIG
+
+
+class Sea(BaseSea):
+    def description(self):
+        with open(Path(__file__).with_name("asked"), "a") as log:
+            log.write("x\\n")
+        os.read(GATE, 1)
+        return f"Runs on {DEFAULT_CONFIG.refusal_fallback_model}."
+'''
+
+
+def _run_help_into(model: str, outcomes: dict[str, str]) -> None:
+    """Thread body: record what a prompt of a run whose fallback model is *model* is told."""
+    with config_module.run_overlay() as overlay:
+        overlay["refusal_fallback_model"] = model
+        outcomes[model] = sea_commands.named_commands_help("Use /which.").splitlines()[-1]
+
+
+def test_a_named_command_is_described_for_the_run_that_asks(tmp_path: Path) -> None:
+    """Two runs that name a command at once are each told what the script says in their own
+    context.
+
+    Review S10-R3: the prompts shared the thread that read the script, and with it the text
+    read in the context of whoever asked first: a task of one project was told another's.
+    """
+    folder = tmp_path / "seas"
+    gate, release = os.pipe()
+    which = _touch_sea(folder, "which")
+    which.write_text(_RUN_DESCRIPTION.replace("GATE", str(gate)), encoding="utf-8")
+    _write_seas_md([str(folder)])
+    sea_commands.refresh_registry()
+    outcomes: dict[str, str] = {}
+    first, second = (
+        threading.Thread(target=_run_help_into, args=(model, outcomes), daemon=True)
+        for model in ("model-a", "model-b")
+    )
+    try:
+        first.start()
+        _wait_for(_logged(which.with_name("asked")))
+        second.start()  # waits for the thread of the first, then asks for itself
+        _wait_for(partial(_joining_a_describer, second))
+    finally:
+        os.write(release, b"x" * 8)  # a byte for each call there may have been
+        for thread in (first, second, *_describers()):
+            if thread.ident is not None:
+                thread.join(10)
+        os.close(gate)
+        os.close(release)
+    assert outcomes == {m: f"- `/which`: Runs on {m}." for m in ("model-a", "model-b")}
+
+
 def test_every_bundled_sea_has_a_description() -> None:
     """Every registered bundled SEA (``seas/`` and ``third_party_agents/``) describes itself.
 
@@ -1596,8 +1960,167 @@ def test_model_sea_finds_a_router_installed_after_the_registry_was_built(
     assert sea_commands.model_sea("late") is None
     late = _write_router(folder, "late", _ROUTER_TRUE)
     assert sea_commands.model_sea("late") is None
+    assert sea_commands.model_seas("late") == {}
     sea_commands.refresh_registry()
     assert sea_commands.model_sea("late") == late
+    assert sea_commands.model_seas("late") == {"late": late}
+
+
+@pytest.mark.parametrize("listing", [False, True], ids=["lookup", "listing"])
+def test_a_model_asked_by_name_fills_an_empty_registry(tmp_path: Path, listing: bool) -> None:
+    """The first question of a process finds no registry yet and builds it, as a cold start
+    of ``list_commands`` does; one entry is read, the other names are not sorted for it."""
+    folder = tmp_path / "seas"
+    cold = _write_router(folder, "cold", _ROUTER_TRUE)
+    _write_seas_md([str(folder)])
+    if listing:
+        assert sea_commands.model_seas("cold") == {"cold": cold}
+    else:
+        assert sea_commands.model_sea("cold") == cold
+
+
+_GATED_REGISTRATION = '''\
+"""SEA whose ``register_as_model()`` notes each call and reads a byte the test has yet to write."""
+
+import os
+from pathlib import Path
+
+from kiss.agents.seas.base.base_sea import BaseSea
+
+
+class Sea(BaseSea):
+    def register_as_model(self):
+        with open(Path(__file__).with_name("asked"), "a") as log:
+            log.write("x\\n")
+        os.read(GATE, 1)  # in C: no Stop of this thread is raised before the byte comes
+        return True
+'''
+
+
+def _model_seas_into(name: str, outcomes: list[object]) -> None:
+    """Thread body: record what a task's lookup of model *name* answers, or the Stop that ended
+    it."""
+    try:
+        outcomes.append(sea_commands.model_seas(name).get(name))
+    except KeyboardInterrupt:
+        outcomes.append("stopped")
+
+
+def test_a_lookup_of_a_picker_that_does_not_answer_is_not_held_by_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The lookup a task makes of its model (``model_seas(name)``) waits for the script's
+    check, for its timeout at most, whether or not a listing asked first.
+
+    Audit S10-1, review S10-R1: the task ran the script's ``register_as_model()`` on its own
+    thread, a script nobody had asked yet like one whose check had not answered: for as long
+    as the method took, and deaf to the task's Stop meanwhile.
+    """
+    folder = tmp_path / "seas"
+    gate, release = os.pipe()
+    source = _GATED_REGISTRATION.replace("GATE", str(gate))
+    timed_out, waited_for = (_write_router(folder, name, source) for name in ("slowa", "slowb"))
+    _write_seas_md([str(folder)])
+    sea_commands.refresh_registry()
+    outcomes: list[object] = []
+    lookups = [
+        threading.Thread(target=_model_seas_into, args=(name, outcomes), daemon=True)
+        for name in ("slowa", "slowb", "slowb")
+    ]
+    try:
+        # The first lookup of a script, no listing before it, gives its check up.
+        monkeypatch.setattr(sea_commands, "MODEL_CHECK_TIMEOUT_SECONDS", 0.2)
+        lookups[0].start()
+        lookups[0].join(5)
+        assert not lookups[0].is_alive(), "the lookup waited for the script itself"
+        assert outcomes == [None]
+        # The next one neither waits for that check again nor starts a second one.
+        monkeypatch.setattr(sea_commands, "MODEL_CHECK_TIMEOUT_SECONDS", 15.0)
+        assert sea_commands.model_seas("slowa") == {}
+        # Two first lookups at once share one check, and a lookup that waits for a check
+        # within its deadline hears the Stop of its thread.
+        for lookup in lookups[1:]:
+            lookup.start()
+        _wait_for(_logged(waited_for.with_name("asked")))
+        for lookup in lookups[1:]:
+            _wait_for(partial(_joining_check, lookup, sea_commands._model_checks[waited_for]))
+        assert inject_async_exception(lookups[1].ident or 0, KeyboardInterrupt) == 1
+        lookups[1].join(5)
+        assert not lookups[1].is_alive(), "the Stop waited for the script"
+        assert outcomes == [None, "stopped"]
+    finally:
+        os.write(release, b"x" * 8)  # a byte for each call there may have been
+        checks = [
+            thread for thread in threading.enumerate()
+            if isinstance(thread, sea_commands._ModelCheck)
+            and thread.sea_path in (timed_out, waited_for)
+        ]
+        for thread in (*lookups, *checks):
+            if thread.ident is not None:
+                thread.join(10)
+        os.close(gate)
+        os.close(release)
+    # Each script is a model once its check has answered, and was asked once.
+    assert outcomes == [None, "stopped", waited_for]
+    for name, script in (("slowa", timed_out), ("slowb", waited_for)):
+        assert sea_commands.model_seas(name) == {name: script}
+        assert script.with_name("asked").read_text() == "x\n", "the method ran a second time"
+
+
+def test_a_lookup_is_held_neither_by_edits_of_its_picker_nor_by_a_stop_in_its_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review S10-RR1: a Stop raised where ``Thread.start()`` had taken the lock of the
+    check's ``_started`` event left that lock held (gh-74174), and the check waiting for it
+    for good.  Review S10-RR2: a task's lookup followed every check that replaced the one
+    it waited for, each for a timeout of its own: a script edited again and again held it
+    without end."""
+    folder = tmp_path / "seas"
+    gate, release = os.pipe()
+    source = _GATED_REGISTRATION.replace("GATE", str(gate))
+    quick = _write_router(folder, "quick", _ROUTER_TRUE)
+    slow = _write_router(folder, "slow", source)
+    _write_seas_md([str(folder)])
+    sea_commands.refresh_registry()
+    before = set(threading.enumerate())
+    profile = sys.getprofile()
+    sys.setprofile(stop_as_it_takes_its_lock(
+        threading.Event.wait, threading.Thread.start, sea_commands._model_check))
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            sea_commands.model_seas("quick")
+    finally:
+        sys.setprofile(profile)
+    assert stranded_threads(before) == []
+    assert sea_commands.model_seas("quick") == {"quick": quick}
+    outcomes: list[object] = []
+    lookups = [
+        threading.Thread(target=_model_seas_into, args=("slow", outcomes), daemon=True)
+        for _ in range(2)
+    ]
+    try:
+        monkeypatch.setattr(sea_commands, "MODEL_CHECK_TIMEOUT_SECONDS", 2.0)
+        lookups[0].start()
+        _wait_for(_logged(slow.with_name("asked")))
+        time.sleep(1.0)
+        slow.write_text(source + "# edited\n", encoding="utf-8")
+        lookups[1].start()  # finds the check outdated and starts one on the new text
+        _wait_for(_log_reads(slow.with_name("asked"), "x\nx\n"))
+        lookups[0].join(10)
+        returned = time.monotonic()
+        assert outcomes[0] is None
+        assert returned < sea_commands._model_checks[slow].deadline, "waited for the new check"
+    finally:
+        os.write(release, b"x" * 8)  # a byte for each call there may have been
+        checks = [
+            thread for thread in threading.enumerate()
+            if isinstance(thread, sea_commands._ModelCheck) and thread.sea_path == slow
+        ]
+        for thread in (*lookups, *checks):
+            if thread.ident is not None:
+                thread.join(10)
+        os.close(gate)
+        os.close(release)
 
 
 def test_a_second_name_for_the_sea_class_is_not_a_second_class(tmp_path: Path) -> None:
@@ -2101,3 +2624,64 @@ def test_a_pick_by_name_runs_under_the_revision_its_thread_loads(tmp_path: Path)
     router.unlink()
     sea_commands.run_picked_hook("gated", str(work))
     assert log.read_text() == "first\nsecond\n" and not _picked_hook_threads(before)
+
+
+def daemon_answer(daemon: RemoteDaemon, command: dict[str, Any], event: str) -> dict[str, Any]:
+    """Send *command* to *daemon* over its local endpoint and return its first *event* frame."""
+    ws = local_endpoint.connect(daemon.home / local_endpoint.LOCAL_ENDPOINT_FILE)
+    try:
+        ws.send(json.dumps(command))
+        while True:
+            frame: dict[str, Any] = json.loads(ws.recv(timeout=30))
+            if frame.get("type") == event:
+                return frame
+    finally:
+        ws.close()
+
+
+def test_a_daemon_run_as_a_release_offers_the_released_commands_only(tmp_path: Path) -> None:
+    """A daemon started with ``KISS_SINGULARITY=0`` lists the commands of a release, no others.
+
+    Asked over its API as the composer's ``/`` popup asks, whatever
+    private package the checkout it runs from holds; and a pick of
+    ``autorouter`` as a tab's model schedules no job there.
+    """
+    daemon = start_remote_daemon(
+        tmp_path / "home", env={"KISS_SINGULARITY": "0", "HOME": str(tmp_path)},
+    )
+    try:
+        listed = daemon_answer(daemon, {"type": "getSeaCommands"}, "seaCommands")["commands"]
+        before = cron_job_names(daemon)
+        pick_autorouter(daemon, str(tmp_path))
+        time.sleep(1.0)  # the hook of a pick runs on a thread of the daemon
+        after = cron_job_names(daemon)
+    finally:
+        daemon.stop()
+    assert listed == sorted(sea_commands.bundled_commands(private=False))
+    assert after == before
+
+
+def cron_job_names(daemon: RemoteDaemon) -> list[str]:
+    """Return the names of the cron jobs *daemon* lists, its own start-up jobs included."""
+    jobs = daemon_answer(daemon, {"type": "getCronJobs"}, "cronJobs")["jobs"]
+    return sorted(job["name"] for job in jobs)
+
+
+def pick_autorouter(daemon: RemoteDaemon, work_dir: str) -> None:
+    """Open a tab on *daemon* in *work_dir* and pick ``autorouter`` as its model.
+
+    The two commands go over one connection, followed by a third whose
+    answer is awaited: the daemon has read both by then.
+    """
+    ws = local_endpoint.connect(daemon.home / local_endpoint.LOCAL_ENDPOINT_FILE)
+    try:
+        for command in (
+            {"type": "openTab", "tabId": "pick", "title": "t", "workDir": work_dir},
+            {"type": "selectModel", "tabId": "pick", "model": "autorouter"},
+            {"type": "getSeaCommands"},
+        ):
+            ws.send(json.dumps(command))
+        while json.loads(ws.recv(timeout=30)).get("type") != "seaCommands":
+            pass
+    finally:
+        ws.close()

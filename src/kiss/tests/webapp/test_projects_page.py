@@ -22,9 +22,9 @@
   and a project given the folder of the Settings sheet stores none.
 * A settings form (the Settings sheet, a project's panel) sets the max
   budget, the default model and the default working directory in one row,
-  the last two one widget at one width, and its check boxes two to a row
-  in three rows; the list a button opens lies under it, inside that row,
-  on a desktop and on a phone.
+  the last two one widget at one width, and its check boxes two to a
+  row; the list a button opens lies under it, inside that row, on a
+  desktop and on a phone.
 
 Real ``RemoteAccessServer`` + headless Chromium; the projects are stored
 by the daemon.  ``test/projectsPage.test.js`` covers the page's logic.
@@ -157,6 +157,22 @@ _LIST_PLACE_JS = """(button) => {
     screen: {right: window.innerWidth, bottom: window.innerHeight},
   };
 }"""
+# Where the open folder dialog lies for the list button it is open for:
+# its role, whether it follows the row of defaults that button is in,
+# in the same project panel, how far under that row its box starts, and
+# what would make it a dialog over the page.
+_PICKER_PLACE_JS = """(button) => {
+  const picker = document.getElementById('folder-picker');
+  const row = button.closest('.config-defaults-row');
+  return {
+    role: picker.getAttribute('role'),
+    followsRow: picker.previousElementSibling === row,
+    samePanel: picker.closest('.project-panel') === button.closest('.project-panel'),
+    under: picker.getBoundingClientRect().top - row.getBoundingClientRect().bottom,
+    position: getComputedStyle(picker).position,
+    modal: document.querySelectorAll('[aria-modal]').length,
+  };
+}"""
 # Whether a touch 3px outside the pin's top left corner lands on the pin.
 _NEAR_MISS_JS = """(pin) => {
   const box = pin.getBoundingClientRect();
@@ -258,11 +274,18 @@ def _open_list(page, button):
 def _pick_folder(page, button, folder):
     """Give the default-folder button *button* the folder *folder* through "Choose ...".
 
-    "Choose ..." is a row of the button's list: it opens the folder dialog.
+    "Choose ..." is a row of the button's list: it opens the folder dialog
+    in the flow of the button's panel, under the row of the button.
     """
     _open_list(page, button)
     page.locator("#model-list .model-item", has_text="Choose ...").click()
     page.wait_for_selector("#folder-picker:not([hidden])", timeout=15000)
+    place = page.eval_on_selector(button, _PICKER_PLACE_JS)
+    # The row keeps its distance (12px) from what follows it.
+    assert 0 <= place.pop("under") <= 16, place
+    assert place == {
+        "role": "region", "followsRow": True, "samePanel": True, "position": "static", "modal": 0,
+    }
     page.fill("#folder-picker .folder-picker-input", folder)
     page.click("#folder-picker .folder-picker-select")
     page.wait_for_selector("#folder-picker", state="hidden", timeout=15000)
@@ -626,7 +649,7 @@ def test_a_project_given_the_folder_of_the_settings_sheet_stores_none(
         context.close()
 
 
-def test_settings_forms_set_their_defaults_in_one_row_and_their_check_boxes_in_three(
+def test_settings_forms_set_their_defaults_in_one_row_and_their_check_boxes_two_to_a_row(
     browser, harness,  # noqa: F811
 ):
     """The Settings sheet and a project's panel, on a desktop and on a phone."""
@@ -637,14 +660,16 @@ def test_settings_forms_set_their_defaults_in_one_row_and_their_check_boxes_in_t
     for options in ({"viewport": {"width": 1400, "height": 900}}, phone):
         context, page = _open_page(browser, harness, **options)
         try:
-            # Both forms hold the same six check boxes.
+            # A project's form holds seven check boxes; the Settings
+            # sheet five of them: its two sound switches stand with the
+            # sounds they play, in its Sounds sub panel.
             _open_settings(page)
-            _assert_form_layout(page, "#settings-panel", [2, 2, 2])
+            _assert_form_layout(page, "#settings-panel", [2, 2, 1])
             page.click("#settings-panel-close")
             page.wait_for_selector("#settings-panel .config-defaults-row", state="hidden")
             _open_projects(page)
             page.click(".projects-new-btn")
             page.locator(f"{_NEW} .config-toggles").scroll_into_view_if_needed()
-            _assert_form_layout(page, _NEW, [2, 2, 2])
+            _assert_form_layout(page, _NEW, [2, 2, 2, 1])
         finally:
             context.close()

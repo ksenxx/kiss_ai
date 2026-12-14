@@ -48,16 +48,21 @@ import shutil
 import tempfile
 import threading
 from collections.abc import AsyncIterator
+from functools import partial
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
+from kiss.agents.sorcar import machine_channel, persistence
 from kiss.agents.sorcar import machines as mach
-from kiss.agents.sorcar import persistence
-from kiss.server.remote_tabs import RemoteTab
+from kiss.server import commands
+from kiss.server.remote_tabs import RemoteTab, RemoteTabs
+from kiss.server.remote_views import RemoteViews, registered_name
+from kiss.server.server import AgentServer
+from kiss.server.user_browser import StreamHost
 from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.conftest import find_free_port
+from kiss.tests.conftest import find_free_port, wait_for
 from kiss.tests.local_ws import (
     LocalReader,
     LocalWriter,
@@ -65,7 +70,7 @@ from kiss.tests.local_ws import (
     open_local_connection,
 )
 from kiss.tests.remote_daemon import start_remote_daemon
-from kiss.tests.server.pause import Pause
+from kiss.tests.server.pause import Pause, Pauses
 from kiss.tests.server.remote_tabs_probe import machine_of
 from kiss.tests.server.two_client_harness import page_after
 
@@ -182,11 +187,64 @@ def _release_model() -> None:
     _FinishingModel.released.set()
 
 
+def _note_sent(stream: RemoteTab, sent: list[str], local: dict[str, Any]) -> bool:
+    """List in *sent* the commands *stream* is handed: a :class:`Pause` matching that holds none."""
+    if local["self"] is stream:
+        sent.append(local["cmd"]["type"])
+    return False
+
+
+def _relays(tab: str) -> int:
+    """How many streams dialled for *tab* relay: their threads are named after it."""
+    return sum(thread.name == f"remote-tab-{tab}" for thread in threading.enumerate())
+
+
+def _loser(tabs: RemoteTabs, tab: str, _local: object = None) -> bool:
+    """Whether this thread relays for a stream dialled for *tab* while another one has the tab.
+
+    A :class:`Pause` matching: at ``StreamHost.handle``, where a relay
+    thread takes every frame first, it holds the thread with a frame.
+    """
+    kept, relay = tabs._tabs.get(tab), threading.current_thread()
+    return kept is not None and relay is not kept._thread and relay.name == kept._thread.name
+
+
+def _loser_in_service(tabs: RemoteTabs, tab: str, local: dict[str, Any]) -> bool:
+    """:func:`_loser` at ``RemoteTab._relay_frame``, its stream in service: the frame is relayed."""
+    return _loser(tabs, tab) and not local["self"].retired
+
+
+def _history_click(tab: str, row: dict[str, Any]) -> dict[str, Any]:
+    """What a click on the CHATS-panel row *row* of box sends for *tab*."""
+    return {
+        "type": "resumeSession", "id": row["id"], "taskId": row["task_id"],
+        "tabId": tab, "machine": "box", "title": row["title"],
+    }
+
+
+def register_dead_machine() -> None:
+    """Register ``dead``, a machine that was added and is down: nobody listens at its URL.
+
+    Its entry holds a key, as that of every machine that was added does
+    (this one is no daemon's): an entry without a key is an older
+    version's, which a link enrols before it dials.
+    """
+    dead = mach.Machine(
+        name="dead", url=f"https://127.0.0.1:{find_free_port()}",
+        key=machine_channel.encoded(b"the key of no daemon"),
+    )
+    mach.save_machines([*mach.load_machines(), dead])
+
+
 class RemoteTabsHarness(IsolatedAsyncioTestCase):
     """One local daemon, one remote daemon ("box") with a fake model, one client."""
 
     remote_env: dict[str, str] | None = None
     """Environment variables of the remote daemon's process, on top of this one's."""
+
+    model_server_class: type[HTTPServer] = HTTPServer
+    """The model endpoint's server.  This one answers one call at a time, so a call
+    it holds keeps every later call waiting; ``ThreadingHTTPServer`` does not."""
 
     async def asyncSetUp(self) -> None:
         # Cleanups, each registered as its resource starts, not asyncTearDown:
@@ -202,7 +260,9 @@ class RemoteTabsHarness(IsolatedAsyncioTestCase):
         _FinishingModel.calls = 0
         _FinishingModel.asked = []
         self.model_port = find_free_port()
-        self.model_server = HTTPServer(("127.0.0.1", self.model_port), _FinishingModel)
+        self.model_server = self.model_server_class(
+            ("127.0.0.1", self.model_port), _FinishingModel,
+        )
         self.addCleanup(self.model_server.server_close)
         threading.Thread(target=self.model_server.serve_forever, daemon=True).start()
         self.addCleanup(self.model_server.shutdown)
@@ -382,6 +442,28 @@ class TestRemoteTabs(RemoteTabsHarness):
         self.assertEqual(
             notice["text"],
             "box: Cannot delete the task: its task is still running. Stop it first.",
+        )
+        _FinishingModel.released.set()
+
+    async def test_an_edit_of_a_waiting_message_is_made_on_the_machine(self) -> None:
+        """``editSteerMessage`` in a bound tab is box's to answer: its event and its
+        refusal come back naming the edit the page sent."""
+        tab = "tab-edit"
+        await self._fan_out(tab)  # the task waits on box for its held sub-agent
+        typed = {"type": "appendUserMessage", "tabId": tab, "promptId": "p-1"}
+        await self._send({**typed, "prompt": "mind the logn"})
+        edit = {"type": "editSteerMessage", "tabId": tab, "promptIds": ["p-1"]}
+        await self._send({**edit, "text": "mind the login", "editId": "e-1"})
+        edited = await self._until("steer_edited", tab)
+        self.assertEqual(
+            (edited["promptIds"], edited["text"], edited["editId"]),
+            (["p-1"], "mind the login", "e-1"),
+        )
+        await self._send({**edit, "text": " ", "editId": "e-2"})
+        refused = await self._until("error", tab)
+        self.assertEqual(
+            (refused["code"], refused["promptIds"], refused["editId"], refused["text"]),
+            ("steer_edit_refused", ["p-1"], "e-2", commands.STEER_EDIT_EMPTY),
         )
         _FinishingModel.released.set()
 
@@ -686,15 +768,142 @@ class TestRemoteTabs(RemoteTabsHarness):
         self.assertEqual(error["promptIds"], ["p-nowhere"], "the refusal names the prompt")
         self.assertIn("nowhere is not a registered machine", error["text"])
 
-        dead = mach.Machine(name="dead", url=f"https://127.0.0.1:{find_free_port()}",
-                            password="x")
-        mach.save_machines([*mach.load_machines(), dead])
+        register_dead_machine()
         await self._submit("tab-y", "Say hello", "dead", "p-dead")
         error = await self._until("error", "tab-y")
         self.assertEqual(error["code"], "prompt_refused")
         self.assertEqual(error["promptIds"], ["p-dead"])
         self.assertIn("dead (https://127.0.0.1:", error["text"])
         self.assertEqual(machine_of(self.server._server_api.remote_tabs, "tab-y"), "")
+
+    async def test_a_renamed_machine_keeps_what_this_daemon_files_under_its_name(self) -> None:
+        """``machineAction rename``: the tabs, the picks and the accounts of the machine follow.
+
+        The bound tab stays on its stream and is announced under the
+        new name; the model picked for the machine in another tab and
+        the machine new chats are headed to name it; the spend of a
+        sub-agent recorded for it is still found; every page is told
+        the rename before the answer.  The old name is no machine, and
+        a tab of another machine is left alone.
+        """
+        tab, picked, elsewhere = "tab-kept", "tab-picked", "tab-elsewhere"
+        await self._submit(tab, "Say hello", "box")
+        await self._run_until_idle(tab)
+        tabs = self.server._server_api.remote_tabs
+        stream = tabs._tabs[tab]
+        other = await asyncio.to_thread(
+            start_remote_daemon, Path(self.tmpdir) / "other-home", password="pw-other",
+            config={
+                "custom_endpoint": f"http://127.0.0.1:{self.model_port}/v1",
+                "custom_api_key": "k", "max_budget": 100,
+            },
+        )
+        self.addCleanup(other.stop)
+        added = await self._ask({
+            "type": "machineAction", "action": "add", "name": "other",
+            "address": other.url, "machinePassword": "pw-other",
+        }, "machines")
+        self.assertEqual(added["error"], "")
+        await self._submit(elsewhere, "Say hello", "other")
+        await self._run_until_idle(elsewhere)
+        await self._send({"type": "openTab", "tabId": picked})
+        await self._pick_in(picked, self.model)
+        await self._ask({"type": "setMachine", "machine": "box"}, "machineChanged")
+        parent, _chat = persistence._add_task("the parent of a sub-agent on box")
+        persistence._record_remote_subtask("sub-on-box", parent, "box", self.model, 1.0, 10, 1)
+
+        await self._send(
+            {"type": "machineAction", "action": "rename", "name": "box", "newName": "lab"},
+        )
+        frames: list[dict[str, Any]] = []
+        while not (frames and frames[-1].get("type") == "machines" and frames[-1]["action"]):
+            frames.append(await self._next())
+        answer = frames.pop()
+        self.assertEqual(
+            (answer["action"], answer["name"], answer["error"], answer.get("info")),
+            ("rename", "box", "", "box is now called lab."),
+        )
+        self.assertEqual([row["name"] for row in answer["machines"]][1:], ["lab", "other"])
+        told = [f["renamed"] for f in frames if f.get("type") == "machines" and "renamed" in f]
+        self.assertEqual(
+            told, [{"name": "box", "newName": "lab"}],
+            "the page that asked is told of the rename before its answer",
+        )
+        followed = {
+            (f["type"], f.get("tabId", ""), f["machine"])
+            for f in frames if f.get("type") in ("tabMachine", "machineChanged")
+        }
+        self.assertEqual(followed, {("tabMachine", tab, "lab"), ("machineChanged", "", "lab")})
+        self.assertEqual(machine_of(tabs, elsewhere), "other")
+        self.assertEqual(self._picks_of(picked)["pickedModelMachine"], "lab")
+        self.assertEqual(persistence._remote_subtask_ids("lab", 0.0), ["sub-on-box"])
+        self.assertEqual(persistence._remote_subtask_ids("box", 0.0), [])
+
+        # The tab's next task names the machine as the page shows it now
+        # and runs over the stream the tab had.
+        await self._submit(tab, "Say hello again", "lab")
+        self.assertIn(SUMMARY, json.dumps(await self._run_until_idle(tab)))
+        self.assertIs(tabs._tabs[tab], stream)
+        await self._submit("tab-old", "Say hello", "box")
+        error = await self._until("error", "tab-old")
+        self.assertIn("box is not a registered machine", error["text"])
+
+        # A rename made behind the daemon (a ``/machine rename`` task, the
+        # CLI) is followed as soon as the daemon sees the registry changed.
+        await asyncio.to_thread(mach.rename_machine, "lab", "den")
+        moved = await self._until("tabMachine", tab)
+        self.assertEqual(moved["machine"], "den")
+        while (pushed := await self._until("machines")).get("renamed") is None:
+            pass
+        self.assertEqual(pushed["renamed"], {"name": "lab", "newName": "den"})
+        self.assertIs(tabs._tabs[tab], stream)
+
+    async def test_a_machine_renamed_under_a_bind_is_bound_by_its_new_name(self) -> None:
+        """A rename that lands while a tab's stream connects binds the tab under the new name.
+
+        The bind dials outside the lock with the registration it read
+        first, and the rename visits the tabs registered so far.  Two
+        binds are held while the machine is renamed: one connected and
+        not registered yet (held as its relay thread starts), which
+        the visit misses, and one registered and about to look at the
+        registry, which the visit finds.  Either tab is called what
+        the registry calls the machine by then: the page is told that
+        name alone, the machine's pages are watched under it, and the
+        tab's next task keeps the stream.
+        """
+        tabs = self.server._server_api.remote_tabs
+        views = self.server._server_api.remote_views
+        connected = Pause(
+            threading.Thread.start.__code__,
+            lambda local: local["self"].name == "remote-tab-tab-connected",
+        )
+        registered = Pause(registered_name.__code__, lambda local: local["machine"].name == "lab")
+        for tab, name, new_name, held in (
+            ("tab-connected", "box", "lab", connected),
+            ("tab-registered", "lab", "den", registered),
+        ):
+            with held:
+                await self._submit(tab, "Say hello", name)
+                self.assertTrue(
+                    await asyncio.to_thread(held.paused.wait, 30), "the bind never got there",
+                )
+                renamed = await self._ask({
+                    "type": "machineAction", "action": "rename", "name": name, "newName": new_name,
+                }, "machines")
+                self.assertEqual(renamed["error"], "")
+                held.release()
+            frames = await self._run_until_idle(tab)
+            self.assertIn(SUMMARY, json.dumps(frames))
+            told = [f["machine"] for f in frames if f["type"] == "tabMachine"]
+            self.assertEqual(told, [new_name])
+            self.assertEqual(machine_of(tabs, tab), new_name)
+            self.assertEqual(
+                (set(views._bound.values()), list(views._streams)), ({new_name}, [new_name]),
+            )
+            stream = tabs._tabs[tab]
+            await self._submit(tab, "Say hello again", new_name)
+            self.assertIn(SUMMARY, json.dumps(await self._run_until_idle(tab)))
+            self.assertIs(tabs._tabs[tab], stream)
 
     async def test_a_bind_still_connecting_at_shutdown_stands_down(self) -> None:
         """A shutdown during a bind's connect leaves no stream behind and forwards nothing.
@@ -1063,9 +1272,7 @@ class TestRemoteTabs(RemoteTabsHarness):
 
     async def test_failed_bind_cannot_refuse_local_replacement(self) -> None:
         tab = "failed-bind-reused"
-        dead = mach.Machine(name="dead", url=f"https://127.0.0.1:{find_free_port()}",
-                            password="x")
-        mach.save_machines([*mach.load_machines(), dead])
+        register_dead_machine()
         tabs = self.server._server_api.remote_tabs
         held = Pause(RemoteTab.__init__.__code__, lambda v: v["tab_id"] == tab)
         with held:
@@ -1114,7 +1321,7 @@ class TestRemoteTabs(RemoteTabsHarness):
             seed=[{"chat_id": "chat-other", "task": "Other's chat"}],
         )
         self.addCleanup(other.stop)
-        await asyncio.to_thread(mach.add_machine, "other", other.url, "pw-other")
+        await asyncio.to_thread(mach.add_and_introduce, "other", other.url, "pw-other")
         tabs = self.server._server_api.remote_tabs
         held = Pause(RemoteTab.__init__.__code__, lambda v: v["tab_id"] == child)
         with held:
@@ -1209,10 +1416,7 @@ class TestRemoteTabs(RemoteTabsHarness):
             # A prompt typed there for a machine that is down is refused
             # and leaves the tab on its parent's stream: taken off it
             # before the connect, it had left for good.
-            dead = mach.Machine(
-                name="dead", url=f"https://127.0.0.1:{find_free_port()}", password="x",
-            )
-            mach.save_machines([*mach.load_machines(), dead])
+            register_dead_machine()
             await self._submit(child, "Typed for a machine that is down", "dead")
             error = await asyncio.wait_for(self._until("error", child), 30)
             self.assertEqual(error["code"], "prompt_refused")
@@ -1690,15 +1894,24 @@ class TestRemoteTabs(RemoteTabsHarness):
         self.assertEqual(row["machine"], "box")
         return row
 
+    async def _chats_on_box(self, *prompts: str) -> list[dict[str, Any]]:
+        """Run each of *prompts* on box in a chat of its own; return their history rows.
+
+        Their tabs are closed: nothing of the chats is shown here.
+        """
+        for number, prompt in enumerate(prompts):
+            await self._submit(f"tab-chat-{number}", prompt, "box")
+            await self._run_until_idle(f"tab-chat-{number}")
+            await self._send({"type": "closeTab", "tabId": f"tab-chat-{number}"})
+            await self._until("tabs_state")
+        return [await self._box_row(prompt) for prompt in prompts]
+
     async def _click_history_row(
         self, tab: str, row: dict[str, Any], machine: str = "box", scoped: bool = False,
         writer: LocalWriter | None = None,
     ) -> None:
         """Send what a click on a CHATS-panel row of a remote machine sends."""
-        cmd: dict[str, Any] = {
-            "type": "resumeSession", "id": row["id"], "taskId": row["task_id"],
-            "tabId": tab, "machine": machine, "title": row["title"],
-        }
+        cmd = {**_history_click(tab, row), "machine": machine}
         if scoped:
             cmd["scoped"] = True
         if writer is None:
@@ -1749,16 +1962,7 @@ class TestRemoteTabs(RemoteTabsHarness):
         task and for another task of the chat it shows.
         """
         remote_tabs = self.server._server_api.remote_tabs
-        # Two chats on box, their tabs closed: nothing of them is shown here.
-        await self._submit("tab-a", "Say hello", "box")
-        await self._run_until_idle("tab-a")
-        await self._submit("tab-b", "Say goodbye", "box")
-        await self._run_until_idle("tab-b")
-        for tab in ("tab-a", "tab-b"):
-            await self._send({"type": "closeTab", "tabId": tab})
-            await self._until("tabs_state")
-        hello = await self._box_row("Say hello")
-        goodbye = await self._box_row("Say goodbye")
+        hello, goodbye = await self._chats_on_box("Say hello", "Say goodbye")
         self.assertNotEqual(hello["id"], goodbye["id"], "two chats")
 
         # The click: a fresh tab, bound to box on the resume.
@@ -1864,6 +2068,267 @@ class TestRemoteTabs(RemoteTabsHarness):
         self.assertEqual(error["code"], "prompt_refused")
         self.assertIn("nowhere is not a registered machine", error["text"])
         self.assertEqual(machine_of(remote_tabs, "tab-z"), "")
+
+    async def test_two_history_clicks_into_a_tab_leave_it_at_the_chat_its_title_names(self) -> None:
+        """The chat a tab shows is the one it is titled after, whichever of two clicks is slower.
+
+        Two pages click a chat of box each into the tab.  The first
+        click titles the tab and waits for the machine's pages; the
+        second titles it, records its chat and is sent.  Going on, the
+        first recorded its chat and was sent too: the tab showed the
+        first chat under the title of the second, on every surface.
+        """
+        remote_tabs = self.server._server_api.remote_tabs
+        hello, goodbye = await self._chats_on_box("Say hello", "Say goodbye")
+        tab = "tab-clicked-twice"
+        with Pause(RemoteViews.open_for.__code__, lambda local: True) as titled:
+            first = asyncio.create_task(
+                asyncio.to_thread(remote_tabs.route, _history_click(tab, hello)),
+            )
+            self.assertTrue(await asyncio.to_thread(titled.paused.wait, 60))
+            self.assertTrue(
+                await asyncio.to_thread(remote_tabs.route, _history_click(tab, goodbye)),
+            )
+        self.assertTrue(await first)
+        title = next(
+            row["title"] for row in self.server._agent_server.tab_registry.snapshot()
+            if row["tabId"] == tab
+        )
+        self.assertEqual((remote_tabs._tabs[tab].chat_id, title), (goodbye["id"], "Say goodbye"))
+
+    async def test_a_history_click_a_local_chat_overtook_in_its_tab_drops_no_pick(self) -> None:
+        """A click on a machine's chat changes nothing in a tab that shows a local chat since.
+
+        The click bound the tab and waits for the machine's pages when
+        another page resumes a chat of this machine into the tab and
+        picks its folder and model.  Going on, the click took the tab
+        for its own still: the picks went, as those of a bound tab
+        that comes to show another chat of the machine do.
+        """
+        remote_tabs = self.server._server_api.remote_tabs
+        (hello,) = await self._chats_on_box("Say hello")
+        tab = "tab-overtaken-click"
+        task, chat = persistence._add_task("A chat of this machine")
+        local_chat = {"type": "resumeSession", "taskId": task, "chatId": chat, "tabId": tab}
+        with Pause(RemoteViews.open_for.__code__, lambda local: True) as bound:
+            click = asyncio.create_task(
+                asyncio.to_thread(remote_tabs.route, _history_click(tab, hello)),
+            )
+            self.assertTrue(await asyncio.to_thread(bound.paused.wait, 60))
+            await self._send(local_chat)
+            await self._until("task_events", tab)
+            await self._pick_in(tab)
+        self.assertTrue(await click)
+        self.assertEqual(len(self._picks_of(tab)), 3)
+        self.assertEqual(machine_of(remote_tabs, tab), "")
+
+    async def _bound_and_idle(self, tab: str) -> RemoteTab:
+        """Bind *tab* to box with a task that ends; return its stream."""
+        await self._submit(tab, "Say hello", "box")
+        await self._run_until_idle(tab)
+        return self.server._server_api.remote_tabs._tabs[tab]
+
+    async def test_a_close_sent_again_leaves_the_tab_bound_since(self) -> None:
+        """A ``closeTab`` its page sends a second time takes no tab off its machine (V7-R3).
+
+        The first one closed the tab, and another surface has put the
+        tab on the machine again since.  The page never saw the answer
+        and sends the close again, with its ``ack``: that one ended the
+        new binding and had the machine close the tab, before the
+        registry found the close decided.
+        """
+        tab = "tab-closed-twice"
+        tabs = self.server._server_api.remote_tabs
+        close = {"type": "closeTab", "tabId": tab, "ack": "page-1:close-1"}
+        await self._bound_and_idle(tab)
+        await self._send(close)
+        await self._ask({"type": "getInputHistory"}, "inputHistory")
+        self.assertEqual(machine_of(tabs, tab), "")
+        await self._bound_and_idle(tab)
+        await self._send(close)
+        await self._ask({"type": "getInputHistory"}, "inputHistory")
+        self.assertEqual(machine_of(tabs, tab), "box", "the close sent again ended the binding")
+        self.assertIn(tab, await self._remote_tabs_state(), "and closed the tab on the machine")
+
+    async def test_a_close_delivered_twice_at_once_leaves_the_tab_bound_since(self) -> None:
+        """The two deliveries of a ``closeTab`` overlap (V7-RR3).
+
+        The first one found its ``ack`` not decided yet and then waited
+        its turn to unbind, while the second closed the tab and another
+        surface put the tab on the machine again: the first ended that
+        binding and had the machine close the tab.
+        """
+        tab = "tab-closed-twice-at-once"
+        tabs = self.server._server_api.remote_tabs
+        close = {"type": "closeTab", "tabId": tab, "ack": "page-1:close-2"}
+        await self._bound_and_idle(tab)
+        with Pause(RemoteTabs._unbind.__code__, lambda entered: entered["tab_id"] == tab) as first:
+            routed = asyncio.create_task(asyncio.to_thread(tabs.route, dict(close)))
+            self.assertTrue(await asyncio.to_thread(first.paused.wait, 60))
+            await self._send(close)
+            await self._ask({"type": "getInputHistory"}, "inputHistory")
+            self.assertEqual(machine_of(tabs, tab), "")
+            await self._bound_and_idle(tab)
+        self.assertFalse(await routed, "a close decided before is answered here, not forwarded")
+        self.assertEqual(machine_of(tabs, tab), "box", "the first delivery ended the binding")
+        self.assertIn(tab, await self._remote_tabs_state(), "and closed the tab on the machine")
+
+    async def test_a_close_sent_again_waits_for_the_first_one_to_be_decided(self) -> None:
+        """The second delivery of a ``closeTab`` comes before the first is decided (V7-RR3).
+
+        The first had taken the tab off its machine and the registry
+        had not decided its ``ack`` yet; another surface put the tab on
+        the machine again; the page's new connection sent the close a
+        second time, which found it undecided, ended the new binding
+        and had the machine close the tab.
+        """
+        tab = "tab-closed-twice-in-turn"
+        tabs = self.server._server_api.remote_tabs
+        close = {"type": "closeTab", "tabId": tab, "ack": "page-1:close-3"}
+        await self._bound_and_idle(tab)
+        closing = AgentServer._close_tab.__code__
+        with Pause(closing, lambda entered: entered["tab_id"] == tab) as first:
+            await self._send(close)
+            self.assertTrue(await asyncio.to_thread(first.paused.wait, 60))
+            self.assertEqual(machine_of(tabs, tab), "")
+            # The page's new connection: the first one waits for its close.
+            self.reader, self.writer = await open_local_connection(self.server)
+            self.addCleanup(self.writer.close)
+            await self._bound_and_idle(tab)
+            await self._send(close)
+            await self._send({"type": "getInputHistory"})
+            with self.assertRaises(TimeoutError, msg="the close sent again was done at once"):
+                await asyncio.wait_for(self._until("inputHistory"), 3.0)
+        await self._until("inputHistory")
+        self.assertEqual(machine_of(tabs, tab), "box", "the close sent again ended the binding")
+        self.assertIn(tab, await self._remote_tabs_state(), "and closed the tab on the machine")
+
+    async def test_a_task_racing_the_close_of_its_tab_is_sent_before_the_close_or_not_at_all(
+        self,
+    ) -> None:
+        """The close of a tab from another page is the last command its stream sends.
+
+        A submit that bound the tab before the close took it off its
+        stream was sent after the ``closeTab``, on the socket the close
+        had not closed yet: the task ran on the machine in a tab that
+        no surface shows, its frames dropped by the retired stream.
+        """
+        route = self.server._server_api.remote_tabs.route
+        # The close lands while the submit records its text: the task is not sent.
+        tab = "tab-closed-under-a-submit"
+        stream = await self._bound_and_idle(tab)
+        task = {"type": "submit", "prompt": "Second task", "tabId": tab, "machine": "box"}
+        close = {"type": "closeTab", "tabId": tab}
+        sent: list[str] = []
+        sends = Pause(RemoteTab.send.__code__, partial(_note_sent, stream, sent))
+        typed = Pause(persistence._record_steer_input.__code__, lambda local: True)
+        ending = Pause(RemoteTabs._end_stream.__code__, lambda local: local["tab"] is stream)
+        with Pauses(sends, typed, ending):
+            submitting = asyncio.create_task(asyncio.to_thread(route, task))
+            self.assertTrue(await asyncio.to_thread(typed.paused.wait, 30))
+            closing = asyncio.create_task(asyncio.to_thread(route, close))
+            # Its ``closeTab`` is written, the socket still open.
+            self.assertTrue(await asyncio.to_thread(ending.paused.wait, 30))
+            typed.release()
+            self.assertTrue(await submitting)
+        self.assertFalse(await closing)
+        self.assertEqual(sent, ["closeTab"])
+        # The close lands while the task is being sent: it waits for the send.
+        tab = "tab-closed-after-a-submit"
+        stream = await self._bound_and_idle(tab)
+        sending = Pause(RemoteTab.send.__code__, lambda local: local["self"] is stream)
+        ending = Pause(RemoteTabs._end_stream.__code__, lambda local: local["tab"] is stream)
+        with Pauses(sending, ending):
+            submitting = asyncio.create_task(asyncio.to_thread(route, {**task, "tabId": tab}))
+            self.assertTrue(await asyncio.to_thread(sending.paused.wait, 30))
+            closing = asyncio.create_task(asyncio.to_thread(route, {**close, "tabId": tab}))
+            self.assertFalse(await asyncio.to_thread(ending.paused.wait, 2), "the close went first")
+            sending.release()
+            self.assertTrue(await submitting)
+        self.assertFalse(await closing)
+
+    async def test_a_sub_agent_tab_closed_as_its_resume_joined_it_is_not_opened_again(self) -> None:
+        """The resume that joins a sub-agent tab to its parent's stream is not sent after its close.
+
+        Another page's ``closeTab`` landing between the join and the
+        send went out first, on the parent's socket, which the close of
+        a sub-agent tab leaves open: the resume that followed opened
+        the tab on the machine again.  Its answer is not routed
+        either: the join stamped the replay before the send, and the
+        entries stayed on the parent's stream, whose machine never
+        ends a replay it was not asked for.
+        """
+        root = "tab-parent-of-a-closed-child"
+        spawned = await self._fan_out(root)
+        child = f"{root}__sub_{spawned['task_id']}"
+        tabs = self.server._server_api.remote_tabs
+        stream = tabs._tabs[root]
+        resume = {
+            "type": "resumeSession", "taskId": spawned["task_id"], "tabId": child,
+            "connId": "conn-of-the-resume", "replayId": "the-askers-own-id",
+        }
+        routed = (dict(stream.replay_sinks), dict(stream.asker_replay_ids))
+        sent: list[str] = []
+        sends = Pause(RemoteTab.send.__code__, partial(_note_sent, stream, sent))
+        forwarding = Pause(RemoteTabs._forward.__code__, lambda local: local["tab_id"] == child)
+        with Pauses(sends, forwarding):
+            # The stream's gate is let go once the tab has joined and been closed.
+            self.assertTrue(await asyncio.to_thread(stream.navigation.acquire, timeout=30))
+            try:
+                resuming = asyncio.create_task(asyncio.to_thread(tabs.route, resume))
+                self.assertTrue(await asyncio.to_thread(wait_for, lambda: child in stream.tab_ids))
+                closing = asyncio.create_task(
+                    asyncio.to_thread(tabs.route, {"type": "closeTab", "tabId": child}),
+                )
+                self.assertTrue(await asyncio.to_thread(wait_for, lambda: child in stream.revoked))
+            finally:
+                stream.navigation.release()
+            self.assertFalse(await asyncio.wait_for(closing, 30))
+            forwarding.release()
+            self.assertTrue(await asyncio.wait_for(resuming, 30))
+        self.assertEqual(sent, ["closeTab"])
+        self.assertEqual((stream.replay_sinks, stream.asker_replay_ids), routed)
+        _FinishingModel.released.set()
+
+    async def test_a_stream_dialled_for_a_tab_that_another_bind_took_relays_nothing(self) -> None:
+        """A frame of a tab reaches the surfaces once: from the stream that has the tab.
+
+        Two pages bind the tab to box at once and each dials a stream;
+        the machine sends a tab's frames to every connection of its
+        user.  The bind that comes second closes its stream once it
+        finds the tab taken; until then that stream relayed the run's
+        frames too.
+        """
+        tab = "tab-dialled-twice"
+        remote_tabs = self.server._server_api.remote_tabs
+        click = {"type": "resumeSession", "chatId": "no-such-chat", "tabId": tab, "machine": "box"}
+        dialling = Pause(RemoteTab.__init__.__code__, lambda local: local["tab_id"] == tab)
+        arriving = Pause(StreamHost.handle.__code__, partial(_loser, remote_tabs, tab))
+        relaying = Pause(
+            RemoteTab._relay_frame.__code__, partial(_loser_in_service, remote_tabs, tab),
+        )
+        with Pauses(dialling, arriving, relaying):
+            second = asyncio.create_task(asyncio.to_thread(remote_tabs.route, click))
+            self.assertTrue(await asyncio.to_thread(dialling.paused.wait, 60))
+            await self._fan_out(tab)  # another page's run binds the tab meanwhile
+            # The second bind finds the tab taken under this lock: not before it is let go.
+            self.assertTrue(await asyncio.to_thread(remote_tabs._lock.acquire, timeout=30))
+            try:
+                dialling.release()
+                self.assertTrue(await asyncio.to_thread(wait_for, lambda: _relays(tab) == 2))
+                _FinishingModel.released.set()  # the run goes on: its frames go to both streams
+                self.assertTrue(await asyncio.to_thread(arriving.paused.wait, 30), "no frame came")
+                arriving.release()
+                early = await asyncio.to_thread(relaying.paused.wait, 2)
+            finally:
+                remote_tabs._lock.release()
+            self.assertFalse(early, "the second stream relayed a frame before its bind was decided")
+            self.assertTrue(await asyncio.wait_for(second, 30))
+            # The frame it had is dropped with the stream, which the bind closed.
+            self.assertTrue(await asyncio.to_thread(
+                wait_for, lambda: relaying.paused.is_set() or _relays(tab) == 1,
+            ))
+            self.assertFalse(relaying.paused.is_set(), "the stream that lost the tab relayed on")
 
     async def _late_replay(self, tab: str) -> dict[str, dict[str, Any]]:
         """Connect a surface showing *tab*, send ``ready``; return its frames of *tab* by type."""

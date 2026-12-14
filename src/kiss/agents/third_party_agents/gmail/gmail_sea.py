@@ -18,6 +18,7 @@ Usage::
 from __future__ import annotations
 
 import base64
+import html
 import json
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -30,6 +31,7 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     BaseChannelAgent,
     ToolMethodBackend,
     channel_main,
+    dump_bounded,
 )
 from kiss.agents.third_party_agents._google_oauth import GoogleHttp, is_connected
 from kiss.agents.third_party_agents._google_oauth import (
@@ -41,6 +43,9 @@ from kiss.agents.third_party_agents._google_workspace_utils import (
 )
 
 _SERVICE = "gmail"
+
+# The longest attachment, in base64url characters, that fits a tool result of 8,000.
+_MAX_ATTACHMENT_CHARS = 7900
 
 
 def connection_status() -> str:
@@ -102,6 +107,20 @@ def _headers(message: dict) -> dict[str, str]:  # type: ignore[type-arg]
         Lower-cased header name -> value.
     """
     return {h["name"].lower(): h["value"] for h in message.get("payload", {}).get("headers", [])}
+
+
+def _mailbox_label(labels: list[str]) -> str:
+    """Name where a message sits from its Gmail label ids.
+
+    Args:
+        labels: The message's ``labelIds``.
+
+    Returns:
+        ``"sent"``, ``"inbox"`` or ``"mail"`` (archived), followed by
+        ``", unread"`` for an unread message.
+    """
+    place = "sent" if "SENT" in labels else "inbox" if "INBOX" in labels else "mail"
+    return f"{place}, unread" if "UNREAD" in labels else place
 
 
 def _extract_body(payload: dict) -> str:  # type: ignore[type-arg]
@@ -179,8 +198,9 @@ def _extract_attachments(payload: dict) -> list[dict[str, Any]]:  # type: ignore
 class GmailChannelBackend(ToolMethodBackend):
     """Channel backend for Gmail.
 
-    Provides email monitoring and sending for the channel poller
-    and interactive agent.
+    Provides the Gmail tools of the interactive agent.  A result of
+    more than 8,000 characters is cut inside its values and says
+    ``"truncated": true`` (:func:`dump_bounded`).
     """
 
     def __init__(self) -> None:
@@ -235,53 +255,57 @@ class GmailChannelBackend(ToolMethodBackend):
         except Exception:
             return {}
 
-    def send_message(self, channel_id: str, text: str, thread_ts: str = "") -> None:
-        """Send an email (reply to a thread if thread_ts provided).
+    def recent_messages(self, since: float, limit: int) -> list[dict[str, Any]]:
+        """List the mail received or sent since *since*, without promotions and social mail.
 
-        The recipient is ``channel_id`` when it is an email address
-        (contains ``"@"``). When replying to a thread (``thread_ts`` given)
-        and ``channel_id`` is not an address (e.g. a label ID such as
-        ``"INBOX"``), the recipient and subject are resolved from the
-        newest message in the thread instead.
+        ``messages.list`` with ``after:<epoch seconds>`` (exact, where a
+        date would be midnight in Pacific time) and one metadata
+        ``messages.get`` per message for the sender, the subject and
+        Google's snippet: neither marks a message as read.  Sent mail
+        is included, so that an answer the user already gave shows.
+        The drafts the user has not sent are left out of the list
+        (``-in:drafts``), so that they take no place of the page; one
+        that Gmail lists all the same (label ``DRAFT``) is skipped.  The
+        text is ``subject: snippet``, or the one of them the message
+        has, the snippet with Gmail's HTML escapes (``&#39;``) decoded.
 
         Args:
-            channel_id: Recipient email address, or a label ID when replying
-                to a thread.
-            text: Email body text.
-            thread_ts: Gmail thread ID to reply to (optional).
+            since: Epoch seconds from which mail is wanted.
+            limit: Most messages to return (Gmail lists 100 per call).
+
+        Returns:
+            ``{"time", "sender", "where", "text", "mine"}`` dicts, newest
+            first (see :mod:`kiss.agents.third_party_agents.recent_messages`).
 
         Raises:
-            ValueError: If no recipient email address can be determined.
+            RuntimeError: Gmail is not connected.
+            googleapiclient.errors.HttpError: Gmail refused a request.
         """
-        assert self._service is not None
-        to = channel_id if "@" in channel_id else ""
-        subject = "" if thread_ts else "Message from KISS Agent"
-        if thread_ts:
-            headers = self._thread_reply_headers(thread_ts)
-            if not to:
-                to = headers.get("from", "")
-            orig_subject = headers.get("subject", "")
-            if orig_subject:  # pragma: no branch
-                subject = (
-                    orig_subject
-                    if orig_subject.lower().startswith("re:")
-                    else f"Re: {orig_subject}"
-                )
-        if not to:
-            raise ValueError(
-                f"Cannot send Gmail message: {channel_id!r} is not an email "
-                "address and no recipient could be resolved from the thread."
+        if self._service is None:
+            raise RuntimeError("Gmail is not connected")
+        mail = self._service.users().messages()
+        query = f"after:{int(since)} -category:promotions -category:social -in:chats -in:drafts"
+        listed = mail.list(userId="me", q=query, maxResults=min(limit, 100)).execute()
+        messages = []
+        for stub in listed.get("messages", []):
+            msg = mail.get(
+                userId="me", id=stub["id"], format="metadata", metadataHeaders=["Subject", "From"]
+            ).execute()
+            headers = _headers(msg)
+            labels = msg.get("labelIds", [])
+            if "DRAFT" in labels:
+                continue
+            parts = (headers.get("subject", ""), html.unescape(msg.get("snippet", "")))
+            messages.append(
+                {
+                    "time": int(msg.get("internalDate", 0)) / 1000,
+                    "sender": headers.get("from", ""),
+                    "where": _mailbox_label(labels),
+                    "text": ": ".join(part for part in parts if part),
+                    "mine": "SENT" in labels,
+                }
             )
-        msg = MIMEMultipart()
-        msg["to"] = to
-        if subject:  # pragma: no branch
-            msg["subject"] = subject
-        msg.attach(MIMEText(text, "plain"))
-        raw = base64.urlsafe_b64encode(msg.as_bytes()).decode()
-        body: dict[str, Any] = {"raw": raw}
-        if thread_ts:  # pragma: no branch
-            body["threadId"] = thread_ts
-        self._service.users().messages().send(userId="me", body=body).execute()
+        return messages
 
     def get_profile(self) -> str:
         """Get the current user's Gmail profile.
@@ -375,7 +399,7 @@ class GmailChannelBackend(ToolMethodBackend):
             if next_page:  # pragma: no branch
                 result["next_page_token"] = next_page
             result["result_size_estimate"] = resp.get("resultSizeEstimate", 0)
-            return json.dumps(result, indent=2)[:8000]
+            return dump_bounded(result)
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -392,7 +416,7 @@ class GmailChannelBackend(ToolMethodBackend):
 
         Returns:
             JSON string with message headers, body text, labels, and
-            attachment info.
+            attachment info; for "raw", the RFC 2822 text under "raw".
         """
         assert self._service is not None
         try:
@@ -405,23 +429,25 @@ class GmailChannelBackend(ToolMethodBackend):
             headers = _headers(msg)
             body_text = _extract_body(msg.get("payload", {}))
             attachments = _extract_attachments(msg.get("payload", {}))
-            return json.dumps(
-                {
-                    "ok": True,
-                    "id": msg["id"],
-                    "thread_id": msg.get("threadId", ""),
-                    "label_ids": msg.get("labelIds", []),
-                    "snippet": msg.get("snippet", ""),
-                    "subject": headers.get("subject", ""),
-                    "from": headers.get("from", ""),
-                    "to": headers.get("to", ""),
-                    "cc": headers.get("cc", ""),
-                    "date": headers.get("date", ""),
-                    "body": body_text[:4000],
-                    "attachments": attachments,
-                },
-                indent=2,
-            )[:8000]
+            result: dict[str, Any] = {
+                "ok": True,
+                "id": msg["id"],
+                "thread_id": msg.get("threadId", ""),
+                "label_ids": msg.get("labelIds", []),
+                "snippet": msg.get("snippet", ""),
+                "subject": headers.get("subject", ""),
+                "from": headers.get("from", ""),
+                "to": headers.get("to", ""),
+                "cc": headers.get("cc", ""),
+                "date": headers.get("date", ""),
+                "body": body_text[:4000],
+                "attachments": attachments,
+            }
+            if format == "raw":
+                # Gmail returns the source base64url-encoded, and no payload.
+                source = base64.urlsafe_b64decode(msg.get("raw", ""))
+                result["raw"] = source.decode("utf-8", errors="replace")
+            return dump_bounded(result)
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -750,7 +776,7 @@ class GmailChannelBackend(ToolMethodBackend):
                 }
                 for lbl in resp.get("labels", [])
             ]
-            return json.dumps({"ok": True, "labels": labels}, indent=2)[:8000]
+            return dump_bounded({"ok": True, "labels": labels})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -797,7 +823,9 @@ class GmailChannelBackend(ToolMethodBackend):
             attachment_id: Attachment ID (from get_message response).
 
         Returns:
-            JSON string with base64-encoded attachment data and size.
+            JSON string with the whole attachment as base64url data and
+            its size in bytes, or an error for an attachment too large
+            for a tool result (more than 5,925 bytes).
         """
         assert self._service is not None
         try:
@@ -808,13 +836,17 @@ class GmailChannelBackend(ToolMethodBackend):
                 .get(userId="me", messageId=message_id, id=attachment_id)
                 .execute()
             )
-            return json.dumps(
-                {
-                    "ok": True,
-                    "data": result.get("data", "")[:4000],
-                    "size": result.get("size", 0),
-                }
-            )
+            data = result.get("data", "")
+            size = result.get("size", 0)
+            if len(data) > _MAX_ATTACHMENT_CHARS:
+                return json.dumps(
+                    {
+                        "ok": False,
+                        "error": f"The attachment is {size} bytes: too large to return "
+                        f"(at most {_MAX_ATTACHMENT_CHARS * 3 // 4} bytes).",
+                    }
+                )
+            return json.dumps({"ok": True, "data": data, "size": size})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -854,14 +886,13 @@ class GmailChannelBackend(ToolMethodBackend):
                         "label_ids": msg.get("labelIds", []),
                     }
                 )
-            return json.dumps(
+            return dump_bounded(
                 {
                     "ok": True,
                     "thread_id": thread.get("id", ""),
                     "messages": messages,
-                },
-                indent=2,
-            )[:8000]
+                }
+            )
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 

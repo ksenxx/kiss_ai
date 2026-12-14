@@ -48,6 +48,7 @@ saved login counts only while that key vouches for it (:func:`account`).
 from __future__ import annotations
 
 import abc
+import contextlib
 import hashlib
 import http.client
 import json
@@ -57,7 +58,6 @@ import platform
 import re
 import shutil
 import socket
-import ssl
 import subprocess
 import sys
 import threading
@@ -66,15 +66,19 @@ import urllib.error
 import urllib.request
 from collections import deque
 from collections.abc import Callable
+from concurrent.futures import Future
 from pathlib import Path
 from typing import IO, Any
 from urllib.parse import urlsplit
 
-from kiss.core import pqc, tls_certs
+from kiss.agents.sorcar import http_deadline
+from kiss.core import pqc
 from kiss.core.config import machine_home
+from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.processes import (
     exit_status_unreaped,
     exited_unreaped,
+    pid_handed_on,
     popen_process_group,
     terminate_process_group,
 )
@@ -96,6 +100,9 @@ LOGIN_PROVIDERS = ("google", "okta")
 """Who the KISS relay's client can log its user in with; the first is the default."""
 LOGIN_SECONDS = 900.0
 """How long the KISS relay keeps a login open for its user."""
+LOGIN_GRACE_SECONDS = 120.0
+"""How much longer the relay's client may take to end by itself: it learns that the relay
+closed the login from a poll, which it makes every half minute at most and gives a minute."""
 LOGIN_PROMPT_SECONDS = 60.0
 """How long :func:`start_login` waits for the client to print where its user approves the login:
 the time the client gives the relay to answer."""
@@ -103,6 +110,11 @@ STOP_GRACE_SECONDS = 5.0
 POLL_SECONDS = 0.1
 """How often :meth:`ProcessTunnel.start` checks for the URL or the client's exit."""
 DOWNLOAD_TIMEOUT_SECONDS = 30.0
+DOWNLOAD_SECONDS = 600.0
+"""How long one download may take in all, the redirects it follows included, whatever it
+waits for when they are over (:class:`~kiss.agents.sorcar.http_deadline.Deadline`).
+:data:`DOWNLOAD_TIMEOUT_SECONDS` bounds each wait for the relay (for a connection, for the
+start of an answer, for more of it), which a body that keeps trickling in never exceeds."""
 _CLIENT_DOWNLOAD_MAX_BYTES = 64 * 1024 * 1024
 """The most one download may hold.  A client is 16 to 19 MB as the relay
 publishes it and 25 to 27 MB built without ``-ldflags "-s -w"`` (2026-12)."""
@@ -153,7 +165,7 @@ class ProcessTunnel(abc.ABC):
             local_port: The web app's port on ``127.0.0.1``.
         """
 
-    def start(self, local_port: int) -> str | None:
+    def start(self, local_port: int, superseded: Callable[[], bool] | None = None) -> str | None:
         """Start the client and wait until it announces the public URL.
 
         A client left by an earlier start is stopped first, so this also
@@ -161,6 +173,11 @@ class ProcessTunnel(abc.ABC):
 
         Args:
             local_port: The web app's port on ``127.0.0.1``.
+            superseded: Asked once, before the client's command is
+                prepared: whether the caller asked for this tunnel to be
+                stopped.  It tells of a :meth:`stop` that ran before this
+                start could see one (it found no client, and this start
+                would run one all the same).
 
         Returns:
             The public ``https://`` URL.  ``None`` when the client cannot be
@@ -173,11 +190,13 @@ class ProcessTunnel(abc.ABC):
             with self._lock:
                 stops = self._stops
             self._terminate()
-            command = self.command(local_port)
+            if superseded is not None and superseded():
+                return None
+            command = self._prepared(local_port, stops)
             if command is None:
                 return None
             with self._lock:
-                if self._stops != stops:  # stop() ran while the command was prepared
+                if self._stops != stops:  # stop() ran as the command was ready
                     return None
                 logger.info("Starting the %s tunnel: %s", self.provider, " ".join(command))
                 try:
@@ -193,7 +212,14 @@ class ProcessTunnel(abc.ABC):
                 daemon=True,
             )
             self._wait = self.ready_timeout
-            reader.start()
+            try:
+                reader.start()
+            except RuntimeError as exc:  # no thread: nothing would read what the client prints
+                logger.warning("%s tunnel: cannot follow its client: %s", self.provider, exc)
+                self._terminate()
+                assert proc.stdout is not None
+                proc.stdout.close()
+                return None
             started = time.monotonic()
             while (
                 self.url is None
@@ -218,6 +244,46 @@ class ProcessTunnel(abc.ABC):
                 output,
             )
             return None
+
+    def _prepared(self, local_port: int, stops: int) -> list[str] | None:
+        """Return :meth:`command`'s command line, or ``None`` as soon as :meth:`stop` runs.
+
+        The command can take minutes to prepare (the KISS relay's client is
+        downloaded at its first use, :func:`download_client`), and what stops
+        the tunnel must not wait that long.  So it is prepared on a thread of
+        its own, which a stop leaves to end by itself: a client it installs is
+        there for the next start.  Where no thread can be started there is no
+        command (logged): prepared here, it would keep a stop waiting.
+
+        Args:
+            local_port: The web app's port on ``127.0.0.1``.
+            stops: :attr:`_stops` when this start began.
+        """
+        prepared: Future[list[str] | None] = Future()
+        thread = threading.Thread(
+            target=self._prepare,
+            args=(local_port, prepared),
+            name=f"{self.provider}-tunnel-command",
+            daemon=True,
+        )
+        try:
+            thread.start()
+        except RuntimeError as exc:
+            logger.warning("%s tunnel: cannot prepare its client: %s", self.provider, exc)
+            return None
+        while thread.is_alive():
+            thread.join(POLL_SECONDS)
+            with self._lock:
+                if self._stops != stops:
+                    return None
+        return prepared.result()
+
+    def _prepare(self, local_port: int, prepared: Future[list[str] | None]) -> None:
+        """Give *prepared* what :meth:`command` returns or raises: :meth:`_prepared`'s thread."""
+        try:
+            prepared.set_result(self.command(local_port))
+        except BaseException as exc:  # noqa: BLE001 - raised again by the start that waits
+            prepared.set_exception(exc)
 
     def is_alive(self) -> bool:
         """Whether the client of the last :meth:`start` is still running."""
@@ -457,8 +523,8 @@ def client_binary(relay_url: str) -> str | None:
 
     ``kiss-relay`` on ``PATH``, else ``$KISS_HOME/bin/kiss-relay[.exe]``,
     downloaded from the relay (:func:`download_client`) when it is not there
-    yet.  An installed client is never replaced: delete the file to fetch the
-    relay's current one.
+    yet.  An installed client is never replaced, not by a download that began
+    before it was there either: delete the file to fetch the relay's current one.
 
     Args:
         relay_url: The relay's origin, without a trailing slash.
@@ -505,7 +571,8 @@ def download_client(relay_url: str, path: Path) -> bool:
         logger.warning("kiss-relay tunnel: no client download from %s: not https", relay_url)
         return False
     name = f"kiss-relay-{goos}-{goarch}" + (".exe" if goos == "windows" else "")
-    partial = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    # Of this call alone: a tunnel start and a sign-in may install the client at once.
+    partial = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         sums = _fetch(f"{relay_url}/dl/SHA256SUMS").decode("utf-8", "replace")
         listed = _listed_sha256(sums, name)
@@ -523,12 +590,17 @@ def download_client(relay_url: str, path: Path) -> bool:
         path.parent.mkdir(parents=True, exist_ok=True)
         partial.write_bytes(data)
         partial.chmod(0o755)
-        os.replace(partial, path)
-    except (OSError, http.client.HTTPException) as exc:
+        lock = path.with_name(f"{path.name}.lock")  # of every process that installs here
+        with exclusive_file_lock(lock, timeout=DOWNLOAD_TIMEOUT_SECONDS):
+            if path.is_file():  # installed meanwhile by another call: that client stays
+                return True
+            os.replace(partial, path)
+    except (OSError, RuntimeError, http.client.HTTPException) as exc:
         logger.warning("kiss-relay tunnel: cannot download %s/dl/%s: %s", relay_url, name, exc)
         return False
     finally:
-        partial.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):  # none was written, or its folder is none
+            partial.unlink()
     logger.info("kiss-relay tunnel: installed %s (SHA-256 %s) from %s", path, actual, relay_url)
     return True
 
@@ -548,7 +620,7 @@ def _client_download_url_is_safe(url: str) -> bool:
 
 
 class _ClientDownloadRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Apply the download transport policy again after every redirect."""
+    """Apply the download's transport policy again at every redirect."""
 
     def redirect_request(
         self,
@@ -559,12 +631,17 @@ class _ClientDownloadRedirectHandler(urllib.request.HTTPRedirectHandler):
         headers: Any,
         newurl: str,
     ) -> urllib.request.Request | None:
-        """Refuse a redirect that downgrades or leaves the approved schemes."""
+        """Refuse a redirect that downgrades or leaves the approved schemes.
+
+        The body of the redirect itself is dropped unread: ``urllib`` reads all of it
+        before it follows the redirect, however much there is and however slowly it comes.
+        """
         if not _client_download_url_is_safe(newurl):
             raise urllib.error.URLError(
                 f"client download redirect to {newurl!r} refused: not https "
                 "(or loopback HTTP)"
             )
+        fp.close()
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -573,29 +650,44 @@ def _fetch(url: str) -> bytes:
 
     An ``https`` server is spoken to under the TLS policy of first-party
     connections (:func:`kiss.core.tls_certs.apply_tls_policy`): TLS 1.3
-    or not at all.
+    or not at all.  The connections of the download are shut down when its
+    time is up, whatever it waits for then: the start of an answer, more of
+    its body, or what follows the body.
 
     Raises:
         OSError: The body is longer than :data:`_CLIENT_DOWNLOAD_MAX_BYTES`.
+        TimeoutError: The download took longer than :data:`DOWNLOAD_SECONDS`.
         http.client.IncompleteRead: The connection ended before the body did.
+        RuntimeError: The process cannot start the thread of the download's deadline.
     """
-    opener = urllib.request.build_opener(
-        _ClientDownloadRedirectHandler(),
-        urllib.request.HTTPSHandler(
-            context=tls_certs.apply_tls_policy(ssl.create_default_context()),
-        ),
-    )
-    with opener.open(url, timeout=DOWNLOAD_TIMEOUT_SECONDS) as response:
-        body: bytes = response.read(_CLIENT_DOWNLOAD_MAX_BYTES + 1)
-        # A read with a limit returns what came of a body that was cut short
-        # instead of raising; ``length`` is what its Content-Length still owes.
-        missing: int | None = response.length
+    deadline = http_deadline.Deadline(DOWNLOAD_SECONDS)
+    body = bytearray()
+    missing: int | None = None
+    try:
+        opener = http_deadline.opener(deadline, _ClientDownloadRedirectHandler())
+        with opener.open(url, timeout=DOWNLOAD_TIMEOUT_SECONDS) as response:
+            # Piece by piece: the timeout bounds each wait, the deadline their sum.
+            while len(body) <= _CLIENT_DOWNLOAD_MAX_BYTES:
+                piece = response.read1(64 * 1024)
+                if not piece:
+                    break
+                body += piece
+            # A body that was cut short ends like a whole one instead of raising;
+            # ``length`` is what its Content-Length still owes.
+            missing = response.length
+    except (OSError, http.client.HTTPException):
+        if not deadline.expired:
+            raise
+    finally:
+        deadline.close()
+    if deadline.expired:  # what was read until then, or what the cut raised, is no download
+        raise TimeoutError(f"the download took longer than {DOWNLOAD_SECONDS:g}s")
     if len(body) > _CLIENT_DOWNLOAD_MAX_BYTES:
         limit = _CLIENT_DOWNLOAD_MAX_BYTES // (1024 * 1024)
         raise OSError(f"client download is too large ({limit} MiB limit)")
     if missing:
-        raise http.client.IncompleteRead(body, missing)
-    return body
+        raise http.client.IncompleteRead(bytes(body), missing)
+    return bytes(body)
 
 
 def _listed_sha256(sums: str, name: str) -> str | None:
@@ -657,9 +749,12 @@ def login_provider() -> str:
     ``google``.  A value that is none of :data:`LOGIN_PROVIDERS` is logged
     and replaced by ``google``.
     """
-    configured = os.environ.get("KISS_RELAY_LOGIN_PROVIDER") or load_config().get(
-        "kiss_relay_login_provider"
-    )
+    return _login_provider(load_config())
+
+
+def _login_provider(cfg: dict[str, Any]) -> str:
+    """Return :func:`login_provider` as the settings *cfg* have it."""
+    configured = os.environ.get("KISS_RELAY_LOGIN_PROVIDER") or cfg.get("kiss_relay_login_provider")
     provider = str(configured or LOGIN_PROVIDERS[0]).strip().lower()
     if provider not in LOGIN_PROVIDERS:
         logger.warning(
@@ -692,14 +787,19 @@ def create(provider: str) -> ProcessTunnel | None:
     if provider == TAILSCALE:
         return TailscaleFunnelTunnel()
     if provider == KISS_RELAY:
-        mode = os.environ.get("KISS_RELAY_MODE") or load_config().get("kiss_relay_mode") or ""
-        return KissRelayTunnel(*_relay_address(), str(mode), login_provider())
+        cfg = load_config()
+        mode = os.environ.get("KISS_RELAY_MODE") or cfg.get("kiss_relay_mode") or ""
+        return KissRelayTunnel(*_relay_address(cfg), str(mode), _login_provider(cfg))
     raise ValueError(f"unknown tunnel provider: {provider!r}")
 
 
-def _relay_address() -> tuple[str, str]:
-    """Return the KISS relay's URL and the name asked of it, as :func:`create` resolves them."""
-    cfg = load_config()
+def _relay_address(cfg: dict[str, Any]) -> tuple[str, str]:
+    """Return the KISS relay's URL and the name asked of it, as :func:`create` resolves them.
+
+    Args:
+        cfg: The settings (:func:`load_config <kiss.core.user_config.load_config>`), read
+            once by a caller that tells more of them.
+    """
     url = str(os.environ.get("KISS_RELAY_URL") or cfg.get("kiss_relay_url") or DEFAULT_RELAY_URL)
     name = str(os.environ.get("KISS_RELAY_NAME") or cfg.get("kiss_relay_name") or "")
     return url.rstrip("/"), name
@@ -781,35 +881,35 @@ def _saved_login() -> dict[str, str]:
     pinned key does not vouch for (:func:`_unproven`) is no login.
     """
     stored = _stored_login()
-    if _unproven(stored):
-        stored = {}
-    keys = ("relay", "name", "requested", "email", "provider", "token")
-    return {key: str(stored.get(key) or "") for key in keys}
+    return _believed(stored, _unproven(stored))
 
 
-def relay_pin(relay: str) -> relay_key.Pin | None:
-    """Return the key *relay* signs with, asking it for the key at its first use.
+def _login_settings(cfg: dict[str, Any]) -> tuple[tuple[str, str], object]:
+    """Return what the settings *cfg* say of a login: its relay and name, and its provider."""
+    return _relay_address(cfg), cfg.get("kiss_relay_login_provider")
 
-    :func:`relay_key.learn <kiss.server.relay_key.learn>`, which pins the
-    key.  The first use of a relay is the login that its key signed
-    (:func:`_unproven_at_login`) or, for a login from before that, the
-    first sign-in of a visitor (:mod:`kiss.server.visitor_login`).  A
-    login saved for *relay* that carries no signature, made by a client
-    or at a relay from before signed answers, stays believed when the key
-    is pinned now.
 
-    Args:
-        relay: The relay's URL, without a trailing slash.
+def _settings_and_login(tries: int = 3) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return the settings and the stored login (:func:`_stored_login`) of one sign-in.
 
-    Returns:
-        The pin; ``None`` when *relay* has no signing key (an older one).
-
-    Raises:
-        OSError: *relay* could not be asked: nothing is known yet.
+    A sign-in writes the two files one after the other.  The login is read
+    between two reads of the settings, and all three again when those differ
+    in what they say of a login (:func:`_login_settings`): another sign-in
+    came meanwhile.  Settings that differ in each of the *tries* vouch for
+    no provider: they are returned without theirs.
     """
-    stored = _stored_login()
-    unsigned = str(stored.get("relay") or "").rstrip("/") == relay and not stored.get("sig")
-    return relay_key.learn(relay, stored if unsigned else None)
+    before, stored, cfg = load_config(), _stored_login(), load_config()
+    if _login_settings(before) == _login_settings(cfg):
+        return cfg, stored
+    if tries > 1:
+        return _settings_and_login(tries - 1)
+    return {**cfg, "kiss_relay_login_provider": ""}, stored
+
+
+def _believed(stored: dict[str, Any], unproven: str) -> dict[str, str]:
+    """Return what :func:`_saved_login` tells of the login *stored*: nothing when *unproven*."""
+    keys = ("relay", "name", "requested", "email", "provider", "token")
+    return {key: "" if unproven else str(stored.get(key) or "") for key in keys}
 
 
 def _unproven_at_login() -> str:
@@ -818,8 +918,8 @@ def _unproven_at_login() -> str:
     A login that carries its relay's signature is the first use of that
     relay's key: the key is asked for and pinned now (:func:`relay_key.learn
     <kiss.server.relay_key.learn>`), and the signature must be of it.  A
-    relay that cannot be asked this moment is asked when a visitor signs
-    in; until then its login is believed as before.  A login without a
+    relay that cannot be asked this moment is asked at a later use of its
+    key; until then its login is believed as before.  A login without a
     signature is of a relay or a client from before signed answers:
     nothing is asked now.
     """
@@ -829,7 +929,7 @@ def _unproven_at_login() -> str:
         try:
             relay_key.learn(relay)
         except OSError as exc:  # its text names the relay and the failure, no secret
-            logger.warning("%s; it is asked again when a visitor signs in", exc)
+            logger.warning("%s; it is asked again at a later use of its key", exc)
     return _unproven(stored)
 
 
@@ -843,8 +943,14 @@ def account() -> str:
     relay's client decides whether to log in again.  The daemon runs a
     tunnel, of whatever mode, only while this is not empty.
     """
-    url, name = _relay_address()
-    saved = _saved_login()
+    return _account(_saved_login(), *_relay_address(load_config()))
+
+
+def _account(saved: dict[str, str], url: str, name: str) -> str:
+    """Return the account of the login *saved*; empty unless it is for the relay *url* and *name*.
+
+    The rule of :func:`account`, for a caller that tells more of that one login.
+    """
     if (
         not saved["token"]
         or saved["relay"].rstrip("/") != url
@@ -862,11 +968,21 @@ def account_provider() -> str:
     (``kiss_relay_login_provider``).  ``KISS_RELAY_LOGIN_PROVIDER`` names
     the provider of the next login, so it decides only when neither is known.
     """
-    if not account():
-        return ""
-    saved = _saved_login()["provider"] or str(load_config().get("kiss_relay_login_provider") or "")
-    provider = saved.strip().lower()
-    return provider if provider in LOGIN_PROVIDERS else login_provider()
+    cfg, stored = _settings_and_login()
+    saved = _believed(stored, _unproven(stored))
+    return _provider(saved, cfg) if _account(saved, *_relay_address(cfg)) else ""
+
+
+def _provider(saved: dict[str, str], cfg: dict[str, Any]) -> str:
+    """Return who vouched for the login *saved*, the rule of :func:`account_provider`.
+
+    Args:
+        saved: The login, as :func:`_saved_login` tells it.
+        cfg: The settings the caller told the login's account by.
+    """
+    named = saved["provider"] or str(cfg.get("kiss_relay_login_provider") or "")
+    provider = named.strip().lower()
+    return provider if provider in LOGIN_PROVIDERS else _login_provider(cfg)
 
 
 def relay_token() -> tuple[str, str]:
@@ -880,7 +996,9 @@ def relay_token() -> tuple[str, str]:
     """
     saved = _saved_login()
     relay = saved["relay"].rstrip("/")
-    if not (account() and _client_download_url_is_safe(relay)):
+    if not (
+        _account(saved, *_relay_address(load_config())) and _client_download_url_is_safe(relay)
+    ):
         return "", ""
     return relay, saved["token"]
 
@@ -900,8 +1018,12 @@ def settings_status() -> dict[str, Any]:
     while it waits for its user) and ``loginError``, which also says why a
     saved login is not believed (:func:`_unproven`).
     """
-    url, name = _relay_address()
-    signed_in = account()
+    # Read as one: a sign-out or a sign-in meanwhile must not mix two logins.
+    cfg, stored = _settings_and_login()
+    url, name = _relay_address(cfg)
+    unproven = _unproven(stored)
+    saved = _believed(stored, unproven)
+    signed_in = _account(saved, url, name)
     token, tunnel_url = named_tunnel()
     login = _login
     return {
@@ -909,14 +1031,14 @@ def settings_status() -> dict[str, Any]:
         "mode": resolve_provider(),
         "locked": _fixed_mode(),
         "server": url,
-        "name": _saved_login()["name"] if signed_in else name,
+        "name": saved["name"] if signed_in else name,
         "providers": list(LOGIN_PROVIDERS),
         "account": signed_in,
-        "provider": account_provider(),
+        "provider": _provider(saved, cfg) if signed_in else "",
         "tokenSet": bool(token),
         "tunnelUrl": tunnel_url,
         "login": "pending" if login is not None and login.pending else "",
-        "loginError": (login.error if login is not None else "") or _unproven(_stored_login()),
+        "loginError": (login.error if login is not None else "") or unproven,
     }
 
 
@@ -999,6 +1121,9 @@ _LOGIN_PROMPT = re.compile(
 """The client's line for its user: the approval page, the one-time code and, when the
 provider has one, the page with the code filled in."""
 
+_LOGIN_CANCELLED = "The sign-in was cancelled."
+"""The ``error`` of a :class:`RelayLogin` that was abandoned."""
+
 
 class RelayLogin:
     """One ``kiss-relay login`` that the Settings sheet started.
@@ -1010,14 +1135,16 @@ class RelayLogin:
     sheet that asked and nowhere else, the log included: whoever reads them
     can approve the login with an account of their own and take the name
     (see :func:`login_notice`).  A login that :meth:`cancel` abandoned runs
-    no client and changes no setting, whatever its client still does.
+    no client and changes no setting, whatever its client still does.  Every
+    login ends: a client that tells no page in time, or that still runs when
+    the relay has long closed the login, is stopped (:meth:`_watch`).
 
     Attributes:
         request: The provider, the relay's URL and the name the login asks for.
         prompt: ``url``, ``code`` and ``completeUrl`` of the approval page;
             empty until the client printed them.
         error: Why the login failed; empty while it waits and once it succeeded.
-        pending: Whether the client still runs.
+        pending: Whether the login still waits, for its client or for its user.
     """
 
     def __init__(self, provider: str, relay_url: str, name: str, done: Callable[[], None]) -> None:
@@ -1036,14 +1163,15 @@ class RelayLogin:
         self.pending = True
         self._done = done
         self._proc: subprocess.Popen[str] | None = None
-        self._cancelled = False
-        # cancel() on one side; the client's start, and its end with the save of
-        # what it logged in to, on the other.
+        # Held to run the client, to take its page, to stop it and to end the login,
+        # which so ends once: abandoned (cancel()), or with what its client came to
+        # (_follow()), and takes no page after that.
         self._lock = threading.Lock()
         self._told = threading.Event()  # the prompt is known, or the login ended
+        self._over = threading.Event()  # the login ended
 
     def start(self) -> None:
-        """Run the client's ``login`` and follow its output on a thread of its own.
+        """Run the client's ``login``; follow its output and watch its time, on two threads.
 
         A machine without a client downloads one first (:func:`client_binary`),
         from the relay this installation is set up for (:func:`_relay_address`)
@@ -1052,13 +1180,22 @@ class RelayLogin:
         login that was cancelled meanwhile runs none.  The client is not tied
         to the daemon (:func:`_spawn`): it ends by itself when the relay
         closes the login, and :func:`cancel_login` ends it when the daemon
-        stops.  A login that cannot start ends with the reason as its ``error``.
+        stops.  A login that cannot start ends with the reason as its ``error``,
+        whatever kept it.
         """
-        source = _relay_address()[0]
+        error = "The sign-in could not be started."  # what an exception leaves of it
+        try:
+            error = self._run()
+        finally:
+            if error:
+                self.cancel(error)
+
+    def _run(self) -> str:
+        """Run the client and the two threads of :meth:`start`; return why not, empty when done."""
+        source = _relay_address(load_config())[0]
         binary = client_binary(source)
         if binary is None:
-            self.end(f"No tunnel client could be downloaded from {source}.")
-            return
+            return f"No tunnel client could be downloaded from {source}."
         provider, relay_url, name = self.request
         command = [binary, "login", "-relay", relay_url, "-provider", provider]
         command += ["-state-dir", str(machine_home() / "relay")]
@@ -1066,46 +1203,70 @@ class RelayLogin:
             command += ["-name", name]
         try:
             with self._lock:
-                if self._cancelled:
-                    self.end(_LOGIN_CANCELLED)
-                    return
+                if not self.pending:
+                    return _LOGIN_CANCELLED
                 self._proc = _spawn(KISS_RELAY, command, tie=False)
             threading.Thread(
                 target=self._follow, args=(self._proc,), name="kiss-relay-login", daemon=True
             ).start()
-        except (OSError, RuntimeError) as exc:  # no process, or no thread to follow it
-            self.cancel()
-            self.end(f"Cannot run {binary}: {exc}")
+            threading.Thread(target=self._watch, name="kiss-relay-login-time", daemon=True).start()
+        except (OSError, RuntimeError, ValueError) as exc:
+            # No process (a ValueError: a NUL in what the page sent cannot be an
+            # argument), or no thread to follow it or to watch its time.
+            return f"Cannot run {binary}: {exc}"
+        return ""
 
     def told(self) -> dict[str, str]:
         """Return the approval page and code, or the ``error``, once the client told either.
 
-        A client that tells neither within :data:`LOGIN_PROMPT_SECONDS` is stopped.
+        However long the client takes to download: its time to tell runs from its
+        start (:meth:`_watch`), for a request that joined the login as well.  A
+        login that ended with an ``error`` tells that, whatever page it had.
+        """
+        self._told.wait()
+        with self._lock:  # a login that ended with an error has no page any more
+            if self.prompt and not self.error:
+                return dict(self.prompt)
+            return {"error": self.error or "The tunnel client asked for no sign-in."}
+
+    def cancel(self, error: str = _LOGIN_CANCELLED) -> None:
+        """Abandon the login: its client is stopped, or never run, and it changes no setting.
+
+        It ends at once, also while its client is still downloaded.  A login that
+        ended already stays as it ended.
+
+        Args:
+            error: Why, as the login's ``error``.
+        """
+        with self._lock:
+            if not self.pending:
+                return
+            proc = self._proc
+            try:
+                # Also a client that is gone and not reaped: what it started holds
+                # its output, and so the thread that reads it (_follow()).
+                if proc is not None and not pid_handed_on(proc):
+                    terminate_process_group(proc, STOP_GRACE_SECONDS)
+            finally:
+                self._end(error)
+
+    def _end(self, error: str) -> None:
+        """Record, under the lock, that the login ended, with *error* unless it succeeded."""
+        self.error, self.pending = error, False
+        self._told.set()
+        self._over.set()
+
+    def _watch(self) -> None:
+        """Stop a client that tells no page in time, or that outlives the relay's login.
+
+        :data:`LOGIN_PROMPT_SECONDS` for the page and the code, then the
+        :data:`LOGIN_SECONDS` its user has and the :data:`LOGIN_GRACE_SECONDS` in
+        which a client ends by itself: one that still runs then never will.
         """
         if not self._told.wait(LOGIN_PROMPT_SECONDS):
-            self.error = "The tunnel server did not answer in time."
-            self.cancel()
-            return {"error": self.error}
-        if self.prompt:
-            return dict(self.prompt)
-        return {"error": self.error or "The tunnel client asked for no sign-in."}
-
-    def cancel(self) -> None:
-        """Abandon the login: its client is stopped, or never run, and it changes no setting."""
-        with self._lock:
-            self._cancelled = True
-            proc = self._proc
-            if proc is not None and proc.poll() is None:
-                terminate_process_group(proc, STOP_GRACE_SECONDS)
-
-    def end(self, error: str) -> None:
-        """Record that the login ended, with *error* unless it succeeded; release :meth:`told`.
-
-        The error of a login that :meth:`told` gave up on stays: it says
-        more than that the login was cancelled.
-        """
-        self.error, self.pending = self.error or error, False
-        self._told.set()
+            self.cancel("The tunnel server did not answer in time.")
+        elif not self._over.wait(LOGIN_SECONDS + LOGIN_GRACE_SECONDS):
+            self.cancel("The sign-in was not approved in time.")
 
     def _follow(self, proc: subprocess.Popen[str]) -> None:
         """Read the client's output to its end, then record how the login ended.
@@ -1126,21 +1287,27 @@ class RelayLogin:
                 match = _LOGIN_PROMPT.fullmatch(text)
                 if match is not None:
                     url, code, complete = match.groups()
-                    self.prompt = {"url": url, "code": code, "completeUrl": complete or ""}
-                    self._told.set()
+                    with self._lock:  # a page read after the login ended is nobody's
+                        if self.pending:
+                            self.prompt = {"url": url, "code": code, "completeUrl": complete or ""}
+                            self._told.set()
                 else:
                     last = text.removeprefix("kiss-relay: ") or last
-        with self._lock:  # cancel() comes before this, or after the settings are saved
+        # Outside the lock, which cancel() takes to stop a client that closed its output
+        # and stays; unreaped, so that cancel() never signals a group that is gone.
+        while not exited_unreaped(proc):
+            time.sleep(POLL_SECONDS)
+        with self._lock:  # cancel() ended the login before this, or finds it ended
             status = proc.wait()
-            if self._cancelled:
-                error = _LOGIN_CANCELLED
-            elif status != 0:
+            if not self.pending:
+                return
+            if status != 0:
                 error = last or f"The tunnel client exited with status {status}."
             else:
                 error = _unproven_at_login() or self._save()
             if not error:
                 self._done()
-        self.end(error)
+            self._end(error)
 
     def _save(self) -> str:
         """Put the relay the client logged in to in the settings; return why not, empty when done.
@@ -1148,9 +1315,8 @@ class RelayLogin:
         Its URL, the name it granted and the provider that logged the user
         in.  The tunneling mode stays the one in force: the sign-in is what
         every mode needs, not a choice of the relay's tunnel.  A machine
-        without a remote password gets a random one, which the visitors who
-        sign in with this account receive instead of typing it
-        (:mod:`kiss.server.visitor_login`).
+        without a remote password gets a random one: nobody reaches it
+        from outside without one.
         """
         provider, relay_url, _ = self.request
         try:
@@ -1165,16 +1331,19 @@ class RelayLogin:
         return ""
 
 
-_LOGIN_CANCELLED = "The sign-in was cancelled."
-"""The ``error`` of a :class:`RelayLogin` that was abandoned."""
-
 _login: RelayLogin | None = None
 """The login the Settings sheet started last; :func:`settings_status` reports how it stands."""
 _login_lock = threading.Lock()
+"""Guards :data:`_login`, and is held while the login that leaves it is cancelled: the
+one it names is the only one that may still run a client.  Never held for a download."""
 
 
 def start_login(
-    provider: str, relay_url: str, name: str, done: Callable[[], None]
+    provider: str,
+    relay_url: str,
+    name: str,
+    done: Callable[[], None],
+    stopping: Callable[[], bool] | None = None,
 ) -> dict[str, str]:
     """Sign the Settings sheet's user in to the KISS relay; return where they approve it.
 
@@ -1182,7 +1351,11 @@ def start_login(
     :data:`LOGIN_PROMPT_SECONDS` after the download of a client that is not
     installed yet (:meth:`RelayLogin.start`).  One login at a time: a request
     for the provider, relay and name of the login that still waits is
-    answered with that login's page, any other one replaces it.
+    answered with that login's page, any other one replaces it at once,
+    before its own client is fetched: no request waits for another one's
+    download, and :func:`cancel_login` ends every login that was begun
+    before it.  A request begins its login once it has read the settings,
+    and begins none for a daemon that is ``stopping`` by then.
 
     Args:
         provider: One of :data:`LOGIN_PROVIDERS`.
@@ -1196,13 +1369,18 @@ def start_login(
             name, and so an address, of its own, and keeps it.
         done: Called once the login succeeded and the settings hold it
             (see :class:`RelayLogin`).
+        stopping: Whether the daemon that asks is stopping, asked as the
+            login is begun.  Such a daemon says so before its
+            :func:`cancel_login`, which finds no login in a request that
+            has not begun its own yet: no client is run that would
+            outlive the daemon.
 
     Returns:
         The ``url``, ``code`` and ``completeUrl`` of the approval page, or
         the ``error`` that kept the login from starting.
     """
     global _login
-    in_force, configured_name = _relay_address()
+    in_force, configured_name = _relay_address(load_config())
     relay_url = relay_url.strip().rstrip("/") or in_force
     if "://" not in relay_url:
         relay_url = f"https://{relay_url}"
@@ -1217,14 +1395,22 @@ def start_login(
     if refusal:
         return {"error": refusal}
     with _login_lock:
-        login = _login
-        if login is None or not login.pending or login.request != (provider, relay_url, name):
-            replaced = login
-            # Known to cancel_login() before its client is fetched and run.
-            login = _login = RelayLogin(provider, relay_url, name, done)
+        if stopping is not None and stopping():
+            return {"error": _LOGIN_CANCELLED}
+        replaced = _login
+        if (
+            replaced is not None
+            and replaced.pending
+            and replaced.request == (provider, relay_url, name)
+        ):
+            login = replaced
+        else:
             if replaced is not None:
                 replaced.cancel()
-            login.start()
+            # Known to cancel_login() before its client is fetched and run.
+            login = _login = RelayLogin(provider, relay_url, name, done)
+    if login is not replaced:
+        login.start()
     return login.told()
 
 
@@ -1258,17 +1444,21 @@ def _login_refusal(provider: str, relay_url: str, name: str) -> str:
 
 
 def cancel_login() -> None:
-    """Abandon and forget the login the Settings sheet started; for a daemon that stops.
+    """Abandon and forget the login the Settings sheet started.
 
-    A login that waits for its user is stopped, and one whose client
+    For the Cancel of the card that shows its page and code (whichever
+    sheet presses it: there is one login at a time) and for a daemon that
+    stops.  A login that waits for its user is stopped, and one whose client
     :func:`start_login` is still downloading runs none.  It does not wait
     for that download.  A login that :func:`start_login` begins after this
-    ends by itself when the relay closes it.
+    (a daemon that stops has it begin none) ends by itself when the relay
+    closes it.
     """
     global _login
-    login, _login = _login, None
-    if login is not None:
-        login.cancel()
+    with _login_lock:
+        login, _login = _login, None
+        if login is not None:
+            login.cancel()
 
 
 def logout() -> None:

@@ -23,8 +23,8 @@ from kiss.agents.sorcar.useful_tools import _worktree_index
 _VERSION_PROBE = "import platform; print(platform.python_version())"
 
 #: The version each interpreter answered with, by its path, beside the
-#: modification time its binary then had.
-_versions: dict[str, tuple[int, str]] = {}
+#: revision its binary then had (:func:`_revision`).
+_versions: dict[str, tuple[tuple[int, ...], str]] = {}
 
 
 def project_interpreter(work_dir: str) -> str:
@@ -67,29 +67,42 @@ def project_interpreter(work_dir: str) -> str:
     return ""
 
 
+def _revision(python: str) -> tuple[int, ...] | None:
+    """Return what tells the binary at *python* from one that replaced it: its device, inode,
+    modification and change times and size (``None`` when there is no such binary)."""
+    try:
+        st = os.stat(python)
+    except OSError:  # ``""`` when PATH has no Python
+        return None
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+
+
 def _python_version(python: str) -> str:
     """Ask the interpreter at *python* for its version (``""`` when it does not run).
 
-    An answer is kept for as long as the binary keeps its modification
-    time (an environment rebuilt on another Python is asked again); a
+    An answer is kept for as long as the binary keeps its revision (an
+    environment rebuilt on another Python is asked again, also one whose
+    binary kept its modification time), unless the binary was replaced
+    while it was asked: the answer may then be the replacement's.  A
     failure is not kept, since the same binary may run the next time (a
-    probe that timed out under load, a mode fixed since).
+    probe that timed out under load, a mode fixed since).  What the
+    interpreter writes to stderr is not read, and an answer that is no
+    text is a failure.
     """
-    try:
-        stamp = os.stat(python).st_mtime_ns
-    except OSError:  # no such binary (``""`` when PATH has no Python)
+    stamp = _revision(python)
+    if stamp is None:
         return ""
     kept = _versions.get(python)
     if kept is not None and kept[0] == stamp:
         return kept[1]
     try:
         probe = subprocess.run(
-            [python, "-c", _VERSION_PROBE], capture_output=True, text=True, timeout=10,
-            stdin=subprocess.DEVNULL,
+            [python, "-c", _VERSION_PROBE], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, timeout=10, stdin=subprocess.DEVNULL,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
         return ""
     version = probe.stdout.strip() if probe.returncode == 0 else ""
-    if version:
+    if version and _revision(python) == stamp:
         _versions[python] = (stamp, version)
     return version

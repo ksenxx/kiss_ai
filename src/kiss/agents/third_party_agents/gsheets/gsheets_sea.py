@@ -12,8 +12,8 @@ against ``https://sheets.googleapis.com/v4`` and listed through the
 Drive v3 ``files`` endpoint.
 
 The Sheets REST API has no inbound message stream, so this adapter is
-outbound-only: ``poll_messages`` always returns no messages and poll
-mode is disabled (``main`` passes ``make_backend=None``).
+outbound-only: poll mode is disabled (``main`` passes
+``make_backend=None``).
 
 Usage::
 
@@ -33,6 +33,7 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     BaseChannelAgent,
     ToolMethodBackend,
     channel_main,
+    dump_bounded,
 )
 from kiss.agents.third_party_agents._google_oauth import GoogleSession, is_connected
 from kiss.agents.third_party_agents._google_oauth import (
@@ -144,8 +145,9 @@ class GoogleSheetsChannelBackend(ToolMethodBackend):
 
     Talks to ``sheets.googleapis.com`` (and Drive v3 for listing) through
     a :class:`GoogleSession`, which signs each request with the user's
-    Google token.  Outbound-only: there is no inbound message stream, so
-    :meth:`poll_messages` always returns no messages.
+    Google token.  Outbound-only: there is no inbound message stream.
+    A result of more than 8,000 characters is cut inside its values
+    and says ``"truncated": true`` (:func:`dump_bounded`).
     """
 
     def __init__(self) -> None:
@@ -215,20 +217,48 @@ class GoogleSheetsChannelBackend(ToolMethodBackend):
             f"/values/{quote(range_a1, safe='')}{suffix}"
         )
 
-    def poll_messages(
-        self, channel_id: str, oldest: str, limit: int = 10
-    ) -> tuple[list[dict[str, Any]], str]:
-        """Return no messages: the Sheets REST API has no inbound message stream.
-
-        Args:
-            channel_id: Ignored.
-            oldest: Cursor, returned unchanged.
-            limit: Ignored.
+    def _write_values(
+        self,
+        spreadsheet_id: str,
+        range_a1: str,
+        values_json: str,
+        value_input_option: str,
+        *,
+        append: bool,
+    ) -> str:
+        """Write cell values over a range, or (*append*) after the last row of its table.
 
         Returns:
-            ``([], oldest)``.
+            JSON string with ok status, updated_range and updated_cells.
         """
-        return [], oldest
+        try:
+            err = _bad_segment(spreadsheet_id, "spreadsheet_id") or _bad_segment(
+                range_a1, "range_a1"
+            )
+            if err:
+                return err
+            values, parse_err = _parse_values_json(values_json)
+            if values is None:
+                return json.dumps({"ok": False, "error": parse_err})
+            resp = self._request(
+                "POST" if append else "PUT",
+                self._values_url(spreadsheet_id, range_a1, ":append" if append else ""),
+                params={"valueInputOption": value_input_option},
+                payload={"values": values},
+            )
+            if not resp["ok"]:
+                return json.dumps(resp)
+            result = resp["result"]
+            updates = result.get("updates", {}) if append else result
+            return json.dumps(
+                {
+                    "ok": True,
+                    "updated_range": updates.get("updatedRange", ""),
+                    "updated_cells": updates.get("updatedCells", 0),
+                }
+            )
+        except Exception as e:
+            return json.dumps({"ok": False, "error": str(e)})
 
     def gsheets_create_spreadsheet(self, title: str, sheet_titles: str = "") -> str:
         """Create a new Google Sheets spreadsheet.
@@ -298,14 +328,15 @@ class GoogleSheetsChannelBackend(ToolMethodBackend):
                         "columns": grid.get("columnCount", 0),
                     }
                 )
-            return json.dumps(
+            return dump_bounded(
                 {
                     "ok": True,
                     "spreadsheet_id": sheet.get("spreadsheetId", ""),
                     "title": sheet.get("properties", {}).get("title", ""),
                     "sheets": sheets,
-                }
-            )[:8000]
+                },
+                indent=None,
+            )
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -330,13 +361,14 @@ class GoogleSheetsChannelBackend(ToolMethodBackend):
             if not resp["ok"]:
                 return json.dumps(resp)
             result = resp["result"]
-            return json.dumps(
+            return dump_bounded(
                 {
                     "ok": True,
                     "range": result.get("range", ""),
                     "values": result.get("values", []),
-                }
-            )[:8000]
+                },
+                indent=None,
+            )
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -360,33 +392,9 @@ class GoogleSheetsChannelBackend(ToolMethodBackend):
         Returns:
             JSON string with ok status and the update counts.
         """
-        try:
-            err = _bad_segment(spreadsheet_id, "spreadsheet_id") or _bad_segment(
-                range_a1, "range_a1"
-            )
-            if err:
-                return err
-            values, parse_err = _parse_values_json(values_json)
-            if values is None:
-                return json.dumps({"ok": False, "error": parse_err})
-            resp = self._request(
-                "PUT",
-                self._values_url(spreadsheet_id, range_a1),
-                params={"valueInputOption": value_input_option},
-                payload={"values": values},
-            )
-            if not resp["ok"]:
-                return json.dumps(resp)
-            result = resp["result"]
-            return json.dumps(
-                {
-                    "ok": True,
-                    "updated_range": result.get("updatedRange", ""),
-                    "updated_cells": result.get("updatedCells", 0),
-                }
-            )
-        except Exception as e:
-            return json.dumps({"ok": False, "error": str(e)})
+        return self._write_values(
+            spreadsheet_id, range_a1, values_json, value_input_option, append=False
+        )
 
     def gsheets_append_values(
         self,
@@ -409,33 +417,9 @@ class GoogleSheetsChannelBackend(ToolMethodBackend):
         Returns:
             JSON string with ok status and the appended range.
         """
-        try:
-            err = _bad_segment(spreadsheet_id, "spreadsheet_id") or _bad_segment(
-                range_a1, "range_a1"
-            )
-            if err:
-                return err
-            values, parse_err = _parse_values_json(values_json)
-            if values is None:
-                return json.dumps({"ok": False, "error": parse_err})
-            resp = self._request(
-                "POST",
-                self._values_url(spreadsheet_id, range_a1, ":append"),
-                params={"valueInputOption": value_input_option},
-                payload={"values": values},
-            )
-            if not resp["ok"]:
-                return json.dumps(resp)
-            updates = resp["result"].get("updates", {})
-            return json.dumps(
-                {
-                    "ok": True,
-                    "updated_range": updates.get("updatedRange", ""),
-                    "updated_cells": updates.get("updatedCells", 0),
-                }
-            )
-        except Exception as e:
-            return json.dumps({"ok": False, "error": str(e)})
+        return self._write_values(
+            spreadsheet_id, range_a1, values_json, value_input_option, append=True
+        )
 
     def gsheets_clear_values(self, spreadsheet_id: str, range_a1: str) -> str:
         """Clear cell values in a range (formatting is kept).
@@ -530,9 +514,9 @@ class GoogleSheetsChannelBackend(ToolMethodBackend):
             resp = self._request("POST", url, payload={"requests": requests_list})
             if not resp["ok"]:
                 return json.dumps(resp)
-            return json.dumps(
-                {"ok": True, "replies": resp["result"].get("replies", [])}
-            )[:8000]
+            return dump_bounded(
+                {"ok": True, "replies": resp["result"].get("replies", [])}, indent=None
+            )
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -562,9 +546,9 @@ class GoogleSheetsChannelBackend(ToolMethodBackend):
             )
             if not resp["ok"]:
                 return json.dumps(resp)
-            return json.dumps(
-                {"ok": True, "files": resp["result"].get("files", [])}
-            )[:8000]
+            return dump_bounded(
+                {"ok": True, "files": resp["result"].get("files", [])}, indent=None
+            )
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 

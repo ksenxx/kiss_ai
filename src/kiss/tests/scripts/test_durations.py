@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.kiss_tmp import kiss_tmp_dir
 from kiss.scripts import durations, impacted_tests
 
@@ -49,8 +50,15 @@ def test_record_durations_merges_under_the_lock_and_load_tolerates_junk(tmp_path
         ' "f.py": NaN, "g.py": -1, "h.py": 1e999, "i.py": 1' + "0" * 400 + "}"
     )
     assert durations.load_durations(path) == {"a.py": 2.0}
+    # Audit K1-12: the merge was staged as durations.tmp, over a file of that name.
+    unrelated = path.with_suffix(".tmp")
+    unrelated.write_text("somebody's")
     durations.record_durations(path, {"z.py": 0.5})
     assert durations.load_durations(path) == {"a.py": 2.0, "z.py": 0.5}
+    assert unrelated.read_text() == "somebody's"
+    assert sorted(p.name for p in path.parent.iterdir()) == [
+        "durations.json", "durations.lock", "durations.tmp",
+    ]
 
 
 def test_durations_path_prefers_the_env_then_the_agents_temp_directory(
@@ -82,6 +90,30 @@ def test_the_suite_records_its_file_durations_for_the_next_split(tmp_path: Path)
     # The next --splits of that file is balanced by what was recorded.
     commands = impacted_tests.split_commands([Path(__file__)], 2, durations=recorded)
     assert commands == [f"uv run pytest -q -p no:cacheprovider --timeout=600 {ME}"]
+
+
+def test_a_stalled_recorder_or_a_pipe_at_the_store_does_not_hold_the_session(
+    tmp_path: Path,
+) -> None:
+    """Audit K1-4: the end of a session waited without limit for the store, past every test."""
+    store = tmp_path / "durations.json"
+    peer = '{"src/kiss/tests/test_peer.py": 1.5}'
+    store.write_text(peer)
+    env = {**os.environ, "KISS_TEST_DURATIONS": str(store)}
+    # A session that stalled in its merge holds the lock: this one ends without
+    # recording its own figures, and what the store holds stays as it is.
+    with exclusive_file_lock(store.with_suffix(".lock")):
+        run = _run_session(env)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert store.read_text() == peer
+    if not hasattr(os, "mkfifo"):
+        return
+    # A named pipe nobody writes to is no store to wait on: it is replaced by one.
+    store.unlink()
+    os.mkfifo(store)
+    run = _run_session(env)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert store.is_file() and list(durations.load_durations(store)) == [ME]
 
 
 def test_the_suite_keeps_its_durations_in_the_temp_directory_it_started_in(tmp_path: Path) -> None:

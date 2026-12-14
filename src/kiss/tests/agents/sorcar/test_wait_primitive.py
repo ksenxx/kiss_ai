@@ -67,8 +67,9 @@ def test_wait_until_returns_when_the_log_matches(tmp_path: Path) -> None:
     assert time.monotonic() - before < 10
     assert "running (pid" in report and "READY now" in report
     # "[" does not compile; a NUL or a lone surrogate cannot reach the matcher child as a
-    # program argument (the child was never started and the wait ran to its deadline).
-    for bad in ("[", "READY|\x00", "READY|\ud800"):
+    # program argument (the child was never started and the wait ran to its deadline); a
+    # repeat count too large and groups nested too deep raised out of the tool.
+    for bad in ("[", "READY|\x00", "READY|\ud800", "a{5000000000}", "(" * 900 + ")" * 900):
         assert tools.bash_job(job, action="wait", until=bad, timeout_seconds=1).startswith(
             "Error: until is not a valid regular expression"
         )
@@ -114,6 +115,36 @@ def test_log_matches_searches_the_whole_log(tmp_path: Path) -> None:
     # Anchored to the start of the whole log, not of the appended tail.
     assert _log_matches(log, re.compile(r"\AEND")) is False
     assert _log_matches(tmp_path / "missing.log", re.compile("END")) is False
+
+
+def test_the_matcher_takes_no_module_from_the_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Neither matcher interpreter imports a module planted in the working directory.
+
+    ``python -c`` looks there first, and the owner's matcher runs
+    unconfined in a folder the owner may share with another user of the
+    machine: the supervisor imports ``threading``, the worker ``kiss``.
+    """
+    marker = tmp_path / "imported"
+    planted = tmp_path / "shared"
+    (planted / "kiss").mkdir(parents=True)
+    for module in (planted / "threading.py", planted / "kiss" / "__init__.py"):
+        module.write_text(f"open({str(marker)!r}, 'a').write(__name__ + '\\n')\n")
+    log = tmp_path / "job.log"
+    log.write_text("READY\n")
+    monkeypatch.chdir(planted)
+    matcher = _start_log_matcher(log, re.compile("READY"))
+    try:
+        status = matcher.wait(timeout=30)
+    finally:
+        if matcher.poll() is None:
+            kill_process_tree(matcher)
+            matcher.wait()
+        assert matcher.stdin is not None
+        matcher.stdin.close()
+    assert not marker.exists(), f"the matcher imported {marker.read_text().split()}"
+    assert status == 0
 
 
 def test_wait_until_still_ends_at_exit_or_deadline(tmp_path: Path) -> None:

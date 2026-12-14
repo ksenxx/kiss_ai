@@ -275,6 +275,35 @@ function testTabLeavesTheMenu() {
   console.log('ok: Tab closes the menu and hands the keys back');
 }
 
+/**
+ * The focus leaving the menu with no key and no pointer (a voice wake
+ * focuses the composer) closes it too: left open, it took the Home /
+ * End / arrow keys typed into the composer and pulled the focus back
+ * onto a menu item.
+ */
+function testFocusLeavingClosesTheMenu() {
+  const win = makeDom();
+  const composer = win.document.createElement('textarea');
+  win.document.body.appendChild(composer);
+  let closedCalls = 0;
+  showSortMenu(win, [], () => closedCalls++);
+  assert.strictEqual(win.TreeContextMenu.isOpen(), true);
+  composer.focus();
+  assert.ok(!isOpen(win), 'the focus elsewhere closes the menu');
+  assert.strictEqual(win.TreeContextMenu.isOpen(), false);
+  assert.strictEqual(closedCalls, 1, 'the closed callback fires once');
+  assert.ok(key(win, composer, 'Home'), 'Home is the composer\'s again');
+  assert.strictEqual(win.document.activeElement, composer);
+  // The submenu is part of the menu: the focus entering it closes
+  // nothing, the focus leaving it closes both.
+  showSortMenu(win, [], () => closedCalls++)[1].click();
+  assert.ok(isOpen(win) && subOpen(win));
+  composer.focus();
+  assert.ok(!isOpen(win) && !subOpen(win));
+  assert.strictEqual(closedCalls, 2);
+  console.log('ok: the focus leaving the menu closes it');
+}
+
 function testDismissal() {
   const win = makeDom();
   let closedCalls = 0;
@@ -627,6 +656,7 @@ function main() {
   testViewportClamping();
   testKeyboardNavigation();
   testTabLeavesTheMenu();
+  testFocusLeavingClosesTheMenu();
   testDismissal();
   testSubmenuWithPointer();
   testSubmenuWithKeyboard();

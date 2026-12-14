@@ -493,6 +493,96 @@ test('the move drops an unsaved custom-model edit and the update status first', 
   win.close();
 });
 
+test("the changes typed into a custom-model edit wait for their machine when another surface's pick moves the sheet", () => {
+  const {win, posted} = pickerPage();
+  click(win, byId(win, 'settings-btn'));
+  send(win, {type: 'configData', config: {}, apiKeys: {}, machine: 'laptop'});
+  const model = endpoint => ({name: 'm', endpoint, api_key: '', headers: ''});
+  const laptopList = {type: 'myModelsData', models: [model('http://old/v1')]};
+  send(win, laptopList);
+  click(win, win.document.querySelector('.custom-model-edit-btn'));
+  edit(win, 'cfg-custom-endpoint', 'http://typed/v1');
+  const from = posted.length;
+  const boxes = () => [
+    byId(win, 'cfg-custom-model-name').value,
+    byId(win, 'cfg-custom-endpoint').value,
+    byId(win, 'custom-model-save-btn').style.display,
+  ];
+
+  // gpu-box has a model of that name: it is not given the draft.
+  send(win, {type: 'machineChanged', machine: 'gpu-box'});
+  assert.deepStrictEqual(boxes(), ['', '', 'none']);
+  send(win, {
+    type: 'myModelsData',
+    forwarded: true,
+    machine: 'gpu-box',
+    models: [model('http://gpu/v1')],
+  });
+  assert.deepStrictEqual(boxes(), ['', '', 'none']);
+
+  // Back on this daemon, its list reopens the edit as it was typed:
+  // also after the sheet left and came back once more before the list.
+  send(win, {type: 'machineChanged', machine: ''});
+  assert.deepStrictEqual(boxes(), ['', '', 'none'], 'not before the list');
+  send(win, {type: 'machineChanged', machine: 'gpu-box'});
+  send(win, {type: 'machineChanged', machine: ''});
+  send(win, laptopList);
+  assert.deepStrictEqual(boxes(), ['m', 'http://typed/v1', '']);
+  const sent = posted.slice(from).map(m => m.type);
+  assert.ok(!sent.includes('saveMyModel'), 'nothing was saved unasked');
+  assert.ok(!sent.includes('saveConfig'), "nor as this daemon's endpoint");
+
+  // Closing asks about it, as about any typed edit.
+  click(win, byId(win, 'settings-panel-close'));
+  assert.ok(byId(win, 'settings-panel').classList.contains('open'));
+
+  // Moved once more and closed there, the sheet is this daemon's again
+  // and its list brings the draft back unseen: a reopening for gpu-box
+  // keeps it for this daemon as the move did.
+  send(win, {type: 'machineChanged', machine: 'gpu-box'});
+  click(win, byId(win, 'settings-panel-close'));
+  assert.ok(!byId(win, 'settings-panel').classList.contains('open'));
+  send(win, laptopList);
+  click(win, byId(win, 'settings-btn'));
+  assert.deepStrictEqual(boxes(), ['', '', 'none']);
+  send(win, {type: 'machineChanged', machine: ''});
+  send(win, laptopList);
+  assert.deepStrictEqual(boxes(), ['m', 'http://typed/v1', '']);
+
+  // A name typed before the list came stands, so the draft waits; the
+  // edit begun over it is the newer one, and the one a move keeps.
+  send(win, {type: 'machineChanged', machine: 'gpu-box'});
+  send(win, {type: 'machineChanged', machine: ''});
+  edit(win, 'cfg-custom-model-name', 'x');
+  send(win, laptopList);
+  assert.deepStrictEqual(boxes(), ['x', '', 'none']);
+  click(win, win.document.querySelector('.custom-model-edit-btn'));
+  edit(win, 'cfg-custom-endpoint', 'http://newer/v1');
+  send(win, {type: 'machineChanged', machine: 'gpu-box'});
+  send(win, {type: 'machineChanged', machine: ''});
+  send(win, laptopList);
+  assert.deepStrictEqual(boxes(), ['m', 'http://newer/v1', '']);
+  assert.ok(!posted.slice(from).some(m => m.type === 'saveMyModel'));
+
+  // An Add pressed before the list came sends its own model only: no
+  // list has said yet that `m` is gone, so the edit's draft still waits.
+  send(win, {type: 'machineChanged', machine: 'gpu-box'});
+  send(win, {type: 'machineChanged', machine: ''});
+  edit(win, 'cfg-custom-model-name', 'new');
+  click(win, byId(win, 'custom-model-add-btn'));
+  assert.deepStrictEqual(boxes(), ['', '', 'none']);
+  send(win, {
+    type: 'myModelsData',
+    models: [model('http://old/v1'), {...model(''), name: 'new'}],
+  });
+  assert.deepStrictEqual(boxes(), ['m', 'http://newer/v1', '']);
+  assert.deepStrictEqual(
+    ofType(posted.slice(from), 'saveMyModel').map(m => m.name),
+    ['new'],
+  );
+  win.close();
+});
+
 test("a task for a registered machine runs with that machine's web-tools setting", () => {
   const {win, posted} = pickerPage();
   // This daemon's settings came (pickerPage): the toggle is known.

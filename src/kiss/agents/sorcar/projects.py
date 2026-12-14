@@ -14,9 +14,9 @@ mean:
   name follows the product's setting, also when that changes later
   (:func:`settings_overrides`);
 * a task of a chat in a project runs with those overrides on top of the
-  configuration (:func:`config_with`) and reads the project's API keys
-  and switches instead of the daemon's (:func:`overlay_fields`, the
-  values of ``kiss.core.config.run_overlay``);
+  configuration (:func:`config_with`) and reads the project's API keys,
+  switches and refusal fallback model instead of the daemon's
+  (:func:`overlay_fields`, the values of ``kiss.core.config.run_overlay``);
 * a task whose command names no folder or no model takes its project's
   default one before the product's (:func:`run_settings`).
 
@@ -53,6 +53,7 @@ its chats, and most projects fit in one page.
 CONFIG_KEYS: tuple[str, ...] = (
     "default_work_dir",
     "default_model",
+    "refusal_fallback_model",
     "max_budget",
     "use_web_browser",
     "use_memory",
@@ -76,11 +77,22 @@ _OVERLAY_FIELDS = {
     "summaries": "summaries",
     "claude_code_use_subscription": "claude_code_use_subscription",
     "codex_use_subscription": "codex_use_subscription",
+    "refusal_fallback_model": "refusal_fallback_model",
 }
 """The ``kiss.core.config.Config`` field a run reads each of these settings from."""
 
 _OWNER_SWITCHES = ("chrome_bridge", "claude_code_use_subscription", "codex_use_subscription")
 """The switches that put something of the machine owner's to use: their Chrome, their plans."""
+
+SOUND_KEYS: tuple[str, ...] = ("send_sound", "finish_sound", "victory_sound")
+"""A project's say on the chat sounds: preferences of the page, stored as the page sends them.
+
+``send_sound`` and ``finish_sound`` are the page's "Play message sent
+sound" and "Play chat finished sound".  ``victory_sound`` is the one
+box there was for both: a page reads it for the sound a project does
+not name (``media/main.js`` ``projectSound``) and sends the two in its
+place when the project is saved (``media/projects.js`` ``ownSettings``).
+"""
 
 
 def product_key(key: str) -> str:
@@ -131,9 +143,10 @@ def settings_overrides(
     The page sends what the project overrides already and what the user
     set in its panel; a setting the user left alone is absent
     (``media/projects.js`` ``collectSettings``).  A config key or an API key
-    whose value equals the product's is dropped, and so is an empty
-    text, an unknown key and a value of the wrong type; what is left is
-    what the project overrides.
+    whose value equals the product's is dropped (the two read alike, by
+    :func:`_typed`: a model the settings file names between spaces is
+    that model), and so is an empty text, an unknown key and a value of
+    the wrong type; what is left is what the project overrides.
 
     Args:
         raw: The ``settings`` object a client sent.
@@ -141,20 +154,22 @@ def settings_overrides(
         api_keys: The key store's values (``get_current_api_keys()``).
 
     Returns:
-        The settings to store: a subset of :data:`CONFIG_KEYS`,
-        ``victory_sound`` (the page's "Play chat send/receive sounds", a
-        preference of the page under its first name, kept as sent) and
-        ``api_keys`` (name to value) when the project has keys of its own.
+        The settings to store: a subset of :data:`CONFIG_KEYS`, the
+        chat sounds of :data:`SOUND_KEYS` (preferences of the page, each
+        kept as sent) and ``api_keys`` (name to value) when the project
+        has keys of its own.
     """
     if not isinstance(raw, dict):
         return {}
     kept: dict[str, Any] = {}
     for key in CONFIG_KEYS:
         value = _typed(key, raw.get(key))
-        if value is not None and value != "" and value != config.get(product_key(key)):
+        product = _typed(key, config.get(product_key(key)))
+        if value is not None and value != "" and value != product:
             kept[key] = value
-    if isinstance(raw.get("victory_sound"), bool):
-        kept["victory_sound"] = raw["victory_sound"]
+    for key in SOUND_KEYS:
+        if isinstance(raw.get(key), bool):
+            kept[key] = raw[key]
     sent_keys = raw.get("api_keys")
     own_keys = {
         name: value.strip()
@@ -221,14 +236,19 @@ def run_settings(chat_id: str, named: object = None) -> dict[str, Any]:
     Returns:
         :func:`stored_settings` of the run's project
         (:func:`run_project`) minus what is not the runner's to use:
-        ``{}`` for a run in no project.
+        ``{}`` for a run in no project, one deleted since it was read
+        included.
     """
     project = run_project(chat_id, named)
-    settings = stored_settings(project)
     if project is None:
-        return settings
+        return {}
+    # A project deleted since it was read has no creator, which is not the
+    # creator "" (the owner of the machine): the run is in no project.
+    creator = persistence._project_owners([project["id"]]).get(project["id"])
+    if creator is None:
+        return {}
+    settings = stored_settings(project)
     guest = user_context.current()
-    creator = persistence._project_owners([project["id"]]).get(project["id"], "")
     own = creator == (guest.user if guest is not None else "")
     if not own:
         settings.pop("api_keys", None)
@@ -272,12 +292,14 @@ def overlay_fields(settings: dict[str, Any]) -> dict[str, Any]:
 
     Returns:
         The project's API keys under the name of their variable, and the
-        switches of :data:`_OVERLAY_FIELDS` it overrides.
+        settings of :data:`_OVERLAY_FIELDS` it overrides: a switch, or
+        the name of its refusal fallback model.
     """
     fields: dict[str, Any] = dict(_api_keys(settings))
     for key, field in _OVERLAY_FIELDS.items():
-        if isinstance(settings.get(key), bool):
-            fields[field] = settings[key]
+        value = _typed(key, settings.get(key))
+        if value not in (None, ""):
+            fields[field] = value
     return fields
 
 

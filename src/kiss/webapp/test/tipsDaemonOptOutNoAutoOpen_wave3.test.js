@@ -90,7 +90,12 @@ test('without the opt-out the same event opens the tips once per version', () =>
   const event = {type: 'tipsData', tips: TIPS, show: true, version: '9.9'};
   send(win, event);
   const host = tipsWindow(win);
-  assert.ok(host, 'the tips window opens on its own');
+  assert.ok(host, 'the tips open on their own');
+  assert.strictEqual(
+    host.parentElement.id,
+    'chat-panels',
+    'as a row under the chat header, in the flow of the page',
+  );
   assert.strictEqual(
     host.shadowRoot.querySelector('.tips-optout-input').checked,
     false,

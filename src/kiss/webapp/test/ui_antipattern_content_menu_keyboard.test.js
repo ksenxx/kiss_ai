@@ -255,4 +255,28 @@ test('Tab / Shift+Tab out of the menu closes it; the keys then stay with the new
   }
 });
 
+// The focus also leaves the menu with no key and no pointer, when code
+// focuses another control (a voice wake focuses the composer).  Left
+// open, the menu took that control's Home / End / arrow keys and pulled
+// the focus back onto a menu item.
+test("the focus moved to another control closes the menu; the keys are that control's", () => {
+  const win = makeDom();
+  const doc = win.document;
+  const ta = doc.getElementById('ta');
+  const menu = win.ContentContextMenu.installContentContextMenu(doc);
+  assert.strictEqual(menu.isOpen(), false);
+  open(win, doc.getElementById('link'));
+  assert.ok(items(win).includes(active(win)), 'focus is on a menu item');
+  assert.strictEqual(menu.isOpen(), true);
+  ta.focus();
+  assert.strictEqual(
+    items(win).length,
+    0,
+    'the focus elsewhere closed the menu',
+  );
+  assert.strictEqual(menu.isOpen(), false);
+  assert.ok(key(win, ta, 'Home'), "Home is the textarea's again");
+  assert.strictEqual(active(win), ta, 'the focus stays where it went');
+});
+
 report('ui_antipattern_content_menu_keyboard');

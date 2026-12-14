@@ -45,6 +45,7 @@ body runs.
 
 import atexit
 import contextlib
+import ctypes
 import functools
 import http.server
 import json
@@ -52,6 +53,7 @@ import os
 import random
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import sysconfig
@@ -89,6 +91,15 @@ os.environ["BROWSER"] = "true"
 # whole session; the Muse suites opt back in per test with
 # monkeypatch.setenv("KISS_MUSE_AUTH", "1").
 os.environ["KISS_MUSE_AUTH"] = "0"
+
+# A model that refuses a request hands the run to the refusal fallback
+# model of the settings, ``openrouter/minimax/minimax-m4`` by default:
+# with the developer's OpenRouter key in the environment, every test of
+# a refusal would send a paid request there.  The session, and the
+# daemons it spawns, start with none; a test of that fallback names one
+# on ``DEFAULT_CONFIG.refusal_fallback_model``, in ``config.json`` or in
+# a project's settings.
+os.environ["KISS_REFUSAL_FALLBACK_MODEL"] = ""
 
 # A developer's ``CDPATH`` redirects a bare ``cd`` in every shell the tests
 # start, and the shell guards judge such a ``cd`` by it (what follows it is
@@ -313,6 +324,7 @@ from kiss.core import stop_signal, tool_interrupt, user_config  # noqa: E402
 from kiss.core.file_lock import exclusive_file_lock  # noqa: E402
 from kiss.core.kiss_error import KISSError  # noqa: E402
 from kiss.core.processes import suppress_error_dialogs  # noqa: E402
+from kiss.server.helpers import media_bytes, media_dirs  # noqa: E402
 from kiss.tests import subprocess_reaper  # noqa: E402
 
 # A pytest process launched from a hidden window (the Windows full-suite
@@ -354,7 +366,9 @@ DEFAULT_MODEL = "claude-opus-4-6"
 # fcntl semantics, rlimits, signals, systemd, ``chmod``-based permission
 # denial, ``bash`` scripts) skips on Windows with a reason naming the
 # mechanism.  Use ``posix_only(...)`` for the mechanism itself and
-# ``is_root()`` instead of ``os.geteuid() == 0``.
+# ``is_root()`` instead of ``os.geteuid() == 0``.  A test that only needs
+# a file or a directory nobody can read runs on Windows too, inside
+# ``made_unreadable(...)``.
 IS_WINDOWS = sys.platform == "win32"
 
 
@@ -775,6 +789,77 @@ def thread_start_can_be_starved() -> bool:
         return False
 
 
+@contextlib.contextmanager
+def no_descriptor_left() -> Iterator[None]:
+    """Leave the process no free file descriptor for the block: a new one fails (EMFILE).
+
+    The soft ``RLIMIT_NOFILE`` is lowered to the lowest free descriptor
+    number, as it is for a process that has used its descriptors up,
+    and never to 0: ``poll()`` refuses more descriptors than the limit
+    (``EINVAL``), so a limit of 0 ended every thread that polled
+    meanwhile, a test's own HTTP server in ``serve_forever`` among them,
+    and not only the code under test.  A descriptor closed inside the
+    block is free to be taken again.
+    """
+    import resource
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    free = os.open(os.devnull, os.O_RDONLY)
+    os.close(free)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (free, hard))
+    try:
+        yield
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+
+@contextlib.contextmanager
+def made_unreadable(path: Path) -> Iterator[None]:
+    """Keep *path* from being read for the block: a file's content, a directory's names.
+
+    The file is still found, appended to and deleted, and the files of
+    the directory still open, appear, move and go by name.
+
+    POSIX takes the read permission away, which root ignores
+    (:func:`is_root`).  A mode denies nothing on Windows: there the
+    block holds a handle on *path* that shares no reading, so every
+    other open that asks to read it (a listing is one) is a sharing
+    violation, a ``PermissionError``, for an administrator too.  No
+    file is renamed onto one held this way.
+
+    Args:
+        path: An existing file or directory.
+
+    Yields:
+        None while *path* cannot be read.
+    """
+    if sys.platform == "win32":
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.restype = ctypes.c_void_p
+        handle = kernel32.CreateFileW(
+            str(path),
+            0x0001,  # FILE_READ_DATA (FILE_LIST_DIRECTORY): an access the share mode governs
+            0x0002 | 0x0004,  # FILE_SHARE_WRITE | FILE_SHARE_DELETE, and no FILE_SHARE_READ
+            None,
+            3,  # OPEN_EXISTING
+            0x02000000,  # FILE_FLAG_BACKUP_SEMANTICS: without it no directory opens
+            None,
+        )
+        if handle == ctypes.c_void_p(-1).value:  # INVALID_HANDLE_VALUE
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            yield
+        finally:
+            kernel32.CloseHandle(ctypes.c_void_p(handle))
+    else:
+        mode = stat.S_IMODE(path.stat().st_mode)
+        path.chmod(mode & ~0o444)
+        try:
+            yield
+        finally:
+            path.chmod(mode)
+
+
 # Errors a hot reader polling a file that writers atomically replace
 # must retry rather than report as a torn read.  Windows refuses to open
 # the target for the instant ``os.replace`` swaps it in (sharing
@@ -946,6 +1031,26 @@ class PageServer(http.server.ThreadingHTTPServer):
     """
 
     request_queue_size = 128
+
+
+def write_media(root: Path) -> None:
+    """Write the web app's files into ``root/media`` as this installation's daemon serves them.
+
+    The page of ``_build_html()`` names every file of the installation:
+    the released ones, with the parts of the private features filled in,
+    and the files of those features (:func:`kiss.server.helpers.media_bytes`).
+    A static server that serves the released folder alone answers 404 for
+    the others, and ``media/assetLoadGuard.js`` reloads the page three
+    times for a script or a stylesheet it did not get.
+
+    Args:
+        root: The directory the static server serves.
+    """
+    media = root / "media"
+    media.mkdir()
+    for folder in media_dirs():
+        for source in folder.iterdir():
+            (media / source.name).write_bytes(media_bytes(source.name))
 
 
 def goto_retrying_network_change(page, url: str, **goto_kwargs) -> None:
@@ -1460,15 +1565,17 @@ def _isolated_shared_config() -> Iterator[None]:
     override_names = ("CONFIG_DIR", "CONFIG_PATH")
     module_dict = vars(user_config)
     saved_overrides = {name: module_dict[name] for name in override_names if name in module_dict}
-    # api_keys.env is the canonical API-key store, written by
+    # api_keys.env.kpq and api_keys.env are the canonical API-key store
+    # (sealed, and what is not sealed yet), written by
     # ``save_api_key`` and the legacy-RC key migration inside
-    # ``load_api_keys``.  Like ``config.json`` it lives in the
+    # ``load_api_keys``.  Like ``config.json`` they live in the
     # session-shared ``KISS_HOME``, so a test that saves or migrates a
     # key without redirecting ``CONFIG_DIR`` would otherwise leak that
     # key into every later test's loads.
     shared_files = (
         Path(_test_kiss_home) / "config.json",
         Path(_test_kiss_home) / "api_keys.env",
+        Path(_test_kiss_home) / "api_keys.env.kpq",
     )
     saved_contents: dict[Path, bytes | None] = {}
     for shared in shared_files:
@@ -1541,6 +1648,27 @@ def _stopped_chrome_bridge(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     chrome_bridge = sys.modules.get("kiss.agents.sorcar.chrome_bridge")
     if chrome_bridge is not None:  # never imported: no bridge was started
         chrome_bridge.ChromeBridge.shutdown()
+
+
+@pytest.fixture
+def empty_history() -> None:
+    """Start the test with no rows in the session's shared task history.
+
+    The whole pytest process shares one ``KISS_HOME`` (see the top of
+    this file), so a test that lists "every recent run", or whose
+    numbers the scored estimates of earlier tasks correct (the ``/eta``
+    agent's), would also see the rows earlier tests persisted, in
+    whatever order they ran.  Earlier agent runs also leave ``events``
+    rows that reference their ``task_history`` rows (the foreign key is
+    enforced), so the writer thread is drained and the events go first,
+    under the write lock the writer also takes.
+    """
+    _th._flush_chat_events()
+    db = _th._get_db()
+    with _th._rw_lock.write_lock():
+        db.execute("DELETE FROM events")
+        db.execute("DELETE FROM task_history")
+        db.commit()
 
 
 @pytest.fixture

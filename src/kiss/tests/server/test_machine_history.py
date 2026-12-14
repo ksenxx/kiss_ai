@@ -6,7 +6,7 @@
 
 A local daemon runs in this process and a remote one in its own process
 (:mod:`kiss.tests.remote_daemon`).  With the remote registered through
-:func:`kiss.agents.sorcar.machines.add_machine`, the local daemon's
+:func:`kiss.agents.sorcar.machines.add_and_introduce`, the local daemon's
 ``getHistory`` reply carries the union of both histories, each remote
 row stamped with its machine, a task present on both machines listed
 once (the local copy), and the registered machine names for the
@@ -28,6 +28,7 @@ from unittest import IsolatedAsyncioTestCase
 
 from kiss.agents.sorcar import machines as mach
 from kiss.agents.sorcar import persistence as th
+from kiss.core.user_config import save_config
 from kiss.core.utils import unlink_waiting_for_holders
 from kiss.server import sidebar_panels
 from kiss.server.web_server import RemoteAccessServer
@@ -39,8 +40,8 @@ from kiss.tests.server.conftest import redirect_persistence, restore_persistence
 ID_SHARED = "c" * 32
 
 
-class TestMachineHistory(IsolatedAsyncioTestCase):
-    """One local daemon, one remote daemon, one registry."""
+class MachineHistoryCase(IsolatedAsyncioTestCase):
+    """One local daemon, one remote daemon, one registry: what the suites of CHATS share."""
 
     async def asyncSetUp(self) -> None:
         # Cleanups, each registered as its resource starts, not asyncTearDown:
@@ -82,7 +83,7 @@ class TestMachineHistory(IsolatedAsyncioTestCase):
             ],
         )
         self.addCleanup(self.remote.stop)
-        await asyncio.to_thread(mach.add_machine, "box", self.remote.url, "pw-remote")
+        await asyncio.to_thread(mach.add_and_introduce, "box", self.remote.url, "pw-remote")
 
         certfile = Path(self.tmpdir) / "cert.pem"
         keyfile = Path(self.tmpdir) / "key.pem"
@@ -129,6 +130,53 @@ class TestMachineHistory(IsolatedAsyncioTestCase):
                 pass
             await asyncio.sleep(0.05)
         self.fail(f"remote database redirect was not acknowledged: {expected}")
+
+    async def _answers_while_a_write_is_stuck(self, name: str, remote: RemoteDaemon) -> None:
+        """Check that machine *name*, daemon *remote*, answers while its daemon waits to write."""
+        machine = next(m for m in mach.load_machines() if m.name == name)
+        alpha = remote.task_ids["chat-r/remote alpha"]
+        holder = sqlite3.connect(remote.home / "history.db", isolation_level=None)
+        self.addCleanup(holder.close)
+        holder.execute("UPDATE task_history SET cost = 2.5 WHERE id = ?", (alpha,))
+        holder.execute("BEGIN IMMEDIATE")
+        holder.execute("UPDATE task_history SET cost = 99 WHERE id = ?", (alpha,))
+        # On a lane of its own: a connection's commands are served one at a
+        # time, and this one is not done until the database is free.
+        favorite = {"type": "setFavorite", "taskId": alpha, "isFavorite": True}
+        await asyncio.to_thread(mach.link_for(machine, "writer").request, favorite, "")
+        await asyncio.sleep(1.0)  # the daemon's write now waits for the database
+
+        link = mach.link_for(machine)
+        page = await asyncio.to_thread(mach.fetch_history, machine, "", "", mach.HISTORY_PAGE)
+        usage = await asyncio.to_thread(
+            link.request, {"type": "getTaskUsage", "taskIds": [alpha]}, "taskUsage",
+        )
+        await self._more_answers(link, alpha)
+        await asyncio.to_thread(link.request, {"type": "ping"}, "pong")
+        rows = {s["title"]: s for s in page.rows}
+        self.assertEqual(set(rows), {"remote alpha", "shared task"})
+        self.assertFalse(rows["remote alpha"]["is_favorite"], "the daemon's write was not stuck")
+        self.assertEqual(rows["remote alpha"]["cost"], 2.5)
+        self.assertEqual(usage["tasks"][alpha]["cost"], 2.5)
+
+        holder.execute("ROLLBACK")
+        # The daemon's write lands once the database is free.
+        for _ in range(100):
+            page = await asyncio.to_thread(mach.fetch_history, machine, "", "", mach.HISTORY_PAGE)
+            if any(s["is_favorite"] for s in page.rows):
+                break
+            await asyncio.sleep(0.1)
+        self.assertEqual([s["title"] for s in page.rows if s["is_favorite"]], ["remote alpha"])
+
+    async def _more_answers(self, link: mach.MachineLink, task_id: str) -> None:
+        """Ask over *link* what else a machine answers about *task_id* while its write is stuck.
+
+        Nothing here; a suite of a daemon with more commands asks them.
+        """
+
+
+class TestMachineHistory(MachineHistoryCase):
+    """The CHATS panel lists the tasks of both machines."""
 
     async def test_history_merges_both_machines_without_duplicates(self) -> None:
         """Every machine's tasks are listed once, stamped, with the filter names."""
@@ -236,9 +284,14 @@ class TestMachineHistory(IsolatedAsyncioTestCase):
 
     async def test_a_daemon_registered_with_itself_does_not_recurse(self) -> None:
         """A machine pointing back at this daemon adds nothing and never loops."""
-        await asyncio.to_thread(
-            mach.add_machine, "self", f"https://127.0.0.1:{self.server.port}", "",
+        # A machine is added with the remote password of its daemon: this
+        # daemon gets one (the shared config.json is restored after the test).
+        save_config({"remote_password": "pw-self"})
+        added = await asyncio.to_thread(
+            mach.add_and_introduce, "self", f"https://127.0.0.1:{self.server.port}", "pw-self",
         )
+        # The entry holds the key the daemon answered with: this machine's own.
+        self.assertEqual(mach.key_fingerprint(added.machine.key), mach.own_fingerprint())
         reply = await self._history()
         self.assertEqual(reply["machines"], ["box", "self"])
         self.assertEqual(
@@ -262,7 +315,7 @@ class TestMachineHistory(IsolatedAsyncioTestCase):
 
     async def test_without_machines_the_reply_is_local_only(self) -> None:
         """An empty registry: local rows, no stamps, an empty machine list."""
-        self.assertTrue(mach.remove_machine("box"))
+        self.assertIsNotNone(mach.remove_and_tell("box"))
         reply = await self._history()
         self.assertEqual(reply["machines"], [])
         self.assertEqual(
@@ -274,15 +327,17 @@ class TestMachineHistory(IsolatedAsyncioTestCase):
     async def test_the_reply_labels_an_address_named_machine_by_its_host_name(self) -> None:
         """A machine registered by its address is labelled by the host name of its history reply."""
         mach._hosts.clear()
-        await asyncio.to_thread(mach.add_machine, "", self.remote.url, "pw-remote")
+        # The daemon of ``box`` added again by its address alone: a machine
+        # has one entry (it is known by its key), so this one replaces ``box``.
+        await asyncio.to_thread(mach.add_and_introduce, "", self.remote.url, "pw-remote")
         host = socket.gethostname().split(".")[0]
         reply = await self._history()
-        self.assertEqual(reply["machines"], ["box", "127.0.0.1"])
-        self.assertEqual(reply["machineLabels"], {"box": "box", "127.0.0.1": host})
+        self.assertEqual(reply["machines"], ["127.0.0.1"])
+        self.assertEqual(reply["machineLabels"], {"127.0.0.1": host})
         # The label outlives the machine: the host name of its last reply.
         self.remote.stop()
         reply = await self._history()
-        self.assertEqual(reply["machineLabels"], {"box": "box", "127.0.0.1": host})
+        self.assertEqual(reply["machineLabels"], {"127.0.0.1": host})
 
     async def test_a_machine_that_stops_answering_keeps_its_rows(self) -> None:
         """The rows a machine last answered with stay listed while it is down."""
@@ -309,73 +364,11 @@ class TestMachineHistory(IsolatedAsyncioTestCase):
         change it has not committed (a history sync merging a delta, a CLI run), so a
         write of the machine's daemon waits for the database, as the process's writer.
         What another daemon's link asks for (``getHistory`` for the CHATS rows,
-        ``getTaskUsage`` for the spend sync, ``getShares`` for the share dialog of a
-        row) reads the last committed state and waits for neither: each answers within
-        the link's ``REQUEST_TIMEOUT`` (the link raises otherwise), and the daemon
-        keeps answering a ``ping``.
+        ``getTaskUsage`` for the spend sync) reads the last committed state and waits
+        for neither: each answers within the link's ``REQUEST_TIMEOUT`` (the link
+        raises otherwise), and the daemon keeps answering a ``ping``.
         """
         await self._answers_while_a_write_is_stuck("box", self.remote)
-
-    async def test_a_machine_with_a_guest_answers_while_a_write_to_its_history_is_stuck(
-        self,
-    ) -> None:
-        """The same on a machine whose owner lets somebody else sign in.
-
-        The rows of its CHATS page are marked there with whose they are and who they
-        are shared with, read from ``chat_owners``, ``shares`` and the projects: reads
-        that wait for no write either.
-        """
-        shared = await asyncio.to_thread(
-            start_remote_daemon, Path(self.tmpdir) / "shared-home", password="pw-shared",
-            seed=[
-                {"chat_id": "chat-r", "task": "remote alpha"},
-                {"chat_id": "chat-shared", "task": "shared task", "task_id": ID_SHARED},
-            ],
-            config={"allowed_users": ["guest@example.org"]},
-        )
-        self.addCleanup(shared.stop)
-        await asyncio.to_thread(mach.add_machine, "shared-box", shared.url, "pw-shared")
-        await self._answers_while_a_write_is_stuck("shared-box", shared)
-
-    async def _answers_while_a_write_is_stuck(self, name: str, remote: RemoteDaemon) -> None:
-        """Check that machine *name*, daemon *remote*, answers while its daemon waits to write."""
-        machine = next(m for m in mach.load_machines() if m.name == name)
-        alpha = remote.task_ids["chat-r/remote alpha"]
-        holder = sqlite3.connect(remote.home / "history.db", isolation_level=None)
-        self.addCleanup(holder.close)
-        holder.execute("UPDATE task_history SET cost = 2.5 WHERE id = ?", (alpha,))
-        holder.execute("BEGIN IMMEDIATE")
-        holder.execute("UPDATE task_history SET cost = 99 WHERE id = ?", (alpha,))
-        # On a lane of its own: a connection's commands are served one at a
-        # time, and this one is not done until the database is free.
-        favorite = {"type": "setFavorite", "taskId": alpha, "isFavorite": True}
-        await asyncio.to_thread(mach.link_for(machine, "writer").request, favorite, "")
-        await asyncio.sleep(1.0)  # the daemon's write now waits for the database
-
-        link = mach.link_for(machine)
-        page = await asyncio.to_thread(mach.fetch_history, machine, "", "", mach.HISTORY_PAGE)
-        usage = await asyncio.to_thread(
-            link.request, {"type": "getTaskUsage", "taskIds": [alpha]}, "taskUsage",
-        )
-        shares = await asyncio.to_thread(
-            link.request, {"type": "getShares", "kind": "task", "id": alpha}, "shares",
-        )
-        await asyncio.to_thread(link.request, {"type": "ping"}, "pong")
-        self.assertEqual((shares["shares"], shares.get("error")), ([], None))
-        rows = {s["title"]: s for s in page.rows}
-        self.assertEqual(set(rows), {"remote alpha", "shared task"})
-        self.assertFalse(rows["remote alpha"]["is_favorite"], "the daemon's write was not stuck")
-        self.assertEqual(rows["remote alpha"]["cost"], 2.5)
-        self.assertEqual(usage["tasks"][alpha]["cost"], 2.5)
-
-        holder.execute("ROLLBACK")
-        # The daemon's write lands once the database is free.
-        for _ in range(100):
-            page = await asyncio.to_thread(mach.fetch_history, machine, "", "", mach.HISTORY_PAGE)
-            if any(s["is_favorite"] for s in page.rows):
-                break
-            await asyncio.sleep(0.1)
-        self.assertEqual([s["title"] for s in page.rows if s["is_favorite"]], ["remote alpha"])
 
     async def test_a_read_of_several_statements_leaves_no_transaction_open_when_it_fails(
         self,

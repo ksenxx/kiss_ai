@@ -633,7 +633,7 @@ def _pin_env(monkeypatch, name: str) -> None:
 
     ``save_api_key``/``load_api_keys`` write ``os.environ`` directly; a
     later mid-test ``delenv`` would otherwise record the leaked value as
-    its undo and resurrect it at teardown (see the workspace-id tests).
+    its undo and resurrect it at teardown.
     """
     current = os.environ.get(name)
     if current is not None:
@@ -645,6 +645,7 @@ def _pin_env(monkeypatch, name: str) -> None:
 
 def test_key_store_round_trip(tmp_path, monkeypatch) -> None:
     """The settings panel's store persists every AWS field and the daemon start re-imports it."""
+    from kiss.core import key_store
     from kiss.core.user_config import api_keys_env_path, load_api_keys, save_api_key
 
     for field in _AWS_FIELDS:
@@ -658,9 +659,10 @@ def test_key_store_round_trip(tmp_path, monkeypatch) -> None:
 
     for field in _AWS_FIELDS:
         save_api_key(field, "value-" + field)
-    stored = api_keys_env_path().read_text(encoding="utf-8")
+    stored = key_store.read(api_keys_env_path().parent)
     for field in _AWS_FIELDS:
         assert f"export {field}=value-{field}" in stored
+        assert f"value-{field}".encode() not in api_keys_env_path().read_bytes()
         monkeypatch.delenv(field, raising=False)
     load_api_keys()
     for field in _AWS_FIELDS:
@@ -670,7 +672,7 @@ def test_key_store_round_trip(tmp_path, monkeypatch) -> None:
 
     save_api_key("AWS_BEARER_TOKEN_BEDROCK", "")
     save_api_key("AWS_SECRET_ACCESS_KEY", "")
-    assert "AWS_BEARER_TOKEN_BEDROCK" not in api_keys_env_path().read_text(encoding="utf-8")
+    assert "AWS_BEARER_TOKEN_BEDROCK" not in key_store.read(api_keys_env_path().parent)
     assert "AWS_BEARER_TOKEN_BEDROCK" not in os.environ
     assert config_module.DEFAULT_CONFIG.AWS_BEARER_TOKEN_BEDROCK == ""
     assert model_info.bedrock_credentials_configured() is False
@@ -854,13 +856,26 @@ def test_client_reused_until_credentials_change(monkeypatch) -> None:
     assert adapter.client is not first
 
 
-def test_stop_during_the_address_lookup_ends_a_bedrock_request(monkeypatch) -> None:
-    """The Bedrock client's pool is abortable too: a Stop does not wait for the resolver."""
-    _set_aws(monkeypatch)
+@pytest.mark.parametrize(
+    ("bearer", "send_once"),
+    [("bearer-token", False), ("bearer-token", True), ("", True)],
+    ids=["retried", "sent-once", "sent-once-key-pair"],
+)
+def test_stop_during_the_address_lookup_ends_a_bedrock_request(
+    bearer: str, send_once: bool, monkeypatch
+) -> None:
+    """The Bedrock client's pool is abortable too: a Stop does not wait for the resolver.
+
+    Nor does the Stop of a request sent once (the retry of a failed
+    connect): the SDK's Bedrock client, built either way, gives the copy
+    that sends it a pool of its own, which no watchdog cut.
+    """
+    _set_aws(monkeypatch, AWS_ACCESS_KEY_ID="AKIATESTKEY", AWS_SECRET_ACCESS_KEY="test-secret")
     with _bedrock_server() as server:
         monkeypatch.setenv("ANTHROPIC_BEDROCK_BASE_URL", server.base_url)
-        adapter = AnthropicModel(_OPUS, api_key="bearer-token", bedrock=True)
+        adapter = AnthropicModel(_OPUS, api_key=bearer, bedrock=True)
         adapter.initialize("Say ok.")
+        adapter.send_once = send_once
         try:
             error = ended_during_its_lookup(adapter, server.base_url, stopped=True)
         finally:
@@ -1139,7 +1154,6 @@ def test_bedrock_conversation_breakpoint_is_off_with_caching_off(monkeypatch) ->
 
 def test_direct_anthropic_route_unchanged(monkeypatch) -> None:
     """The direct route still sends top-level cache_control and service_tier."""
-    monkeypatch.setattr(config_module.DEFAULT_CONFIG, "ANTHROPIC_WORKSPACE_ID", "")
     with ScriptedAnthropicServer() as server:
         monkeypatch.setenv("ANTHROPIC_BASE_URL", server.base_url)
         adapter = AnthropicModel(
@@ -1188,7 +1202,6 @@ def test_set_model_keeps_each_provider_on_its_own_credential(monkeypatch) -> Non
     from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 
     monkeypatch.delenv("ANTHROPIC_BEDROCK_BASE_URL", raising=False)
-    monkeypatch.setattr(config_module.DEFAULT_CONFIG, "ANTHROPIC_WORKSPACE_ID", "")
     monkeypatch.setattr(config_module.DEFAULT_CONFIG, "ANTHROPIC_API_KEY", "anthropic-token")
     _set_aws(monkeypatch, AWS_BEARER_TOKEN_BEDROCK="bedrock-token")
     agent: Any = SorcarAgent("test-bedrock-switch")
@@ -1455,7 +1468,6 @@ def test_explicit_anthropic_only_fields_never_reach_bedrock(monkeypatch) -> None
 
 def test_direct_route_keeps_an_explicit_cache_control(monkeypatch) -> None:
     """On the Anthropic API a caller's own top-level ``cache_control`` is sent as given."""
-    monkeypatch.setattr(config_module.DEFAULT_CONFIG, "ANTHROPIC_WORKSPACE_ID", "")
     with ScriptedAnthropicServer() as server:
         monkeypatch.setenv("ANTHROPIC_BASE_URL", server.base_url)
         adapter = AnthropicModel(

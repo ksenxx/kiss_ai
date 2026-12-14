@@ -14,9 +14,14 @@ started.
 
 from __future__ import annotations
 
+import ctypes
+import os
 import socket
 import stat
-from collections.abc import Iterator
+import threading
+import time
+from collections.abc import Callable, Iterator
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -24,6 +29,7 @@ import pytest
 from kiss.agents.seas.install import install_sea as sea_module
 from kiss.agents.seas.install.install_sea import (
     InstallSea,
+    InstallStopped,
     find_checkout,
     install_machine,
     install_on_machines,
@@ -201,7 +207,7 @@ def test_named_machines_only_and_the_registry_checks(remotes: Remotes) -> None:
     assert not (remotes.root / "alpha" / "ran").exists()
 
 
-def test_timeouts_are_reported(remotes: Remotes) -> None:
+def test_timeouts_are_reported(remotes: Remotes, tmp_path: Path) -> None:
     """A search or an install that outlives its limit is a failure naming the limit.
 
     The install prints for a minute, and ends once nobody reads it.  Its limit
@@ -222,6 +228,113 @@ def test_timeouts_are_reported(remotes: Remotes) -> None:
         assert install_machine(hang, timeout=1) == (
             f"hang ({hang.ssh}): FAILED: no answer to the checkout search within 1 s."
         )
+    # An ssh that has exited while a process it started keeps its output open has no end
+    # either, and that process is killed with it: asked whether it still ran, the ssh was
+    # reaped, and its group was left alone after that.
+    helper = tmp_path / "helper.pid"
+    config = tmp_path / "ssh_config"
+    config.write_text(
+        f"PermitLocalCommand yes\nLocalCommand /bin/sh -c 'sleep 120 & echo $! > {helper}'\n"
+        + Path(os.environ[SSH_CONFIG_ENV]).read_text()
+    )
+    remotes.env.setenv(SSH_CONFIG_ENV, str(config))
+    assert install_machine(slow, timeout=3) == (
+        f"slow ({slow.ssh}): FAILED: no answer to the checkout search within 3 s."
+    )
+    assert _ends(int(helper.read_text()))
+
+
+def _run_tool(ended_with: list[object]) -> None:
+    """Call the tool on a thread standing in for the task thread; keep how the call ended."""
+    try:
+        ended_with.append(install_on_machines())
+    except BaseException as exc:  # noqa: BLE001 - the injected Stop is a KeyboardInterrupt
+        ended_with.append(exc)
+
+
+def _stopped_tool(started: Callable[[], bool]) -> tuple[threading.Thread, list[object]]:
+    """Run the tool on a thread and, once *started* says so, inject a Stop into that thread.
+
+    Returns:
+        The thread, joined for at most 15 seconds, and how its call ended.
+    """
+    ended_with: list[object] = []
+    tool = threading.Thread(target=_run_tool, args=(ended_with,))
+    tool.start()
+    deadline = time.monotonic() + 60
+    while not started() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    ctypes.pythonapi.PyThreadState_SetAsyncExc(
+        ctypes.c_ulong(tool.ident or 0), ctypes.py_object(KeyboardInterrupt)
+    )
+    tool.join(15)
+    return tool, ended_with
+
+
+def _search_waits_at(pipe: Path, writer: list[int]) -> bool:
+    """Whether a git of the checkout search waits to read *pipe*; *writer* gets its write end."""
+    try:
+        writer.append(os.open(pipe, os.O_WRONLY | os.O_NONBLOCK))
+    except OSError:  # ENXIO: nobody reads the pipe yet
+        return False
+    return True
+
+
+def test_a_stop_ends_the_ssh_in_flight_and_starts_no_install(remotes: Remotes) -> None:
+    """A Stop ends the tool at once, whatever its workers wait for.
+
+    The Stop is an exception raised in the task thread, which waited for the workers
+    inside one blocking call, where none is raised: the run went on until every
+    machine was done (an hour at worst), and a checkout search that ended after the
+    Stop was still followed by the install.
+    """
+    # The search asks git for the checkout's origin, and git waits for a writer of the
+    # named pipe its configuration includes: the search lasts until the test ends it.
+    held = remotes.root / "held"
+    checkout = make_checkout(held, "kiss", "https://github.com/ksenxx/kiss.git")
+    os.mkfifo(held / "gate")
+    git(checkout, "config", "include.path", str(held / "gate"))
+    save_machines([remotes.machine("held")])
+    writer: list[int] = []
+    tool, ended_with = _stopped_tool(partial(_search_waits_at, held / "gate", writer))
+    stopped_in_time = not tool.is_alive()
+    # The search goes on, on the machine.  Git reads its configuration more than once:
+    # an empty file takes the pipe's place first, or git would wait at it again for good.
+    (held / "gate").unlink()
+    (held / "gate").touch()
+    os.close(writer[0])
+    tool.join(120)
+    assert stopped_in_time and isinstance(ended_with[0], KeyboardInterrupt)
+    assert not (held / "ran").exists()  # and no install.sh after it
+
+    # An install that prints until nobody reads it: it ends once the local ssh is gone.
+    busy = remotes.root / "busy"
+    script = make_checkout(busy, "kiss", "https://github.com/ksenxx/kiss.git") / "install.sh"
+    script.write_text(
+        '#!/bin/bash\necho $$ > "$HOME/pid"\nwhile echo installing; do sleep 0.1; done\n'
+    )
+    machine = remotes.machine("busy")
+    save_machines([machine])
+    tool, ended_with = _stopped_tool((busy / "pid").exists)
+    assert not tool.is_alive() and isinstance(ended_with[0], KeyboardInterrupt)
+    assert _ends(int((busy / "pid").read_text()))
+    # A worker told to stop before its first ssh starts none.
+    stop = threading.Event()
+    stop.set()
+    with pytest.raises(InstallStopped):
+        install_machine(machine, stop=stop)
+
+
+def _ends(pid: int) -> bool:
+    """Whether process *pid* is gone within 30 seconds."""
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
 
 
 def test_agent_run_calls_the_tool_once_and_reports(tmp_path: Path, remotes: Remotes) -> None:

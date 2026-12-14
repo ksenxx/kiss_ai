@@ -64,9 +64,10 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from PIL import Image, ImageOps
 
 from kiss.core import tls_certs
-from kiss.core.brand import PRODUCT_NAME
+from kiss.core.brand import BRAND, PRODUCT_NAME
 from kiss.core.config import machine_home, read_remote_urls, remote_url_file
 from kiss.core.file_lock import exclusive_file_lock
+from kiss.core.utils import atomic_write_bytes
 
 SIGNER_CERT_FILE = "profile-signer.pem"
 SIGNER_KEY_FILE = "profile-signer-key.pem"
@@ -86,11 +87,25 @@ def default_url() -> str:
     The tunnel URL when the daemon publishes one (it reaches the phone
     anywhere), else the first LAN URL (same Wi-Fi only), else ``''``
     when the file is missing, names neither or is not the object the
-    daemon writes.
+    daemon writes.  A file the daemon is replacing right now is waited
+    for: this one read is the script's whole answer.
     """
-    urls = read_remote_urls(remote_url_file())
+    urls = read_remote_urls(remote_url_file(), wait=True)
     lan = urls.get("lan")
     return str(urls.get("tunnel") or (lan[0] if isinstance(lan, list) and lan else ""))
+
+
+def _is_web_url(url: str) -> bool:
+    """Return whether *url* is an ``http(s)`` address that names a host and, if any, a real port.
+
+    A host is a name without white space: one of spaces only is no host.
+    """
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        return parts.scheme in ("http", "https") and host.split() == [host] and parts.port != 0
+    except ValueError:  # an unclosed IPv6 bracket, a port that is no number or beyond 65535
+        return False
 
 
 def icon_png(path: Path, background: str) -> bytes:
@@ -231,7 +246,7 @@ def brand_profile(url: str, tls_dir: Path) -> bytes:
         tls_dir: The daemon's TLS directory holding the signing CA (``$KISS_HOME/tls``).
     """
     icon = icon_png(DEFAULT_ICON, DEFAULT_ICON_BACKGROUND)
-    plist = profile_plist(url, PRODUCT_NAME, icon, PRODUCT_NAME)
+    plist = profile_plist(url, BRAND["short_name"], icon, PRODUCT_NAME)
     return sign_profile(plist, *signer_identity(tls_dir))
 
 
@@ -243,7 +258,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add = parser.add_argument
     add("--url", default="", help="address to open (default: this daemon's public URL)")
-    add("--label", default=PRODUCT_NAME, help="name under the icon (default: %(default)s)")
+    add("--label", default=BRAND["short_name"], help="name under the icon (default: %(default)s)")
     add("--icon", type=Path, default=DEFAULT_ICON, help="PNG/JPEG/GIF icon (default: brand icon)")
     add(
         "--icon-background", default=DEFAULT_ICON_BACKGROUND,
@@ -263,7 +278,7 @@ def main(argv: list[str] | None = None) -> int:
     url = args.url or default_url()
     if not url:
         parser.error("no --url given and $KISS_HOME/remote-url.json names no public URL")
-    if urlsplit(url).scheme not in ("http", "https") or not urlsplit(url).netloc:
+    if not _is_web_url(url):
         parser.error(f"--url must be an http(s) URL, got {url!r}")
     if not args.icon.is_file():
         parser.error(f"--icon {args.icon} is not a file")
@@ -274,15 +289,19 @@ def main(argv: list[str] | None = None) -> int:
     plist = profile_plist(url, args.label, icon, args.organization)
     stem = re.sub(r"[^a-z0-9._-]+", "-", args.label.lower()).strip("-.") or "webclip"
     out = args.out or Path(f"{stem}.mobileconfig")
+    # The profile replaces *out* in one step: written in place, two runs for the same
+    # label could leave their profiles interleaved in the file.
     if args.unsigned:
-        out.write_bytes(plist)
+        atomic_write_bytes(out, plist, create_mode=0o666)
         print(f"Wrote unsigned web clip profile for {url} to {out}")
     else:
-        tls_dir = args.tls_dir or machine_home() / "tls"
-        cert, key, ca_cert = signer_identity(tls_dir)
-        out.write_bytes(sign_profile(plist, cert, key, ca_cert))
+        cert, key, ca_cert = signer_identity(args.tls_dir or machine_home() / "tls")
+        atomic_write_bytes(out, sign_profile(plist, cert, key, ca_cert), create_mode=0o666)
         signer = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value
-        issuer = tls_certs.ca_common_name(tls_dir / tls_certs.CA_CERT_FILE)
+        # The CA in the signature: the daemon may have replaced the one in the directory
+        # since.  Named as ``tls_certs.ca_common_name`` names it.
+        names = ca_cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+        issuer = str(names[0].value) if names else tls_certs._CA_COMMON_NAME_PREFIX
         print(f"Wrote signed web clip profile for {url} to {out}")
         print(f"Signed by {signer!s}, issued by {issuer}")
         print("Shows as Verified on a phone that installed that CA (the webapp's /ca.crt).")

@@ -37,6 +37,7 @@ from kiss.tests.server.parallel_agent_harness import (
     finish_response,
     request_text,
 )
+from kiss.tests.server.pause import Pause
 
 _CLASSIFIER_MARKER = "You are a task classifier"
 _TAB = "launch-phase-tab"
@@ -46,6 +47,11 @@ _KEY_FIELDS = (
     "ANTHROPIC_API_KEY",
     "OPENROUTER_API_KEY",
 )
+
+
+def _always(_locals: dict[str, Any]) -> bool:
+    """Hold whichever thread enters."""
+    return True
 
 
 def _verdict_body() -> dict[str, Any]:
@@ -91,7 +97,11 @@ class TestLaunchPhases(unittest.TestCase):
         self.classifier_calls = 0
         # What a test has a client do while the classifier is out, the
         # worker it then joins, and what the agent's turns were sent.
+        # With ``held`` the replay is another thread's, and the
+        # classifier answers once that thread is held.
         self.replayed_meanwhile: tuple[str, str] | None = None
+        self.held: Pause | None = None
+        self.replay = threading.Thread(target=self._replay_meanwhile, daemon=True)
         self.worker: threading.Thread | None = None
         self.agent_requests: list[str] = []
         self._lock = threading.Lock()
@@ -126,13 +136,22 @@ class TestLaunchPhases(unittest.TestCase):
             with self._lock:
                 self.classifier_calls += 1
             if self.replayed_meanwhile is not None:
-                chat_id, task_id = self.replayed_meanwhile
                 self.worker = agent_state.find_by_tab(_TAB).task_thread  # type: ignore[union-attr]
-                self.server._replay_session(chat_id, _TAB, task_id=task_id)
+                if self.held is None:
+                    self._replay_meanwhile()
+                else:
+                    self.replay.start()
+                    self.held.paused.wait(30)
             return _verdict_body()
         with self._lock:
             self.agent_requests.append(request_text(request))
         return finish_response("launch phase done")
+
+    def _replay_meanwhile(self) -> None:
+        """Open the task of ``replayed_meanwhile`` in the tab, as a client's history click does."""
+        assert self.replayed_meanwhile is not None
+        chat_id, task_id = self.replayed_meanwhile
+        self.server._replay_session(chat_id, _TAB, task_id=task_id)
 
     def _cmd(self, *, classify: bool | None = None, **fields: Any) -> dict[str, Any]:
         cmd: dict[str, Any] = {
@@ -209,6 +228,30 @@ class TestLaunchPhases(unittest.TestCase):
         self.assertEqual(self.server._tab_opened_task_ids.get(_TAB), str(other_task))
         self.assertEqual(len(self.agent_requests), 1)
         self.assertNotIn("an older conversation", self.agent_requests[0])
+
+    def test_a_chat_being_opened_in_the_tab_does_not_seed_the_run_admitted_before_it(self) -> None:
+        """The same click, held before it publishes the tab: the tab still shows the run's chat.
+
+        The task that replay pins is the tab's once the replay commits
+        the chat with it.  Pinned before, while the tab's view is the
+        chat of the run, it is taken by the run for the task it
+        continues, and the run is seeded with the other conversation.
+        """
+        other_task, other_chat = th._add_task("an older conversation")
+        self.replayed_meanwhile = (other_chat, str(other_task))
+        self.held = Pause(AgentServer._publish_replay_reopen.__code__, _always)
+        with self.held:
+            self.server._cmd_run(self._cmd(classify=True))
+            self.assertTrue(self.held.paused.wait(60), "the replay never reached its publication")
+            assert self.worker is not None
+            self.worker.join(50)  # a held thread is let go after 60 seconds
+            self.assertFalse(self.worker.is_alive())
+            self.assertEqual(len(self.agent_requests), 1)
+            self.assertNotIn("an older conversation", self.agent_requests[0])
+            self.held.release()
+            self.replay.join(30)
+        with self.server._state_lock:
+            self.assertEqual(self.server._tab_view_locked(_TAB), (other_chat, str(other_task)))
 
 
 if __name__ == "__main__":

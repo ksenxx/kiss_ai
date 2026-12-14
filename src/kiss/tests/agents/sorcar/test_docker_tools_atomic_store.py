@@ -24,6 +24,7 @@ race is pinned with the settrace ``Pause`` on ``DockerManager.Bash``.
 
 import functools
 import hashlib
+import shlex
 import threading
 from collections.abc import Iterator
 from typing import Any
@@ -85,6 +86,23 @@ def user_env() -> Iterator[DockerManager]:
     yield from _attached(user="1000:1000")
 
 
+# Bash's DEBUG trap for every command of a container (``BASH_ENV``): the first command that
+# opens ``$KISS_TARGET`` says so (``/hook/arrived``) and waits there for ``/hook/release``.
+_HOLD_THE_OPEN = (
+    """trap 'case "$BASH_COMMAND" in *">"*KISS_TARGET*) [ -e /hook/arrived ] || """
+    """{ : > /hook/arrived; while [ ! -e /hook/release ]; do sleep 0.05; done; };; esac' DEBUG\n"""
+)
+
+
+@pytest.fixture
+def held_open_env() -> Iterator[DockerManager]:
+    """A manager attached to a container whose commands wait at their open of the target."""
+    for manager in _attached(environment={"BASH_ENV": "/hook/trap.sh"}):
+        hook = shlex.quote(_HOLD_THE_OPEN)
+        manager.Bash(f"mkdir /hook && printf %s {hook} > /hook/trap.sh", "hook")
+        yield manager
+
+
 def _without_python(env: DockerManager, command: str, description: str) -> str:
     """``env.Bash`` with a ``command -v`` that finds nothing: an Edit takes its Perl editor.
 
@@ -117,6 +135,11 @@ def _is_append_piece(frame_locals: dict[str, Any]) -> bool:
 def _is_second_part(frame_locals: dict[str, Any]) -> bool:
     """Whether a ``DockerManager.Bash`` call runs the second of a store's commands."""
     return "(part 2/" in frame_locals["description"]
+
+
+def _is_a_write(frame_locals: dict[str, Any]) -> bool:
+    """Whether a ``DockerManager.Bash`` call runs a command of a ``Write``."""
+    return str(frame_locals["description"]).startswith("Write ")
 
 
 def _write_through(results: list[str], tools: DockerTools, path: str, content: str) -> None:
@@ -166,33 +189,85 @@ def test_a_big_append_lands_whole_in_the_one_file_it_opens(env: DockerManager) -
     earlier file the head, and the Write reported success.  The pieces are staged and one
     command appends them through one open of the target, as ``cat >> target`` would."""
     tools = DockerTools(env.Bash, env.read_bytes)
-    body = ("A" * 72_017 + "\n").encode()
+    big, wrote, refused = "A" * 72_017 + "\n", "Successfully wrote", "is not a regular file"
+    body = big.encode()
     env.Bash(
         "mkdir /tmp/app && cd /tmp/app && : > first && : > second && ln -s first link"
-        " && echo old > file && ln file kept && echo new > fresh && : > gone",
+        " && echo old > file && ln file kept && echo new > fresh && : > gone"
+        " && : > pipe && : > tube",
         "seed",
     )
-    for name, swap, after in (
-        ("link", "ln -sfn second link", {"first": b"", "second": body}),
-        ("file", "mv fresh file", {"kept": b"old\n", "file": b"new\n" + body}),
-        ("gone", "rm gone && mkdir gone", {}),  # the append fails: nothing staged is left
+    for name, text, swap, outcome, after in (
+        ("link", big, "ln -sfn second link", wrote, {"first": b"", "second": body}),
+        ("file", big, "mv fresh file", wrote, {"kept": b"old\n", "file": b"new\n" + body}),
+        # A FIFO now where the file was read (review S3-R1): the ``>>`` waited for its
+        # reader, under the write lock, until the command's deadline; so did one piece's.
+        ("pipe", big, "rm pipe && mkfifo pipe", refused, {}),
+        ("tube", "short\n", "rm tube && mkfifo tube", refused, {}),
+        ("gone", big, "rm gone && mkdir gone", refused, {}),  # nothing staged is left
+        # The staged first piece is gone (audit S3-1): the rest was appended as the whole.
+        ("kept", big, "rm /tmp/.kiss-partial-*", "staged pieces", {"kept": b"old\n"}),
     ):
         with pytest.raises(ToolRedirect) as redirect:  # the Write the agent then makes
-            env.Bash(f"cat >> /tmp/app/{name} <<'EOF'\n{body.decode()}EOF", "append")
+            env.Bash(f"cat >> /tmp/app/{name} <<'EOF'\n{text}EOF", "append")
         results: list[str] = []
         write = redirect.value.arguments
         writer = threading.Thread(
             target=_write_through, args=(results, tools, write["file_path"], write["content"])
         )
-        with Pause(DockerManager.Bash.__code__, _is_second_part) as pause:
+        # The swap precedes the command that opens the target: the last of three, or the only one.
+        at = _is_second_part if text is big else _is_a_write
+        with Pause(DockerManager.Bash.__code__, at) as pause:
             writer.start()
-            assert pause.paused.wait(60), "the append never reached its second command"
+            assert pause.paused.wait(60), "the append never reached the command the swap precedes"
             env.Bash(f"cd /tmp/app && {swap}", "swap")
         writer.join(60)
-        assert not writer.is_alive() and ("Successfully wrote" in results[0]) == bool(after)
+        assert not writer.is_alive() and outcome in results[0], (name, results)
         for stored, data in after.items():
             assert env.read_bytes(f"/tmp/app/{stored}") == data, stored
+    assert env.Bash("cd /tmp/app && test -p pipe && test -p tube && echo fifo", "kinds") == "fifo\n"
     assert _listing(env, "/tmp") == ["app"]
+
+
+def test_an_append_refuses_a_fifo_that_took_the_targets_place_after_its_check(
+    held_open_env: DockerManager,
+) -> None:
+    """A FIFO put in the target's place between the append's check and its open is refused.
+
+    The check of the name and bash's ``>>`` were two steps (review S3-RR1): a FIFO put there
+    in between held the Write, under the write lock, until the command's deadline, or until a
+    reader came, who then got the bytes under a report of success.  The command now checks
+    what it opened.  It is held at its open of the target by bash's own DEBUG trap.
+    """
+    env = held_open_env
+    tools = DockerTools(env.Bash, env.read_bytes)
+    env.Bash("mkdir /tmp/app", "seed")
+    for name, text, reader in (("pipe", "A" * 72_017 + "\n", ""), ("tube", "short\n", "cat")):
+        env.Bash(f"rm -f /hook/arrived /hook/release && : > /tmp/app/{name}", "a regular file")
+        with pytest.raises(ToolRedirect) as redirect:  # the Write the agent then makes
+            env.Bash(f"cat >> /tmp/app/{name} <<'EOF'\n{text}EOF", "append")
+        results: list[str] = []
+        write = redirect.value.arguments
+        writer = threading.Thread(
+            target=_write_through, args=(results, tools, write["file_path"], write["content"])
+        )
+        writer.start()
+        at = env.Bash("ls /hook", "at the open", 60, until="arrived", poll_seconds=0.1)
+        assert "arrived" in at.split(), "the append never reached its open of the target"
+        # The reader, when there is one, notes what it heard once the FIFO's writer is gone.
+        listen = f"({{ timeout 20 {reader} {name} > heard 2>/dev/null; : > finished; }} &) && "
+        env.Bash(
+            f"cd /tmp/app && rm {name} && mkfifo {name} && {listen if reader else ''}"
+            ": > /hook/release",
+            "swap",
+        )
+        writer.join(60)
+        assert not writer.is_alive() and "is not a regular file" in results[0], (name, results)
+        if reader:
+            env.Bash("ls /tmp/app", "the reader is done", timeout_seconds=60, until="finished")
+            assert env.read_bytes("/tmp/app/heard") == b""
+    assert env.Bash("cd /tmp/app && test -p pipe && test -p tube && echo fifo", "kinds") == "fifo\n"
+    assert _listing(env, "/tmp") == ["app"]  # nothing staged is left
 
 
 def test_failed_edit_leaves_no_staging_file(small_tmp_env: DockerManager) -> None:
@@ -325,9 +400,21 @@ def test_a_read_only_file_is_refused_to_a_plain_user(user_env: DockerManager) ->
         ):
             assert refused.startswith("Error") and "Permission denied" in refused, refused
         assert user_env.read_bytes(path) == b"old\n"
+    # An append first opens its file read-write, to wait for no FIFO (review S3-RR1): a file
+    # that takes no such open by then is left to the shell's ``>>``, and to its one refusal.
+    tools = DockerTools(user_env.Bash, user_env.read_bytes)
+    for name, mode, outcome, denials in (("drop", 200, "Success", 0), ("kept", 444, "Error", 1)):
+        user_env.Bash(f": > /tmp/ro/{name}", "a file its user may read and write")
+        with pytest.raises(ToolRedirect) as redirect:  # the Write the agent then makes
+            user_env.Bash(f"cat >> /tmp/ro/{name} <<'EOF'\nmore\nEOF", "append")
+        user_env.Bash(f"chmod {mode} /tmp/ro/{name}", "its mode by the time of the Write")
+        append = redirect.value.arguments
+        answer = tools.Write(append["file_path"], append["content"])
+        assert answer.startswith(outcome) and answer.count("Permission denied") == denials, answer
+    assert user_env.Bash("cd /tmp/ro && chmod 600 drop && cat drop kept", "appended") == "more\n"
     sed = user_env.Bash(f"sed -i 's/old/new/' {path} && cat {path} && stat -c %a {path}", "sed")
     assert sed == "new\n444\n", sed
-    assert _listing(user_env, "/tmp/ro") == ["locked.txt"]
+    assert _listing(user_env, "/tmp/ro") == ["drop", "kept", "locked.txt"]
 
 
 def test_a_writable_file_is_written_in_a_directory_that_takes_no_sibling(

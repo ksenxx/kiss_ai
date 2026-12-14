@@ -19,7 +19,7 @@ Now ``dropped`` retires the stream whether or not it is registered, and
 ``_bind`` refuses the run instead of installing a retired stream.
 
 The remote daemon stand-in is a loopback TLS WebSocket server that
-answers ``auth`` with ``auth_ok`` and closes at once.  Which of the two
+admits the link as a daemon does and closes at once.  Which of the two
 threads reaches the lock first is the scheduler's call, so the submit is
 repeated on fresh tabs: before the fix a fair share of them stay bound to
 a dead stream.
@@ -41,12 +41,11 @@ from pathlib import Path
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
+from kiss.agents.sorcar import machine_channel
 from kiss.agents.sorcar import machines as mach
+from kiss.core import pqc
 from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.agents.sorcar.test_audit1012_sorcar_core_machine_link_send import (
-    _AUTH_OK,
-    _consume_client_frame,
-)
+from kiss.tests.agents.sorcar.test_audit1012_sorcar_core_machine_link_send import _admit
 from kiss.tests.conftest import find_free_port
 from kiss.tests.local_ws import _generate_self_signed_cert, make_test_tls, open_local_connection
 from kiss.tests.server.remote_tabs_probe import machine_of
@@ -55,8 +54,10 @@ _ROUNDS = 40
 _CLOSE_FRAME = b"\x88\x02\x03\xe8"  # close, code 1000
 
 
-def _auth_ok_then_close_server(tmp: Path) -> tuple[threading.Thread, int, Path, threading.Event]:
-    """A daemon stand-in that authenticates the link and drops it at once."""
+def _auth_ok_then_close_server(
+    tmp: Path, sign_key: pqc.SignKey,
+) -> tuple[threading.Thread, int, Path, threading.Event]:
+    """A daemon stand-in, known by *sign_key*, that admits the link and drops it at once."""
     certfile, keyfile, ca_file = make_test_tls(tmp)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(certfile, keyfile)
@@ -97,10 +98,9 @@ def _auth_ok_then_close_server(tmp: Path) -> tuple[threading.Thread, int, Path, 
                         + accept.encode()
                         + b"\r\n\r\n",
                     )
-                    _consume_client_frame(tls)  # the auth frame
                     # auth_ok and the close in one segment: the stream is
                     # dead by the time the client has read its welcome.
-                    tls.sendall(b"\x81" + bytes([len(_AUTH_OK)]) + _AUTH_OK + _CLOSE_FRAME)
+                    tls.sendall(_admit(tls, sign_key) + _CLOSE_FRAME)
         finally:
             listener.close()
 
@@ -114,10 +114,14 @@ class TestRemoteTabLostAtBind(IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp(prefix="kiss-flap-tab-")
+        sign_key = pqc.new_sign_key()
         self.flap_thread, port, ca_file, self.flap_stop = _auth_ok_then_close_server(
-            Path(self.tmpdir) / "flap",
+            Path(self.tmpdir) / "flap", sign_key,
         )
-        flap = mach.Machine(name="flap", url=f"https://127.0.0.1:{port}", password="pw")
+        flap = mach.Machine(
+            name="flap", url=f"https://127.0.0.1:{port}",
+            key=machine_channel.encoded(sign_key.public),
+        )
         flap.cert_file().parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(ca_file, flap.cert_file())
         mach.save_machines([flap])
@@ -172,7 +176,9 @@ class TestRemoteTabLostAtBind(IsolatedAsyncioTestCase):
                  "workDir": self.tmpdir}
             )
             error = await self._until("error", tab_id, timeout=30.0)
-            self.assertIn("flap", error["text"])
+            # The stream was admitted and then lost: a link the machine
+            # refuses, or one that cannot be dialled, reads otherwise.
+            self.assertEqual(error["text"], "lost the connection to flap")
             # Whichever thread won: the dead stream is not the tab's binding.
             deadline = time.monotonic() + 2.0
             while machine_of(remote_tabs, tab_id) and time.monotonic() < deadline:

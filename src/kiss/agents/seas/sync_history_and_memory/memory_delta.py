@@ -139,6 +139,32 @@ def differing(mine: dict[str, str], theirs: dict[str, str]) -> set[str]:
     return {key for key in mine.keys() | theirs.keys() if mine.get(key) != theirs.get(key)}
 
 
+def contested(theirs: dict[str, str], others: list[dict[str, str]]) -> set[str]:
+    """Return the entries of *theirs* that a machine among *others* holds in another version.
+
+    Another version of a page is the page with other content, or its
+    tombstone; of a tombstone, one with another time, or the page.  A
+    machine that has neither holds no version of it.
+
+    Args:
+        theirs: One machine's :func:`fingerprints`.
+        others: The fingerprints of the other machines of the run.
+    """
+    return {
+        entry
+        for entry, digest in theirs.items()
+        if any(other.get(entry, digest) != digest or _twin(entry) in other for other in others)
+    }
+
+
+def _twin(entry: str) -> str:
+    """Return the tombstone entry of a page entry, and the page entry of a tombstone's."""
+    memory, _, name = entry.rpartition("/")
+    if memory.endswith(".tombstones"):
+        return f"{memory.removesuffix('.tombstones')}{name}.md"
+    return f"{memory}/.tombstones/{name.removesuffix('.md')}".lstrip("/")
+
+
 def pack(memory_dir: Path, entries: list[str], out: BinaryIO) -> int:
     """Write the named pages and tombstones of *memory_dir* to *out* as a gzip'd tar.
 

@@ -192,8 +192,7 @@ class RemoteBoundTabBrowserPagesTest(TwoClientHarness):
         ws = mach.link_for(box).open_connection()
         tab_id = ""
         try:
-            frame = {"type": "browserOpen", "url": url, "password": "pw-remote"}
-            ws.send(json.dumps(frame))
+            ws.send(json.dumps({"type": "browserOpen", "url": url}))
             for _ in range(500):
                 msg = json.loads(ws.recv(timeout=120))
                 if msg.get("type") == "openBrowserTab" and msg.get("focus"):
@@ -450,19 +449,26 @@ class RemoteBoundTabBrowserPagesTest(TwoClientHarness):
     def test_a_bind_displaced_by_a_later_one_releases_its_machine_s_stream(self) -> None:
         """The view stream of a machine a tab was re-bound away from, while connecting, goes.
 
-        The same daemon is registered twice (``box``, ``box2``).  A
-        bind to ``box`` is held before it connects; a bind of the same
-        tab to ``box2`` completes meanwhile (a resume of a chat the
-        machine does not have: its view stream opened, no page on it).
-        Released, the first displaces the second: the tab ends bound
-        to ``box``, with ``box``'s stream alone.
+        A second daemon is registered as ``box2`` (a machine has one
+        entry in the registry, so a second name needs a second
+        daemon).  A bind to ``box`` is held before it connects; a bind
+        of the same tab to ``box2`` completes meanwhile (a resume of a
+        chat the machine does not have: its view stream opened, no
+        page on it).  Released, the first displaces the second: the
+        tab ends bound to ``box``, with ``box``'s stream alone.
         """
         a, b, views = self.a, self.b, self._views()
+        other = start_remote_daemon(Path(self.remote_dir) / "home2", password="pw-remote2")
+        self.addCleanup(other.stop)
         a.send({
             "type": "machineAction", "action": "add", "name": "box2",
-            "address": self.remote.url, "machinePassword": "pw-remote",
+            "address": other.url, "machinePassword": "pw-remote2",
         })
-        self.wait_for(lambda: len(a.of_type("machines")) >= 2, what="box2 added")
+        self.wait_for(
+            lambda: a.of_type("machines", action="add", name="box2"), what="box2 added",
+        )
+        self.assertEqual(a.of_type("machines", action="add", name="box2")[0]["error"], "")
+        self.assertEqual([m.name for m in mach.load_machines()], ["box", "box2"])
         with Pause(
             RemoteTab.__init__.__code__, lambda local: local["machine"].name == "box",
         ) as held:

@@ -35,7 +35,11 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Self, TypeVar
 
-from kiss.agents.sorcar.persistence import _queue_chat_event, usage_totals_event
+from kiss.agents.sorcar.persistence import (
+    MAX_EVENT_ROW_CHARS,
+    _queue_chat_event,
+    usage_totals_event,
+)
 from kiss.core import step_interrupt, stop_signal, user_context
 from kiss.core.locked import locked_call
 from kiss.core.models.model import Attachment
@@ -115,6 +119,16 @@ _DISPLAY_EVENT_TYPES = frozenset(
         # Persisted so a replay leaves the message's panel as the live
         # page did: without its buttons, or gone.
         "steer_settled",
+        # The user rewrote a message that still waited for the agent
+        # (``commands._cmd_edit_steer_message``).  Persisted so a
+        # replay shows the message's panel with the text the agent read.
+        "steer_edited",
+        # What a task's prompt was sent with (``sent_file_previews``),
+        # recorded once the task has its row
+        # (``TaskRunner._on_run_task_id_allocated``).  Persisted so a
+        # replay shows the files in the task's panel as the live page
+        # did.
+        "attachments",
     }
 )
 
@@ -160,6 +174,10 @@ _IMAGE_MIME_BY_EXT = {
     ".bmp": "image/bmp",
     ".svg": "image/svg+xml",
 }
+#: The types of those formats: a picture a message was sent with is
+#: embedded in the transcript when it has one of them
+#: (``JsonPrinter.sent_file_previews``).
+_INLINE_IMAGE_MIMES = frozenset(_IMAGE_MIME_BY_EXT.values())
 
 #: At most this many images are embedded per ``tool_result`` event, and
 #: only files up to this size — the events are persisted per task, so
@@ -174,6 +192,24 @@ _MAX_RESULT_IMAGE_BYTES = 2 * 1024 * 1024
 #: unloadable.  12 MiB leaves ample room
 #: for the textual events sharing the frame.
 _MAX_TASK_IMAGE_B64_BYTES = 12 * 1024 * 1024
+
+#: Cap on the base64 image payload ONE sent message embeds in its
+#: event (``JsonPrinter.sent_file_previews``).  The event is one row
+#: of the ``events`` table, and a replay does not load a row longer
+#: than ``persistence.MAX_EVENT_ROW_CHARS`` (4 MiB): 3 MiB holds one
+#: picture of the largest size embedded and leaves the row 1 MiB for
+#: the message's text and the names of its files.
+_MAX_SENT_IMAGES_B64_BYTES = 3 * 1024 * 1024
+#: The part of that row kept for what a sent message's event is given
+#: after its previews: the keys of their two lists, the task's id and
+#: the flag of a message that waits.
+_SENT_EVENT_REST_CHARS = 1024
+
+
+def _row_chars(item: dict[str, Any]) -> int:
+    """The characters *item* adds to an event's row as one more entry of a list."""
+    return len(json.dumps(item)) + 2
+
 
 #: Cap on the ``system_output`` text one tool call streams to the
 #: transcript.  The Bash tool streams its raw output (the agent's own
@@ -663,6 +699,10 @@ def _register_agent_task(agent: Any, key: str, chat_id: str) -> None:
             task_thread=threading.current_thread(),
             is_task_active=True,
         )
+        helped = agent_state.get(parent_task_id)
+        if helped is not None:
+            # A helper of a task works for the order that task works for.
+            state.sender = helped.sender
         agent_state.register(state)
     else:
         agent_state.rekey(state, key)
@@ -718,17 +758,22 @@ class IdentifiedPrompt(str):
     stamped it (``user``).  The ``prompt`` event that echoes it names
     that user (:func:`name_prompts`), and so does the row of the task
     it starts, also when that is a message another user typed into a
-    running task.
+    running task.  Where the server marks a sender's stamp with an
+    epoch (``userEpoch``, see ``ServerApi._stamp_sender``) the prompt
+    remembers that too (:func:`epoch_of`): it goes wherever the sender
+    goes, and two prompts of one user with different epochs are not
+    one sender's.
 
     Only the command handlers and those queues hold one: what goes on
     to an agent or into an event is the plain text (``str(prompt)``),
     which every serializer takes.
     """
 
-    __slots__ = ("continued_task_id", "prompt_ids", "user")
+    __slots__ = ("continued_task_id", "epoch", "prompt_ids", "user")
     prompt_ids: tuple[str, ...]
     continued_task_id: str
     user: str
+    epoch: str
 
     def __new__(
         cls,
@@ -736,13 +781,46 @@ class IdentifiedPrompt(str):
         prompt_ids: tuple[str, ...] = (),
         continued_task_id: str = "",
         user: str = "",
+        epoch: str = "",
     ) -> Self:
         """Return *text* as a prompt *user* sent under *prompt_ids* to continue a task."""
         prompt = super().__new__(cls, text)
         prompt.prompt_ids = prompt_ids
         prompt.continued_task_id = continued_task_id
         prompt.user = user
+        prompt.epoch = epoch
         return prompt
+
+
+class OwedEcho(IdentifiedPrompt):
+    """A message whose recorded echo is owed, with the files it was sent with.
+
+    A message typed into a task that has no row yet waits on
+    ``AgentState.unattributed_prompt_echoes`` for the task that takes
+    it (``commands._queue_prompt_on_owner``).  The echo recorded then
+    (:meth:`JsonPrinter.drain_pending_user_messages`) and the one the
+    run's announcement sends (``commands._announce_run_locked``) show
+    the message's files as the echo sent on admission did
+    (:meth:`JsonPrinter.sent_file_previews`), from the wire entries
+    kept here.
+    """
+
+    __slots__ = ("files",)
+    files: list[dict[str, Any]]
+
+    def __new__(cls, prompt: str = "", files: list[dict[str, Any]] | None = None) -> Self:
+        """Return *prompt*, with its ids and sender, as sent with the wire entries *files*."""
+        echo = super().__new__(
+            cls, prompt, tuple(prompt_ids_of(prompt)), continued_task_of(prompt), user_of(prompt),
+            epoch_of(prompt),
+        )
+        echo.files = files or []
+        return echo
+
+
+def owed_files(echo: object) -> list[dict[str, Any]]:
+    """Return the wire entries of the files *echo* was sent with ([] for any other prompt)."""
+    return echo.files if isinstance(echo, OwedEcho) else []
 
 
 def prompt_ids_of(prompt: object) -> list[str]:
@@ -760,8 +838,13 @@ def user_of(prompt: object) -> str:
     return prompt.user if isinstance(prompt, IdentifiedPrompt) else ""
 
 
-def sent_by[T](prompt: T, user: str) -> T | IdentifiedPrompt:
-    """Return *prompt* as one that remembers its sender *user*.
+def epoch_of(prompt: object) -> str:
+    """Return the epoch that the sender of *prompt* was stamped with ("" when with none)."""
+    return prompt.epoch if isinstance(prompt, IdentifiedPrompt) else ""
+
+
+def sent_by[T](prompt: T, user: str, epoch: str = "") -> T | IdentifiedPrompt:
+    """Return *prompt* as one that remembers its sender *user*, stamped with *epoch*.
 
     A text keeps the ids it was sent under and the task it continues.
     A prompt that is no text, and any prompt while *user* is empty,
@@ -770,8 +853,13 @@ def sent_by[T](prompt: T, user: str) -> T | IdentifiedPrompt:
     if not (user and isinstance(prompt, str)):
         return prompt
     return IdentifiedPrompt(
-        prompt, tuple(prompt_ids_of(prompt)), continued_task_of(prompt), user,
+        prompt, tuple(prompt_ids_of(prompt)), continued_task_of(prompt), user, epoch,
     )
+
+
+def sent_as[T](prompt: T, other: object) -> T | IdentifiedPrompt:
+    """Return *prompt* as one of the sender of *other*: that user, with that epoch."""
+    return sent_by(prompt, user_of(other), epoch_of(other))
 
 
 def name_prompts(event: dict[str, Any], prompt: object) -> dict[str, Any]:
@@ -1525,12 +1613,13 @@ class JsonPrinter(Printer):
         )
         for msg in deferred:
             try:
-                self.broadcast(
-                    name_prompts(
-                        {"type": "prompt", "text": str(msg), "steer": True, "recordOnly": True},
-                        msg,
-                    ),
+                echo = name_prompts(
+                    {"type": "prompt", "text": str(msg), "steer": True, "recordOnly": True}, msg,
                 )
+                # The files the message was sent with, as its live echo
+                # showed them.
+                echo.update(self.sent_file_previews(owed_files(msg), self._task_key(), echo))
+                self.broadcast(echo)
             except Exception:
                 # Requeue so the durable echo is retried on the next
                 # drain instead of being lost forever.
@@ -1642,20 +1731,6 @@ class JsonPrinter(Printer):
         """
         targets, headless = self._fanout_plan(task_id)
         return [t for t in targets if t not in headless]
-
-    def subscriptions(self) -> list[tuple[str, str]]:
-        """Return every ``(task key, tab id)`` of a tab subscribed to a task.
-
-        What the agent server goes through when what a user may see
-        changed (``AgentServer.revoke``): a tab follows a task only
-        while its user may read it.
-        """
-        return locked_call(self._lock, self._subscription_pairs)
-
-    def _subscription_pairs(self) -> list[tuple[str, str]]:
-        """Under ``_lock``: the unexpired subscriptions, as :meth:`subscriptions` returns them."""
-        self._sweep_expired_subscribers()
-        return [(key, tab) for key, viewers in self._subscribers.items() for tab in viewers]
 
     def tasks_for_tab(self, tab_id: str) -> list[str]:
         """Return the task keys *tab_id* is currently subscribed to.
@@ -3248,6 +3323,82 @@ class JsonPrinter(Printer):
             if len(images) >= _MAX_RESULT_IMAGES:
                 break
         return images
+
+    def sent_file_previews(
+        self, entries: list[dict[str, Any]], key: str, event: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Return what a transcript shows of the files a message was sent with.
+
+        A picture the chat page can draw is embedded the way a tool
+        result's pictures are (``images``: ``path``, here the file's
+        name, ``mime`` and ``b64``), so the page draws both alike and a
+        replay hands it out lazily (``server._lazy_replay_images``).
+        Any other file is named only (``files``: ``name`` and
+        ``mime``): its bytes are the agent's, not the transcript's.  So
+        is a picture larger than a tool result's may be
+        (``_MAX_RESULT_IMAGE_BYTES``), and one that would take the
+        event past ``_MAX_SENT_IMAGES_B64_BYTES``, its row past the
+        length a replay loads (``MAX_EVENT_ROW_CHARS``) or the task
+        *key* past ``_MAX_TASK_IMAGE_B64_BYTES``.  A file whose name
+        that row has no room for either is left out: a replay cuts the
+        text of a longer row and drops what else it holds.
+
+        The base64 text is measured, never decoded, so the caller may
+        hold ``STATE_LOCK``.
+
+        Args:
+            entries: The wire entries of the files
+                (``task_runner.wire_entries``): base64 ``data``,
+                ``mimeType`` and ``name``.
+            key: The task that records the event and is charged for its
+                pictures; ``""`` for an event that is only shown.  A
+                task that has ended keeps no count
+                (``_reserve_image_budget``): the pictures of a ``/ask``
+                about it are bounded per message only, and its replay
+                hands them out as handles.
+            event: The event the result is added to, when it holds the
+                message's text too (a ``prompt`` echo): the previews
+                share its row with what it holds already.
+
+        Returns:
+            ``images`` and ``files``, each left out when empty: ``{}``
+            for a message sent without files.
+        """
+        images: list[dict[str, str]] = []
+        files: list[dict[str, str]] = []
+        # What the event's row has left for the previews.
+        room = MAX_EVENT_ROW_CHARS - _SENT_EVENT_REST_CHARS
+        if event is not None and entries:
+            room -= len(json.dumps(event))
+        embedded = 0
+        for entry in entries:
+            name, data = entry.get("name"), entry.get("data")
+            name = name if isinstance(name, str) else ""
+            mime = entry.get("mimeType", "").lower()
+            image = {"path": name, "mime": mime, "b64": data}
+            if (
+                mime in _INLINE_IMAGE_MIMES
+                and isinstance(data, str)
+                # The bytes the text decodes to: its padding is none.
+                and 0 < len(data) * 3 // 4 - data[-2:].count("=") <= _MAX_RESULT_IMAGE_BYTES
+                and embedded + len(data) <= _MAX_SENT_IMAGES_B64_BYTES
+                and (size := _row_chars(image)) <= room
+                and locked_call(self._lock, self._reserve_image_budget, key, len(data))
+            ):
+                embedded += len(data)
+                room -= size
+                images.append(image)
+                continue
+            chip = {"name": name, "mime": mime}
+            if (size := _row_chars(chip)) <= room:
+                room -= size
+                files.append(chip)
+        previews: dict[str, Any] = {}
+        if images:
+            previews["images"] = images
+        if files:
+            previews["files"] = files
+        return previews
 
     def token_callback(self, token: str) -> None:
         """Broadcast a streamed token as a delta event.

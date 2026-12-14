@@ -210,6 +210,43 @@ class TestStop:
         assert out.count("Not started: the task was stopped.") == 2, out
         assert not marker.exists()
 
+    @pytest.mark.parametrize("panel", [False, True], ids=["task-stop", "tool-panel-stop"])
+    def test_a_command_its_worker_takes_after_a_stop_is_not_started(
+        self, tmp_path: Path, panel: bool,
+    ) -> None:
+        """A queued command is not started by the worker that frees up right after a stop.
+
+        The workers learned of a stop from the submitting thread, which looked
+        once per 0.2 s slice of its wait: the first command, ended within the
+        slice the stop fell in, freed its worker, which ran the queued one.
+        """
+        stop = threading.Event()
+        tools = UsefulTools(stop_event=stop, work_dir=str(tmp_path))
+        flag, ack, marker = (tmp_path / name for name in ("flag", "ack", "queued-ran"))
+        first = f"touch {flag.as_posix()}; while [ ! -e {ack.as_posix()} ]; do :; done"
+        outcome: list[object] = []
+        thread = threading.Thread(
+            target=_run_as_tool_call,
+            args=(tools, f'["{first}", "touch {marker.as_posix()}"]', outcome), daemon=True,
+        )
+        thread.start()
+        deadline = time.monotonic() + 30
+        while not flag.exists() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert thread.ident is not None
+        if panel:
+            assert interrupt_tool_call(thread.ident, "run_commands_parallel") is True
+        else:
+            stop.set()
+        ack.touch()  # the first command ends now: its worker takes the queued one
+        thread.join(timeout=30)
+        assert not thread.is_alive()
+        assert not marker.exists()
+        if panel:
+            assert [type(one) for one in outcome] == [ToolCallInterrupted]
+        else:
+            assert str(outcome[0]).count("Not started: the task was stopped.") == 1, outcome
+
     def test_tool_panel_interrupt_raises_and_kills(self, tmp_path: Path) -> None:
         tools = UsefulTools(work_dir=str(tmp_path))
         marker = tmp_path / "still-running"
@@ -243,6 +280,19 @@ class TestStop:
         # The shells were killed, not left to finish in the background.
         time.sleep(0.5)
         assert not marker.exists()
+
+
+def _run_as_tool_call(tools: UsefulTools, commands: str, outcome: list[object]) -> None:
+    """Thread body: run *commands* on one worker as a registered tool call; note what it gives."""
+    token = new_tool_call("run_commands_parallel")
+    register_tool_call(token)
+    try:
+        outcome.append(tools.run_commands_parallel(commands, max_workers=1))
+        end_tool_call(token)
+    except ToolCallInterrupted as stopped:
+        outcome.append(stopped)
+    finally:
+        unregister_tool_call(token)
 
 
 def _run_under_profile(

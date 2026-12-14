@@ -145,7 +145,7 @@ class Box:
         self.proxy = DelayProxy(str(target.hostname), int(target.port or 0))
         url = self.daemon.url.replace(f":{target.port}", f":{self.proxy.local_port}")
         mach.save_machines([])
-        mach.add_machine("box", url, "pw-box")
+        mach.add_and_introduce("box", url, "pw-box")
 
     def stop(self) -> None:
         self.proxy.stop()

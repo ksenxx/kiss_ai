@@ -35,7 +35,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
-from types import FrameType
+from types import CodeType, FrameType
 from typing import IO, Any
 
 import pytest
@@ -58,6 +58,7 @@ from kiss.core.processes import (
     run_capped,
     run_process_group,
     start_process_group,
+    terminate_process_group,
 )
 from kiss.core.tool_interrupt import inject_async_exception
 from kiss.tests.conftest import posix_only
@@ -883,6 +884,127 @@ def test_an_exception_once_the_job_exists_leaves_its_handle_owned_or_closed(
         assert (processes._WINDOWS_JOBS.get(proc.pid) == hook.job) == _is_open_job(hook.job), (
             "the job's handle is open with no owner, or closed with one"
         )
+    finally:
+        if proc.returncode is None:
+            kill_process_tree(proc)
+            proc.wait(timeout=10)
+
+
+# Starts as many sleeping threads as its argument says (fewer where the OS has no room for
+# them all), then prints how many: Windows takes longer to end such a process than one with
+# a single thread.  No thread is waited for (``threading.Thread.start`` waits for its thread
+# to run: minutes for 2000 of them while every core is busy).
+_SLEEPS_IN_THREADS = """
+import _thread, sys, time
+threads = 0
+try:
+    while threads < int(sys.argv[1]):
+        _thread.start_new_thread(time.sleep, (60,))
+        threads += 1
+except RuntimeError:
+    pass
+print(threads, flush=True)
+time.sleep(60)
+"""
+
+
+@windows_only
+def test_a_file_a_group_held_can_be_deleted_once_the_group_is_terminated(tmp_path: Path) -> None:
+    """``terminate_process_group`` returns once every process of the group has exited.
+
+    Windows ends the processes of a terminated Job Object one after another, and a process
+    holds its files until it has exited.  The wait was for the leader alone: a member that
+    takes longer to end (2000 threads here; the JVM behind a launcher script) still had the
+    file it prints into open when the call returned, and the file could not be deleted (the
+    empty capture of a signal-cli stopped at its deadline stayed in ``received/``).
+    """
+    held = tmp_path / "held"
+    with held.open("xb") as out:
+        proc = popen_process_group(
+            [sys.executable, "-I", "-S", "-c", _SPAWNS_AT_ONCE, _SLEEPS_IN_THREADS, "2000"],
+            stdin=subprocess.DEVNULL, stdout=out,
+        )
+    try:
+        deadline = time.monotonic() + 60
+        while not held.stat().st_size:
+            assert time.monotonic() < deadline, "the member did not start its threads"
+            time.sleep(0.05)
+        # A wait for the leader alone left the file of a member with 500 threads undeletable.
+        assert int(held.read_text()) >= 500, "the OS had no room for the member's threads"
+        terminate_process_group(proc, grace=30)  # the wait is under test, not its length
+        held.unlink()  # refused (``PermissionError``) while a process of the group has it open
+    finally:
+        if proc.returncode is None:
+            kill_process_tree(proc)
+            proc.wait(timeout=10)
+
+
+class _StopsHoldingHandles:
+    """Trace function: injects a Stop into its thread once the function of *code* holds a handle.
+
+    That is the first line of it reached with a process handle in ``handle``
+    (opened, not listed yet), in ``pinned`` (listed, not closed yet) or in the
+    list it is to call ``_windows_unpin_members`` with (on the way to the closing).
+    """
+
+    def __init__(self, code: CodeType) -> None:
+        self.code = code
+        self.handles: list[int] = []
+
+    def __call__(self, frame: FrameType, event: str, arg: object) -> Any:
+        if frame.f_code is not self.code:
+            return None
+        if event == "line" and not self.handles:
+            names = frame.f_locals
+            if names.get("fn") is processes._windows_unpin_members:
+                held = names["args"][0]
+            else:
+                held = [names.get("handle"), *names.get("pinned", [])]
+            self.handles = [handle for handle in held if handle]
+            if self.handles:
+                inject_async_exception(threading.get_ident(), KeyboardInterrupt)
+        return self
+
+
+def _is_open_process(handle: int) -> bool:
+    """Whether *handle* is an open handle on a process."""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+    return bool(kernel32.GetProcessId(ctypes.c_void_p(handle)))
+
+
+@windows_only
+@pytest.mark.parametrize(
+    "where",
+    ["_windows_pin_job_members", "_windows_unpin_members", "call_without_injection"],
+    ids=["opened, not listed", "listed, not closed", "on the way to the closing"],
+)
+def test_a_stop_while_a_groups_processes_are_held_open_leaves_no_handle_open(
+    where: str, tmp_path: Path
+) -> None:
+    """A Stop landing while ``terminate_process_group`` holds process handles closes them all.
+
+    It opens a handle on each process of the group's Job Object to wait for its end.  A
+    Stop raised between the opening of a handle and its entry in the list, between two
+    closings, or on the way into the call that keeps a Stop out of the closing, left a
+    handle open for good, and the number of its process taken with it.  The Stop is now
+    raised once the handles are all listed, or all closed.
+    """
+    pid_file = tmp_path / "pid"
+    proc = popen_process_group(
+        [sys.executable, "-I", "-S", "-c", _SPAWNS_AT_ONCE, _PID_SLEEPER, str(pid_file)]
+    )
+    try:
+        _wait_for_pid_file(pid_file)
+        hook = _StopsHoldingHandles(getattr(processes, where).__code__)
+        tracing = sys.gettrace()
+        sys.settrace(hook)
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                terminate_process_group(proc)
+        finally:
+            sys.settrace(tracing)
+        assert hook.handles, "no process of the group was held open"
+        assert [handle for handle in hook.handles if _is_open_process(handle)] == []
     finally:
         if proc.returncode is None:
             kill_process_tree(proc)

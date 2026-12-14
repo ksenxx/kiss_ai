@@ -414,6 +414,13 @@ def test_malformed_cache_file_is_ignored_and_rewritten(
             "missing-key": {"ts": time.time()},
             "no-timestamp": {"is_simple": True},
             "bad-timestamp": {"is_simple": True, "ts": "now"},
+            # Times no clock of this machine gave: such a memo would never
+            # expire, and the first two are written back as tokens that are
+            # not JSON (``Infinity``, ``NaN``).
+            "infinite-timestamp": {"is_simple": True, "ts": float("inf")},
+            "nan-timestamp": {"is_simple": True, "ts": float("nan")},
+            "huge-timestamp": {"is_simple": True, "ts": 10**400},
+            "future-timestamp": _entry(True, age_s=-3600),
             "kept": _entry(False),
         }),
         encoding="utf-8",
@@ -1414,6 +1421,61 @@ def test_chat_agent_classifies_only_when_the_verdict_can_choose_the_prompt(
                 kwargs.get("base_system_prompt")
                 or (SYSTEM_PROMPT if classified else SYSTEM_PROMPT_LITE)
             ), kwargs
+    finally:
+        server.stop()
+
+
+def test_task_settings_say_when_the_classifier_called_the_task_simple(
+    env: IsolatedKissHome,
+) -> None:
+    """The run's ``task_settings`` event carries ``simple: True`` for a
+    task the pre-run classifier called simple and no such key for one it
+    called complex or did not classify (a profile without the edit
+    tools): the chat page takes a task that is not simple into compact
+    mode at its first progress report (``compactSwitchDue`` in
+    ``media/main.js``)."""
+    verdict = [True]
+
+    def respond(request: dict[str, Any]) -> dict[str, Any]:
+        if _is_classifier_request(request):
+            return _verdict_body(verdict[0])
+        return finish_response("<p>ok</p>")
+
+    server = StandInModelServer(respond)
+    try:
+        cases: list[tuple[bool, str, bool]] = [
+            (True, "edit", True),
+            (False, "edit", False),
+            (True, "review", False),
+        ]
+        for is_simple, profile, says_simple in cases:
+            verdict[0] = is_simple
+            clear_classification_cache()
+            printer = _CapturePrinter()
+            result = ChatSorcarAgent("clf-settings").run(
+                model_name=STANDIN_MODEL,
+                prompt_template=_DEV_TASK,
+                model_config=server.model_config,
+                work_dir=str(env.repo),
+                tool_profile=profile,
+                use_memory=False,
+                web_tools=False,
+                is_parallel=False,
+                max_steps=4,
+                max_budget=1.0,
+                printer=printer,
+                verbose=False,
+            )
+            assert yaml.safe_load(result)["success"] is True, (profile, result)
+            settings = [
+                event["settings"]
+                for event in printer.events
+                if event["type"] == "task_settings"
+            ]
+            assert len(settings) == 1, (profile, printer.events)
+            assert settings[0].get("simple") == (True if says_simple else None), (
+                is_simple, profile, settings[0],
+            )
     finally:
         server.stop()
 

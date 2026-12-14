@@ -8,44 +8,55 @@
 (function () {
   'use strict';
 
-  // Every colour, radius, shadow and duration is a design token that
-  // main.css defines on :root (remote-codex.css re-derives the
-  // theme-dependent ones on body.remote-chat, so the light theme of the
-  // remote page flows through as well).  Custom properties inherit into
-  // the shadow root, so this one stylesheet follows both page themes.
-  // The fallbacks are the dark palette's values.
+  // Every colour, radius and duration is a design token that main.css
+  // defines on :root (remote-codex.css re-derives the theme-dependent
+  // ones on body.remote-chat, so the light theme of the remote page
+  // flows through as well).  Custom properties inherit into the shadow
+  // root, so this one stylesheet follows both page themes.  The
+  // fallbacks are the dark palette's values.
   const PANEL_CSS =
-    '.tips-overlay {' +
-    '  position: fixed;' +
-    '  inset: 0;' +
-    '  z-index: var(--z-dialog, 300);' +
+    // The tips are a region in the flow of the page, never a window
+    // over it: the host is a box of what holds it and as wide as it.
+    // Under the row of the Tips button it is a block of the Settings'
+    // column; under the chat header it is a row of #chat-panels, a flex
+    // column that shrinks its children when the window is short
+    // (main.css), and it passes the squeeze on to the region.  It keeps
+    // the distance of the button's row to what follows.  The page
+    // resets the margin of its every element (main.css `*`), the host
+    // among them, and a rule of the page beats a :host one unless that
+    // one is !important.
+    ':host {' +
     '  display: flex;' +
-    '  justify-content: center;' +
-    '  align-items: center;' +
-    '  background: var(--scrim, rgb(0 0 0 / 50%));' +
-    '  animation: tips-fade var(--dur-slow, 0.2s) var(--ease, ease-out) both;' +
+    '  flex: 0 1 auto;' +
+    '  flex-direction: column;' +
+    '  min-height: 0;' +
+    '  margin-bottom: var(--space-3, 12px) !important;' +
     '}' +
-    '@keyframes tips-fade { from { opacity: 0; } }' +
-    '@keyframes tips-rise { from { opacity: 0; transform: translateY(8px); } }' +
-    // The dialog is a raised card: a hairline, a 12px corner and one
-    // wide soft shadow.
+    // A row of the chat pane keeps the pane's inset on every side.
+    ':host(.tips-pane-row) {' +
+    '  margin: var(--space-3, 12px) var(--space-4, 16px) !important;' +
+    '}' +
+    // The region is a hairline box on the field surface, like the
+    // question and the help that unfold in the Settings (main.css
+    // .config-question).  Its height is fixed, so paging to a longer or
+    // a shorter tip moves neither its buttons nor the page under it.
+    // It is a scroller, so a short window may shrink it: its body
+    // scrolls, and once that is down to a few lines (.tips-body) the
+    // region scrolls as one, its buttons a turn of the wheel away.
     '.tips-panel {' +
     '  display: flex;' +
     '  flex-direction: column;' +
     '  box-sizing: border-box;' +
-    '  width: min(560px, 90vw);' +
-    '  height: min(520px, 82vh);' +
-    '  overflow: hidden;' +
-    '  border: 1px solid var(--settings-border, var(--border, #ffffff1a));' +
-    '  border-radius: var(--radius-2xl, 12px);' +
-    '  background: var(--menu-bg, #1f1f1f);' +
+    '  height: min(360px, 50vh);' +
+    '  overflow: auto;' +
+    '  border: 1px solid var(--border-input, #ffffff26);' +
+    '  border-radius: var(--radius-lg, 8px);' +
+    '  background: var(--surface2, #1f1f1f);' +
     '  color: var(--fg, #f0efec);' +
     '  font-family: var(--font-ui, system-ui, -apple-system, "Segoe UI",' +
     '    Roboto, Helvetica, Arial, sans-serif);' +
     '  font-size: var(--theme-font-size, 13px);' +
     '  line-height: 1.5;' +
-    '  box-shadow: var(--shadow-lg, 0 12px 40px #00000073);' +
-    '  animation: tips-rise var(--dur-slow, 0.2s) var(--ease, ease-out) both;' +
     '}' +
     '.tips-header {' +
     '  display: flex;' +
@@ -111,9 +122,10 @@
     '  background: var(--fg, #f0efec);' +
     '  transition: width var(--dur-slow, 0.2s) var(--ease, ease-out);' +
     '}' +
+    // Three lines of the tip stay when the region is squeezed.
     '.tips-body {' +
     '  flex: 1 1 auto;' +
-    '  min-height: 0;' +
+    '  min-height: 4.5em;' +
     '  padding: var(--space-4, 16px) var(--space-5, 20px);' +
     '  overflow: auto;' +
     '  overflow-wrap: anywhere;' +
@@ -293,7 +305,20 @@
     '.tips-optout input:focus-visible {' +
     '  outline: 1px solid var(--ring-focus, #4d9fff);' +
     '  outline-offset: 1px;' +
-    '}';
+    '}' +
+    // The tips that fill the window (media/panelExpand.js gives the
+    // host the class and fixes it over the window): the region is as
+    // tall as the window, without the frame it has in its row, and its
+    // own "x" waits until the tips are back there: the close button
+    // of the window stands in its place.  (Against the !important
+    // margins of the host, a rule of the page cannot win.)
+    ':host(.kiss-expanded) { margin: 0 !important; }' +
+    ':host(.kiss-expanded) .tips-panel {' +
+    '  height: 100%;' +
+    '  border: 0;' +
+    '  border-radius: 0;' +
+    '}' +
+    ':host(.kiss-expanded) .tips-close { display: none; }';
 
   // Lightbulb, 16x16 stroke icon (no external asset).
   const TIP_ICON_SVG =
@@ -340,7 +365,14 @@
     }
   }
 
+  // The version the tips last opened for by themselves on this page.
+  // The browser may keep nothing (no storage, a full one) and the
+  // daemon sends the tips again at every reconnect: the ones the user
+  // closed stay closed until the page is loaded again.
+  let shownVersion = null;
+
   function writeSeenVersion(version) {
+    shownVersion = version;
     try {
       window.localStorage.setItem(SEEN_VERSION_KEY, version);
     } catch {
@@ -355,7 +387,7 @@
    * `kiss-tips-opt-out` CustomEvent on `window` with
    * `detail = {type: 'tipsOptOut', optOut: <boolean>}`.  main.js relays
    * that detail to the daemon as a `tipsOptOut` message so the choice
-   * survives updates (the daemon then stops claiming the popup for new
+   * survives updates (the daemon then stops opening the tips for new
    * versions).  The page's copy of the daemon's flag follows the choice
    * until the next `tipsData` brings the persisted one.
    */
@@ -387,23 +419,38 @@
     btn.textContent = ok === null ? 'Copy' : ok ? 'Copied!' : 'Failed';
   }
 
+  // The id of the open tips: the Tips button names it (aria-controls).
+  const TIPS_ID = 'tips-region';
+
+  /**
+   * Tell the Tips button of the Settings whether the tips show: it
+   * toggles them, wherever they are.
+   */
+  function syncTipsButton() {
+    const btn = document.getElementById('tips-btn');
+    if (!btn) return;
+    const open = document.querySelector('kiss-tips-panel') !== null;
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+
   class KissTipsPanel extends HTMLElement {
     constructor() {
       super();
       this._tips = [];
       this._tipsAssigned = false;
       this._index = 0;
+      // The control whose press opened the tips (the Tips button), set
+      // before they are mounted: they take the focus and hand it back
+      // to it.  Null for the tips the daemon opens.
+      this.opener = null;
       const root = this.attachShadow({mode: 'open'});
       const style = document.createElement('style');
       style.textContent = PANEL_CSS;
       root.appendChild(style);
 
-      const overlay = document.createElement('div');
-      overlay.className = 'tips-overlay';
       const panel = document.createElement('div');
       panel.className = 'tips-panel';
-      panel.setAttribute('role', 'dialog');
-      panel.setAttribute('aria-modal', 'true');
+      panel.setAttribute('role', 'region');
       panel.setAttribute('aria-label', 'Tips');
 
       const header = document.createElement('div');
@@ -425,6 +472,10 @@
       header.appendChild(title);
       header.appendChild(this._counter);
       header.appendChild(this._close);
+      // The button that makes the tips fill the window is a child of
+      // this element (media/panelExpand.js): it shows here, the last
+      // button of the header.
+      header.appendChild(document.createElement('slot'));
 
       const progress = document.createElement('div');
       progress.className = 'tips-progress';
@@ -450,7 +501,7 @@
       this._optOut = document.createElement('input');
       this._optOut.type = 'checkbox';
       this._optOut.className = 'tips-optout-input';
-      this._optOut.checked = readOptOut();
+      this.showOptOut();
       optOutLabel.appendChild(this._optOut);
       optOutLabel.appendChild(
         document.createTextNode("Don't show tips automatically"),
@@ -463,20 +514,14 @@
       panel.appendChild(progress);
       panel.appendChild(this._body);
       panel.appendChild(footer);
-      overlay.appendChild(panel);
-      root.appendChild(overlay);
-      this._panel = panel;
-      this._opener = null;
+      root.appendChild(panel);
+      this._returnFocus = null;
 
       this._prev.addEventListener('click', () => this._step(-1));
       this._next.addEventListener('click', () => this._step(1));
-      this._close.addEventListener('click', () => this.remove());
+      this._close.addEventListener('click', () => this.close());
       this._optOut.addEventListener('change', () => {
         writeOptOut(this._optOut.checked);
-      });
-      // A click on the dimmed backdrop (not inside the panel) closes.
-      overlay.addEventListener('click', event => {
-        if (event.target === overlay) this.remove();
       });
       this._onKeyDown = event => this._handleKeyDown(event);
     }
@@ -484,8 +529,8 @@
     /**
      * Move `delta` tips (-1 / +1), clamped to the list.  The paging
      * button that reached its end is disabled; when it had the focus
-     * the other one takes it: Tab from a disabled element is not held
-     * by the ring (_handleKeyDown) and would land on the page behind.
+     * the other one takes it: a disabled control takes no key, so the
+     * arrows and Escape would stop answering there.
      */
     _step(delta) {
       const target = this._index + delta;
@@ -499,41 +544,62 @@
     }
 
     /**
-     * Escape closes the dialog; Left/Right arrows page through the
-     * tips; Tab and Shift+Tab cycle inside it so focus never lands on
-     * the page behind the modal overlay.  Runs in the capture phase on
+     * A key pressed inside the tips: Escape closes them, the Left and
+     * Right arrows page through them.  They cover nothing, so a key
+     * pressed anywhere else is the page's, and Tab moves through them
+     * and on like through any content.  Runs in the capture phase on
      * ``window``, ahead of the page's own ``document`` capture handlers
-     * (main.js closes the topmost Settings sheet on Escape there): the
-     * Escape that closes the dialog goes no further, so the sheet the
-     * dialog was opened from stays until the next one.
+     * (main.js closes the topmost sheet on Escape there): the Escape
+     * that closes the tips goes no further, so the Settings they are
+     * unfolded in stay open.  While the tips fill the window (the
+     * page marks them ``kiss-expanded``: panelExpand.js), Escape is
+     * left to the page, which gives the window back first.
      */
     _handleKeyDown(event) {
+      if (!event.composedPath().includes(this)) return;
       if (event.key === 'Escape') {
+        if (this.classList.contains('kiss-expanded')) return;
         event.preventDefault();
         event.stopPropagation();
-        this.remove();
-        return;
-      }
-      if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+        this.close();
+      } else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
         event.preventDefault();
         this._step(event.key === 'ArrowLeft' ? -1 : 1);
-        return;
       }
-      if (event.key !== 'Tab') return;
-      const items = Array.from(
-        this._panel.querySelectorAll('button, input'),
-      ).filter(el => !el.disabled);
-      if (items.length === 0) return;
-      const first = items[0];
-      const last = items[items.length - 1];
-      const current = this.shadowRoot.activeElement;
-      if (event.shiftKey && (current === first || current === null)) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && current === last) {
-        event.preventDefault();
-        first.focus();
+    }
+
+    /**
+     * Close the tips.  A focus the close would strand (inside them, or
+     * already on <body>: Safari does not focus a clicked button) goes
+     * back to what opened them; a focus that has moved on to the page
+     * stays where it is.
+     */
+    close() {
+      const active = document.activeElement;
+      // Inside them: in their shadow tree (the focus is on the host
+      // then) or on a child the page shows through their slot (the
+      // button that makes them fill the window: panelExpand.js).
+      const stranded = this.contains(active) || active === document.body;
+      const target = this._returnFocus;
+      this.remove();
+      if (
+        stranded &&
+        target &&
+        target !== document.body &&
+        document.contains(target)
+      ) {
+        target.focus();
       }
+    }
+
+    /**
+     * Show the opt-out as it is now (readOptOut): when the tips open,
+     * and when the daemon sends its choice again while they are open
+     * (another device may have changed it).  The user chose nothing
+     * here, so nothing is stored or relayed.
+     */
+    showOptOut() {
+      this._optOut.checked = readOptOut();
     }
 
     set tips(list) {
@@ -548,25 +614,23 @@
         this.remove();
         return;
       }
-      // Remember who opened the dialog so closing can hand focus back,
-      // then move focus into the dialog (the close button).
-      this._opener = document.activeElement;
       window.addEventListener('keydown', this._onKeyDown, true);
-      this._close.focus();
+      syncTipsButton();
+      // Closing hands the focus back to the button that opened the
+      // tips, else to what had it when the daemon's tips came up.
+      this._returnFocus = this.opener || document.activeElement;
+      if (this.opener) {
+        // The press asked for the tips: all of them come into view in
+        // the Settings, which scroll, and the focus moves into them.
+        // The daemon's tips take no focus: typing goes on in the page.
+        this.scrollIntoView({block: 'nearest'});
+        this._close.focus();
+      }
     }
 
     disconnectedCallback() {
       window.removeEventListener('keydown', this._onKeyDown, true);
-      const opener = this._opener;
-      this._opener = null;
-      if (
-        opener &&
-        opener !== document.body &&
-        typeof opener.focus === 'function' &&
-        document.contains(opener)
-      ) {
-        opener.focus();
-      }
+      syncTipsButton();
     }
 
     _update() {
@@ -615,10 +679,23 @@
 
   customElements.define('kiss-tips-panel', KissTipsPanel);
 
-  function showTipsPanel(tips) {
+  /**
+   * Mount the tips in the flow of the page: right after the row of the
+   * Tips button when its press opens them (`opener`), else as a row of
+   * the host under the chat header (chat.html #chat-panels; <body> on
+   * a page without it).
+   */
+  function showTipsPanel(tips, opener) {
     const el = document.createElement('kiss-tips-panel');
+    el.id = TIPS_ID;
     el.tips = tips;
-    document.body.appendChild(el);
+    if (opener) {
+      el.opener = opener;
+      opener.closest('.config-update-row').after(el);
+    } else {
+      el.className = 'tips-pane-row';
+      (document.getElementById('chat-panels') || document.body).appendChild(el);
+    }
     return el;
   }
 
@@ -627,13 +704,30 @@
     return cfg && Array.isArray(cfg.tips) ? cfg.tips : [];
   }
 
+  /**
+   * Wire the Tips button of the Settings: a press unfolds the tips
+   * under its row, or folds the open ones wherever they are; the button
+   * says which (aria-expanded) and names them (aria-controls).  The
+   * tips unfolded in the Settings fold when the Settings close (main.js
+   * drops their `open` class), like the question and the help unfolded
+   * there (main.js resetInlineConfirms): the Settings never reopen on
+   * tips left unfolded.
+   */
   function wireTipsButton() {
     const btn = document.getElementById('tips-btn');
     if (!btn) return;
+    btn.setAttribute('aria-controls', TIPS_ID);
+    syncTipsButton();
     btn.addEventListener('click', () => {
-      if (document.body.querySelector('kiss-tips-panel')) return;
-      showTipsPanel(configuredTips());
+      const open = document.querySelector('kiss-tips-panel');
+      if (open) open.close();
+      else showTipsPanel(configuredTips(), btn);
     });
+    const settings = btn.closest('#settings-panel');
+    new MutationObserver(() => {
+      const unfolded = settings.querySelector('kiss-tips-panel');
+      if (unfolded && !settings.classList.contains('open')) unfolded.remove();
+    }).observe(settings, {attributes: true, attributeFilter: ['class']});
   }
 
   wireTipsButton();
@@ -642,23 +736,27 @@
    * Whether to open the tips now without a click.  `cfg.show` is the
    * daemon's verdict (yes unless the user opted out), the opt-out
    * checkbox overrides it, and `cfg.version`, when the daemon sends
-   * one, limits the auto-open to once per version per browser profile.
+   * one, limits the auto-open to once per version per browser profile
+   * (per page where the browser keeps nothing: shownVersion).
    */
   function shouldAutoShow(cfg) {
     if (!cfg || !cfg.show || readOptOut()) return false;
     if (configuredTips().length === 0) return false;
     if (document.body.querySelector('kiss-tips-panel')) return false;
-    return !cfg.version || readSeenVersion() !== cfg.version;
+    if (!cfg.version) return true;
+    return cfg.version !== shownVersion && readSeenVersion() !== cfg.version;
   }
 
   /**
-   * Install the tips bootstrap `{tips, show, version, optOut}` and auto-open
-   * the window when due.  Called at load with the config the remote
+   * Install the tips bootstrap `{tips, show, version, optOut}` and open
+   * the tips when due.  Called at load with the config the remote
    * page embeds, and again from main.js for every `tipsData` event the
    * daemon sends on `ready`.
    */
   function applyTipsConfig(cfg) {
     window.__TIPS__ = cfg;
+    const open = document.querySelector('kiss-tips-panel');
+    if (open) open.showOptOut();
     if (!shouldAutoShow(cfg)) return;
     showTipsPanel(cfg.tips);
     if (cfg.version) writeSeenVersion(cfg.version);

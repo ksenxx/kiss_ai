@@ -144,7 +144,51 @@ function testBackgroundTabPendingStateEndsWithItsTask() {
   console.log('PASS a background tab drops its pending stop when it ends');
 }
 
+function testStopNamesTheRunTheTabShows() {
+  const {win, posted} = makePage();
+  const tabId = startRunningTask(win, posted);
+  const btn = stopBtn(win);
+  const lastStop = () => posted.filter(m => m.type === 'stop').pop();
+
+  // The daemon's status names the run by its start: the click is for it.
+  send(win, {type: 'status', running: true, tabId, startTs: 1700000000123});
+  click(win, btn);
+  assert.strictEqual(lastStop().tabId, tabId);
+  assert.strictEqual(
+    lastStop().runStartTs,
+    1700000000123,
+    'a Stop held back by a dropped connection must not reach the task ' +
+      'that runs in the tab by the time it is delivered',
+  );
+
+  // It did wait, and another task runs in the tab now: nothing was
+  // stopped, the daemon says so and names the run the tab shows.
+  send(win, {type: 'stop_ack', accepted: false, stale: true, tabId});
+  send(win, {type: 'status', running: true, tabId, startTs: 1700000009999});
+  assert.ok(!btn.classList.contains('stopping'), 'that Stop is over');
+  assert.notStrictEqual(
+    btn.style.display,
+    'none',
+    'the task that runs in the tab keeps its Stop button',
+  );
+  assert.notStrictEqual(
+    win.document.getElementById('status-text').textContent,
+    'No running task to stop',
+  );
+  click(win, btn);
+  assert.strictEqual(lastStop().runStartTs, 1700000009999);
+
+  // A run whose status names no start is stopped as before.
+  send(win, {type: 'status', running: false, tabId});
+  send(win, {type: 'status', running: true, tabId});
+  click(win, btn);
+  assert.ok(!('runStartTs' in lastStop()), 'the run that is over is not named');
+  win.close();
+  console.log('PASS a Stop names the run the tab shows');
+}
+
 testClickShowsPendingState();
+testStopNamesTheRunTheTabShows();
 testUnroutableStopClearsPendingState();
 testAcceptedStopKeepsPendingState();
 testPendingStateEndsWithTheTask();

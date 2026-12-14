@@ -81,8 +81,12 @@ def test_bash_until_polls_the_environment_in_one_call(
     assert result.startswith("nothing\n") and "[exit code: 2]" in result
     assert re.search(r"\[until 'NEVER': not matched after [23] runs and \d+\.\d s of the 3 s "
                      r"timeout_seconds\]$", result), result
-    assert bridge.Bash("true", "bad regex", until="(").startswith(
-        "Error: until is not a valid regular expression: ")
+    # Not compiled: an open group, a repeat count too large, groups nested too deep (the
+    # last two raised OverflowError and RecursionError out of the tool).  Nothing is run.
+    for bad in ("(", "a{5000000000}", "(" * 900 + ")" * 900):
+        assert bridge.Bash("touch ran", "bad regex", until=bad).startswith(
+            "Error: until is not a valid regular expression: ")
+    assert not (workdir / "ran").exists()
     assert bridge.Bash("echo plain", "plain") == "plain\n"
 
 

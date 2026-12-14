@@ -24,7 +24,6 @@ Usage::
 from __future__ import annotations
 
 import json
-import logging
 import threading
 from typing import Any
 from urllib.parse import quote, urlparse
@@ -37,13 +36,13 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     ChannelConfig,
     ToolMethodBackend,
     channel_main,
+    clear_enrollment,
+    config_file_lock,
+    dump_bounded,
     enroll_credential,
-    save_json_config,
 )
 from kiss.core.browser_handoff import portal_handoff
 from kiss.core.config import kiss_home
-
-logger = logging.getLogger(__name__)
 
 _TIMEOUT = 120
 _DEFAULT_BASE_URL = "https://api.firecrawl.dev"
@@ -128,26 +127,6 @@ def _read_base_url() -> str:
     return str(cfg.get("base_url") or "") or _DEFAULT_BASE_URL
 
 
-def _scrub_config_key() -> None:
-    """Remove a vault-migrated ``api_key`` from config.json.
-
-    Finishes the Muse migration automatically: the non-secret
-    ``base_url`` metadata is kept (so :func:`_read_base_url` reads a
-    file that never contains the secret again) and the file is deleted
-    when nothing but the key was stored.
-    """
-    try:
-        cfg = json.loads(_config.path.read_text())
-    except (OSError, ValueError):
-        return
-    if not isinstance(cfg, dict) or "api_key" not in cfg:
-        return
-    if cfg.get("base_url"):
-        save_json_config(_config.path, {"base_url": str(cfg["base_url"])})
-    else:
-        _config.clear()
-
-
 def _extra_hosts(base_url: str) -> tuple[str, ...]:
     """Return the Muse enrollment origin for a Firecrawl base URL.
 
@@ -191,8 +170,12 @@ def _insecure_extra_hosts(base_url: str) -> tuple[str, ...]:
 
     parsed = urlparse(base_url)
     host = canonical_host(parsed.hostname or "")
-    if parsed.scheme == "http" and host and host != "api.firecrawl.dev" \
-            and not is_loopback_host(host):
+    if (
+        parsed.scheme == "http"
+        and host
+        and host != "api.firecrawl.dev"
+        and not is_loopback_host(host)
+    ):
         return (url_origin_entry(base_url),)
     return ()
 
@@ -242,7 +225,10 @@ class FirecrawlChannelBackend(ToolMethodBackend):
         in the Muse vault (auto-enrolled from the legacy config on
         first connect, together with a self-hosted ``base_url``'s host
         so Sentinel allows it); this process only holds a surrogate and
-        every API call is executed at the daemon boundary.
+        every API call is executed at the daemon boundary.  The config
+        lock is held from the read of the legacy config to the scrub of
+        its key, so a sign-in or save in another backend or process
+        lands whole before the read or whole after the scrub.
 
         Returns:
             True if a valid config with ``api_key`` was loaded.
@@ -250,49 +236,48 @@ class FirecrawlChannelBackend(ToolMethodBackend):
         from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
 
         if muse_auth_enabled():
+            from kiss.agents.third_party_agents.muse_auth._common import valid_http_url
             from kiss.agents.third_party_agents.muse_auth.client import (
                 MuseBoundarySession,
                 mint_surrogate,
+                store_credentials,
             )
 
-            # Metadata-only read: an enrolled process needs base_url but
-            # never the plaintext api_key (which may already be deleted).
-            self._base_url = _read_base_url()
-            # Validate before any credential state changes: a malformed
-            # legacy base_url must not auto-migrate the key into a host
-            # scope Sentinel can never match, nor scrub the plaintext
-            # copy (the default cloud URL is always valid).
-            from kiss.agents.third_party_agents.muse_auth._common import valid_http_url
-
-            if not valid_http_url(self._base_url):
-                self._connection_info = (
-                    f"Firecrawl base_url {self._base_url!r} is not a valid "
-                    "http(s):// URL; fix config.json and reconnect."
-                )
-                return False
-            cfg = _config.load() or {}
-            if cfg.get("api_key"):
-                # A plaintext key in config.json is the newest user
-                # intent (initial migration, or a rotation done while
-                # Muse was off): it replaces any vault enrollment.
-                from kiss.agents.third_party_agents.muse_auth.client import store_credentials
-
-                store_credentials(
-                    "firecrawl",
-                    {"kind": "bearer", "token": cfg["api_key"]},
-                    [],
-                    hosts=_extra_hosts(self._base_url),
-                    insecure_hosts=_insecure_extra_hosts(self._base_url),
-                )
-            handle = mint_surrogate("firecrawl")
-            if handle is None:
-                self._connection_info = "No Firecrawl credential in the Muse vault or config."
-                return False
+            with config_file_lock(_config.path):
+                # Metadata-only read: an enrolled process needs base_url but
+                # never the plaintext api_key (which may already be deleted).
+                self._base_url = _read_base_url()
+                # Validate before any credential state changes: a malformed
+                # legacy base_url must not auto-migrate the key into a host
+                # scope Sentinel can never match, nor scrub the plaintext
+                # copy (the default cloud URL is always valid).
+                if not valid_http_url(self._base_url):
+                    self._connection_info = (
+                        f"Firecrawl base_url {self._base_url!r} is not a valid "
+                        "http(s):// URL; fix config.json and reconnect."
+                    )
+                    return False
+                cfg = _config.load() or {}
+                if cfg.get("api_key"):
+                    # A plaintext key in config.json is the newest user
+                    # intent (initial migration, or a rotation done while
+                    # Muse was off): it replaces any vault enrollment.
+                    store_credentials(
+                        "firecrawl",
+                        {"kind": "bearer", "token": cfg["api_key"]},
+                        [],
+                        hosts=_extra_hosts(self._base_url),
+                        insecure_hosts=_insecure_extra_hosts(self._base_url),
+                    )
+                handle = mint_surrogate("firecrawl")
+                if handle is None:
+                    self._connection_info = "No Firecrawl credential in the Muse vault or config."
+                    return False
+                # The credential lives in the vault now; scrub any plaintext
+                # copy left in config.json (keeping the other settings) so
+                # enrolled processes never touch a file holding the secret.
+                _config.scrub_secrets_locked(("api_key",))
             surrogate = handle.token
-            # The credential lives in the vault now; scrub any plaintext
-            # copy left in config.json (keeping base_url) so enrolled
-            # processes never touch a file holding the secret.
-            _scrub_config_key()
             self._api_key = surrogate
             self._http = MuseBoundarySession("firecrawl")
             self._muse = True
@@ -391,7 +376,7 @@ class FirecrawlChannelBackend(ToolMethodBackend):
                     condensed[field] = str(data[field])[:8000]
             if data.get("links"):
                 condensed["links"] = data["links"][:200]
-            return json.dumps(condensed)[:16000]
+            return dump_bounded(condensed, 16000, None)
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -422,7 +407,7 @@ class FirecrawlChannelBackend(ToolMethodBackend):
                 for link in result.get("links", [])
                 if isinstance(link, dict)
             ]
-            return json.dumps({"ok": True, "count": len(links), "links": links})[:8000]
+            return dump_bounded({"ok": True, "count": len(links), "links": links}, indent=None)
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -474,7 +459,7 @@ class FirecrawlChannelBackend(ToolMethodBackend):
                     for item in data.get(source, [])
                     if isinstance(item, dict)
                 ]
-            return json.dumps(condensed)[:8000]
+            return dump_bounded(condensed, indent=None)
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -543,7 +528,7 @@ class FirecrawlChannelBackend(ToolMethodBackend):
             }
             if result.get("next"):
                 out["next"] = str(result["next"])
-            return json.dumps(out)[:16000]
+            return dump_bounded(out, 16000, None)
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -694,15 +679,9 @@ class FirecrawlAgent(BaseChannelAgent):
             Returns:
                 Status message.
             """
-            _config.clear()
             agent._backend._api_key = ""
             agent._backend._base_url = _DEFAULT_BASE_URL
-            from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
-
-            if muse_auth_enabled():
-                from kiss.agents.third_party_agents.muse_auth.client import clear_credentials
-
-                clear_credentials("firecrawl")
+            clear_enrollment(_config.path, "firecrawl")
             return "Firecrawl configuration cleared."
 
         return [check_firecrawl_auth, authenticate_firecrawl, clear_firecrawl_auth]

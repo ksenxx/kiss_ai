@@ -15,7 +15,6 @@ from pathlib import Path
 import pytest
 
 import kiss.agents.sorcar.persistence as th
-from kiss.server import access
 
 
 def _redirect(tmpdir: str):
@@ -110,51 +109,6 @@ class TestTaskHistory:
         th._add_task("third", chat_id=chat, extra={"user": bob})
         assert dict(db.execute(recorded).fetchall()) == {chat: ann}
 
-    def test_what_is_shared_of_a_task_or_a_chat_goes_when_it_is_deleted(self):
-        """Share rows are written, changed, read and removed; a deletion takes its object's."""
-        ann, bob, cat = "ann@example.org", "bob@example.org", "cat@example.org"
-        keep, chat = th._add_task("keep", extra={"user": ann})
-        gone, _ = th._add_task("gone", chat_id=chat, extra={"user": ann})
-        child, _ = th._add_task("child", chat_id=chat, extra={"subagent": {"parent_task_id": gone}})
-        other, other_chat = th._add_task("other", extra={"user": ann})
-        # Shared the way the daemon does it: by Ann, whose they are, and once by the owner of
-        # a machine that is signed in nowhere, whose every row is while it has no guests.
-        anns, owners = access.Viewer(ann, False), access.Viewer("", True)
-        shared = [(anns, "task", task_id, bob, "read") for task_id in (keep, gone, other)]
-        shared += [(anns, "chat", chat_id, bob, "read") for chat_id in (chat, other_chat)]
-        # Sharing again changes how: there is one row per object and user.
-        shared += [(owners, "chat", chat, bob, "full"), (anns, "chat", chat, cat, "read")]
-        for sharer, kind, object_id, grantee, mode in shared:
-            assert access.set_share(sharer, kind, object_id, grantee, mode, [bob, cat]) == ""
-        # ``access.set_share`` shares no sub-agent's row, so the share of ``child`` is written
-        # as a row: a deletion takes the shares of the whole tree it removes.
-        th._get_db().execute(
-            "INSERT INTO shares (kind, object_id, grantee, mode, granted_by, created_at)"
-            " VALUES ('task', ?, ?, 'read', ?, 0)", (child, bob, ann),
-        )
-        assert th._shares_of("task", [child]) == {child: {bob: "read"}}
-        assert th._shares_of("chat", [chat, other_chat, "", "nothing"]) == {
-            chat: {bob: "full", cat: "read"}, other_chat: {bob: "read"},
-        }
-        assert th._shares_to(bob, "chat", [chat, other_chat, "nothing"]) == {
-            chat: ("full", ""), other_chat: ("read", ann),
-        }
-        assert th._shares_to("", "chat", [chat]) == th._shares_to(bob, "chat", []) == {}
-        assert th._shares_of("chat", []) == {}
-        assert access.set_share(anns, "chat", chat, cat, "", []) == ""
-
-        assert th._delete_task(gone) == 2  # with its sub-agent; the chat is still there
-        assert th._shares_of("task", [keep, gone, child, other]) == {
-            keep: {bob: "read"}, other: {bob: "read"},
-        }
-        assert th._shares_of("chat", [chat]) == {chat: {bob: "full"}}
-        assert th._chat_owners([chat]) == {chat: ann}
-        assert th._delete_chat(chat) == 1
-        assert th._shares_of("task", [keep, other]) == {other: {bob: "read"}}
-        assert th._shares_of("chat", [chat, other_chat]) == {other_chat: {bob: "read"}}
-        recorded = th._get_db().execute("SELECT chat_id, user FROM chat_owners").fetchall()
-        assert [tuple(row) for row in recorded] == [(other_chat, ann)]
-
     def test_the_top_of_a_sub_agents_tree_is_the_task_that_was_sent(self):
         """``_top_level_task`` climbs to the row without a parent, or the last one that is here."""
         ann = "ann@example.org"
@@ -176,6 +130,46 @@ class TestTaskHistory:
         )
         assert th._top_level_task(child) == {"id": grandchild, "chat_id": chat, "user": ann}
 
+    def test_the_rows_that_name_a_deleted_task_chat_or_project_go_with_it(self):
+        """What is shared of a task, a chat or a project goes with it, and what waits in a chat.
+
+        Nothing is shared on a machine of one user: a task that follows
+        another gets no share, and the tables stay empty.  The rows
+        here are written as a machine of several users writes them.
+        """
+        ann, bob = "ann@example.org", "bob@example.org"
+        keep, chat = th._add_task("keep", extra={"user": ann}, follows=(ann, th._EVERY_ROW))
+        gone, _ = th._add_task(
+            "gone", chat_id=chat, extra={"user": ann}, follows=(ann, th._EVERY_ROW),
+        )
+        _, other_chat = th._add_task("other", extra={"user": ann})
+        project = th._save_project("", "Thesis", "", {})
+        db = th._get_db()
+        shared = "SELECT kind, object_id FROM shares"
+        assert db.execute(shared).fetchall() == []
+        db.executemany(
+            "INSERT INTO shares VALUES (?, ?, ?, 'read', ?, 1.0)",
+            [(kind, shared_id, bob, ann) for kind, shared_id in (
+                ("task", keep), ("task", gone), ("chat", chat), ("chat", other_chat),
+                ("project", project),
+            )],
+        )
+        db.executemany(
+            "INSERT INTO write_requests VALUES (?, ?, 0, 0, ?, '{}', 1.0)",
+            [(chat, bob, "in-chat"), (other_chat, bob, "in-other-chat")],
+        )
+        assert th._delete_task(gone) == 1
+        assert {tuple(row) for row in db.execute(shared)} == {
+            ("task", keep), ("chat", chat), ("chat", other_chat), ("project", project),
+        }
+        assert th._delete_chat(chat) == 1
+        assert {tuple(row) for row in db.execute(shared)} == {
+            ("chat", other_chat), ("project", project),
+        }
+        assert [row[0] for row in db.execute("SELECT id FROM write_requests")] == ["in-other-chat"]
+        assert th._delete_project(project)
+        assert [tuple(row) for row in db.execute(shared)] == [("chat", other_chat)]
+
 
 class TestChatEvents:
     def setup_method(self):
@@ -190,7 +184,7 @@ class TestChatEvents:
     def test_set_events_no_task(self):
         task_id, _ = th._add_task("latest", chat_id="1004")
         th._append_chat_event({"a": 1}, task_id=task_id)
-        result = th._load_latest_chat_events_by_chat_id("1004")
+        result = th._load_chat_events_by_task_id(task_id)
         assert result is not None
         events = result["events"]
         assert isinstance(events, list)
@@ -217,7 +211,7 @@ class TestChatEvents:
         th._append_chat_event({"x": 1}, task_id=task_id)
         th._append_chat_event({"x": 2}, task_id=task_id)
         after = time.time()
-        result = th._load_latest_chat_events_by_chat_id("ts1")
+        result = th._load_chat_events_by_task_id(task_id)
         assert result is not None
         events = result["events"]
         assert isinstance(events, list)
@@ -235,7 +229,7 @@ class TestChatEvents:
         before_second = time.time()
         th._append_chat_event({"step": 2}, task_id=task_id)
         after_second = time.time()
-        result = th._load_latest_chat_events_by_chat_id("ts2")
+        result = th._load_chat_events_by_task_id(task_id)
         assert result is not None
         events = result["events"]
         assert isinstance(events, list)

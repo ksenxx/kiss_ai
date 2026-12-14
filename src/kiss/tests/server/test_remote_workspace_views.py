@@ -17,10 +17,12 @@ repository, and a client on the local connection (whose own ``listDir`` /
   echoed;
 * ``openFile`` answers with the browser's ``fileContent`` (the machine
   cannot open an editor here) and ``saveFile`` writes on the machine;
-* an unknown machine answers with an ``error`` reply of the right type;
-* a daemon link that presents the machine's local token from loopback
-  (what an SSH machine's tunnel does) is not a local client there: its
-  workspace commands are answered instead of dropped.
+* an unknown machine answers with an ``error`` reply of the right type.
+
+The machine's daemon admits this daemon's link by its key, as it admits
+a client with its local token, and a link is still no local client
+there: its workspace commands are answered instead of dropped, which is
+what every test here that reaches ``box`` relies on.
 """
 
 from __future__ import annotations
@@ -33,9 +35,6 @@ from pathlib import Path
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
-from websockets.asyncio.client import connect
-
-from kiss.agents.sorcar import local_endpoint
 from kiss.agents.sorcar import machines as mach
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.conftest import find_free_port
@@ -249,35 +248,3 @@ class TestRemoteWorkspaceViews(IsolatedAsyncioTestCase):
             self.assertEqual(reply["token"], "t-" + cmd_type)
             self.assertEqual(reply["tabId"], "tab-box")
             self.assertIn("no machine named 'nowhere'", reply["error"])
-
-    async def test_a_daemon_link_with_the_local_token_is_not_a_local_client(self) -> None:
-        # An SSH machine's link reaches the daemon through the tunnel,
-        # from loopback, with the daemon's local token: were it a local
-        # client, the daemon would drop the Explorer's requests and the
-        # views would stay empty.
-        endpoint = local_endpoint.read_endpoint(
-            self.remote.home / local_endpoint.LOCAL_ENDPOINT_FILE,
-        )
-        assert endpoint is not None
-        ws = await connect(
-            endpoint.url, ssl=local_endpoint.client_ssl_context(endpoint),
-            open_timeout=10.0, close_timeout=2.0, compression=None,
-        )
-        try:
-            await ws.send(json.dumps({"type": "auth", "token": endpoint.token, "link": True}))
-            self.assertEqual(json.loads(await ws.recv())["type"], "auth_ok")
-            await ws.send(json.dumps({
-                "type": "listDir", "path": str(self.box_work), "token": "link-1",
-            }))
-            await ws.send(json.dumps({"type": "gitStatus", "token": "link-2"}))
-            await ws.send(json.dumps({"type": "openFile", "path": "box-file.txt"}))
-            replies: dict[str, dict[str, Any]] = {}
-            while len(replies) < 3:
-                msg = json.loads(await asyncio.wait_for(ws.recv(), 60.0))
-                if msg.get("type") in ("dirListing", "gitStatus", "fileContent"):
-                    replies[msg["type"]] = msg
-        finally:
-            await ws.close()
-        self.assertEqual(replies["dirListing"]["token"], "link-1")
-        self.assertEqual(replies["gitStatus"]["branch"], "box-main")
-        self.assertEqual(replies["fileContent"]["content"], "on the box, edited\n")

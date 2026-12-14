@@ -1,4 +1,4 @@
-/* global sessionStorage, WebSocket, PasswordCredential, prompt, AbortController */
+/* global sessionStorage, WebSocket, PasswordCredential, AbortController */
 // WebSocket transport of the webapp: provides acquireTransport(), the
 // postMessage / getState / setState object media/main.js and
 // media/api.js talk to the daemon through.  Every frame sent through
@@ -261,38 +261,44 @@
   let _held = [];
   // The frames a re-sent batch must never carry: the daemon cannot tell
   // a re-sent one from a new one.  It would run the user's action again
-  // (a prompt, a scheduled job, a device login, a keystroke, an Explorer
+  // (a prompt, a Stop, which names no run and so would stop the task
+  // started on its tab since, a scheduled job, a device login, a
+  // keystroke, an Explorer
   // paste that names its copy afresh each time, a step Back or Forward
-  // in the browser's history, a new browser page, a file opened in the
+  // in the browser's history, a new browser page, a new KISS Office
+  // tab, a file opened in the
   // default browser or in its default application, a new project, a
   // daemon restart or
-  // update, a Git, worktree, commit, pull request or connector action, a
+  // update, a machine added, removed, renamed or restarted (restarted
+  // again once it is back up),
+  // a Git, worktree, commit, pull request or connector action, a
   // sign-in step, a tunnel switched, signed in at its server again or
-  // signed out,
+  // signed out, the sign-in that waits there abandoned (one another
+  // surface started since),
   // a paid transcription or forced task update, a file or model usage
-  // count, a message to another user, its edit, deletion, reaction or
-  // read mark, a typing notice, a piece of a file sent or asked for in
-  // that chat), take back
-  // the folder or the model another surface picked for the chat since
-  // or the people the owner let sign in since, let somebody sign in
-  // again whom the owner took off that list since, take a piece of a
-  // dictated utterance's audio for the next
+  // count, a click on a suggestion (its recorded time would move past
+  // the task the user started from it)), take back
+  // the folder or the model another surface picked for the chat since,
+  // take a piece of a dictated utterance's audio for the next
   // one (the pieces must also stay ahead of the ``voiceTranscribe`` that
   // ends them), or refuse the second delivery of the change the first one
   // made (a promptlet edited or deleted, a custom model added, a skill,
-  // an extension or a plugin checked and installed, or deleted).  Posted
+  // an extension or a plugin checked and installed, or deleted, a
+  // waiting message edited that the agent has read since).  Posted
   // while the daemon is unreachable (main.js holds prompts back once it
   // hears of the drop, but a socket is CLOSING before ``onclose`` says
   // so) such a frame waits in ``_held``, never in ``_pending``.  Every
-  // other command of api.js changes nothing when delivered twice;
-  // ``stop`` alone is re-sent although it names no run: held back, it
-  // would wait out the resync of a slow link.
+  // other command of api.js changes nothing when delivered twice.
+  // @@singularity:once-only-note@@
   const _ONCE_ONLY = new Set([
     'submit',
+    'stop',
     'appendUserMessage',
+    'editSteerMessage',
     'userAnswer',
     'newChat',
     'cronAction',
+    'machineAction',
     'appAction',
     'addTrick',
     'editTrick',
@@ -302,6 +308,7 @@
     'selectModel',
     'pickWorkDir',
     'recordFileUsage',
+    'recommendationClicked',
     'getTaskUpdate',
     'installSkill',
     'deleteSkill',
@@ -312,23 +319,15 @@
     'startCodexLogin',
     'setTunnelMode',
     'startTunnelLogin',
+    'cancelTunnelLogin',
     'tunnelLogout',
-    'setAllowedUsers',
-    'addAllowedUser',
-    'userChatSend',
-    'userChatEdit',
-    'userChatDelete',
-    'userChatReact',
-    'userChatRead',
-    'userChatTyping',
-    'userChatUpload',
-    'userChatUploadCancel',
-    'userChatDownload',
+    // @@singularity:once-only-private@@
     'openExternal',
     'openInBrowser',
     'openWithDefaultApp',
     'shareChat',
     'browserOpen',
+    'officeOpen',
     'browserNavigate',
     'browserInput',
     'terminalInput',
@@ -485,13 +484,15 @@
   // silent for ``_STALE_AFTER_MS`` is therefore dead and is dropped
   // here so the regular reconnect path (banner, backoff, resync on
   // re-auth) takes over.  Any frame counts as life, so a slow server
-  // command cannot cause a false alarm.  The check runs from
-  // ``onopen``, not from ``auth_ok``: the server heartbeats every
-  // connection whether or not it has authenticated, and a socket whose
-  // auth answer never comes (the path died right after the upgrade,
-  // or the answer was lost) would otherwise sit OPEN for ever with
-  // nothing to retry it — ``_reconnectNowIfNeeded`` takes OPEN as
-  // healthy, and a cold load has no outage clock for "Retry now".
+  // command cannot cause a false alarm.  The check runs from the
+  // socket's creation (``connect``), not from ``auth_ok``: the server
+  // heartbeats every connection whether or not it has authenticated,
+  // and a socket whose upgrade stalls (no ``open``, no ``close``) or
+  // whose auth answer never comes (the path died right after the
+  // upgrade, or the answer was lost) would otherwise sit CONNECTING or
+  // OPEN for ever with nothing to retry it — ``_reconnectNowIfNeeded``
+  // takes both as healthy, and a cold load has no outage clock for
+  // "Retry now".
   const _STALE_CHECK_MS = 15000;
   const _STALE_AFTER_MS = 45000;
   let _lastFrameAt = 0;
@@ -546,7 +547,8 @@
 
   function _checkStale() {
     _staleTimer = null;
-    if (!_ws || _ws.readyState !== WebSocket.OPEN) return;
+    // CLOSING or CLOSED: its ``onclose`` takes over.
+    if (_ws.readyState > WebSocket.OPEN) return;
     if (Date.now() - _lastFrameAt >= _STALE_AFTER_MS) {
       _dropSocket(_ws);
       _onSocketClosed();
@@ -616,8 +618,24 @@
     for (let i = 0; i < q.length; i++) {
       window.dispatchEvent(new MessageEvent('message', {data: q[i]}));
     }
+    // A password view that opened while the page was still parsing sat
+    // in a hidden #app (main.js shows it on the `daemonStatus` flushed
+    // just now), where its field could not take the keyboard.
+    if (_authModalOpen()) document.getElementById('auth-modal-input').focus();
+  });
+  // A document the asset load guard gave up (assetLoadGuard.js: an
+  // asset never arrived, so its parse has no end and main.js does not
+  // run) has nobody to deliver to: what waits is dropped, and nothing
+  // more is handed out.  A main.js that ran before the asset that
+  // never arrived would take the `daemonStatus` of a later connection
+  // for word that the page is up, and uncover it.
+  let _abandoned = false;
+  window.addEventListener('kiss-load-abandoned', () => {
+    _abandoned = true;
+    _preParseQueue = null;
   });
   function _dispatchToApp(data) {
+    if (_abandoned) return;
     if (_preParseQueue !== null) {
       _preParseQueue.push(data);
       return;
@@ -682,10 +700,13 @@
     connect();
   }
 
-  // Custom auth modal — replaces the browser-native prompt(), which is
-  // rendered tall with wasted space below its buttons on most desktop
-  // browsers.  Falls back to prompt() when the modal nodes are not in
-  // the DOM (e.g. unit tests that load the shim in isolation).
+  // The password view (``#auth-modal``, built by web_server.py; "the
+  // dialog" in the comments below) asks for the remote password.  It
+  // is no window over the app: while it is open it is the page
+  // (``body.auth-view-open``, main.css, lays nothing of the app out
+  // with it), and the gate that hides ``#app`` hides it too.  A page
+  // without its nodes has nowhere to ask and stays gated, as after
+  // Cancel; the browser's own prompt() is never used.
   //
   // The dialog stays open until the server accepts the password
   // (``auth_ok`` calls ``_hideAuthModal``) or the user cancels: a
@@ -758,13 +779,21 @@
   // dialog back up.  Cleared by that button and by ``auth_ok``.
   let _promptDeclined = false;
 
+  // What the server said as it shut this page out of its session (the
+  // ``text`` of a post-auth ``auth_failed``), when that is more than
+  // "Wrong password.": why the session ended, which no later frame
+  // repeats.  The dialog that the reconnect's ``auth_required`` opens
+  // shows it in its alert line, once; ``auth_ok`` drops it unshown.
+  let _shutOutNote = '';
+
   function _showAuthModal() {
     const pending = new Promise(_runAuthModal);
-    // Only a dialog that is waiting for the user is "pending".  The
-    // prompt() fallback resolves inside the executor, so remembering
-    // its promise would make every later ``_promptForPassword`` a
-    // no-op and leave the revealed app without a way to log in
-    // (SECURITY: the frontend gate must always re-prompt or re-gate).
+    // Only a dialog that is waiting for the user is "pending".  A
+    // page without the view resolves inside the executor, so
+    // remembering its promise would make every later
+    // ``_promptForPassword`` a no-op and leave the revealed app
+    // ungated (SECURITY: the frontend gate must always re-prompt or
+    // re-gate).
     if (_authPromptCancel) _authPrompt = pending;
     return pending;
   }
@@ -775,7 +804,7 @@
     const okBtn = document.getElementById('auth-modal-ok');
     const cnclBtn = document.getElementById('auth-modal-cancel');
     if (!modal || !input || !okBtn || !cnclBtn) {
-      resolve(prompt('Enter remote access password:'));
+      resolve(null);
       return;
     }
     const wasOpen = modal.style.display === 'flex';
@@ -783,6 +812,7 @@
       input.value = '';
       _setAuthError('');
       modal.style.display = 'flex';
+      document.body.classList.add('auth-view-open');
     }
     setTimeout(() => {
       try {
@@ -825,12 +855,13 @@
 
   function _hideAuthModal() {
     _authPassword = '';
-    _stopSignIn();
+    // @@singularity:visitor-sign-in-stop@@
     if (_authPromptCancel) _authPromptCancel();
     const input = document.getElementById('auth-modal-input');
     if (input) input.value = '';
     const modal = document.getElementById('auth-modal');
     if (modal) modal.style.display = 'none';
+    document.body.classList.remove('auth-view-open');
     _setAuthError('');
   }
 
@@ -854,257 +885,7 @@
     if (err && err.textContent === _UNREACHABLE) err.textContent = '';
   }
 
-  // ---- Sign-in instead of the password (``auth_required.signInProviders``) ----
-  //
-  // A daemon whose owner signed in with Google or Okta (Settings >
-  // "Access my machine from the Internet") names in ``auth_required``
-  // the providers a visitor may sign in with: the owner's alone, or
-  // every one once the owner let other people sign in.  The dialog
-  // then has a button for each above the password box: the daemon
-  // starts a sign-in for this visitor
-  // (GET /api/sign-in/start?provider=<the button's>), the visitor
-  // approves it on the provider's page with the code shown here, and
-  // the poll (GET /api/sign-in/poll) answers with a password once the
-  // approving account is the owner's (the remote password) or one the
-  // owner allowed (a session token of that user).  Either then takes
-  // the path of a typed password (``_onPasswordEntered``): sent in an
-  // ``auth`` frame, and stored only after ``auth_ok``.  Both requests
-  // carry the header ``X-Kiss-Sign-In`` (``start``, then the ticket),
-  // which a cross-site page cannot send.  Neither the ticket, the code
-  // nor the password is logged, and none is stored by this code.
-  const _SIGN_IN_LABELS = new Map([
-    ['google', 'Sign in with Google'],
-    ['okta', 'Sign in with Okta'],
-  ]);
-  // Longer than the daemon's 15 s relay deadline, but never an endless wait.
-  const _SIGN_IN_REQUEST_MS = 20000;
-  // The providers the last ``auth_required`` named (none: the dialog
-  // has the password box alone).
-  let _signInProviders = [];
-  // The sign-in the button started and that has not ended: null, or
-  // ``{timer, requestTimer, controller, ticket, intervalMs, deadline}``.
-  // The answer to a request of a sign-in that is no longer this one is dropped.
-  let _signIn = null;
-
-  /**
-   * The providers an ``auth_required`` lets a visitor sign in with:
-   * its ``signInProviders``, or the one ``signIn`` of a daemon older
-   * than that list.  Each once, and only those this page has a button
-   * for.
-   */
-  function _signInProvidersOf(msg) {
-    const named = Array.isArray(msg.signInProviders)
-      ? msg.signInProviders
-      : [msg.signIn];
-    return [...new Set(named)].filter(p => _SIGN_IN_LABELS.has(p));
-  }
-
-  /**
-   * The dialog's sign-in button of ``provider``.  The logo is the
-   * page's own symbol (chat.html ``#brand-logos``).
-   */
-  function _signInButton(provider) {
-    const svgNs = 'http://www.w3.org/2000/svg';
-    const use = document.createElementNS(svgNs, 'use');
-    use.setAttribute('href', '#brand-logo-' + provider);
-    const logo = document.createElementNS(svgNs, 'svg');
-    logo.setAttribute('class', 'brand-logo');
-    logo.setAttribute('aria-hidden', 'true');
-    logo.setAttribute('focusable', 'false');
-    logo.appendChild(use);
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.id = 'auth-modal-sign-in-' + provider;
-    btn.className = 'auth-modal-btn auth-modal-cancel auth-modal-sign-in';
-    btn.dataset.provider = provider;
-    btn.append(logo, _SIGN_IN_LABELS.get(provider));
-    btn.addEventListener('click', _startSignIn);
-    return btn;
-  }
-
-  /**
-   * Put a sign-in button for each of ``_signInProviders`` above the
-   * dialog's password box, or take them away when the daemon names no
-   * provider.
-   *
-   * The providers it already shows change nothing: the
-   * ``auth_required`` of a quiet reconnect must not end the sign-in
-   * whose code is on show.
-   */
-  function _syncSignInButtons() {
-    const old = document.getElementById('auth-modal-sign-in-block');
-    const shown = _signInProviders.join(' ');
-    if (old && old.dataset.providers === shown) return;
-    _stopSignIn();
-    if (old) old.remove();
-    const input = document.getElementById('auth-modal-input');
-    if (!input || !shown) return;
-    const note = document.createElement('div');
-    note.id = 'auth-modal-sign-in-note';
-    note.setAttribute('aria-live', 'polite');
-    const block = document.createElement('div');
-    block.id = 'auth-modal-sign-in-block';
-    block.dataset.providers = shown;
-    block.append(..._signInProviders.map(_signInButton), note);
-    const anchor = document.getElementById('auth-modal-label') || input;
-    anchor.parentNode.insertBefore(block, anchor);
-  }
-
-  /** Disable or enable every sign-in button of the dialog. */
-  function _setSignInButtonsDisabled(disabled) {
-    for (const btn of document.querySelectorAll('.auth-modal-sign-in')) {
-      btn.disabled = disabled;
-    }
-  }
-
-  /**
-   * GET one of the daemon's sign-in routes with ``value`` in the
-   * ``X-Kiss-Sign-In`` header.  Resolves to the JSON it answered,
-   * whatever the HTTP status, or to null when the request failed or
-   * the answer is no JSON (the link, a proxy's error page).
-   */
-  function _signInRequest(run, path, value) {
-    const controller = new AbortController();
-    run.controller = controller;
-    run.requestTimer = setTimeout(
-      () => controller.abort(),
-      _SIGN_IN_REQUEST_MS,
-    );
-    return fetch(path, {
-      cache: 'no-store',
-      headers: {'X-Kiss-Sign-In': value},
-      signal: controller.signal,
-    })
-      .then(res => res.json())
-      .catch(() => null)
-      .finally(() => {
-        _clearTimer(run.requestTimer);
-        run.requestTimer = null;
-        if (run.controller === controller) run.controller = null;
-      });
-  }
-
-  /** Why the sign-in ended, from the reply that ended it (null = none). */
-  function _signInError(reply) {
-    if (!reply) return 'The server did not answer. Try again.';
-    return String(reply.error || 'The sign-in failed. Try again.');
-  }
-
-  /**
-   * A sign-in button: start a sign-in with its provider, in place of
-   * the one that runs.
-   */
-  function _startSignIn(e) {
-    _stopSignIn();
-    const run = {timer: null, requestTimer: null, controller: null};
-    _signIn = run;
-    _setAuthError('');
-    _setSignInButtonsDisabled(true);
-    document.getElementById('auth-modal-sign-in-note').textContent =
-      'Starting the sign-in ...';
-    const provider = encodeURIComponent(e.currentTarget.dataset.provider);
-    _signInRequest(
-      run,
-      '/api/sign-in/start?provider=' + provider,
-      'start',
-    ).then(reply => _onSignInStarted(run, reply));
-  }
-
-  /**
-   * The daemon's answer to the start of sign-in ``run``: show the page
-   * to open (a link only when it is an https one) and the code to
-   * enter there, and poll every ``interval`` seconds for the approval;
-   * or say why it could not start.  What the daemon sent is set as text.
-   */
-  function _onSignInStarted(run, reply) {
-    if (run !== _signIn) return;
-    if (!reply || !reply.ticket) {
-      _endSignIn(_signInError(reply));
-      return;
-    }
-    run.ticket = reply.ticket;
-    run.intervalMs = Math.max(Number(reply.interval) || 5, 1) * 1000;
-    run.deadline = Date.now() + (Number(reply.expiresIn) || 600) * 1000;
-    const url = String(reply.url);
-    const href = reply.completeUrl || url;
-    let page = url;
-    if (/^https:\/\//i.test(href)) {
-      page = document.createElement('a');
-      page.href = href;
-      page.target = '_blank';
-      page.rel = 'noopener noreferrer';
-      page.textContent = url;
-    }
-    const code = document.createElement('code');
-    code.textContent = reply.code;
-    document
-      .getElementById('auth-modal-sign-in-note')
-      .replaceChildren('Open ', page, ' and enter the code ', code);
-    _setSignInButtonsDisabled(false);
-    run.timer = setTimeout(_pollSignIn, run.intervalMs);
-  }
-
-  /** One poll of the running sign-in, which gives up past its deadline. */
-  function _pollSignIn() {
-    const run = _signIn;
-    run.timer = null;
-    if (Date.now() > run.deadline) {
-      _endSignIn('The sign-in expired. Try again.');
-      return;
-    }
-    _signInRequest(run, '/api/sign-in/poll', run.ticket).then(reply =>
-      _onSignInPolled(run, reply),
-    );
-  }
-
-  /**
-   * The daemon's answer to a poll of sign-in ``run``.  Approved by an
-   * account that may get in, the password it carries (the remote
-   * password for the owner, a session token for a user the owner
-   * allowed) takes the path of a typed one: the pending prompt ends
-   * as it does on Unlock and ``_onPasswordEntered`` sends it.  A poll
-   * that got no answer is asked again, as one that is told to wait:
-   * the link may be back before the sign-in expires.  Anything else
-   * ends the sign-in with its reason in the dialog's alert line.
-   */
-  function _onSignInPolled(run, reply) {
-    if (run !== _signIn) return;
-    const status = reply ? reply.status : 'pending';
-    if (status === 'pending') {
-      run.timer = setTimeout(_pollSignIn, run.intervalMs);
-    } else if (status === 'ok' && reply.password) {
-      _stopSignIn();
-      if (_authPromptCancel) _authPromptCancel();
-      _onPasswordEntered(String(reply.password));
-    } else {
-      _endSignIn(_signInError(reply));
-    }
-  }
-
-  /** End the running sign-in and say why in the dialog's alert line. */
-  function _endSignIn(text) {
-    _stopSignIn();
-    _setAuthError(text);
-  }
-
-  /**
-   * Forget the running sign-in, if any: its timer is cleared, its
-   * answers are dropped, its code leaves the dialog and the buttons
-   * work again.
-   */
-  function _stopSignIn() {
-    const run = _signIn;
-    _signIn = null;
-    if (run) {
-      _clearTimer(run.timer);
-      _clearTimer(run.requestTimer);
-      if (run.controller) run.controller.abort();
-    }
-    const note = document.getElementById('auth-modal-sign-in-note');
-    if (!note) return;
-    _setSignInButtonsDisabled(false);
-    note.textContent = '';
-  }
+  // @@singularity:visitor-sign-in@@
 
   /**
    * Ask for the password (once) and send it on the current socket.
@@ -1199,22 +980,35 @@
   // dropped"; it starts no other until the daemon is back), whatever
   // the Explorer or the Source Control view awaited a reply to ("the
   // pending Explorer/Git action was not completed. Try again once it
-  // reconnects"; its reply would find no request any more) and a
+  // reconnects"; its reply would find no request any more), a
   // project's save ("The server connection dropped before this save was
   // confirmed"; the Projects page unlocks the form of a new project for
-  // another try).  One still waiting here is no longer owed: sent
+  // another try) and what the Machines pane
+  // asked of a machine ("The daemon of this machine went away before it
+  // answered.": the row is free for another try, and a restart sent
+  // later would come on top of that one).  One still waiting here is
+  // no longer owed: sent
   // later, it would write the file the user was told had not been saved
-  // (their retry then refused as a conflict with it), or run the action
+  // (their retry then refused as a conflict with it) or run the action
   // behind the user, whose retry would run it a second time (a second
-  // project of the same name).  An action posted under the banner that
+  // project).  An action posted under the banner that
   // follows is held for the ``pong`` of the next connection
   // (``_ONCE_ONLY``) and is given up likewise if that one drops first.
+  // Given up too, the check of a transcript's file links
+  // (``checkPaths``): main.js forgets the unanswered ones and asks them
+  // again on the next connection, where one still waiting here would
+  // be answered as well, and it tells the answers apart by their order
+  // alone.
+  // @@singularity:given-up-note@@
   const _GIVEN_UP_AT_DROP = new Set([
     'saveFile',
     'fsAction',
     'gitAction',
     'gitShow',
     'saveProject',
+    'checkPaths',
+    // @@singularity:given-up-private@@
+    'machineAction',
   ]);
 
   function _stillOwed(data) {
@@ -1252,6 +1046,15 @@
         } else {
           _pending.push(data);
         }
+      },
+      // Send *msg* now, on the connection that is up, or not at all
+      // (false).  For what only that connection can use: a terminal's
+      // keystrokes are for the shell attached to it (terminalTab.js).
+      // In the queues above they would go out on a later connection.
+      postLive: function (msg) {
+        if (!_authenticated || _ws.readyState !== WebSocket.OPEN) return false;
+        _sendFrame(JSON.stringify(msg));
+        return true;
       },
       getState: function () {
         return _state;
@@ -1395,12 +1198,26 @@
     // machine, http://127.0.0.1:PORT); ``wss://`` everywhere else.
     // The popup window of the macOS standalone app (kiss-app, named
     // by media/appWindow.html) marks its connection: the daemon quits
-    // a browser whose popup closed (kiss.server.standalone_app).
+    // a browser whose popup closed (kiss.server.standalone_app).  It
+    // names its window's bounds too, by which the daemon finds the
+    // window among the browser's and sees it close: left, top, width
+    // and height in screen points, as the window server has them.
     const scheme = location.protocol === 'https:' ? 'wss://' : 'ws://';
-    const query = window.name === 'kiss-app-window' ? '?appWindow=1' : '';
+    const bounds = [
+      window.screenX,
+      window.screenY,
+      window.outerWidth,
+      window.outerHeight,
+    ];
+    const query =
+      window.name === 'kiss-app-window'
+        ? '?appWindow=1&bounds=' + bounds.join(',')
+        : '';
     _ws = new WebSocket(scheme + location.host + '/ws' + query);
     _authenticated = false;
     _authInFlight = null;
+    _lastFrameAt = Date.now();
+    _staleTimer = setTimeout(_checkStale, _STALE_CHECK_MS);
 
     _ws.onopen = function () {
       // A password typed while the socket was down (still pending,
@@ -1417,7 +1234,6 @@
       _ws.send(JSON.stringify({type: 'auth', password: pwd, parts: true}));
       _lastFrameAt = Date.now();
       _parts = [];
-      _staleTimer = setTimeout(_checkStale, _STALE_CHECK_MS);
     };
 
     _ws.onmessage = function (event) {
@@ -1471,6 +1287,7 @@
         }, _STABLE_AFTER_MS);
         _endOutage();
         _promptDeclined = false;
+        _shutOutNote = '';
         _setOverlayAction(null, null);
         // WebSocket auth is invisible to the browser's login heuristics.
         // Complete an interactive login explicitly; otherwise Terminal's
@@ -1553,10 +1370,7 @@
         // Stored password (if any) was rejected; drop it so a refresh
         // re-prompts instead of silently retrying the bad value.
         _forgetStoredPassword();
-        // The dialog offers the sign-in of each provider the daemon
-        // names, beside the password box.
-        _signInProviders = _signInProvidersOf(msg);
-        _syncSignInButtons();
+        // @@singularity:visitor-sign-in-buttons@@
         // Reveal ``#app`` so the auth modal (which lives INSIDE #app
         // in the chat.html template — see the ``AUTH_MODAL`` template
         // placeholder substituted by ``_build_html``) is no longer
@@ -1590,9 +1404,12 @@
         }
         _promptForPassword();
         // The server answers a wrong FIRST ``auth`` with this frame, not
-        // with ``error``: say so when that was a typed password.
+        // with ``error``: say so when that was a typed password.  A
+        // page the server shut out reads why (``_shutOutNote``).
         if (refused) _setAuthError('That password is not correct. Try again.');
+        else if (_shutOutNote) _setAuthError(_shutOutNote);
         else _dropUnreachableNote();
+        _shutOutNote = '';
         return;
       }
       if (
@@ -1610,6 +1427,9 @@
         _forgetStoredPassword();
         _authPassword = '';
         _sessionPassword = '';
+        // A session the server ended for another reason: the text says
+        // which, and the dialog of the reconnect shows it.
+        _shutOutNote = msg.text === 'Wrong password.' ? '' : msg.text;
         return;
       }
       if (

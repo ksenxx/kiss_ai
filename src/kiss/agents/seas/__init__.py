@@ -54,7 +54,9 @@ Sorcar unattended inside a Docker container (the trial runners in
 Every SEA here is a sub-package ``<name>/`` holding ``<name>_sea.py`` plus
 its helper modules and data files (``sh/sh_sea.py`` and ``sh/evals/``,
 ``coding/coding_sea.py`` and ``coding/coding_test_context.py``, ...);
-shared helpers such as :mod:`kiss.agents.seas.agents_md` stay at the
+shared helpers such as :mod:`kiss.agents.seas.agents_md` and
+:mod:`kiss.agents.seas.tier_routing` (the tiers, tools and ledger of the
+autorouter and of the routers derived from it) stay at the
 package top level.  :mod:`kiss.agents.sorcar.sea_commands` exposes every
 such folder as the chat slash command ``/<name>`` (``/merge``, ``/sh``,
 ``/autorouter``, ``/bestrouter``, ``/skillopt``, ``/write``, ``/write_paper``, ``/review_paper``,

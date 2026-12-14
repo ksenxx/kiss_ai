@@ -1,0 +1,205 @@
+# Author: Koushik Sen (ksen@berkeley.edu)
+# Contributors:
+# Koushik Sen (ksen@berkeley.edu)
+# add your name here
+"""The chat page of an installation without the private features.
+
+A release has no ``singularity`` package, and a daemon started with
+``KISS_SINGULARITY=0`` runs as a release does: it serves the web app's
+media files as they are released, where a comment line stands for each
+part of a private feature.  The page must be a whole program without
+those parts.  The test opens it in a browser: it loads without an
+error, shows the composer and the Machines section of a machine with
+one user, has no element of a private panel, and asks the daemon for
+no file but the released ones.
+
+Not driven by a test: what is not counted as the page's error when a
+network link of the machine comes or goes during the load (the
+``NETWORK_CHANGED`` branches of ``note_console_error``,
+``note_lost_request`` and ``forget_replaced_document``).  Only Chromium's
+network stack ends a request that way, for a change of the host's own
+interfaces; no abort code of Playwright produces it.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterator
+from functools import partial
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import pytest
+from playwright.sync_api import (
+    Browser,
+    ConsoleMessage,
+    Frame,
+    Page,
+    Request,
+    Response,
+    sync_playwright,
+)
+
+from kiss.server.helpers import MEDIA_DIR
+from kiss.tests.conftest import goto_retrying_network_change
+from kiss.tests.remote_daemon import RemoteDaemon, start_remote_daemon
+
+# The daemon has answered the page: the name of its model stands where
+# the page showed "loading..." until then.
+MODEL_NAMED = """
+() => document.getElementById('model-name').textContent.trim() !== 'loading...'
+"""
+
+# The Machines pane lists this machine.
+MACHINES_LISTED = """
+() => document.getElementById('meta-machines-pane').childElementCount > 0
+"""
+
+# What only an installation with the private features shows: the Users
+# and Groups tabs, the people who can sign in and the note for guests,
+# the Notifications subpanel of the chats between users, what shares a
+# chat, and a button that leaves the page for another view of the daemon.
+PRIVATE_ELEMENTS = (
+    "#meta-users-tab", "#meta-groups-tab", "#meta-users-list", "#allowed-users",
+    "#tunnel-guest-note", "#notifications-toggle", "#share-notice", "#fg-sharing",
+    ".fg-share-row", "[data-href]",
+)
+
+# Those of the selectors given that match an element of the page.
+PRESENT = "selectors => selectors.filter(selector => document.querySelector(selector))"
+
+# The settings of the Chats panel's Filter and group menu: of its rows,
+# top to bottom, and of its submenus.
+FILTER_SETTINGS = """
+() => {
+  const settings = selector => Array.from(
+    document.querySelectorAll('#history-filter-menu ' + selector), el => el.dataset.fg);
+  return {rows: settings('> .fg-row'), submenus: settings('.fg-submenu')};
+}
+"""
+
+# The settings a release filters and groups the chats by.
+RELEASED_SETTINGS = [
+    "status", "favorites", "cron", "date", "sea", "tag", "machine", "workdir", "group",
+]
+
+
+# How Chromium ends every request it has under way when a network link of the machine
+# comes or goes, as the links of other tests' containers do (``goto_retrying_network_change``).
+NETWORK_CHANGED = "net::ERR_NETWORK_CHANGED"
+
+
+def note_console_error(problems: list[str], message: ConsoleMessage) -> None:
+    """Add to *problems* an error the page logged.
+
+    Not the browser's own line for a request that a change of the
+    machine's network ended: that is no error of the page.
+    """
+    if message.type == "error" and NETWORK_CHANGED not in message.text:
+        problems.append(f"logged: {message.text}")
+
+
+def note_lost_request(lost: list[str], request: Request) -> None:
+    """Add to *lost* the address of a request that a change of the machine's network ended."""
+    if NETWORK_CHANGED in str(request.failure):
+        lost.append(request.url)
+
+
+def forget_replaced_document(problems: list[str], lost: list[str], frame: Frame) -> None:
+    """Drop the *problems* of a document that *lost* a request, once another replaced it.
+
+    The page loads itself again when a file of its own did not arrive
+    (``media/assetLoadGuard.js``).  What the document before threw for
+    want of that file is the machine's doing, not the page's: the
+    document on show is the one a test is about.
+    """
+    if frame.parent_frame is None and lost:
+        problems.clear()
+        lost.clear()
+
+
+def note_page_error(problems: list[str], error: Exception) -> None:
+    """Add to *problems* an error a script of the page threw."""
+    problems.append(f"thrown: {error}")
+
+
+def note_answer(answers: list[tuple[int, str]], response: Response) -> None:
+    """Add to *answers* the status and the path of an answer to a request of the page."""
+    answers.append((response.status, urlsplit(response.url).path))
+
+
+def open_chat_page(
+    browser: Browser, daemon: RemoteDaemon,
+) -> tuple[Page, list[str], list[tuple[int, str]]]:
+    """Open *daemon*'s chat page in *browser* and wait until the daemon has answered it.
+
+    Args:
+        browser: The browser to open the page in.
+        daemon: The daemon whose page it is.
+
+    Returns:
+        The page, with the composer on show, the daemon's model named
+        and this machine listed; the errors the page logged or threw
+        (the list grows while the page lives); and the status and path
+        of every answer to a request of the page.
+    """
+    page = browser.new_context(ignore_https_errors=True).new_page()
+    problems: list[str] = []
+    answers: list[tuple[int, str]] = []
+    lost: list[str] = []
+    page.on("console", partial(note_console_error, problems))
+    page.on("pageerror", partial(note_page_error, problems))
+    page.on("response", partial(note_answer, answers))
+    page.on("requestfailed", partial(note_lost_request, lost))
+    page.on("framenavigated", partial(forget_replaced_document, problems, lost))
+    goto_retrying_network_change(page, daemon.url + "/")
+    page.wait_for_selector("#task-input", state="visible", timeout=30000)
+    page.wait_for_function(MODEL_NAMED, timeout=30000)
+    page.wait_for_function(MACHINES_LISTED, timeout=30000)
+    return page, problems, answers
+
+
+@pytest.fixture
+def browser() -> Iterator[Browser]:
+    """A headless Chromium that takes a test daemon's own certificate."""
+    with sync_playwright() as playwright:
+        chromium = playwright.chromium.launch(
+            headless=True, args=["--ignore-certificate-errors"],
+        )
+        yield chromium
+        chromium.close()
+
+
+@pytest.fixture
+def released_daemon(tmp_path: Path) -> Iterator[RemoteDaemon]:
+    """A daemon in its own process that runs as a release does."""
+    home = tmp_path / "released-home"
+    daemon = start_remote_daemon(home, env={"HOME": str(home), "KISS_SINGULARITY": "0"})
+    yield daemon
+    daemon.stop()
+
+
+def test_the_page_without_the_private_features_is_whole(
+    browser: Browser, released_daemon: RemoteDaemon,
+) -> None:
+    """The released page loads clean, serves its one user and holds no private part."""
+    page, problems, answers = open_chat_page(browser, released_daemon)
+    # The section of the machines is the one of a machine with one user:
+    # the list of the machines, with no tab beside it.
+    section = page.locator("#meta-users")
+    assert section.locator(".meta-section-toggle").inner_text().strip() == "Machines"
+    assert section.locator(".meta-tabs").count() == 0
+    assert page.evaluate(PRESENT, list(PRIVATE_ELEMENTS)) == []
+    # The Filter and group menu has the rows of a release, each with its submenu.
+    assert page.evaluate(FILTER_SETTINGS) == {
+        "rows": RELEASED_SETTINGS, "submenus": RELEASED_SETTINGS,
+    }
+    # No placeholder of the page's template is left for a private part to fill.
+    assert re.findall(r"\{\{[A-Z_]+\}\}", page.content()) == []
+    assert problems == []
+    assert [answer for answer in answers if answer[0] >= 400] == []
+    media = sorted(
+        {path.removeprefix("/media/") for _, path in answers if path.startswith("/media/")}
+    )
+    assert "main.js" in media and "main.css" in media
+    assert [name for name in media if not (MEDIA_DIR / name).is_file()] == []

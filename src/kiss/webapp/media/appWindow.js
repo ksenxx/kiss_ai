@@ -13,10 +13,14 @@
 // next launch: screen position and outer size, the values
 // window.open takes.  They are saved when they change: on resize
 // events, when the page is hidden (the window closing), and, as a
-// move raises no event, by looking once a second.  Outside that
-// popup (a browser tab, the Linux app window) nothing happens: the
-// browser keeps the bounds itself.  (Whether the popup is open the
-// daemon learns from its WebSocket connection, see transport.js.)
+// move raises no event, by looking once a second.  When the page is
+// hidden the popup also takes back the note that it is being opened
+// (kissAppWindowOpening, which appWindow.html wrote and for which the
+// next start of the app would wait): a popup that is closing will not
+// connect.  Outside that popup (a browser tab, the Linux app window)
+// nothing happens: the browser keeps the bounds itself.  (Whether the
+// popup is open the daemon learns from its WebSocket connection, see
+// transport.js.)
 (function () {
   'use strict';
 
@@ -46,9 +50,19 @@
     }
   }
 
+  /** Take back the note that this popup is being opened. */
+  function forgetOpening() {
+    try {
+      window.localStorage.removeItem('kissAppWindowOpening');
+    } catch {
+      // no storage: there is no note
+    }
+  }
+
   if (window.name !== 'kiss-app-window') return;
   save();
   window.addEventListener('resize', save);
   window.addEventListener('pagehide', save);
+  window.addEventListener('pagehide', forgetOpening);
   window.setInterval(save, 1000);
 })();

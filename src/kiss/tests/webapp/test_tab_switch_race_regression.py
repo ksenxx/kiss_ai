@@ -1032,15 +1032,14 @@ class TestPerTabT0(unittest.TestCase):
         set_tab_running_src = _extract_function(self.js, "setTabRunning")
         # Completing the ACTIVE tab refocuses the composer unless the
         # real composerFocusWouldSteal (and its isTextEntry,
-        # sheetOrModalOpen and openPopoverIn helpers) says another field,
+        # signinWindowOpen and openPopoverIn helpers) says another field,
         # an open sheet or an open menu owns the keyboard.
         focus_steal_src = _extract_function(self.js, "composerFocusWouldSteal")
         is_text_entry_src = _extract_function(self.js, "isTextEntry")
-        sheet_open_src = _extract_function(self.js, "sheetOrModalOpen")
         # No menu is open here: the page's query for one finds nothing.
         open_popover_src = _extract_function(self.js, "openPopoverIn")
-        # sheetOrModalOpen also counts the sign-in window; the page has
-        # none here (signinModal is null).
+        # An open sign-in window counts too; the page has none here
+        # (signinModal is null).
         signin_open_src = _extract_function(self.js, "signinWindowOpen")
         # ...nor when the keyboard is in the content pane (the editor, a
         # terminal or browser screen); there is no content area here.
@@ -1077,15 +1076,17 @@ class TestPerTabT0(unittest.TestCase):
             //      !contentViewHasFocus()) inp.focus();`).
             var isMobileRemote = false;
             var openSheets = [];
-            var serverResetConfirmModal = null;
             var POPOVERS = true;
+            // Neither menu script is loaded here: the page's own
+            // bindings for a tree menu and a content menu it lacks.
+            var treeMenu = null;
+            var parentContentContextMenu = null;
             document.activeElement = document.body;
             document.querySelector = function() { return null; };
             """
             + set_tab_running_src
             + is_text_entry_src
             + signin_open_src
-            + sheet_open_src
             + open_popover_src
             + focus_steal_src
             + content_focus_src

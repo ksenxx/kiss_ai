@@ -88,7 +88,7 @@ function run() {
   // JSON round-trip: posted objects come from the JSDOM realm, whose
   // Object.prototype differs from Node's, which deepStrictEqual rejects.
   assert.deepStrictEqual(JSON.parse(JSON.stringify(added)), [
-    {type: 'addTrick', text: 'Delta promptlet'},
+    {type: 'addTrick', text: 'Delta promptlet', generation: 1},
   ]);
   // The box keeps its text until the daemon's tricksData lists the new
   // promptlet, then clears: ui_antipattern_drafts.test.js.
@@ -127,7 +127,7 @@ function run() {
 
   // Re-opening the panel renders from the reloaded list, not the
   // page-load one.
-  doc.getElementById('tricks-overlay').click();
+  doc.getElementById('tricks-panel-close').click();
   doc.getElementById('tricks-btn').click();
   assert.deepStrictEqual(rows(doc), reloaded);
 

@@ -9,7 +9,9 @@ real local daemon (with the real ``box`` daemon registered as a machine,
 see :class:`TwoDaemonsCase`) on the scripted model: ``/sync`` commits,
 merges and pushes a real git clone, ``/sync_history_and_memory`` reports,
 and ``/install`` reports that ``box`` has no ssh login, each as a real
-sub-task of its own, in that order.
+sub-task of its own, in that order, after the machine check found that
+``box`` answers.  What the machine check does for a machine that does
+not answer is tested with the tool (``test_reregister.py``).
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ import pytest
 
 from kiss.agents.seas.kssync import kssync_sea as sea
 from kiss.agents.seas.kssync.kssync_sea import KssyncSea
+from kiss.agents.seas.kssync.reregister import reregister_machines
 from kiss.agents.seas.sync import sync_sea
 from kiss.tests.agents.seas.conftest import commit, git, hermetic_git_env, remote_and_clones
 from kiss.tests.agents.seas.sea_contract import assert_worker_contract, tool_names, tool_results
@@ -36,9 +39,14 @@ EVERY = "every registered machine"
 
 
 def test_sea_methods_follow_the_contract() -> None:
-    """The three steps' budgets and timeouts add up; only the sub-agent tools are offered."""
+    """The three steps' budgets and timeouts add up; the machine check is the one tool added."""
     agent = KssyncSea()
+    assert agent.tools([print]) == [print, reregister_machines]
     assert agent.system_prompt("ASSEMBLED") == sea.SYSTEM_PROMPT
+    # The machine check comes before the sync.
+    assert sea.SYSTEM_PROMPT.index("`reregister_machines()`") < sea.SYSTEM_PROMPT.index(
+        '`run_agent(agent="sync"'
+    )
     assert sea.SYSTEM_PROMPT.count(f'task="{EVERY}"') == 2
     assert agent.prompt("  this machine only ") == (
         f"{sea.PROMPT}\n\nMessage for /sync: this machine only"
@@ -55,7 +63,7 @@ def test_sea_methods_follow_the_contract() -> None:
 
 
 class TestKssync(TwoDaemonsCase):
-    """``/kssync`` runs ``/sync``, ``/sync_history_and_memory`` and ``/install`` in turn."""
+    """``/kssync`` checks the machines, then runs its three SEAs in turn."""
 
     async def asyncSetUp(self) -> None:
         env = pytest.MonkeyPatch()
@@ -69,6 +77,7 @@ class TestKssync(TwoDaemonsCase):
         git(colleague, "push", "-q", "origin", "main")
         (mine / "d.txt").write_text("left uncommitted here\n", encoding="utf-8")
         _DelegatingModel.script = [
+            _call("reregister_machines"),
             _call("run_agent", agent="sync", task=sync_sea.THIS_MACHINE_ONLY),
             _call("git_sync", repo=str(mine), ref="origin/main"),
             _finish("<p>sync: committed d.txt, merged and pushed.</p>"),
@@ -95,17 +104,22 @@ class TestKssync(TwoDaemonsCase):
         self.assertEqual(git(mine, "status", "--porcelain"), "")
 
         requests = _DelegatingModel.requests
-        self.assertEqual(len(requests), 9)
+        self.assertEqual(len(requests), 10)
         first = requests[0]
         self.assertTrue(first["messages"][0]["content"].startswith(sea.SYSTEM_PROMPT))
         self.assertIn(f"Message for /sync: {sync_sea.THIS_MACHINE_ONLY}", json.dumps(first))
-        self.assertLessEqual({"run_agent", "finish"}, tool_names(first))
+        self.assertLessEqual({"reregister_machines", "run_agent", "finish"}, tool_names(first))
         self.assertNotIn("Bash", tool_names(first))
         # Each sub-task is the SEA it names, with its own system prompt.
-        self.assertTrue(requests[1]["messages"][0]["content"].startswith(sync_sea.SYSTEM_PROMPT))
-        self.assertIn("install_on_machines", tool_names(requests[6]))
-        self.assertIn("box (no ssh): FAILED: registered by URL", tool_results(requests[7])[0])
-        reports = tool_results(requests[8])
+        self.assertTrue(requests[2]["messages"][0]["content"].startswith(sync_sea.SYSTEM_PROMPT))
+        self.assertIn("install_on_machines", tool_names(requests[7]))
+        self.assertIn("box (no ssh): FAILED: registered by URL", tool_results(requests[8])[0])
+        checked, *reports = tool_results(requests[9])
+        # The machine check ran first, in the daemon, and found the box answering.
+        self.assertTrue(
+            checked.startswith("Dialled 1 registered machine(s): 1 answered, 0 did not.\n"),
+            checked,
+        )
         self.assertEqual(len(reports), 3, reports)
         for report, name, text in zip(
             reports,

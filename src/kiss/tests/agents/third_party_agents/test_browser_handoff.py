@@ -435,6 +435,20 @@ def test_open_for_user_prefers_the_users_chrome(
     assert browser_tab.urls == []
 
 
+def test_a_tab_id_is_forgotten_when_its_page_passes_the_reopen_guard(my_chrome: Any) -> None:
+    """A tab id is good for as long as its page counts as opened.  The record of a page was
+    dropped only when some page was opened next: until then an instruction worded later
+    still named the tab of a page that would have been opened again."""
+    url = _unique_url("expired")
+    assert open_for_user(url) == MY_CHROME and my_chrome_tab(url) == 41
+    with _browser_handoff._lock:  # the page was opened a whole reopen guard ago
+        _browser_handoff._recent[url].opened_at -= _browser_handoff._REOPEN_AFTER
+    assert my_chrome_tab(url) == 0
+    assert my_chrome_page(url) == (
+        "the user's own Chrome (find its tab id with use_my_chrome('list_tabs'))"
+    )
+
+
 def test_open_for_user_prefers_the_default_browser(fake_browser: Path, browser_tab: Any) -> None:
     """A machine with a browser of its own shows the page there, not in the Browser tab."""
     url = _unique_url("default")
@@ -1040,8 +1054,7 @@ def test_signal_link_opens_black_on_white_qr_page(
         assert started["qr_text"] in started["instructions"]
         ConsentSession.cancel_active("signal")
         monkeypatch.setenv("KISS_HEADLESS", "1")  # a machine without a browser of its own
-        _forget_recent_pages()  # the same QR file is opened again, elsewhere
-        started = json.loads(tools["authenticate_signal"](signal_cli_path=str(cli)))
+        started = json.loads(tools["authenticate_signal"](signal_cli_path=str(cli)))  # a new page
         assert started["opened_in"] == "browser_tab" and started["browser_opened"] is True
         page = Path(started["qr_page"])
         assert browser_tab.urls == [page.as_uri()] and len(_opened(fake_browser)) == 1

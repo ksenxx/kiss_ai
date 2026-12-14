@@ -72,6 +72,9 @@ class SeaRunResult:
             raised or the result is not the ``finish`` YAML.
         error: ``""`` when the run returned; else the exception that
             ended it, as ``ExceptionType: message``.
+        model: The model the run asked: the SEA's ``model`` setting,
+            else the caller's, else the configured default; ``""``
+            when the run raised before it was chosen.
         budget_used: USD the run spent, helper agents included.
         total_tokens_used: Tokens the run used, helper agents included.
         total_steps: Model calls the run made, helper agents included.
@@ -82,6 +85,7 @@ class SeaRunResult:
     result: str
     success: bool
     error: str
+    model: str
     budget_used: float
     total_tokens_used: int
     total_steps: int
@@ -114,6 +118,7 @@ def run_sea(
     model: str = "",
     work_dir: str = "",
     max_budget: float | None = None,
+    budget_cap: float | None = None,
     save_trajectories: bool = True,
     verbose: bool = False,
     printer: Printer | None = None,
@@ -131,6 +136,10 @@ def run_sea(
             none, and the one a relative setting is resolved against.
         max_budget: USD budget when the SEA's ``max_budget`` setting
             names none (default: Sorcar's default budget).
+        budget_cap: USD the run's budget is at most, whatever the SEA's
+            ``max_budget`` setting names, and the budget of a run for
+            which neither names one (default: no cap): what a harness
+            that runs scripts it did not write may spend on one.
         save_trajectories: Whether the run writes trajectory files; with
             ``False`` there is nothing to delete afterwards.
         verbose: Whether the run prints to the console (when *printer*
@@ -156,9 +165,12 @@ def run_sea(
     settings = run.settings
     base_dir = work_dir or os.getcwd()
     pinned_dir = settings.get("work_dir")
+    budget = settings.get("max_budget", max_budget)
+    if budget_cap is not None and (budget is None or budget > budget_cap):
+        budget = budget_cap
     with collecting_trajectories(save=save_trajectories) as scope:
         agent = SorcarAgent(sea_path.stem)
-        result, error = "", ""
+        result, error, model_name = "", "", ""
         try:
             tool_profile = canonical_tool_profile(settings.get("tool_profile", ""))
             # As in the daemon, ``none`` strips the run to ``finish`` plus
@@ -182,7 +194,7 @@ def run_sea(
                 model_name=model_name,
                 prompt_template=run.prompt,
                 work_dir=anchored_work_dir(pinned_dir, base_dir) if pinned_dir else base_dir,
-                max_budget=settings.get("max_budget", max_budget),
+                max_budget=budget,
                 tool_profile=tool_profile,
                 append_basic_tools=append_basic_tools,
                 web_tools=bool(settings.get("use_web_tools", False)),
@@ -206,6 +218,7 @@ def run_sea(
         result,
         _result_success(result),
         error,
+        model_name,
         budget_used,
         total_tokens_used,
         total_steps,

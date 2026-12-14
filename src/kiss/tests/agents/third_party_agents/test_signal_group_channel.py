@@ -27,7 +27,6 @@ import os
 import signal
 import sys
 import threading
-import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -36,14 +35,18 @@ from typing import Any
 
 import pytest
 
-from kiss.agents.third_party_agents import _kiss_web_launcher
+from kiss.agents.third_party_agents import _account_inbox, _kiss_web_launcher
+from kiss.agents.third_party_agents._account_inbox import account_inbox
 from kiss.agents.third_party_agents._channel_agent_utils import (
     ChannelRunner,
+    default_channel_state,
+    derive_state_path,
     load_channel_state,
     save_channel_state,
 )
 from kiss.agents.third_party_agents.signal import signal_sea
 from kiss.agents.third_party_agents.signal.signal_sea import (
+    SignalAgent,
     SignalChannelBackend,
     _config,
     _envelope_entry,
@@ -62,11 +65,11 @@ OTHER_GROUP = base64.b64encode(bytes(range(1, 33))).decode()
 # ``receive`` prints the bytes of the spool file and empties it (a destructive read),
 # writing its pid beside the spool first.  Then, as the environment says: it takes away
 # the permission to read what it printed (KISS_TEST_UNREADABLE), or to remove a file
-# of the folder given (KISS_TEST_LOCKED=<folder>); from the time given
-# (KISS_TEST_FLOOD=<time.time() to begin at>:<file>) it writes numbered messages of the
-# owner in the group as fast as it can until it is stopped, one write per line, adding a
-# byte to <file> for each line whose write has returned complete; it never ends by
-# itself (KISS_TEST_STALL).
+# of the folder given (KISS_TEST_LOCKED=<folder>); it writes numbered messages of the
+# owner in the group until it is stopped (KISS_TEST_FLOOD=<file>), one write per line,
+# the first 64 as fast as it can and then one every 10 ms so the capture stays small,
+# adding a byte to <file> for each line whose write has returned complete; it never
+# ends by itself (KISS_TEST_STALL).
 _CLI = """#!/usr/bin/env python3
 import json
 import os
@@ -95,10 +98,8 @@ if cmd == "receive":
         os.chmod(os.environ["KISS_TEST_LOCKED"], 0o500)
     flood = os.environ.get("KISS_TEST_FLOOD")
     if flood:
-        begin, confirmed = flood.split(":", 1)
-        confirmed = os.open(confirmed, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+        confirmed = os.open(flood, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
         group = {"groupId": os.environ["KISS_TEST_GROUP"]}
-        time.sleep(max(float(begin) - time.time(), 0))
         n = 0
         while True:
             sent = {"message": f"flood {n}", "timestamp": n, "groupInfo": group}
@@ -107,6 +108,8 @@ if cmd == "receive":
             if os.write(1, line) == len(line):
                 os.write(confirmed, b".")
             n += 1
+            if n >= 64:
+                time.sleep(0.01)
     if os.environ.get("KISS_TEST_STALL"):
         time.sleep(60)
 elif cmd in ("send", "updateGroup"):
@@ -243,6 +246,17 @@ class TestEnvelopeEntry(unittest.TestCase):
         self.assertFalse(_is_group_id(base64.b64encode(bytes(17)).decode()))
 
 
+class _StoppedAfterItsPoll(SignalChannelBackend):
+    """The production backend in a tick that is stopped (Ctrl-C) as its poll is over."""
+
+    def poll_messages(
+        self, channel_id: str, oldest: str, limit: int = 10
+    ) -> tuple[list[dict[str, Any]], str]:
+        """Poll, then stop the tick: the runner has saved nothing of the batch yet."""
+        super().poll_messages(channel_id, oldest, limit)
+        raise KeyboardInterrupt
+
+
 @pytest.mark.usefixtures("isolated_kiss_home")
 class TestSignalGroupGateway(unittest.TestCase):
     """The real runner tick on a group channel, allow list = the owner."""
@@ -303,11 +317,73 @@ class TestSignalGroupGateway(unittest.TestCase):
         delivered, _ = self._backend.poll_messages(GROUP, "0", limit=limit)
         return [e["text"] for e in delivered], state
 
+    def _kept(self) -> list[dict[str, Any]]:
+        """Return what the account's inbox keeps for the gateways of other chats."""
+        with account_inbox(_config) as kept:
+            return list(kept)
+
     def _sent(self) -> list[list[str]]:
         if not self._sends.exists():
             return []
         lines = self._sends.read_text(encoding="utf-8").splitlines()
         return [json.loads(line) for line in lines]
+
+    def test_gateways_of_two_chats_hand_each_other_their_messages(self) -> None:
+        """Two gateways of one account, each on its chat, both get their messages, each once.
+
+        ``receive`` hands a message over once, to whichever gateway runs it.
+        A gateway parked the messages of other chats in its own state, where
+        the gateway of their chat never found them.  Each poll is a new
+        backend and each gateway has a state of its own, as two gateway
+        processes have; the second gateway polls before the first has saved
+        its state, as when their ticks overlap, so what the first has
+        polled is still in the inbox then (``poll_saved`` takes it out).
+        """
+        self._spool_lines(
+            _sync(700, "for the other group", OTHER_GROUP),
+            _sync(701, "for the group", GROUP),
+            _data("+1AAA", 702, "for nobody's gateway"),
+        )
+        states = {
+            chat: load_channel_state(self._state_path.with_name(f"state-{n}.json"))
+            for n, chat in enumerate((GROUP, OTHER_GROUP))
+        }
+        delivered: list[list[str]] = []
+        for _tick in range(2):
+            polled = []
+            for chat, state in states.items():
+                backend = SignalChannelBackend()
+                backend.connect()
+                backend.bind_channel_state(state)
+                messages, _ = backend.poll_messages(chat, "0", limit=50)
+                delivered.append([e["text"] for e in messages])
+                self.assertEqual(state["pending_envelopes"], [])
+                polled.append(backend)
+            for backend in polled:  # the runners' saves, after both polls
+                backend.poll_saved()
+        self.assertEqual(delivered, [["for the group"], ["for the other group"], [], []])
+        self.assertEqual([e["text"] for e in self._kept()], ["for nobody's gateway"])
+
+    def test_tick_stopped_before_its_first_save_is_given_its_messages_again(self) -> None:
+        """What ``receive`` took from the server for the gateway's chat is in a file all along.
+
+        The file signal-cli printed into went as it was read, and the
+        messages of the gateway's own chat were then in memory alone until
+        the runner saved its state: a tick that ended in between had taken
+        them from the server for nothing.  They are in the account's inbox
+        from before that file goes, and the next tick serves them, once.
+        """
+        self._spool_lines(_sync(800, "taken once", GROUP))
+        self._backend = _StoppedAfterItsPoll()
+        with self.assertRaises(KeyboardInterrupt):
+            self._runner(GROUP).run_once()
+        self.assertEqual(self._captures(), [])
+        self.assertEqual([e["text"] for e in self._kept()], ["taken once"])
+        self._backend = SignalChannelBackend()
+        self.assertEqual([self._runner(GROUP).run_once() for _ in range(2)], [1, 0])
+        self.assertEqual(len(self._daemon.launched_prompts), 1)
+        self.assertIn("taken once", self._daemon.launched_prompts[0])
+        self.assertEqual(self._kept(), [])
 
     def test_owner_task_in_the_group_runs_and_is_answered_in_the_group(self) -> None:
         self._spool_lines(
@@ -337,11 +413,10 @@ class TestSignalGroupGateway(unittest.TestCase):
         self.assertEqual(sends[0][-2:], ["-g", GROUP])
         # Every line was handed on: the file signal-cli printed into is gone.
         self.assertEqual(self._captures(), [])
-        # Messages of other chats are parked; the owner's message to a friend is none.
-        state = load_channel_state(self._state_path)
+        # Messages of other chats are kept for their gateways; the owner's message to a
+        # friend is none.
         self.assertEqual(
-            sorted(e["text"] for e in state["pending_envelopes"]),
-            ["friend direct", "owner elsewhere"],
+            sorted(e["text"] for e in self._kept()), ["friend direct", "owner elsewhere"]
         )
         # The stranger's message in the group was not acted on, now or later.
         self.assertEqual(self._runner(GROUP).run_once(), 0)
@@ -360,15 +435,19 @@ class TestSignalGroupGateway(unittest.TestCase):
         self.assertEqual(load_channel_state(self._state_path)["pending_envelopes"], [])
 
     def test_envelope_parked_before_chats_were_kept_is_its_senders_direct_chat(self) -> None:
-        """An entry of an older state file has no chat: it is served as it always was."""
+        """An entry of an older state file has no chat: it is its sender's, as it always was.
+
+        The group's gateway does not serve it; it moves from the state, where
+        an earlier version parked it, to the account's inbox.
+        """
         state = load_channel_state(self._state_path)
         state["pending_envelopes"] = [{"ts": "1", "user": "+1AAA", "text": "old entry"}]
         save_channel_state(self._state_path, state)
         self.assertEqual(self._runner(GROUP).run_once(), 0)
         self.assertEqual(self._daemon.launched_prompts, [])
         self.assertEqual(self._sent(), [])
-        parked = load_channel_state(self._state_path)["pending_envelopes"]
-        self.assertEqual(parked, [{"ts": "1", "user": "+1AAA", "text": "old entry"}])
+        self.assertEqual(load_channel_state(self._state_path)["pending_envelopes"], [])
+        self.assertEqual(self._kept(), [{"ts": "1", "user": "+1AAA", "text": "old entry"}])
 
     def test_receive_stopped_at_the_deadline_keeps_what_it_printed(self) -> None:
         """The envelopes a killed ``receive`` had printed were consumed: they are served."""
@@ -378,26 +457,24 @@ class TestSignalGroupGateway(unittest.TestCase):
         self.assertEqual(self._runner(GROUP).run_once(), 1)
         self.assertIn("before the stall", self._daemon.launched_prompts[0])
         self.assertEqual(self._sent()[0][-2:], ["-g", GROUP])
-        parked = load_channel_state(self._state_path)["pending_envelopes"]
-        self.assertEqual([e["text"] for e in parked], ["direct"])
+        self.assertEqual([e["text"] for e in self._kept()], ["direct"])
         self.assertEqual(self._captures(), [])
 
     def test_receive_stopped_while_it_prints_loses_no_line(self) -> None:
         """A deadline that expires during output costs no line whose write had completed.
 
         signal-cli prints into a file, so what it has written does not wait for the
-        gateway to read it.  The stand-in writes numbered messages of the group as fast
-        as it can from just before the deadline until it is stopped, and confirms each
-        one once its write has returned.  Read through a pipe, the lines written between
+        gateway to read it.  The stand-in writes numbered messages of the group from its
+        start until it is stopped at the deadline, and confirms each one once its write
+        has returned.  Read through a pipe, the lines written between
         the gateway's last read and the stop were lost.
         """
         confirmed = Path(self._tmpdir, "confirmed")
         self._spool_lines(_data("+1AAA", 500, "direct"), _sync(501, "before the flood", GROUP))
-        self._backend._RECEIVE_DEADLINE = 2
-        self._setenv("KISS_TEST_FLOOD", f"{time.time() + 1.9}:{confirmed}")
+        self._backend._RECEIVE_DEADLINE = 4
+        self._setenv("KISS_TEST_FLOOD", str(confirmed))
         delivered, state = self._poll_with_state(limit=50)
-        parked = state["pending_envelopes"]
-        handled = delivered + [e["text"] for e in parked if e["chat"] == GROUP]
+        handled = delivered + [e["text"] for e in state["pending_envelopes"]]
         written = confirmed.stat().st_size
         self.assertGreater(written, 0)
         # The stop may fall between a write and its confirmation: one line more, at most.
@@ -405,7 +482,8 @@ class TestSignalGroupGateway(unittest.TestCase):
         flood = [f"flood {n}" for n in range(len(handled) - 1)]
         self.assertEqual(handled, ["before the flood", *flood])
         self.assertEqual(len(delivered), 50)
-        self.assertEqual([e["text"] for e in parked if e["chat"] != GROUP], ["direct"])
+        self.assertTrue(self._backend.poll_saved())  # the runner's step after its save
+        self.assertEqual([e["text"] for e in self._kept()], ["direct"])
         self.assertEqual(self._captures(), [])
 
     def test_line_that_is_not_json_costs_no_other_line_and_keeps_the_file(self) -> None:
@@ -556,15 +634,37 @@ class TestSignalGroupGateway(unittest.TestCase):
         self.assertEqual((self._captures(), len(self._daemon.launched_prompts)), ([kept], 1))
 
     def test_parked_messages_of_other_chats_are_capped(self) -> None:
-        """Past ``_QUEUE_MAX`` parked messages of other chats the oldest go, with a warning."""
+        """Past ``_QUEUE_MAX`` the oldest of the chats no gateway watches go, with a warning."""
         cap = SignalChannelBackend._QUEUE_MAX
-        self._spool_lines(*(_data("+1AAA", n, f"direct {n}") for n in range(cap + 2)))
-        with self.assertLogs(signal_sea.logger, "WARNING") as logs:
+        save_channel_state(
+            derive_state_path(SignalAgent, "Signal", "default", "+1BBB"), default_channel_state()
+        )
+        noise = (_data("+1AAA", n, f"direct {n}") for n in range(1, cap + 2))
+        self._spool_lines(_data("+1BBB", 0, "watched"), *noise)
+        with self.assertLogs(_account_inbox.logger, "WARNING") as logs:
             delivered, state = self._poll_with_state(limit=50)
-        self.assertEqual(delivered, [])
-        parked = [e["text"] for e in state["pending_envelopes"]]
-        self.assertEqual(parked, [f"direct {n}" for n in range(2, cap + 2)])
-        self.assertIn("Dropping 2 oldest foreign-sender Signal envelope(s)", logs.output[0])
+        self.assertEqual((delivered, state["pending_envelopes"]), ([], []))
+        kept = [e["text"] for e in self._kept()]
+        self.assertEqual(kept, ["watched", *(f"direct {n}" for n in range(3, cap + 2))])
+        self.assertIn("Dropping the 2 oldest message(s)", logs.output[0])
+
+    def test_backend_of_a_replaced_number_leaves_the_new_numbers_inbox_alone(self) -> None:
+        """A backend wired for a number that was replaced since receives and keeps nothing.
+
+        Its poll would keep what it received for other chats in the inbox of the number
+        that replaced its own (review A6-R4): it is refused before signal-cli is run.
+        """
+        self._backend.connect()
+        self._backend.bind_channel_state(load_channel_state(self._state_path))
+        SignalAgent()._use_account("+1NEW", "signal-cli")  # what authenticate_signal does
+        of_the_new_number = [{"user": "+1AAA", "text": "of the new number"}]
+        with account_inbox(_config) as kept:
+            kept += of_the_new_number
+        self._spool_lines(_data("+1BBB", 6, "for the first number"))
+        with self.assertRaises(OSError):
+            self._backend.poll_messages(GROUP, "0", limit=5)
+        self.assertEqual((self._kept(), self._captures()), (of_the_new_number, []))
+        self.assertIn("for the first number", self._spool.read_text(encoding="utf-8"))
 
     def test_stateless_poll_serves_the_whole_group_and_parks_nothing(self) -> None:
         """A runner without a channel state gets every message of its chat, whatever the limit."""

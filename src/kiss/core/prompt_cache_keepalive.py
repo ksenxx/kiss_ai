@@ -62,6 +62,41 @@ before abandoning its thread.  A model's ping bounds itself well under
 this (30 s for Anthropic, see ``KEEP_ALIVE_TIMEOUT_SECONDS`` there), so
 the limit is only reached when its abort could not reach the socket."""
 
+#: ``stop``: the stop event of the keep-alive whose thread this is.
+_ping_thread = threading.local()
+
+
+def ping_stop_event() -> threading.Event | None:
+    """Return the stop event of the keep-alive that the calling thread pings for.
+
+    For a model to hand to a slow, paid step of building a ping's request
+    (audio whose transcript is not remembered is transcribed again): the
+    step is cut, and none is started, once the tool call has ended, so
+    the thread is gone and its fees are in when
+    :meth:`PromptCacheKeepAlive.stop` returns.
+
+    Returns:
+        ``None`` on a thread that is no keep-alive's.
+    """
+    stop: threading.Event | None = getattr(_ping_thread, "stop", None)
+    return stop
+
+
+def ping_cancelled() -> bool:
+    """Return whether the keep-alive that the calling thread pings for was stopped.
+
+    For a model to ask once the request of a ping is built: the tool
+    call may have ended meanwhile, and what was still to be transcribed
+    then is missing from the request.  A ping sent then would pay for a
+    prefix no request reads, right before the next request of the
+    model's owner goes through the same client.
+
+    Returns:
+        ``False`` on a thread that is no keep-alive's.
+    """
+    stop = ping_stop_event()
+    return stop is not None and stop.is_set()
+
 
 def keep_alive_max_pings(model_name: str) -> int:
     """Return how many keep-alive pings one tool call may send on *model_name*.
@@ -162,7 +197,10 @@ class PromptCacheKeepAlive:
     transcript is no longer remembered is transcribed again, a paid
     call: the thread joins the transcription-fee collector the creating
     thread has open (``collect_transcription_fees``), so that fee is
-    billed with the task's others.
+    billed with the task's others.  The model hands that call this
+    keep-alive's stop event (:func:`ping_stop_event`), which cuts it:
+    the thread does not go on transcribing, and paying, after
+    :meth:`stop`.
     """
 
     def __init__(
@@ -197,7 +235,7 @@ class PromptCacheKeepAlive:
         except BaseException:
             # ``__exit__`` never runs for an ``__enter__`` that raised,
             # and the Stop may have landed after the thread was spawned.
-            self._stop.set()
+            call_without_injection(self._stop.set)
             raise
         return self
 
@@ -213,7 +251,10 @@ class PromptCacheKeepAlive:
         wait is bounded by :data:`STOP_WAIT_SECONDS`; a thread that
         outlives it is abandoned with a warning.
         """
-        self._stop.set()
+        # ``Event.set`` takes the event's lock in Python: a Stop raised
+        # there leaves it held, and this thread's next ``stop()`` and the
+        # ping thread's wait then block on it for good.
+        call_without_injection(self._stop.set)
         if self._thread.is_alive():
             self._thread.join(STOP_WAIT_SECONDS)
             if self._thread.is_alive():
@@ -226,19 +267,26 @@ class PromptCacheKeepAlive:
         # The model's request watchdog reads this thread's stop event:
         # the task's, so a Stop aborts a ping in flight at once.
         stop_signal.set_thread_stop_event(self._owner_stop)
+        _ping_thread.stop = self._stop  # read by ping_stop_event()
         # What a ping pays for a transcription goes to the owner's collector.
         with collect_transcription_fees(self._owner_fees):
             self._ping()
+
+    def _owner_stopped(self) -> bool:
+        """Return whether the task of the thread that created this keep-alive was stopped."""
+        return self._owner_stop is not None and self._owner_stop.is_set()
 
     def _ping(self) -> None:
         """Send the pings, each one interval after the cache was last touched."""
         next_ping_at = self._cache_touched_at + self._interval
         for _ in range(self._max_pings):
-            if self._stop.wait(max(0.0, next_ping_at - time.time())):
-                return
-            if self._owner_stop is not None and self._owner_stop.is_set():
+            if self._stop.wait(max(0.0, next_ping_at - time.time())) or self._owner_stopped():
                 return
             if self._may_ping is not None and not self._may_ping(self.responses):
+                return
+            # The budget hooks take their time: the tool call may have
+            # ended, or the task been stopped, while they were asked.
+            if self._stop.is_set() or self._owner_stopped():
                 return
             started = time.time()
             try:
@@ -246,7 +294,7 @@ class PromptCacheKeepAlive:
                     self._function_map, self._tools_schema
                 )
             except Exception as e:
-                if self._owner_stop is not None and self._owner_stop.is_set():
+                if self._owner_stopped():
                     logger.debug("Prompt-cache keep-alive ping aborted by the task's stop")
                 else:
                     logger.warning("Prompt-cache keep-alive ping failed; giving up: %s", e)

@@ -2,12 +2,12 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""End-to-end tests of an installation that ships without its optional modules.
+"""End-to-end test of an installation that ships without its optional modules.
 
-``kiss.core.utils.optional_module`` loads a module that a release may leave
-out, and ``kiss-web`` runs without the ones it loads that way.  The tests of
-a daemon without them run where the modules are absent, and are skipped in
-an installation that has them, whose own tests cover the daemon with them.
+``kiss-web`` runs without the private features of a checkout
+(:mod:`kiss.core.singularity`): the daemon of the test is started as a
+release runs, with ``KISS_SINGULARITY=0``, so the test runs in every
+installation.
 """
 
 from __future__ import annotations
@@ -15,32 +15,7 @@ from __future__ import annotations
 import http.client
 from pathlib import Path
 
-import pytest
-
-from kiss.core.utils import optional_module
-from kiss.server import web_server
 from kiss.tests.remote_daemon import start_remote_daemon
-
-
-def test_optional_module_tells_absent_from_broken(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A module that is not there is None; one that is there and fails to import raises."""
-    package = tmp_path / "optional_pkg"
-    package.mkdir()
-    (package / "__init__.py").write_text("")
-    (package / "there.py").write_text("VALUE = 7\n")
-    (package / "needs_more.py").write_text("import optional_pkg_needs_this_one\n")
-    (package / "refuses.py").write_text("raise ModuleNotFoundError('not on this machine')\n")
-    monkeypatch.syspath_prepend(tmp_path)
-    assert optional_module("optional_pkg.there").VALUE == 7
-    assert optional_module("optional_pkg.absent") is None
-    assert optional_module("optional_pkg.absent.deeper") is None
-    assert optional_module("optional_absent_pkg.module") is None
-    with pytest.raises(ModuleNotFoundError, match="optional_pkg_needs_this_one"):
-        optional_module("optional_pkg.needs_more")
-    with pytest.raises(ModuleNotFoundError, match="not on this machine"):
-        optional_module("optional_pkg.refuses")
 
 
 def _status(port: int, path: str) -> tuple[int, str]:
@@ -54,10 +29,11 @@ def _status(port: int, path: str) -> tuple[int, str]:
         conn.close()
 
 
-@pytest.mark.skipif(web_server.simpleapp is not None, reason="this installation has the app")
 def test_web_app_without_the_view_it_can_switch_to(tmp_path: Path) -> None:
     """The page has no button that leaves it, and the other view's address is no page."""
-    daemon = start_remote_daemon(tmp_path / "kiss-home", env={"HOME": str(tmp_path)})
+    daemon = start_remote_daemon(
+        tmp_path / "kiss-home", env={"HOME": str(tmp_path), "KISS_SINGULARITY": "0"},
+    )
     try:
         status, page = _status(daemon.port, "/")
         assert status == 200 and 'id="create-pr-btn"' in page

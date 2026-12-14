@@ -38,6 +38,7 @@ import os
 import subprocess
 import threading
 import time
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -225,7 +226,7 @@ def test_resolution_escalates_past_live_and_reclaims_stale_variants(tmp_path: Pa
         os.symlink(f"testhost-{dead}", str(stale / "SingletonLock"))
 
     tool = WebUseTool(user_data_dir=str(base), headless=True)
-    assert tool._resolve_user_data_dir() == str(tmp_path / "profile_2")
+    assert tool._resolve_user_data_dir(ExitStack()) == str(tmp_path / "profile_2")
     assert live.is_dir(), "live escalation dir was deleted"
     assert not (tmp_path / "profile_2").exists() and not (tmp_path / "profile_3").exists()
     tool.close()

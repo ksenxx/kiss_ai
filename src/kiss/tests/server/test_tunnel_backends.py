@@ -15,8 +15,9 @@ spawn without the tie on Windows or in a daemon that is PID 1 (``_spawn``),
 the ``.exe`` file names, ``download_client`` on a platform the
 relay builds no client for, and a sign-in that asks for no name (the host's
 name is shorter than three characters).  Not reachable without a test double either:
-a login whose follower thread cannot be started (``RuntimeError`` under
-thread pressure, ``RelayLogin.start``).
+a login whose client no thread can follow or watch (``RuntimeError`` under
+thread pressure), and one whose client lookup or whose stop raises
+(``RelayLogin.start``, ``RelayLogin.cancel``).
 """
 
 from __future__ import annotations
@@ -31,23 +32,29 @@ import re
 import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from functools import partial
 from pathlib import Path
+from types import CodeType, FrameType
 from typing import Any, cast
 from unittest import IsolatedAsyncioTestCase
 
 import pytest
+from playwright.async_api import expect
 from websockets.asyncio.client import connect
 from websockets.typing import Origin
 
 from kiss.core.user_config import load_config, save_config
+from kiss.core.utils import atomic_write_text
 from kiss.server import tunnel_backends, web_server
 from kiss.server.tunnel_backends import (
     DEFAULT_RELAY_URL,
     KissRelayTunnel,
+    RelayLogin,
     TailscaleFunnelTunnel,
     create,
     login_notice,
@@ -55,8 +62,10 @@ from kiss.server.tunnel_backends import (
 )
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.conftest import install_fake_cloudflared, is_root, posix_only
-from kiss.tests.server._ntfy_emulator import NtfyServerContext, unroutable_base_url
+from kiss.tests.server import sign_in_card_page
+from kiss.tests.server._ntfy_emulator import NtfyHandler, NtfyServerContext, unroutable_base_url
 from kiss.tests.server.conftest import environ, find_free_port, sign_in
+from kiss.tests.server.pause import Pause, Pauses, any_call
 
 pytestmark = posix_only("the tunnel clients of these tests are shell scripts")
 
@@ -163,6 +172,23 @@ def _wait_until(condition: Callable[[], object], timeout: float = 10.0) -> None:
     while not condition():
         assert time.monotonic() < deadline, "condition not met in time"
         time.sleep(0.02)
+
+
+def _in_a_tunnel_start() -> bool:
+    """Whether a thread is in ``ProcessTunnel.start``, waiting there for its turn or its client."""
+    start = tunnel_backends.ProcessTunnel.start.__code__
+    return any(frame.f_code is start for frame in sys._current_frames().values())
+
+
+def _threads_in(code: CodeType) -> int:
+    """How many threads are in a call of *code*, whatever that call itself waits in."""
+    count = 0
+    for top in sys._current_frames().values():
+        frame: FrameType | None = top
+        while frame is not None and frame.f_code is not code:
+            frame = frame.f_back
+        count += frame is not None
+    return count
 
 
 @pytest.fixture(autouse=True)
@@ -389,6 +415,11 @@ class _Relay(http.server.ThreadingHTTPServer):
         files: The bodies served, by request path; any other path is a 404.
         requested: The request paths, in order.
         sent_bytes: When set, the connection ends after that many bytes of each body.
+        pace: When set, a body is sent 20 bytes at a time, that many seconds apart.
+        trailers: When set, a body is sent whole as one chunk, and that many trailer
+            lines after it, ``pace`` seconds apart.
+        redirect_to: When set, the origin every request is redirected to.
+        redirect_body: The body such a redirect comes with.
         proceed: Cleared to hold every answer back until it is set again.
     """
 
@@ -398,7 +429,10 @@ class _Relay(http.server.ThreadingHTTPServer):
         self.files: dict[str, bytes] = {}
         self.requested: list[str] = []
         self.sent_bytes: int | None = None
+        self.pace = 0.0
+        self.trailers = 0
         self.redirect_to = ""
+        self.redirect_body = b""
         self.proceed = threading.Event()
         self.proceed.set()
         self.url = f"http://127.0.0.1:{self.server_address[1]}"
@@ -415,21 +449,39 @@ class _DownloadHandler(http.server.BaseHTTPRequestHandler):
     """Answers a GET with the file its :class:`_Relay` serves at that path."""
 
     def do_GET(self) -> None:  # noqa: N802 (http.server API)
-        """Record the path, wait for the relay's go-ahead, send the file or a 404."""
+        """Record the path, wait for the relay's go-ahead, send the file, a 404 or a redirect."""
         relay = cast(_Relay, self.server)
         relay.requested.append(self.path)
         relay.proceed.wait(30)
         if relay.redirect_to:
+            body: bytes | None = relay.redirect_body
             self.send_response(307)
             self.send_header("Location", relay.redirect_to + self.path)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return
-        body = relay.files.get(self.path)
-        self.send_response(404 if body is None else 200)
-        self.send_header("Content-Length", str(len(body or b"")))
+        else:
+            body = relay.files.get(self.path)
+            self.send_response(404 if body is None else 200)
+        if relay.trailers:
+            self.send_header("Transfer-Encoding", "chunked")
+        else:
+            self.send_header("Content-Length", str(len(body or b"")))
         self.end_headers()
-        self.wfile.write((body or b"")[: relay.sent_bytes])
+        sent = (body or b"")[: relay.sent_bytes]
+        if not relay.pace:
+            self.wfile.write(sent)
+            return
+        try:
+            if relay.trailers:
+                self.wfile.write(b"%x\r\n%s\r\n0\r\n" % (len(sent), sent))
+                for number in range(relay.trailers):
+                    self.wfile.write(b"X-Trailer-%d: late\r\n" % number)
+                    time.sleep(relay.pace)
+                self.wfile.write(b"\r\n")
+                return
+            for start in range(0, len(sent), 20):
+                self.wfile.write(sent[start : start + 20])
+                time.sleep(relay.pace)
+        except OSError:  # the client gave the download up
+            pass
 
     def log_message(self, format: str, *args: object) -> None:
         """Keep the access log out of the test output."""
@@ -543,7 +595,12 @@ def test_client_download_that_fails(
 
 
 def test_stop_while_the_client_is_downloaded(relay: _Relay, kiss_home: Path) -> None:
-    """A stop() that lands before the client is spawned leaves it unspawned."""
+    """A stop() ends a start whose client is still downloaded, and that client is never run.
+
+    The relay answers only once the start has ended: the start used to wait
+    for the download (two, of up to ten minutes each) before it saw the stop.
+    The download goes on by itself and installs the client for the next start.
+    """
     relay.publish(CLIENT_BINARY, CLIENT_DIGEST)
     relay.proceed.clear()
     tunnel = KissRelayTunnel(relay.url)
@@ -551,10 +608,186 @@ def test_stop_while_the_client_is_downloaded(relay: _Relay, kiss_home: Path) -> 
         starting = pool.submit(tunnel.start, 8787)
         _wait_until(lambda: relay.requested)
         tunnel.stop()
-        relay.proceed.set()
-        assert starting.result(timeout=30) is None
+        try:
+            assert starting.result(timeout=10) is None
+        finally:
+            relay.proceed.set()
     installed = kiss_home / "bin" / "kiss-relay"
-    assert installed.is_file() and not _pids(installed)
+    _wait_until(installed.is_file)
+    assert not _pids(installed)
+
+
+@pytest.mark.parametrize("trailers", [0, 40], ids=["its body", "the trailers after its body"])
+def test_client_download_that_keeps_arriving_ends_at_the_total(
+    relay: _Relay,
+    kiss_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    trailers: int,
+) -> None:
+    """A download whose bytes keep coming, none of them late, is given up at the total.
+
+    The trailers come after all of the body, in the one read that ends it.
+    """
+    relay.publish(CLIENT_BINARY, CLIENT_DIGEST)
+    relay.trailers = trailers
+    relay.pace = 0.05  # never idle, and SHA256SUMS alone takes seconds
+    monkeypatch.setattr(tunnel_backends, "DOWNLOAD_SECONDS", 0.3)
+    assert KissRelayTunnel(relay.url).command(8787) is None
+    assert "took longer than 0.3s" in caplog.text
+    assert not (kiss_home / "bin").exists()
+
+
+def test_client_download_does_not_wait_for_what_a_redirect_says(
+    relay: _Relay,
+    kiss_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A redirect is followed without its own body, and none is waited for past the total."""
+    elsewhere = _Relay()
+    threading.Thread(target=elsewhere.serve_forever, daemon=True).start()
+    installed = kiss_home / "bin" / "kiss-relay"
+    try:
+        elsewhere.publish(CLIENT_BINARY, CLIENT_DIGEST)
+        relay.redirect_to = elsewhere.url
+        relay.redirect_body, relay.pace = b"moved " * 1000, 0.05  # 15 seconds to send, each
+        started = time.monotonic()
+        assert tunnel_backends.client_binary(relay.url) == str(installed)
+        assert time.monotonic() - started < 15
+        # The download ends when its time is up, while the relay still answers nothing.
+        installed.unlink()
+        elsewhere.requested.clear()
+        monkeypatch.setattr(tunnel_backends, "DOWNLOAD_SECONDS", 0.3)
+        relay.proceed.clear()
+        with ThreadPoolExecutor(1) as pool:
+            fetching = pool.submit(tunnel_backends.client_binary, relay.url)
+            _wait_until(lambda: len(relay.requested) == 3)
+            try:
+                assert fetching.result(timeout=10) is None
+            finally:
+                relay.proceed.set()
+        assert "took longer than 0.3s" in caplog.text and elsewhere.requested == []
+    finally:
+        elsewhere.shutdown()
+        elsewhere.server_close()
+
+
+def test_two_installs_at_once_each_stage_a_file_of_their_own(
+    relay: _Relay, kiss_home: Path
+) -> None:
+    """A tunnel start and a sign-in that both find no client both get one, whole, the same.
+
+    The first is held (a :class:`Pause` hook) with its staging file written,
+    and the second installs meanwhile what the relay has by then.  That
+    client stays: the first does not put its own in its place.
+    """
+    relay.publish(CLIENT_BINARY, CLIENT_DIGEST)
+    later = CLIENT_BINARY + b"# a later build\n"
+    installed = kiss_home / "bin" / "kiss-relay"
+    staging = Pause(Path.chmod.__code__, lambda local: local["self"].name.endswith(".tmp"))
+    with staging as first, ThreadPoolExecutor(1) as pool:
+        held = pool.submit(tunnel_backends.client_binary, relay.url)
+        assert first.paused.wait(30)
+        relay.publish(later, hashlib.sha256(later).hexdigest())
+        assert tunnel_backends.client_binary(relay.url) == str(installed)
+        first.release()
+        assert held.result(timeout=30) == str(installed)
+    assert installed.read_bytes() == later
+    assert sorted(os.listdir(installed.parent)) == ["kiss-relay", "kiss-relay.lock"]
+
+
+START_WITHOUT_A_THREAD = """\
+import resource, sys, threading
+from kiss.server.tunnel_backends import KissRelayTunnel
+
+
+def starve():
+    sys.stdin.readline()  # the test's go-ahead, or the end of its input
+    threading.stack_size(1 << 30)  # more address space than the limit below leaves
+    with open("/proc/self/statm") as statm:
+        limit = int(statm.read().split()[0]) * resource.getpagesize() + (256 << 20)
+    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    print("starved", flush=True)
+
+
+starving = threading.Thread(target=starve)
+starving.start()
+if sys.argv[2] == "before the start":
+    starving.join()
+tunnel = KissRelayTunnel(sys.argv[1])
+print(tunnel.start(8787), tunnel.is_alive())
+"""
+"""Starts the tunnel of the KISS relay ``argv[1]`` in a process that cannot start another thread.
+
+From ``before the start`` on, or else from the test's go-ahead (a line of input) on.
+"""
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs /proc and an enforced RLIMIT_AS")
+def test_start_that_no_thread_can_prepare_gives_up(relay: _Relay, kiss_home: Path) -> None:
+    """Without a thread to prepare the client's command on, a start fails and downloads nothing.
+
+    It downloaded the client on the starting thread instead, where no stop
+    ends it: the relay here would hold its answer back.
+    """
+    relay.publish(CLIENT_BINARY, CLIENT_DIGEST)
+    relay.proceed.clear()
+    try:
+        ran = subprocess.run(
+            [sys.executable, "-c", START_WITHOUT_A_THREAD, relay.url, "before the start"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    finally:
+        relay.proceed.set()
+    assert ran.stdout == "starved\nNone False\n", ran.stdout + ran.stderr
+    assert "kiss-relay tunnel: cannot prepare its client: can't start new thread" in ran.stderr
+    assert relay.requested == []
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs /proc and an enforced RLIMIT_AS")
+@pytest.mark.parametrize(
+    ("of_the_client", "failure"),
+    [(True, "cannot follow its client"), (False, "cannot download")],
+    ids=["while the client is downloaded", "while the list of the clients is"],
+)
+def test_client_that_no_thread_can_follow_is_stopped(
+    relay: _Relay, kiss_home: Path, of_the_client: bool, failure: str
+) -> None:
+    """A client whose output no thread can read is stopped: nothing would drain its pipe.
+
+    The process runs out of threads while its last one downloads the client:
+    the relay's answer is held back (a :class:`Pause` hook) until then.  One
+    that runs out sooner, while the list of the clients is downloaded, has no
+    thread for the deadline of the client's own download: it downloads none.
+    """
+    relay.publish(CLIENT_BINARY, CLIENT_DIGEST)
+    asked = Pause(
+        _DownloadHandler.do_GET.__code__,
+        lambda local: (local["self"].path != "/dl/SHA256SUMS") is of_the_client,
+    )
+    with asked, subprocess.Popen(
+        [sys.executable, "-c", START_WITHOUT_A_THREAD, relay.url, "during the start"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as starter:
+        try:
+            assert asked.paused.wait(60)
+            assert starter.stdin is not None and starter.stdout is not None
+            starter.stdin.write("\n")
+            starter.stdin.flush()
+            assert starter.stdout.readline() == "starved\n"
+        finally:
+            asked.release()
+        out, err = starter.communicate(timeout=120)
+    assert out == "None False\n", out + err
+    assert f"kiss-relay tunnel: {failure}" in err and ": can't start new thread\n" in err, err
+    assert (kiss_home / "bin" / "kiss-relay").is_file() is of_the_client
 
 
 # --- the provider setting ----------------------------------------------------
@@ -760,6 +993,317 @@ def test_sign_in_asks_for_this_machines_name_and_keeps_the_mode(
     assert (status["account"], status["provider"], status["name"]) == ("", "", "taken-2")
 
 
+def test_sign_in_client_that_closes_its_output_and_stays_is_stopped(
+    bin_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A client that can say nothing more but does not exit is stopped at the prompt's deadline.
+
+    The deadline's thread is held (a :class:`Pause` hook) until the client has
+    closed its output and the thread that follows it has read that to its end.
+    """
+    mute = 'echo "$$" >> "$0.pids"\nexec >&- 2>&-\ntouch "$0.mute"\n'
+    client = _script(bin_dir, "kiss-relay", mute + 'sleep 20\ntouch "$0.outlived"\n')
+    monkeypatch.setattr(tunnel_backends, "LOGIN_PROMPT_SECONDS", 0.2)
+    done = threading.Event()
+    reading = tunnel_backends._read_client_line.__code__
+    watch = Pause(RelayLogin._watch.__code__, lambda local: True)
+    with watch, ThreadPoolExecutor(1) as pool:
+        asked = pool.submit(tunnel_backends.start_login, "google", "", "", done.set)
+        try:
+            assert watch.paused.wait(30)
+            _wait_until(Path(f"{client}.mute").exists)
+            _wait_until(lambda: not _threads_in(reading))
+        finally:
+            watch.release()
+        assert asked.result(timeout=30) == {"error": "The tunnel server did not answer in time."}
+    assert not _running(_pids(client)[0]), "the client was left running"
+    assert not Path(f"{client}.outlived").exists(), "the sign-in waited for the client's own end"
+    _wait_until(lambda: not tunnel_backends.settings_status()["login"])
+    assert not done.is_set()
+    tunnel_backends.cancel_login()
+
+
+@pytest.mark.parametrize(
+    "then",
+    ["exec sleep 300", "exec >&- 2>&-\nexec sleep 300", 'sleep 300 &\necho "$!" >> "$0.pids"'],
+    ids=["silent", "output closed", "gone, its child holds the output"],
+)
+def test_sign_in_client_that_outlives_its_login_is_stopped(
+    bin_dir: Path, monkeypatch: pytest.MonkeyPatch, then: str
+) -> None:
+    """A client that still runs when the relay has closed its login for good is stopped.
+
+    With everything it started: a child that it left behind holds its output
+    open, and so the thread that reads it.
+    """
+    client = _script(
+        bin_dir, "kiss-relay", f'echo "$$" >> "$0.pids"\necho "{LOGIN_PROMPT}" >&2\n{then}\n'
+    )
+    monkeypatch.setattr(tunnel_backends, "LOGIN_SECONDS", 0.5)
+    monkeypatch.setattr(tunnel_backends, "LOGIN_GRACE_SECONDS", 0.0)
+    done = threading.Event()
+    try:
+        assert tunnel_backends.start_login("google", "", "", done.set)["code"] == "WDJBMJHT"
+        _wait_until(lambda: not tunnel_backends.settings_status()["login"])
+        status = tunnel_backends.settings_status()
+        assert status["loginError"] == "The sign-in was not approved in time."
+        _wait_until(lambda: not any(map(_running, _pids(client))))
+        _wait_until(lambda: not _threads_in(RelayLogin._follow.__code__))
+        assert not done.is_set()
+    finally:  # what a failure left running
+        for pid in filter(_running, _pids(client)):
+            os.kill(pid, signal.SIGKILL)
+    tunnel_backends.cancel_login()
+
+
+def test_sign_in_page_read_after_a_cancel_is_told_to_nobody(bin_dir: Path) -> None:
+    """A page that the client printed before a cancel and that is read after it reaches nobody.
+
+    The thread that follows the client is held (a :class:`Pause` hook) before
+    its first read, and the request where it waits for the page.  The client
+    prints the page, the cancel comes, and then the follower reads what the
+    pipe still holds.
+    """
+    said = f'echo "{LOGIN_PROMPT}" >&2\ntouch "$0.said"\nexec sleep 300\n'
+    client = _script(bin_dir, "kiss-relay", said)
+    done = threading.Event()
+    reading = Pause(tunnel_backends._read_client_line.__code__, lambda local: True)
+    asking = Pause(RelayLogin.told.__code__, lambda local: True)
+    with Pauses(reading, asking), ThreadPoolExecutor(1) as pool:
+        asked = pool.submit(tunnel_backends.start_login, "google", "", "", done.set)
+        try:
+            assert reading.paused.wait(30) and asking.paused.wait(30)
+            _wait_until(Path(f"{client}.said").exists)
+            tunnel_backends.cancel_login()
+            reading.release()
+            _wait_until(lambda: not _threads_in(RelayLogin._follow.__code__))
+        finally:
+            reading.release()
+            asking.release()
+        assert asked.result(timeout=30) == {"error": "The sign-in was cancelled."}
+    assert tunnel_backends.settings_status()["login"] == "" and not done.is_set()
+
+
+def test_sign_in_whose_client_cannot_be_installed_ends_at_once(
+    relay: _Relay, kiss_home: Path
+) -> None:
+    """A KISS home whose ``bin`` is no folder fails the sign-in with the reason, the retry too."""
+    relay.publish(CLIENT_BINARY, CLIENT_DIGEST)
+    save_config({"kiss_relay_url": relay.url})
+    (kiss_home / "bin").write_text("no folder")
+    done = threading.Event()
+    for _ in range(2):
+        reply = tunnel_backends.start_login("google", "", "one", done.set)
+        assert reply == {"error": f"No tunnel client could be downloaded from {relay.url}."}
+        status = tunnel_backends.settings_status()
+        assert (status["login"], status["loginError"]) == ("", reply["error"])
+    tunnel_backends.cancel_login()
+
+
+def test_sign_in_that_cannot_be_launched_ends_at_once(bin_dir: Path) -> None:
+    """A name no command line can carry fails the sign-in, and the retry is not left waiting."""
+    client = _script(bin_dir, "kiss-relay", SETTINGS_CLIENT)
+    done = threading.Event()
+    for _ in range(2):
+        reply = tunnel_backends.start_login("google", "", "bad\0name", done.set)
+        assert reply == {"error": f"Cannot run {client}: embedded null byte"}
+        status = tunnel_backends.settings_status()
+        assert (status["login"], status["loginError"]) == ("", reply["error"])
+    assert _pids(client) == []
+    tunnel_backends.cancel_login()
+
+
+def test_sign_ins_that_download_the_client_run_none_after_a_cancel(
+    relay: _Relay, kiss_home: Path
+) -> None:
+    """Two sign-ins asked for before a cancel both end with it, whichever fetches the client.
+
+    The second is not kept waiting for the first's download: it replaces the
+    first at once and is the one the cancel finds.
+    """
+    client = ("#!/bin/sh\n" + SETTINGS_CLIENT).encode()
+    relay.publish(client, hashlib.sha256(client).hexdigest())
+    save_config({"kiss_relay_url": relay.url})
+    relay.proceed.clear()  # the downloads hang
+    done = threading.Event()
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(tunnel_backends.start_login, "google", "", "one", done.set)
+        _wait_until(lambda: len(relay.requested) == 1)
+        second = pool.submit(tunnel_backends.start_login, "okta", "", "one", done.set)
+        _wait_until(lambda: len(relay.requested) == 2)
+        tunnel_backends.cancel_login()
+        relay.proceed.set()
+        cancelled = {"error": "The sign-in was cancelled."}
+        assert first.result(timeout=30) == second.result(timeout=30) == cancelled
+    installed = kiss_home / "bin" / "kiss-relay"
+    assert installed.is_file() and not _pids(installed)
+    # A sign-in asked for after the cancel runs its client as ever.
+    assert tunnel_backends.start_login("google", "", "one", done.set)["code"] == "WDJBMJHT"
+    tunnel_backends.cancel_login()
+    assert not _running(_pids(installed)[0]) and not done.is_set()
+
+
+def test_cancel_ends_a_sign_in_that_another_is_just_replacing(
+    relay: _Relay, kiss_home: Path
+) -> None:
+    """A cancel does not return while a sign-in asked for before it can still run a client.
+
+    The first downloads the client.  The second is held (a :class:`Pause`
+    hook) where it has taken the first's place and is about to abandon it.
+    The cancel comes then, and the first's download ends.
+    """
+    client = ("#!/bin/sh\n" + SETTINGS_CLIENT).encode()
+    relay.publish(client, hashlib.sha256(client).hexdigest())
+    save_config({"kiss_relay_url": relay.url})
+    relay.proceed.clear()
+    installed = kiss_home / "bin" / "kiss-relay"
+    done = threading.Event()
+    handoff = Pause(RelayLogin.cancel.__code__, lambda local: True)
+    with handoff, ThreadPoolExecutor(3) as pool:
+        first = pool.submit(tunnel_backends.start_login, "google", "", "one", done.set)
+        _wait_until(lambda: len(relay.requested) == 1)
+        second = pool.submit(tunnel_backends.start_login, "okta", "", "one", done.set)
+        assert handoff.paused.wait(30)
+        cancelling = pool.submit(tunnel_backends.cancel_login)
+        # Under way, or over, before the first's download ends: not a cancel still to come.
+        in_cancel = tunnel_backends.cancel_login.__code__
+        _wait_until(lambda: cancelling.done() or _threads_in(in_cancel))
+        relay.proceed.set()
+        _wait_until(lambda: _pids(installed))  # the first's client: nothing has ended it yet
+        returned = cancelling.done()
+        handoff.release()
+        cancelling.result(timeout=30)
+        assert not returned, "the cancel returned while an earlier sign-in ran its client"
+        for asked in (first, second):
+            asked.result(timeout=30)
+    assert not any(map(_running, _pids(installed))) and not done.is_set()
+    assert tunnel_backends.settings_status()["login"] == ""
+
+
+def test_cancel_answers_a_sign_in_that_joined_one_still_downloading(
+    relay: _Relay, kiss_home: Path
+) -> None:
+    """A cancel ends a sign-in at once, not after its download, for a request that joined it too."""
+    relay.publish(CLIENT_BINARY, CLIENT_DIGEST)
+    save_config({"kiss_relay_url": relay.url})
+    relay.proceed.clear()  # the download hangs
+    done = threading.Event()
+    cancelled = {"error": "The sign-in was cancelled."}
+    with ThreadPoolExecutor(2) as pool:
+        asked = [
+            pool.submit(tunnel_backends.start_login, "google", "", "one", done.set)
+            for _ in range(2)
+        ]
+        _wait_until(lambda: relay.requested and _threads_in(RelayLogin.told.__code__))
+        tunnel_backends.cancel_login()
+        answered, _ = wait(asked, timeout=10, return_when=FIRST_COMPLETED)
+        assert [reply.result() for reply in answered] == [cancelled]
+        assert tunnel_backends.settings_status()["login"] == ""
+        relay.proceed.set()
+        assert [reply.result(timeout=30) for reply in asked] == [cancelled] * 2
+    installed = kiss_home / "bin" / "kiss-relay"
+    assert installed.is_file() and not _pids(installed)
+
+
+def test_sign_in_that_joins_one_still_downloading_waits_for_its_client(
+    relay: _Relay, kiss_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The prompt's deadline starts when the client runs, for a request that joins too."""
+    client = ("#!/bin/sh\n" + SETTINGS_CLIENT).encode()
+    relay.publish(client, hashlib.sha256(client).hexdigest())
+    save_config({"kiss_relay_url": relay.url})
+    monkeypatch.setattr(tunnel_backends, "LOGIN_PROMPT_SECONDS", 2.0)
+    relay.proceed.clear()
+    done = threading.Event()
+    with ThreadPoolExecutor(2) as pool:
+        asked = [
+            pool.submit(tunnel_backends.start_login, "google", "", "one", done.set)
+            for _ in range(2)
+        ]
+        # One downloads the client, the other has joined it and waits for its page.
+        _wait_until(lambda: relay.requested and _threads_in(RelayLogin.told.__code__))
+        time.sleep(2.5)  # longer than the prompt may take, all of it download
+        relay.proceed.set()
+        assert [reply.result(timeout=30).get("code") for reply in asked] == ["WDJBMJHT"] * 2
+    assert len(relay.requested) == 2 and len(_pids(kiss_home / "bin" / "kiss-relay")) == 1
+    tunnel_backends.cancel_login()
+
+
+def _sign_out(home: Path) -> None:
+    """Sign the KISS home in force out."""
+    tunnel_backends.logout()
+
+
+def _sign_another_in(home: Path) -> None:
+    """Replace the login saved in *home* by another account's, signed in with Google."""
+    sign_in(home, email="other@example.com")
+    save_config({"kiss_relay_login_provider": "google"})
+
+
+@pytest.mark.parametrize("overtake", [_sign_out, _sign_another_in])
+def test_status_tells_of_one_saved_login(kiss_home: Path, overtake: Callable[[Path], None]) -> None:
+    """A status that a sign-out or a sign-in overtakes names one login's account, name, provider."""
+    sign_in(kiss_home)
+    save_config({"kiss_relay_login_provider": "okta"})
+    with Pause(tunnel_backends.modes.__code__, lambda local: True) as held:
+        with ThreadPoolExecutor(1) as pool:
+            asked = pool.submit(tunnel_backends.settings_status)
+            assert held.paused.wait(30)
+            overtake(kiss_home)
+            held.release()
+            status = asked.result(timeout=30)
+    assert (status["account"], status["name"], status["provider"]) == (
+        "owner@example.com",
+        "box",
+        "okta",
+    )
+
+
+def test_login_is_told_by_the_settings_of_its_own_sign_in(kiss_home: Path) -> None:
+    """A sign-in that comes between the two reads has neither told with the other's half.
+
+    Each is held (a :class:`Pause` hook) with one of the settings and the
+    saved login read, while another account signs in at another relay.
+    """
+    other = "http://127.0.0.1:9"
+    for ask, second_read in (
+        (tunnel_backends.settings_status, tunnel_backends._stored_login),
+        (tunnel_backends.account_provider, load_config),
+    ):
+        sign_in(kiss_home)
+        save_config({"kiss_relay_url": "", "kiss_relay_login_provider": "okta"})
+        held = Pause(second_read.__code__, lambda local: True)
+        with held, ThreadPoolExecutor(1) as pool:
+            asked: Any = pool.submit(ask)
+            assert held.paused.wait(30)
+            sign_in(kiss_home, relay=other, email="other@example.com")
+            save_config({"kiss_relay_url": other, "kiss_relay_login_provider": "google"})
+            held.release()
+            told = asked.result(timeout=30)
+        if ask is tunnel_backends.settings_status:
+            told = (told["account"], told["server"], told["provider"])
+            assert told == ("other@example.com", other, "google")
+        else:
+            assert told == "google"
+
+
+def test_login_read_while_the_settings_keep_changing_is_told_without_their_provider(
+    kiss_home: Path,
+) -> None:
+    """Settings that change at every read vouch for no provider: the default is told."""
+    sign_in(kiss_home)
+    names = iter(range(100))
+
+    def changed(local: dict[str, Any]) -> bool:
+        save_config({"kiss_relay_name": f"box-{next(names)}", "kiss_relay_login_provider": "okta"})
+        sign_in(kiss_home, name=load_config()["kiss_relay_name"])
+        return False
+
+    with Pause(tunnel_backends._stored_login.__code__, changed):
+        assert tunnel_backends.account_provider() == "google"
+    assert tunnel_backends.account_provider() == "okta"
+
+
 # --- RemoteAccessServer with the KISS relay as its tunnel --------------------
 
 
@@ -776,10 +1320,16 @@ class TestServerWithRelayTunnel(IsolatedAsyncioTestCase):
 
     @pytest.fixture(autouse=True)
     def _fixtures(
-        self, settings: None, tmp_path: Path, bin_dir: Path, caplog: pytest.LogCaptureFixture
+        self,
+        settings: None,
+        tmp_path: Path,
+        bin_dir: Path,
+        caplog: pytest.LogCaptureFixture,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """A ``kiss-relay`` on PATH, a remote password, a sign-in, and a server not started yet."""
         self.caplog = caplog
+        self.monkeypatch = monkeypatch
         self.tmp_path = tmp_path
         self.client = _script(bin_dir, "kiss-relay", RELAY_CLIENT)
         self.url_file = tmp_path / "remote-url.json"
@@ -787,8 +1337,10 @@ class TestServerWithRelayTunnel(IsolatedAsyncioTestCase):
         sign_in(web_server.machine_home())
         self.server = self._server(unroutable_base_url())
 
-    def _server(self, ntfy_base_url: str) -> RemoteAccessServer:
-        """A server, not started yet, whose ntfy message board is at *ntfy_base_url*."""
+    def _server(
+        self, ntfy_base_url: str, tunnel: KissRelayTunnel | None = None
+    ) -> RemoteAccessServer:
+        """A server, not started yet, with the message board at *ntfy_base_url* and *tunnel*."""
         return RemoteAccessServer(
             host="127.0.0.1",
             port=find_free_port(),
@@ -798,7 +1350,7 @@ class TestServerWithRelayTunnel(IsolatedAsyncioTestCase):
             local_endpoint_file=self.tmp_path / "local-endpoint.json",
             ntfy_base_url=ntfy_base_url,
             scheduler=False,
-            tunnel_backend=create("kiss-relay"),
+            tunnel_backend=tunnel or create("kiss-relay"),
         )
 
     async def _start(self) -> None:
@@ -878,6 +1430,70 @@ class TestServerWithRelayTunnel(IsolatedAsyncioTestCase):
         await self.server._check_and_restart_tunnel()
         self.assertEqual(len(_pids(self.client)), starts, "restarted inside the backoff")
 
+    async def _switch_while_published(self, at: CodeType) -> list[str | None]:
+        """Ask for another tunnel while the check that restarted the client publishes its address.
+
+        The watchdog's check is held as it enters *at* (a :class:`Pause`
+        hook) with the restarted client's address in force; the request
+        is what a Settings sheet's command makes.
+
+        Returns:
+            The tunnel URL of every write of the URL file from the request on.
+        """
+        backend = self.server._tunnel_backend
+        assert backend is not None
+        restarted = f"https://t{len(_pids(self.client)) + 1}.example.test"
+        written: list[str | None] = []
+        held = Pause(at, lambda local: self.server._active_url == restarted)
+        writes = Pause(atomic_write_text.__code__, partial(_note_tunnel, self.url_file, written))
+        with Pauses(held, writes):
+            os.kill(_pids(self.client)[-1], signal.SIGKILL)
+            await asyncio.to_thread(_wait_until, lambda: not backend.is_alive())
+            self.server._start_tunnel_check()  # the watchdog's tick: the client is restarted
+            self.assertTrue(await asyncio.to_thread(held.paused.wait, 30))
+            written.clear()
+            self.server._switch_tunnel_from_thread()
+            held.release()
+            check = self.server._tunnel_check_task
+            assert check is not None
+            await check
+        return written
+
+    async def test_switch_asked_for_while_a_url_is_published_has_it_told_to_nobody(self) -> None:
+        """The address of a client that a switch is about to stop reaches no page, file or board.
+
+        The watchdog restarted the client, and its check publishes the
+        new address when a Settings sheet asks for another tunnel: as
+        the check is about to write the URL file, as that write has
+        the machine's own addresses and is about to name the tunnel's,
+        and as the message board is asked for its last message.  The
+        check went on to write, broadcast and post the address of the
+        client that the switch then stopped.
+        """
+        ntfy = NtfyServerContext()
+        self.addCleanup(ntfy.stop)
+        self.server = self._server(ntfy.base_url)
+        save_config({"tunnel_provider": "kiss-relay"})  # the tunnel a switch reads
+        await self._start()
+        host = f"127.0.0.1:{self.server.port}"
+        page = await connect(f"ws://{host}/ws", origin=Origin(f"http://{host}"))
+        self.addAsyncCleanup(page.close)
+        await page.send(json.dumps({"type": "auth", "password": ""}))
+        self.assertEqual((await _reply(page))["type"], "auth_ok")
+        url = [f"https://t{n}.example.test" for n in range(8)]  # of the client's n-th start
+        written = await self._switch_while_published(
+            RemoteAccessServer._write_url_file_sync.__code__
+        )
+        told = [frame["url"] for frame in await _remote_urls(page, url[3])]
+        self.assertNotIn(url[2], told + written)
+        self.assertIn(self.server._local_url, told, "the address in force was not withdrawn")
+        written = await self._switch_while_published(RemoteAccessServer._direct_url.__code__)
+        self.assertNotIn(url[4], written)
+        await self._switch_while_published(NtfyHandler.do_GET.__code__)
+        posted = [message for _, message, _ in ntfy.posts]
+        self.assertEqual(posted, [web_server._ntfy_message(url[n]) for n in (1, 3, 5, 7)])
+        self.assertEqual(self._advertised(), url[7])
+
     async def test_cleared_password_stops_the_client(self) -> None:
         """Without a remote password there is no tunnel: the watchdog stops the client."""
         await self._start()
@@ -922,6 +1538,82 @@ class TestServerWithRelayTunnel(IsolatedAsyncioTestCase):
             await asyncio.to_thread(self.server._stop_tunnel)
             self.assertIsNone(await asyncio.to_thread(starting.result))
         self.assertFalse(any(map(_running, _pids(self.client))))
+
+    async def test_stop_ends_a_server_start_that_waits_for_its_tunnel(self) -> None:
+        """A stop asked while the server's start waits for the client is not kept waiting by it.
+
+        The start holds the lifecycle lock for as long as the client
+        takes to announce its URL (minutes, and a quarter of an hour
+        more for a sign-in), and the stop took that lock before it
+        stopped the client.  The start is not cancelled here: it ends
+        by itself, with nothing started.
+        """
+        _script(self.client.parent, "kiss-relay", 'echo "$$" >> "$0.pids"\nexec sleep 300\n')
+        starting = asyncio.ensure_future(self.server.start_async())
+        await asyncio.to_thread(_wait_until, lambda: len(_pids(self.client)) == 1)
+        stopping = asyncio.ensure_future(self.server.stop_async())
+        prompt, _ = await asyncio.wait({stopping}, timeout=20)
+        if not prompt:  # the stop waits for the start: end the start's wait for it
+            await asyncio.to_thread(self.server._stop_tunnel)
+        await stopping
+        await starting
+        self.assertTrue(prompt, "the stop waited for the tunnel the start was waiting for")
+        self.assertFalse(_running(_pids(self.client)[0]))
+        self.assertIsNone(self.server._ws_server)
+        self.assertFalse(self.url_file.exists())
+        self.assertFalse((self.tmp_path / "local-endpoint.json").exists())
+
+    async def test_stop_ends_a_server_start_that_still_downloads_the_client(self) -> None:
+        """Nor is a stop kept waiting by the download of a client the machine has none of yet.
+
+        The relay answers only once the stop has ended.  The download
+        goes on by itself, and the client it installs is not run.
+        """
+        relay = _Relay()
+        threading.Thread(target=relay.serve_forever, daemon=True).start()
+        self.addCleanup(relay.server_close)
+        self.addCleanup(relay.shutdown)
+        self.addCleanup(relay.proceed.set)
+        relay.publish(CLIENT_BINARY, CLIENT_DIGEST)
+        relay.proceed.clear()
+        self.monkeypatch.setenv("PATH", os.defpath)  # no kiss-relay there
+        self.server = self._server(unroutable_base_url(), KissRelayTunnel(relay.url))
+        starting = asyncio.ensure_future(self.server.start_async())
+        await asyncio.to_thread(_wait_until, lambda: relay.requested)
+        stopping = asyncio.ensure_future(self.server.stop_async())
+        prompt, _ = await asyncio.wait({stopping}, timeout=10)
+        relay.proceed.set()
+        await stopping
+        await starting
+        self.assertTrue(prompt, "the stop waited for the download of the tunnel's client")
+        installed = web_server.machine_home() / "bin" / "kiss-relay"
+        await asyncio.to_thread(_wait_until, installed.is_file)
+        self.assertEqual(_pids(installed), [])
+        self.assertIsNone(self.server._ws_server)
+        self.assertFalse(self.url_file.exists())
+
+    async def test_stop_asked_before_the_start_ran_its_client_has_none_run(self) -> None:
+        """A stop that found no client to end is not missed by the start that then runs one.
+
+        The server's start is held where it waits for its turn at the
+        tunnel (the starts of one tunnel run one after another), past
+        its own look for a stop.  The stop comes then.
+        """
+        _script(self.client.parent, "kiss-relay", 'echo "$$" >> "$0.pids"\nexec sleep 300\n')
+        backend = self.server._tunnel_backend
+        assert isinstance(backend, KissRelayTunnel)
+        with backend._starting:
+            starting = asyncio.ensure_future(self.server.start_async())
+            await asyncio.to_thread(_wait_until, _in_a_tunnel_start)
+            stopping = asyncio.ensure_future(self.server.stop_async())
+            await asyncio.to_thread(_wait_until, lambda: backend._stops)
+        prompt, _ = await asyncio.wait({stopping}, timeout=10)
+        if not prompt:  # the start ran a client and waits for it: end that wait
+            await asyncio.to_thread(self.server._stop_tunnel)
+        await stopping
+        await starting
+        self.assertTrue(prompt, "the stop waited for a client run after it")
+        self.assertEqual(_pids(self.client), [])
 
     async def test_cloudflared_of_an_earlier_daemon_is_not_adopted(self) -> None:
         """A cloudflared left running for adoption is terminated: the relay is the tunnel."""
@@ -1052,28 +1744,17 @@ async def _frame(ws: Any, kind: str) -> dict[str, Any]:
                 return frame
 
 
-async def _frames(ws: Any, *kinds: str) -> list[dict[str, Any]]:
-    """The daemon's next frame of each of *kinds*, in the order of *kinds*.
-
-    For what a command is answered with and what every page is told because
-    of it: the reply comes from the worker thread that served the command,
-    the event through the daemon's printer, and either reaches the page
-    first.  One frame of each kind is kept as it comes (two :func:`_frame`
-    in a row would drop the one that came before the one waited for).
-    """
-    found: dict[str, dict[str, Any]] = {}
-    async with asyncio.timeout(30):
-        while len(found) < len(kinds):
-            frame = dict(json.loads(await ws.recv()))
-            if frame["type"] in kinds and frame["type"] not in found:
-                found[frame["type"]] = frame
-    return [found[kind] for kind in kinds]
-
-
 async def _ask(ws: Any, command: str, **fields: str) -> dict[str, Any]:
     """Send the settings command *command* with *fields*; return the daemon's reply to it."""
     await ws.send(json.dumps({"type": command, **fields}))
     return await _frame(ws, "tunnelLogin" if command == "startTunnelLogin" else "tunnelStatus")
+
+
+def _note_tunnel(url_file: Path, written: list[str | None], local: dict[str, Any]) -> bool:
+    """Note the tunnel URL a write of *url_file* names: a ``Pause`` *matching* that holds none."""
+    if local["target"] == url_file:
+        written.append(json.loads(local["content"]).get("tunnel"))
+    return False
 
 
 async def _remote_urls(ws: Any, url: str) -> list[dict[str, Any]]:
@@ -1113,6 +1794,9 @@ async def _ask_for_switch(
 class TestTunnelSettings(IsolatedAsyncioTestCase):
     """The Settings sheet's tunnel commands, sent by a page to a running server."""
 
+    SERVER: type[RemoteAccessServer] = RemoteAccessServer
+    """The daemon the commands are sent to: here the one that serves one user."""
+
     @pytest.fixture(autouse=True)
     def _fixtures(
         self,
@@ -1138,7 +1822,7 @@ class TestTunnelSettings(IsolatedAsyncioTestCase):
 
     def _server(self, use_tunnel: bool = True) -> RemoteAccessServer:
         """A server on the settings as they are, not started yet; stopped when the test ends."""
-        self.server = RemoteAccessServer(
+        self.server = self.SERVER(
             host="127.0.0.1",
             port=find_free_port(),
             work_dir=str(self.tmp_path),
@@ -1171,6 +1855,13 @@ class TestTunnelSettings(IsolatedAsyncioTestCase):
         tunnel: str | None = json.loads(self.url_file.read_text()).get("tunnel")
         return tunnel
 
+    async def _signed_in(self, page: Any, owner: str) -> None:
+        """What *page* is told once *owner* signed the machine in: nothing, where one user works."""
+
+    async def _signed_out(self, page: Any) -> dict[str, Any]:
+        """The ``tunnelStatus`` that answers the ``tunnelLogout`` of *page*."""
+        return await _frame(page, "tunnelStatus")
+
     async def test_modes_are_listed_and_the_picked_one_replaces_the_tunnel(self) -> None:
         """Picking a mode stops the tunnel that runs, starts the picked one and changes the URL."""
         sign_in(self.home)
@@ -1201,6 +1892,13 @@ class TestTunnelSettings(IsolatedAsyncioTestCase):
         self.assertEqual(
             (status["signInRequired"], status["tokenSet"], status["tunnelUrl"]), (False, False, "")
         )
+        # A status repeats the number its command carried, 0 for none: the
+        # sheet tells the answer to its poll's question from a status that
+        # was on its way before (that of a Cancel, say).
+        self.assertEqual(status["generation"], 0)
+        for command in ("getTunnelStatus", "cancelTunnelLogin"):
+            await page.send(json.dumps({"type": command, "generation": 7}))
+            self.assertEqual((await _frame(page, "tunnelStatus"))["generation"], 7, command)
         cloudflared = self.server._tunnel_proc
         assert cloudflared is not None
 
@@ -1349,12 +2047,8 @@ class TestTunnelSettings(IsolatedAsyncioTestCase):
 
         # The sign-in picks no mode: the one in force, the free tunnel, starts.
         Path(f"{self.relay}.approve").touch()
-        # The machine has an owner now, which its pages are told before the tunnel is replaced.
-        told = await _frame(page, "users")
-        self.assertEqual(
-            (told["me"], told["isOwner"], told["chat"], [user["email"] for user in told["users"]]),
-            ("jane@example.test", True, True, ["jane@example.test"]),
-        )
+        # The machine has an owner now, before the tunnel is replaced.
+        await self._signed_in(page, "jane@example.test")
         await _remote_urls(page, QUICK_URL)
         status = await _ask(page, "getTunnelStatus")
         self.assertEqual(
@@ -1374,13 +2068,16 @@ class TestTunnelSettings(IsolatedAsyncioTestCase):
         self.assertEqual(config["kiss_relay_login_provider"], "okta")
         self.assertEqual(self._advertised(), QUICK_URL)
 
-        # The sign-in stays while another one waits for its user, and when the daemon
-        # stops (cancel_login): only a login that still waits is abandoned.
+        # The sign-in stays, with its tunnel, while another one waits for its user and
+        # when that one is cancelled on its card: only a login that still waits is abandoned.
         Path(f"{self.relay}.approve").unlink()
         await _ask(page, "startTunnelLogin", **{**asked, "name": "otherbox"})
         self.assertEqual(tunnel_backends.account(), "jane@example.test")
-        tunnel_backends.cancel_login()
-        self.assertEqual(tunnel_backends.account(), "jane@example.test")
+        status = await _ask(page, "cancelTunnelLogin")
+        self.assertEqual(
+            (status["login"], status["account"], status["url"]),
+            ("", "jane@example.test", QUICK_URL),
+        )
         self.assertEqual(load_config()["kiss_relay_name"], "mybox")
         Path(f"{self.relay}.approve").touch()
 
@@ -1408,10 +2105,8 @@ class TestTunnelSettings(IsolatedAsyncioTestCase):
         # Signing out stops the tunnel at once; the password stays, for the devices on the LAN.
         client = _pids(self.relay)[-1]
         await page.send(json.dumps({"type": "tunnelLogout"}))
-        # Nobody owns the machine any more: its pages are told and the sheet is answered,
-        # whichever comes first.
-        told, status = await _frames(page, "users", "tunnelStatus")
-        self.assertEqual((told["me"], told["chat"], told["users"]), ("", False, []))
+        # Nobody owns the machine any more, and the sheet is answered.
+        status = await self._signed_out(page)
         self.assertEqual(
             (status["account"], status["provider"], status["url"], status["signInRequired"]),
             ("", "", "", True),
@@ -1476,6 +2171,19 @@ class TestTunnelSettings(IsolatedAsyncioTestCase):
             (status["mode"], status["login"], status["loginError"]), ("cloudflare", "pending", "")
         )
 
+        # Cancel on the card that shows the page and the code abandons the sign-in that
+        # waits: its client is stopped, nobody is signed in by it (not even when it is
+        # approved at that very moment) and nothing is told as failed.  With no sign-in
+        # waiting, Cancel is answered just the same.
+        waiting = _pids(self.relay)[-1]
+        for _ in range(2):
+            status = await _ask(page, "cancelTunnelLogin")
+            self.assertEqual(
+                (status["login"], status["loginError"], status["account"]), ("", "", "")
+            )
+            self.assertFalse(_running(waiting), "the cancelled sign-in was left waiting")
+        self.assertEqual(_pids(self.relay)[-1], waiting, "a client was run")
+
         broken = _script(self.bin_dir, "kiss-relay", "exit 3\n")  # a client that just dies
         self.assertEqual(await self._refused(page), "The tunnel client exited with status 3.")
         broken.write_text("#!/nonexistent/interpreter\n")  # one that cannot be run
@@ -1500,6 +2208,59 @@ class TestTunnelSettings(IsolatedAsyncioTestCase):
         await _ask(page, "startTunnelLogin", provider="google")
         await self.server.stop_async()  # a daemon that stops abandons the sign-in that waits
         self.assertFalse(_running(_pids(self.relay)[-1]), "the sign-in outlived the daemon")
+
+    async def test_sign_in_not_begun_when_the_server_stops_runs_no_client(self) -> None:
+        """A request that has not begun its login when the server stops begins none.
+
+        It is held (a :class:`Pause` hook) with the settings read: the stop
+        finds no login to abandon, and the request goes on after it.
+        """
+        page = await self._start()
+        request = tunnel_backends.start_login.__code__
+        try:
+            with Pause(tunnel_backends._login_refusal.__code__, lambda local: True) as held:
+                await page.send(json.dumps({"type": "startTunnelLogin", "provider": "google"}))
+                self.assertTrue(await asyncio.to_thread(held.paused.wait, 30))
+                await self.server.stop_async()
+                held.release()
+                await asyncio.to_thread(_wait_until, lambda: not _threads_in(request))
+            self.assertEqual(_pids(self.relay), [], "a client was run for a server that stopped")
+            self.assertEqual(tunnel_backends.settings_status()["login"], "")
+        finally:
+            tunnel_backends.cancel_login()  # the client that a failure left waiting
+
+    async def test_browser_shows_the_page_and_the_code_on_a_card_until_cancel(self) -> None:
+        """Chromium on the Settings sheet: the card under the pressed button, which Cancel ends."""
+        await self._server().start_async()
+        google, okta, line = "#tunnel-login-google", "#tunnel-login-okta", "#tunnel-login-status"
+        activate = "https://idp.example.test/activate"
+        async with sign_in_card_page.open_page(f"http://127.0.0.1:{self.server.port}/") as page:
+            await page.click("#settings-btn")
+            await page.click(okta)
+            facts = await sign_in_card_page.card_facts(page, line, f"{google}, {okta}")
+            sign_in_card_page.check_prominent(facts)
+            self.assertEqual(
+                (facts["urlText"], facts["urlHref"], facts["codeText"], facts["expiry"]),
+                (activate, f"{activate}?user_code=WDJBMJHT", "WDJBMJHT", ""),
+            )
+            self.assertEqual(len(facts["buttons"]), 2)
+
+            # Each copy button puts on the clipboard what it names: the page that
+            # carries the code, then the code.
+            copies = await page.locator(f"{line} .sign-in-card-copy").all()
+            copied = [await sign_in_card_page.copied(page, copy) for copy in copies]
+            self.assertEqual(copied, [f"{activate}?user_code=WDJBMJHT", "WDJBMJHT"])
+
+            # Cancel on the card reaches the daemon: the client that waited is stopped.
+            waiting = _pids(self.relay)[-1]
+            await page.click(f"{line} .sign-in-card-cancel")
+            for button in (google, okta):
+                await expect(page.locator(button)).to_have_attribute("aria-disabled", "false")
+                await expect(page.locator(button)).to_be_enabled()
+            await expect(page.locator(f"{line} .sign-in-card")).to_have_count(0)
+            await asyncio.to_thread(_wait_until, lambda: not _running(waiting))
+        status = await _ask(await self._page(), "getTunnelStatus")
+        self.assertEqual((status["login"], status["loginError"]), ("", ""))
 
     async def test_client_of_a_sign_in_comes_from_the_server_in_force_alone(self) -> None:
         """A page's server address is where the client signs in, never where it is fetched from.
@@ -1531,11 +2292,12 @@ class TestTunnelSettings(IsolatedAsyncioTestCase):
         asked = {"type": "startTunnelLogin", "provider": "okta", "server": typed.url}
         await page.send(json.dumps(asked))
         await asyncio.to_thread(_wait_until, lambda: len(in_force.requested) == 3)
+        login = tunnel_backends._login
+        assert login is not None
         await self.server.stop_async()
         in_force.proceed.set()
-        # start_login holds the lock from before the download until its client runs or not.
-        await asyncio.to_thread(tunnel_backends._login_lock.acquire)
-        tunnel_backends._login_lock.release()
+        # The sign-in ends once its client is downloaded, and runs it or not.
+        await asyncio.to_thread(_wait_until, lambda: not login.pending)
         self.assertEqual(len(_pids(installed)), 1, "a client was run after the daemon stopped")
 
     async def test_settings_the_environment_fixes_are_not_overruled(self) -> None:
@@ -1627,6 +2389,7 @@ class TestTunnelSettings(IsolatedAsyncioTestCase):
         )
         slow = self.server._tunnel_proc
         assert slow is not None
+        told = asyncio.ensure_future(_remote_urls(await self._page(), FUNNEL_URL))
         status = await _ask(page, "setTunnelMode", mode="tailscale")
         self.assertEqual((status["mode"], status.get("error")), ("tailscale", None))
         # While the switch waits for the check, no status names the tunnel it will replace.
@@ -1636,6 +2399,110 @@ class TestTunnelSettings(IsolatedAsyncioTestCase):
         await check
         self.assertIs(self.server._tunnel_check_task, check, "the switch waited for a tick")
         self.assertIsNotNone(slow.poll(), "the cloudflared of the check was left running")
+        # That cloudflared came up after the switch was asked for: no page is told its address.
+        self.assertNotIn("https://slow.trycloudflare.com", [frame["url"] for frame in await told])
+
+    async def test_switch_asked_for_during_a_tunnel_check_restarts_no_tunnel_of_the_old_mode(
+        self,
+    ) -> None:
+        """A check that a switch overtakes starts the tunnel of the mode in force alone.
+
+        The check has found the tunnel dead and waits for a worker
+        thread when another mode is picked.  It went on to restart the
+        tunnel of the old mode, for as long as that took to come up,
+        before it honoured the switch.
+        """
+        sign_in(self.home)
+        await self._start()
+        dead = self.server._tunnel_proc
+        assert dead is not None
+        dead.kill()
+        dead.wait()
+        started = self.bin_dir / "cloudflared.args"  # written by a cloudflared as it starts
+        started.unlink()
+        self.assertEqual(tunnel_backends.set_mode("tailscale"), "")
+        # The thread that clears the dead tunnel away is held (a :class:`Pause` hook) as it
+        # starts.  Left alone it may end before the check waits for it (a thread's future
+        # that is done when it is awaited takes no turn of the loop), and the check is
+        # then starting the old tunnel when the switch is asked for.
+        with Pause(RemoteAccessServer._terminate_tunnel_proc.__code__, any_call) as held:
+            self.server._start_tunnel_check()  # the watchdog's tick
+            self.assertTrue(await asyncio.to_thread(held.paused.wait, 30))
+            self.server._switch_tunnel_from_thread()  # what the Settings sheet's command does
+        check = self.server._tunnel_check_task
+        assert check is not None
+        await check
+        self.assertEqual(self._advertised(), FUNNEL_URL)
+        self.assertFalse(started.exists(), "the check restarted the cloudflared that was to go")
+
+    async def test_switch_asked_for_before_a_check_ran_its_client_has_none_run(self) -> None:
+        """A check held at the tunnel when another mode is picked runs no client of the old one.
+
+        The check found the client dead and waits for its turn to run
+        another.  The switch's stop comes then, and finds none to end.
+        """
+        sign_in(self.home)
+        self.assertEqual(tunnel_backends.set_mode("tailscale"), "")
+        await self._start()
+        backend = self.server._tunnel_backend
+        assert isinstance(backend, TailscaleFunnelTunnel)
+        client = backend._proc
+        assert client is not None
+        os.kill(client.pid, signal.SIGKILL)
+        await asyncio.to_thread(_wait_until, lambda: not backend.is_alive())
+        started = self.bin_dir / "tailscale.args"  # written by a client as it starts
+        started.unlink()
+        stops = backend._stops
+        with backend._starting:
+            self.server._start_tunnel_check()  # the watchdog's tick
+            await asyncio.to_thread(_wait_until, _in_a_tunnel_start)
+            self.assertEqual(tunnel_backends.set_mode("cloudflare"), "")
+            self.server._switch_tunnel_from_thread()  # what the Settings sheet's command does
+            await asyncio.to_thread(_wait_until, lambda: backend._stops > stops)
+        check = self.server._tunnel_check_task
+        assert check is not None
+        await check
+        self.assertFalse(started.exists(), "the check ran the client that was to go")
+        self.assertEqual(self._advertised(), QUICK_URL)
+
+    async def test_modes_picked_one_right_after_the_other_are_taken_up_in_that_order(self) -> None:
+        """Of two modes picked in quick succession the second waits for the first.
+
+        The first pick is held (a :class:`Pause` hook) as it starts, and
+        the page picks again: the second pick waits for the first, while
+        a status asked meanwhile is answered.  Each on a thread of its
+        own, the pick held was taken up last, so a daemon with a tunnel
+        stored the first pick over the second.  No tunnel client is
+        needed to tell: this daemon runs without a tunnel and refuses
+        both picks, and a refusal repeats the ``generation`` of its pick.
+        """
+        page = await self._start(use_tunnel=False)
+        pick = {"type": "setTunnelMode", "mode": "tailscale", "generation": 1}
+        picking = self.SERVER._set_tunnel_mode.__code__
+        with Pause(picking, lambda local: local["mode"] == "tailscale") as first:
+            await page.send(json.dumps(pick))
+            self.assertTrue(await asyncio.to_thread(first.paused.wait, 30))
+            await page.send(json.dumps({**pick, "mode": "cloudflare", "generation": 2}))
+            self.assertNotIn("error", await _ask(page, "getTunnelStatus"))
+            first.release()
+            refused = [await _frame(page, "tunnelStatus") for _ in range(2)]
+        locked = "This server runs without a tunnel."
+        self.assertEqual(
+            [(reply["generation"], reply["error"]) for reply in refused], [(1, locked), (2, locked)]
+        )
+
+    async def test_mode_picked_while_the_first_tunnel_starts_is_the_one_advertised(self) -> None:
+        """The tunnel a starting daemon brought up after another mode was picked is told nobody."""
+        sign_in(self.home)
+        install_fake_cloudflared(self.bin_dir, SLOW_TUNNEL)
+        starting = asyncio.create_task(self._server().start_async())
+        await asyncio.to_thread(_wait_until, lambda: self.server._tunnel_proc is not None)
+        told = asyncio.ensure_future(_remote_urls(await self._page(), FUNNEL_URL))
+        status = await _ask(await self._page(), "setTunnelMode", mode="tailscale")
+        self.assertEqual((status["mode"], status.get("error")), ("tailscale", None))
+        self.assertNotIn("https://slow.trycloudflare.com", [frame["url"] for frame in await told])
+        await starting
+        self.assertEqual(self._advertised(), FUNNEL_URL)
 
     async def test_sign_in_while_the_first_tunnel_start_waits_for_one(self) -> None:
         """The client a starting daemon runs waits for a sign-in: the sheet's one ends the wait."""

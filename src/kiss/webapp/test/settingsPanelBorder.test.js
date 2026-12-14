@@ -5,9 +5,11 @@
 
 'use strict';
 
-// The settings dialog is lifted off the page with a 1px theme hairline
-// plus the --shadow-lg elevation token, in the base stylesheet (main.css);
-// the remote page's palette (remote-codex.css) picks the hairline colour.
+// The settings panel lies in the flow of the page, under the chat
+// header, and is set off from the transcript below it by a 1px theme
+// hairline in the base stylesheet (main.css); the remote page's palette
+// (remote-codex.css) picks the hairline colour.  It floats over
+// nothing, so it casts no elevation shadow.
 // The hairline colour comes from a theme variable (never a hard-coded
 // colour) so each palette picks its own shade, and no later rule may
 // repaint it.
@@ -36,16 +38,19 @@ const REMOTE_CSS = fs.readFileSync(
   'utf8',
 );
 
-function testMainCssUsesHairlineAndElevation() {
+function testMainCssUsesHairlineAndNoElevation() {
   const rule = cssRule(MAIN_CSS, '#settings-panel');
   assert.ok(
-    /border:\s*1px solid var\(--settings-border, var\(--border\)\)/.test(rule),
-    `the settings panel needs the 1px theme hairline — ` +
+    /border-bottom:\s*1px solid var\(--settings-border, var\(--border\)\)/.test(
+      rule,
+    ),
+    `the settings panel needs the 1px theme hairline under it — ` +
       `got: ${rule.trim()}`,
   );
   assert.ok(
-    /box-shadow:\s*var\(--shadow-lg\)/.test(rule),
-    `the settings panel needs the --shadow-lg elevation — got: ${rule.trim()}`,
+    !/box-shadow|position:\s*fixed/.test(rule),
+    `the settings panel lies in the page: no shadow, not fixed over it — ` +
+      `got: ${rule.trim()}`,
   );
   // The palette is the first :root block; a later one inside
   // @media (prefers-reduced-motion) only zeroes the motion tokens.
@@ -54,11 +59,11 @@ function testMainCssUsesHairlineAndElevation() {
     /--border:\s*var\(--theme-panel-border\b/.test(root),
     '--border must be a theme colour derived from the theme palette',
   );
-  console.log('PASS main.css gives the settings panel a hairline and elevation');
+  console.log('PASS main.css gives the settings panel a hairline and no elevation');
 }
 
-function testRemoteSurfaceUsesHairlineAndElevation() {
-  // The remote page keeps main.css's hairline and elevation: its
+function testRemoteSurfaceUsesHairline() {
+  // The remote page keeps main.css's hairline: its
   // palette, re-derived on body.remote-chat so the light theme's
   // variable overrides flow through, points the --settings-border alias
   // at the widget border (the computed border is measured in
@@ -109,7 +114,7 @@ function testNoLaterRuleOverridesTheBorder() {
   console.log('PASS no later CSS rule overrides the hairline');
 }
 
-testMainCssUsesHairlineAndElevation();
-testRemoteSurfaceUsesHairlineAndElevation();
+testMainCssUsesHairlineAndNoElevation();
+testRemoteSurfaceUsesHairline();
 testNoLaterRuleOverridesTheBorder();
 console.log('All settingsPanelBorder tests passed');

@@ -33,6 +33,11 @@
 #     agent, _version.py, the files sync_db and the memory sync ship
 #     to a remote)
 #     src/kiss/webapp/media/  the webapp frontend kiss-web serves
+#     singularity/                the private features, from a checkout that
+#                                 has them (kiss.core.singularity; a release
+#                                 has none): its Python packages without
+#                                 their tests, byte-compiled like the
+#                                 library, their SEAs kept as scripts
 #     .venv/                      the Python environment (``uv sync``)
 #   ~/.local/bin/sorcar           the CLI (``uv run --directory ~/.kiss/kiss sorcar``;
 #                                 on Windows also ``sorcar.cmd``)
@@ -41,7 +46,10 @@
 # Steps:
 #   [1/5] Copy the project files into ~/.kiss/kiss (the library, the
 #         SEAs and the webapp's ``media`` frontend; no tests).
-#   [2/5] Build the Python environment with uv (installed when missing).
+#   [2/5] Build the Python environment with uv (installed when there is
+#         none that can build it), and a development checkout's own
+#         anew when it is on a Python line the app is not built on
+#         (rebuild_checkout_venv).
 #   [3/5] Byte-compile the library with the venv's own interpreter and
 #         delete the compiled sources (see COMPILE_KEEP_SOURCE below).
 #   [4/5] Install the ``sorcar`` CLI, Playwright's Chromium and cloudflared.
@@ -75,13 +83,20 @@
 #                                 the app already in $KISS_HOME, serving the
 #                                 directory it is run from -- how kiss-web
 #                                 finishes a restart a run deferred
+#   ./install.sh --deferred-update=PID  not for a terminal: the run that
+#                                 kiss-web (process PID) makes of the whole
+#                                 update a run left to it (one that moves
+#                                 the app to another Python line), with no
+#                                 task in flight and none admitted until it
+#                                 ends
 #
 # Environment:
 #   KISS_HOME            state directory (default ~/.kiss); the app goes in
 #                        $KISS_HOME/<name without the leading dot> (~/.s10s/s10s),
 #                        $KISS_HOME/kiss when the name has no leading dot
 #   KISS_NONINTERACTIVE  same as --non-interactive
-#   KISS_SKIP_LAUNCH     do not start kiss-web or open the webapp
+#   KISS_SKIP_LAUNCH     do not start kiss-web or open the webapp, and leave
+#                        no update to a running kiss-web to make
 #   KISS_NO_REVEAL       do not show the app's launcher in the file manager
 #                        once the webapp's window is open
 #   KISS_WEB_PORT        port of the kiss-web daemon (default 8787)
@@ -103,7 +118,10 @@
 # rebuilt from the checkout this script lives in, the venv is re-synced
 # and the daemon is restarted -- never while it reports tasks in flight:
 # the restart is then deferred, and the daemon finishes it by itself once
-# its tasks are done (record_deferred_restart).
+# its tasks are done (record_deferred_restart).  An update that moves the
+# app to another Python line would break a daemon that keeps running:
+# a running daemon makes that update itself, once no task is in flight
+# and with none admitted meanwhile (leave_update_to_kiss_web).
 # The daemon's Update button and the curl bootstrap (scripts/install.sh)
 # both run this script from the ``~/.kiss/kiss_ai`` checkout.
 
@@ -279,6 +297,10 @@ fi
 # non-zero exit from its body instead of returning the tail's status.
 set -eo pipefail
 
+# A CDPATH of the caller's shell makes ``cd`` print the directory it found
+# there: every "$(cd ... && pwd)" below would then hold two lines.
+unset CDPATH
+
 # On Windows the home directory is the user's profile: that is where the
 # app keeps its state (Python's ``Path.home()``), while Git Bash can take
 # HOME from elsewhere (HOMEDRIVE and HOMEPATH name a network drive on a
@@ -335,11 +357,18 @@ fi
 # deferred because tasks were in flight (record_deferred_restart).  The
 # app is installed already; the run only (re)starts the daemon from it.
 # Read before the update lock below, which such a run waits for.
+# ``--deferred-update=PID``: kiss-web, process PID, making the whole
+# update an earlier run left to it (leave_update_to_kiss_web).  A flag and
+# never a variable of the environment: the daemon this run starts must
+# not inherit it.
 _KISS_RESTART_ONLY=0
+unset _KISS_DEFERRED_UPDATE
+_KISS_DEFERRED_UPDATE=""
 for _kiss_arg in "$@"; do
-    if [ "$_kiss_arg" = "--restart-only" ]; then
-        _KISS_RESTART_ONLY=1
-    fi
+    case "$_kiss_arg" in
+        --restart-only) _KISS_RESTART_ONLY=1 ;;
+        --deferred-update=*) _KISS_DEFERRED_UPDATE="${_kiss_arg#*=}" ;;
+    esac
 done
 unset _kiss_arg
 
@@ -388,14 +417,16 @@ acquire_update_lock() {
             [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null && break
             sleep 0.05
         done
-        if [ "$_KISS_RESTART_ONLY" != 1 ]; then
+        if [ "$_KISS_RESTART_ONLY" != 1 ] && [ -z "$_KISS_DEFERRED_UPDATE" ]; then
             echo "another KISS update is already running (pid ${holder:-unknown}); exiting." >&2
             exit 1
         fi
         # A deferred restart waits instead: the run that deferred it may
         # still be finishing.  Any run holding the lock leaves an app on
         # disk to restart onto, and a daemon it restarted meanwhile is left
-        # running (restart_kiss_web_locked compares fingerprints).
+        # running (restart_kiss_web_locked compares fingerprints).  So does
+        # an update left to kiss-web: the daemon took its record, and a
+        # run that gave up here would leave nothing to make it from.
         echo "   Waiting for the KISS update running as pid ${holder:-unknown} to finish..."
         perl -e 'use Fcntl qw(:flock); open(my $f, ">&=", 9) or exit 2; exit(flock($f, LOCK_EX) ? 0 : 1)' \
             || exit 1
@@ -453,7 +484,20 @@ BRAND_PRODUCT_NAME="$(brand_field product_name)"
 BRAND_PRODUCT_NAME="${BRAND_PRODUCT_NAME:-KISS Sorcar}"
 # The state directory ($KISS_HOME, else ~/<home_dir>).  The app and the
 # progress file below must land here, not in a hard-coded $HOME/.kiss, or
-# a custom-KISS_HOME install never sees them.
+# a custom-KISS_HOME install never sees them.  A relative KISS_HOME is one
+# of the directory this script is run from: tar and uv are sent to other
+# directories, and the daemon runs in yet another.  On Windows a home
+# that begins with a drive letter or a backslash is left as it is spelled,
+# as it always was (also one rooted on the current drive, ``\x``).
+anchor_kiss_home() {
+    case "$KISS_HOME" in
+        /*) return 0 ;;
+        \\*|[A-Za-z]:[\\/]*)
+            case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) return 0 ;; esac ;;
+    esac
+    KISS_HOME="$PWD/$KISS_HOME"
+}
+[ -z "${KISS_HOME:-}" ] || anchor_kiss_home
 KISS_HOME_DIR="${KISS_HOME:-$HOME/$BRAND_HOME_DIR_NAME}"
 # The current directory the kiss-web daemon is started in: where this
 # script was run from, unless that is inside a state directory -- the
@@ -650,6 +694,9 @@ on_exit() {
     fi
     rm -f "$PROGRESS_FILE" "$PROGRESS_FILE.tmp"
     [ -z "$KISS_WEB_RESTART_LOCK_HELD" ] || release_kiss_web_restart_lock "$KISS_WEB_RESTART_LOCK_HELD"
+    # A run that ends while it builds the checkout's own environment
+    # anew puts the one it moved aside back (rebuild_checkout_venv).
+    [ -z "${CHECKOUT_VENV_MOVED:-}" ] || restore_checkout_venv || true
 }
 trap 'on_exit $?' EXIT
 # END: kiss-exit-trap
@@ -791,6 +838,48 @@ shell_path() {
         tr -d '\r' | cygpath -u -f -
     fi
 }
+
+# The Python lines the app's environment is built on: the ones
+# pyproject.toml asks for (``requires-python``) that uv.lock has a wheel
+# of every compiled dependency for (a test checks the lock file against
+# this range).  Left to itself uv takes the newest CPython there is,
+# downloading it on a machine that has no Python of its own, and on a
+# line younger than the lock file it has to build pydantic-core, pyyaml,
+# aiohttp and others from source, which takes a C and a Rust compiler.
+APP_PYTHON_RANGE=">=3.15,<3.16"
+
+python_line_in_range() {
+    # Whether $1 is a CPython line of APP_PYTHON_RANGE (``3.15`` of
+    # ``>=3.15,<3.16``).  The range itself is not one.
+    local minor low high
+    case "$1" in
+        3.*) minor="${1#3.}" ;;
+        *) return 1 ;;
+    esac
+    case "$minor" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    low="${APP_PYTHON_RANGE#>=3.}"
+    low="${low%%,*}"
+    high="${APP_PYTHON_RANGE##*<3.}"
+    [ "$minor" -ge "$low" ] && [ "$minor" -lt "$high" ]
+}
+
+# What starts a uv command of the checkout's own project (the read of
+# its lock file, the build of its environment): ``env``, without what
+# the shell this script is run from tells uv about a project of its
+# own.  UV_PROJECT names that project, and uv takes it over the
+# --directory of a command (UV_WORKING_DIR where a command has none);
+# UV_PROJECT_ENVIRONMENT and UV_PYTHON name its environment and the
+# Python of it; UV_LOCKED, UV_FROZEN and UV_NO_SOURCES say how its lock
+# file is taken, and uv refuses UV_LOCKED and (uv 0.11) UV_NO_SOURCES
+# beside --frozen, on most versions with a value of 0 as well.  Every
+# other command runs with the caller's settings as they are: a
+# UV_LOCKED is the caller's say on the app's lock file too, and a hook
+# may need the caller's UV_PYTHON.  ``env`` becomes the uv, so the pid
+# run_with_heartbeat keeps for the interrupt handler is the uv's.
+CHECKOUT_UV=(env -u UV_PROJECT -u UV_WORKING_DIR -u UV_PROJECT_ENVIRONMENT -u UV_PYTHON
+             -u UV_LOCKED -u UV_FROZEN -u UV_NO_SOURCES)
 # END: kiss-platform
 
 fetch() {
@@ -804,12 +893,51 @@ fetch() {
     fi
 }
 
+uv_has_app_python() {
+    # Whether uv ($1) has a Python of APP_PYTHON_RANGE on this machine or
+    # can download one.  uv carries the list of the Pythons it downloads:
+    # one released before the first CPython of the range finds none
+    # ("No interpreter found"), and ``uv sync`` fails with it.  Asked
+    # without the caller's project, as what builds the environment is:
+    # uv 0.13 fails every command, these two as well, while UV_PROJECT
+    # names a directory that is not there ("Project directory ... does
+    # not exist"; uv 0.11 warned), and a uv that builds the environment
+    # would be passed over for one to download.
+    local uv=("${CHECKOUT_UV[@]}" "$1")
+    "${uv[@]}" python find --no-project "$APP_PYTHON_RANGE" >/dev/null 2>&1 && return 0
+    [ -n "$("${uv[@]}" python list --only-downloads "$APP_PYTHON_RANGE" 2>/dev/null)" ]
+}
+
+uv_reads_app_lock() {
+    # Whether uv ($1) reads the lock file the app's environment is built
+    # from, the checkout's uv.lock.  A uv older than the one that wrote
+    # the file may not: uv 0.5.18 and older fail on the entry of a
+    # project whose version is dynamic, as this one's ("Failed to parse
+    # `uv.lock`", "missing field `version`"), and ``uv sync`` fails with
+    # it.  Such a uv does have a Python of the range once any uv has
+    # installed one (they keep theirs in one directory), so
+    # uv_has_app_python holds for it.  What an old uv cannot read
+    # depends on what the file holds, so the uv is asked to read it:
+    # ``uv export --frozen`` does that and nothing else.  It starts no
+    # Python, uses no network and writes nothing into the checkout, in
+    # about 20 ms (uv's cache is in the checkout where the caller's
+    # UV_CACHE_DIR is a relative path, as for every uv run there).  A
+    # checkout without a lock file has none to read; uv then writes the
+    # app's.
+    [ -f "$PROJECT_DIR/uv.lock" ] || return 0
+    "${CHECKOUT_UV[@]}" "$1" export --frozen --directory "$PROJECT_DIR" >/dev/null 2>&1
+}
+
 ensure_uv() {
-    # Print the path of uv, installing it into ~/.local/bin when missing.
+    # Print the path of a uv that can build the app's environment: the
+    # first of the uv on PATH, ~/.local/bin/uv and ~/.cargo/bin/uv that
+    # has a Python for it and reads its lock file.  The current uv is
+    # installed into ~/.local/bin when there is none.
     local candidate wgetrc
     for candidate in "$(command -v uv 2>/dev/null || true)" \
                      "$HOME/.local/bin/uv" "$HOME/.cargo/bin/uv"; do
-        if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+        if [ -n "$candidate" ] && [ -x "$candidate" ] && uv_has_app_python "$candidate" \
+                && uv_reads_app_lock "$candidate"; then
             echo "$candidate"
             return 0
         fi
@@ -945,24 +1073,193 @@ kiss_web_is_idle() {
     # exit 0 = absent, refused or idle; 1 = busy, unknown, or a daemon
     # too old to answer).  A busy daemon that finishes a deferred restart
     # by itself names the file it reads it from (the probe prints it):
-    # KISS_WEB_RESTART_PENDING, empty otherwise.
+    # KISS_WEB_RESTART_PENDING, empty otherwise.  The callers stop or
+    # restart an idle daemon next, so it is asked to admit no task for
+    # that long: one it admitted after its answer would be ended with it.
     local python="$1" endpoint
     shift
     KISS_WEB_RESTART_PENDING=""
     for endpoint in "$@"; do
         KISS_WEB_RESTART_PENDING="$(KISS_SORCAR_LOCAL="$endpoint" KISS_ACTIVE_TASKS_STRICT=1 \
+            KISS_ACTIVE_TASKS_HOLD=15 \
             "$python" "$PROJECT_DIR/scripts/check-kiss-web-active-tasks.py" | shell_path)" || return 1
     done
 }
 
+kiss_web_pid() {
+    # Print the pid of the daemon that wrote the endpoint file $1.
+    sed -n 's/.*"pid": *\([0-9][0-9]*\).*/\1/p' "$1" 2>/dev/null | head -n 1
+}
+
+kiss_web_for_update() {
+    # Ask every kiss-web reachable through the endpoint files ${@:2}
+    # (Python $1) whether an update can be left to it: a daemon that
+    # finishes a deferred restart by itself names the file it reads it
+    # from, busy or idle.  With one such daemon running,
+    # KISS_WEB_UPDATE_RECORD is that file and KISS_WEB_UPDATE_PID the
+    # daemon's pid, which its endpoint file names; both are empty when no
+    # daemon runs.  Status 1 when a daemon runs that the update can
+    # neither be left to nor made beside: one that names no file or no
+    # pid or cannot be asked, or a second daemon, another process (the
+    # barrier of one does not hold back the tasks of the other).
+    local python="$1" endpoint pending pid
+    shift
+    KISS_WEB_UPDATE_RECORD=""
+    KISS_WEB_UPDATE_PID=""
+    for endpoint in "$@"; do
+        pending="$(KISS_SORCAR_LOCAL="$endpoint" KISS_ACTIVE_TASKS_STRICT=1 KISS_ACTIVE_TASKS_HANDOVER=1 \
+            "$python" "$PROJECT_DIR/scripts/check-kiss-web-active-tasks.py" | shell_path)" \
+            || [ -n "$pending" ] || return 1
+        [ -n "$pending" ] || continue
+        pid="$(kiss_web_pid "$endpoint" || true)"
+        [ -n "$pid" ] || return 1
+        [ -z "$KISS_WEB_UPDATE_PID" ] || [ "$KISS_WEB_UPDATE_PID" = "$pid" ] || return 1
+        KISS_WEB_UPDATE_RECORD="$pending"
+        KISS_WEB_UPDATE_PID="$pid"
+    done
+}
+
+# Basename, in a state directory, of the update of its app that a run
+# left to kiss-web (leave_update_to_kiss_web): a script, the installer of
+# the record that hands the update over.  The install that builds the
+# app anew removes it.
+UPDATE_PENDING_FILE=".kiss-web.update-pending"
+
+deferred_update_home() {
+    # Print the state directory whose whole update the record in file $1
+    # leaves to kiss-web (leave_update_to_kiss_web); nothing for the
+    # record of a restart, for one whose update is made (its script is
+    # gone) and without a record.  Python $2 reads the JSON.
+    "$2" -c 'import json, os, sys
+script = json.load(open(sys.argv[1]))["installer"]
+if os.path.basename(script) == sys.argv[2] and os.path.isfile(script):
+    print(os.path.dirname(script))' "$1" "$UPDATE_PENDING_FILE" 2>/dev/null | shell_path || true
+}
+
 record_deferred_restart() {
-    # Record in file $1, the busy daemon's (KISS_WEB_RESTART_PENDING), the
+    # Record in file $1, the daemon's (its restartPendingFile), the
     # restart deferred for state dir $3 and work dir $4: once no task is
-    # in flight, kiss-web runs this script with --restart-only, KISS_HOME
-    # $3, from $4 (kiss.server.deferred_restart).  Python $2 writes the
-    # JSON; the rename keeps the daemon from reading half a file.
+    # in flight, kiss-web runs installer $5 (this script when not given)
+    # with --restart-only, KISS_HOME $3, from $4
+    # (kiss.server.deferred_restart).  Python $2 reads and writes the
+    # JSON; the rename keeps the daemon from reading half a file.  The
+    # file holds one record: one that leaves the whole update of another
+    # state dir to the daemon is not replaced (status 1), or that update
+    # would never be made.  Nor is a directory where the file belongs:
+    # ``mv`` would put the record inside it.
+    local other
+    [ ! -d "$1" ] || return 1
+    other="$(deferred_update_home "$1" "$2")"
+    [ -z "$other" ] || [ "$other" -ef "$3" ] || return 1
     "$2" -c 'import json, sys; print(json.dumps(dict(installer=sys.argv[1], home=sys.argv[2], workdir=sys.argv[3])))' \
-        "$PROJECT_DIR/install.sh" "$3" "$4" > "$1.tmp" && mv -f "$1.tmp" "$1"
+        "${5:-$PROJECT_DIR/install.sh}" "$3" "$4" > "$1.tmp" && mv -f "$1.tmp" "$1"
+}
+
+leave_update_to_kiss_web() {
+    # Leave the whole update of state dir $3 to the running kiss-web
+    # whose record file is $1 (Python $2, work dir $4): write the script
+    # that makes it and record it as the installer of a deferred restart
+    # (record_deferred_restart).  kiss-web runs that installer once no
+    # task is in flight and admits none until the run ends, which a run
+    # from a terminal cannot arrange.  The script runs this script with
+    # --deferred-update and the pid of the process that started it, so
+    # the run can tell that the kiss-web it finds is the one that makes
+    # it.  The script is written first: the record names it.
+    local home script
+    home="$(cd "$3" && pwd)" || return 1
+    script="$home/$UPDATE_PENDING_FILE"
+    [ ! -d "$script" ] || return 1
+    printf '%s\n' '#!/bin/bash' \
+        '# The update of the app of this directory that install.sh left to kiss-web,' \
+        '# which runs it once no task is in flight (leave_update_to_kiss_web).' \
+        "$(printf 'exec "$BASH" %q --non-interactive --deferred-update="$PPID"' "$PROJECT_DIR/install.sh")" \
+        > "$script.tmp" && mv -f "$script.tmp" "$script" \
+        && record_deferred_restart "$1" "$2" "$home" "$4" "$script"
+}
+
+kiss_web_endpoints() {
+    # Print the endpoint file of the daemon of every state directory
+    # ${@:2} and of every other state directory the daemon owning the
+    # port may publish its endpoint in: a brand switch or another
+    # KISS_HOME moves the state directory, so that daemon may be
+    # reachable only through an old one (previous_kiss_web_homes, which
+    # Python $1 serves on Windows).  Status 1, with nothing printed,
+    # when those cannot be told.
+    local home homes python="$1"
+    shift
+    homes="$(previous_kiss_web_homes "$python")" || return 1
+    for home in "$@" "$HOME/.kiss" "${KISS_HOME:-$HOME/${BRAND_HOME_DIR_NAME:-.kiss}}"; do
+        echo "$home/sorcar-local.json"
+    done
+    while IFS= read -r home; do
+        [ -z "$home" ] || echo "$home/sorcar-local.json"
+    done <<< "$homes"
+}
+
+kiss_web_is_idle_anywhere() {
+    # kiss_web_is_idle (Python $1) for the daemon of state directory $2,
+    # wherever it publishes its endpoint (kiss_web_endpoints).  Status 2,
+    # with no daemon asked, when those places cannot be told.
+    local endpoint endpoints candidates=()
+    KISS_WEB_RESTART_PENDING=""
+    endpoints="$(kiss_web_endpoints "$1" "$2")" || return 2
+    while IFS= read -r endpoint; do
+        candidates+=("$endpoint")
+    done <<< "$endpoints"
+    kiss_web_is_idle "$1" "${candidates[@]}"
+}
+
+python_line_of() {
+    # Print the line (``3.14``) of the Python $1; nothing, and a failure,
+    # when it does not answer.
+    "$1" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null | shell_path text
+}
+
+app_leaves_python_line() {
+    # Whether the app in $1 has an environment on a Python line that
+    # APP_PYTHON_RANGE does not have (``3.14`` under ``>=3.15,<3.16``):
+    # an update builds it anew on a line of the range.  An app whose
+    # Python does not answer, or that has none, leaves no line.
+    local line
+    line="$(python_line_of "$1/.venv/$VENV_BIN/python")" || return 1
+    [ -n "$line" ] && ! python_line_in_range "$line"
+}
+
+installed_homes() {
+    # Print the state directories this run installs an app into: its own
+    # and, unless it is a brand pass itself, every other brand home.
+    echo "$KISS_HOME_DIR"
+    [ -n "${_KISS_BRAND_PASS:-}" ] || other_brand_homes
+}
+
+python_of_leaving_app() {
+    # Print the Python of the first app this run installs into
+    # (installed_homes) whose environment leaves its Python line
+    # (app_leaves_python_line); nothing when every app stays on its line.
+    local home app
+    while IFS= read -r home; do
+        app="$(app_dir_of "$home")"
+        if app_leaves_python_line "$app"; then
+            echo "$app/.venv/$VENV_BIN/python"
+            return 0
+        fi
+    done < <(installed_homes)
+}
+
+kiss_web_for_update_anywhere() {
+    # kiss_web_for_update (Python $1), with what it sets, for the daemons
+    # of every state directory this run installs into (installed_homes),
+    # wherever they publish their endpoints (kiss_web_endpoints); status
+    # 1 also when those places cannot be told.
+    local line listed homes=() endpoints=()
+    while IFS= read -r line; do
+        homes+=("$line")
+    done < <(installed_homes)
+    listed="$(kiss_web_endpoints "$1" "${homes[@]}")" || return 1
+    while IFS= read -r line; do
+        endpoints+=("$line")
+    done <<< "$listed"
+    kiss_web_for_update "$1" "${endpoints[@]}"
 }
 
 service_kiss_home() {
@@ -1113,11 +1410,15 @@ update_brand_checkout() {
 
 previous_kiss_web_homes() {
     # State directories of the daemon the existing service runs: the
-    # KISS_HOME its unit/plist sets, and its runtime's own default home.
+    # KISS_HOME its unit/plist sets, and its runtime's own default home;
+    # on Windows the one of the kiss-web that starts at logon, which
+    # Python $1 reads (kiss/server/windows_install.py).
     # A busy daemon left by an earlier install under another home must
-    # still be asked before it is replaced.
+    # still be asked before it is replaced: status 1 when Windows does
+    # not tell which one starts at logon, so that a daemon that is not
+    # found is not taken for none.
     local unit="$HOME/.config/systemd/user/kiss-web.service"
-    local plist="$HOME/Library/LaunchAgents/com.kiss.web-server.plist" bin python
+    local plist="$HOME/Library/LaunchAgents/com.kiss.web-server.plist" bin python logon
     service_kiss_home
     # The first word of ExecStart is the launcher (older units pass
     # ``--workdir``); its sibling python knows the runtime's own home.
@@ -1127,6 +1428,13 @@ previous_kiss_web_homes() {
         [ -n "$bin" ] && [ -x "$python" ] \
             && env -u KISS_HOME "$python" -c 'from kiss.core.config import kiss_home; print(kiss_home())' 2>/dev/null
     done
+    # Only an answer tells that none starts at logon.  The module of an
+    # older app has no such command (status 2, of its command line): its
+    # daemon cannot be told either, until an install replaces the module.
+    if on_windows && [ -x "$1" ]; then
+        logon="$("$1" -m kiss.server.windows_install daemon-home < /dev/null)" || return 1
+        [ -z "$logon" ] || printf '%s\n' "$logon" | shell_path || return 1
+    fi
     return 0
 }
 
@@ -1173,7 +1481,7 @@ stop_stray_kiss_web() {
     elif command -v fuser &>/dev/null; then
         pids="$(fuser "$KISS_WEB_PORT/tcp" 2>/dev/null || true)"
     elif [ -n "${1:-}" ]; then
-        pids="$(sed -n 's/.*"pid": *\([0-9][0-9]*\).*/\1/p' "$1" 2>/dev/null || true)"
+        pids="$(kiss_web_pid "$1" || true)"
     fi
     for pid in $pids; do
         case "$(ps -o command= -p "$pid" 2>/dev/null)" in
@@ -1583,7 +1891,7 @@ restart_kiss_web_locked() {
     # The decision and restart of start_kiss_web_daemon, under the lock:
     # kiss_project $1, work dir $2, state dir $3.
     local project="$1" workdir="$2" home="$3" kiss_web="$1/.venv/$VENV_BIN/kiss-web"
-    local python="$1/.venv/$VENV_BIN/python" endpoint fingerprint stamp waited=0 old
+    local python="$1/.venv/$VENV_BIN/python" endpoint fingerprint stamp waited=0 asked=0
     endpoint="$home/sorcar-local.json"
     fingerprint="$(kiss_web_fingerprint "$project" "$workdir")" || return 0
     if [ "$(cat "$home/.kiss-web.fingerprint" 2>/dev/null)" = "$fingerprint" ] \
@@ -1592,15 +1900,12 @@ restart_kiss_web_locked() {
         KISS_WEB_SERVES="$project"
         return 0
     fi
-    # A brand switch or another KISS_HOME moves the state directory, so
-    # the daemon owning the port may be reachable only through an old
-    # one: probe every candidate before stopping anything.
-    local candidates=("$endpoint" "$HOME/.kiss/sorcar-local.json" \
-                      "${KISS_HOME:-$HOME/${BRAND_HOME_DIR_NAME:-.kiss}}/sorcar-local.json")
-    while IFS= read -r old; do
-        [ -n "$old" ] && candidates+=("$old/sorcar-local.json")
-    done < <(previous_kiss_web_homes)
-    if ! kiss_web_is_idle "$python" "${candidates[@]}"; then
+    # Every candidate is probed before anything is stopped.
+    kiss_web_is_idle_anywhere "$python" "$home" || asked=$?
+    if [ "$asked" = 2 ]; then
+        warn "kiss-web was not restarted: Windows did not tell which kiss-web starts at logon (the reason is above), and that one may be running tasks. Run the install again."
+        return 0
+    elif [ "$asked" != 0 ]; then
         # Not from a --restart-only run: that is the daemon's own attempt,
         # and a record would have it retry at once, in a loop.
         if [ -n "$KISS_WEB_RESTART_PENDING" ] && [ "${_KISS_RESTART_ONLY:-0}" != 1 ] \
@@ -1648,9 +1953,9 @@ restart_kiss_web_locked() {
         loginctl enable-linger "$(id -un)" 2>/dev/null || true
     elif on_windows; then
         # Windows has no per-user service manager: the app's own module
-        # registers kiss-web to start at every logon, stops the kiss-web
-        # holding the port and starts this one without a console window
-        # (kiss/server/windows_install.py).
+        # stops the kiss-web holding the port, registers kiss-web to
+        # start at every logon and starts this one without a console
+        # window (kiss/server/windows_install.py).
         echo "   Restarting kiss-web (it also starts at every logon)..."
         "$python" -m kiss.server.windows_install restart-daemon \
             --workdir "$workdir" --port "$KISS_WEB_PORT" < /dev/null \
@@ -1672,7 +1977,11 @@ restart_kiss_web_locked() {
     while [ "$waited" -lt "${KISS_WEB_START_TIMEOUT:-90}" ]; do
         if [ "$endpoint" -nt "$stamp" ] && kiss_web_port_open; then
             echo "$fingerprint" > "$home/.kiss-web.fingerprint"
-            rm -f "$stamp" "$home/.kiss-web.restart-pending"
+            rm -f "$stamp"
+            # The restart on record is made.  An update a run left to
+            # kiss-web stays on record: the new daemon makes it.
+            [ -n "$(deferred_update_home "$home/.kiss-web.restart-pending" "$python")" ] \
+                || rm -f "$home/.kiss-web.restart-pending"
             echo "   kiss-web is up (${waited}s): http://localhost:$KISS_WEB_PORT"
             [ -n "$KISS_WEB_OLD_RUNTIME" ] || KISS_WEB_SERVES="$project"
             return 0
@@ -1692,11 +2001,13 @@ restart_kiss_web_locked() {
 # Python files installed as scripts rather than byte-compiled: glob
 # patterns (bash ``case`` syntax, ``*`` also matches ``/``) matched
 # against the path relative to the app directory.  Every other
-# ``src/kiss/**/*.py`` is replaced by its ``.pyc`` in step [3/5].
+# ``*.py`` of the app is replaced by its ``.pyc`` in step [3/5].
 COMPILE_KEEP_SOURCE=(
     # The bundled SEAs: ``run_agent``, the ``sea`` CLI and the webapp
     # load them from their ``.py`` path (sea_commands.py, sea_lint.py).
     "src/kiss/agents/seas/*"
+    # The SEAs of the private package, loaded the same way.
+    "singularity/seas/*"
     # Channel SEAs (agents/third_party_agents/*/<channel>_sea.py) and the
     # cron prompt SEA (agents/sorcar/cron_prompt_sea.py): loaded by path too.
     "*_sea.py"
@@ -1738,26 +2049,40 @@ project_is_git_checkout() {
         && (cd "$PROJECT_DIR" && git rev-parse --is-inside-work-tree >/dev/null 2>&1)
 }
 
+list_tree() {
+    # Print the files of the checkout under its directory $1.  A git
+    # checkout lists its tracked files, each name as it is on disk (git
+    # would quote one with a letter outside ASCII); a tree without git
+    # history (a tarball, the Mac package's payload) falls back to find.
+    (
+        cd "$PROJECT_DIR"
+        if project_is_git_checkout; then
+            git -c core.quotePath=false ls-files "$1"
+        else
+            find "$1" \( -name __pycache__ -o -name node_modules -o -name out \) -prune \
+                -o -type f ! -name '*.pyc' ! -name .DS_Store -print
+        fi
+    )
+}
+
 list_app_files() {
     # Print, relative to the checkout, every file the app needs: the
     # project files uv builds the venv from, and the kiss package without
     # its tests and without the webapp's JS tooling (package.json, eslint,
     # the jsdom tests) — only the ``media`` frontend, which kiss-web serves.
-    # A git checkout lists its tracked files; a tree without git history
-    # (a tarball, the Mac package's payload) falls back to find.
-    local path
+    # From a checkout that has the private package (``singularity/``, see
+    # kiss.core.singularity) the app gets it too: the Python packages in
+    # it (its modules, its SEAs, its parts of the frontend) without the
+    # tests, the JS tooling (the files at the top of its ``webapp``
+    # that are not Python) and its part of the showcase, which only the
+    # checkout's ``scripts/`` load.  A folder of it that is no Python package is
+    # a project of its own and stays behind: the tunnel server, the
+    # office suite, the documents.  A release has no such folder.
+    local path top
     for path in pyproject.toml uv.lock README.md LICENSE; do
         [ -f "$PROJECT_DIR/$path" ] && echo "$path"
     done
-    (
-        cd "$PROJECT_DIR"
-        if project_is_git_checkout; then
-            git ls-files src/kiss
-        else
-            find src/kiss \( -name __pycache__ -o -name node_modules -o -name out \) -prune \
-                -o -type f ! -name '*.pyc' ! -name .DS_Store -print
-        fi
-    ) | while IFS= read -r path; do
+    list_tree src/kiss | while IFS= read -r path; do
         case "$path" in
             src/kiss/tests/*) ;;
             src/kiss/webapp/media/*) echo "$path" ;;
@@ -1765,15 +2090,33 @@ list_app_files() {
             *) echo "$path" ;;
         esac
     done
+    if [ -f "$PROJECT_DIR/singularity/__init__.py" ]; then
+        list_tree singularity | while IFS= read -r path; do
+            top="${path#singularity/}"
+            top="${top%%/*}"
+            case "$path" in
+                singularity/tests/*|singularity/webapp/test/*|singularity/showcase/*) ;;
+                singularity/webapp/*/*|singularity/webapp/*.py) echo "$path" ;;
+                singularity/webapp/*) ;;
+                singularity/*/*)
+                    if [ -f "$PROJECT_DIR/singularity/$top/__init__.py" ]; then
+                        echo "$path"
+                    fi ;;
+                *) echo "$path" ;;
+            esac
+        done
+    fi
 }
 
 copy_app_files() {
-    # Rebuild the project files and ``src`` of $APP_DIR from the checkout.
-    # The venv is kept (``uv sync`` reuses it); the rest is replaced so a
-    # file removed upstream does not linger.
+    # Rebuild the project files, ``src`` and the private package of
+    # $APP_DIR from the checkout.  The venv is kept (``uv sync`` reuses
+    # it); the rest is replaced so a file removed upstream does not linger
+    # (the private package of an app last installed from a checkout that
+    # had one goes when this checkout has none).
     local list="$KISS_HOME_DIR/.install-files" count
     mkdir -p "$APP_DIR"
-    rm -rf "$APP_DIR/src" "$APP_DIR/pyproject.toml" "$APP_DIR/uv.lock" \
+    rm -rf "$APP_DIR/src" "$APP_DIR/singularity" "$APP_DIR/pyproject.toml" "$APP_DIR/uv.lock" \
            "$APP_DIR/README.md" "$APP_DIR/LICENSE"
     list_app_files > "$list"
     count="$(wc -l < "$list" | tr -d ' ')"
@@ -1816,27 +2159,231 @@ copy_brand_overlay() {
     done
 }
 
-# The Python lines a first install may build its environment on: the
-# ones uv.lock has a wheel of every compiled dependency for (a test
-# checks the lock file against this range).  Left to itself uv takes the
-# newest CPython there is, downloading it on a machine that has no
-# Python of its own, and on a line younger than the lock file it has to
-# build pydantic-core, pyyaml, aiohttp and others from source, which
-# takes a C and a Rust compiler: with CPython 3.15 out, ``uv sync``
-# failed on every machine that had neither.
-APP_PYTHON_RANGE=">=3.13,<3.15"
+app_uv_sync() {
+    # ``uv sync`` (uv $1) of the project in $2 into the environment $3 on
+    # Python $4, with the options ${@:5}.  The environment and the Python
+    # are said here: a UV_PROJECT_ENVIRONMENT or a UV_PYTHON of the
+    # caller's shell, set for projects of its own, would name others.
+    UV_PROJECT_ENVIRONMENT="$3" run_with_heartbeat "uv sync" "$1" sync --directory "$2" \
+        --python "$4" "${@:5}"
+}
+
+stage_python_environment() {
+    # Build the app's environment once with uv ($1), from the checkout,
+    # on a Python of APP_PYTHON_RANGE, in a directory of its own in the
+    # state directory, and throw it away.  For an update that moves the
+    # app to another Python line: uv removes an environment of another
+    # line before it builds the new one, so what can fail for reasons
+    # outside this machine -- the download of the new CPython, of every
+    # wheel and of what builds the project -- is done here first and is
+    # in uv's cache when the old environment goes.
+    # The directory is this step's own, made by mktemp, and its name
+    # (not its path: the state directory can be spelled another way the
+    # next time) is written down in the file $made while it exists:
+    # what a run that was killed during this step left behind is the
+    # directory that file names, and no other is ever removed.  Without
+    # that file nothing is built: its directory could not be told apart.
+    local stage rc=0 made="$KISS_HOME_DIR/.python-staging"
+    stage="$(cat "$made" 2>/dev/null || true)"
+    case "$stage" in
+        */*) ;;
+        .python-staging.??????) rm -rf "$KISS_HOME_DIR/$stage" ;;
+    esac
+    stage="$(mktemp -d "$KISS_HOME_DIR/.python-staging.XXXXXX")" || return 1
+    if ! echo "${stage##*/}" > "$made"; then
+        rmdir "$stage"
+        return 1
+    fi
+    app_uv_sync "$1" "$PROJECT_DIR" "$stage/venv" "$APP_PYTHON_RANGE" --frozen || rc=1
+    rm -rf "$stage"
+    rm -f "$made"
+    return "$rc"
+}
 
 build_app_venv() {
     # Build the Python environment of $APP_DIR with uv ($1).
+    local pin
     echo "   Installing Python dependencies in $APP_DIR..."
-    # An app directory that has a ``.python-version`` keeps its line: the
-    # pin written below by the run that built its venv.
-    [ -f "$APP_DIR/.python-version" ] || echo "$APP_PYTHON_RANGE" > "$APP_DIR/.python-version"
-    run_with_heartbeat "uv sync" "$1" sync --directory "$APP_DIR" || return 1
+    # An app directory keeps the line its venv was built on, the pin
+    # written below, while the range has that line.  Anything else (no
+    # file, the range of a build that failed, a line the range has left
+    # behind as on an app built before the range moved) gives way to the
+    # range, and uv builds the venv anew on a line of it.
+    pin="$(cat "$APP_DIR/.python-version" 2>/dev/null || true)"
+    python_line_in_range "$pin" || pin="$APP_PYTHON_RANGE"
+    echo "$pin" > "$APP_DIR/.python-version"
+    app_uv_sync "$1" "$APP_DIR" "$APP_DIR/.venv" "$pin" || return 1
     # Pin the interpreter line uv chose: the ``.pyc`` files written below
     # load only on that line, so a later ``uv run`` must not switch it.
     "$APP_DIR/.venv/$VENV_BIN/python" -c 'import sys; print("%d.%d" % sys.version_info[:2])' \
         | shell_path text > "$APP_DIR/.python-version"
+}
+
+checkout_in_state_dir() {
+    # Whether the checkout this script is run from is in a state
+    # directory: the stock ~/.kiss or one this run installs an app into
+    # (installed_homes).  It is then an app directory, whose environment
+    # is build_app_venv's, or the bootstrap's clone ~/.kiss/kiss_ai,
+    # where an old install left one that nothing runs from.  Each path
+    # is taken as it is spelled and as it is physically: the clone can
+    # be a link to another disk, and $HOME one too (macOS /var ->
+    # /private/var).
+    local checkout home physical path
+    checkout="$(cd "$PROJECT_DIR" 2>/dev/null && pwd -P)" || checkout="$PROJECT_DIR"
+    while IFS= read -r home; do
+        home="${home%/}"
+        [ -n "$home" ] || continue
+        physical="$(cd "$home" 2>/dev/null && pwd -P)" || physical="$home"
+        for path in "$PROJECT_DIR" "$checkout"; do
+            case "$path/" in
+                "$home/"*|"$physical/"*) return 0 ;;
+            esac
+        done
+    done < <(echo "$HOME/.kiss"; installed_homes)
+    return 1
+}
+
+CHECKOUT_VENV_MARK="Moved aside by install.sh, which builds this checkout's environment anew and puts this one back when that fails."
+
+marked_by_install() {
+    # Whether the environment $1 holds the file that
+    # rebuild_checkout_venv puts into the one it moves aside:
+    # ``.moved-by-install``, a file of its own (no link) with that line.
+    # Any other entry of the name is somebody else's, and is neither
+    # written nor removed.
+    local mark="$1/.moved-by-install"
+    [ -f "$mark" ] && [ ! -L "$mark" ] && grep -qxF -- "$CHECKOUT_VENV_MARK" "$mark" 2>/dev/null
+}
+
+restore_checkout_venv() {
+    # Put the environment that rebuild_checkout_venv moved aside back in
+    # its place, instead of the one that was begun there since.  It is
+    # whole (build_checkout_venv), so nothing is asked of either.
+    # Nothing to do when none is aside: a ``.venv.replaced`` without the
+    # file that function puts into the one it moves is somebody else's.
+    # A ``.venv`` with that file was not begun since.  Where the file
+    # system does not rename the old one (a checkout in a layer of a
+    # container's image), ``mv`` copies it aside and then removes it,
+    # and one that is ended meanwhile leaves the file in both: which
+    # of the two is whole is not known here, and both stay.
+    local venv="$PROJECT_DIR/.venv" old="$PROJECT_DIR/.venv.replaced"
+    marked_by_install "$old" || return 0
+    if marked_by_install "$venv"; then
+        warn "the Python environment of $PROJECT_DIR is in $venv and in $old, one of them whole (as a rule the one with more files) and the other a part of it: an install was ended while it copied it aside (its file system does not rename it). Keep the whole one as $venv, delete the other, and run the install again."
+        return 1
+    fi
+    if rm -rf "$venv" && mv "$old" "$venv"; then
+        rm -f "$venv/.moved-by-install"
+        return 0
+    fi
+    warn "the Python environment of $PROJECT_DIR is in $old and could not be put back in its place; the next install tries again."
+    return 1
+}
+
+build_checkout_venv() {
+    # With uv ($1), build the checkout's environment in the place of the
+    # old one, which is now ``.venv.replaced`` and keeps its packages in
+    # $2 (``lib/python3.14``), from the lock file as it is (--frozen:
+    # the install writes nothing else into the checkout).  As soon as
+    # the new one is there it gets two links: ``.replaced``, to the old
+    # one, and through it one to those packages, at the path by which
+    # the programs that run from them import what they have not
+    # imported yet, beside its own ``lib/python3.15`` (on Windows that
+    # path does not name the line, and there are none).  Links, so that
+    # the old one stays whole: a uv that builds the environment anew at
+    # ``uv sync`` removes what is in it.  The new one has to be on a
+    # line of the range.  The old one then takes the place of the link
+    # to it: from that rename on the new environment is the checkout's,
+    # and nothing is left to do.
+    local venv="$PROJECT_DIR/.venv" old="$PROJECT_DIR/.venv.replaced"
+    "${CHECKOUT_UV[@]}" "$1" venv -q --directory "$PROJECT_DIR" --python "$APP_PYTHON_RANGE" \
+        "$venv" || return 1
+    if [ -d "$old/$2" ]; then
+        ln -s ../.venv.replaced "$venv/.replaced" && ln -s "../.replaced/$2" "$venv/$2" || return 1
+    fi
+    run_with_heartbeat "uv sync" "${CHECKOUT_UV[@]}" UV_PROJECT_ENVIRONMENT="$venv" "$1" sync \
+        --directory "$PROJECT_DIR" --python "$APP_PYTHON_RANGE" --frozen || return 1
+    python_line_in_range "$(python_line_of "$venv/$VENV_BIN/python")" || return 1
+    rm -f "$venv/.replaced" && mv "$old" "$venv/.replaced"
+}
+
+rebuild_checkout_venv() {
+    # Build the environment of the checkout this script is run from anew
+    # with uv ($1), when it is on a Python line APP_PYTHON_RANGE does not
+    # have.  A development checkout (``git clone``, then ``./install.sh``)
+    # keeps a ``.venv`` of its own, for its tests and ``uv run``: an
+    # update that moves the app to another line would leave it on the
+    # old one, where the project no longer runs.  Left as they are,
+    # without a word: a checkout in a state directory
+    # (checkout_in_state_dir), one without an environment or whose
+    # Python does not answer (app_leaves_python_line), and a ``.venv``
+    # that is a link: the environment is another checkout's.  The pass
+    # for another brand's home leaves it to the run that started it: the
+    # checkout is the same, and only that run knows every home it
+    # installs into.
+    # uv would remove the old environment and then build the new one.
+    # Here the old one is moved aside first, as ``.venv.replaced``
+    # (git does not list it: uv's own ``.gitignore`` is in it) and with
+    # a file ``.moved-by-install`` in it that says so, by which the name
+    # is known to be this function's (marked_by_install); an entry of
+    # either name that is somebody else's is in the way, and stays.  The
+    # old one is aside only while this goes on, and is put back when
+    # anything fails (restore_checkout_venv): by this function, by the
+    # exit trap when the run is ended meanwhile (CHECKOUT_VENV_MOVED
+    # says that this run moves one aside), and by the next run after
+    # one that was killed.  No program that runs from the old one is
+    # looked for, and nothing in the old one is deleted but that file:
+    # it ends up inside the new one, as ``.venv/.replaced``, where its
+    # packages are what such a program finds at their path
+    # (build_checkout_venv; for the moment it takes to make each of the
+    # two environments the checkout's, they are not there), until the
+    # developer deletes it.
+    # The uv of this install can be inside the old one, and is gone
+    # with it.
+    # A failure is a warning, and the app is installed all the same.
+    # So is a ``.python-version`` of the checkout that asks for another
+    # Python: uv is asked which one a command of the checkout takes when
+    # none is named, as the developer's ``uv run`` there will.
+    local venv="$PROJECT_DIR/.venv" old="$PROJECT_DIR/.venv.replaced" line python takes why=""
+    local mark="$venv/.moved-by-install"
+    [ -z "${_KISS_BRAND_PASS:-}" ] && [ ! -L "$venv" ] && ! checkout_in_state_dir || return 0
+    restore_checkout_venv || return 0
+    app_leaves_python_line "$PROJECT_DIR" || return 0
+    line="$(python_line_of "$venv/$VENV_BIN/python")" || return 0
+    echo "   Rebuilding the environment of the checkout $PROJECT_DIR on Python $APP_PYTHON_RANGE..."
+    if [ -e "$old" ] || [ -L "$old" ]; then
+        why="$old is in the way; move it elsewhere and run the install again"
+    elif { [ -e "$mark" ] || [ -L "$mark" ]; } && ! marked_by_install "$venv"; then
+        why="$mark is in the way; move it elsewhere and run the install again"
+    else
+        CHECKOUT_VENV_MOVED=1
+        if ! echo "$CHECKOUT_VENV_MARK" > "$mark" || ! mv "$venv" "$old"; then
+            # Where a ``mv`` that copies has left a part of the copy,
+            # the file stays in the old one, which that part does not
+            # replace then (restore_checkout_venv).
+            [ -e "$old" ] || rm -f "$mark" || true
+            why="it could not be moved aside (on Windows, a program that runs from it holds it); run the install again once that is settled"
+        elif ! command -v "$1" >/dev/null 2>&1; then
+            why="the uv of this install is inside it; run the install again with a uv outside it first on PATH"
+        elif ! build_checkout_venv "$1" "lib/python$line"; then
+            why="uv failed to build it (its messages are in $LOG_FILE); run the install again once what they report is settled"
+        fi
+        CHECKOUT_VENV_MOVED=""
+        [ -z "$why" ] || restore_checkout_venv || return 0
+    fi
+    if [ -n "$why" ]; then
+        warn "the Python environment of $PROJECT_DIR was not built anew on Python $APP_PYTHON_RANGE, which the project now needs, and is as it was: $why."
+        return 0
+    fi
+    rm -f "$venv/.replaced/.moved-by-install" || true
+    echo "   The environment it replaces is in $venv/.replaced, for the programs that still run from it: that directory can be deleted once they are closed."
+    [ -f "$PROJECT_DIR/.python-version" ] || return 0
+    python="$("${CHECKOUT_UV[@]}" "$1" python find --directory "$PROJECT_DIR" 2>/dev/null | shell_path)" \
+        && line="$(python_line_of "$python")" || line=""
+    takes="takes Python $line"
+    [ -n "$line" ] || takes="finds no Python"
+    python_line_in_range "$line" \
+        || warn "the .python-version file of $PROJECT_DIR does not ask for the Python $APP_PYTHON_RANGE its environment is now built on (uv $takes by it): a 'uv run' or 'uv sync' that names no Python does not use the environment there until that file names a Python of the range or is removed."
 }
 
 compile_app_library() {
@@ -1846,11 +2393,18 @@ compile_app_library() {
     # imports it once ``foo.py`` is gone; ``unchecked-hash`` keeps Python
     # from looking for a source to validate it against.  The files of
     # COMPILE_KEEP_SOURCE stay as scripts and lose their ``.pyc`` instead.
-    local python="$APP_DIR/.venv/$VENV_BIN/python" src="$APP_DIR/src" path rel
-    local compiled=0 scripts=0
-    "$python" -m compileall -q -f -b --invalidation-mode unchecked-hash "$src" || return 1
-    find "$src" -name __pycache__ -type d -prune -exec rm -rf {} +
+    # The private package, where the app has one, is compiled with it.
+    # A tree that cannot be walked fails the step: its sources would stay.
+    local python="$APP_DIR/.venv/$VENV_BIN/python" path rel sources
+    local compiled=0 scripts=0 trees=("$APP_DIR/src")
+    if [ -d "$APP_DIR/singularity" ]; then
+        trees+=("$APP_DIR/singularity")
+    fi
+    "$python" -m compileall -q -f -b --invalidation-mode unchecked-hash "${trees[@]}" || return 1
+    find "${trees[@]}" -name __pycache__ -type d -prune -exec rm -rf {} + || return 1
+    sources="$(find "${trees[@]}" -name '*.py' -type f)" || return 1
     while IFS= read -r path; do
+        [ -n "$path" ] || continue
         rel="${path#"$APP_DIR"/}"
         if keep_source "$rel"; then
             rm -f "${path%.py}.pyc"
@@ -1859,25 +2413,30 @@ compile_app_library() {
             rm -f "$path"
             compiled=$((compiled + 1))
         fi
-    done < <(find "$src" -name '*.py' -type f)
+    done <<< "$sources"
     echo "   Byte-compiled $compiled modules; $scripts Python scripts kept as source"
 }
 # END: kiss-app-files
 
+# BEGIN: kiss-stop-running-app  (tests extract this block verbatim)
 stop_running_app() {
     # Windows only: stop the kiss-web that runs from $APP_DIR, before its
     # files are replaced.  Windows keeps the files of a running program
     # locked (``uv sync`` fails on ``.venv\Scripts\kiss-web.exe``: "being
     # used by another process"), so there the daemon cannot stay up
     # during an update as it does on macOS and Linux; step [5/5] starts
-    # the new one.  Never with tasks in flight: status 1 then, and
-    # nothing was touched.
+    # the new one.  Never with tasks in flight, and not past a kiss-web
+    # that does not stop (the app's module says why): the install ends
+    # there, and nothing was touched.
     local python="$APP_DIR/.venv/$VENV_BIN/python"
     [ -x "$python" ] && kiss_web_port_open || return 0
-    kiss_web_is_idle "$python" "$KISS_HOME_DIR/sorcar-local.json" || return 1
+    kiss_web_is_idle "$python" "$KISS_HOME_DIR/sorcar-local.json" \
+        || fail "${BRAND_PRODUCT_NAME:-KISS Sorcar} is running tasks, and Windows cannot update a running app. Run the install again when they are done."
     "$python" -m kiss.server.windows_install stop-daemon \
-        --port "$KISS_WEB_PORT" --app "$APP_DIR" < /dev/null || true
+        --port "$KISS_WEB_PORT" --app "$APP_DIR" < /dev/null \
+        || fail "kiss-web could not be stopped (the reason is above), and Windows cannot update a running app. End the program that listens on port $KISS_WEB_PORT and run the install again."
 }
+# END: kiss-stop-running-app
 
 cmd_path() {
     # Path $1 as a ``.cmd`` file names it: in Windows spelling, with the
@@ -2010,8 +2569,55 @@ fi
         exit 0
     fi
 
-    if [ "$OS" = Windows ] && ! stop_running_app; then
-        fail "${BRAND_PRODUCT_NAME:-KISS Sorcar} is running tasks, and Windows cannot update a running app. Run the install again when they are done."
+    # An update that moves an app to another Python line.  uv removes an
+    # environment of another line before it builds the new one, and step
+    # [3/5] leaves ``.pyc`` files that only the new line loads: a kiss-web
+    # still running on the old line (macOS and Linux leave it up during
+    # an update) would find neither its packages nor a module it has not
+    # imported yet.  So the new environment is built once first, with
+    # nothing touched (stage_python_environment), and then the app is
+    # replaced only where no kiss-web can admit a task: none runs, or
+    # this run is the one a kiss-web makes for itself, with no task in
+    # flight and none admitted until it ends.  That is the run the
+    # kiss-web found here started (--deferred-update names the process
+    # that did): one that another process started, or a daemon that has
+    # been restarted since, holds no task back for it.  Any other run
+    # that finds a kiss-web leaves the update to it
+    # (leave_update_to_kiss_web), busy or idle -- an idle one may start
+    # a task the moment after it is asked -- or stops here where it
+    # cannot: the daemon is too old to make it or does not answer, two
+    # daemons run, or KISS_SKIP_LAUNCH keeps the daemon out of this
+    # run's hands (a brand pass has it set).
+    OLD_PYTHON="$(python_of_leaving_app)"
+    if [ -n "$OLD_PYTHON" ]; then
+        report_step "Preparing the move to Python $APP_PYTHON_RANGE..."
+        if ! UV="$(ensure_uv)"; then
+            fail "uv is not available and could not be installed (https://astral.sh/uv)."
+        fi
+        if ! stage_python_environment "$UV"; then
+            fail "the Python environment of the update could not be built; $APP_DIR is unchanged"
+        fi
+        if [ "$OS" != Windows ]; then
+            STOP_KISS_WEB="${BRAND_PRODUCT_NAME:-KISS Sorcar} is running and would not survive the move to another Python line, and this run cannot leave the update to it. Stop kiss-web (Linux: systemctl --user stop kiss-web.service; macOS: launchctl bootout gui/$(id -u)/com.kiss.web-server; otherwise end the kiss-web process) and run the install again."
+            if ! kiss_web_for_update_anywhere "$OLD_PYTHON"; then
+                fail "$STOP_KISS_WEB"
+            fi
+            if [ -n "$KISS_WEB_UPDATE_PID" ] && [ "$KISS_WEB_UPDATE_PID" != "$_KISS_DEFERRED_UPDATE" ]; then
+                if [ -n "${KISS_SKIP_LAUNCH:-}" ] || ! leave_update_to_kiss_web \
+                        "$KISS_WEB_UPDATE_RECORD" "$OLD_PYTHON" "$KISS_HOME_DIR" "$USER_PWD"; then
+                    fail "$STOP_KISS_WEB"
+                fi
+                echo "   kiss-web is running and would not survive the move to another Python line:"
+                echo "   it installs the update itself once no task is in flight, and starts none meanwhile"
+                echo "   (its progress: ${KISS_WEB_UPDATE_RECORD%/*}/update.log)."
+                exit 0
+            fi
+        fi
+        echo ""
+    fi
+
+    if [ "$OS" = Windows ]; then
+        stop_running_app
     fi
 
     report_step "[1/5] Copying ${BRAND_PRODUCT_NAME:-KISS Sorcar} to $APP_DIR..."
@@ -2030,12 +2636,16 @@ fi
         fi
         fail "uv sync failed in $APP_DIR"
     fi
+    rebuild_checkout_venv "$UV"
     echo ""
 
     report_step "[3/5] Byte-compiling the library..."
     if ! compile_app_library; then
-        fail "byte-compiling $APP_DIR/src failed"
+        fail "byte-compiling the app in $APP_DIR failed"
     fi
+    # The app is built anew: an update of it that a run left to kiss-web
+    # is made.
+    rm -f "$KISS_HOME_DIR/$UPDATE_PENDING_FILE"
     echo ""
 
     report_step "[4/5] Installing the sorcar CLI, Playwright Chromium and cloudflared..."
@@ -2147,7 +2757,8 @@ fi
             [ -n "$brand_home" ] || continue
             report_step "Installing into brand home $(home_relative "$brand_home")..."
             if KISS_HOME="$brand_home" KISS_SKIP_LAUNCH=1 KISS_UPDATE_LOCK_HELD=1 _KISS_BRAND_PASS=1 \
-                    bash "$PROJECT_DIR/install.sh" --non-interactive < /dev/null 9>&-; then
+                    bash "$PROJECT_DIR/install.sh" --non-interactive ${_KISS_DEFERRED_UPDATE:+"--deferred-update=$_KISS_DEFERRED_UPDATE"} \
+                    < /dev/null 9>&-; then
                 echo "   Installed into brand home $brand_home"
                 [ -n "$first_brand_home" ] || first_brand_home="$brand_home"
             else
@@ -2290,8 +2901,10 @@ open_in_browser() {
 # machine (an SSH session, or Linux without a display) there is no
 # window to open here, so the cloudflared URL is printed for the user to
 # open on their own device.
-# ``KISS_SKIP_LAUNCH`` skips this too.
-[ -n "${KISS_SKIP_LAUNCH:-}" ] || report_step "Waiting for the kiss-web daemon to open the webapp..."
+# ``KISS_SKIP_LAUNCH`` skips this too, and so does the run kiss-web starts
+# to make a deferred update (_KISS_DEFERRED_UPDATE).
+[ -n "${KISS_SKIP_LAUNCH:-}${_KISS_DEFERRED_UPDATE:-}" ] \
+    || report_step "Waiting for the kiss-web daemon to open the webapp..."
 # BEGIN: kiss-open-webapp
 KISS_WEBAPP_WAIT_SECS="${KISS_WEBAPP_WAIT_SECS:-120}"
 
@@ -2421,15 +3034,16 @@ open_webapp() {
     fi
 }
 
-if [ -z "${KISS_SKIP_LAUNCH:-}" ]; then
+if [ -z "${KISS_SKIP_LAUNCH:-}" ] && [ -z "${_KISS_DEFERRED_UPDATE:-}" ]; then
     open_webapp || true
 fi
 # END: kiss-open-webapp
 
 # Last of all, so it is the first thing the user sees looking back.  A
 # nested brand-home pass prints neither: the outer run shows its own
-# password box (the restarted daemon's) and the notice once.
-if [ -z "${_KISS_BRAND_PASS:-}" ]; then
+# password box (the restarted daemon's) and the notice once.  Nor does
+# the run kiss-web starts to make a deferred update.
+if [ -z "${_KISS_BRAND_PASS:-}" ] && [ -z "${_KISS_DEFERRED_UPDATE:-}" ]; then
     [ -z "${REMOTE_PASSWORD:-}" ] || print_password_box "$REMOTE_PASSWORD"
     ! vscode_user_detected || print_vscode_notice
 fi

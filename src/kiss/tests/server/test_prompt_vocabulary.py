@@ -39,7 +39,7 @@ from typing import Any
 import pytest
 
 import kiss.agents.sorcar.persistence as th
-from kiss.server import prompt_vocabulary
+from kiss.server import access, prompt_vocabulary
 from kiss.server.server import AgentServer
 from kiss.tests.conftest import (
     nproc_limit_lowered_to_one,
@@ -310,6 +310,56 @@ def test_messages_typed_into_running_tasks_count_while_the_input_history_keeps_t
     newest = [f"koalaBranch099{digit}" for digit in range(10)]
     assert composer.words("trim koalaBranch099") == newest
     assert composer.words("the wombatB") == ["wombatBurrow"]
+
+
+def _typed_by(
+    vocabulary: prompt_vocabulary.PromptVocabulary, user: str, prefix: str,
+) -> list[str]:
+    """The entries of the rows *user* typed that extend *prefix*, as *vocabulary* has them."""
+    snapshot = vocabulary.current(("AND user = ? ", [user]))
+    return snapshot.extending(prefix, 20) if snapshot else []
+
+
+def test_messages_that_change_hands_below_the_newest_are_told(composer: _Composer) -> None:
+    """A message is its last typist's, also when a user gets one for each they lose.
+
+    A repeated message keeps its row: the user's rows are as many as
+    before and the newest of them is the same one.
+    """
+    ann, bob = "ann@example.org", "bob@example.org"
+    th._record_steer_input("pat the lemurSkip", ann)
+    th._record_steer_input("pat the lemurStart", bob)
+    th._record_steer_input("pat the lemurStay", ann)
+    anns = prompt_vocabulary.PromptVocabulary()
+    assert wait_for(lambda: _typed_by(anns, ann, "lemur") == ["lemurSkip", "lemurStay"])
+    assert wait_for(_no_build_running)
+    th._record_steer_input("pat the lemurSkip", bob)
+    th._record_steer_input("pat the lemurStart", ann)
+    assert wait_for(lambda: _typed_by(anns, ann, "lemur") == ["lemurStart", "lemurStay"])
+    th._record_steer_input("pat the lemurStroll", ann)  # a row added after the exchange
+    assert wait_for(
+        lambda: _typed_by(anns, ann, "lemur") == ["lemurStart", "lemurStay", "lemurStroll"],
+    )
+
+
+def test_a_user_has_one_index_however_often_they_ask(
+    composer: _Composer, tmp_path: Path,
+) -> None:
+    """The index is made at a user's first request; the requests after it make none."""
+    made: list[object] = []
+
+    def note(index: dict[str, Any]) -> bool:
+        made.append(index["self"])
+        return False
+
+    guest = access.Viewer(f"{tmp_path.name}@example.org", False)
+    with Pause(prompt_vocabulary.PromptVocabulary.__init__.__code__, note):
+        for _ in range(3):
+            assert prompt_vocabulary.vocabulary_matches("the lem", 20) == []
+        owners = len(made)  # none when a request of an earlier test made the owner's
+        for _ in range(3):
+            assert prompt_vocabulary.vocabulary_matches("the lem", 20, guest) == []
+    assert owners <= 1 and len(made) == owners + 1
 
 
 def test_history_of_more_distinct_words_than_a_reading_remembers_is_indexed_whole(

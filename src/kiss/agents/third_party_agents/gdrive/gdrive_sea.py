@@ -23,12 +23,12 @@ Usage::
 from __future__ import annotations
 
 import json
-import logging
 import mimetypes
+import os
+import stat
 import uuid
-from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 from urllib.parse import quote
 
 import requests
@@ -38,25 +38,59 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     BaseChannelAgent,
     ToolMethodBackend,
     channel_main,
+    dump_bounded,
+    fitting,
 )
 from kiss.agents.third_party_agents._google_oauth import GoogleSession, is_connected
 from kiss.agents.third_party_agents._google_oauth import (
     connection_status as google_connection_status,
 )
 from kiss.agents.third_party_agents._google_workspace_utils import (
+    bad_segment,
     google_auth_prompt,
     make_google_auth_tools,
 )
 from kiss.core import guest
 
-logger = logging.getLogger(__name__)
-
 _TIMEOUT = 60
 _SERVICE = "google_drive"
-# The ``opener`` of a local file the agent names (the source of an upload, the
-# target of a download): ``os.open`` for the owner; a guest's file
-# (:mod:`kiss.core.guest`) is one the guest may read, or write.
-_open_for_user = partial(guest.open_file, work_dir="")
+
+
+def _open_for_user(path: str, flags: int) -> int:
+    """Open a local file the agent names: the ``opener`` of an upload's source.
+
+    ``os.open`` for the owner; a guest's file (:mod:`kiss.core.guest`) is
+    one the guest may read.  The open does not wait: a FIFO at *path*
+    opens at once or not at all, so it never holds the tool's thread.
+    """
+    return guest.open_file(path, flags | getattr(os, "O_NONBLOCK", 0), "")
+
+
+def _require_regular(file: IO[bytes], path: Path) -> None:
+    """Raise ``OSError`` unless *file* is open on a regular file (a FIFO or a device is none)."""
+    if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+        raise OSError(f"not a regular file: {path}")
+
+
+def _save(target: Path, data: bytes) -> None:
+    """Make *data* the whole content of the regular file *target*.
+
+    The file is staged beside *target* and renamed over it
+    (:func:`guest.write_bytes`), so the target is never opened and no
+    lock is waited for: a reader sees the file of before or the new one,
+    whole, a write that fails leaves the file that was there, and of two
+    downloads to one path the bytes of one are left, never a mixture.
+    The file keeps its permission bits, and a link's file is the one
+    replaced.
+
+    Raises:
+        OSError: *target* is not a regular file, or the write failed.
+        guest.Refused: The guest may not write there.
+    """
+    real = Path(os.path.realpath(target))
+    if real.exists() and not real.is_file():
+        raise OSError(f"not a regular file: {target}")
+    guest.write_bytes(real, data, "")
 
 
 def connection_status() -> str:
@@ -66,6 +100,7 @@ def connection_status() -> str:
     refused the stored refresh token, or ``"UNKNOWN"`` when the check failed.
     """
     return google_connection_status(_SERVICE)
+
 
 _FILE_FIELDS = "id,name,mimeType,size,modifiedTime,webViewLink,parents"
 _MULTIPART_UPLOAD_LIMIT = 5 * 1024 * 1024
@@ -99,28 +134,6 @@ class GdriveSea(ChannelSea):
     def system_prompt(self, system_prompt: str) -> str:
         """Return the channel guidance appended to the run's system prompt."""
         return system_prompt + "\n\n" + GoogleDriveAgent.channel_system_prompt
-
-
-def _bad_segment(value: str, name: str) -> str | None:
-    """Reject *value* if it cannot safely form a single URL path segment.
-
-    Values containing a path separator or a ``..`` sequence could
-    traverse out of the intended API endpoint, so they are refused up
-    front (defense in depth on top of ``quote(value, safe="")``).
-
-    Args:
-        value: Caller-supplied identifier destined for a URL path segment.
-        name: Parameter name used in the error message.
-
-    Returns:
-        An ``{"ok": false, "error": ...}`` JSON string if *value* is
-        unsafe, otherwise None.
-    """
-    if "/" in value or "\\" in value or ".." in value:
-        return json.dumps(
-            {"ok": False, "error": f"invalid {name}: must not contain path separators or '..'"}
-        )
-    return None
 
 
 def _http_error(resp: requests.Response) -> str:
@@ -232,13 +245,13 @@ class GoogleDriveChannelBackend(ToolMethodBackend):
             )
             content_resp = self._http.get(
                 self._base_url.rstrip("/") + file_path + "/export",
-                    params={"mimeType": export_mime},
+                params={"mimeType": export_mime},
                 timeout=_TIMEOUT,
             )
         else:
             content_resp = self._http.get(
                 self._base_url.rstrip("/") + file_path,
-                    params={"alt": "media"},
+                params={"alt": "media"},
                 timeout=_TIMEOUT,
             )
         if content_resp.status_code >= 400:
@@ -280,16 +293,29 @@ class GoogleDriveChannelBackend(ToolMethodBackend):
                 params["pageToken"] = page_token
             if order_by:
                 params["orderBy"] = order_by
-            parsed = json.loads(self._request("GET", "/files", params=params))
-            if not parsed.get("ok"):
-                return json.dumps(parsed)
-            result = parsed["result"] or {}
-            out: dict[str, Any] = {"ok": True, "files": result.get("files", [])}
-            if result.get("nextPageToken"):
-                out["next_page_token"] = result["nextPageToken"]
-            return json.dumps(out, indent=2)[:8000]
+            out = self._files_page(params)
+            # A page over the size limit is asked for again, shorter: it comes with the token
+            # of what follows it, and the token of the long page would skip the files cut.
+            # Each one is asked for shorter than the one before: a server that answers
+            # with the long page all the same is not asked again.
+            asked = len(out.get("files", ()))
+            while (kept := fitting(out, "files")) < min(asked, len(out.get("files", ()))):
+                asked = kept
+                out = self._files_page({**params, "pageSize": str(kept)})
+            return dump_bounded(out) if out.get("ok") else json.dumps(out)
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
+
+    def _files_page(self, params: dict[str, str]) -> dict[str, Any]:
+        """Return the result of :meth:`gdrive_search_files` for one page of the files."""
+        parsed: dict[str, Any] = json.loads(self._request("GET", "/files", params=params))
+        if not parsed.get("ok"):
+            return parsed
+        result = parsed["result"] or {}
+        out: dict[str, Any] = {"ok": True, "files": result.get("files", [])}
+        if result.get("nextPageToken"):
+            out["next_page_token"] = result["nextPageToken"]
+        return out
 
     def gdrive_get_file(self, file_id: str) -> str:
         """Get a file's metadata by ID.
@@ -302,14 +328,14 @@ class GoogleDriveChannelBackend(ToolMethodBackend):
             mimeType, size, modifiedTime, webViewLink, parents).
         """
         try:
-            err = _bad_segment(file_id, "file_id")
+            err = bad_segment(file_id, "file_id")
             if err:
                 return err
             path = f"/files/{quote(file_id, safe='')}"
             parsed = json.loads(self._request("GET", path, params={"fields": _FILE_FIELDS}))
             if not parsed.get("ok"):
                 return json.dumps(parsed)
-            return json.dumps({"ok": True, "file": parsed["result"]}, indent=2)[:8000]
+            return dump_bounded({"ok": True, "file": parsed["result"]})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -330,7 +356,7 @@ class GoogleDriveChannelBackend(ToolMethodBackend):
             content text (truncated to 8000 characters).
         """
         try:
-            err = _bad_segment(file_id, "file_id")
+            err = bad_segment(file_id, "file_id")
             if err:
                 return err
             data, metadata, fetch_err = self._fetch_file_bytes(file_id, export_mime_type)
@@ -347,9 +373,7 @@ class GoogleDriveChannelBackend(ToolMethodBackend):
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
-    def gdrive_download_file(
-        self, file_id: str, save_path: str, export_mime_type: str = ""
-    ) -> str:
+    def gdrive_download_file(self, file_id: str, save_path: str, export_mime_type: str = "") -> str:
         """Download a file's content to a local path.
 
         Google Workspace docs are exported (default ``text/plain``, or
@@ -366,7 +390,7 @@ class GoogleDriveChannelBackend(ToolMethodBackend):
             JSON string with ok status, the saved path, and byte size.
         """
         try:
-            err = _bad_segment(file_id, "file_id")
+            err = bad_segment(file_id, "file_id")
             if err:
                 return err
             target = Path(save_path)
@@ -378,8 +402,7 @@ class GoogleDriveChannelBackend(ToolMethodBackend):
             if fetch_err:
                 return fetch_err
             guest.make_dirs(target.parent, "")
-            with open(target, "wb", opener=_open_for_user) as saved:
-                saved.write(data)
+            _save(target, data)
             return json.dumps({"ok": True, "path": str(target), "size": len(data)})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
@@ -406,7 +429,7 @@ class GoogleDriveChannelBackend(ToolMethodBackend):
         """
         try:
             if folder_id:
-                err = _bad_segment(folder_id, "folder_id")
+                err = bad_segment(folder_id, "folder_id")
                 if err:
                     return err
             source = Path(local_path)
@@ -415,10 +438,6 @@ class GoogleDriveChannelBackend(ToolMethodBackend):
                 return json.dumps({"ok": False, "error": refusal})
             if not source.is_file():
                 return json.dumps({"ok": False, "error": f"local file not found: {local_path}"})
-            if source.stat().st_size > _MULTIPART_UPLOAD_LIMIT:
-                return json.dumps(
-                    {"ok": False, "error": "file exceeds the 5 MB multipart upload limit"}
-                )
             file_name = name or source.name
             media_type = mime_type or (
                 mimetypes.guess_type(file_name)[0] or "application/octet-stream"
@@ -426,8 +445,15 @@ class GoogleDriveChannelBackend(ToolMethodBackend):
             metadata: dict[str, Any] = {"name": file_name}
             if folder_id:
                 metadata["parents"] = [folder_id]
+            # The file that is open decides, not the one the path named a moment ago: it is
+            # a regular file, and the limit holds for the bytes that are read.
             with open(source, "rb", opener=_open_for_user) as media:
-                content = media.read()
+                _require_regular(media, source)
+                content = media.read(_MULTIPART_UPLOAD_LIMIT + 1)
+            if len(content) > _MULTIPART_UPLOAD_LIMIT:
+                return json.dumps(
+                    {"ok": False, "error": "file exceeds the 5 MB multipart upload limit"}
+                )
             # Drive requires an RFC 2387 multipart/related body (JSON
             # metadata part first, then the media part).
             boundary = uuid.uuid4().hex
@@ -451,7 +477,7 @@ class GoogleDriveChannelBackend(ToolMethodBackend):
             )
             if resp.status_code >= 400:
                 return _http_error(resp)
-            return json.dumps({"ok": True, "file": resp.json()}, indent=2)[:8000]
+            return dump_bounded({"ok": True, "file": resp.json()})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -468,7 +494,7 @@ class GoogleDriveChannelBackend(ToolMethodBackend):
         """
         try:
             if parent_id:
-                err = _bad_segment(parent_id, "parent_id")
+                err = bad_segment(parent_id, "parent_id")
                 if err:
                     return err
             body: dict[str, Any] = {"name": name, "mimeType": _FOLDER_MIME}
@@ -496,7 +522,7 @@ class GoogleDriveChannelBackend(ToolMethodBackend):
             JSON string with ok status and the created permission.
         """
         try:
-            err = _bad_segment(file_id, "file_id")
+            err = bad_segment(file_id, "file_id")
             if err:
                 return err
             path = f"/files/{quote(file_id, safe='')}/permissions"
@@ -522,7 +548,7 @@ class GoogleDriveChannelBackend(ToolMethodBackend):
             JSON string with ok status and the moved file's metadata.
         """
         try:
-            err = _bad_segment(file_id, "file_id") or _bad_segment(folder_id, "folder_id")
+            err = bad_segment(file_id, "file_id") or bad_segment(folder_id, "folder_id")
             if err:
                 return err
             path = f"/files/{quote(file_id, safe='')}"
@@ -550,7 +576,7 @@ class GoogleDriveChannelBackend(ToolMethodBackend):
             JSON string with ok status.
         """
         try:
-            err = _bad_segment(file_id, "file_id")
+            err = bad_segment(file_id, "file_id")
             if err:
                 return err
             path = f"/files/{quote(file_id, safe='')}"

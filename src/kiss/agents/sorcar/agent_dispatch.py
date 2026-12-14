@@ -102,6 +102,7 @@ from kiss.core import guest
 from kiss.core.config import DEFAULT_CONFIG, kiss_home
 from kiss.core.kiss_error import BudgetExceededError
 from kiss.core.locked import locked, locked_call
+from kiss.core.models.model import FRAMEWORK_ONLY_CONFIG_KEYS
 from kiss.core.models.model_families import PIN_TASK_MODEL_ENV as PIN_TASK_MODEL_ENV
 from kiss.core.models.model_families import other_family_model, same_family, task_model_pinned
 
@@ -541,6 +542,25 @@ def _daemon_endpoint_file() -> str | None:
     return cron_agent._daemon_endpoint_file
 
 
+def _machine_identity(name: str) -> str:
+    """Return what a rename leaves of the registered machine *name*: its key, or its address.
+
+    The address is that of an entry an older version wrote, which has
+    no key until it is reached.  ``""`` for a name that is no
+    registered machine's (and for ``""``, this machine).
+    """
+    if not name:
+        return ""
+    return next((m.key or m.address() for m in load_machines() if m.name == name), "")
+
+
+def _machine_name(identity: str, name: str) -> str:
+    """Return the name the registry has now for the machine *identity*; *name* when it has none."""
+    if not identity:
+        return name
+    return next((m.name for m in load_machines() if identity in (m.key, m.address())), name)
+
+
 def _attribute_dispatch_usage(
     parent_agent: Any,
     result: Any,
@@ -549,6 +569,7 @@ def _attribute_dispatch_usage(
     job: AgentJob | None = None,
     machine: str = "",
     left_running: bool = False,
+    machine_id: str = "",
 ) -> None:
     """Fold a dispatched sub-task's spend into the calling task.
 
@@ -597,7 +618,11 @@ def _attribute_dispatch_usage(
     run of several tasks there (the ``<task>`` blocks of its prompt,
     ``TaskResult.tasks``) has one record for each, with that task's
     own spend and model: the machine reports a task's later spend by
-    its row, as growth over what is recorded for it here.
+    its row, as growth over what is recorded for it here.  The records
+    go under the name the machine has once they are written: renamed
+    while the sub-task ran, it was followed
+    (``ServerApi._follow_rename``) before they existed, and under the
+    name the dispatch was sent with that spend was never asked of it.
 
     The sub-task's ``task_id`` is recorded on *job* first, whatever the
     caller: a stopped or disconnected run's result names the task that
@@ -626,6 +651,9 @@ def _attribute_dispatch_usage(
             possibly still running (:func:`may_still_run`).  Nothing
             charges what it spends from here on, so *job* keeps what
             *result* had not spent of its budget reserved.
+        machine_id: Who *machine* was when the dispatch started
+            (:func:`_machine_identity`), ``""`` when not known: the
+            records stay under *machine* then.
     """
     if job is not None:
         job.task_id = str(getattr(result, "task_id", "") or "") or job.task_id
@@ -647,8 +675,12 @@ def _attribute_dispatch_usage(
             _attribute_sub_usage(parent_agent, cost, tokens, steps, epoch=epoch)
             return
         if machine:
-            from kiss.agents.sorcar.persistence import _record_remote_subtask
+            from kiss.agents.sorcar.persistence import (
+                _file_remote_subtasks,
+                _record_remote_subtask,
+            )
 
+            recorded: list[str] = []
             for task in getattr(result, "tasks", None) or (result,):
                 task_id = str(getattr(task, "task_id", "") or "")
                 if task_id:
@@ -657,12 +689,60 @@ def _attribute_dispatch_usage(
                         task_id, parent_task_id, machine, str(settings.get("model") or ""),
                         *_spend_of(task),
                     )
+                    recorded.append(task_id)
+            # Read again once the records are under the name read: a
+            # rename from then on finds them there, and one that landed
+            # before they were moved shows in the name read.  They are
+            # moved by their ids: the name they were written under may
+            # be another machine's by now, renamed with them since.
+            named = machine
+            while (named_now := _machine_name(machine_id, named)) != named:
+                _file_remote_subtasks(recorded, named_now)
+                named = named_now
     except Exception:  # pragma: no cover — attribution must never break dispatch
         logger.warning("dispatched sub-task usage attribution failed", exc_info=True)
     finally:
         if job is not None:
             spent = cost if left_running else None
             locked_call(_AGENT_JOBS_LOCK, _lapse_reservation, job, spent)
+
+
+@dataclass(frozen=True)
+class _Unsettled:
+    """What settles a job whose dispatch left its sub-task running (:func:`settle_lost_jobs`).
+
+    Attributes:
+        run: The run as the abort of its wait named it
+            (``daemon_client.LostRun``): what the daemon is asked after.
+        epoch: The owner's usage-ledger epoch of the dispatch.
+        parent_task_id: The owner's row of the dispatch, or ``""``.
+        spent: The ``(cost, tokens, steps)`` charged to the owner when
+            the wait ended.
+        asked: ``time.monotonic()`` of the last time the daemon was
+            asked how the run ended (0.0: never).
+    """
+
+    run: Any
+    epoch: Any
+    parent_task_id: str
+    spent: tuple[float, int, int]
+    asked: float = 0.0
+
+
+def _keep_unsettled(
+    job: AgentJob | None, exc: BaseException, result: Any, epoch: Any, parent_task_id: str,
+    machine: str,
+) -> None:
+    """Keep on *job* what settles its sub-task, left running by the abort *exc* of its wait.
+
+    Only for a sub-task of this daemon: one that ran on another
+    *machine* has its rows there, and what that machine charges them
+    later reaches the caller by its record of the sub-task
+    (:func:`_attribute_dispatch_usage`).
+    """
+    run = getattr(exc, "lost_run", None)
+    if job is not None and run is not None and not machine:
+        job.unsettled = _Unsettled(run, epoch, parent_task_id, _spend_of(result))
 
 
 def _spend_of(result: Any) -> tuple[float, int, int]:
@@ -799,6 +879,13 @@ def _parent_model_config(
     so a script-chosen model would otherwise run against the caller's
     endpoint.  An empty configuration is reported as ``None``.
 
+    A guest's sub-task (:mod:`kiss.core.guest`) takes the flags the
+    framework itself reads
+    (:data:`~kiss.core.models.model.FRAMEWORK_ONLY_CONFIG_KEYS`) and
+    nothing else: the daemon gives it the machine's endpoint and key, as
+    it gave them to the caller, and starts no guest's run whose command
+    names an endpoint.
+
     Args:
         parent_agent: The agent calling ``run_agent``.
         model_name: The model the sub-task will run unless the script
@@ -816,7 +903,11 @@ def _parent_model_config(
     ):
         return None
     config = getattr(parent_agent, "model_config", None)
-    return dict(config) if isinstance(config, dict) and config else None
+    if not isinstance(config, dict):
+        return None
+    if guest.active():
+        config = {key: config[key] for key in config if key in FRAMEWORK_ONLY_CONFIG_KEYS}
+    return dict(config) or None
 
 
 MODEL_SWITCH_LOCK = threading.RLock()
@@ -1316,14 +1407,15 @@ def result_summary(result: TaskResult) -> str:
 
 
 def format_dispatch_result(
-    result: TaskResult | str, timeout: float, alias: str = "", machine: str = "",
+    result: TaskResult | str, timeout: float | None, alias: str = "", machine: str = "",
     model_note: str = "",
 ) -> str:
     """Format what :func:`dispatch_result` returned for the calling model.
 
     The sub-task's YAML result (``ran``, ``success`` and ``summary``
     keys), or the error message as it is.  *timeout* is the call's
-    bound shown on the ``ran`` line; *alias* is the registered command
+    bound shown on the ``ran`` line (``None``, shown as ``none``: the
+    caller waits without one); *alias* is the registered command
     name of a SEA reached by path, shown there too
     (:func:`~kiss.agents.sorcar.run_config.run_config_line`); *machine*
     is the remote machine the sub-task ran on, ending the line with
@@ -1355,7 +1447,7 @@ def dispatch_result(
     work_dir: str,
     model_name: str,
     budget: float | None,
-    timeout: float,
+    timeout: float | None,
     parent_agent: Any = None,
     scope_work_dir: str = "",
     options: RunOptions = RunOptions(),
@@ -1377,9 +1469,8 @@ def dispatch_result(
     string.  Every production dispatch runs this on a job thread
     (:func:`launch_agent_job`), which records anything it raises (the
     inherited-budget case described under *inherit*) as the job's
-    error text.  Callers that need the sub-task's id
-    (rsi7d's clone replays) use this; :func:`format_dispatch_result`
-    formats the result for a model.
+    error text.  Callers that need the sub-task's id use this;
+    :func:`format_dispatch_result` formats the result for a model.
 
     Args:
         name: Display name of the agent for error messages (the
@@ -1398,7 +1489,9 @@ def dispatch_result(
             here: this function waits for the sub-task's result until
             it arrives or *job*'s cancel is set; the caller bounds the wait
             by joining the thread it runs this on (:func:`_run_agent`,
-            :func:`run_agents_parallel`).
+            :func:`run_agents_parallel`).  ``None`` for a caller that
+            waits without a bound (a cron prompt job): no ``timeout``
+            is recorded.
         parent_agent: The agent calling ``run_agent``, when there is
             one: the sub-task's cost/tokens/steps are folded into its
             task accounting (see :func:`_attribute_dispatch_usage`),
@@ -1430,8 +1523,8 @@ def dispatch_result(
             acts on an external service from a scratch directory on
             the host and must not inherit the caller's chat context or
             container.  ``False`` (the default) also for programmatic
-            callers that pass every value explicitly (rsi7d's clone
-            replays).  When the budget is inherited and the caller has
+            callers that pass every value explicitly.  When the budget
+            is inherited and the caller has
             nothing left to spend, ``BudgetExceededError`` propagates
             (the job thread turns it into the job's error text).
         settings: The SEA's resolved settings
@@ -1480,10 +1573,13 @@ def dispatch_result(
         machine, sea_command, job,
     )
     parent_task_id = kwargs["parent_task_id"]
+    machine_id = _machine_identity(kwargs["machine"])
     try:
         result = daemon_client.run(
             prompt,
             **kwargs,
+            # Whose the name was when read: the bind refuses another's.
+            machine_id=machine_id,
             # The caller's worktrees, read at send time: a table that
             # cannot be read fails the send like any other send error.
             # Paths of this machine: meaningless to another one.
@@ -1501,9 +1597,10 @@ def dispatch_result(
         # counts towards the caller.
         _attribute_dispatch_usage(
             parent_agent, e.result, epoch, parent_task_id, job, kwargs["machine"],
-            left_running=not e.confirmed,
+            left_running=not e.confirmed, machine_id=machine_id,
         )
         if not e.confirmed:
+            _keep_unsettled(job, e, e.result, epoch, parent_task_id, kwargs["machine"])
             return unconfirmed_stop_error(name)
         spend = ""
         if e.result.cost:
@@ -1517,16 +1614,22 @@ def dispatch_result(
         lost = isinstance(e, daemon_client.ConnectionLostError)
         _attribute_dispatch_usage(
             parent_agent, getattr(e, "task_result", None), epoch, parent_task_id, job,
-            kwargs["machine"], left_running=lost,
+            kwargs["machine"], left_running=lost, machine_id=machine_id,
         )
         logger.warning("agent dispatch failed", exc_info=True)
         if lost:
+            _keep_unsettled(
+                job, e, getattr(e, "task_result", None), epoch, parent_task_id, kwargs["machine"],
+            )
             return (
                 _CONNECTION_LOST_HEAD.format(name=name)
                 + f"{e}); it MAY STILL BE RUNNING (and spending) on the daemon."
             )
         return f"Error: the {name} agent task could not run: {e}"
-    _attribute_dispatch_usage(parent_agent, result, epoch, parent_task_id, job, kwargs["machine"])
+    _attribute_dispatch_usage(
+        parent_agent, result, epoch, parent_task_id, job, kwargs["machine"],
+        machine_id=machine_id,
+    )
     return result
 
 
@@ -1536,7 +1639,7 @@ def dispatch_command(
     work_dir: str,
     model_name: str,
     budget: float | None,
-    timeout: float,
+    timeout: float | None,
     parent_agent: Any = None,
     scope_work_dir: str = "",
     options: RunOptions = RunOptions(),
@@ -1776,6 +1879,12 @@ def guest_conflict(parent_agent: Any, run_options: RunOptions, machine: str) -> 
     would one in a container or behind an exec bridge; and a sub-task in
     a chat the call names would start with that chat's messages, whoever
     they belong to.  So none of the three is the guest's to ask for.
+    Nor is an endpoint or a key for the sub-task's model: the daemon
+    calls the model itself, outside the sandbox, so the call's
+    ``model_config`` may hold the framework's flags alone
+    (:data:`~kiss.core.models.model.FRAMEWORK_ONLY_CONFIG_KEYS`).  And
+    the daemon knows a sub-task for a guest's by the row of the task
+    that calls: a caller without a row would start it as the owner's.
 
     Args:
         parent_agent: The calling agent (its chat is the sub-task's).
@@ -1784,6 +1893,8 @@ def guest_conflict(parent_agent: Any, run_options: RunOptions, machine: str) -> 
     """
     if not guest.active():
         return ""
+    from kiss.agents.sorcar.sorcar_agent import _persisted_task_id
+
     if machine:
         return "a guest of this machine cannot run a sub-task on another machine"
     if run_options.docker_image:
@@ -1791,6 +1902,11 @@ def guest_conflict(parent_agent: Any, run_options: RunOptions, machine: str) -> 
     own_chat = str(getattr(parent_agent, "_chat_id", "") or "")
     if run_options.chat_id and run_options.chat_id != own_chat:
         return "a guest's sub-task runs in the calling task's own chat: drop options['chat_id']"
+    if not set(run_options.model_config or ()) <= FRAMEWORK_ONLY_CONFIG_KEYS:
+        return ("a guest's sub-task is called where this machine says, with its key: "
+                "options['model_config'] may hold flags of the framework alone")
+    if not _persisted_task_id(parent_agent):
+        return "a guest's sub-task is started under the row of the calling task, which has none"
     return ""
 
 
@@ -2046,6 +2162,7 @@ def plan_run_agent(
                 or slash_task_conflict(parent_agent, task))
     if conflict:
         return f"Error: {name}: {conflict}"
+    from kiss.agents.seas.base.base_sea import BaseSea
     from kiss.agents.sorcar.sea_commands import base_settings, is_channel, load_sea
 
     try:
@@ -2090,8 +2207,16 @@ def plan_run_agent(
             f"Error: {name}: options['workspace'] applies to a channel only; "
             f"{name} is not a channel (its class does not derive from ChannelSea)"
         )
+    # ``run_agent`` on a SEA with a system prompt of its own (``/improve``,
+    # a paper reviewer) starts another agent, with rules and often tools
+    # the caller lacks: not the caller with less context, and no work the
+    # caller can do inline.  Refused like a plain sub-agent, it made a
+    # caller change its own model to start ``/improve`` (2026-12-13).  A
+    # fan-out, and a SEA that only pins settings, are judged as before.
+    own_prompt = not sibling_tasks and type(sea).system_prompt is not BaseSea.system_prompt
     conflict, second_opinion, model_note = family_verdict(
         parent_agent, run_options, settings, task, sibling_tasks or [task], inherit, machine_name,
+        own_prompt,
     )
     if conflict:
         return f"Error: {name}: {conflict}"
@@ -2139,13 +2264,16 @@ def family_verdict(
     sibling_tasks: Sequence[str],
     inherit: bool,
     machine_name: str,
+    own_prompt: bool = False,
 ) -> tuple[str, str, str]:
     """Judge a sub-task by the model it would run on, against the caller's.
 
     Inside a task, a sub-agent on the caller's own model and effort is
     the same model with less context: refused unless the call is a
     fan-out over disjoint named pieces or the caller's task asks for
-    sub-agents (:func:`~kiss.agents.sorcar.fanout_guard.same_model_conflict`).
+    sub-agents (:func:`~kiss.agents.sorcar.fanout_guard.same_model_conflict`),
+    or the child is a SEA with a system prompt of its own (*own_prompt*),
+    which is another agent on that model.
     The effort compared is the one each would run at: a
     ``reasoning_effort`` in the model configuration outranks the model
     name's, the caller's configuration being its own and the child's the
@@ -2164,6 +2292,8 @@ def family_verdict(
         sibling_tasks: Every task of the call (*task* among them).
         inherit: Whether the child inherits from the caller.
         machine_name: The registered machine the child runs on, or ``""``.
+        own_prompt: Whether the child is one ``run_agent`` sub-task of a
+            SEA that overrides ``system_prompt``.
 
     Returns:
         ``(conflict, model, note)``: the refusal reason or ``""``; the
@@ -2190,7 +2320,7 @@ def family_verdict(
         )
     # A pin the refusal names runs with the child's own configuration, or
     # with the caller's when it is the caller's model (``_parent_model_config``).
-    conflict = same_model_conflict(
+    conflict = "" if own_prompt else same_model_conflict(
         parent_model, child_model, sibling_tasks, _current_task_text(parent_agent), review,
         getattr(parent_agent, "model_config", None), child_config, own_config,
     )
@@ -2204,13 +2334,17 @@ def family_verdict(
 
 def sibling_plan(
     plan: dict[str, Any], task: str, parent_work_dir: str, parent_agent: Any, tasks: list[str],
+    verdicts: dict[bool, tuple[str, str, str]],
 ) -> dict[str, Any] | str:
     """Return *plan*, made by :func:`plan_run_agent` for a sibling of *task*, re-made for it.
 
     The agent and arguments of a ``run_parallel`` call are the same for
     every task, so the SEA is resolved, loaded and checked once; what
     depends on the task text is re-made here: the prompt and the
-    family verdict (:func:`family_verdict`).
+    family verdict (:func:`family_verdict`).  A verdict depends on the
+    text only by whether the task is a read-only review, so a call has
+    two at most, kept in *verdicts*: made for every sibling, the same
+    comparison of every pair of the call's tasks ran once per task.
 
     Args:
         plan: A sibling's plan (its keyword arguments for :func:`dispatch_result`).
@@ -2218,14 +2352,19 @@ def sibling_plan(
         parent_work_dir: Work directory of the calling task.
         parent_agent: The agent calling the tool.
         tasks: Every task of the call.
+        verdicts: The call's family verdicts made so far, by whether
+            they are of a read-only review; the one made here is added.
 
     Returns:
         The plan for *task*, or the error message when it may not start.
     """
-    conflict, model, note = family_verdict(
-        parent_agent, plan["options"], plan["settings"], task, tasks, plan["inherit"],
-        plan["machine"],
-    )
+    review = is_read_only_review(task, plan["options"].tool_profile)
+    if review not in verdicts:
+        verdicts[review] = family_verdict(
+            parent_agent, plan["options"], plan["settings"], task, tasks, plan["inherit"],
+            plan["machine"],
+        )
+    conflict, model, note = verdicts[review]
     if conflict:
         return f"Error: {plan['name']}: {conflict}"
     return {
@@ -2442,8 +2581,11 @@ def run_agents_parallel(
     if isinstance(planned, str):
         return planned
     plans = [planned]
+    # The first task's verdict, as its plan holds it, is the one of the siblings of its kind.
+    first_is_review = is_read_only_review(tasks[0], planned["options"].tool_profile)
+    verdicts = {first_is_review: ("", planned["model_name"], planned["model_note"])}
     for task in tasks[1:]:
-        sibling = sibling_plan(planned, task, parent_work_dir, parent_agent, tasks)
+        sibling = sibling_plan(planned, task, parent_work_dir, parent_agent, tasks, verdicts)
         if isinstance(sibling, str):
             return sibling
         plans.append(sibling)
@@ -2453,7 +2595,7 @@ def run_agents_parallel(
             job = new_agent_job(kwargs["name"], kwargs, parent_agent, call_id)
             started.append(job)
             launch_agent_job(job)
-        deadline = time.monotonic() + started[0].timeout
+        deadline = time.monotonic() + planned["timeout"]
         for job in started:
             join_agent_job(job, max(0.0, deadline - time.monotonic()))
     except BaseException:
@@ -2563,7 +2705,8 @@ class AgentJob:
             starts it.
         started: ``time.monotonic()`` when the thread was started.
         timeout: The seconds the starting call blocks for the result
-            (:func:`resolve_timeout`), shown on the ``ran`` line.
+            (:func:`resolve_timeout`), shown on the ``ran`` line;
+            ``None`` when it waits without a bound (a cron prompt job).
         workspace: The channel workspace the sub-task holds while it
             runs (channel SEAs), else ``""``.
         call_id: The id of the ``run_agent`` / ``run_parallel`` call
@@ -2616,6 +2759,13 @@ class AgentJob:
         nudged: Whether such a wait was already ended over this job's
             unread result: the note names each job once, so a later wait
             the owner starts without reading it runs its course.
+        alias: The registered command name of a SEA reached by path,
+            shown on the result's ``ran`` line.
+        model_note: What follows that line's ``model=`` field.
+        unsettled: What settles the job once the daemon says how its
+            run ended (:func:`settle_lost_jobs`), while its dispatch
+            left the sub-task running; ``None`` otherwise, and while
+            one caller is asking.
     """
 
     job_id: str
@@ -2625,7 +2775,7 @@ class AgentJob:
     running: threading.Event
     thread: threading.Thread = dataclasses.field(init=False)
     started: float = 0.0
-    timeout: float = DEFAULT_DISPATCH_TIMEOUT_SECONDS
+    timeout: float | None = DEFAULT_DISPATCH_TIMEOUT_SECONDS
     workspace: str = ""
     call_id: str = ""
     siblings: int = 1
@@ -2637,6 +2787,9 @@ class AgentJob:
     task_id: str = ""
     reported: object = False
     nudged: bool = False
+    alias: str = ""
+    model_note: str = ""
+    unsettled: _Unsettled | None = None
 
     @property
     def finished(self) -> bool:
@@ -2684,7 +2837,9 @@ def new_agent_job(
             the ``alias`` :func:`format_dispatch_result` shows; the
             job itself is added as ``job``.  The call's own ``budget``,
             else the SEA's ``max_budget`` setting, is reserved from
-            registration (:attr:`AgentJob.budget`).
+            registration (:attr:`AgentJob.budget`).  A ``timeout`` of
+            ``None`` is a caller's that waits without a bound
+            (:attr:`AgentJob.timeout`).
         owner: The calling agent (``None`` for standalone use).
         call_id: The :attr:`AgentJob.call_id` of the call starting the
             job (``run_parallel`` gives its siblings one); empty for a
@@ -2693,7 +2848,7 @@ def new_agent_job(
     Returns:
         The unlaunched job.
     """
-    job_id = f"agent-{uuid.uuid4().hex[:8]}"
+    job_id = _new_job_id()
     # The budget the sub-task will be given, when it is known before
     # the dispatch (sea_settings.PRECEDENCE_RULE): the call's own, else
     # the SEA's ``max_budget`` setting, which the daemon applies over
@@ -2701,9 +2856,11 @@ def new_agent_job(
     budget = kwargs.get("budget")
     if budget is None:
         budget = (kwargs.get("settings") or {}).get("max_budget")
+    timeout = kwargs["timeout"]
     job = AgentJob(
         job_id, name, owner, _JobEvent(), _JobEvent(),
-        timeout=float(kwargs["timeout"]), workspace=str(kwargs.get("workspace") or ""),
+        timeout=None if timeout is None else float(timeout),
+        workspace=str(kwargs.get("workspace") or ""),
         call_id=call_id or uuid.uuid4().hex, siblings=int(kwargs.get("siblings") or 1),
         inherit=bool(kwargs.get("inherit")), budget=budget,
     )
@@ -2714,6 +2871,11 @@ def new_agent_job(
     return job
 
 
+def _new_job_id() -> str:
+    """Return a random job id in the form :func:`notice_job_id` reads back."""
+    return f"agent-{uuid.uuid4().hex[:8]}"
+
+
 def launch_agent_job(job: AgentJob) -> None:
     """Register *job* (built by :func:`new_agent_job`) and start its thread.
 
@@ -2721,35 +2883,17 @@ def launch_agent_job(job: AgentJob) -> None:
     interrupts this call never leaves a running sub-task that
     :func:`kill_jobs_of` cannot find.  A job whose budget the owner's
     unreserved remainder cannot hold is refused here instead, finished
-    with the error its thread would have recorded.
+    with the error its thread would have recorded.  What the owner's
+    lost sub-tasks still hold of that remainder is settled first
+    (:func:`settle_lost_jobs`).
     """
+    settle_lost_jobs(job.owner)
     job.started = time.monotonic()
-    # Registered first, started under the same lock: a task's Stop is a
-    # KeyboardInterrupt injected between any two bytecodes, and a job
-    # it found started but not yet registered would escape
-    # kill_jobs_of and outlive its caller.  Thread.start() itself is
-    # not atomic either: the native thread exists before the parent
-    # observes it alive, so a Stop landing inside it leaves a job that
-    # looks unstarted yet runs later.  kill_jobs_of therefore cancels
-    # every registered job, and _finish_agent_job dispatches nothing
-    # once its cancel is set.
     locked_call(_AGENT_JOBS_LOCK, _register_and_start, job)
 
 
 def _register_and_start(job: AgentJob) -> None:
-    """Enter *job* in the registry and start its thread; caller holds ``_AGENT_JOBS_LOCK``.
-
-    A thread that cannot start (the ``RuntimeError`` of thread
-    exhaustion, raised before any native thread exists) leaves no entry
-    behind: a registered job whose thread never runs would never
-    finish, so ``agent_job`` could neither wait for nor kill it, its
-    budget would stay reserved and the finish gate would name it until
-    the owner's run ends.  Only that error unregisters: a Stop's
-    ``KeyboardInterrupt`` landing inside ``start()`` may leave a thread
-    that runs later, which must stay registered for ``kill_jobs_of``
-    (see :func:`launch_agent_job`).  The Stop is held back until
-    ``start()`` has returned: raised as the start takes the lock of the
-    thread's event, it left that lock held and the thread never running.
+    """Admit *job*'s budget, then register and start it; caller holds ``_AGENT_JOBS_LOCK``.
 
     The budget a call or its SEA named is admitted first, in this
     critical section: lowered to the job's part of the owner's
@@ -2758,28 +2902,60 @@ def _register_and_start(job: AgentJob) -> None:
     granted, a request never counts against another call's admission
     before its own, so two calls registered before either thread ran
     cannot refuse each other over the one remainder both asked for.
+
+    The registration and the start are one step no injected Stop
+    splits (:func:`_publish_and_start`).
     """
     if job.inherit and job.budget is not None:
         try:
             budget_cap_of(job.owner, job, job.siblings)
         except BudgetExceededError as exc:
             _record_job_failure(job, exc)
+            job.running.set()  # no thread will: the refusal is the result
             return
     from kiss.core import tool_interrupt
 
+    tool_interrupt.call_without_injection(_publish_and_start, job)
+
+
+def _publish_and_start(job: AgentJob) -> None:
+    """Enter *job* in the registry and start its thread, a Stop held back until both are done.
+
+    A Stop is an exception injected between any two bytecodes of the
+    calling thread, a task's ``KeyboardInterrupt`` or a tool call's
+    ``ToolCallInterrupted``, which leaves the calling task running.
+    One that split the two steps left either a started job
+    ``kill_jobs_of`` could not find, or a registered job whose thread
+    never ran: never finished, so ``agent_job`` could neither wait for
+    nor kill it, its budget stayed reserved and the finish gate named
+    it until the owner's run ended.  Inside ``Thread.start()`` it left
+    the lock of the thread's event held and the thread never running.
+    A thread that cannot start (the ``RuntimeError`` of thread
+    exhaustion, raised before any native thread exists) leaves no
+    entry behind for the same reason.  ``kill_jobs_of`` still cancels
+    every registered job, and ``_finish_agent_job`` dispatches nothing
+    once its cancel is set: an interrupt this hold does not see (the
+    main thread's Ctrl-C) may leave a job that looks unstarted yet
+    runs later.
+
+    The id is 32 random bits for the whole process: one a registered
+    job holds is drawn again, never taken over.
+    """
+    while _AGENT_JOBS.get(job.job_id, job) is not job:
+        job.job_id = _new_job_id()
+        job.thread.name = f"agent-job-{job.job_id}"
     _AGENT_JOBS[job.job_id] = job
     try:
-        tool_interrupt.call_without_injection(job.thread.start)
+        job.thread.start()
     except RuntimeError:
         del _AGENT_JOBS[job.job_id]
         raise
 
 
 def _record_job_failure(job: AgentJob, exc: BaseException) -> None:
-    """Finish *job* with *exc* as its error result, as :func:`_finish_agent_job` records one."""
+    """Record *exc* as *job*'s error result; the caller sets ``running``."""
     job.outcome = f"Error: the {job.name} agent task could not run: {safe_message(exc)}"
     job.result = job.outcome
-    job.running.set()
 
 
 def wait_until_started(job: AgentJob) -> None:
@@ -2801,8 +2977,8 @@ def wait_until_started(job: AgentJob) -> None:
 
 def _finish_agent_job(job: AgentJob, kwargs: dict[str, Any]) -> None:
     """Thread body of a job: record the dispatch's outcome and text on *job*."""
-    alias = kwargs.pop("alias", "")
-    model_note = kwargs.pop("model_note", "")
+    job.alias = kwargs.pop("alias", "")
+    job.model_note = kwargs.pop("model_note", "")
     try:
         if job.cancel.is_set():
             # Killed before this thread ran (its owner's run ended while
@@ -2812,7 +2988,7 @@ def _finish_agent_job(job: AgentJob, kwargs: dict[str, Any]) -> None:
             return
         job.outcome = dispatch_result(**kwargs)
         job.result = format_dispatch_result(
-            job.outcome, job.timeout, alias, kwargs.get("machine", ""), model_note,
+            job.outcome, job.timeout, job.alias, kwargs.get("machine", ""), job.model_note,
         )
     except BaseException as exc:  # noqa: BLE001 — the thread must record any failure
         logger.warning("agent job %s failed", job.job_id, exc_info=True)
@@ -2903,9 +3079,15 @@ def kill_agent_job(job: AgentJob) -> str:
     return job.result
 
 
+@locked(_AGENT_JOBS_LOCK)
 def forget_agent_job(job: AgentJob) -> None:
-    """Drop *job* from the registry (its result has been taken)."""
-    locked_call(_AGENT_JOBS_LOCK, _AGENT_JOBS.pop, job.job_id, None)
+    """Drop *job* from the registry (its result has been taken).
+
+    Only *job* itself: one that was never registered (a refused or
+    interrupted launch) leaves the job that holds its id in place.
+    """
+    if _AGENT_JOBS.get(job.job_id) is job:
+        del _AGENT_JOBS[job.job_id]
 
 
 @locked(_AGENT_JOBS_LOCK)
@@ -2926,6 +3108,7 @@ def live_agent_jobs(owner: Any) -> list[AgentJob]:
     return [job for job in agent_jobs_of(owner).values() if not job.finished or job.left_running]
 
 
+@locked(_AGENT_JOBS_LOCK)
 def unread_results_note(owner: Any) -> str:
     """Say when every job of *owner* has finished and a result is still unread, else ``""``.
 
@@ -2940,7 +3123,9 @@ def unread_results_note(owner: Any) -> str:
     waits are its own.  So does one that was already told
     (:attr:`AgentJob.nudged`): each unread result ends one wait, and a
     wait the owner then starts without reading it (a readiness poll of
-    its own) runs its course.
+    its own) runs its course.  One critical section, so of two waits
+    that overlap only one is ended over a result, and none over a
+    result ``agent_job`` is returning meanwhile.
 
     Returns:
         The note the wait ends with, or ``""`` to keep waiting.
@@ -2958,6 +3143,141 @@ def unread_results_note(owner: Any) -> str:
     )
 
 
+_SETTLE_PAUSE_SECONDS = 5.0
+"""How long a job the daemon was asked about is left alone before it is asked again."""
+
+
+def settle_lost_jobs(owner: Any) -> None:
+    """Settle the jobs of *owner* whose sub-task, left running, the daemon now says is over.
+
+    A dispatch that ended with its sub-task possibly still running (a
+    lost daemon connection, an unconfirmed stop) charged its owner what
+    the sub-task had spent by then and keeps the rest of its budget
+    reserved (:func:`reserved_budget`): nothing waits for the sub-task
+    any more.  In the 2026-12-13 sweep 49 sub-tasks of two launches
+    lost their connections, ran to their ends on the daemon, and their
+    $1,613 stayed reserved for the rest of the caller's run, which
+    refused every later sub-task.  So before the owner's remainder is
+    shared again (:func:`launch_agent_job`), before its finish gate
+    names the jobs still running and whenever its ``agent_job`` tool is
+    called, the daemon is asked how each such run ended
+    (``daemon_client.outcome_of``).  Once it is over the owner is
+    charged what it spent since, exactly once, the reservation lapses
+    and the job's result is the sub-task's own, unread.
+
+    The round is bounded by one ``outcome_of`` wait in all, and a job
+    is asked about every :data:`_SETTLE_PAUSE_SECONDS` at most, so a
+    daemon that does not answer costs a call that wait once, and the
+    job stays as it was.
+    """
+    from kiss.agents.sorcar import daemon_client
+
+    deadline = time.monotonic() + daemon_client._OUTCOME_SECONDS
+    for job in agent_jobs_of(owner).values():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return
+        unsettled = locked_call(_AGENT_JOBS_LOCK, _due_unsettled, job)
+        if unsettled is None:
+            continue
+        _ask_and_settle_on_a_thread(job, unsettled, left)
+
+
+def _ask_and_settle_on_a_thread(job: AgentJob, unsettled: _Unsettled, seconds: float) -> None:
+    """Run :func:`_ask_and_settle` on a thread of its own and wait for it.
+
+    The caller is the thread of a tool call, which a Stop is injected
+    into.  One landing between the daemon's answer, the claim, the
+    charge and the record left the job unsettled at the end of its
+    owner's run, or claimed with its reservation lapsed, and the rest
+    of its spend charged to nobody.  On its own thread the round runs
+    to its end, as a sub-task's spend lands on its job's thread; a Stop
+    ends this wait only.
+    """
+    from kiss.core import tool_interrupt
+
+    settler = threading.Thread(
+        target=_ask_and_settle, args=(job, unsettled, seconds),
+        name=f"agent-job-settle-{job.job_id}", daemon=True,
+    )
+    tool_interrupt.call_without_injection(settler.start)
+    while settler.is_alive():
+        tool_interrupt.raise_if_interrupted()
+        settler.join(_JOB_WAKE_SECONDS)
+
+
+def _ask_and_settle(job: AgentJob, unsettled: _Unsettled, seconds: float) -> None:
+    """Ask the daemon, for *seconds* at most, how *job*'s run ended; settle it once it is over."""
+    from kiss.agents.sorcar import daemon_client
+
+    ended = daemon_client.outcome_of(unsettled.run, seconds)
+    if ended is not None:
+        _settle(job, unsettled, ended)
+
+
+def _due_unsettled(job: AgentJob) -> _Unsettled | None:
+    """Return what settles *job* when it is due to be asked about, stamped as asked; else ``None``.
+
+    The caller holds :data:`_AGENT_JOBS_LOCK`: of two calls of the
+    owner at once, one asks about the job.
+    """
+    unsettled = job.unsettled
+    now = time.monotonic()
+    if (
+        unsettled is None
+        or not job.left_running
+        or now - unsettled.asked < _SETTLE_PAUSE_SECONDS
+    ):
+        return None
+    job.unsettled = dataclasses.replace(unsettled, asked=now)
+    return unsettled
+
+
+def _claim_settlement(job: AgentJob) -> bool:
+    """Take what settles *job* off it; ``False`` when another call already settles it.
+
+    The caller holds :data:`_AGENT_JOBS_LOCK`.  An answer of the daemon
+    can outlast the pause between two questions, so two calls may both
+    learn that the run is over: one charges it.
+    """
+    claimed = job.unsettled is not None
+    job.unsettled = None
+    return claimed
+
+
+def _settle(job: AgentJob, unsettled: _Unsettled, ended: TaskResult) -> None:
+    """Charge *job*'s owner what its run spent since its wait ended, and record how it *ended*.
+
+    Runs on a thread no Stop is injected into (:func:`_ask_and_settle_on_a_thread`).
+    A call that finds the job claimed by another does nothing.
+
+    The charge comes first, the job still live and its reservation up
+    (:func:`_attribute_dispatch_usage`): a share resolved meanwhile
+    counts the sub-task by one or the other.  Never a credit: totals
+    below what was charged leave the charge as it is.
+    """
+    if not locked_call(_AGENT_JOBS_LOCK, _claim_settlement, job):
+        return
+    cost, tokens, steps = _spend_of(ended)
+    rest = dataclasses.replace(
+        ended,
+        cost=max(cost - unsettled.spent[0], 0.0),
+        tokens=max(tokens - unsettled.spent[1], 0),
+        steps=max(steps - unsettled.spent[2], 0),
+    )
+    _attribute_dispatch_usage(job.owner, rest, unsettled.epoch, unsettled.parent_task_id, job)
+    text = format_dispatch_result(ended, job.timeout, job.alias, "", job.model_note)
+    locked_call(_AGENT_JOBS_LOCK, _record_recovered, job, ended, text)
+
+
+def _record_recovered(job: AgentJob, ended: TaskResult, text: str) -> None:
+    """Make *ended* the outcome of *job*, unread; the caller holds :data:`_AGENT_JOBS_LOCK`."""
+    job.result = text
+    job.outcome = ended
+    job.reported = False
+    job.nudged = False
+
+
 def reserved_budget(jobs: Sequence[AgentJob]) -> float:
     """Return the USD of their caller's remainder that *jobs* hold (:attr:`AgentJob.budget`).
 
@@ -2970,7 +3290,8 @@ def reserved_budget(jobs: Sequence[AgentJob]) -> float:
     A sub-task whose spend is on the caller's ledger (its budget
     is cleared once the spend has landed) or that finished holds nothing;
     one left running (:attr:`AgentJob.left_running`) holds what it had
-    not spent, which nothing charges any more.
+    not spent, which nothing charges until the daemon says its run is
+    over (:func:`settle_lost_jobs`).
     """
     return sum(job.budget or 0.0 for job in jobs if not job.finished or job.left_running)
 
@@ -3061,6 +3382,7 @@ def make_agent_job_tool(owner: Any = None) -> Callable[..., str]:
             and "summary" keys) once it has finished, or an error
             message.
         """
+        settle_lost_jobs(owner)
         jobs = agent_jobs_of(owner)
         if action == "wait_any":
             return wait_any_agent_job(jobs, job_id, timeout_seconds)
@@ -3161,7 +3483,10 @@ def _claim_finished(chosen: list[AgentJob], claim: object) -> str | list[AgentJo
     done = [job for job in pending if job.finished]
     if not done:
         return pending
-    running = ", ".join(job.job_id for job in pending if not job.finished)
+    # Not a second read of ``finished``: a job thread records its result
+    # without this lock, and a job that finished in between the two reads
+    # would be named in neither list.
+    running = ", ".join(job.job_id for job in pending if job not in done)
     lead = f"Finished: {', '.join(job.job_id for job in done)}; running: {running or 'none'}."
     sections = [f"Job {job.job_id} ({job.name} agent task) finished:\n{job.result}" for job in done]
     text = "\n\n".join([lead, *sections])

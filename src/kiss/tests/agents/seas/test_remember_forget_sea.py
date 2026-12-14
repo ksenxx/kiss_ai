@@ -40,6 +40,7 @@ from kiss.agents.seas.remember.remember_sea import RememberSea
 from kiss.agents.sorcar import sea_commands
 from kiss.core.utils import (
     _publish_in_flight,
+    read_bytes_if_file,
     read_bytes_waiting_for_writer,
     replace_waiting_for_readers,
 )
@@ -349,6 +350,54 @@ def test_a_read_finding_no_file_while_an_update_is_published_waits_for_it(
         text = read.result(timeout=30).decode()
         assert text == f"# User instructions\n\n{_STANDING}\n- Transient\n"
         assert update.result(timeout=30).startswith("Remembered in ")
+
+
+def _reads(path: Path, frame_locals: dict[str, Any]) -> bool:
+    """Whether the ``read_bytes_waiting_for_writer`` just entered reads *path*."""
+    return Path(frame_locals["path"]) == path
+
+
+def test_a_file_deleted_between_the_look_and_the_read_has_no_instructions(
+    _fresh_agents_md: Path,
+) -> None:
+    """A file removed as it is about to be read is a file without instructions, not an error.
+
+    The reader looked for the file and then opened it: a deletion in
+    between raised ``FileNotFoundError`` out of the listing and the task
+    prompt.  The read is held as it starts, which is that moment for as
+    long as the test needs it, and the file is removed (no handle is on
+    it yet, so Windows lets it go as well).  (The other half, Windows
+    leaving the name absent while it publishes an update, is the read's
+    own wait, which the look used to skip: the test above, on Windows
+    only.)
+    """
+    _fresh_agents_md.write_text("- keep it short\n")
+    assert agents_md.read_instructions() == ["keep it short"]
+    reading = Pause(
+        read_bytes_waiting_for_writer.__code__, functools.partial(_reads, _fresh_agents_md)
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool, reading:
+        read = pool.submit(agents_md.read_instructions)
+        assert reading.paused.wait(30), "the read never started"
+        _fresh_agents_md.unlink()
+        reading.release()
+        assert read.result(timeout=30) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a named pipe in the file system")
+def test_anything_but_a_file_at_the_path_holds_no_instructions(_fresh_agents_md: Path) -> None:
+    """A directory or a pipe where AGENTS.md belongs is no file, and the pipe is not waited on.
+
+    Nothing looks at the path before the read any more, so the read has to
+    turn these down itself: a plain open of a pipe nobody writes to never
+    returns.
+    """
+    _fresh_agents_md.mkdir()
+    assert read_bytes_if_file(_fresh_agents_md) is None
+    _fresh_agents_md.rmdir()
+    os.mkfifo(_fresh_agents_md)
+    assert read_bytes_if_file(_fresh_agents_md) is None
+    assert agents_md.list_instructions().startswith("No instructions are stored in ")
 
 
 def test_concurrent_remembers_all_land(_fresh_agents_md: Path) -> None:

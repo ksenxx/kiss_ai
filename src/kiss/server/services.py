@@ -32,7 +32,12 @@ import time
 from pathlib import Path
 
 from kiss.core.config import machine_home
-from kiss.core.processes import exited_unreaped, popen_process_group, terminate_process_group
+from kiss.core.processes import (
+    child_environ,
+    exited_unreaped,
+    popen_process_group,
+    terminate_process_group,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +61,21 @@ means the daemon is gone, however it died, and the subshell stops the group
 as :meth:`Services.stop` would.  The ``exec`` keeps the service the leader
 of that group, reading ``/dev/null``.
 """
+_NONBLOCK = getattr(os, "O_NONBLOCK", 0)  # Windows has none, and no FIFO to wait on
+
+
+def _open_log(path: str, flags: int) -> int:
+    """``open()``'s opener for a service's log: a FIFO there that nobody reads is refused.
+
+    Opening such a FIFO for writing waits for a reader without limit; opened
+    without blocking it fails at once (``ENXIO``), and the service is tried
+    again later.  The descriptor is blocking again before the service
+    inherits it, so its writes wait for a slow reader as they always did.
+    """
+    fd = os.open(path, flags | _NONBLOCK, 0o666)
+    if _NONBLOCK:
+        os.set_blocking(fd, True)
+    return fd
 
 
 def service_paths(home: Path) -> list[Path]:
@@ -145,21 +165,21 @@ class Services:
         # Windows has no ``sh``.  PID 1 needs no tie (its death ends its PID namespace)
         # and reaps no orphan: each watcher would stay a zombie in its service's group.
         tied = sys.platform != "win32" and os.getpid() != 1
-        with self.lock:
-            if self.stopping.is_set():
-                return None
-            try:
-                log_dir.mkdir(parents=True, exist_ok=True)
-                with open(log_dir / f"{path.name}.log", "ab") as log:
-                    proc: subprocess.Popen[bytes] = popen_process_group(
-                        ["sh", "-c", TIED, "service", str(path)] if tied else [str(path)],
-                        stdin=subprocess.PIPE if tied else subprocess.DEVNULL,
-                        stdout=log,
-                        stderr=subprocess.STDOUT,
-                        cwd=str(home),
-                        env={**os.environ, "KISS_HOME": str(home)},
-                    )
-            except OSError as exc:
-                logger.warning("Service %s could not start: %s", path.name, exc)
-                return None
-            return proc
+        try:
+            log_dir.mkdir(parents=True, exist_ok=True)
+            # The log is opened before the lock is taken: ``stop`` needs the
+            # lock, and must not wait for a file system.
+            with open(log_dir / f"{path.name}.log", "ab", opener=_open_log) as log, self.lock:
+                if self.stopping.is_set():
+                    return None
+                return popen_process_group(
+                    ["sh", "-c", TIED, "service", str(path)] if tied else [str(path)],
+                    stdin=subprocess.PIPE if tied else subprocess.DEVNULL,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    cwd=str(home),
+                    env={**child_environ(), "KISS_HOME": str(home)},
+                )
+        except OSError as exc:
+            logger.warning("Service %s could not start: %s", path.name, exc)
+            return None

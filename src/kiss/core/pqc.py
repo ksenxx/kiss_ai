@@ -613,22 +613,3 @@ def derive_key(secret: bytes, context: bytes) -> bytes:
         raise ValueError("a key cannot be derived from an empty secret")
     hkdf = HKDF(algorithm=hashes.SHA384(), length=_KEY_SIZE, salt=None, info=context)
     return hkdf.derive(secret)
-
-
-def inventory() -> dict[str, str]:
-    """Return the algorithm used for each purpose, for a report or a settings line."""
-    return {
-        "key establishment": "ML-KEM-1024 (FIPS 203)",
-        "public-key encryption": (
-            "HPKE base mode (RFC 9180) with ML-KEM-1024, HKDF-SHA384 and AES-256-GCM"
-        ),
-        "digital signature": "ML-DSA-87 (FIPS 204), pure",
-        "symmetric encryption": "AES-256-GCM (FIPS 197, SP 800-38D)",
-        "stream encryption": (
-            "STREAM (Hoang, Reyhanitabar, Rogaway, Vizar 2015) of 64 KiB segments with "
-            "AES-256-GCM, the content key sealed with the public-key encryption"
-        ),
-        "hashing": "SHA-384 (FIPS 180-4)",
-        "key derivation": "HKDF-SHA384 (RFC 5869)",
-        "random tokens": "256 bits from the operating system's random source",
-    }

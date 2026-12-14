@@ -440,13 +440,16 @@ def test_discord_bot_token_whose_metadata_cannot_land_keeps_the_sign_in(
     tools = auth_tools(DiscordAgent())
     _approve(_start(tools))
     assert json.loads(tools["finish_discord_auth"]())["ok"] is True
+    # The user marker and the id that pairs the profile with its webhook file: no secret.
+    before = json.loads(discord_config.path.read_text())
+    assert before == {"auth_mode": "user", "sign_in": before["sign_in"]}
     lock = _block_config_lock(discord_config.path)
     try:
         result = json.loads(tools["authenticate_discord"](bot_token=_BOT_TOKEN))
     finally:
         lock.rmdir()
     assert result["ok"] is False
-    assert json.loads(discord_config.path.read_text()) == {"auth_mode": "user"}
+    assert json.loads(discord_config.path.read_text()) == before
     fresh = DiscordAgent()._backend
     assert fresh._user_auth
     assert json.loads(fresh.list_guilds())["ok"] is True

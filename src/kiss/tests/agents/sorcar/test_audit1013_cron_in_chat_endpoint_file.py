@@ -25,7 +25,7 @@ from kiss.agents.sorcar.sea_settings import execute_python_file
 
 
 def _job() -> dict[str, object]:
-    return {"id": "abcd1234", "name": "hi", "prompt": "say hi", "in_chat": True, "max_budget": 0}
+    return {"id": "abcd1234", "name": "hi", "prompt": "say hi", "in_chat": True}
 
 
 @pytest.mark.parametrize("synthetic_copy", [False, True])
@@ -42,7 +42,7 @@ def test_in_chat_job_error_names_the_recorded_endpoint(
         assert module["_daemon_endpoint_file"] is None  # the copy's own global is unset
     run_dir = tmp_path / "run"
     run_dir.mkdir()
-    status, text = module["_run_in_chat_job"](_job(), "say hi", run_dir, 5.0)
+    status, text = module["_run_in_chat_job"](_job(), "say hi", run_dir)
     assert status == "error"
     assert text is not None
     assert f"Cannot connect to the sorcar daemon: no endpoint file at {recorded}" in text

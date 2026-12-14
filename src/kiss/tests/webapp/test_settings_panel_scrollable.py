@@ -9,29 +9,33 @@ row, API-key rows, custom-endpoint/headers, the Update / Server-reset
 buttons, etc.) the bottom of the form was clipped off-screen.  The user
 could not reach those controls because the panel itself did not scroll.
 
-Root cause: ``#settings-panel`` is a fixed-position flex column with
-``overflow-y: auto``, but its only child is ``.sidebar-section`` whose
-shared rule (added back when the History / Frequent tabs used it) sets
-``flex: 1`` + ``overflow: hidden`` + ``min-height: 0``.  That made the
-child grow to exactly the parent's height and clip everything past it,
-so ``#settings-panel`` never had any overflow to scroll over.
+Root cause: ``#settings-panel`` was then a fixed-position flex column
+with ``overflow-y: auto``, but its only child is ``.sidebar-section``
+whose shared rule (added back when the History / Frequent tabs used it)
+sets ``flex: 1`` + ``overflow: hidden`` + ``min-height: 0``.  That made
+the child grow to exactly the parent's height and clip everything past
+it, so ``#settings-panel`` never had any overflow to scroll over.
 
-The settings scroll in that ``.sidebar-section`` now: the panel itself
-is a non-scrolling shell, so the restart confirmation floating over it
-(``#server-reset-confirm-modal``, absolute over the panel) stays in
-view while the settings scroll instead of scrolling away with them
-(the section is the scroller, ``overflow: auto``, not a clipper).
+The settings scroll in that ``.sidebar-section`` now (the section is
+the scroller, ``overflow: auto``, not a clipper).  The panel itself is
+a non-scrolling shell: a row in the flow of the chat pane, at most 60%
+of the window high.  The restart question
+(``#server-reset-confirm-modal``) does not float over that shell any
+more: it unfolds in the flow of the settings, under the row of the
+Reset Server button, and scrolls with them.
 
 This test boots a real headless Chromium via Playwright, loads the
-actual ``media/main.css`` and the actual ``<div id="settings-panel">``
+actual ``media/main.css`` and the actual ``<div id="settings-panel" …>``
 markup extracted from ``media/chat.html``, sizes the viewport so the
 form is guaranteed taller than the panel, and asserts that the
 settings' scroller (the panel's section):
 
-* reports ``scrollHeight > clientHeight`` (its content overflows), and
-* moves its ``scrollTop`` when the user (or JS) tries to scroll it.
+* reports ``scrollHeight > clientHeight`` (its content overflows),
+* moves its ``scrollTop`` when the user (or JS) tries to scroll it, and
+* shows the form's last field in its visible box once scrolled to the
+  end.
 
-With the clipping section both assertions fail: nothing scrolls.
+With the clipping section the assertions fail: nothing scrolls.
 """
 
 from __future__ import annotations
@@ -53,7 +57,7 @@ _HTML = _MEDIA_DIR / "chat.html"
 
 
 def _extract_settings_panel_markup() -> str:
-    """Return the literal ``<div id="settings-panel">…</div>`` block.
+    """Return the literal ``<div id="settings-panel" …>…</div>`` block.
 
     Reads the actual shipped ``chat.html`` and balances the brace-
     equivalent ``<div>`` / ``</div>`` pairs from the opening tag of the
@@ -62,7 +66,7 @@ def _extract_settings_panel_markup() -> str:
     the test exercises the same DOM the user sees in the page.
     """
     src = _HTML.read_text(encoding="utf-8")
-    m = re.search(r'<div id="settings-panel">', src)
+    m = re.search(r'<div id="settings-panel"[^>]*>', src)
     assert m, "settings-panel div not found in chat.html"
     start = m.start()
     i = m.end()
@@ -90,6 +94,10 @@ def _build_test_page() -> str:
     depends on to concrete colours, and forces the settings panel to be
     visible by adding the ``open`` class.  No JavaScript is loaded so
     the test isolates layout / scrolling from any runtime behaviour.
+    The Custom Models subpanel, which holds the form's last field, is
+    unfolded the way a click on its header unfolds it (the ``hidden``
+    attribute of its body removed): folded, the field has no box to
+    measure.
     """
     css = _CSS.read_text(encoding="utf-8")
     panel = _extract_settings_panel_markup()
@@ -130,6 +138,7 @@ def _build_test_page() -> str:
   </div>
   <script>
     document.getElementById('settings-panel').classList.add('open');
+    document.getElementById('custom-models-body').hidden = false;
   </script>
 </body>
 </html>
@@ -155,8 +164,9 @@ def _measure_settings_panel(_browser, viewport_height: int) -> dict:
     the settings (the panel's section) to the bottom, and returns the
     relevant measurements
     (``clientHeight``, ``scrollHeight``, ``scrollTop`` after scrolling,
-    and the bounding box of the last interactive control inside the
-    form so the test can assert it is or isn't reachable).
+    the top and bottom edges of the scroller's box, and where the last
+    labelled field of the form lies before and after the scroll so the
+    test can assert it is or isn't reachable).
     """
     context = _browser.new_context(viewport={"width": 420, "height": viewport_height})
     try:
@@ -174,18 +184,25 @@ def _measure_settings_panel(_browser, viewport_height: int) -> dict:
                 .querySelector(':scope > .sidebar-section');
               p.scrollTop = 0;
               const initialScrollTop = p.scrollTop;
+              const headersInput = document.getElementById('cfg-custom-headers');
+              const headersTopAtStart = headersInput
+                ? headersInput.getBoundingClientRect().top
+                : null;
               p.scrollTo({top: 99999, behavior: 'instant'});
               const finalScrollTop = p.scrollTop;
-              const headersInput = document.getElementById('cfg-custom-headers');
               const headersRect = headersInput
                 ? headersInput.getBoundingClientRect()
                 : null;
+              const scrollerRect = p.getBoundingClientRect();
               return {
                 clientHeight: p.clientHeight,
                 scrollHeight: p.scrollHeight,
                 initialScrollTop: initialScrollTop,
                 finalScrollTop: finalScrollTop,
                 viewportHeight: window.innerHeight,
+                scrollerTop: scrollerRect.top,
+                scrollerBottom: scrollerRect.bottom,
+                headersTopAtStart: headersTopAtStart,
                 headersTop: headersRect ? headersRect.top : null,
                 headersBottom: headersRect ? headersRect.bottom : null,
               };
@@ -235,15 +252,26 @@ def test_settings_panel_last_field_reachable_via_scroll(_browser) -> None:
 
     ``#cfg-custom-headers`` is the last labelled input in the settings
     form (see ``media/chat.html``).  In a short viewport it starts
-    below the visible area; after scrolling the panel to the bottom it
-    must end up at or above the panel's bottom edge so the user can
-    actually click into it.
+    below the visible area; after scrolling the settings to the bottom
+    it must end up at or above the bottom edge of their scroller, which
+    itself ends inside the window, so the user can actually click into
+    it.
     """
     m = _measure_settings_panel(_browser, viewport_height=300)
     assert m["headersBottom"] is not None, "cfg-custom-headers missing"
-    assert m["headersBottom"] <= m["viewportHeight"] + 1, (
+    assert m["headersBottom"] > m["headersTop"], "cfg-custom-headers is not displayed"
+    assert m["headersTopAtStart"] >= m["scrollerBottom"], (
+        f"#cfg-custom-headers starts at y={m['headersTopAtStart']}, inside the "
+        f"settings' visible box (it ends at y={m['scrollerBottom']}): the "
+        "viewport is not short enough to exercise scrolling.  Adjust the test."
+    )
+    assert m["scrollerBottom"] <= m["viewportHeight"] + 1, (
+        f"The settings' scroller ends at y={m['scrollerBottom']}, below the "
+        f"viewport (y={m['viewportHeight']})."
+    )
+    assert m["headersBottom"] <= m["scrollerBottom"] + 1, (
         f"After scrolling, the bottom of #cfg-custom-headers is at "
-        f"y={m['headersBottom']} but the viewport ends at "
-        f"y={m['viewportHeight']} — the user cannot reach the last "
+        f"y={m['headersBottom']} but the settings' visible box ends at "
+        f"y={m['scrollerBottom']} — the user cannot reach the last "
         "control of the settings form."
     )

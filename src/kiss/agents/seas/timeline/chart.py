@@ -4,10 +4,12 @@
 # add your name here
 """The timeline of a task's sub-agents as an SVG Gantt chart (:func:`render`).
 
-One thin bar per sub-agent, in the order they started, on a time axis
-that starts when the task started; the bars are coloured by role, and
-pale when the history records no end for the sub-agent.  A dashed
-line marks a task update or an ``/ask`` question.  A shaded band is a
+Over the chart, a caption names the task and shows its whole prompt
+as it is, in as many lines as that takes.  One thin bar per
+sub-agent, in the order they started, on a time axis that starts
+when the task started; the bars are coloured by role, and pale when
+the history records no end for the sub-agent.  A dashed line marks a
+task update or an ``/ask`` question.  A shaded band is a
 :class:`~kiss.agents.seas.timeline.history.Wait` and a solid line is
 a message the user sent; each carries a number that a note under the
 chart explains, and the numbers of marks that fall close together
@@ -22,20 +24,25 @@ width, less what the font kerns: a pair such as ``Ta``, ``AV`` or
 ``11`` is set about a pixel closer than its two advances, and the
 text is stretched by that much.  The layout works with the same
 widths, so no text passes the right edge, whatever the history
-holds.  A viewer that ignores ``textLength``, as librsvg does, draws
-the widths of its own font instead.  Nothing binds the height of a
-text: the lines of text are 14 or 16 px apart, which holds the 11 px
-over and the 3 px under the baseline that these fonts take, and of
-the marks a font stacks on one character a text keeps two
-(:func:`_fit`).
+holds: a text is cut to the room it has (:func:`_fit`), the prompt
+is wrapped instead (:func:`_wrap`).  A viewer that ignores
+``textLength``, as librsvg does, draws the widths of its own font
+instead.  Nothing binds the height of a text: the lines of text are
+14 or 16 px apart, which holds the 11 px over and the 3 px under the
+baseline that these fonts take, and of the marks a font stacks on one
+character a text keeps two (:func:`_shown`).  The caption keeps them
+all, as the prompt has them: a tower of marks there is drawn over
+the lines next to it.
 """
 
 from __future__ import annotations
 
 import math
+import re
+from collections.abc import Iterator
 from html import escape
 from itertools import accumulate
-from unicodedata import category, east_asian_width
+from unicodedata import category, east_asian_width, iter_graphemes
 
 from kiss.agents.seas.timeline.history import MERGE, WAIT_MINUTES, Run
 
@@ -76,21 +83,38 @@ of Liberation Sans, which has the metrics of Arial, within a quarter of a thousa
 _MARK = ("Mn", "Me")
 """The Unicode categories of a mark drawn on the character before it."""
 
+_JOINERS = "\u200c\u200d"
+"""The zero-width non-joiner and joiner: they print nothing of their own and say how the
+character before them and the next are drawn (the letters of a Persian word apart, the
+parts of an emoji as one)."""
+
+_UNDRAWN = re.compile("[^\t -~\xa0-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
+"""What the caption leaves out of a line of the prompt: the control characters but the
+tab, which show nothing, and what XML cannot carry beside them (half a surrogate pair,
+U+FFFE, U+FFFF)."""
+
+_PARTS = re.compile(" +|[^ ]+")
+"""The spaces and the words of a line, in turn."""
+
 _TICK_MINUTES = (1, 2, 5, 10, 15, 30, 60, 120, 180, 240, 360, 720, 1440)
 
 
 def _advance(ch: str) -> int:
     """Return the advance width of the character *ch*, in thousandths of an em.
 
-    Known for printable ASCII (:data:`_ASCII`) and for the ellipsis a
-    cut text ends with, an em; stated for the rest: nothing for a mark
-    drawn on the character before it, an em for a wide character (CJK,
-    most emoji) and the advance of most lowercase letters for any
-    other.
+    Known for printable ASCII (:data:`_ASCII`), for the no-break
+    space, as wide as the space, and for the ellipsis a cut text ends
+    with, an em; stated for the rest: nothing for a mark drawn on the
+    character before it and for a format character (a joiner, a tag
+    of a flag, a mark of the writing direction), an em for a wide
+    character (CJK, most emoji) and the advance of most lowercase
+    letters for any other.
     """
     if " " <= ch <= "~":
         return _ASCII[ord(ch) - 32]
-    if category(ch) in _MARK:
+    if ch == "\xa0":
+        return _ASCII[0]
+    if category(ch) in (*_MARK, "Cf"):
         return 0
     return 1000 if ch == "…" or east_asian_width(ch) in ("W", "F") else 556
 
@@ -100,20 +124,29 @@ def _width(text: str) -> float:
     return sum(map(_advance, text)) * FONT_SIZE / 1000
 
 
-def _fit(text: str, room: float) -> str:
-    """Return *text* on one line, cut with an ellipsis to at most *room* px.
+def _shown(text: str) -> str:
+    """Return what the chart shows of *text*, on one line.
 
     Left out are the characters that do not print and, of the marks
-    on one character, those after the first :data:`MARKS`.
+    on one character, those after the first :data:`MARKS`; white
+    space of any kind and length is one space.  A joiner
+    (:data:`_JOINERS`) stays where it has a character before it to
+    join: without it another word or another emoji would be shown.
     """
-    shown = []
+    shown: list[str] = []
     marks = 0  # in a row, up to the character at hand
     for ch in text:
-        if ch.isprintable() or ch.isspace():
+        joins = ch in _JOINERS and shown and not shown[-1].isspace()
+        if ch.isprintable() or ch.isspace() or joins:
             marks = marks + 1 if category(ch) in _MARK else 0
             if marks <= MARKS:
                 shown.append(ch)
-    text = " ".join("".join(shown).split())
+    return " ".join("".join(shown).split())
+
+
+def _fit(text: str, room: float) -> str:
+    """Return :func:`_shown` of *text*, cut with an ellipsis to at most *room* px."""
+    text = _shown(text)
     if _width(text) <= room:
         return text
     limit = room * 1000 / FONT_SIZE - _advance("…")
@@ -121,17 +154,97 @@ def _fit(text: str, room: float) -> str:
     return text[:kept] + "…"
 
 
+def _whole(word: str, limit: float) -> Iterator[tuple[str, int]]:
+    """Yield the parts of *word* that a line keeps whole, each with its advance width.
+
+    A part is what is drawn as one, a grapheme cluster: a letter with
+    the marks on it, or a picture of several characters (two emoji
+    that a joiner makes one, an emoji in a skin tone, the two letters
+    of a flag).  A cluster wider than *limit*, a line of its own, is
+    given one character at a time.
+    """
+    for cluster in map(str, iter_graphemes(word)):
+        advances = list(map(_advance, cluster))
+        if sum(advances) > limit:
+            yield from zip(cluster, advances)
+        else:
+            yield cluster, sum(advances)
+
+
+def _pieces(word: str) -> list[str]:
+    """Return *word* in pieces of at most :data:`WIDTH` px, each as long as that allows.
+
+    A piece ends between two characters that are drawn apart, never
+    inside what is drawn as one (:func:`_whole`).
+    """
+    limit = WIDTH * 1000 / FONT_SIZE
+    pieces = []
+    piece: list[str] = []
+    units = 0  # the advance width of the piece at hand
+    for part, advance in _whole(word, limit):
+        if units + advance > limit:
+            pieces.append("".join(piece))
+            piece, units = [], 0
+        piece.append(part)
+        units += advance
+    pieces.append("".join(piece))
+    return pieces
+
+
+def _blank(line: str) -> bool:
+    """Return whether *line* shows nothing: all of it is white space or takes no room."""
+    return not any(_advance(ch) for ch in line if not ch.isspace())
+
+
+def _wrap(text: str) -> list[str]:
+    """Return *text* as it is, in lines of at most :data:`WIDTH` px.
+
+    A line of *text* keeps its indentation and the spaces between
+    its words, a tab as the spaces up to the next tab stop (eight
+    columns apart); only what :data:`_UNDRAWN` names is left out.
+    Nothing is cut: a line of *text* that is too wide goes on in the
+    next line, from the word that passes the width, and a word wider
+    than a line of its own from the character that does, with all
+    that is drawn as one with it (:func:`_pieces`).  So does the
+    first word of an indented line that the indentation leaves too
+    little room for: the indentation stays before it, since a line
+    of code means something else without it.  The spaces a line ends
+    with are not drawn, and neither is an indentation wider than a
+    line; a line that shows nothing is left out (:func:`_blank`).
+    The time this takes grows with the length of *text* and no
+    faster, whatever its words are.
+    """
+    lines = []
+    for paragraph in text.splitlines():
+        line = ""  # with the spaces after its last word
+        for part in _PARTS.findall(_UNDRAWN.sub("", paragraph).expandtabs()):
+            if part[0] == " " or _width(line + part) <= WIDTH:
+                line += part
+                continue
+            if _blank(line) and _width(line) <= WIDTH:
+                part, line = line + part, ""  # the word is broken after its indentation
+            *full, last = _pieces(part)
+            lines += [line.rstrip(), *full]
+            line = last
+        lines.append(line.rstrip())
+    return [line for line in lines if not _blank(line)]
+
+
 def _text(x: float, y: float, text: str) -> str:
     """Return the ``<text>`` of *text* at (*x*, *y*), bound to its width.
 
     ``textLength`` makes the viewer draw the text as wide as the
     layout takes it to be (:func:`_width`), and never past
-    :data:`EDGE`.
+    :data:`EDGE`.  ``xml:space`` makes it draw every space the
+    layout counted: the indentation of a line of the prompt and the
+    spaces between its words, which a viewer otherwise draws as one
+    or as none.  A viewer reads it off the ``<text>`` itself, not off
+    the ``<svg>`` around it.
     """
     x = round(x, 1)  # as it is written, so that what is left before EDGE is exact
     return (
         f'<text x="{x:.1f}" y="{y:.1f}" textLength="{min(_width(text), EDGE - x):.1f}" '
-        f'lengthAdjust="spacingAndGlyphs">{escape(text)}</text>'
+        f'lengthAdjust="spacingAndGlyphs" xml:space="preserve">{escape(text)}</text>'
     )
 
 
@@ -211,6 +324,10 @@ def _legend(entries: list[tuple[str, str]], y: float) -> tuple[list[str], float]
 def render(run: Run) -> str:
     """Return the SVG timeline of *run*; every agent of it has its role.
 
+    The caption over the chart is the task and its whole prompt as it
+    is, in as many lines as that takes (:func:`_wrap`), and a line
+    that says what the rows are; the chart starts under it.
+
     Args:
         run: The run, with at least one agent and at most
             ``len(PALETTE)`` roles beside the merge resolver's.
@@ -232,16 +349,18 @@ def render(run: Run) -> str:
         labels.append((x, label))
         notes.append(_fit(f"{number}: {note}", WIDTH))
     lanes = _lanes(labels)
-    top = 24 + 14 * (max(lanes, default=-1) + 1)  # of the first bar, under the stacked labels
-    row = min(18.0, max(2.0, ROWS_HEIGHT / len(run.agents)))
-    bottom = top + len(run.agents) * row + 16
     count = len(run.agents)
-    title = f"Task {run.task_id[:8]}: {count} sub-agent{'s' * (count != 1)}, one row each"
-    body = [_text(LEFT, 14, _fit(title + ", in start order", WIDTH))]
+    caption = _wrap(f"Task {run.task_id[:8]}: {run.prompt}")
+    caption.append(f"{count} sub-agent{'s' * (count != 1)}, one row each, in start order")
+    body = [_text(LEFT, 14 + LINE * index, line) for index, line in enumerate(caption)]
+    head = LINE * len(caption) - 2  # the baseline of the last line of the caption
+    top = head + 10 + 14 * (max(lanes, default=-1) + 1)  # of the first bar, under the labels
+    row = min(18.0, max(2.0, ROWS_HEIGHT / count))
+    bottom = top + count * row + 16
     over = []  # drawn over the bars, as the bands are drawn under them
     for (start, end, _), (label_x, label), lane in zip(marks, labels, lanes):
         x = _x(run, start)
-        y = 30 + 14 * lane
+        y = head + 16 + 14 * lane
         if end > start:
             body.append(
                 f'<rect x="{x:.1f}" y="{y - 11}" width="{_x(run, end) - x:.1f}" '

@@ -8,20 +8,20 @@
 // settings override the product's (the daemon half is
 // kiss/agents/sorcar/projects.py).  A panel has the look of the
 // Settings sheet: name, description, then one row with the max
-// budget, the default model and the default working directory, the
-// check boxes two to a row, the API keys, then Cancel and Save, and a
-// pin button at its top right corner.  A shared project says so in a
-// line at the top of its panel; one another user shared is shown, not
-// edited (paintAccess).
+// budget, the default model and the default working directory, a row
+// with the fallback model of a request a model refuses, the check
+// boxes two to a row, the API keys, then Cancel and Save, and a pin
+// button at its top right corner.
+// @@singularity:sharing-note@@
 //
 //   const view = ProjectsView.create(host, {
 //     api,                 // saveProject / deleteProject / setProjectPinned
 //     wirePickField,       // (button, kind, value): show the model
-//                          // ('model') or the folder ('folder') in the
-//                          // button, which opens the list to pick from
+//                          // ('model', 'fallback') or the folder
+//                          // ('folder') in the button, which opens
+//                          // the list to pick from
 //     dressSecretInput,    // (input, noun): mask a key box, add its eye toggle
-//     shareText,           // (project): what the mark of a shared project
-//                          // says, '' for one that is not shared
+// @@singularity:share-text-dep@@
 //     close,               // (): close the page's tab, content window too
 //   });
 //   view.update({projects, config, apiKeys})  -> repaint
@@ -40,14 +40,15 @@
 // opened next shows it again.
 //
 // A panel is pre-filled with the product's settings overlaid with what
-// the project overrides; its default folder and default model show
-// the project's own or, written out, the ones of the Settings sheet:
-// the chats of a project that names none run in that folder and on
-// that model.  Save sends what the project overrides and what the user
-// edited (collectSettings); the daemon keeps of it only what differs
-// from the product's settings, so a project follows the Settings
-// sheet again once its folder or its model is set to the sheet's.
-// A field the user left
+// the project overrides; its default folder, default model and
+// fallback model show the project's own or, written out, the ones of
+// the Settings sheet: the chats of a project that names none run in
+// that folder and on that model, and continue on that fallback model
+// when theirs refuses a request.  Save sends what the project
+// overrides and what the user edited (collectSettings); the daemon
+// keeps of it only what differs from the product's settings, so a
+// project follows the Settings sheet again once its folder, its model
+// or its fallback model is set to the sheet's.  A field the user left
 // alone is not sent, so it keeps following them: such a field is
 // filled again whenever the settings change, unsaved edits elsewhere
 // in the panel or not (paintSettings).
@@ -59,15 +60,15 @@
     (global.__BRAND__ && global.__BRAND__.productName) || 'KISS Sorcar';
 
   // The check boxes of the Settings sheet's grid, by the settings key
-  // each holds: two to a row, three rows (main.css .config-toggles).
+  // each holds: two to a row (main.css .config-toggles).
   const CHECKBOXES = [
     ['use_web_browser', 'Use web tools'],
     ['use_memory', 'Use persistent memory'],
     ['compaction', 'Compaction'],
     ['summaries', 'Show/hide summaries'],
     ['chrome_bridge', 'Drive my Chrome'],
-    // Stored under the name of the one sound there was at first.
-    ['victory_sound', 'Play chat send/receive sounds'],
+    ['send_sound', 'Play message sent sound'],
+    ['finish_sound', 'Play chat finished sound'],
   ];
 
   // The collapsible groups of the Settings sheet: [title, key fields,
@@ -79,11 +80,6 @@
       'API Keys',
       [
         ['ANTHROPIC_API_KEY', 'Anthropic API Key', 'Enter Anthropic API key'],
-        [
-          'ANTHROPIC_WORKSPACE_ID',
-          'Anthropic Workspace ID (identity-linked keys only)',
-          'wrkspc_...',
-        ],
         ['OPENAI_API_KEY', 'OpenAI API Key', 'Enter OpenAI API key'],
         ['GEMINI_API_KEY', 'Gemini API Key', 'Enter Gemini API key'],
         [
@@ -225,7 +221,7 @@
   }
 
   const PANEL_MARKUP =
-    '<p class="project-sharing" hidden></p>' +
+    // @@singularity:sharing-line-markup@@
     '<button type="button" class="project-pin-btn" aria-pressed="false">' +
     PIN_SVG +
     '</button>' +
@@ -245,6 +241,13 @@
     '<div class="pick-field"><button type="button" class="pick-field-btn project-model" aria-haspopup="true" aria-label="Default model"></button></div></div>' +
     '<div class="config-label">Default working directory' +
     '<div class="pick-field"><button type="button" class="pick-field-btn project-workdir" aria-haspopup="true" aria-label="Default working directory"></button></div></div>' +
+    '</div>' +
+    // The model a task of the project continues on when its own
+    // refuses a request on content policy: the same widget, in a row
+    // of its own as in the Settings sheet.
+    '<div class="config-defaults-row">' +
+    '<div class="config-label config-label-wide">Fallback model on a content-policy refusal' +
+    '<div class="pick-field"><button type="button" class="pick-field-btn project-fallback-model" aria-haspopup="true" aria-label="Fallback model on a content-policy refusal" title="The model a task of this project continues on when its own model refuses a request on content policy."></button></div></div>' +
     '</div>' +
     '<div class="config-toggles">' +
     CHECKBOXES.map(checkboxMarkup).join('') +
@@ -271,13 +274,18 @@
     '.</p><div class="projects-new-slot"></div>' +
     '<p class="projects-empty">No projects yet.</p><div class="projects-list"></div></div>';
 
+  // The buttons of a panel that open a list to pick from: the button,
+  // the kind of its list (wirePickField of main.js) and its setting.
+  const PICK_FIELDS = [
+    ['.project-model', 'model', 'default_model'],
+    ['.project-fallback-model', 'fallback', 'refusal_fallback_model'],
+    ['.project-workdir', 'folder', 'default_work_dir'],
+  ];
+
   // What the lock of the New project panel disables: all but Cancel.
   const LOCKED = 'input, textarea, select, button:not(.project-cancel)';
 
-  // What a panel shows to the owner of its project alone: the pin, the
-  // API keys and the buttons that change or delete the project.
-  const OWNERS =
-    '.project-pin-btn, .config-divider, .config-subpanel, .project-actions';
+  // @@singularity:owners-selector@@
 
   // Shown in a panel whose save was out when the connection dropped.
   const UNCONFIRMED =
@@ -291,26 +299,56 @@
 
   /**
    * A settings panel: the New project panel (`project` null) or the
-   * panel of an existing project.  `dirty`: the user edited a field
-   * since the last paint or the last save; `edited`: the fields the
-   * user edited since the panel was last painted whole; `requestId`:
-   * the save that is out.  Its masked key boxes get the eye toggle of
+   * panel of an existing project, `project` as the daemon last listed
+   * it (`listed`) or as the save the daemon took since left it
+   * (onSaved).  `dirty`: the user edited a field since the last paint
+   * or the last save; `edited`: the fields the user edited since the
+   * panel was last painted whole or saved; `requestId`: the save that
+   * is out; `sent`: the edited fields that save carries; `submitted`:
+   * the project it sent.  Its masked key boxes get the eye toggle of
    * the Settings sheet's (`dressSecretInput` of main.js), named as
-   * there: the workspace id is an identifier, not a key.
+   * there.
    */
   function makePanel(project, dressSecretInput) {
     const el = document.createElement('section');
     el.className = 'project-panel';
     el.innerHTML = PANEL_MARKUP;
     for (const input of el.querySelectorAll('input[type="password"]')) {
-      dressSecretInput(
-        input,
-        input.dataset.key === 'ANTHROPIC_WORKSPACE_ID'
-          ? 'workspace ID'
-          : 'API key',
-      );
+      dressSecretInput(input, 'API key');
     }
-    return {el, project, dirty: false, edited: new Set(), requestId: ''};
+    return {
+      el,
+      project,
+      listed: project,
+      dirty: false,
+      edited: new Set(),
+      requestId: '',
+      sent: new Set(),
+      submitted: null,
+    };
+  }
+
+  /**
+   * The fields of the save *panel* has out are unsaved edits again: the
+   * save was refused or lost, or another save takes them along.
+   */
+  function reclaimSent(panel) {
+    for (const edit of panel.sent) panel.edited.add(edit);
+    panel.sent.clear();
+  }
+
+  /**
+   * The name or the description (*key*) *panel*'s save sends: the box's
+   * text when the user edited it (since the last paint, a save still
+   * out included) or the project is new, else the panel's project's
+   * (as last listed, or as last saved).  The boxes of a form with
+   * unsaved edits are not repainted (repaintPanel), so one the user
+   * left alone may show a text another page has replaced since.
+   */
+  function textToSave(panel, selector, key) {
+    const box = field(panel, selector);
+    const typed = panel.edited.has(box) || panel.sent.has(box);
+    return panel.project && !typed ? panel.project[key] : box.value.trim();
   }
 
   /** The one element of *panel* that matches *selector*. */
@@ -340,6 +378,18 @@
     field(panel, '.project-name').focus();
   }
 
+  /**
+   * The controls of *panel*'s form that a lock disables (LOCKED).  The
+   * folder dialog of main.js (#folder-picker) opens inside a panel,
+   * under its "Default working directory", and stays open beside the
+   * form: its boxes and buttons are none of the form's.
+   */
+  function formControls(panel) {
+    return Array.from(panel.el.querySelectorAll(LOCKED)).filter(
+      control => !control.closest('#folder-picker'),
+    );
+  }
+
   /** Show *text* as *panel*'s error line; '' hides the line. */
   function showError(panel, text) {
     const line = field(panel, '.project-error');
@@ -356,29 +406,40 @@
   }
 
   /**
-   * Fill *panel*'s settings fields (the budget, the model, the folder,
-   * the check boxes and the keys) with the product's settings overlaid
-   * with what its project overrides; the model and the folder show the
-   * project's own, else the ones of the Settings sheet (the page's
-   * `config.default_model` and `config.default_work_dir`), written
-   * out either way.  A field the user edited keeps the edit; the
-   * others follow the settings as the page last heard of them.
+   * What *panel*'s project overrides: nothing, for a new project.  A
+   * project saved when one box stood for both chat sounds stored that
+   * box as `victory_sound`: it reads as the project's choice for each
+   * of the two sounds it does not name, and Save stores those two in
+   * its place (collectSettings).
+   */
+  function ownSettings(panel) {
+    const own = Object.assign({}, panel.project && panel.project.settings);
+    const both = own.victory_sound;
+    delete own.victory_sound;
+    return both === undefined
+      ? own
+      : Object.assign({send_sound: both, finish_sound: both}, own);
+  }
+
+  /**
+   * Fill *panel*'s settings fields (the budget, the models, the
+   * folder, the check boxes and the keys) with the product's settings
+   * overlaid with what its project overrides; the model, the fallback
+   * model and the folder show the project's own, else the ones of the
+   * Settings sheet (the page's `config.default_model`,
+   * `config.refusal_fallback_model` and `config.default_work_dir`),
+   * written out either way.  A field the user edited keeps the edit;
+   * the others follow the settings as the page last heard of them.
    */
   function paintSettings(panel, page) {
-    const own = panel.project ? panel.project.settings : {};
+    const own = ownSettings(panel);
     const settings = Object.assign({}, page.config, own);
     const keys = Object.assign({}, page.apiKeys, own.api_keys);
-    const model = field(panel, '.project-model');
-    if (!panel.edited.has(model)) {
-      page.deps.wirePickField(model, 'model', settings.default_model || '');
-    }
-    const workDir = field(panel, '.project-workdir');
-    if (!panel.edited.has(workDir)) {
-      page.deps.wirePickField(
-        workDir,
-        'folder',
-        settings.default_work_dir || '',
-      );
+    for (const [selector, kind, setting] of PICK_FIELDS) {
+      const button = field(panel, selector);
+      if (!panel.edited.has(button)) {
+        page.deps.wirePickField(button, kind, settings[setting] || '');
+      }
     }
     const budget = field(panel, '.project-max-budget');
     if (!panel.edited.has(budget)) {
@@ -426,31 +487,7 @@
     else paintPanel(panel, page);
   }
 
-  /**
-   * Show the panel of a project as the user's access to it allows.
-   * The line at its top says with how many users the project is
-   * shared, or who shared it and how (`shareText` of main.js).  A
-   * project another user shared (`access` "read" or "full") is shown,
-   * not edited: its fields are disabled, and it has no pin, no API
-   * keys and no Delete, Cancel and Save.  The line says why.
-   */
-  function paintAccess(panel, page) {
-    const project = panel.project;
-    const line = field(panel, '.project-sharing');
-    const guest = project.access === 'read' || project.access === 'full';
-    const shared = page.deps.shareText(project);
-    line.textContent = guest
-      ? shared + '. Only its owner can change its settings.'
-      : shared;
-    line.hidden = !line.textContent;
-    panel.el.classList.toggle('project-shared', guest);
-    for (const control of panel.el.querySelectorAll(LOCKED)) {
-      control.disabled = guest;
-    }
-    for (const part of panel.el.querySelectorAll(OWNERS)) {
-      part.hidden = guest;
-    }
-  }
+  // @@singularity:paint-access@@
 
   /**
    * Lock or unlock the form of the New project panel.  It is locked
@@ -459,7 +496,7 @@
    * second project.  Cancel stays.
    */
   function lockForm(panel, locked) {
-    for (const control of panel.el.querySelectorAll(LOCKED)) {
+    for (const control of formControls(panel)) {
       control.disabled = locked;
     }
   }
@@ -474,15 +511,14 @@
    * the project's.
    */
   function collectSettings(panel, page) {
-    const own = panel.project ? panel.project.settings : {};
+    const own = ownSettings(panel);
     const settings = Object.assign({}, own, {
       api_keys: Object.assign({}, own.api_keys),
     });
-    const model = field(panel, '.project-model');
-    if (panel.edited.has(model)) settings.default_model = model.dataset.value;
-    const workDir = field(panel, '.project-workdir');
-    if (panel.edited.has(workDir))
-      settings.default_work_dir = workDir.dataset.value;
+    for (const [selector, , setting] of PICK_FIELDS) {
+      const button = field(panel, selector);
+      if (panel.edited.has(button)) settings[setting] = button.dataset.value;
+    }
     // A number box holds a number or nothing, which follows the product.
     const budget = field(panel, '.project-max-budget');
     if (panel.edited.has(budget)) {
@@ -492,10 +528,12 @@
     for (const box of panel.el.querySelectorAll('input[data-setting]')) {
       if (panel.edited.has(box)) settings[box.dataset.setting] = box.checked;
     }
-    // The chat sounds are a preference of this browser, not a setting
-    // of the product: the project keeps it only while it differs.
-    if (settings.victory_sound === !!page.config.victory_sound)
-      delete settings.victory_sound;
+    // The two chat sounds are a preference of this browser (main.js
+    // chatSoundEnabled), not a setting of the product: the project
+    // keeps its choice for a sound only while it differs.
+    for (const sound of ['send_sound', 'finish_sound']) {
+      if (settings[sound] === !!page.config[sound]) delete settings[sound];
+    }
     for (const input of panel.el.querySelectorAll('input[data-key]')) {
       if (panel.edited.has(input))
         settings.api_keys[input.dataset.key] = input.value.trim();
@@ -544,14 +582,20 @@
         const panel =
           this.panels.get(project.id) ||
           makePanel(project, this.deps.dressSecretInput);
-        panel.project = project;
+        // A repaint for the settings lists the project the page had:
+        // it is older than the one of a panel whose save the daemon
+        // took since (onSaved).
+        if (project !== panel.listed) {
+          panel.listed = project;
+          panel.project = project;
+        }
         kept.set(project.id, panel);
         // Moved only when out of place: a move takes the focus away.
         const at = list.children[index] || null;
         if (at !== panel.el) list.insertBefore(panel.el, at);
         if (panel.dirty || panel.requestId) paintPin(panel, project.isPinned);
         repaintPanel(panel, this);
-        paintAccess(panel, this);
+        // @@singularity:paint-access-call@@
       }
       for (const [id, panel] of this.panels) {
         if (!kept.has(id)) panel.el.remove();
@@ -597,8 +641,10 @@
 
     /**
      * A `projectSaved` reply: the save of the panel that asked is over,
-     * and a new project's closes the page.  What the user typed into a
-     * project's panel since the save was sent stays an unsaved edit.
+     * and a new project's closes the page.  What the save sent is the
+     * panel's project until the list the daemon sends next replaces it
+     * (update), for Cancel and another Save to start from; what the
+     * user typed since the save was sent stays an unsaved edit.
      *
      * @param {{requestId: string}} ev The reply.
      */
@@ -606,7 +652,12 @@
       const panel = this.panelOfRequest(ev.requestId);
       if (!panel) return;
       panel.requestId = '';
-      if (panel === this.newPanel) this.deps.close();
+      if (panel === this.newPanel) {
+        this.deps.close();
+        return;
+      }
+      panel.project = Object.assign({}, panel.project, panel.submitted);
+      panel.sent.clear();
     }
 
     /**
@@ -657,6 +708,7 @@
     refuse(panel, text) {
       panel.requestId = '';
       panel.dirty = true;
+      reclaimSent(panel);
       if (!panel.project) lockForm(panel, false);
       paintSettings(panel, this);
       showError(panel, text);
@@ -736,13 +788,14 @@
     /**
      * Send *panel*'s form to the daemon; a form without a name is not
      * sent.  What is sent is no unsaved edit: only what is typed from
-     * now on is one.  The New project panel's form is locked until the
-     * daemon answers (lockForm).
+     * now on is one.  The edits of a save still out go along: its
+     * answer is no longer the panel's.  The New project panel's form
+     * is locked until the daemon answers (lockForm).
      *
      * @param {object} panel The panel whose Save was pressed.
      */
     save(panel) {
-      const name = field(panel, '.project-name').value.trim();
+      const name = textToSave(panel, '.project-name', 'name');
       if (!name) {
         showError(panel, 'A project needs a name.');
         field(panel, '.project-name').focus();
@@ -752,14 +805,18 @@
       saves += 1;
       panel.requestId = 'project-save-' + saves;
       panel.dirty = false;
+      reclaimSent(panel);
       const project = {
         name,
-        description: field(panel, '.project-description').value.trim(),
+        description: textToSave(panel, '.project-description', 'description'),
         settings: collectSettings(panel, this),
       };
       if (panel.project) project.id = panel.project.id;
       else project.isPinned = pinShown(panel);
       this.deps.api.saveProject({project, requestId: panel.requestId});
+      panel.sent = panel.edited;
+      panel.edited = new Set();
+      panel.submitted = project;
       if (!panel.project) lockForm(panel, true);
     }
 
@@ -772,6 +829,7 @@
      */
     cancel(panel) {
       panel.requestId = '';
+      panel.sent.clear();
       if (panel.project) paintPanel(panel, this);
       else this.deps.close();
     }

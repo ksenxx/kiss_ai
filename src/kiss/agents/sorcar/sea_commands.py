@@ -42,7 +42,9 @@ The registry is built from four sources, in decreasing precedence:
    and lines starting with ``#`` are ignored; ``~`` and environment
    variables in a folder path are expanded.
 3. ``src/kiss/agents/seas/`` (the bundled SEAs that extend Sorcar
-   itself, e.g. ``/merge``; discovered through ``kiss.agents.seas``).
+   itself, e.g. ``/merge``; discovered through ``kiss.agents.seas``),
+   then the ``seas`` folder of the private package, in an installation
+   that has it (:mod:`kiss.core.singularity`).
    Any ``SEAS.md`` folder that ships a file of the same name replaces
    the bundled one.
 4. The built-in SEAs of :data:`BUILTIN_COMMANDS` (``/cron``,
@@ -75,6 +77,7 @@ one is dropped instead of published.
 
 from __future__ import annotations
 
+import contextvars
 import dis
 import functools
 import importlib.abc
@@ -114,7 +117,7 @@ from kiss.agents.sorcar.sea_settings import (
     safe_message,
     script_name,
 )
-from kiss.core import guard_proxy, guest
+from kiss.core import guard_proxy, guest, singularity
 from kiss.core.config import machine_home
 from kiss.core.llm_reply import LLMReply
 from kiss.core.locked import locked, locked_call
@@ -175,9 +178,20 @@ _lock = threading.RLock()
 # does not self-deadlock.
 _notify_lock = threading.RLock()
 
+
+@dataclass(eq=False)
+class _Subscription:
+    """One :func:`subscribe` call: its callback, and whether :func:`unsubscribe` has not
+    removed it since.  A delivery under way reads ``active`` before it calls the callback,
+    and a later subscription of the same callback is another object."""
+
+    callback: Callable[[list[str]], None]
+    active: bool = True
+
+
 # Callbacks invoked (under ``_notify_lock`` but outside ``_lock``)
 # whenever the registry changes.
-_subscribers: list[Callable[[list[str]], None]] = []
+_subscribers: list[_Subscription] = []
 
 # Last snapshot broadcast to subscribers.  Deduplicates identical
 # rescans so the daemon does not spam clients with unchanged lists.
@@ -192,6 +206,11 @@ _last_broadcast: tuple[str, ...] | None = ()
 # and is dropped, so the registry never goes back to an older scan.
 _scan_numbers = itertools.count(1)
 _published_scan = 0
+
+# The number of the rescan whose snapshot is ``_last_broadcast`` (guarded
+# by ``_lock``): the delivery of an earlier one ends, also when the names
+# of the two are the same (the sources changed and changed back).
+_broadcast_scan = 0
 
 # What the ``register_as_model()`` verdict cache watches of a
 # dependency of a SEA: the (mtime_ns, size, inode) of a file, the
@@ -335,6 +354,12 @@ def _seas_dir() -> Path | None:
     return _package_dir("kiss.agents.seas")
 
 
+def _private_seas_dir() -> Path | None:
+    """Return the on-disk path of the private package's ``seas`` dir, ``None`` in a release."""
+    package = singularity.module("seas")
+    return None if package is None else Path(package.__file__).parent
+
+
 def sea_script_in(sea_dir: Path) -> Path:
     """Return the path of the SEA script that *sea_dir* must contain.
 
@@ -417,11 +442,9 @@ GUEST_SEAS: dict[str, str] = {
     "sorcar": "the plain session: settings only",
     "write": _PROMPT_ONLY,
     "devtools": _PROMPT_ONLY,
-    "discover": _PROMPT_ONLY,
     "bestrouter": _ROUTER,
     "brbestrouter": _ROUTER,
     "orbestrouter": _ROUTER,
-    "ksrouter": _ROUTER,
     "sh": "its command runs through the Bash tool, in the guest's sandbox",
     "merge": "git through kiss.core.processes, in the guest's sandbox",
     "remember": _OWN_INSTRUCTIONS,
@@ -434,10 +457,13 @@ a guest runs one only when it reads no file, starts no program and
 opens no connection of its own, or does so through the tools and
 wrappers that check a guest (:mod:`kiss.core.guest`).  Every other
 bundled SEA does file, process or database work of its own (the paper
-and patent agents, ``coding``, ``rsi7d``, the memory jobs), reads a
-task by its id without asking whose it is (``ask``, ``task_update``),
+and patent agents, ``coding``, the memory jobs), answers from a
+task named by its id (``ask``, ``task_update``: their tool reads what
+the user it runs for may read, and no run of them is offered a guest),
 or works on the machine itself (``cron``, ``machine``, ``install``,
-the sync agents, ``ccxbestrouter``'s command-line models).
+the sync agents, ``ccxbestrouter``'s command-line models).  The private
+package lists the ones of its ``seas`` folder in its own ``GUEST_SEAS``
+(:func:`_private_guest_seas`).
 """
 
 GUEST_CONNECTORS = frozenset({
@@ -459,6 +485,12 @@ port or speaks from a C library or a protocol the guard does not see
 """
 
 
+def _private_guest_seas() -> dict[str, str]:
+    """Return the private package's own :data:`GUEST_SEAS`, empty in a release."""
+    package = singularity.module("seas")
+    return {} if package is None else package.GUEST_SEAS
+
+
 def _guest_script(sea_path: Path) -> Path | None:
     """Return the script the package ships that *sea_path* leads to, if a guest may run it.
 
@@ -468,7 +500,11 @@ def _guest_script(sea_path: Path) -> Path | None:
     """
     script = sea_path.resolve()
     name = script.parent.name
-    for folder, names in ((_seas_dir(), GUEST_SEAS), (_third_party_dir(), GUEST_CONNECTORS)):
+    for folder, names in (
+        (_seas_dir(), GUEST_SEAS),
+        (_private_seas_dir(), _private_guest_seas()),
+        (_third_party_dir(), GUEST_CONNECTORS),
+    ):
         if folder is None or name not in names:
             continue
         if script == sea_script_in(folder.resolve() / name):
@@ -478,9 +514,10 @@ def _guest_script(sea_path: Path) -> Path | None:
 
 def _not_for_guests(sea_path: Path) -> str:
     """Return the refusal of the SEA script *sea_path* for a guest of the machine."""
+    allowed = sorted({*GUEST_SEAS, *_private_guest_seas(), *GUEST_CONNECTORS})
     return (
         f"{sea_path.name} is not an agent a guest of this machine may run; "
-        f"a guest runs: {', '.join(sorted({*GUEST_SEAS, *GUEST_CONNECTORS}))}"
+        f"a guest runs: {', '.join(allowed)}"
     )
 
 
@@ -518,29 +555,36 @@ def _builtin_commands() -> dict[str, Path]:
     return out
 
 
-def _scan_sources(user_folders: Iterable[Path]) -> dict[str, Path]:
+def _scan_sources(user_folders: Iterable[Path], private: bool = True) -> dict[str, Path]:
     """Return ``{command_name: script_path}`` merged from every source, in registry precedence.
 
     The built-in scripts (:data:`BUILTIN_COMMANDS`), the bundled
-    ``seas/`` folder, *user_folders* (the ``SEAS.md`` folders, top line
-    first) and the bundled ``third_party_agents/`` folder, each source
-    overwriting the ones before it (:func:`refresh_registry`).
+    ``seas/`` folder, the private package's ``seas/`` folder (with
+    *private*, where it is installed), *user_folders* (the ``SEAS.md``
+    folders, top line first) and the bundled ``third_party_agents/``
+    folder, each source overwriting the ones before it
+    (:func:`refresh_registry`).
     """
     merged = _builtin_commands()
-    for folder in (_seas_dir(), *user_folders, _third_party_dir()):
+    private_dir = _private_seas_dir() if private else None
+    for folder in (_seas_dir(), private_dir, *user_folders, _third_party_dir()):
         if folder is not None:
             merged.update(_scan_folder(folder))
     return merged
 
 
-def bundled_commands() -> dict[str, Path]:
-    """Return ``{command_name: script_path}`` for every command the package ships.
+def bundled_commands(private: bool = True) -> dict[str, Path]:
+    """Return ``{command_name: script_path}`` for every command the checkout ships.
 
     The registry's sources and precedence (:func:`_scan_sources`)
-    without the user's ``SEAS.md`` folders: the deterministic list
-    ``sea docs`` renders.
+    without the user's ``SEAS.md`` folders.
+
+    Args:
+        private: Include the SEAs of the private package, where it is
+            installed.  ``False`` gives the same commands on every
+            machine: the deterministic list ``sea docs`` renders.
     """
-    return _scan_sources(())
+    return _scan_sources((), private)
 
 
 def _read_seas_md_folders() -> list[Path]:
@@ -596,7 +640,7 @@ def refresh_registry() -> list[str]:
     3. ``src/kiss/agents/seas/`` (the bundled Sorcar-extending SEAs).
 
     Concretely: the merge walks the sources from LOWEST precedence to
-    HIGHEST (the built-in scripts, bundled ``seas/``, then top-of-file
+    HIGHEST (the built-in scripts, bundled and private ``seas/``, then top-of-file
     SEAS.md entries, third-party last) and lets each source overwrite
     the previous one (:func:`_scan_sources`), so the highest source
     ends up in the registry.
@@ -646,33 +690,38 @@ def _publish(
     good.
     """
     try:
-        snapshot, callbacks = locked_call(_lock, _swap_registry, scan, merged, unless)
-        if callbacks:
-            locked_call(_notify_lock, _notify, snapshot, callbacks)
+        snapshot, subscriptions = locked_call(_lock, _swap_registry, scan, merged, unless)
+        if subscriptions:
+            locked_call(_notify_lock, _notify, scan, snapshot, subscriptions)
     except BaseException:
         locked_call(_lock, _forget_broadcast)
         raise
     return snapshot
 
 
-def _notify(snapshot: list[str], callbacks: list[Callable[[list[str]], None]]) -> None:
-    """Deliver *snapshot* to *callbacks* unless a later one was published since; the caller
-    holds ``_notify_lock``.  The later one's rescan delivers its own snapshot after this
-    lock is released; this one, delivered after it, would leave every subscriber on the
-    older list.  Checked before each callback: one that rescans (the lock is reentrant)
-    has delivered the later snapshot to them all by the time it returns."""
-    for cb in callbacks:
-        if not locked_call(_lock, _is_last_broadcast, snapshot):
+def _notify(scan: int, snapshot: list[str], subscriptions: list[_Subscription]) -> None:
+    """Deliver rescan *scan*'s *snapshot* to *subscriptions* unless a later one was published
+    since; the caller holds ``_notify_lock``.  The later one's rescan delivers its own
+    snapshot after this lock is released; this one, delivered after it, would leave every
+    subscriber on the older list.  Checked before each callback: one that rescans (the lock
+    is reentrant) has delivered the later snapshot to them all by the time it returns.  A
+    subscription removed since the snapshot was published (while the delivery waited for
+    the lock or for an earlier callback) is passed over."""
+    for subscription in subscriptions:
+        if not locked_call(_lock, _is_last_broadcast, scan):
             return
+        if not subscription.active:
+            continue
         try:
-            cb(list(snapshot))
+            subscription.callback(list(snapshot))
         except Exception:  # pragma: no cover - subscribers own errors
             logger.debug("SEA registry subscriber failed", exc_info=True)
 
 
-def _is_last_broadcast(snapshot: list[str]) -> bool:
-    """Whether *snapshot* is the last one published for delivery; the caller holds ``_lock``."""
-    return _last_broadcast == tuple(snapshot)
+def _is_last_broadcast(scan: int) -> bool:
+    """Whether rescan *scan* published the last snapshot for delivery; the caller holds
+    ``_lock``."""
+    return _broadcast_scan == scan
 
 
 def _forget_broadcast() -> None:
@@ -683,8 +732,8 @@ def _forget_broadcast() -> None:
 
 def _swap_registry(
     scan: int, merged: dict[str, Path], unless: threading.Event | None = None
-) -> tuple[list[str], list[Callable[[list[str]], None]]]:
-    """Replace the registry with rescan *scan*'s *merged*; return the snapshot and the callbacks.
+) -> tuple[list[str], list[_Subscription]]:
+    """Replace the registry with rescan *scan*'s *merged*; return the snapshot and whom to tell.
 
     A rescan that started before the last published one is stale: the
     registry is kept and nobody is notified.  Nor does a poller's
@@ -694,7 +743,7 @@ def _swap_registry(
     have gone on to another registry since (a test's, read from
     another ``SEAS.md``).
     """
-    global _last_broadcast, _published_scan
+    global _last_broadcast, _published_scan, _broadcast_scan
     if scan < _published_scan or (unless is not None and unless.is_set()):
         return sorted(_registry), []
     _published_scan = scan
@@ -704,6 +753,7 @@ def _swap_registry(
     snapshot_tuple = tuple(snapshot)
     if snapshot_tuple == _last_broadcast:
         return snapshot, []
+    _broadcast_scan = scan
     _last_broadcast = snapshot_tuple
     return snapshot, list(_subscribers)
 
@@ -718,6 +768,24 @@ def _registered_names() -> list[str]:
 def _registered_path(name: str) -> Path | None:
     """Return the registered script of command *name*, or ``None``."""
     return _registry.get(name)
+
+
+@locked(_lock)
+def _cold() -> bool:
+    """Return whether the registry is empty: no rescan has filled it yet."""
+    return not _registry
+
+
+def _warm_path(name: str) -> Path | None:
+    """Return the registered script of command *name*, or ``None``, from the registry as it
+    is: only an empty one is rebuilt first (a cold start, as :func:`list_commands` does).
+
+    Unlike :func:`get_command` a miss does not rescan the folders, and unlike
+    :func:`list_commands` no name is sorted: a dict lookup once the registry is filled.
+    """
+    if _cold():
+        refresh_registry()
+    return _registered_path(name)
 
 
 @locked(_lock)
@@ -767,10 +835,11 @@ def subscribe(callback: Callable[[list[str]], None]) -> None:
     """Register *callback* to be invoked (outside the lock) on changes.
 
     The callback receives the new sorted command list.  It is invoked
-    only when the list actually changes vs. the last broadcast.
+    only when the list actually changes vs. the last broadcast, one
+    published after this call.
     """
     with _lock:
-        _subscribers.append(callback)
+        _subscribers.append(_Subscription(callback))
 
 
 def unsubscribe(callback: Callable[[list[str]], None]) -> None:
@@ -778,13 +847,16 @@ def unsubscribe(callback: Callable[[list[str]], None]) -> None:
 
     Used by :class:`RemoteAccessServer` on shutdown so a fresh server
     instance re-instantiated in the same process does not inherit a
-    dead broadcaster bound to the old printer.
+    dead broadcaster bound to the old printer.  A delivery under way
+    does not call the callback any more (:func:`_notify`); a call that
+    has begun is not waited for.
     """
     with _lock:
-        try:
-            _subscribers.remove(callback)
-        except ValueError:
-            pass
+        for subscription in _subscribers:
+            if subscription.callback == callback:
+                subscription.active = False
+                _subscribers.remove(subscription)
+                break
 
 
 def _split_slash_command(prompt: str) -> tuple[str, str] | None:
@@ -863,6 +935,29 @@ def load_sea(sea_path: Path) -> BaseSea:
     # What a guest's SEA connects to while it is loaded is a public address.
     with guard_proxy.guarded_for_guest():
         return _loaded(sea_path)
+
+
+def load_bundled_sea(name: str) -> BaseSea:
+    """Load the SEA *name* that the package ships, for a run the daemon itself starts.
+
+    :func:`load_sea` runs what a caller named, so it refuses a guest
+    every script but the listed ones.  Here the daemon chose the
+    script, by the name of a bundled SEA and never by a path, and what
+    the run is asked is the daemon's too (the task-info panel's
+    estimate of a task is made by the ``eta`` SEA, for a guest's task
+    as for the owner's): nothing a guest names is loaded.
+
+    Args:
+        name: The folder of a bundled SEA (``eta``).
+
+    Raises:
+        SeaError: As :func:`load_sea`; also when the package's SEA folder is not on disk.
+    """
+    folder = _seas_dir()
+    if folder is None:
+        raise SeaError(f"the bundled SEA {name!r} is not on disk")
+    with guard_proxy.guarded_for_guest():
+        return _loaded(sea_script_in(folder / name))
 
 
 def _loaded(sea_path: Path) -> BaseSea:
@@ -1213,8 +1308,8 @@ def base_settings(seas: list[BaseSea]) -> dict[str, Any]:
 def sea_settings(sea_path: Path) -> dict[str, Any]:
     """Return the effective settings of the SEA at *sea_path* (:func:`base_settings`).
 
-    For a caller that holds only the path (a SEA such as ``rsi7d``
-    reading another SEA's settings); the daemon's own run path loads the
+    For a caller that holds only the path (a SEA reading another
+    SEA's settings); the daemon's own run path loads the
     layers once (``sea_apply.load_layers``) and evaluates them with
     :func:`evaluate_sea`.
 
@@ -1603,8 +1698,8 @@ def run_picked_hook(
     """Run the picked SEA's ``on_picked_as_model(work_dir)`` hook on a thread.
 
     The hook is a model-picker SEA's chance to act on being chosen as a
-    tab's model — ``autorouter`` makes sure its weekly ``/rsi7d autorouter``
-    cron job is scheduled.  The daemon calls it when the user picks the SEA
+    tab's model — a router can make sure that a scheduled job it relies on
+    exists.  The daemon calls it when the user picks the SEA
     (``selectModel``) and once per run whose model is the SEA.  A pick
     whose hook is still running from an earlier pick of the same model,
     directory and script (the file and the revision of its text, as
@@ -1620,7 +1715,7 @@ def run_picked_hook(
     is another script, though its text be the same: its hook runs
     beside the stuck one of the first file.  Hooks of picks from different directories may
     overlap: a hook that must not race gets its atomicity from what it
-    calls (``cron_job("ensure")`` for autorouter).  Whatever the hook
+    calls (``cron_job("ensure")`` for a hook that schedules a job).  Whatever the hook
     returns is logged; a hook that raises is logged and never fails the
     caller, one that blocks is abandoned on its daemon thread after
     :data:`PICKED_HOOK_TIMEOUT_SECONDS`, and a thread that cannot start
@@ -1683,6 +1778,15 @@ def _registers_as_model(
     reads in, as it fills them: what :meth:`_ModelCheck.outdated`
     compares while the call is still running.
 
+    A script that whoever is current may not run (a guest of the
+    machine, a script off the guests' list: :func:`guest_sea_refusal`)
+    is no model-picker entry for them.  Nothing of it is read or
+    executed, and the verdict kept below is neither read nor written:
+    it is about the script, the same for everybody who may run it, so
+    a guest's refusal kept there would take the entry from the owner's
+    picker, and the owner's verdict would offer a guest a model the
+    guest cannot run.
+
     The verdict is cached per file stamp (the revision
     :func:`~kiss.agents.sorcar.sea_settings.parsed_sea` read, so both
     an edit and an atomic replacement are re-read) of the script and
@@ -1721,6 +1825,8 @@ def _registers_as_model(
     before the load is watched itself: the verdict is re-read once
     that module binds it.
     """
+    if guest_sea_refusal(sea_path):
+        return False
     parsed = parsed_sea(sea_path)
     # ``parsed_sea`` memoises a revision it has read, so it still answers
     # for a script that has lost its read permission since; ``_reading`` does not.
@@ -1858,16 +1964,38 @@ def _ran_source_of(module: str, errors: Iterable[BaseException]) -> bool:
     return False
 
 
+def _registration_base(cls: type) -> bool:
+    """Whether *cls*, a class a SEA derives from, has a say in its ``register_as_model()``: a
+    SEA class, or any other class that has the method (a mixin the script imports).
+
+    The files of these classes are watched and re-executed with the script.  The file of any
+    other class in the chain is watched only (:func:`_base_stamps`): a library's module must
+    not run a second time for a script that merely derives from it.
+    """
+    return issubclass(cls, BaseSea) or hasattr(cls, "register_as_model")
+
+
 def _base_stamps(sea: BaseSea) -> dict[_Watched, _Reading]:
-    """Return the revision of every SEA file the class of *sea* derives from, as its class ran.
+    """Return the revision of every file the class of *sea* derives from, as its class ran.
+
+    Every class in the chain, not only those that have a say in the registration now
+    (:func:`_registration_base`): a mixin edited to gain the method, or to regain it, is a
+    changed file, re-executed like any other the verdict watches
+    (:func:`_registers_as_model`).  The script's own classes are not asked: its stamp was
+    read before it ran, and the one its file has now may be a later edit's.
 
     The revision the base's module was re-executed from
     (:func:`~kiss.agents.sorcar.sea_settings.imported_revision`), not
     the file's revision now: the file may have been edited since the
     class ran, and the verdict is the old class's.  ``None`` (no
-    revision matches it, so the next query re-reads) for a base whose
-    module was re-executed again since the class derived from it; the
-    file's revision now for one never re-executed (the bundled bases).
+    revision matches it, so the next query re-reads) for a base with a
+    say in the registration whose module was re-executed again since
+    the class derived from it, and for one without whose module holds
+    a class with a say in its place by now (a mixin given the method
+    while this load ran: the verdict is the old class's, the revision
+    read here the new one's).  The next query re-executes such a file,
+    which no other class's is to be.  The file's revision now for one
+    never re-executed (the bundled bases).
     The revision is read before the class is looked up: a re-execution
     publishes its module first and its revision last, so one landing
     between the two reads fails the lookup instead of lending the old
@@ -1876,10 +2004,13 @@ def _base_stamps(sea: BaseSea) -> dict[_Watched, _Reading]:
     stamps: dict[_Watched, _Reading] = {}
     for cls in type(sea).__mro__[1:]:
         file = _file_of(cls)
-        if file is None or not issubclass(cls, BaseSea):
+        if file is None or cls.__module__ == type(sea).__module__:
             continue
         revision = imported_revision(file) or _reading(file)
-        if getattr(sys.modules.get(cls.__module__), cls.__name__, None) is not cls:
+        held = getattr(sys.modules.get(cls.__module__), cls.__name__, None)
+        if held is not cls and (
+            _registration_base(cls) or isinstance(held, type) and _registration_base(held)
+        ):
             stamps[file] = None
         else:
             stamps.setdefault(file, revision)
@@ -1898,7 +2029,7 @@ def _refresh_bases(sea: BaseSea) -> None:
     """
     for cls in reversed(type(sea).__mro__[1:]):
         file = _file_of(cls)
-        if file is not None and issubclass(cls, BaseSea):
+        if file is not None and _registration_base(cls):
             refresh_imported_module(file, _superseded(cls))
 
 
@@ -1986,11 +2117,13 @@ def _model_check(sea_path: Path, stale: _ModelCheck | None) -> _ModelCheck:
     """Return the check of *sea_path*: the one running unless it is *stale* (the one the
     caller found outdated), else a new one, started.
 
-    The caller holds ``_lock``.  Entered before it is started and taken
-    back when the start is refused, as a picked hook's thread is
+    The caller holds ``_lock`` and holds off a Stop of its thread
+    (:func:`~kiss.core.tool_interrupt.call_without_injection`): one
+    raised inside ``Thread.start()`` would leave the new thread waiting
+    for good to run.  Entered before it is started and taken back when
+    the start is refused, as a picked hook's thread is
     (:func:`_picked_hook_thread`): the thread needs ``_lock`` to see
-    that the entry is its own, so one whose start a Stop interrupted
-    runs nothing once the next listing has replaced it.
+    that the entry is its own.
 
     Raises:
         RuntimeError: The process is out of threads.
@@ -2015,20 +2148,21 @@ def _model_check(sea_path: Path, stale: _ModelCheck | None) -> _ModelCheck:
     return check
 
 
-def _model_check_result(check: _ModelCheck) -> tuple[_ModelCheck, bool | None]:
+def _model_check_result(check: _ModelCheck, until: float) -> tuple[_ModelCheck, bool | None]:
     """Resolve the replacement and its terminal result atomically; the caller holds ``_lock``.
 
-    ``None`` means the current check is still within its wait budget. A completed check
-    supplies its verdict; a timed-out check is omitted until it answers.
+    ``None`` means the current check is still within its wait budget and the caller's
+    (*until*). A completed check supplies its verdict; a timed-out check is omitted until
+    it answers.
     """
     while check.replacement is not None:
         check = check.replacement
     if not check.is_alive():
         return check, check.verdict
-    return check, None if time.monotonic() < check.deadline else False
+    return check, None if time.monotonic() < min(check.deadline, until) else False
 
 
-def _listed_as_model(sea_path: Path) -> bool:
+def _listed_as_model(sea_path: Path, until: float = float("inf")) -> bool:
     """Return whether the script at *sea_path* is a model-picker entry, for :func:`model_seas`.
 
     The cached verdict of :func:`_registers_as_model` while it holds.
@@ -2042,10 +2176,17 @@ def _listed_as_model(sea_path: Path) -> bool:
     though the old check never returns, its text run beside the old
     one's import under its own revision gate. Existing listings follow
     that replacement rather than returning the old check's default
-    verdict. A listing made by the script itself, from the code its
+    verdict, each replacement until its own deadline; a caller with a
+    deadline of its own (*until*, a task asking about its model) waits
+    for none of them past it. A listing made by the script itself, from the code its
     check runs, does not wait for that check;
     a process out of threads lists nothing it has not decided yet.
+    A script that whoever is current may not run is not listed for
+    them, whatever verdict is cached and whatever check is under way
+    (:func:`_registers_as_model`).
     """
+    if guest_sea_refusal(sea_path):
+        return False
     cached = locked_call(_lock, _model_sea_cache.get, sea_path)
     if cached is not None and _verdict_holds(cached):
         return cached[1]
@@ -2054,7 +2195,8 @@ def _listed_as_model(sea_path: Path) -> bool:
         return False
     stale = check if check is not None and check.outdated() else None  # reads files: unlocked
     try:
-        check = locked_call(_lock, _model_check, sea_path, stale)
+        start = functools.partial(call_without_injection, _model_check, sea_path, stale)
+        check = locked_call(_lock, start)
     except RuntimeError:  # the process is out of threads
         logger.warning(
             "SEA %s: register_as_model() not run; not offered as a model", sea_path, exc_info=True
@@ -2065,12 +2207,13 @@ def _listed_as_model(sea_path: Path) -> bool:
         if check.replacement is not None:
             check = check.replacement
             continue
-        if check.is_alive() and time.monotonic() < check.deadline:
-            check.join(0.2)
+        left = min(check.deadline, until) - time.monotonic()
+        if check.is_alive() and left > 0:
+            check.join(min(0.2, left))
             continue
         # A replacement may have been installed between the link read and the deadline
         # decision. Resolve both together under the lock that installs replacements.
-        check, result = locked_call(_lock, _model_check_result, check)
+        check, result = locked_call(_lock, _model_check_result, check, until)
         if result is not None:
             if not result and check.is_alive():
                 logger.warning(
@@ -2087,26 +2230,34 @@ def model_seas(only: str | None = None) -> dict[str, Path]:
     A SEA is a model-picker entry when its ``register_as_model()``
     returns ``True``.  The daemon offers each entry in the model picker
     under its command name; a task run with such a pick goes through
-    the SEA (``task_runner._resolve_sea_model``).  A SEA that takes
+    the SEA (``task_runner._picker_sea``).  A SEA that takes
     longer than :data:`MODEL_CHECK_TIMEOUT_SECONDS` to answer is left
     out until it has (:func:`_listed_as_model`), so one that never
     does cannot keep the picker from listing the others.  The SEAs are
-    asked one after the other.
+    asked one after the other.  A guest of the machine is offered the
+    entries a guest may run (:func:`guest_sea_refusal`), the owner all
+    of them, whoever asked first.
 
     Args:
         only: The one command name to ask about instead of every
             registered one: whether a model of that name is offered is
             then known in the time of one check, however many SEAs are
-            slow to answer.
+            slow to answer.  What a task asks about its model: a name
+            that is no registered command (every real model name) costs
+            one dict lookup and touches no script, and a script that
+            does not answer holds the task for that time at most
+            (however often the script is edited meanwhile, each edit
+            a new check), open to its Stop, and counts as no entry
+            until it has answered.
 
     Returns:
         ``{command_name: absolute_sea_path}``, sorted by name.
     """
-    return {
-        name: path
-        for name, path in registered_entries()
-        if only in (None, name) and _listed_as_model(path)
-    }
+    if only is None:
+        return {name: path for name, path in registered_entries() if _listed_as_model(path)}
+    path = _warm_path(only)
+    until = time.monotonic() + MODEL_CHECK_TIMEOUT_SECONDS
+    return {} if path is None or not _listed_as_model(path, until) else {only: path}
 
 
 def model_sea(name: str, bundled: bool = False) -> Path | None:
@@ -2114,10 +2265,14 @@ def model_sea(name: str, bundled: bool = False) -> Path | None:
 
     Reads the registry snapshot only: a *name* that is no registered
     command (every real model name) costs one dict lookup and touches no
-    script, so the task runner can ask this for every run's model.  The
-    picker offers a SEA only once the registry holds it (the watcher
-    refreshes every :data:`_WATCHER_POLL_SECONDS`), so unlike
-    :func:`get_command` a miss here does not rescan the folders.
+    script.  The picker offers a SEA only once the registry holds it
+    (the watcher refreshes every :data:`_WATCHER_POLL_SECONDS`), so
+    unlike :func:`get_command` a miss here does not rescan the folders.
+    A registered script is asked on the calling thread
+    (:func:`_registers_as_model`), where an import this thread is part
+    of can end, and holds that thread for as long as it takes to
+    answer.  A caller that must not be held (a task looking up its
+    model) asks ``model_seas(name)`` instead.
 
     Args:
         name: The model-picker value, e.g. ``"autorouter"`` or
@@ -2130,15 +2285,12 @@ def model_sea(name: str, bundled: bool = False) -> Path | None:
     Returns:
         The absolute SEA path when *name* is a registered (or, with
         *bundled*, a bundled) command whose ``register_as_model()``
-        returns ``True``, else ``None``.
+        returns ``True`` and whose script whoever is current may run
+        (:func:`guest_sea_refusal`), else ``None``.
     """
     if not name:
         return None
-    if bundled:
-        path = bundled_commands().get(name)
-    else:
-        list_commands()  # populate the registry on a cold start
-        path = _registered_path(name)
+    path = bundled_commands().get(name) if bundled else _warm_path(name)
     if path is None or not _registers_as_model(path):
         return None
     return path
@@ -2352,21 +2504,169 @@ def help_text_if_command(prompt: str) -> str | None:
         return None
     if parsed[1].lower() == "check":
         return sea_check(parsed[0], sea_path)
+    return _description_of(sea_path)
+
+
+def _description_of(sea_path: Path) -> str:
+    """Load the SEA script at *sea_path* and return its ``description()`` text.
+
+    Raises:
+        SeaError: The script fails to load or to describe itself (:func:`sea_description`).
+    """
     return sea_description(load_sea(sea_path))
 
 
 NAMED_COMMANDS_HEADING = "# Slash commands the user named"
 """The heading of the block :func:`named_commands_help` returns."""
 
+DESCRIPTION_TIMEOUT_SECONDS = 15.0
+"""How long :func:`named_commands_help` waits for the scripts of the commands a prompt names,
+all together."""
+
+DESCRIBERS_PER_SCRIPT = 2
+"""How many threads read one script's description at a time (:func:`_describer`): one on its
+text as it is, beside one that has not returned from an earlier text."""
+
+_Described = tuple[Path, tuple[int, int, int] | None]
+"""A script whose description is read: its path and the stamp its file had when a prompt asked
+(:func:`~kiss.agents.sorcar.sea_settings.file_stamp`), so a script edited since is another."""
+
+
+class _Describer(threading.Thread):
+    """Reads a script's ``description()`` on a thread of its own, for :func:`named_commands_help`.
+
+    Reading it runs the script.  On the thread of a task that merely names the command, a
+    script that does not return would hold that task and every later one of its chat, deaf
+    to their Stop.
+
+    Attributes:
+        script: The script.
+        deadline: The ``time.monotonic()`` until which a prompt waits for the thread.
+        text: The description; ``""`` until the thread has ended, and for a script that
+            fails to load or to describe itself.
+        asker: The context of the prompt that started the thread: the script runs as for
+            it, and the text is that prompt's alone.
+    """
+
+    def __init__(self, script: _Described) -> None:
+        super().__init__(name="sea-description", daemon=True)
+        self.script = script
+        self.deadline = time.monotonic() + DESCRIPTION_TIMEOUT_SECONDS
+        self.text = ""
+        self.asker = contextvars.copy_context()
+
+    def run(self) -> None:
+        """Read the description, then give up the script's entry in ``_describers``.
+
+        A thread that finds the entry is not its own (replaced before it got going,
+        :func:`_describer`) reads nothing.
+        """
+        try:
+            if locked_call(_lock, _describers.get, self.script) is self:
+                self.text = self.asker.run(_description_of, self.script[0])
+        except SeaError:
+            pass  # left out of the prompt, as when the script failed on the task's thread
+        finally:
+            locked_call(_lock, _end_describer, self)
+
+
+_describers: dict[_Described, _Describer] = {}
+"""The thread reading each script's description; guarded by ``_lock``."""
+
+
+def _end_describer(describer: _Describer) -> None:
+    """Remove the entry of *describer* if it is still its own; the caller holds ``_lock``."""
+    if _describers.get(describer.script) is describer:
+        del _describers[describer.script]
+
+
+def _describer(script: _Described, deadline: float) -> tuple[_Describer, bool]:
+    """Return the thread reading the description of *script* and whether this call started
+    it: the one running, else a new one.
+
+    A script edited again and again while its description does not answer would hold one
+    more thread with each edit: with :data:`DESCRIBERS_PER_SCRIPT` threads on its texts,
+    the one started last is returned instead of a new one, for the prompt to wait for.
+
+    The caller holds ``_lock``.  Entered before it is started and taken back when the
+    start is refused, as a picked hook's thread is (:func:`_picked_hook_thread`).
+
+    Raises:
+        RuntimeError: The process is out of threads.
+        TimeoutError: A thread was to be started and *deadline*, the prompt's, has passed
+            (it waited for ``_lock``).
+    """
+    describer = _describers.get(script)
+    if describer is not None and describer.is_alive():
+        return describer, False
+    alive = [d for (path, _), d in _describers.items() if path == script[0] and d.is_alive()]
+    if len(alive) >= DESCRIBERS_PER_SCRIPT:
+        return max(alive, key=operator.attrgetter("deadline")), False
+    if time.monotonic() >= deadline:
+        raise TimeoutError("the prompt's time ran out before the script was started")
+    describer = _Describer(script)
+    _describers[script] = describer
+    try:
+        call_without_injection(describer.start)
+    except RuntimeError:
+        del _describers[script]
+        raise
+    return describer, True
+
+
+def _description_by(sea_path: Path, deadline: float) -> str | None:
+    """Return the ``description()`` of the script at *sea_path* as the calling prompt reads it,
+    ``""`` for a script that fails, ``None`` for one that has not answered by *deadline*.
+
+    Read on a thread of its own (:class:`_Describer`), in the context of this prompt: a
+    script may describe itself by the run that asks (its project's settings).  One script
+    is read by one thread at a time: a prompt that finds another's thread on it waits for
+    that thread, until its deadline at most, and then asks for itself.  So a script that
+    does not answer holds one thread however many prompts name it, none of them waits for
+    it past the deadline of the first, and nothing is waited for (``_lock`` included) or
+    started once *deadline* has passed.  An edited script is another script: it is read
+    though the thread on its old text has not returned, while the script holds fewer than
+    :data:`DESCRIBERS_PER_SCRIPT` threads (:func:`_describer`).
+
+    Raises:
+        RuntimeError: The process is out of threads.
+    """
+    script = sea_path, file_stamp(sea_path)
+    while (left := deadline - time.monotonic()) > 0:
+        try:
+            describer, started_here = locked_call(
+                _lock, _describer, script, deadline, acquire_timeout=left
+            )
+        except TimeoutError:  # ``_lock`` was not had by the deadline
+            return None
+        # Sliced so a Stop of the calling thread lands between slices instead of after the wait.
+        while describer.is_alive():
+            left = min(deadline, describer.deadline) - time.monotonic()
+            if left <= 0:
+                return None
+            describer.join(min(0.2, left))
+        if started_here:
+            return describer.text
+    return None
+
 
 def named_commands_help(task: str, earlier: Iterable[str] = ()) -> str:
     """Return the ``/xxx help`` text of every registered command *task* or *earlier* name.
 
-    A task told to "use /discover" otherwise sees only the name.  A text
+    A task told to "use /write_paper" otherwise sees only the name.  A text
     names command ``xxx`` with ``/xxx`` at its start or after whitespace,
     an opening bracket, a quote or Markdown emphasis; ``~/xxx``,
     ``a/xxx``, ``/xxx/``, ``/xxx.py``, ``/xxx?q=1``, ``/xxx#a`` and the
     Markdown link target ``[t](/xxx)`` do not.
+
+    Each description is read on a thread of its own, one command after
+    the other (:func:`_description_by`), and the prompt waits
+    :data:`DESCRIPTION_TIMEOUT_SECONDS` for all of them together: a
+    script that has not answered by then holds one thread, no later
+    prompt waits for it or runs it again until it has answered or was
+    edited (:data:`DESCRIBERS_PER_SCRIPT` threads at most, however often
+    it is edited), and the commands named after it are left out of this
+    prompt.
 
     Args:
         task: The task.  One that invokes a registered command itself (a
@@ -2378,7 +2678,8 @@ def named_commands_help(task: str, earlier: Iterable[str] = ()) -> str:
         A prompt block: :data:`NAMED_COMMANDS_HEADING`, how to run a
         command, and one ``- `/xxx`: <description()>`` line per named
         command in order of first mention; ``""`` when none is named.
-        A command whose SEA fails to load is left out.
+        A command whose SEA fails to load, does not answer in time or is
+        not for whoever is current (:func:`guest_sea_refusal`) is left out.
     """
     texts = [task, *earlier]
     names = dict.fromkeys(name for text in texts for name in _MENTION_RE.findall(text))
@@ -2389,12 +2690,20 @@ def named_commands_help(task: str, earlier: Iterable[str] = ()) -> str:
     if invoked is not None and invoked[0] in registry:
         return ""
     lines = []
+    deadline = time.monotonic() + DESCRIPTION_TIMEOUT_SECONDS
     for name in names:
-        if name in registry:
-            try:
-                lines.append(f"- `/{name}`: {sea_description(load_sea(registry[name]))}")
-            except SeaError:
-                continue
+        path = registry.get(name)
+        if path is None or guest_sea_refusal(path):
+            continue
+        try:
+            text = _description_by(path, deadline)
+        except RuntimeError:  # the process is out of threads
+            logger.warning("SEA %s: description() not run", path, exc_info=True)
+            continue
+        if text is None:
+            logger.warning("SEA %s: description() not read in time; /%s not described", path, name)
+        elif text:
+            lines.append(f"- `/{name}`: {text}")
     if not lines:
         return ""
     return "\n".join([

@@ -32,11 +32,13 @@ a real second process otherwise.
 
 from __future__ import annotations
 
+import functools
 import shutil
 import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 from types import CodeType, FrameType
@@ -44,7 +46,7 @@ from typing import Any
 
 import pytest
 
-from kiss.agents.sorcar import merge_conflict_resolver
+from kiss.agents.sorcar import git_worktree, merge_conflict_resolver
 from kiss.agents.sorcar.commit_message import fallback_commit_message
 from kiss.agents.sorcar.git_worktree import (
     _WORKTREE_SUBDIR,
@@ -57,6 +59,8 @@ from kiss.agents.sorcar.merge_conflict_resolver import (
     resolve_merge_conflict,
     run_merge_sea,
 )
+from kiss.core import tool_interrupt
+from kiss.tests.server.pause import Pause
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -118,16 +122,21 @@ class _StopAt:
     """``sys.settrace`` hook raising the runner's Stop when *code* is entered.
 
     CPython uninstalls a trace function that raises, so the hook fires once.
+    With *injected* the Stop is delivered the way the stop watchdog
+    delivers it (``inject_async_exception``), once.
     """
 
-    def __init__(self, code: CodeType) -> None:
+    def __init__(self, code: CodeType, injected: bool = False) -> None:
         self._code = code
+        self._injected = injected
         self.fired = False
 
     def __call__(self, frame: FrameType, event: str, arg: Any) -> None:
-        if event == "call" and frame.f_code is self._code:
+        if event == "call" and frame.f_code is self._code and not self.fired:
             self.fired = True
-            raise KeyboardInterrupt("Stop")
+            if not self._injected:
+                raise KeyboardInterrupt("Stop")
+            tool_interrupt.inject_async_exception(threading.get_ident(), KeyboardInterrupt)
 
 
 def _no_merge_agent(parent_agent: Any, prompt: str, repo: Path) -> None:
@@ -135,11 +144,23 @@ def _no_merge_agent(parent_agent: Any, prompt: str, repo: Path) -> None:
     pytest.fail("the Stop landed too late: the merge agent was started")
 
 
+def _idle_merge_agent(parent_agent: Any, prompt: str, repo: Path) -> None:
+    """A merge agent that leaves the conflict as it found it."""
+
+
+def _stopped_merge_agent(parent_agent: Any, prompt: str, repo: Path) -> None:
+    """A merge agent the runner's Stop lands in."""
+    raise KeyboardInterrupt("Stop")
+
+
 def _resolve_with_stop_at(
-    code: CodeType, wt: GitWorktree, run_agent: MergeAgentRunner = run_merge_sea,
+    code: CodeType,
+    wt: GitWorktree,
+    run_agent: MergeAgentRunner = run_merge_sea,
+    injected: bool = False,
 ) -> None:
     """Run ``resolve_merge_conflict`` with a Stop landing at the entry of *code*."""
-    stop = _StopAt(code)
+    stop = _StopAt(code, injected)
     previous = sys.gettrace()  # coverage's tracer, when measuring
     sys.settrace(stop)
     try:
@@ -150,6 +171,13 @@ def _resolve_with_stop_at(
     assert stop.fired, "the Stop never landed"
 
 
+def _stop_as_the_index_hook_runs(frame_locals: dict[str, Any]) -> bool:
+    """A :class:`Pause` matcher on ``_git``: the runner's Stop lands as the index hook is run."""
+    if "post-index-change" in frame_locals.get("args", ()):
+        raise KeyboardInterrupt("Stop")
+    return False
+
+
 # --- F1 -----------------------------------------------------------------
 
 
@@ -158,14 +186,81 @@ def test_stop_inside_begin_conflicted_merge_restores_the_checkout(repo: Path) ->
     wt = _conflicting_worktree(repo)
     head = GitWorktreeOps.head_sha(repo)
 
-    # ``_written_tree`` is first called inside ``begin_conflicted_merge``,
-    # right after the merge wrote the conflict into the tree and the index.
-    _resolve_with_stop_at(GitWorktreeOps._written_tree.__code__, wt, _no_merge_agent)
+    # Git is told to run the ``post-index-change`` hook inside
+    # ``begin_conflicted_merge``, right after the merge wrote the conflict
+    # into the tree and the index.
+    with Pause(git_worktree._git.__code__, _stop_as_the_index_hook_runs):
+        with pytest.raises(KeyboardInterrupt):
+            resolve_merge_conflict(None, wt, "change line b", "changed line b", _no_merge_agent)
 
     assert GitWorktreeOps.status_porcelain(repo) == ""
     assert (repo / "f.txt").read_text() == "a\nB-user\nc\n"
     assert GitWorktreeOps.head_sha(repo) == head
     assert GitWorktreeOps.branch_exists(repo, wt.branch), "the task's work must survive"
+
+
+@pytest.mark.parametrize("run_agent", [_idle_merge_agent, _stopped_merge_agent])
+@pytest.mark.parametrize(
+    ("target", "injected"),
+    [
+        # Raised as the rollback is entered: nothing is taken back yet.
+        (GitWorktreeOps.abort_conflicted_merge, False),
+        # Injected once the rollback has taken the merge's record and put
+        # the files back, the index still to go: a second rollback would
+        # find nothing to take back.
+        (GitWorktreeOps._index_taken_back, True),
+    ],
+)
+def test_stop_in_the_rollback_of_an_unresolved_merge_restores_the_checkout(
+    repo: Path, run_agent: MergeAgentRunner, target: Any, injected: bool,
+) -> None:
+    """The merge is taken back whole before the Stop goes on, whichever exit rolls it back.
+
+    Sweep 2026-12-13, S7-1: the rollback of a merge the agent left
+    unresolved ran outside the guarded region, and one cut after it
+    had taken the merge's record left the conflict in the checkout.
+    """
+    wt = _conflicting_worktree(repo)
+    head = GitWorktreeOps.head_sha(repo)
+
+    _resolve_with_stop_at(target.__code__, wt, run_agent, injected)
+
+    assert GitWorktreeOps.status_porcelain(repo) == ""
+    assert (repo / "f.txt").read_text() == "a\nB-user\nc\n"
+    assert GitWorktreeOps.head_sha(repo) == head
+    assert repo not in git_worktree._conflicted_merges
+    assert GitWorktreeOps.branch_exists(repo, wt.branch), "the task's work must survive"
+
+
+def _user_picks_elsewhere(branch: str, parent_agent: Any, prompt: str, repo: Path) -> None:
+    """A merge agent during whose run the user leaves the branch for a conflicting cherry-pick."""
+    _git(repo, "checkout", "-qf", "-b", "user-side")
+    subprocess.run(["git", "-C", str(repo), "cherry-pick", branch], capture_output=True)
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+def test_a_rollback_that_refused_is_not_run_again_by_a_stop(repo: Path, stopped: bool) -> None:
+    """A checkout that left the merge's branch keeps the user's cherry-pick, Stop or not.
+
+    Sweep 2026-12-13, S7-R2: the Stop held back while the rollback
+    refused (another branch is checked out) started the rollback again,
+    which no longer knew of the merge, or of its branch, and ended the
+    user's cherry-pick.
+    """
+    wt = _conflicting_worktree(repo)
+    run_agent = functools.partial(_user_picks_elsewhere, wt.branch)
+
+    if stopped:
+        _resolve_with_stop_at(
+            GitWorktreeOps.abort_conflicted_merge.__code__, wt, run_agent, injected=True,
+        )
+    else:
+        result = resolve_merge_conflict(None, wt, "change line b", "changed line b", run_agent)
+        assert result == MergeResult.CONFLICT
+
+    assert GitWorktreeOps.current_branch(repo) == "user-side"
+    assert (repo / ".git" / "CHERRY_PICK_HEAD").is_file()
+    assert GitWorktreeOps.status_porcelain(repo) == "UU f.txt"
 
 
 # --- F2 -----------------------------------------------------------------

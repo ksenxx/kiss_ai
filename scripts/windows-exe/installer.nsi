@@ -114,6 +114,19 @@ Section "Uninstall"
     ${If} ${FileExists} "$1"
         nsExec::ExecToLog '"$1" -m kiss.server.windows_install uninstall --port ${DAEMON_PORT}'
         Pop $0
+        ; A kiss-web that still runs keeps its files in use: they would
+        ; stay behind, with no uninstaller left to remove them.  The app
+        ; removed nothing then, and No keeps it whole.  Run with /S the
+        ; answer is No.
+        ${If} $0 != "0"
+            MessageBox MB_YESNO|MB_ICONEXCLAMATION "${PRODUCT} may still be running: stopping it failed, for the reason in the window behind this message.$\r$\n$\r$\nRemove ${PRODUCT} anyway? The files of a program that still runs stay behind.$\r$\n$\r$\nNo keeps ${PRODUCT} installed: end kiss-web in the Task Manager, or sign out and in again, and uninstall once more." /SD IDNO IDYES remove
+            SetErrorLevel 1
+            Abort "${PRODUCT} was not removed."
+            remove:
+            ; Removed anyway: the start at logon and the shortcut go too.
+            nsExec::ExecToLog '"$1" -m kiss.server.windows_install uninstall --port ${DAEMON_PORT} --force'
+            Pop $0
+        ${EndIf}
     ${EndIf}
     RMDir /r "$PROFILE\.kiss\kiss"
     RMDir /r "$PROFILE\.kiss\kiss_pkg"

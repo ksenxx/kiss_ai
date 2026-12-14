@@ -193,6 +193,52 @@ class TestBugs:
         assert result.startswith("Error: Binary file") and "too large" in result, result
         assert peak < _MAX_BINARY_READ_BYTES // 4, f"Read allocated {peak} bytes to refuse the file"
 
+    def test_read_takes_the_text_a_growing_file_held_when_it_was_opened(self, temp_test_dir):
+        """A file a writer appends to as fast as it is read is read as far as its size at the open.
+
+        ``Read`` counts the lines of a file to its end: each line a job
+        appended to its log before the next was read put that end one
+        line further, the call did not return while the job wrote, and
+        no Stop reached it, held back for the length of the read
+        (S14-2).  The writer here is a profile hook of the thread that
+        reads, appending a line before each of its reads; it gives up
+        after 50, where the read of the old code ended.  A file without
+        a size (``/proc``) is still read to its end, and a log that
+        was empty when it was opened is not taken for one: its first
+        line, written before the first read, made it a file to read to
+        its end again (S14-R1), and so did, for a size read again after
+        each read, a writer that emptied the file between the two
+        (S14-RR1; the hook empties the log after each read of it).
+        """
+        path = temp_test_dir / "job.log"
+        appended = 0
+
+        def append(frame: Any, event: str, arg: Any) -> None:
+            nonlocal appended
+            reads = event == "c_call" and getattr(arg, "__name__", "") == "readline"
+            if reads and frame.f_code.co_name == "_pieces" and appended < 50:
+                appended += 1
+                with open(path, "a") as log:
+                    log.write("more\n")
+            read = event == "c_return" and getattr(arg, "__name__", "") == "read"
+            if read and frame.f_code.co_name == "readinto" and not text:
+                os.truncate(path, 0)
+
+        ut = UsefulTools(work_dir=str(temp_test_dir))
+        for text, shows in (("é one\r\ntwo\nthree\n", "é one\n\n[truncated: 2 more lines; "),
+                            ("", "(file is empty)")):
+            path.write_bytes(text.encode())
+            appended = 0
+            threading.setprofile(append)
+            try:
+                shown = ut.Read(str(path), max_lines=1)
+            finally:
+                threading.setprofile(None)
+            assert shown.startswith(shows), shown
+            assert 0 < appended < 50
+        if sys.platform == "linux":
+            assert "Name:" in ut.Read("/proc/self/status")
+
     def test_read_of_a_missing_binary_path_suggests_the_close_name(self, temp_test_dir):
         """A mistyped image name gets the same ``Did you mean`` answer as a mistyped text name.
 
@@ -691,6 +737,91 @@ class TestConcurrentEdits:
         ]
         assert lost == [], f"edits undone by a concurrent Edit: {lost}"
 
+    def test_two_tools_creating_one_file_at_once_keep_the_text_of_the_first(self, temp_test_dir):
+        """Of two tools that both found a file absent, one creates it and the other is refused.
+
+        ``Write`` refuses to replace a file its model has not read, but
+        checked that before it took the lock: both tools passed while
+        the file did not exist, and the second replaced what the first
+        had written, both reporting success (S14-1).  The lock is held
+        here until both wait for it, each past its check.
+        """
+        path = temp_test_dir / "new.txt"
+        lock = useful_tools._FILE_WRITE_LOCK
+        parked = {text: threading.Event() for text in "ab"}
+        results: dict[str, str] = {}
+
+        def write(text: str) -> None:
+            sys.setprofile(functools.partial(_note_wait_for, lock, parked[text]))
+            try:
+                results[text] = UsefulTools(work_dir=str(temp_test_dir)).Write(str(path), text)
+            finally:
+                sys.setprofile(None)
+
+        writers = [threading.Thread(target=write, args=(text,), daemon=True) for text in "ab"]
+        assert lock.acquire(timeout=5)
+        try:
+            for writer in writers:
+                writer.start()
+            assert all(event.wait(10) for event in parked.values()), "a Write never took the lock"
+        finally:
+            lock.release()
+        for writer in writers:
+            writer.join(timeout=30)
+        assert results.pop(path.read_text()) == f"Successfully wrote 1 characters to {path}"
+        assert list(results.values()) == [_unread_refusal(path)]
+
+    def test_a_file_made_while_a_write_creates_it_is_not_replaced(self, temp_test_dir):
+        """A file another program makes after ``Write`` found it absent keeps its text.
+
+        The lock of the tools holds no other process: the new text was
+        renamed over whatever had appeared at the path meanwhile, a file
+        the model had never read (S14-1).  The other program's write is
+        made here from a profile hook, as the text is about to get its
+        name.  The write in place that follows a refused ``os.link``
+        needs a file system without hard links, and a guest's the
+        multi-user installation: neither is reachable here.
+        """
+        path = temp_test_dir / "new.txt"
+        ut = UsefulTools(work_dir=str(temp_test_dir))
+
+        def make_first(frame: Any, event: str, arg: Any) -> None:
+            named = event == "c_call" and arg in (os.replace, os.link)
+            if named and frame.f_code.co_name == "_write_file":
+                path.write_text("theirs")
+
+        sys.setprofile(make_first)
+        try:
+            refused = ut.Write(str(path), "mine")
+        finally:
+            sys.setprofile(None)
+        assert refused == _unread_refusal(path)
+        assert path.read_text() == "theirs"
+        assert [file.name for file in temp_test_dir.iterdir()] == [path.name]  # no temporary file
+        assert "theirs" in ut.Read(str(path))
+        assert ut.Write(str(path), "mine").startswith("Successfully") and path.read_text() == "mine"
+
+
+def _unread_refusal(path: Path) -> str:
+    """Return what ``Write`` answers for the file at *path* its model has not read."""
+    return (
+        f"Error: {path} has not been read in this session. Call Read on it before overwriting it."
+    )
+
+
+def _note_wait_for(lock: Any, parked: threading.Event, frame: Any, event: str, arg: Any) -> None:
+    """Profile hook: set *parked* as the thread goes to take *lock*.
+
+    The hook runs inside the CALL, right before the C ``acquire``
+    (``Lock.__enter__`` is the same function) runs.
+    """
+    if (
+        event == "c_call"
+        and getattr(arg, "__name__", "") in ("acquire", "__enter__")
+        and getattr(arg, "__self__", None) is lock
+    ):
+        parked.set()
+
 
 def _stop_at_entry(frame_locals: dict[str, Any]) -> bool:
     """Set the Stop of the tools whose method is entered, without holding the thread."""
@@ -1073,6 +1204,11 @@ class TestBashUntil:
         # A NUL cannot reach the search child as a program argument: every run "did not match".
         out = ut.Bash("touch ran", "bad", until="x|\x00", poll_seconds=1, timeout_seconds=2)
         assert out == "Error: until is not a valid regular expression: embedded null byte"
+        # A repeat count too large and groups nested too deep raised out of the tool
+        # (OverflowError, RecursionError) instead of being refused like the others.
+        for uncompiled in ("a{5000000000}", "(" * 900 + ")" * 900):
+            out = ut.Bash("touch ran", "bad", until=uncompiled, timeout_seconds=2)
+            assert out.startswith("Error: until is not a valid regular expression: "), out
         assert not (temp_test_dir / "ran").exists()
         # ...before a shell rewrite of a file is applied as the Edit it stands for.
         f = temp_test_dir / "f.txt"
@@ -1174,6 +1310,26 @@ def _run_injecting_at(
     return count
 
 
+def _descriptors_on(path: Path) -> int:
+    """Return how many descriptors of this process are open on the file at *path*."""
+    target, count = path.stat(), 0
+    for name in os.listdir("/dev/fd"):
+        with suppress(OSError):  # the listing's own descriptor is closed by now
+            held = os.fstat(int(name))
+            count += (held.st_dev, held.st_ino) == (target.st_dev, target.st_ino)
+    return count
+
+
+def _stop_as_an_own_file_is_opened(frame: Any, event: str, arg: Any) -> None:
+    """Profile hook: the runner's Stop, once, as ``os.open`` returns the descriptor of a tool file.
+
+    Unheld, the Stop is raised right there and the descriptor returned is dropped.
+    """
+    if event == "c_return" and arg is os.open and frame.f_code.co_name == "_open_regular":
+        sys.setprofile(None)
+        tool_interrupt.inject_async_exception(threading.get_ident(), KeyboardInterrupt)
+
+
 def _swap_for_fifo_at_open(
     path: Path,
     run: Callable[[], str],
@@ -1192,8 +1348,8 @@ def _swap_for_fifo_at_open(
     of other files (of ``.git`` while a path is resolved, of a spool)
     do not count.  *nth* skips the
     opens before the one to race (a binary Read's text attempt makes
-    two, the descriptor and its text wrapper, before the binary read's
-    own).  With *reader* the FIFO gets a reader, so an open for writing
+    one, of the descriptor, before the binary read's own).  With
+    *reader* the FIFO gets a reader, so an open for writing
     succeeds instead of failing at once (``ENXIO``) and only the
     descriptor's type check can refuse it.  *outcome* gets the result
     or exception of *run*, the name of the function whose open the swap
@@ -1286,19 +1442,46 @@ class TestInterruptedWrites:
                 return ut.Write(str(path), "new\n")
             return ut.Read(str(path), force=True)
 
-        def descriptors() -> int:
-            target, count = path.stat(), 0
-            for name in os.listdir("/dev/fd"):
-                with suppress(OSError):  # the listing's own descriptor is closed by now
-                    held = os.fstat(int(name))
-                    count += (held.st_dev, held.st_ino) == (target.st_dev, target.st_ino)
-            return count
-
         total = _run_injecting_at(run, 0)
-        assert total > 0 and descriptors() == 0
+        assert total > 0 and _descriptors_on(path) == 0
         for nth in range(1, total + 1):
             _run_injecting_at(run, nth)
-            assert descriptors() == 0, f"check point {nth}/{total} left the file open"
+            assert _descriptors_on(path) == 0, f"check point {nth}/{total} left the file open"
+
+    @pytest.mark.parametrize("opened", ["job log", "spilled output", "spilled report"])
+    def test_a_stop_as_a_file_of_the_tools_own_is_opened_leaves_no_descriptor_open(
+        self, temp_test_dir: Path, opened: str,
+    ) -> None:
+        """The runner's Stop, delivered as the open of a log or a spill returns, leaves it closed.
+
+        These files are opened on the task thread through an opener
+        written in Python: a Stop raised as its ``os.open`` returned
+        found the descriptor in no variable and in no file object, open
+        for the life of the daemon (S14-5).  A guest's file is opened by
+        the same call, with the guest's check in place of ``os.open``.
+        """
+        scratch = temp_test_dir / "scratch"
+        ut = UsefulTools(work_dir=str(temp_test_dir), scratch_dir=str(scratch))
+        job = ut.Bash("echo logged", "a job", background=True).split()[3]
+        assert "exited with code 0" in ut.bash_job(job, "wait", timeout_seconds=30)
+
+        def run() -> object:
+            if opened == "job log":
+                return ut.bash_job(job, "tail")
+            if opened == "spilled output":
+                return ut.Bash("seq 1 5000", "long output", max_output_chars=1000)
+            return useful_tools.spill_report(str(scratch), "parallel", "a report")
+
+        for _ in range(3):
+            sys.setprofile(_stop_as_an_own_file_is_opened)
+            try:
+                with pytest.raises(KeyboardInterrupt):
+                    run()
+            finally:
+                sys.setprofile(None)
+            files = [file for folder in scratch.iterdir() for file in folder.iterdir()]
+            assert [file.name for file in files if _descriptors_on(file)] == []
+        assert "logged" in ut.bash_job(job, "tail")  # the tools still open their files
 
     def test_a_stop_in_the_start_of_a_file_thread_leaves_no_write_to_come(
         self, temp_test_dir: Path,
@@ -1352,20 +1535,9 @@ class TestInterruptedWrites:
         parked = threading.Event()
         outcome: dict[str, Any] = {}
 
-        def hook(frame: Any, event: str, arg: Any) -> None:
-            # The profile hook runs inside the CALL, right before the C
-            # ``acquire`` (``Lock.__enter__`` is the same function) runs:
-            # an injection made once ``parked`` is set is pending while
-            # the thread is inside it.
-            if (
-                event == "c_call"
-                and getattr(arg, "__name__", "") in ("acquire", "__enter__")
-                and getattr(arg, "__self__", None) is lock
-            ):
-                parked.set()
-
         def write() -> None:
-            sys.setprofile(hook)
+            # An injection made once ``parked`` is set is pending while the thread acquires.
+            sys.setprofile(functools.partial(_note_wait_for, lock, parked))
             try:
                 outcome["result"] = ut.Write(str(path), "x\n")
             except BaseException as e:  # noqa: BLE001 — the injected Stop is expected
@@ -1392,7 +1564,7 @@ class TestInterruptedWrites:
         ("tool", "nth", "reader", "expected"),
         [
             ("Read", 1, False, "could block forever"),
-            ("Read binary", 3, False, "could block forever"),
+            ("Read binary", 2, False, "could block forever"),
             ("Edit", 1, False, "Error: File not found: "),
             ("Edit unread", 1, False, "has not been read in this session"),
             ("Write", 1, True, "is not a regular file (FIFO/device/socket); refusing to write"),

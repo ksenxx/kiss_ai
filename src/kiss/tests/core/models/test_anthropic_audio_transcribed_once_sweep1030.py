@@ -22,37 +22,59 @@ second transcription would show in the second ping's prompt.
 
 from __future__ import annotations
 
+import json
 import threading
+import time
 import uuid
 from collections.abc import Generator
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import pytest
 
+from kiss.core import prompt_cache_keepalive, stop_signal
 from kiss.core.models import anthropic_model
 from kiss.core.models.anthropic_model import AnthropicModel
-from kiss.core.models.model import Attachment
+from kiss.core.models.model import (
+    WHISPER_USD_PER_SECOND,
+    Attachment,
+    collect_transcription_fees,
+)
 from kiss.core.models.openai_compatible_model import OpenAICompatibleModel
+from kiss.core.models.stream_abort import make_pool_abortable
 from kiss.tests.core import local_anthropic_server as anthropic_server
+from kiss.tests.server.pause import Pause
 
 _FIRST_TRANSCRIPT = "[Audio transcription]\ntranscript 1"
+_CLIP_SECONDS = 20.0
 
 
 class _NumberingWhisper(BaseHTTPRequestHandler):
-    """A Whisper endpoint answering the n-th transcription with ``transcript n``."""
+    """A Whisper endpoint answering the n-th transcription with ``transcript n``.
+
+    Each answer is billed for ``_CLIP_SECONDS`` of audio.  It is sent once
+    ``gate`` is set, when a test gives it one.
+    """
 
     paths: list[str] = []
+    gate: threading.Event | None = None
 
     def do_POST(self) -> None:  # noqa: N802 - http.server API
         self.rfile.read(int(self.headers.get("Content-Length", 0) or 0))
         self.paths.append(self.path)
-        body = f"transcript {len(self.paths)}".encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        text = f"transcript {len(self.paths)}"
+        if self.gate is not None:
+            self.gate.wait(30)
+        body = json.dumps({"text": text, "duration": _CLIP_SECONDS}).encode()
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except OSError:
+            pass  # the client gave the request up while it waited at the gate
 
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         pass
@@ -143,6 +165,84 @@ def test_audio_handed_over_from_an_openai_model_is_transcribed_once(
 
     assert whisper == ["/v1/audio/transcriptions"], f"{len(whisper)} Whisper calls for one clip"
     assert [_transcripts(request) for request in requests] == [[_FIRST_TRANSCRIPT]] * 2
+
+
+def test_a_ping_given_up_while_its_audio_was_transcribed_is_not_sent(
+    monkeypatch: pytest.MonkeyPatch, whisper: list[str]
+) -> None:
+    """The tool call ends while a ping's request waits for the first of two transcripts.
+
+    The keep-alive's stop cuts that transcription and the ping thread is gone when the
+    stop returns: it used to be given up after a minute and to go on alone, paying for
+    the second transcript and handing both fees to a run that may have closed its books.
+    No ping is sent either (it would go out beside the agent's next request, through the
+    same client, with nobody left to bill it), and the task's own stop event stays unset.
+    """
+    gate = threading.Event()
+    monkeypatch.setattr(_NumberingWhisper, "gate", gate)
+    task_stop = threading.Event()
+    outer_stop = stop_signal.get_thread_stop_event()
+    stop_signal.set_thread_stop_event(task_stop)
+    try:
+        with anthropic_server.serve([]) as (url, requests), collect_transcription_fees() as fees:
+            monkeypatch.setenv("ANTHROPIC_BASE_URL", url)
+            model = AnthropicModel(anthropic_server.MODEL, api_key="local")
+            model.initialize("Summarize the recordings.")
+            clips = [Attachment(_clip(), "audio/wav") for _ in range(2)]
+            model.add_message_to_conversation("user", "[attached]", attachments=clips)
+            keep_alive = prompt_cache_keepalive.PromptCacheKeepAlive(model, {}, None, 0.0)
+            try:
+                with keep_alive:  # the first ping is due at once; the tool call ends ...
+                    deadline = time.monotonic() + 10
+                    while not whisper and time.monotonic() < deadline:
+                        time.sleep(0.01)  # ... once the first transcription is under way
+                keep_alive.stop()  # the caller's own, after the block's
+                assert not keep_alive._thread.is_alive()
+                assert whisper == ["/v1/audio/transcriptions"] and fees == []
+            finally:
+                gate.set()
+            assert requests == [] and keep_alive.responses == [] and not task_stop.is_set()
+            # Both clips are left to the agent: its next request pays for each once.
+            assert model.keep_prompt_cache_warm({}) is not None
+            assert fees == [pytest.approx(_CLIP_SECONDS * WHISPER_USD_PER_SECOND)] * 2
+    finally:
+        stop_signal.set_thread_stop_event(outer_stop)
+    assert len(whisper) == 3
+    assert [_transcripts(request) for request in requests] == [
+        [f"[Audio transcription]\ntranscript {n}" for n in (2, 3)]
+    ]
+
+
+def _after_the_first(whisper: list[str], _frame_locals: dict[str, Any]) -> bool:
+    """``Pause`` matcher: a call made once the first transcription was requested."""
+    return len(whisper) == 1
+
+
+def test_a_ping_given_up_while_its_next_transcription_is_set_up_starts_none(
+    monkeypatch: pytest.MonkeyPatch, whisper: list[str]
+) -> None:
+    """The tool call ends between a ping's two transcriptions, as the second builds its client.
+
+    The second one read the keep-alive's stop only before that setup, and its watchdog
+    first looks 100 ms after it starts: the request was sent, answered and paid within
+    that time, after the stop had returned.  The first transcript's fee is the task's.
+    """
+    with anthropic_server.serve([]) as (url, requests), collect_transcription_fees() as fees:
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", url)
+        model = AnthropicModel(anthropic_server.MODEL, api_key="local")
+        model.initialize("Summarize the recordings.")
+        clips = [Attachment(_clip(), "audio/wav") for _ in range(2)]
+        model.add_message_to_conversation("user", "[attached]", attachments=clips)
+        keep_alive = prompt_cache_keepalive.PromptCacheKeepAlive(model, {}, None, 0.0)
+        with Pause(make_pool_abortable.__code__, partial(_after_the_first, whisper)) as setup:
+            with keep_alive:  # the first ping is due at once
+                assert setup.paused.wait(10), "the second transcription was never set up"
+                keep_alive._stop.set()  # what ``stop()`` does first; its wait follows below
+                setup.release()
+            assert not keep_alive._thread.is_alive()
+        assert whisper == ["/v1/audio/transcriptions"]
+        assert fees == [pytest.approx(_CLIP_SECONDS * WHISPER_USD_PER_SECOND)]
+        assert requests == [] and keep_alive.responses == []
 
 
 def test_the_transcript_cache_forgets_the_clip_used_longest_ago(whisper: list[str]) -> None:

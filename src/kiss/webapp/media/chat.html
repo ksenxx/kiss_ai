@@ -9,12 +9,13 @@
   <meta name="theme-color" content="#fafafa">
   {{HEAD_SCRIPT}}
   <link href="{{STYLE_HREF}}" rel="stylesheet">
-  <!-- The chat between two users of the machine (media/userChat.js). -->
-  <link href="{{USER_CHAT_STYLE_HREF}}" rel="stylesheet">
+  <!-- @@singularity:userchat-style@@ -->
   <link id="hljs-theme" href="{{HLJS_CSS_HREF}}" rel="stylesheet">
   <link rel="icon" type="image/svg+xml" href="{{ICON_SVG_HREF}}">
   <link rel="icon" type="image/png" sizes="512x512" href="{{ICON_PNG_HREF}}">
   <link rel="apple-touch-icon" href="{{ICON_PNG_HREF}}">
+  <!-- The name under the Home Screen icon of an iPhone that added the page. -->
+  <meta name="apple-mobile-web-app-title" content="{{SHORT_NAME}}">
   <link rel="manifest" href="/manifest.webmanifest">
   <title>{{PAGE_TITLE}}</title>
   {{HEAD_STYLE}}
@@ -36,12 +37,12 @@
   </div>
   <!-- The logos of the two sign-in providers, drawn where a button
        names one (svg.brand-logo > use): the Settings subpanel "Access
-       my machine from the Internet" below and the password dialog's
-       sign-in button (transport.js).  Google: the four-colour "G" of
-       Google's sign-in branding.  Okta: the ring of Simple Icons
+       my machine from the Internet" below.  Google: the four-colour
+       "G" of Google's sign-in branding.  Okta: the ring of Simple Icons
        16.39.0, icons/okta.svg, in that brand's colour.  The logos are
        trademarks of their owners, used only to name the account a
        button signs in with. -->
+  <!-- @@singularity:brand-logos-note@@ -->
   <svg id="brand-logos" width="0" height="0" aria-hidden="true" focusable="false">
     <symbol id="brand-logo-google" viewBox="0 0 24 24">
       <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
@@ -89,6 +90,8 @@
          .chat-header-select span's ::after draws (main.css) follows the
          name directly. -->
     <div id="chat-header">
+      <!-- The app's icon (the baby face, kiss-icon.png) heads the title. -->
+      <img id="chat-header-icon" src="{{ICON_PNG_HREF}}" alt="" aria-hidden="true">
       <span id="chat-machine-wrap" class="chat-header-select"><span class="chat-header-select-label" aria-hidden="true"></span><select id="chat-machine" title="The machine this chat's next task runs on" aria-label="Machine"></select></span>
       <span id="chat-header-sep" aria-hidden="true" hidden>&gt;</span>
       <span id="chat-workdir-wrap" class="chat-header-select"><span class="chat-header-select-label" aria-hidden="true"></span><select id="chat-workdir" title="The working directory the next task runs in" aria-label="Working directory"></select></span>
@@ -98,6 +101,43 @@
            settings its tasks then run with. -->
       <span id="chat-project-sep" aria-hidden="true" hidden>&middot;</span>
       <span id="chat-project-wrap" class="chat-header-select" hidden><span class="chat-header-select-label" aria-hidden="true"></span><select id="chat-project" title="The project this chat is in" aria-label="Project"></select></span>
+    </div>
+    <!-- What opens under the chat header, in the flow of the chat pane
+         (a row of its own, which pushes the transcript down instead of
+         covering it): the folder picker of the header's working
+         directory, the sign-in panel and the tips the daemon shows at
+         load (main.js, tips.js).  With nothing open it takes no room. -->
+    <div id="chat-panels">
+      <!--
+        Sign-in panel: shown by the daemon's `signin` event while the
+        brand's sign-in hook ($KISS_HOME/signin) says the user is not
+        logged in (kiss/server/signin.py).  One button per provider; a
+        click sends `signinLogin` and the sign-in page the daemon answers
+        with opens in a new tab.  The paste row is for a browser on
+        another machine, whose redirect to the daemon's loopback port
+        cannot land.  The page beside it stays in use; "Not now" (or
+        Escape, inside it) puts it away.
+      -->
+      <div id="signin-modal" style="display:none;" role="region"
+           aria-labelledby="signin-modal-title" aria-describedby="signin-modal-note">
+        <div class="auth-modal-content">
+          <div class="auth-modal-title" id="signin-modal-title">Sign in</div>
+          <div id="signin-modal-buttons" class="signin-modal-buttons"></div>
+          <div id="signin-modal-note" class="signin-modal-note" role="status"></div>
+          <div id="signin-modal-paste" class="signin-modal-paste" style="display:none;">
+            <label for="signin-modal-paste-input" class="signin-modal-paste-label">
+              Signed in, but the browser ended on a page that would not load? Paste that page's address (or the code it showed) here:
+            </label>
+            <input type="text" id="signin-modal-paste-input" class="auth-modal-input" autocomplete="off" spellcheck="false">
+            <div class="auth-modal-actions">
+              <button type="button" id="signin-modal-paste-btn" class="auth-modal-btn auth-modal-ok">Finish sign-in</button>
+            </div>
+          </div>
+          <div class="auth-modal-actions">
+            <button type="button" id="signin-modal-later" class="auth-modal-btn auth-modal-cancel">Not now</button>
+          </div>
+        </div>
+      </div>
     </div>
 
     <div id="tab-status-bar">
@@ -121,15 +161,37 @@
         <p>{{TAGLINE}}</p>
       </div>
     </div>
+    <!-- What opens right above the composer, in the flow of the chat
+         pane: the promptlets ("Inject promptlet" of the "..." menu) and
+         the folder picker that saves a file (main.js).  With nothing
+         open it takes no room. -->
+    <div id="composer-panels">
+      <div id="tricks-panel" role="region" aria-label="Inject promptlet">
+        <button id="tricks-panel-close" aria-label="Close promptlets">&times;</button>
+        <div class="sidebar-section">
+          <div class="sidebar-hdr">Inject</div>
+          <div class="search-wrap">
+            <input type="text" id="tricks-search" placeholder="Search promptlets..." aria-label="Search promptlets">
+            <button class="search-clear-btn" id="tricks-search-clear" style="display:none;" aria-label="Clear search">&times;</button>
+          </div>
+          <!-- Add row: the daemon appends the text to ~/<home dir>/MY_INJECTION.md
+               (addTrick) and answers with a tricksData list that repaints
+               #tricks-list. -->
+          <div id="tricks-add-row">
+            <input type="text" id="tricks-add-input" placeholder="New promptlet..." aria-label="New promptlet">
+            <button type="button" id="tricks-add-btn" class="config-update-btn" disabled>Add</button>
+          </div>
+          <div id="tricks-list">
+            <div class="sidebar-empty">No tricks available</div>
+          </div>
+        </div>
+      </div>
+    </div>
 
     <div id="input-area">
-      <button id="input-drawer-btn" type="button" aria-expanded="true" aria-controls="input-container" aria-label="Collapse input panel"><svg width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg></button>
       <div id="autocomplete"></div>
       <div id="input-container">
-        <!-- Who shared the chat on screen with the user, and whether
-             read-only (main.js syncTabAccess); hidden in a chat of the
-             user's own. -->
-        <div id="share-notice" role="status" hidden></div>
+        <!-- @@singularity:share-notice@@ -->
         <div id="file-chips"></div>
         <div id="input-wrap">
           <div id="input-text-wrap">
@@ -147,6 +209,14 @@
         </div>
         <div id="input-footer">
           <div id="footer-tools">
+            <!-- The button that folds the composer away, the twin of
+                 Send at the other end of the row (main.css), drawn as
+                 a handle on the top edge of the box while the text
+                 box shows.  A press
+                 hides the text box and this row of buttons, all but
+                 the button itself, which then brings them back
+                 (main.js applyDrawerState). -->
+            <button id="input-drawer-btn" type="button" aria-expanded="true" aria-controls="input-container" data-tooltip="Collapse input panel" aria-label="Collapse input panel"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg></button>
             <button id="menu-btn" data-tooltip="Show or hide chats" aria-label="Show or hide chats">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
             </button>
@@ -172,7 +242,7 @@
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" stroke="none"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>
               </button>
               <div id="more-menu" role="menu" aria-label="More actions">
-                <button id="tricks-btn" class="more-menu-item" role="menuitem" aria-haspopup="dialog" data-tooltip="Inject promptlet" aria-label="Inject promptlet">
+                <button id="tricks-btn" class="more-menu-item" role="menuitem" aria-controls="tricks-panel" data-tooltip="Inject promptlet" aria-label="Inject promptlet">
                   <span class="more-item-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m18 2 4 4"/><path d="m17 7 3-3"/><path d="M19 9 8.7 19.3c-1 1-2.5 1-3.4 0l-.6-.6c-1-1-1-2.5 0-3.4L15 5"/><path d="m9 11 4 4"/><path d="m6 18-2 2"/><path d="m14 4 6 6"/></svg></span>
                   <span class="more-item-label">Inject promptlet</span>
                 </button>
@@ -196,6 +266,14 @@
                 <button id="webclip-btn" class="more-menu-item" role="menuitem" data-tooltip="Add a full-screen {{PRODUCT_NAME}} icon to an iPhone or iPad Home Screen: open this menu in Safari on the phone, allow the download, then install the profile under Settings &gt; Profile Downloaded" aria-label="Add to iPhone Home Screen">
                   <span class="more-item-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2"/><line x1="12" y1="8" x2="12" y2="14"/><line x1="9" y1="11" x2="15" y2="11"/><line x1="11" y1="18" x2="13" y2="18"/></svg></span>
                   <span class="more-item-label">iPhone Home Screen</span>
+                </button>
+                <!-- Compact mode (main.js, compactSweep): a running
+                     task reads as its Trajectory line, the line of its
+                     current event and its progress.  The last line of
+                     the menu: a setting under the menu's actions. -->
+                <button id="compact-btn" class="toggle-btn more-menu-item" role="menuitemcheckbox" aria-checked="false" data-tooltip="Compact mode: a running task shows its Trajectory line, its current event and its progress" aria-label="Compact mode">
+                  <span class="more-item-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="8 3 12 7 16 3"/><line x1="4" y1="12" x2="20" y2="12"/><polyline points="8 21 12 17 16 21"/></svg></span>
+                  <span class="more-item-label">Compact mode</span>
                 </button>
               </div>
             </div>
@@ -232,7 +310,7 @@
       <button id="sidebar-close" aria-label="Close sidebar">&times;</button>
       <!-- The history panel holds the Chats view only.  The remote
            webapp's Explorer and Source Control views live in the
-           task-info panel (#meta-explorer / #meta-scm below). -->
+           task-info panel (the two tabs of #meta-explorer below). -->
       <div id="sidebar-body">
         <div id="sidebar-views">
       <div id="sidebar-tab-history-panel" class="sidebar-section">
@@ -281,8 +359,8 @@
             <button type="button" class="fg-option" role="menuitemradio" data-for="hf-cron" data-checked="0">Hidden</button>
             <button type="button" class="fg-option" role="menuitemradio" data-for="hf-cron" data-checked="1">Shown</button>
           </div>
-          <button type="button" class="fg-row" data-fg="date" role="menuitem" aria-haspopup="dialog" aria-expanded="false" popovertarget="fg-date" popovertargetaction="show"><span class="fg-row-name">Date</span><span class="fg-row-value"></span></button>
-          <div id="fg-date" class="fg-menu fg-submenu" data-fg="date" popover="auto" role="dialog" aria-label="Date">
+          <button type="button" class="fg-row" data-fg="date" role="menuitem" aria-expanded="false" popovertarget="fg-date" popovertargetaction="show"><span class="fg-row-name">Date</span><span class="fg-row-value"></span></button>
+          <div id="fg-date" class="fg-menu fg-submenu" data-fg="date" popover="auto" role="group" aria-label="Date">
             <span class="history-filter-date-group"><label for="hf-from" class="history-filter-date-lbl">From</label><input type="date" id="hf-from" class="history-filter-date" aria-label="From date"><button type="button" id="hf-from-btn" class="history-filter-date-btn" aria-label="Pick From date"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="1.75" y="2.75" width="12.5" height="11.5" rx="1.5"/><path d="M1.75 6.25h12.5M5 1v3M11 1v3"/></svg></button></span>
             <span class="history-filter-date-group"><label for="hf-to" class="history-filter-date-lbl">To</label><input type="date" id="hf-to" class="history-filter-date" aria-label="To date"><button type="button" id="hf-to-btn" class="history-filter-date-btn" aria-label="Pick To date"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="1.75" y="2.75" width="12.5" height="11.5" rx="1.5"/><path d="M1.75 6.25h12.5M5 1v3M11 1v3"/></svg></button></span>
             <button type="button" id="hf-date-clear" class="fg-clear" style="display:none;">Clear dates</button>
@@ -355,19 +433,7 @@
               <option value="">All</option>
             </select>
           </div>
-          <!-- Sharing filter: everything the user may see, only what
-               the user owns, or only what other users shared with the
-               user.  The daemon applies it (the `scope` of
-               getHistory), so it holds on every page and in a
-               search. -->
-          <button type="button" class="fg-row" data-fg="sharing" role="menuitem" aria-haspopup="menu" aria-expanded="false" popovertarget="fg-sharing" popovertargetaction="show"><span class="fg-row-name">Sharing</span><span class="fg-row-value"></span></button>
-          <div id="fg-sharing" class="fg-menu fg-submenu" data-fg="sharing" popover="auto" role="menu" aria-label="Sharing">
-            <select id="hf-sharing" aria-label="Sharing" hidden>
-              <option value="" selected>All</option>
-              <option value="mine">Owner</option>
-              <option value="shared">Shared by others</option>
-            </select>
-          </div>
+          <!-- @@singularity:history-sharing-filter@@ -->
           <div class="fg-sep" role="separator"></div>
           <!-- Group by: Project = the chats of a project under the
                project's foldable row and every other chat as a
@@ -382,6 +448,7 @@
             <button type="button" class="fg-option" role="menuitemradio" data-for="hf-group-chat">Chat</button>
             <button type="button" class="fg-option" role="menuitemradio" data-for="hf-group-none">None</button>
           </div>
+          <!-- @@singularity:history-share-rows@@ -->
         </div>
         <div id="history-list">
           <div class="sidebar-empty">No conversations yet</div>
@@ -445,14 +512,17 @@
            — the /ask agent's (src/kiss/agents/seas/ask/ask_sea.py)
            short answer to what the task has done so far and its
            partial results.  main.js polls getTaskUpdate while the task
-           runs; the daemon runs the agent once the task is a minute
-           old, every 10 minutes after that, and when the refresh
-           button (header, right) is pressed.  #meta-info-eta is the
+           runs; the daemon runs the agent with the task's first poll,
+           every 5 minutes after that (sooner when the last update
+           estimated less time left), and when the refresh button
+           (header, right) is pressed.  #meta-info-eta is the
            time the task has left by the update's estimate, counted
            down by main.js between updates.  While there is nothing to
            show — no running task — main.js keeps the `visible` class
            off #meta-info and the refresh button hidden: the list is
-           all the section shows. -->
+           all the section shows.  So it is in compact mode
+           (#compact-btn): the Live card in the transcript tells the
+           progress, and main.css keeps both out of this section. -->
       <section class="meta-section" id="meta-section-info">
         <div class="sidebar-hdr meta-section-hdr meta-info-hdr">
           <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="meta-section-info-body"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Task Info</span></button>
@@ -495,75 +565,82 @@
         </div>
       </section>
       <div class="meta-section-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize the Task Info section" aria-controls="meta-section-info-body" tabindex="0"></div>
-      <!-- Explorer section (remote webapp only; main.js lifts `hidden`
-           under body.remote-chat): the workspace's folders and files as
-           an expandable tree (listDir -> dirListing).  A file click
-           goes through openFile, so it opens as a content tab. -->
-      <section class="meta-section" id="meta-explorer" aria-label="Explorer" hidden>
-        <div class="sidebar-hdr meta-section-hdr meta-info-hdr">
-          <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="explorer-tree"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Explorer</span></button>
-          <span class="meta-hdr-actions"><button type="button" id="explorer-refresh" class="meta-section-refresh" title="Refresh explorer" aria-label="Refresh explorer"><svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/></svg></button></span>
+      <!-- Machines section (#meta-users is the id the scripts and the
+           style sheet know it by): global, not per task, and the
+           panel's second, straight under Task Info.  Its body is empty
+           here: the module that lists the machines is mounted into it
+           (media/machinesPane.js). -->
+      <!-- @@singularity:meta-users@@ -->
+      <section class="meta-section" id="meta-users" aria-label="Machines">
+        <div class="sidebar-hdr meta-section-hdr">
+          <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="meta-machines-pane"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Machines</span></button>
         </div>
-        <div id="explorer-tree" class="explorer-tree meta-section-body" role="tree" aria-multiselectable="true" aria-label="Workspace files">
-          <div class="sidebar-empty">No workspace folder</div>
-        </div>
+        <div id="meta-machines-pane" class="meta-section-body"></div>
       </section>
-      <div class="meta-section-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize the Explorer section" aria-controls="explorer-tree" tabindex="0"></div>
-      <!-- Source Control section (remote webapp only): the working
-           tree's changes (gitStatus) above a graph of the recent
-           commits (gitLog); a commit expands to the files it modified. -->
-      <section class="meta-section" id="meta-scm" aria-label="Source Control" hidden>
+      <div class="meta-section-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize the Machines section" aria-controls="meta-machines-pane" tabindex="0"></div>
+      <!-- @@singularity:meta-users-end@@ -->
+      <!-- Explorer · Source Control section (remote webapp only;
+           main.js lifts `hidden` under body.remote-chat): the two
+           views of the workspace, a tab each (the section keeps the
+           id it had as the Explorer section).  A tabbed section has a
+           tab strip (.meta-tabs) under its header; a tab (.meta-tab)
+           names its pane with aria-controls, and the pane of the
+           picked tab is the one on show, which the metasections block
+           of main.js sees to for every tabbed section.  A pane
+           (.meta-pane) holds what a section of its own would hold
+           under the header: a status line, where it has one, and its
+           scrolling body.  What else is of one pane only (a refresh
+           button of the header) names that pane with data-pane and
+           shows with it.
+           The Explorer tab is the workspace's folders and files as an
+           expandable tree (listDir -> dirListing).  A file click goes
+           through openFile, so it opens as a content tab.  The Source
+           Control tab is the working tree's changes (gitStatus) above
+           a graph of the recent commits (gitLog); a commit expands to
+           the files it modified, and the Changes row names the branch
+           the working tree is on (#scm-branch).  The header counts
+           the uncommitted files (#scm-hdr-count) whichever tab is on
+           show, and while the section is folded: it holds nothing
+           else that comes and goes with a tab but the two refresh
+           buttons, one in the place of the other, so picking a tab
+           never moves the tab strip. -->
+      <section class="meta-section" id="meta-explorer" aria-label="Explorer &middot; Source Control" hidden>
         <div class="sidebar-hdr meta-section-hdr meta-info-hdr">
-          <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="scm-body"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Source Control</span><span id="scm-hdr-count" class="scm-count" title="Uncommitted files"></span></button>
-          <span id="scm-branch" class="scm-branch"></span>
-          <button type="button" id="scm-refresh" class="meta-section-refresh" title="Refresh source control" aria-label="Refresh source control"><svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/></svg></button>
+          <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="explorer-tree scm-body"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Explorer &middot; Source Control</span><span id="scm-hdr-count" class="scm-count" title="Uncommitted files"></span></button>
+          <button type="button" id="explorer-refresh" class="meta-section-refresh" data-pane="meta-explorer-pane" title="Refresh explorer" aria-label="Refresh explorer"><svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/></svg></button>
+          <button type="button" id="scm-refresh" class="meta-section-refresh" data-pane="meta-scm-pane" title="Refresh source control" aria-label="Refresh source control" hidden><svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/></svg></button>
         </div>
-        <div id="scm-body" class="scm-body meta-section-body">
-          <div class="scm-section">
-            <button type="button" class="scm-section-hdr" aria-expanded="true" aria-controls="scm-changes"><svg class="scm-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Changes</span><span id="scm-changes-count" class="scm-count"></span></button>
-            <div id="scm-changes" role="tree" aria-label="Changes">
-              <div class="sidebar-empty">No changes</div>
+        <div id="meta-explorer-tabs" class="meta-tabs" role="tablist" aria-label="Explorer and source control">
+          <button type="button" id="meta-explorer-tab" class="meta-tab" role="tab" aria-selected="true" aria-controls="meta-explorer-pane" tabindex="0">Explorer</button>
+          <button type="button" id="meta-scm-tab" class="meta-tab" role="tab" aria-selected="false" aria-controls="meta-scm-pane" tabindex="-1">Source Control</button>
+        </div>
+        <div id="meta-explorer-pane" class="meta-pane" role="tabpanel" aria-labelledby="meta-explorer-tab">
+          <div id="explorer-tree" class="explorer-tree meta-section-body" role="tree" aria-multiselectable="true" aria-label="Workspace files">
+            <div class="sidebar-empty">No workspace folder</div>
+          </div>
+        </div>
+        <div id="meta-scm-pane" class="meta-pane" role="tabpanel" aria-labelledby="meta-scm-tab" hidden>
+          <div id="scm-body" class="scm-body meta-section-body">
+            <div class="scm-section">
+              <button type="button" class="scm-section-hdr" aria-expanded="true" aria-controls="scm-changes"><svg class="scm-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Changes</span><span id="scm-branch" class="scm-branch"></span><span id="scm-changes-count" class="scm-count"></span></button>
+              <div id="scm-changes" role="tree" aria-label="Changes">
+                <div class="sidebar-empty">No changes</div>
+              </div>
+            </div>
+            <div class="scm-section">
+              <button type="button" class="scm-section-hdr" aria-expanded="true" aria-controls="scm-graph"><svg class="scm-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Graph</span><span id="scm-graph-count" class="scm-count"></span></button>
+              <div id="scm-graph" role="tree" aria-label="Commit graph">
+                <div class="sidebar-empty">No commits</div>
+              </div>
             </div>
           </div>
-          <div class="scm-section">
-            <button type="button" class="scm-section-hdr" aria-expanded="true" aria-controls="scm-graph"><svg class="scm-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Graph</span><span id="scm-graph-count" class="scm-count"></span></button>
-            <div id="scm-graph" role="tree" aria-label="Commit graph">
-              <div class="sidebar-empty">No commits</div>
-            </div>
-          </div>
         </div>
       </section>
-      <div class="meta-section-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize the Source Control section" aria-controls="scm-body" tabindex="0"></div>
-      <!-- Schedule, Users, Skills · Extensions · Plugins and Connectors
-           sections: global,
-           not per task (the sidebarpanels block of main.js polls the
-           daemon for them).  Schedule lists the scheduled cron jobs, each with
-           edit / run / pause / copy / delete buttons, and its header's
-           + opens an in-place form that schedules a new job.  Its body
-           starts with a
-           line that gives an example of the slash command that does
-           what the + does (.meta-section-example): it scrolls away
-           with the list under it, so it takes none of the panel's
-           height (a body with no more than a row's room shows its
-           rows instead: main.css), and its command inserts itself
-           into the message box on a click, Enter or Space, as an id
-           of the Task Info list does (data-insert-id).  Users lists
-           the people who can sign in to this machine and to every
-           registered machine that answers (the daemons' `users`
-           events, the userspanel block of main.js): always there, a
-           row per user with a presence dot, the e-mail address, the
-           machines the user is of when there are several and the
-           count of unread messages.  A click on a row opens the chat
-           with that user in an editor tab (media/userChat.js), the
-           page's own row a notepad only its user reads.  The
-           header's + (#meta-users-add), which the owner of the
-           machine in the chat header's drop-down has, opens a form
-           in place that lets one more person sign in to that
-           machine by e-mail address.  The header's refresh button
-           (#meta-users-refresh) asks every machine for its users
-           again.  While
-           the section is folded its header counts the unread messages
-           of all the users (#meta-users-unread).  Skills
+      <div class="meta-section-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize the Explorer &middot; Source Control section" aria-controls="explorer-tree scm-body" tabindex="0"></div>
+      <!-- Skills · Extensions · Plugins and Connectors ·
+           Schedule · Spend sections: global, not per task (the
+           sidebarpanels block of main.js polls the daemon for them).
+           Skills
            Extensions Plugins (the #meta-skills section) has a tab for
            each of the three: the skills, the Gemini CLI extensions
            and the Claude Code plugins the agent can use.  A tab's
@@ -574,40 +651,8 @@
            internet (searchSkills -> skillSearch, searchPackages ->
            packageSearch), where a found row's + has the daemon check
            it for vulnerabilities and add it (installSkill ->
-           skillInstall, installPackage -> packageInstall); Connectors (the
-           #meta-apps section) is a grid of the third-party agents'
-           logos (media/connectorLogos.js, a monogram for an agent
-           without one): in its brand's colour when the agent is
-           connected, greyed out when it is not, and then a click on
-           it launches a new task that connects it.  A click on a
-           connected one asks what to do with it in the grid itself,
-           in a box under the logo's row, not in a notification.  The
-           status line names the logo under the pointer. -->
-      <section class="meta-section" id="meta-schedule" aria-label="Schedule">
-        <div class="sidebar-hdr meta-section-hdr">
-          <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="meta-schedule-body"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Schedule</span></button>
-          <button type="button" id="meta-schedule-refresh" class="meta-section-refresh" title="Reload the scheduled jobs" aria-label="Refresh schedule"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path fill="currentColor" d="M14.5 1.5v5h-5z"/></svg></button>
-        </div>
-        <div id="meta-schedule-status" class="meta-info-status" aria-live="polite">Loading&hellip;</div>
-        <div id="meta-schedule-body" class="meta-section-body">
-          <div class="meta-section-example">Example: <span class="meta-example-cmd" role="button" tabindex="0" data-insert-id="/cron every weekday at 9am summarize my unread email" data-tooltip="Insert into the message box" aria-label="/cron every weekday at 9am summarize my unread email: insert into the message box">/cron every weekday at 9am summarize my unread email</span></div>
-          <ul id="meta-schedule-list" class="sidebar-panel-list"></ul>
-        </div>
-      </section>
-      <div class="meta-section-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize the Schedule section" aria-controls="meta-schedule-body" tabindex="0"></div>
-      <section class="meta-section" id="meta-users" aria-label="Users">
-        <div class="sidebar-hdr meta-section-hdr">
-          <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="meta-users-body"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Users</span></button>
-          <span id="meta-users-unread" class="user-unread" role="img" hidden></span>
-          <button type="button" id="meta-users-add" class="meta-section-refresh" title="Add a user" aria-label="Add a user" aria-expanded="false" aria-controls="meta-users-body" hidden><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" d="M8 3v10M3 8h10"/></svg></button>
-          <button type="button" id="meta-users-refresh" class="meta-section-refresh" title="Reload the users" aria-label="Refresh users"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path fill="currentColor" d="M14.5 1.5v5h-5z"/></svg></button>
-        </div>
-        <div id="meta-users-status" class="meta-info-status" aria-live="polite"></div>
-        <div id="meta-users-body" class="meta-section-body">
-          <ul id="meta-users-list" class="sidebar-panel-list"></ul>
-        </div>
-      </section>
-      <div class="meta-section-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize the Users section" aria-controls="meta-users-body" tabindex="0"></div>
+           skillInstall, installPackage -> packageInstall).  Connectors
+           Schedule Spend is described where it is, under this one. -->
       <section class="meta-section" id="meta-skills" aria-label="Skills &middot; Extensions &middot; Plugins">
         <div class="sidebar-hdr meta-section-hdr">
           <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="meta-skills-body"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Skills &middot; Extensions &middot; Plugins</span></button>
@@ -615,25 +660,27 @@
         </div>
         <!-- The tab strip picks the pane on show: the skills, the
              extensions or the plugins.  It and the search row of the
-             picked tab stay put above the scrolling body, which holds
+             picked tab (data-pane names the pane a row shows with)
+             stay put above the scrolling body, which the three panes
+             share and which holds
              that tab's pane: what its search found (shown once a
              search was made) over the list of what is there.  The
              three search rows and the three panes are alike, with
              `skills`, `extensions` or `plugins` in their ids. -->
-        <div id="meta-skills-tabs" class="skills-tabs" role="tablist" aria-label="Skills, extensions and plugins">
-          <button type="button" id="meta-skills-tab" class="skills-tab" role="tab" aria-selected="true" aria-controls="meta-skills-pane" tabindex="0">Skills</button>
-          <button type="button" id="meta-extensions-tab" class="skills-tab" role="tab" aria-selected="false" aria-controls="meta-extensions-pane" tabindex="-1">Extensions</button>
-          <button type="button" id="meta-plugins-tab" class="skills-tab" role="tab" aria-selected="false" aria-controls="meta-plugins-pane" tabindex="-1">Plugins</button>
+        <div id="meta-skills-tabs" class="meta-tabs" role="tablist" aria-label="Skills, extensions and plugins">
+          <button type="button" id="meta-skills-tab" class="meta-tab" role="tab" aria-selected="true" aria-controls="meta-skills-pane" tabindex="0">Skills</button>
+          <button type="button" id="meta-extensions-tab" class="meta-tab" role="tab" aria-selected="false" aria-controls="meta-extensions-pane" tabindex="-1">Extensions</button>
+          <button type="button" id="meta-plugins-tab" class="meta-tab" role="tab" aria-selected="false" aria-controls="meta-plugins-pane" tabindex="-1">Plugins</button>
         </div>
-        <div id="meta-skills-search" class="skills-search" role="search">
+        <div id="meta-skills-search" class="skills-search" role="search" data-pane="meta-skills-pane">
           <input type="text" id="meta-skills-query" placeholder="Search skills on the internet" aria-label="Search skills on the internet" autocomplete="off" spellcheck="false" enterkeyhint="search">
           <button type="button" id="meta-skills-search-btn" class="skills-search-btn" title="Search skills" aria-label="Search skills"><svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg></button>
         </div>
-        <div id="meta-extensions-search" class="skills-search" role="search" hidden>
+        <div id="meta-extensions-search" class="skills-search" role="search" data-pane="meta-extensions-pane" hidden>
           <input type="text" id="meta-extensions-query" placeholder="Search extensions or owner/repo" aria-label="Search extensions on the internet, or name a GitHub repository" autocomplete="off" spellcheck="false" enterkeyhint="search">
           <button type="button" id="meta-extensions-search-btn" class="skills-search-btn" title="Search extensions" aria-label="Search extensions"><svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg></button>
         </div>
-        <div id="meta-plugins-search" class="skills-search" role="search" hidden>
+        <div id="meta-plugins-search" class="skills-search" role="search" data-pane="meta-plugins-pane" hidden>
           <input type="text" id="meta-plugins-query" placeholder="Search plugins or owner/repo" aria-label="Search plugins on the internet, or name a GitHub repository" autocomplete="off" spellcheck="false" enterkeyhint="search">
           <button type="button" id="meta-plugins-search-btn" class="skills-search-btn" title="Search plugins" aria-label="Search plugins"><svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg></button>
         </div>
@@ -665,31 +712,61 @@
         </div>
       </section>
       <div class="meta-section-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize the Skills &middot; Extensions &middot; Plugins section" aria-controls="meta-skills-body" tabindex="0"></div>
-      <section class="meta-section" id="meta-apps" aria-label="Connectors">
+      <!-- Connectors · Schedule · Spend section: three more global
+           subpanels, a tab each (the section keeps the id it had as
+           the Connectors section, which was the Apps one before).
+           Connectors is a grid of the third-party agents' logos
+           (media/connectorLogos.js, a monogram for an agent without
+           one): in its brand's colour when the agent is connected,
+           greyed out when it is not, and then a click on it launches
+           a new task that connects it.  A click on a connected one
+           asks what to do with it in the grid itself, in a box under
+           the logo's row, not in a notification.  The status line
+           names the logo under the pointer.  Schedule lists the
+           scheduled cron jobs, each with edit / run / pause / copy /
+           delete buttons.  Its body starts with a line that gives an
+           example of the slash command that schedules a job
+           (.meta-section-example): it scrolls away with the list
+           under it, so it takes none of the panel's height (a body
+           with no more than a row's room shows its rows instead:
+           main.css), and its command inserts itself into the message
+           box on a click, Enter or Space, as an id of the Task Info
+           list does (data-insert-id).  Spend is the task history's
+           all-time cost, a daily cost heatmap (weeks as columns,
+           Monday first, latest week at the right) and cost-by-model
+           bars, which the sidebarpanels block of main.js draws into
+           #meta-spend-graph from the daemon's spendReport reply. -->
+      <section class="meta-section" id="meta-apps" aria-label="Connectors &middot; Schedule &middot; Spend">
         <div class="sidebar-hdr meta-section-hdr">
-          <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="meta-apps-list"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Connectors</span></button>
-          <button type="button" id="meta-apps-refresh" class="meta-section-refresh" title="Check the connectors' sign-in state again" aria-label="Refresh connectors"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path fill="currentColor" d="M14.5 1.5v5h-5z"/></svg></button>
+          <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="meta-apps-list meta-schedule-body meta-spend-body"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Connectors &middot; Schedule &middot; Spend</span></button>
+          <button type="button" id="meta-apps-refresh" class="meta-section-refresh" data-pane="meta-apps-pane" title="Check the connectors' sign-in state again" aria-label="Refresh connectors"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path fill="currentColor" d="M14.5 1.5v5h-5z"/></svg></button>
+          <button type="button" id="meta-schedule-refresh" class="meta-section-refresh" data-pane="meta-schedule-pane" title="Reload the scheduled jobs" aria-label="Refresh schedule" hidden><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path fill="currentColor" d="M14.5 1.5v5h-5z"/></svg></button>
+          <button type="button" id="meta-spend-refresh" class="meta-section-refresh" data-pane="meta-spend-pane" title="Reload the spend figures" aria-label="Refresh spend" hidden><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path fill="currentColor" d="M14.5 1.5v5h-5z"/></svg></button>
         </div>
-        <div id="meta-apps-status" class="meta-info-status" aria-live="polite">Checking&hellip;</div>
-        <ul id="meta-apps-list" class="meta-section-body app-grid"></ul>
+        <div id="meta-apps-tabs" class="meta-tabs" role="tablist" aria-label="Connectors, schedule and spend">
+          <button type="button" id="meta-apps-tab" class="meta-tab" role="tab" aria-selected="true" aria-controls="meta-apps-pane" tabindex="0">Connectors</button>
+          <button type="button" id="meta-schedule-tab" class="meta-tab" role="tab" aria-selected="false" aria-controls="meta-schedule-pane" tabindex="-1">Schedule</button>
+          <button type="button" id="meta-spend-tab" class="meta-tab" role="tab" aria-selected="false" aria-controls="meta-spend-pane" tabindex="-1">Spend</button>
+        </div>
+        <div id="meta-apps-pane" class="meta-pane" role="tabpanel" aria-labelledby="meta-apps-tab">
+          <div id="meta-apps-status" class="meta-info-status" aria-live="polite">Checking&hellip;</div>
+          <ul id="meta-apps-list" class="meta-section-body app-grid"></ul>
+        </div>
+        <div id="meta-schedule-pane" class="meta-pane" role="tabpanel" aria-labelledby="meta-schedule-tab" hidden>
+          <div id="meta-schedule-status" class="meta-info-status" aria-live="polite">Loading&hellip;</div>
+          <div id="meta-schedule-body" class="meta-section-body">
+            <div class="meta-section-example">Example: <span class="meta-example-cmd" role="button" tabindex="0" data-insert-id="/cron every weekday at 9am summarize my unread email" data-tooltip="Insert into the message box" aria-label="/cron every weekday at 9am summarize my unread email: insert into the message box">/cron every weekday at 9am summarize my unread email</span></div>
+            <ul id="meta-schedule-list" class="sidebar-panel-list"></ul>
+          </div>
+        </div>
+        <div id="meta-spend-pane" class="meta-pane" role="tabpanel" aria-labelledby="meta-spend-tab" hidden>
+          <div id="meta-spend-status" class="meta-info-status" aria-live="polite">Loading&hellip;</div>
+          <div id="meta-spend-body" class="meta-section-body">
+            <div id="meta-spend-graph"></div>
+          </div>
+        </div>
       </section>
-      <div class="meta-section-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize the Connectors section" aria-controls="meta-apps-list" tabindex="0"></div>
-      <!-- Spend section: global too.  The sidebarpanels block of
-           main.js draws the task history's all-time cost, a daily
-           cost heatmap (weeks as columns, Monday first, latest week
-           at the right) and cost-by-model bars into #meta-spend-graph
-           from the daemon's spendReport reply. -->
-      <section class="meta-section" id="meta-spend" aria-label="Spend">
-        <div class="sidebar-hdr meta-section-hdr">
-          <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="meta-spend-body"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Spend</span></button>
-          <button type="button" id="meta-spend-refresh" class="meta-section-refresh" title="Reload the spend figures" aria-label="Refresh spend"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path fill="currentColor" d="M14.5 1.5v5h-5z"/></svg></button>
-        </div>
-        <div id="meta-spend-status" class="meta-info-status" aria-live="polite">Loading&hellip;</div>
-        <div id="meta-spend-body" class="meta-section-body">
-          <div id="meta-spend-graph"></div>
-        </div>
-      </section>
-      <div class="meta-section-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize the Spend section" aria-controls="meta-spend-body" tabindex="0"></div>
+      <div class="meta-section-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize the Connectors &middot; Schedule &middot; Spend section" aria-controls="meta-apps-list meta-schedule-body meta-spend-body" tabindex="0"></div>
       <!-- Recommendations section: global too, and pinned to the
            bottom strip (.meta-section-pinned), the panel's free
            height above it.  The sidebarpanels block of main.js shows
@@ -717,19 +794,21 @@
            (#sidebar-footer): #settings-btn opens the settings sheet,
            then come the buttons that act on the machine and the
            folder of the chat on screen.  #terminal-btn and
-           #browser-btn open a tab there; #autocommit-btn commits the
+           #browser-btn open a tab there and #office-btn opens KISS
+           Office (documents and files) as a tab; #autocommit-btn commits the
            folder's changes and #create-pr-btn pushes its branch and
            opens a pull request, each disabled while its request runs.
            Last come the buttons that leave this page for another view
            of the same daemon (data-href), in a release that has one. -->
       <div id="meta-footer">
         <div id="meta-tools" class="strip-tools" role="group" aria-label="Settings, machine and repository actions">
-          <button type="button" id="settings-btn" class="sidebar-tool-btn" data-tooltip="Settings" aria-label="Settings"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
+          <button type="button" id="settings-btn" class="sidebar-tool-btn" data-tooltip="Settings" aria-label="Settings" aria-expanded="false" aria-controls="settings-panel"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
           <button type="button" id="terminal-btn" class="sidebar-tool-btn" data-tooltip="Open a terminal on the machine running {{PRODUCT_NAME}} as a tab" aria-label="Open terminal"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg></button>
           <button type="button" id="browser-btn" class="sidebar-tool-btn" data-tooltip="Open the browser of the machine running {{PRODUCT_NAME}} as a tab" aria-label="Open browser"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg></button>
+          <button type="button" id="office-btn" class="sidebar-tool-btn" data-tooltip="Open KISS Office (documents and files) as a tab" aria-label="Open KISS Office"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="16" y2="17"/></svg></button>
           <button type="button" id="autocommit-btn" class="sidebar-tool-btn" data-tooltip="Git commit" aria-label="Git commit"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><line x1="1.05" y1="12" x2="7" y2="12"/><line x1="17.01" y1="12" x2="22.96" y2="12"/><line x1="12" y1="1.05" x2="12" y2="7"/><line x1="12" y1="17.01" x2="12" y2="22.96"/></svg></button>
           <button type="button" id="create-pr-btn" class="sidebar-tool-btn" data-tooltip="Create pull request" aria-label="Create pull request"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" y1="9" x2="6" y2="21"/></svg></button>
-          {{VIEW_BUTTONS}}
+          <!-- @@singularity:view-buttons@@ -->
         </div>
       </div>
       <div id="meta-resizer" role="separator" aria-orientation="vertical" aria-label="Resize task info panel" aria-controls="meta-panel" tabindex="0"></div>
@@ -746,29 +825,11 @@
          panel, unfolds the pane with its open files. -->
     <button type="button" id="content-pane-show" aria-label="Show editor" aria-controls="content-tab-area" title="Show editor"><svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg></button>
 
-    <div id="tricks-panel">
-      <button id="tricks-panel-close" aria-label="Close promptlets">&times;</button>
-      <div class="sidebar-section">
-        <div class="sidebar-hdr">Inject</div>
-        <div class="search-wrap">
-          <input type="text" id="tricks-search" placeholder="Search promptlets..." aria-label="Search promptlets">
-          <button class="search-clear-btn" id="tricks-search-clear" style="display:none;" aria-label="Clear search">&times;</button>
-        </div>
-        <!-- Add row: the daemon appends the text to ~/<home dir>/MY_INJECTION.md
-             (addTrick) and answers with a tricksData list that repaints
-             #tricks-list. -->
-        <div id="tricks-add-row">
-          <input type="text" id="tricks-add-input" placeholder="New promptlet..." aria-label="New promptlet">
-          <button type="button" id="tricks-add-btn" class="config-update-btn" disabled>Add</button>
-        </div>
-        <div id="tricks-list">
-          <div class="sidebar-empty">No tricks available</div>
-        </div>
-      </div>
-    </div>
-    <div id="tricks-overlay"></div>
-
-    <div id="settings-panel">
+    <!-- The settings: a panel in the flow of the chat pane, under the
+         chat header (main.css #settings-panel), that covers nothing.
+         The Settings button of the side panel's strip opens and closes
+         it; its X and Escape close it too. -->
+    <div id="settings-panel" role="region" aria-label="Settings">
       <button id="settings-panel-close" aria-label="Close settings">&times;</button>
       <div class="sidebar-section">
         <div class="sidebar-hdr">{{PRODUCT_NAME}} Configuration{{VERSION_SUFFIX}}</div>
@@ -817,7 +878,22 @@
               </div>
             </div>
           </div>
-          <!-- The check boxes, two to a row: three rows (main.css
+          <!-- refusal_fallback_model: the model a task continues on
+               when its model refuses a request on content policy (a
+               content-filter stop, a safety refusal, a request the
+               provider rejects as flagged), unless the chat's project
+               names another one.  The widget of "Default model" with
+               the routers left out of its list (kind 'fallback' of
+               main.js wirePickField), in a row of its own: a list
+               hangs from the bottom of the row its button is in. -->
+          <div class="config-defaults-row">
+            <div class="config-label config-label-wide">Fallback model on a content-policy refusal
+              <div class="pick-field">
+                <button type="button" id="cfg-refusal-fallback-model" class="pick-field-btn" aria-haspopup="true" aria-label="Fallback model on a content-policy refusal" title="The model a task continues on when its own model refuses a request on content policy. A project's fallback model comes before it. A model this machine has no key for is skipped: the task then continues on a model of another vendor."></button>
+              </div>
+            </div>
+          </div>
+          <!-- The check boxes, two to a row (main.css
                .config-toggles). -->
           <div class="config-toggles">
           <label class="config-label config-checkbox">
@@ -849,34 +925,29 @@
                (the sheet saves when it closes), which is also what
                installs the extension folder the help names
                (chrome_bridge.start_if_enabled).  The "?" beside the box
-               shows that help, the steps that install the extension, as
-               a popover: the browser opens it, centres it and closes it
-               (Escape, a press outside, its Close button); main.js only
-               keeps Escape from closing the sheet under it and closes
-               it with the sheet (openPopoverIn).  The folder shown is
+               unfolds that help, the steps that install the extension,
+               in place under the boxes (a disclosure: main.js
+               setConfigHelpOpen); the "?" again, Escape or its Close
+               button folds it, and so does closing the sheet.  The folder shown is
                the product's usual one, in the home directory, until
                the configData of the daemon the sheet is for names its
                own (main.js populateConfigForm); data-default is the
                folder of a daemon too old to name one, which keeps the
-               extension in its state directory.  The popover follows
+               extension in its state directory.  The help follows
                the grid of the boxes, so that it takes no cell of it. -->
           <div class="config-help-row">
             <label class="config-label config-checkbox" title="Ticked: the bridge that the &quot;{{PRODUCT_NAME}} Bridge&quot; extension connects to runs from daemon start. Clear: an agent's first use of your Chrome starts it.">
               <input type="checkbox" id="cfg-chrome-bridge">
               Drive my Chrome
             </label>
-            <button type="button" class="config-help-btn" popovertarget="cfg-chrome-bridge-help" title="How to set up Drive my Chrome" aria-label="How to set up Drive my Chrome">?</button>
+            <button type="button" class="config-help-btn" aria-expanded="false" aria-controls="cfg-chrome-bridge-help" title="How to set up Drive my Chrome" aria-label="How to set up Drive my Chrome">?</button>
           </div>
-          <label class="config-label config-checkbox">
-            <input type="checkbox" id="cfg-chat-sounds" checked>
-            Play chat send/receive sounds
-          </label>
           </div>
-          <div id="cfg-chrome-bridge-help" class="config-help auth-modal-content" popover role="dialog" aria-labelledby="cfg-chrome-bridge-help-title" aria-describedby="cfg-chrome-bridge-help-text">
+          <div id="cfg-chrome-bridge-help" class="config-help" role="group" aria-labelledby="cfg-chrome-bridge-help-title" hidden>
             <div id="cfg-chrome-bridge-help-title" class="auth-modal-title">Drive my Chrome</div>
             <p id="cfg-chrome-bridge-help-text" class="config-help-text">Tick this box and close Settings. Then, in Chrome on the computer that runs {{PRODUCT_NAME}}, open chrome://extensions, turn on Developer mode, click "Load unpacked" and select the folder <span id="cfg-chrome-extension-dir" data-default="~/{{HOME_DIR}}/chrome_extension">~/{{CHROME_EXTENSION_DIR}}</span>. It is listed there as "{{PRODUCT_NAME}} Bridge". Leave Developer mode on: without it Chrome switches the extension off.</p>
             <div class="auth-modal-actions">
-              <button type="button" class="auth-modal-btn auth-modal-ok" popovertarget="cfg-chrome-bridge-help" popovertargetaction="hide">Close</button>
+              <button type="button" class="auth-modal-btn auth-modal-ok" data-inline-cancel="true">Close</button>
             </div>
           </div>
           <div class="config-update-row">
@@ -896,6 +967,20 @@
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
               <span>Update Models</span>
             </button>
+          </div>
+          <!-- What "Reset Server" asks while a task runs: an inline
+               question under the row of its button (main.js
+               openServerResetConfirm); the page never uses the native
+               confirm() dialog. -->
+          <div id="server-reset-confirm-modal" class="config-question" role="group" aria-labelledby="server-reset-confirm-title" aria-describedby="server-reset-confirm-message" hidden>
+            <div id="server-reset-confirm-title" class="server-reset-confirm-title">Restart the server?</div>
+            <div id="server-reset-confirm-message" class="server-reset-confirm-message">
+              An agent is still running. Restart the server anyway? This will abort the in-flight task.
+            </div>
+            <div class="server-reset-confirm-actions">
+              <button type="button" id="server-reset-confirm-cancel" class="server-reset-confirm-btn server-reset-confirm-cancel" data-inline-cancel="true">Cancel</button>
+              <button type="button" id="server-reset-confirm-ok" class="server-reset-confirm-btn server-reset-confirm-ok">Restart and abort task</button>
+            </div>
           </div>
 
           <div class="config-divider"></div>
@@ -921,10 +1006,7 @@
                until a status lists the modes, which a daemon older
                than the command never does.  These controls act at
                once: they are not fields of the form and saveConfig
-               never carries them.  Only the owner of the machine may
-               use them: the page of a user the owner let sign in
-               (tunnelStatus.isOwner false) shows who the owner is and
-               none of the controls, nor the remote password below. -->
+               never carries them. -->
           <div id="tunnel-controls" hidden>
             <!-- Nobody is signed in (tunnelStatus.signInRequired): the
                  machine is not published, and only the sign-in
@@ -935,9 +1017,7 @@
               <span id="tunnel-account" class="tunnel-login-ok"></span>
               <button type="button" id="tunnel-logout" class="config-update-btn" title="Sign this machine out: it is no longer reachable from the Internet until someone signs in again.">Sign out</button>
             </div>
-            <!-- Why the page of a user who is not the owner has none
-                 of the controls. -->
-            <div id="tunnel-guest-note" class="config-field-note" hidden>Only the owner can change how this machine is reached and who can sign in.</div>
+            <!-- @@singularity:tunnel-guest-note@@ -->
             <!-- How the machine is published; hidden while nobody is
                  signed in. -->
             <div id="tunnel-mode-fields">
@@ -1011,24 +1091,10 @@
           <label id="remote-password-row" class="config-label">Remote password
             <input type="text" id="cfg-remote-password" autocomplete="off" spellcheck="false" aria-label="Remote password" aria-describedby="cfg-remote-password-note" title="The remote access password: type it in the web app on another device. Edit it to change it; leave it empty to disable remote access.">
           </label>
-          <div id="cfg-remote-password-note" class="config-field-note">A device on which you sign in with your own Google or Okta account gets this password automatically. Changing it signs out every device that got in with it; the people you let sign in with their own account stay signed in until you remove them.</div>
-          <!-- allowed_users: the people who get in by signing in with
-               a Google or Okta account of their own, painted by
-               main.js (renderAllowedUsers) from tunnelStatus
-               (allowedUsers).  On show only to the owner of a machine
-               that is signed in to the tunnel server.  A change acts
-               at once (setAllowedUsers carries the whole new list):
-               saveConfig never carries it. -->
-          <div id="allowed-users" hidden>
-            <div id="allowed-users-label" class="config-label">People who can sign in</div>
-            <ul id="allowed-users-list" aria-labelledby="allowed-users-label"></ul>
-            <div class="config-label allowed-users-add-row">
-              <input type="text" id="allowed-users-new" inputmode="email" maxlength="254" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="name@example.com" aria-label="E-mail address of a person who can sign in" aria-describedby="allowed-users-error allowed-users-note">
-              <button type="button" id="allowed-users-add" class="config-update-btn">Add</button>
-            </div>
-            <div id="allowed-users-error" class="config-field-note config-field-note-error" aria-live="polite" hidden></div>
-            <div id="allowed-users-note" class="config-field-note">They sign in with their own Google or Okta account. Each of them gets their own chats, settings, keys and connected apps and sees nothing of yours unless you share it. The programs they start run confined to their own folders. Removing someone ends their sessions.</div>
-          </div>
+          <!-- @@singularity:remote-password-note@@ -->
+          <div id="cfg-remote-password-note" class="config-field-note">Changing it signs out every device that got in with it.</div>
+          <!-- @@singularity:remote-password-note-end@@ -->
+          <!-- @@singularity:allowed-users@@ -->
             </div>
           </div>
           <!-- Voice and Speech: what the microphone hears and where the
@@ -1059,8 +1125,8 @@
           <div class="config-update-row">
             <button type="button" id="cfg-audio-devices" class="config-update-btn" title="A browser names its microphones and speakers only to a page that may use the microphone: this asks for it once." hidden>List devices</button>
             <!-- A toggle (aria-pressed): pressed, nothing of the page
-                 sounds, whatever the check box of the chat sounds or
-                 a project says. -->
+                 sounds, whatever the check boxes of the chat sounds or
+                 a project say. -->
             <button type="button" id="cfg-audio-mute" class="config-update-btn" aria-pressed="false" title="Pressed: this page plays no chat sound and speaks nothing aloud.">
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>
               <span>Mute sounds and speech</span>
@@ -1069,14 +1135,66 @@
           <div id="cfg-audio-note" class="config-field-note config-field-note-error" role="status" hidden></div>
             </div>
           </div>
+          <!-- Sounds: how loud the page's own sounds are, where they
+               play and which sound each event makes, all kept per
+               browser (localStorage), not settings of the daemon.
+               kissSounds.js owns the volume and the rows of the
+               sounds; audioPrefs.js the output device, which is the
+               speaker of "Voice and Speech", and the note of its
+               mute. -->
+          <div class="config-subpanel">
+            <button type="button" id="sounds-toggle" class="config-subpanel-toggle" aria-expanded="false" aria-controls="sounds-body"><svg class="config-subpanel-chevron" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Sounds</span></button>
+            <div id="sounds-body" class="config-subpanel-body" hidden>
+          <div id="cfg-sounds-muted" class="config-field-note" role="status" hidden>Nothing sounds while "Mute sounds and speech" is pressed (Voice and Speech).</div>
+          <label class="config-label" title="How loud the sounds of {{PRODUCT_NAME}} are. Nothing else changes: not the volume of your system, not speech, not a call, not a file that is played.">Volume
+            <div class="config-sensitivity-row">
+              <input type="range" id="cfg-sounds-volume" min="0" max="100" step="5" value="100">
+              <span id="cfg-sounds-volume-value" class="config-sensitivity-value config-sounds-volume-value">100%</span>
+            </div>
+          </label>
+          <label id="cfg-sounds-device-field" class="config-label" title="The device the sounds play on. Speech plays there too: it is the speaker of &quot;Voice and Speech&quot;.">Output device
+            <select id="cfg-sounds-device"><option value="">System default</option></select>
+          </label>
+          <div id="cfg-sounds-device-fixed" class="config-field-note" hidden>This browser cannot play on an output device of your choice: it uses the system's.</div>
+          <div class="config-update-row">
+            <button type="button" id="cfg-sounds-devices" class="config-update-btn" title="A browser names its speakers only to a page that may use the microphone: this asks for it once." hidden>List devices</button>
+            <button type="button" id="cfg-sounds-test" class="config-update-btn" title="Play the &quot;Chat finished&quot; sound at this volume on this device.">Test</button>
+          </div>
+          <div id="cfg-sounds-device-note" class="config-field-note config-field-note-error" role="status" hidden></div>
+          <!-- One row per kind of sound: its box (clear: that sound
+               is never played), the sounds to choose from, and a
+               button that plays the one listed.  "Chat finished" is
+               also the sound a question makes: a task that waits for
+               the user. -->
+          <div class="config-sound-row">
+            <label class="config-label config-checkbox" title="Ticked: a sound when you send a message. Clear: messages are sent in silence.">
+              <input type="checkbox" id="cfg-send-sound" checked>
+              Message sent
+            </label>
+            <label class="config-label"><span class="kiss-sr-only">Sound of a message sent</span>
+              <select id="cfg-send-sound-choice"></select>
+            </label>
+            <button type="button" id="cfg-send-sound-preview" class="config-update-btn" title="Play it" aria-label="Play the sound of a message sent"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20"/></svg></button>
+          </div>
+          <div class="config-sound-row">
+            <label class="config-label config-checkbox" title="Ticked: a sound when a task of a chat finishes, and when one asks you a question. Clear: neither sounds.">
+              <input type="checkbox" id="cfg-finish-sound" checked>
+              Chat finished
+            </label>
+            <label class="config-label"><span class="kiss-sr-only">Sound of a chat that finished</span>
+              <select id="cfg-finish-sound-choice"></select>
+            </label>
+            <button type="button" id="cfg-finish-sound-preview" class="config-update-btn" title="Play it" aria-label="Play the sound of a chat that finished"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20"/></svg></button>
+          </div>
+          <!-- @@singularity:userchat-sound-rows@@ -->
+            </div>
+          </div>
+          <!-- @@singularity:userchat-notifications@@ -->
           <div class="config-subpanel">
             <button type="button" id="api-keys-toggle" class="config-subpanel-toggle" aria-expanded="false" aria-controls="api-keys-body"><svg class="config-subpanel-chevron" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>API Keys</span></button>
             <div id="api-keys-body" class="config-subpanel-body" hidden>
           <label class="config-label">Anthropic API Key
             <input type="password" autocomplete="off" id="cfg-key-ANTHROPIC_API_KEY" placeholder="Enter Anthropic API key">
-          </label>
-          <label class="config-label">Anthropic Workspace ID (identity-linked keys only)
-            <input type="password" autocomplete="off" id="cfg-key-ANTHROPIC_WORKSPACE_ID" placeholder="wrkspc_... (required for identity-linked keys)">
           </label>
           <label class="config-label">OpenAI API Key
             <input type="password" autocomplete="off" id="cfg-key-OPENAI_API_KEY" placeholder="Enter OpenAI API key">
@@ -1172,74 +1290,31 @@
           </div>
         </div>
       </div>
-
-      <!--
-        Floating confirmation box for the "Reset Server" button.  Lives
-        inside #settings-panel (so it floats above the settings content
-        without leaving the panel); the page never uses the native
-        confirm() dialog.
-      -->
-      <div id="server-reset-confirm-modal"
-           role="dialog"
-           aria-modal="true"
-           aria-labelledby="server-reset-confirm-title"
-           aria-describedby="server-reset-confirm-message">
-        <div class="server-reset-confirm-content">
-          <div id="server-reset-confirm-title" class="server-reset-confirm-title">Restart the server?</div>
-          <div id="server-reset-confirm-message" class="server-reset-confirm-message">
-            An agent is still running. Restart the server anyway? This will abort the in-flight task.
-          </div>
-          <div class="server-reset-confirm-actions">
-            <button type="button" id="server-reset-confirm-cancel" class="server-reset-confirm-btn server-reset-confirm-cancel">Cancel</button>
-            <button type="button" id="server-reset-confirm-ok" class="server-reset-confirm-btn server-reset-confirm-ok">Restart and abort task</button>
-          </div>
-        </div>
-      </div>
-    </div>
-    <div id="settings-overlay"></div>
-
-    <!--
-      Sign-in window: shown by the daemon's `signin` event while the
-      brand's sign-in hook ($KISS_HOME/signin) says the user is not logged
-      in (kiss/server/signin.py).  One button per provider; a click sends
-      `signinLogin` and the sign-in page the daemon answers with opens in
-      a new tab.  The paste row is for a browser on another machine, whose
-      redirect to the daemon's loopback port cannot land.
-    -->
-    <div id="signin-modal" style="display:none;" role="dialog" aria-modal="true"
-         aria-labelledby="signin-modal-title" aria-describedby="signin-modal-note">
-      <div class="auth-modal-content">
-        <div class="auth-modal-title" id="signin-modal-title">Sign in</div>
-        <div id="signin-modal-buttons" class="signin-modal-buttons"></div>
-        <div id="signin-modal-note" class="signin-modal-note" role="status"></div>
-        <div id="signin-modal-paste" class="signin-modal-paste" style="display:none;">
-          <label for="signin-modal-paste-input" class="signin-modal-paste-label">
-            Signed in, but the browser ended on a page that would not load? Paste that page's address (or the code it showed) here:
-          </label>
-          <input type="text" id="signin-modal-paste-input" class="auth-modal-input" autocomplete="off" spellcheck="false">
-          <div class="auth-modal-actions">
-            <button type="button" id="signin-modal-paste-btn" class="auth-modal-btn auth-modal-ok">Finish sign-in</button>
-          </div>
-        </div>
-        <div class="auth-modal-actions">
-          <button type="button" id="signin-modal-later" class="auth-modal-btn auth-modal-cancel">Not now</button>
-        </div>
-      </div>
     </div>
 
+    <!-- The password view (web_server.py builds it; transport.js shows
+         it): while it asks for the remote password it is the page, and
+         nothing else of the app is laid out (main.css,
+         body.auth-view-open). -->
 {{AUTH_MODAL}}  </div>
 
   <script>window.__BRAND__ = {{BRAND_JSON}};</script>
   <script>window.__HLJS_THEME_CSS__ = {{HLJS_THEME_CSS}};</script>
+  <!-- panelCopy.js and signInCard.js before transport.js: a sign-in
+       button of the password view (transport.js) may be pressed
+       before any later script has run, and the card that then shows
+       the page to open and the code is SignInCard's, with PanelCopy's
+       copy buttons.  panelCopy.js before tips.js as well: the tips
+       sheet's Copy button uses PanelCopy.copyText and may be clicked
+       as soon as the sheet opens. -->
+  <script src="{{PANEL_COPY_SRC}}"></script>
+  <script src="{{SIGN_IN_CARD_SRC}}"></script>
   <script src="{{TRANSPORT_SRC}}"></script>
   <script src="{{HLJS_SRC}}"></script>
   <script src="{{MARKED_SRC}}"></script>
   <script>window.__TRICKS__ = {{TRICKS_JSON}};</script>
   <script>window.__MY_TRICKS_COUNT__ = {{MY_TRICKS_COUNT}};</script>
   <script>window.__TIPS__ = {{TIPS_JSON}};</script>
-  <!-- panelCopy.js before tips.js: the tips sheet's Copy button uses
-       PanelCopy.copyText and may be clicked as soon as the sheet opens. -->
-  <script src="{{PANEL_COPY_SRC}}"></script>
   <script src="{{TIPS_SRC}}"></script>
   <script src="{{API_SRC}}"></script>
   <script src="{{CTX_MENU_SRC}}"></script>
@@ -1262,13 +1337,24 @@
        Settings sheet's "Voice and Speech"): main.js and voice.js ask
        it before they start a clip or open the microphone. -->
   <script src="{{AUDIO_PREFS_SRC}}"></script>
-  <!-- The chat between two users of the machine, which a click on a
-       row of the Users subpanel opens as a tab: the emoji table, the
-       message formatter, then the view (window.UserChatView). -->
-  <script src="{{USER_CHAT_EMOJI_SRC}}"></script>
-  <script src="{{USER_CHAT_FORMAT_SRC}}"></script>
-  <script src="{{USER_CHAT_SRC}}"></script>
+  <!-- Every sound the page makes (window.KissSounds): the one the
+       user chose for a message sent, a chat that finished, a
+       notification and a ring, how loud, and the Settings sheet's
+       "Sounds".  After audioPrefs.js, whose mute and speaker it
+       follows. -->
+  <script src="{{KISS_SOUNDS_SRC}}"></script>
+  <!-- @@singularity:userchat-scripts@@ -->
+  <!-- The Machines pane (window.MachinesPane), which main.js mounts
+       where the page has a place for it (#meta-machines-pane). -->
+  <script src="{{MACHINES_PANE_SRC}}"></script>
+  <!-- The autocomplete of the text boxes other than the composer
+       (window.TextAutocomplete): main.js gives it its way to the
+       daemon and the users' addresses. -->
+  <script src="{{TEXT_AUTOCOMPLETE_SRC}}"></script>
   <script src="{{MAIN_SRC}}"></script>
+  <!-- The big button that makes a panel fill the window, on every
+       panel of the page (window.PanelExpand). -->
+  <script src="{{PANEL_EXPAND_SRC}}"></script>
   <script>window.__VOICE__ = {{VOICE_CONFIG}};</script>
   <script src="{{VOICE_SRC}}"></script>
 </body>

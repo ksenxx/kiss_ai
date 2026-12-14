@@ -23,6 +23,7 @@ set and a real ``KISSAgent`` dispatch.  Nothing is mocked.
 
 from __future__ import annotations
 
+import functools
 import json
 import threading
 from collections.abc import Iterator
@@ -34,11 +35,12 @@ import pytest
 from kiss.agents.sorcar.docker_manager import DockerManager
 from kiss.agents.sorcar.edit_guards import HEREDOC_VERDICT
 from kiss.agents.sorcar.exec_bridge import ExecBridge
-from kiss.agents.sorcar.useful_tools import CD_VERDICT
+from kiss.agents.sorcar.useful_tools import CD_VERDICT, NOT_STARTED
 from kiss.benchmarks.terminal_bench.exec_bridge_server import ExecBridgeServer
 from kiss.tests.agents.seas.test_coding_sea_evidence_gate import LocalEnvironment, _close, _Loop
 from kiss.tests.agents.sorcar.docker_test_containers import IMAGE, is_docker_available
 from kiss.tests.agents.sorcar.test_docker_parity_2026_10_31 import _Harness
+from kiss.tests.server.pause import Pause
 
 pytestmark = pytest.mark.skipif(not is_docker_available(), reason="Docker daemon is not running")
 
@@ -90,18 +92,34 @@ def test_a_timed_out_or_stopped_directory_probe_refuses_the_rewrite(env: DockerM
     assert env.read_bytes("/tmp/cd-ok/f.txt") == b"right\n"
 
 
+def _stop_as_the_target_is_probed(stop: threading.Event, frame_locals: dict[str, Any]) -> bool:
+    """A ``Pause`` matching that holds nobody: set *stop* as ``_path_test`` begins a ``test -e``."""
+    if frame_locals["test"] == "-e":
+        stop.set()
+    return False
+
+
 def test_the_existence_probe_keeps_its_conservative_answer(env: DockerManager) -> None:
-    """``run_commands_parallel`` (no redirect) still refuses a copy whose target nobody checked."""
+    """``run_commands_parallel`` (no redirect) still refuses a copy whose target nobody checked.
+
+    A Stop that arrives as the guard asks whether the target exists
+    leaves that probe unanswered: the copy is refused, not run.  A
+    fan-out that is stopped before it began starts no command, and so
+    asks nothing (S14-3).
+    """
     env.Bash("rm -f /tmp/fan-unchecked.txt", "clean", 30, 500)
-    env.stop_event = threading.Event()
-    env.stop_event.set()
+    copy = json.dumps(["cat > /tmp/fan-unchecked.txt <<'EOF'\nx\nEOF"])
+    verdict = HEREDOC_VERDICT.format(path="/tmp/fan-unchecked.txt")
+    stop = env.stop_event = threading.Event()
     try:
-        report = env.run_commands_parallel(
-            json.dumps(["cat > /tmp/fan-unchecked.txt <<'EOF'\nx\nEOF"]), timeout_seconds=5,
-        )
+        stops = functools.partial(_stop_as_the_target_is_probed, stop)
+        with Pause(DockerManager._path_test.__code__, stops):
+            report = env.run_commands_parallel(copy, timeout_seconds=5)
+        assert stop.is_set() and verdict in report, report
+        report = env.run_commands_parallel(copy, timeout_seconds=5)
+        assert NOT_STARTED in report and verdict not in report, report
     finally:
         env.stop_event = None
-    assert HEREDOC_VERDICT.format(path="/tmp/fan-unchecked.txt") in report, report
     assert env.Bash("test -e /tmp/fan-unchecked.txt", "check", 30, 500) == "[exit code: 1]"
 
 

@@ -92,14 +92,15 @@ from kiss.agents.sorcar.mcp_servers import (
     MCPServerConfig,
     _Connection,
     _connection_key,
+    add_mcp_server,
     build_oauth_provider,
     load_mcp_servers,
     save_mcp_server,
     user_mcp_config_path,
 )
-from kiss.core.file_lock import exclusive_file_lock
+from kiss.core.file_lock import exclusive_file_lock, unlock
 from kiss.tests.conftest import occupy_loopback_port, wait_for
-from kiss.tests.server.pause import Pause, Pauses
+from kiss.tests.server.pause import Pause, Pauses, on_thread
 
 # ---------------------------------------------------------------------------
 # A real OAuth-protected MCP server
@@ -563,6 +564,67 @@ async def _first_request(server: _AuthMCPServer, provider: Any = None) -> httpx.
         return cast(httpx.Request, await flow.__anext__())
     finally:
         await flow.aclose()
+
+
+async def _request_after_expiry(
+    server: _AuthMCPServer, provider: Any, storage: FileTokenStorage, expired: threading.Event,
+    warmed: bool,
+) -> httpx.Request:
+    """The request *provider* sends once the stored grant expired: after another, if *warmed*."""
+    if warmed:
+        await _first_request(server, provider)
+    storage.put("tokens", {**storage._read()["tokens"], "expires_in": 0})
+    expired.set()
+    return await _first_request(server, provider)
+
+
+def _sent_after_expiry(
+    server: _AuthMCPServer, provider: Any, storage: FileTokenStorage, expired: threading.Event,
+    warmed: bool, sent: list[httpx.Request],
+) -> None:
+    """Note in *sent* the request of :func:`_request_after_expiry`, on a loop of this thread."""
+    sent.append(asyncio.run(_request_after_expiry(server, provider, storage, expired, warmed)))
+
+
+def _is_set(event: threading.Event, _frame_locals: dict[str, Any]) -> bool:
+    """Hold the first thread that gets there once *event* is set."""
+    return event.is_set()
+
+
+@pytest.mark.parametrize("warmed", [True, False])
+def test_a_request_is_set_up_from_one_reading_of_the_stored_grant(
+    server: _AuthMCPServer, home: Path, warmed: bool,
+) -> None:
+    """A grant read past its expiry is refreshed, whatever a sign-in stores while it is read.
+
+    The tokens, their expiry, the client and the server's metadata
+    were a read of the file each.  A sign-in that stored its grant
+    between two of them gave the expired tokens the expiry of the new
+    ones: the connection sent the dead access token as good.  The
+    provider is held as it asks for the expiry of the tokens it read.
+    For its first request the SDK then read the tokens and the client
+    once more, and the grant of the sign-in was refreshed as the
+    expired one.
+    """
+    _login(server)
+    storage = FileTokenStorage("authdemo", server.url)
+    read = storage._read()["tokens"]["refresh_token"]
+    provider = build_provider(_cfg(server), _no_redirect, _no_callback)
+    expired = threading.Event()
+    sent: list[httpx.Request] = []
+    requesting = threading.Thread(
+        target=_sent_after_expiry, args=(server, provider, storage, expired, warmed, sent),
+    )
+    deadline_code = FileTokenStorage.refresh_deadline.__code__
+    with Pause(deadline_code, functools.partial(_is_set, expired)) as reading:
+        requesting.start()
+        assert reading.paused.wait(30), "the provider never read the expired grant"
+        signed_in = {"access_token": "a", "token_type": "Bearer", "refresh_token": "r"}
+        storage.put("tokens", {**signed_in, "expires_in": 600})
+        reading.release()
+        requesting.join(30)
+    [request] = sent
+    assert parse_qs(request.content.decode()).get("refresh_token") == [read]
 
 
 def test_a_refresh_replaces_only_the_grant_it_refreshed(
@@ -1466,6 +1528,34 @@ def test_drop_stale_registration_only_for_other_redirect_uris(home: Path) -> Non
     assert drop_stale_registration(storage) is False
 
 
+def _dropped(storage: FileTokenStorage, answers: list[bool]) -> None:
+    """Note in *answers* whether a stale registration was dropped from *storage*."""
+    answers.append(drop_stale_registration(storage))
+
+
+def test_drop_stale_registration_keeps_the_one_registered_meanwhile(home: Path) -> None:
+    """A registration found stale is dropped only while it is the one stored.
+
+    The look and the removal were two steps.  A sign-in that had found
+    the registration stale removed, after another sign-in had dropped
+    it and registered anew, that new registration and its grant.  The
+    sign-in is held as it sets out to remove.
+    """
+    _store_registration("raced", "old", "http://localhost:0/callback")
+    answers: list[bool] = []
+    late = threading.Thread(target=_dropped, args=(FileTokenStorage("raced"), answers))
+    lock_code = FileTokenStorage._write_lock.__code__
+    with Pause(lock_code, functools.partial(on_thread, late)) as removing:
+        late.start()
+        assert removing.paused.wait(30), "the stale registration was never found"
+        _store_registration("raced", "current", mcp_oauth.MCP_REDIRECT_URI)
+        removing.release()
+        late.join(30)
+    assert answers == [False]
+    assert _client_info("raced").client_id == "current"
+    assert _tokens("raced").access_token == "dead-current"
+
+
 def test_login_reregisters_a_stale_client(server: _AuthMCPServer, home: Path) -> None:
     _store_registration("authdemo", "stale-client", "http://localhost:0/callback", server.url)
     session = _login(server)
@@ -1589,6 +1679,81 @@ def test_resolve_rejects_stdio_and_unknown(home: Path, work_dir: str) -> None:
         with pytest.raises(ValueError, match="needs a name and transport http or sse"):
             resolve_server(name, "https://mcp.example.test/mcp", transport, work_dir)
     assert not user_mcp_config_path().exists()
+
+
+def _resolved(name: str, url: str, work_dir: str, outcomes: list[object]) -> None:
+    """Note in *outcomes* the server that *name* at *url* resolves to, or why it does not."""
+    try:
+        outcomes.append(resolve_server(name, url, "", work_dir))
+    except ValueError as exc:
+        outcomes.append(str(exc))
+
+
+def test_resolve_keeps_the_server_another_caller_configured_first(
+    home: Path, work_dir: str,
+) -> None:
+    """Of two callers that configure one name at once, the later one finds the other's server.
+
+    Each looked the name up, found no server and saved its own.  The
+    later save replaced the server of the caller that came first, and
+    both went on to sign in: one of them at a URL that the config no
+    longer had.  The later caller is held as it sets out to save, and
+    again as it lets go of the config lock: the file cannot be read
+    from there on.  A caller that read it once more, to learn which
+    server it has, took a failed read for its own server saved.
+    """
+    first_url, other_url = "https://mcp.example.test/mcp", "https://other.example.test/mcp"
+    for name, late_url in (("same", first_url), ("other", other_url)):
+        outcomes: list[object] = []
+        late = threading.Thread(target=_resolved, args=(name, late_url, work_dir, outcomes))
+        saving = Pause(add_mcp_server.__code__, functools.partial(on_thread, late))
+        decided = Pause(unlock.__code__, functools.partial(on_thread, late))
+        with Pauses(saving, decided):
+            late.start()
+            assert saving.paused.wait(30), "the later caller never set out to save its server"
+            first = resolve_server(name, first_url, "", work_dir)
+            saving.release()
+            assert decided.paused.wait(30), "the later caller never looked at the config"
+            user_mcp_config_path().chmod(0)
+            decided.release()
+            late.join(30)
+        user_mcp_config_path().chmod(0o600)
+        assert not late.is_alive()
+        assert load_mcp_servers(work_dir)[name] == first
+        if late_url == first_url:
+            assert outcomes == [first]
+        else:
+            assert outcomes == [
+                f"MCP server {name!r} is already configured with {first_url}; edit its "
+                "config or choose another name"
+            ]
+
+
+def test_resolve_finds_the_project_server_configured_since_it_looked(
+    home: Path, work_dir: str,
+) -> None:
+    """A caller held as it sets out to save finds the project's server, which counts first.
+
+    While it was held, the name was configured for the project at the
+    URL it asked for, then for the user at another.  Its keeping save
+    looked at the user's file alone: it answered with the user's
+    server, which was never the one of that name in this project, and
+    the caller refused the URL that the project has.
+    """
+    project = MCPServerConfig(name="both", transport="http", url="https://mcp.example.test/mcp")
+    user = dataclasses.replace(project, url="https://other.example.test/mcp")
+    outcomes: list[object] = []
+    late = threading.Thread(target=_resolved, args=("both", project.url, work_dir, outcomes))
+    with Pause(add_mcp_server.__code__, functools.partial(on_thread, late)) as saving:
+        late.start()
+        assert saving.paused.wait(30), "the caller never set out to save its server"
+        save_mcp_server(project, "project", work_dir)
+        save_mcp_server(user, "user", work_dir)
+        saving.release()
+        late.join(30)
+    assert not late.is_alive()
+    assert outcomes == [project] == [load_mcp_servers(work_dir)["both"]]
+    assert load_mcp_servers(str(home))["both"] == user  # the user's server is as it was saved
 
 
 # ---------------------------------------------------------------------------

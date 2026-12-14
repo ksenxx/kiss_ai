@@ -30,7 +30,6 @@ import math
 import os
 import posixpath
 import re
-import socket
 import tarfile
 import time
 import urllib.error
@@ -38,19 +37,22 @@ import urllib.parse
 import urllib.request
 import zlib
 from collections import Counter
-from collections.abc import Buffer, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
 
+from kiss.agents.sorcar import http_deadline
 from kiss.agents.sorcar.skill_rules import reveal_hidden
 
 SEARCH_LIMIT = 50
 """The most rows :func:`search` returns."""
 
-# One connect or read of a download, and the download as a whole.
+# One connect or read of a download, and the download as a whole (the name
+# lookups, the redirects and the head of each reply included: the download's
+# :class:`~kiss.agents.sorcar.http_deadline.Deadline`).
 _TIMEOUT_SECONDS = 20.0
 _DOWNLOAD_SECONDS = 300.0
 # What a wait may end before its time is up: Windows ends the wait of a
@@ -174,10 +176,6 @@ class _BoundedGzip(gzip.GzipFile):
         return super().seek(offset, whence)
 
 
-# When the download of this thread must have ended (``time.monotonic()``).
-# urllib and http.client build the connections and replies of a download
-# themselves, so this is how those learn it.
-_deadline: ContextVar[float] = ContextVar("skill_download_deadline")
 # When all the downloads of the block this thread is in must have ended
 # (:func:`downloads_within`); never, outside of one.
 _block_deadline: ContextVar[float] = ContextVar("skill_downloads_deadline", default=math.inf)
@@ -201,94 +199,6 @@ def downloads_within(seconds: float) -> Iterator[None]:
         _block_deadline.reset(token)
 
 
-def _time_left() -> float:
-    """Return the seconds the next connect or read of this thread's download may take.
-
-    Raises:
-        TimeoutError: The download has no time left
-            (:data:`_TICK_SECONDS` at most).
-    """
-    left = _deadline.get() - time.monotonic()
-    if left <= _TICK_SECONDS:
-        raise TimeoutError("it took too long to answer")
-    return min(left, _TIMEOUT_SECONDS)
-
-
-class _TimedReads(io.RawIOBase):
-    """The reads of a reply's socket, each within the time its download has left.
-
-    The timeout of a socket bounds one read, and a server that sends a
-    byte every few seconds always meets it: the head of a reply, which
-    http.client reads before the caller sees anything of it, could
-    take hours.
-    """
-
-    def __init__(self, sock: socket.socket) -> None:
-        self._sock = sock
-        # Holds the socket open after the connection let go of it, as
-        # http.client expects of the file of a reply.
-        self._raw = sock.makefile("rb", buffering=0)
-
-    def readable(self) -> bool:
-        """Return ``True``: this is a stream to read from."""
-        return True
-
-    def readinto(self, buffer: Buffer, /) -> int | None:
-        """Read once from the socket into *buffer*.
-
-        Returns:
-            The number of bytes read, ``0`` at the end of the stream.
-
-        Raises:
-            TimeoutError: Nothing arrived in :data:`_TIMEOUT_SECONDS`,
-                or the download has no time left.
-        """
-        self._sock.settimeout(_time_left())
-        return self._raw.readinto(buffer)
-
-    def close(self) -> None:
-        """Close the stream and let go of the socket."""
-        self._raw.close()
-        super().close()
-
-
-class _Reply(http.client.HTTPResponse):
-    """A reply whose head and body are read within the time its download has left."""
-
-    def __init__(self, sock: socket.socket, *args: Any, **kwargs: Any) -> None:
-        super().__init__(sock, *args, **kwargs)
-        self.fp.close()
-        self.fp = io.BufferedReader(_TimedReads(sock))
-
-
-class _Http(http.client.HTTPConnection):
-    """An HTTP connection whose replies are :class:`_Reply`."""
-
-    response_class = _Reply
-
-
-class _Https(http.client.HTTPSConnection):
-    """An HTTPS connection whose replies are :class:`_Reply`."""
-
-    response_class = _Reply
-
-
-class _TimedHandler(urllib.request.AbstractHTTPHandler):
-    """Opens HTTP and HTTPS addresses within the time their download has left."""
-
-    def http_open(self, request: urllib.request.Request) -> http.client.HTTPResponse:
-        """Send *request* over HTTP and return the reply."""
-        request.timeout = _time_left()
-        return self.do_open(_Http, request)
-
-    def https_open(self, request: urllib.request.Request) -> http.client.HTTPResponse:
-        """Send *request* over HTTPS, the certificate verified, and return the reply."""
-        request.timeout = _time_left()
-        return self.do_open(_Https, request)
-
-    http_request = https_request = urllib.request.AbstractHTTPHandler.do_request_
-
-
 class _Redirects(urllib.request.HTTPRedirectHandler):
     """Follows a redirect without reading the body of the reply that names it."""
 
@@ -303,18 +213,6 @@ class _Redirects(urllib.request.HTTPRedirectHandler):
         """
         fp.close()
         return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-
-def _opener() -> urllib.request.OpenerDirector:
-    """Return what opens a download: HTTP and HTTPS only, through the environment's proxies."""
-    opener = urllib.request.OpenerDirector()
-    for handler in (
-        urllib.request.ProxyHandler(), urllib.request.UnknownHandler(), _TimedHandler(),
-        urllib.request.HTTPDefaultErrorHandler(), _Redirects(),
-        urllib.request.HTTPErrorProcessor(),
-    ):
-        opener.add_handler(handler)
-    return opener
 
 
 def registry_url() -> str:
@@ -379,16 +277,29 @@ def _copy_url(url: str, service: str, limit: int, out: BinaryIO) -> None:
             or than its block has left (:func:`downloads_within`), or
             a body over *limit*.
     """
-    _deadline.set(min(time.monotonic() + _DOWNLOAD_SECONDS, _block_deadline.get()))
+    seconds = min(_DOWNLOAD_SECONDS, _block_deadline.get() - time.monotonic())
     try:
-        request = urllib.request.Request(url, headers=_HEADERS)
-        with _opener().open(request) as response:
-            size = 0
-            while chunk := response.read1(1 << 16):
-                size += len(chunk)
-                if size > limit:
-                    raise RegistryError(f"{service} sent more data than is accepted.")
-                out.write(chunk)
+        if seconds <= _TICK_SECONDS:
+            raise TimeoutError("it took too long to answer")
+        deadline = http_deadline.Deadline(seconds)
+        try:
+            request = urllib.request.Request(url, headers=_HEADERS)
+            opener = http_deadline.opener(deadline, _Redirects(), first_party=False)
+            with opener.open(request, timeout=_TIMEOUT_SECONDS) as response:
+                size = 0
+                while chunk := response.read1(1 << 16):
+                    size += len(chunk)
+                    if size > limit:
+                        raise RegistryError(f"{service} sent more data than is accepted.")
+                    out.write(chunk)
+        except (OSError, http.client.HTTPException) as error:
+            # What the cut of a connection at the deadline raised says nothing of the server.
+            if not deadline.expired or isinstance(getattr(error, "reason", error), TimeoutError):
+                raise
+        finally:
+            deadline.close()
+        if deadline.expired:  # a body that was cut short ends like a whole one
+            raise TimeoutError("it took too long to answer")
     except urllib.error.HTTPError as error:
         error.close()
         if error.code == 429:

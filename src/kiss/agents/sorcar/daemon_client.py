@@ -30,6 +30,7 @@ Depends only on ``websockets`` and the sorcar/core layers.
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
@@ -154,7 +155,9 @@ class ConnectionLostError(ConnectionError):
     may still be running (and spending) on the daemon.  A failure
     before the ``run`` went out, when no task can exist, is a plain
     :class:`ConnectionError`.  Like every such abort of :func:`run` it
-    carries a ``task_result`` attribute with the spend reported so far.
+    carries a ``task_result`` attribute with the spend reported so far,
+    and a ``lost_run`` (:class:`LostRun`) by which :func:`outcome_of`
+    asks the daemon later how the run ended.
     """
 
 
@@ -502,6 +505,29 @@ class _Observed:
                 self.task_settings[task] = event["settings"]
 
 
+@dataclass(frozen=True)
+class LostRun:
+    """A run whose wait ended while it may still be running (:func:`outcome_of` asks after it).
+
+    Every abort of :func:`run` after its connection was made carries
+    one as its ``lost_run`` attribute.
+
+    Attributes:
+        tab_id: The run's tab.
+        seen: What the run had reported when the wait ended; its chat
+            and its last row (its token while it saw none) name the run
+            to the daemon.
+        charged: The :func:`_net_totals` sums of each of its tasks by then.
+        endpoint_file: The endpoint file of the daemon the run was sent
+            to (``None``: the default one).
+    """
+
+    tab_id: str
+    seen: _Observed
+    charged: dict[str, dict[str, Any]]
+    endpoint_file: Path | None
+
+
 def resolve_sea_path(sea_path: str | None) -> str:
     """Validate a client-supplied SEA path and resolve it.
 
@@ -652,49 +678,6 @@ def _pump_frames(
         frames.put(frame)
 
 
-def _connect_and_resume(
-    endpoint_file: Path | None, resume: dict[str, Any], open_timeout: float,
-) -> tuple[ClientConnection, queue.SimpleQueue[str | bytes | BaseException]]:
-    """Open a new daemon connection, send the *resume* command on it and start reading it.
-
-    Args:
-        endpoint_file: The endpoint file to read (``None`` for the default).
-        resume: The ``resumeSession`` command re-attaching the run's tab.
-        open_timeout: Seconds allowed for the connection handshake.
-
-    Returns:
-        The connection and the queue of its frames (:func:`_read_frames`).
-
-    Raises:
-        ConnectionError: When the connection could not be opened, or
-            closed before *resume* was written.
-        RuntimeError: When the process is out of threads: the dial, the
-            write and the reader each need one.
-
-    The connection is closed again whatever ends the send or keeps the
-    reader from starting: a closed daemon side (``ConnectionClosed``,
-    translated), a write timeout, or the ``KeyboardInterrupt`` a Stop
-    injects (re-raised as is).  Until it is returned, nobody else holds
-    the connection — a leaked one keeps its socket and reader thread
-    alive for good.
-    """
-    ws = local_endpoint.connect(
-        endpoint_file, open_timeout=open_timeout, max_size=_MAX_LINE_BYTES, parts=True,
-    )
-    try:
-        local_endpoint.send(ws, json.dumps(resume))
-        frames = _read_frames(ws)
-    except ConnectionClosed as exc:
-        _close_quietly(ws)
-        raise ConnectionError(
-            f"the sorcar daemon closed the new connection at once: {exc}"
-        ) from exc
-    except BaseException:
-        _close_quietly(ws)
-        raise
-    return ws, frames
-
-
 class _Inbox:
     """The daemon connection of a run: its incoming frames, read on a helper thread.
 
@@ -722,6 +705,13 @@ class _Inbox:
     same window, and one that stays silent (the daemon never replays
     the run) spends it as well (:meth:`replay_due_within`).
 
+    The tab is on every surface, so once the run is over another client
+    can start a run in it, whose events reach this connection as the
+    tab's.  They are not this run's: while a replay is due, what the
+    run itself reported is kept apart from the tab's live events
+    (:meth:`absorb_live`), and it alone counts when the daemon's
+    ``replayDone`` says the run was over (:meth:`replay_done`).
+
     Attributes:
         ws: The current connection.
         replay_id: The id of the replay the daemon owes this
@@ -746,6 +736,10 @@ class _Inbox:
         self.replay_id = ""
         self.alive = False
         self.pending_end: dict[str, Any] | None = None
+        # While a replay is due: what the run had reported when its
+        # connection dropped and its totals' charged sums, plus the
+        # transcripts replayed since (``None``: nothing came yet).
+        self._own: tuple[_Observed, dict[str, dict[str, Any]]] | None = None
         self._endpoint_file = endpoint_file
         self._tab_id = tab_id
         self._frames = _read_frames(ws)
@@ -871,12 +865,15 @@ class _Inbox:
         # ``recovery``: this is a transport recovery, not a user asking
         # for the tab.  The daemon restores this connection's
         # subscription and transcript, but a tab the user closed while
-        # the run went on stays closed (audit1101 S4 F2).
+        # the run went on stays closed (audit1101 S4 F2).  The run is
+        # named by what it reported itself: a row the tab's live events
+        # named since the window's first reconnect can be another run's.
+        own = seen if self._own is None else self._own[0]
         resume = {
             "type": "resumeSession",
             "tabId": self._tab_id,
-            "chatId": seen.chat_id,
-            "taskId": seen.task_id or seen.run_token,
+            "chatId": own.chat_id,
+            "taskId": own.task_id or own.run_token,
             "scoped": True,
             "recovery": True,
             "replayId": replay_id,
@@ -899,14 +896,10 @@ class _Inbox:
             if deadline is not None:
                 open_timeout = min(open_timeout, max(deadline - time.monotonic(), 0.0))
             try:
-                ws, frames = _connect_and_resume(
-                    self._endpoint_file, resume, open_timeout=open_timeout,
-                )
+                self._connect_and_resume(resume, open_timeout)
                 break
             except (ConnectionError, RuntimeError) as exc:  # RuntimeError: out of threads
                 self._pause_or_give_up(give_up_at, str(exc), deadline, cancel)
-        self.ws = ws
-        self._frames = frames
         self._joiner = local_endpoint.FrameJoiner()
         self.replay_id = replay_id
         self.alive = False
@@ -916,6 +909,44 @@ class _Inbox:
             "reconnected to the sorcar daemon on attempt %d; tab %s resumed (task %s)",
             self._attempts, self._tab_id, seen.task_id or "pending",
         )
+
+    def _connect_and_resume(self, resume: dict[str, Any], open_timeout: float) -> None:
+        """Open a new daemon connection, send *resume* on it and make it :attr:`ws`, being read.
+
+        Args:
+            resume: The ``resumeSession`` command re-attaching the run's tab.
+            open_timeout: Seconds allowed for the connection handshake.
+
+        Raises:
+            ConnectionError: When the connection could not be opened, or
+                closed before *resume* was written.
+            RuntimeError: When the process is out of threads: the dial, the
+                write and the reader each need one.
+
+        The connection is closed again whatever ends the send or keeps the
+        reader from starting: a closed daemon side (``ConnectionClosed``,
+        translated), a write timeout, or the ``KeyboardInterrupt`` a Stop
+        injects (re-raised as is).  The inbox is given it, with the queue
+        of its frames, as the last step that closing covers: returned to
+        :meth:`reconnect` to store, it was nobody's on the way, and a Stop
+        raised there left its socket and reader thread alive for good
+        (:func:`run` closes :attr:`ws`, the dropped one until then).
+        """
+        ws = local_endpoint.connect(
+            self._endpoint_file, open_timeout=open_timeout, max_size=_MAX_LINE_BYTES, parts=True,
+        )
+        try:
+            local_endpoint.send(ws, json.dumps(resume))
+            frames = _read_frames(ws)
+            self.ws, self._frames = ws, frames
+        except ConnectionClosed as exc:
+            _close_quietly(ws)
+            raise ConnectionError(
+                f"the sorcar daemon closed the new connection at once: {exc}"
+            ) from exc
+        except BaseException:
+            _close_quietly(ws)
+            raise
 
     def _pause_or_give_up(
         self,
@@ -1000,7 +1031,9 @@ class _Inbox:
         (it died between two blocks, say, or before it recorded the
         block's end, and that block is the last it has of the run).
         A transcript of another replay (one a user's history click
-        broadcast to the tab) is ignored.
+        broadcast to the tab) is ignored.  The run's own report, kept
+        apart from the tab's live events (:meth:`absorb_live`), gets
+        the transcript too.
 
         Args:
             frame: The ``task_events`` frame of the run's tab.
@@ -1011,22 +1044,61 @@ class _Inbox:
         """
         if not self.replay_id or frame.get("replayId") != self.replay_id:
             return
-        seen.result = None
-        replayed: dict[str, dict[str, Any]] = {}
-        for event in frame.get("events") or []:
-            if isinstance(event, dict):
-                seen.absorb(event, replayed)
-        if frame.get("run_continues"):
-            seen.result = None
-        charged.update(replayed)
-        # The daemon replays the tasks of the run oldest first, so the
-        # last transcript's is the run's task now: also one whose live
-        # events came ahead of an older task's transcript.
-        task = str(frame.get("task_id") or "")
-        if task and task in seen.totals:
-            seen.task_id = task
+        for kept, sums in (self._keep_own(seen, charged), (seen, charged)):
+            kept.result = None
+            replayed: dict[str, dict[str, Any]] = {}
+            for event in frame.get("events") or []:
+                if isinstance(event, dict):
+                    kept.absorb(event, replayed)
+            if frame.get("run_continues"):
+                kept.result = None
+            sums.update(replayed)
+            # The daemon replays the tasks of the run oldest first, so the
+            # last transcript's is the run's task now: also one whose live
+            # events came ahead of an older task's transcript.
+            task = str(frame.get("task_id") or "")
+            if task and task in kept.totals:
+                kept.task_id = task
 
-    def replay_done(self, seen: _Observed, stopping: bool) -> dict[str, Any] | None:
+    def _keep_own(
+        self, seen: _Observed, charged: dict[str, dict[str, Any]],
+    ) -> tuple[_Observed, dict[str, dict[str, Any]]]:
+        """Return the run's own report of the due replay, a copy of *seen* and *charged* at first.
+
+        Taken before the first event since the reconnect is folded:
+        until then *seen* holds what the run reported itself.
+        """
+        if self._own is None:
+            self._own = copy.deepcopy((seen, charged))
+        return self._own
+
+    def absorb_live(
+        self, event: dict[str, Any], seen: _Observed, charged: dict[str, dict[str, Any]],
+    ) -> None:
+        """Fold the live *event* of the run's tab into *seen* (:meth:`_Observed.absorb`).
+
+        While a replay is due the event may be of a run another client
+        started in the tab since this one ended, so the run's own
+        report is kept apart first (:meth:`replay_done` goes back to it
+        when the daemon says the run was over).
+
+        Args:
+            event: A display event of the run's tab, off the live stream.
+            seen: What the run reported so far; updated in place.
+            charged: The :func:`_net_totals` sums of each task (see
+                :meth:`_Observed.absorb`); updated in place.
+        """
+        if self.replay_id:
+            self._keep_own(seen, charged)
+        seen.absorb(event, charged)
+
+    def replay_done(
+        self,
+        seen: _Observed,
+        charged: dict[str, dict[str, Any]],
+        stopping: bool,
+        attached: bool | None,
+    ) -> dict[str, Any] | None:
         """End the due replay; return the terminal status :func:`run` must act on, or ``None``.
 
         Called on the replay's ``replayDone``.  A terminal status held
@@ -1038,10 +1110,24 @@ class _Inbox:
         all, only its transcript — so a synthetic terminal status is
         returned for it.
 
+        A run the daemon found over (*attached* is ``False``) reported
+        all it did in the transcripts replayed: *seen* and *charged*
+        go back to the run's own report (:meth:`absorb_live`), and the
+        tab's live events since the reconnect count for nothing, a
+        status among them included.  They are those of a run another
+        client started in the tab meanwhile: its result and spend
+        passed for this run's, and its ``running=true`` kept this
+        client waiting for its end.
+
         Args:
-            seen: What the run reported so far.
+            seen: What the run reported so far; updated in place.
+            charged: The :func:`_net_totals` sums of each task (see
+                :meth:`_Observed.absorb`); updated in place.
             stopping: Whether :func:`run` has sent a stop and awaits its
                 confirmation (a confirmed stop needs no result).
+            attached: The marker's ``attached``: whether the daemon
+                attached the tab to the run, still running (``None``:
+                the marker does not say).
 
         Raises:
             ConnectionLostError: When the task is over but no ``result``
@@ -1053,6 +1139,14 @@ class _Inbox:
         self.replay_id = ""
         self._give_up_at = None  # the daemon is back: a later drop opens a new window
         ended, self.pending_end = self.pending_end, None
+        own, self._own = self._own, None
+        if attached is False:
+            ended, self.alive = None, False
+            if own is not None:
+                own[0].reconnects = seen.reconnects
+                vars(seen).update(vars(own[0]))
+                charged.clear()
+                charged.update(own[1])
         if ended is None and self.alive:
             return None
         if seen.result is None and not stopping:
@@ -1061,6 +1155,69 @@ class _Inbox:
                 "reported the task neither running nor finished with a result"
             )
         return ended or {"type": "status", "running": False, "tabId": self._tab_id}
+
+
+_OUTCOME_SECONDS = 10.0
+"""How long :func:`outcome_of` waits for the daemon's whole answer."""
+
+
+def outcome_of(lost: LostRun, timeout: float = _OUTCOME_SECONDS) -> TaskResult | None:
+    """Ask the daemon what the run *lost* names ended with; ``None`` while that is not known.
+
+    One recovery ``resumeSession`` on a connection of its own, read up
+    to its ``replayDone`` and closed: the question a reconnect of
+    :func:`run` asks (:meth:`_Inbox.reconnect`), decided as
+    :meth:`_Inbox.replay_done` decides it.  The run is over when the
+    daemon attached the tab to no running task and the run has a
+    result, live or in the rows replayed: its totals are then those of
+    every row of the run, a block that ran after the wait ended
+    included.  A run the daemon still has, one it replays no result
+    of (it knows nothing of the run, or died in it), a replay it could
+    not read and a daemon that does not answer within *timeout* all
+    leave the question open.
+
+    Args:
+        lost: The ``lost_run`` of the abort that ended the run's wait.
+        timeout: Seconds allowed for the connection and the answer.
+
+    Returns:
+        The run's :class:`TaskResult`, or ``None``.
+    """
+    seen, charged = copy.deepcopy((lost.seen, lost.charged))
+    replay_id = uuid.uuid4().hex
+    resume = {
+        "type": "resumeSession",
+        "tabId": lost.tab_id,
+        "chatId": seen.chat_id,
+        "taskId": seen.task_id or seen.run_token,
+        "scoped": True,
+        "recovery": True,
+        "replayId": replay_id,
+    }
+    deadline = time.monotonic() + timeout
+    ws: ClientConnection | None = None
+    try:
+        ws = local_endpoint.connect(
+            lost.endpoint_file, open_timeout=timeout, max_size=_MAX_LINE_BYTES, parts=True,
+        )
+        local_endpoint.send(ws, json.dumps(resume))
+        inbox = _Inbox(ws, lost.endpoint_file, lost.tab_id)
+        inbox.replay_id = replay_id
+        while True:
+            event = inbox.recv_event(max(deadline - time.monotonic(), 0.001))
+            if not isinstance(event, dict) or event.get("replayId") != replay_id:
+                continue
+            if event.get("type") == "task_events":
+                inbox.absorb_replay(event, seen, charged)
+            elif event.get("type") == "replayDone":
+                over = event.get("attached") is False and not event.get("error")
+                return seen.task_result() if over and seen.result is not None else None
+    except (ConnectionError, ConnectionClosed, OSError, RuntimeError, TimeoutError) as exc:
+        logger.info("the sorcar daemon did not say how run %s ended: %s", seen.run_token, exc)
+        return None
+    finally:
+        if ws is not None:
+            _close_quietly(ws)
 
 
 def _send(ws: ClientConnection, cmd: dict[str, Any]) -> None:
@@ -1215,6 +1372,7 @@ def run_command(
     provenance: dict[str, str] | None = None,
     timeout: float | None = None,
     machine: str = "",
+    machine_id: str = "",
     sea_command: str = "",
     attachments: list[dict[str, str]] | None = None,
     budget_cap: float | None = None,
@@ -1253,6 +1411,10 @@ def run_command(
             its own read of the registry answers.
         machine: The registered remote machine the run executes on
             (wire field ``machine``, set only when non-empty).
+        machine_id: The key, or the address, of the machine *machine*
+            named when the caller read it (wire field ``machineId``,
+            set only when non-empty): the daemon refuses the run when
+            the name is another machine's by the time it binds the tab.
         sea_command: The registered command whose SEA the executing
             daemon runs as its own copy (wire field ``seaCommand``,
             set only when non-empty).
@@ -1304,6 +1466,8 @@ def run_command(
     }
     if machine:
         cmd["machine"] = machine
+    if machine_id:
+        cmd["machineId"] = machine_id
     if sea_command:
         cmd["seaCommand"] = sea_command
     if attachments:
@@ -1353,6 +1517,7 @@ def run(
     cancel: threading.Event | None = None,
     running: threading.Event | None = None,
     machine: str = "",
+    machine_id: str = "",
     sea_command: str = "",
     attachments: list[dict[str, str]] | None = None,
     budget_cap: float | None = None,
@@ -1747,6 +1912,9 @@ def run(
             *work_dir* and *sea_path* are then paths on that machine
             (*sea_path* is still checked to exist here).  Empty (the
             default) runs the task on the local daemon.
+        machine_id: The key, or the address, of the machine the caller
+            means by *machine*: the run is refused when the name is
+            another machine's by the time the daemon binds the tab.
         sea_command: The name of a registered command: the executing
             daemon runs its own copy of that command's SEA (the wire
             field ``seaCommand``, resolved by the daemon's SEA
@@ -1886,6 +2054,7 @@ def run(
             open_timeout=10.0 if timeout is None else min(timeout, 10.0),
             max_size=_MAX_LINE_BYTES,
             parts=True,
+            wait=True,  # read once: a file the daemon is replacing is not "no daemon"
         )
         inbox = _Inbox(ws, endpoint_path, tab_id)
         cmd = run_command(
@@ -1921,6 +2090,7 @@ def run(
             timeout=(timeout if stop_on_timeout else None) if record_timeout is None
             else record_timeout,
             machine=machine,
+            machine_id=machine_id,
             sea_command=sea_command,
             attachments=attachments,
             budget_cap=budget_cap,
@@ -2071,7 +2241,7 @@ def run(
                     continue
                 # The replay a reconnect asked for is complete: act on
                 # the terminal status it settled, if any.
-                ended = inbox.replay_done(seen, stopping)
+                ended = inbox.replay_done(seen, charged, stopping, event.get("attached"))
                 if ended is None:
                     continue
                 event, etype = ended, "status"
@@ -2079,6 +2249,11 @@ def run(
                 continue
             if etype == "task_events":
                 inbox.absorb_replay(event, seen, charged)
+                continue
+            if inbox.pending_end is not None:
+                # The run ended while its replay is due, and its client
+                # returns at the ``replayDone``: what the tab is sent
+                # meanwhile is of a run started in it since.
                 continue
             if etype == "error" and event.get("code") == "prompt_refused":
                 # The daemon's ``_refuse_run``: a ``status running=false``
@@ -2088,7 +2263,7 @@ def run(
                     f"the sorcar daemon refused the task: "
                     f"{str(event.get('text') or '').strip() or 'refused'}"
                 )
-            seen.absorb(event, charged)
+            inbox.absorb_live(event, seen, charged)
             if etype == "status":
                 if inbox.replay_id and not event.get("running") and not event.get("lost"):
                     # The replay is still due: the result this status
@@ -2159,12 +2334,15 @@ def run(
                     return seen.task_result()
     except BaseException as exc:
         aborted = exc
-        if inbox is not None and not isinstance(exc, _NO_STOP_CASCADE):
-            # The dispatched task is stopped below, but whatever it
-            # already spent stays spent: hand the caller the latest
-            # totals so it can still charge them (``run_agent`` folds
-            # them into the stopped calling task).
-            exc.task_result = seen.task_result()  # type: ignore[attr-defined]
+        if inbox is not None:
+            # The run may go on without this wait: what names it later.
+            exc.lost_run = LostRun(tab_id, seen, charged, endpoint_path)  # type: ignore[attr-defined]
+            if not isinstance(exc, _NO_STOP_CASCADE):
+                # The dispatched task is stopped below, but whatever it
+                # already spent stays spent: hand the caller the latest
+                # totals so it can still charge them (``run_agent`` folds
+                # them into the stopped calling task).
+                exc.task_result = seen.task_result()  # type: ignore[attr-defined]
         raise
     finally:
         # Nothing to cascade when the connect or the inbox failed: there
@@ -2196,10 +2374,12 @@ def run(
                 # (they show the parent's ``__sub_`` tab, which the task's own
                 # done signal closes), so its close only lets the daemon
                 # dispose of the state when the task ends, and is always sent.
-                # Best-effort: the daemon may be gone.
+                # Best-effort: the daemon may be gone.  ``taskId`` carries
+                # this run's token, as on the stop above: the daemon keeps
+                # the tab once a newer run was started in it.
                 if parent_task_id or _run_ended(aborted, seen):
                     try:
-                        _send(ws, {"type": "closeTab", "tabId": tab_id})
+                        _send(ws, {"type": "closeTab", "tabId": tab_id, "taskId": run_token})
                     except OSError:
                         pass
         finally:

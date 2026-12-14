@@ -15,13 +15,19 @@ fresh temporary directory and the config paths resolve ``$KISS_HOME`` lazily.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import shutil
+import socket
+import socketserver
 import stat
+import struct
 import subprocess
 import sys
+import threading
 import uuid
 from functools import partial
+from typing import Any
 
 import psycopg
 import pytest
@@ -32,8 +38,21 @@ from kiss.agents.third_party_agents.postgres.postgres_sea import (
     PostgresChannelBackend,
     _config,
 )
+from kiss.core.stop_signal import set_thread_stop_event
 from kiss.tests.agents.sorcar.docker_test_containers import is_docker_available
 from kiss.tests.agents.third_party_agents.muse_test_utils import tools_by_name, wait_until
+
+
+def _reject_constant(name: str) -> None:
+    """Fail on the bare ``NaN``/``Infinity`` words, which strict JSON does not have."""
+    raise ValueError(f"not JSON: {name}")
+
+
+def _run_stoppable(out: list[str], stop: threading.Event | None, tool: Any, *args: Any) -> None:
+    """Run *tool* on this thread as a task bound to *stop* would; append its result to *out*."""
+    set_thread_stop_event(stop)
+    out.append(tool(*args))
+
 
 # A syntactically valid URI for tests that must never open a connection.
 _UNUSED_URI = "postgresql://user:x@127.0.0.1:5432/db"
@@ -207,6 +226,49 @@ def test_every_tool_returns_ok_false_when_unreachable(refusing_port: int) -> Non
         assert result["error"]
 
 
+class _SilentPostgres(socketserver.BaseRequestHandler):
+    """Sign a client in as PostgreSQL does, then answer nothing: no statement, no cancel request."""
+
+    def handle(self) -> None:
+        """Serve one connection until the client ends it."""
+        conn: socket.socket = self.request
+        length = code = 0
+        while len(head := conn.recv(8, socket.MSG_WAITALL)) == 8:
+            length, code = struct.unpack("!II", head)
+            if code not in (80877103, 80877104):  # a request for TLS or GSS encryption
+                break
+            conn.sendall(b"N")  # not offered: the client goes on in the clear
+        if code == 196608:  # the startup of a session, protocol 3.0 (a cancel request has its own)
+            conn.recv(length - 8, socket.MSG_WAITALL)
+            signed_in = b"R" + struct.pack("!II", 8, 0) + b"K" + struct.pack("!III", 12, 1, 1)
+            conn.sendall(signed_in + b"Z" + struct.pack("!I", 5) + b"I")
+        while conn.recv(4096):
+            pass
+
+
+def test_stop_ends_a_statement_the_server_never_answers() -> None:
+    """A Stop ends the wait for a server that answers neither the statement nor its cancel."""
+    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), _SilentPostgres) as server:
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+        try:
+            b = _backend(f"postgresql://u:p@127.0.0.1:{server.server_address[1]}/db", False)
+            stop = threading.Event()
+            for tool, sql in ((b.pg_execute, "SELECT 1"), (b.pg_query, "SELECT 2")):
+                out: list[str] = []
+                waiter = threading.Thread(
+                    target=_run_stoppable, args=(out, stop, tool, sql), daemon=True
+                )
+                waiter.start()
+                waiter.join(1.0)
+                assert stop.is_set() or waiter.is_alive()  # it waits for the server
+                stop.set()  # the second statement begins with the task stopped already
+                waiter.join(15.0)
+                assert not waiter.is_alive() and json.loads(out[0])["ok"] is False
+        finally:
+            server.shutdown()
+
+
 def _pg_ready(uri: str) -> bool:
     """True once the server at *uri* accepts a connection and answers a query."""
     try:
@@ -215,6 +277,46 @@ def _pg_ready(uri: str) -> bool:
     except psycopg.OperationalError:
         return False
     return True
+
+
+class _RelayServer(socketserver.ThreadingTCPServer):
+    """Passes connections on to the PostgreSQL server at ``upstream``; counts what it sends."""
+
+    daemon_threads = True
+
+    def __init__(self, upstream: tuple[str, int]) -> None:
+        super().__init__(("127.0.0.1", 0), _Relay)
+        self.upstream = upstream
+        self.received = 0
+
+
+class _Relay(socketserver.BaseRequestHandler):
+    """One connection of a :class:`_RelayServer`."""
+
+    def handle(self) -> None:
+        """Copy both ways until either side ends; add the server's bytes to the count."""
+        relay = self.server
+        assert isinstance(relay, _RelayServer)
+        client: socket.socket = self.request
+        with socket.create_connection(relay.upstream, timeout=30) as upstream:
+            upstream.settimeout(None)
+            asked = threading.Thread(target=_copy, args=(client, upstream), daemon=True)
+            asked.start()
+            while data := upstream.recv(65536):
+                relay.received += len(data)
+                client.sendall(data)
+            asked.join(10)
+
+
+def _copy(source: socket.socket, sink: socket.socket) -> None:
+    """Send what *source* gives to *sink*; when it ends, or either breaks, end *sink*'s input."""
+    try:
+        while data := source.recv(65536):
+            sink.sendall(data)
+    except OSError:
+        pass
+    with contextlib.suppress(OSError):
+        sink.shutdown(socket.SHUT_RDWR)
 
 
 @pytest.mark.skipif(not _DOCKER_OK, reason="docker daemon or docker CLI not available")
@@ -453,6 +555,161 @@ class TestPostgresLive:
         # wall-clock bound would only measure Docker connect latency.
         assert result["ok"] is False
         assert "statement timeout" in result["error"] or "canceling statement" in result["error"]
+
+    def test_lock_wait_is_bounded_and_stop_cancels_a_statement(self, pg_uri: str) -> None:
+        """A lock held by another session fails a write at the lock timeout; Stop ends a wait."""
+        b = _backend(pg_uri, read_only=False)
+        assert json.loads(b.pg_execute("CREATE TABLE live_locked (id int PRIMARY KEY, v int)"))[
+            "ok"
+        ]
+        assert json.loads(b.pg_execute("INSERT INTO live_locked VALUES (1, 0)"))["ok"]
+        update = "UPDATE live_locked SET v = 2 WHERE id = 1"
+        timed_out: list[str] = []
+        stopped: list[str] = []
+        stop = threading.Event()
+        with psycopg.connect(pg_uri) as holder:
+            holder.execute("UPDATE live_locked SET v = 1 WHERE id = 1")  # holds the row lock
+            b._lock_timeout_ms = 300
+            blocked = threading.Thread(
+                target=_run_stoppable, args=(timed_out, None, b.pg_execute, update), daemon=True
+            )
+            blocked.start()
+            blocked.join(15.0)
+            assert not blocked.is_alive()
+            # With no limit on the wait, the task's Stop still ends it.
+            b._lock_timeout_ms = 0
+            waiter = threading.Thread(
+                target=_run_stoppable, args=(stopped, stop, b.pg_execute, update), daemon=True
+            )
+            waiter.start()
+            waiter.join(1.0)
+            assert waiter.is_alive()  # it waits for the lock
+            stop.set()
+            waiter.join(15.0)
+            assert not waiter.is_alive()
+            # A read-only query waits for a table lock as its cursor is declared.  Stopped
+            # there, it is over: it is not run once more as a plain statement, which waits again.
+            holder.execute("LOCK TABLE live_locked IN ACCESS EXCLUSIVE MODE")
+            reader = _backend(pg_uri, read_only=True)
+            reader._lock_timeout_ms = 0
+            read: list[str] = []
+            read_stop = threading.Event()
+            querying = threading.Thread(
+                target=_run_stoppable,
+                args=(read, read_stop, reader.pg_query, "SELECT v FROM live_locked"),
+                daemon=True,
+            )
+            querying.start()
+            querying.join(1.0)
+            assert querying.is_alive()
+            read_stop.set()
+            querying.join(15.0)
+            assert not querying.is_alive()
+            holder.rollback()
+        assert "lock timeout" in json.loads(timed_out[0])["error"]
+        assert "canceling statement" in json.loads(stopped[0])["error"]
+        assert "canceling statement" in json.loads(read[0])["error"]
+        # A statement that is no cursor's query still runs, directly.
+        assert json.loads(reader.pg_query("SHOW lock_timeout"))["rows"] == [["0"]]
+        assert json.loads(b.pg_query("SELECT v FROM live_locked"))["rows"] == [[0]]
+
+    def test_nonfinite_floats_are_strict_json(self, pg_uri: str) -> None:
+        """NaN and the infinities of float8, also inside an array, arrive as strings."""
+        b = _backend(pg_uri, read_only=True)
+        out = b.pg_query(
+            "SELECT 'NaN'::float8, 'Infinity'::float8, '-Infinity'::float8, "
+            "ARRAY['NaN'::float8, 1.5], 2.5::float8"
+        )
+        result = json.loads(out, parse_constant=_reject_constant)
+        assert result["rows"] == [["NaN", "Infinity", "-Infinity", ["NaN", 1.5], 2.5]]
+        assert result["truncated"] is False
+
+    def test_read_only_query_computes_only_the_rows_it_returns(self, pg_uri: str) -> None:
+        """A capped read stops the server after max_rows + 1 rows instead of receiving them all."""
+        b = _backend(pg_uri, read_only=True)
+        # Row 20 divides by zero: the result computed whole fails, its first rows do not.
+        sql = "SELECT 10 / (20 - g) AS q FROM generate_series(1, 100) AS g"
+        result = json.loads(b.pg_query(sql, max_rows=5))
+        assert result["ok"] is True and result["truncated"] is True
+        assert result["columns"] == ["q"] and len(result["rows"]) == 5
+        assert "division by zero" in json.loads(b.pg_query(sql, max_rows=50))["error"]
+        # An empty result keeps its column names; a statement that is no query runs as before.
+        empty = json.loads(b.pg_query("SELECT 1 AS a, 2 AS b WHERE %s", "[false]"))
+        assert empty["columns"] == ["a", "b"] and empty["rows"] == [] and not empty["truncated"]
+        shown = json.loads(b.pg_query("SHOW default_transaction_read_only"))
+        assert shown["rows"] == [["on"]]
+
+    def test_read_write_query_runs_whole_and_is_sent_only_the_rows_it_returns(
+        self, pg_uri: str
+    ) -> None:
+        """A capped query on a read-write connection runs whole and is sent max_rows + 1 rows.
+
+        The statement may write (each row here takes a number of a
+        sequence), so the server runs it to its end; all its rows were
+        sent as well, and held by the client until the cut (A5-32).
+        What the server sends is counted on its way.  The fetch and the
+        run to the end share the statement's time limit.
+        """
+        rw = _backend(pg_uri, read_only=False)
+        assert json.loads(rw.pg_execute("CREATE SEQUENCE taken"))["ok"] is True
+        port = int(pg_uri.rsplit(":", 1)[1].split("/")[0])
+        sql = "SELECT nextval('taken') AS n, repeat('x', 1000) FROM generate_series(1, 3000)"
+        with _RelayServer(("127.0.0.1", port)) as relay:
+            threading.Thread(target=relay.serve_forever, args=(0.05,), daemon=True).start()
+            try:
+                through = pg_uri.replace(f":{port}/", f":{relay.server_address[1]}/")
+                result = json.loads(_backend(through, read_only=False).pg_query(sql, max_rows=2))
+            finally:
+                relay.shutdown()
+        assert result["ok"] is True and result["truncated"] is True
+        assert [row[0] for row in result["rows"]] == [1, 2]
+        assert json.loads(rw.pg_query("SELECT last_value FROM taken"))["rows"] == [[3000]]
+        assert relay.received < 100_000, "the rows past the cap were sent"  # 3 MB of them
+
+        # 4 rows of 0.5 s under a limit of 1.5 s: the fetch of two is within it, the whole is not.
+        slow_sql = "SELECT pg_sleep(0.5) FROM generate_series(1, 4)"
+        rw._statement_timeout_ms = 1500
+        slow = json.loads(rw.pg_query(slow_sql, max_rows=1))
+        assert slow["ok"] is False and "statement timeout" in slow["error"]
+        rw._statement_timeout_ms = 0  # no limit: the same statement runs to its end
+        assert json.loads(rw.pg_query(slow_sql, max_rows=1))["truncated"] is True
+
+    def test_query_that_fails_as_its_rows_are_fetched_runs_once(self, pg_uri: str) -> None:
+        """An error that a declared cursor's query raises is the query's: it is not run again.
+
+        The function notes each call in a file of the server and fails
+        with the SQLSTATE of an unsupported feature, the one that a
+        statement which cannot be a cursor's query is refused with.
+        """
+        rw = _backend(pg_uri, read_only=False)
+        created = rw.pg_execute(
+            "CREATE FUNCTION fails_when_fetched() RETURNS int LANGUAGE plpgsql AS $$ BEGIN "
+            "COPY (SELECT 1) TO PROGRAM 'echo call >> /tmp/kiss_fetch_calls'; "
+            "RAISE EXCEPTION 'not while fetching' USING ERRCODE = 'feature_not_supported'; END $$"
+        )
+        assert json.loads(created)["ok"] is True
+        failed = json.loads(_backend(pg_uri, True).pg_query("SELECT fails_when_fetched()"))
+        assert failed["ok"] is False and "not while fetching" in failed["error"]
+        calls = json.loads(rw.pg_query("SELECT pg_read_file('/tmp/kiss_fetch_calls')"))
+        assert calls["rows"] == [["call\n"]]
+
+    def test_statement_of_a_task_stopped_already_is_not_sent(self, pg_uri: str) -> None:
+        """A task that was stopped before its statement was sent changes nothing on the server."""
+        b = _backend(pg_uri, read_only=False)
+        assert json.loads(b.pg_execute("CREATE TABLE never_written (v int)"))["ok"] is True
+        stop = threading.Event()
+        stop.set()
+        writes = (
+            (b.pg_execute, "INSERT INTO never_written VALUES (1)"),
+            (b.pg_query, "INSERT INTO never_written VALUES (2) RETURNING v"),
+        )
+        for tool, sql in writes:
+            out: list[str] = []
+            stopped = threading.Thread(target=_run_stoppable, args=(out, stop, tool, sql))
+            stopped.start()
+            stopped.join(30)
+            assert "task was stopped" in json.loads(out[0]).get("error", "")
+        assert json.loads(b.pg_query("SELECT count(*) FROM never_written"))["rows"] == [[0]]
 
     def test_describe_table_happy_and_not_found(self, pg_uri: str) -> None:
         """pg_describe_table lists columns and reports missing tables."""

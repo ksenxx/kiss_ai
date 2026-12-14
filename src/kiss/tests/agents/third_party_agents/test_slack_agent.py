@@ -14,7 +14,10 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 from slack_sdk import WebClient
@@ -24,13 +27,24 @@ from kiss.agents.third_party_agents.slack.slack_sea import (
     SlackChannelBackend,
     _delete_workspace,
     _list_workspaces,
-    _load_token,
+    _load_config,
     _migrate_legacy_token,
     _save_token,
     _token_path,
     main,
 )
 from kiss.tests.agents.third_party_agents.recording_http import RecordingServer
+
+
+def _run_after(
+    start: threading.Barrier, errors: list[BaseException], call: Callable[..., Any], *args: Any
+) -> None:
+    """Wait at *start*, run ``call(*args)`` and record what it raises in *errors*."""
+    start.wait(timeout=30)
+    try:
+        call(*args)
+    except BaseException as error:  # noqa: BLE001 - the test asserts on every failure
+        errors.append(error)
 
 
 def _auth_test_called(server: RecordingServer) -> bool:
@@ -47,7 +61,7 @@ class TestTokenPersistence:
         path = _token_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content)
-        assert _load_token() is None
+        assert _load_config() is None
 
 
 class TestWorkspaceTokenPaths:
@@ -60,7 +74,37 @@ class TestWorkspaceTokenPaths:
         legacy.write_text('{"access_token": "xoxb-legacy"}')
         _migrate_legacy_token()
         assert not legacy.exists()
-        assert _load_token() == "xoxb-legacy"
+        assert _load_config() == {"access_token": "xoxb-legacy"}
+
+    def test_migration_races_readers_and_a_save(self, _isolated_slack_dir: Path) -> None:
+        """Readers that migrate the legacy file at once all succeed; a save made meanwhile stays.
+
+        Three threads start together on a fresh legacy file: two read the
+        default workspace (each migrates) and one saves a new token.  The
+        unlocked migration let the second reader's ``rename`` fail on the
+        file the first had moved, or move the legacy file over the token
+        just saved; the rounds repeat because that takes an interleaving
+        of a few system calls.
+        """
+        legacy = _isolated_slack_dir / "token.json"
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        for attempt in range(60):
+            _token_path().unlink(missing_ok=True)
+            legacy.write_text('{"access_token": "xoxb-legacy"}')
+            saved = f"xoxb-saved-{attempt}"
+            start = threading.Barrier(3)
+            errors: list[BaseException] = []
+            threads = [
+                threading.Thread(target=_run_after, args=(start, errors, _load_config)),
+                threading.Thread(target=_run_after, args=(start, errors, _load_config)),
+                threading.Thread(target=_run_after, args=(start, errors, _save_token, saved)),
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=30)
+            assert errors == []
+            assert _load_config() == {"access_token": saved}
 
 
 class TestWorkspaceSlackAgent:
@@ -75,8 +119,8 @@ class TestWorkspaceSlackAgent:
         tools = agent._get_tools()
         clear = next(t for t in tools if t.__name__ == "clear_slack_auth")
         clear()
-        assert _load_token(workspace=ws) is None
-        assert _load_token() == "xoxb-keep-default"
+        assert _load_config(workspace=ws) is None
+        assert _load_config() == {"access_token": "xoxb-keep-default"}
 
     def test_cli_workspace_flag_in_usage(
         self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch

@@ -441,6 +441,70 @@ def test_adopted_process_is_a_job() -> None:
         live.remove(force=True)
 
 
+def _recorded(
+    bash: BashFn, scripts: list[str], command: str, description: str, timeout: int, max_chars: int,
+) -> str:
+    """Run *command* through *bash*, noting the script the container was sent."""
+    scripts.append(command)
+    return bash(command, description, timeout, max_chars)
+
+
+def _with_path(
+    bash: BashFn, directory: str, command: str, description: str, timeout: int, max_chars: int,
+) -> str:
+    """Run *command* through *bash* with *directory* first on its ``PATH``."""
+    return bash(f"PATH={directory}:$PATH; {command}", description, timeout, max_chars)
+
+
+def test_an_adopted_job_settles_without_its_watcher_and_a_process_that_ends_is_no_job() -> None:
+    """An adopted job's end is seen by every status look; only a process still there is adopted.
+
+    The watcher alone recorded that an adopted process was gone: with the
+    watcher lost (killed here; one that could not start is the same) the
+    job counted as running for ever, for ``wait``, ``tail`` and
+    ``last_running`` alike.  And a process that ended while its token and
+    group were read was registered all the same, with whatever those
+    reads found.  A wait defines its shell helpers once.
+    """
+    live = _live_container()
+    if live is None:
+        pytest.skip("Docker is not available")
+    manager = DockerManager(f"container:{live.id}", workdir="/tmp")
+    scripts: list[str] = []
+    try:
+        manager.open()
+        jobs = ContainerJobs(functools.partial(_recorded, manager.Bash, scripts))
+        manager.Bash("nohup sleep 41 > /dev/null 2>&1 &", "leave", 30, 500)
+        pid = _pid_of(manager, "sleep 41")
+        job_id, _ = jobs.adopt(pid, "sleep 41", "")
+        assert job_id is not None and jobs.wait(job_id, 1) == "running"
+        manager.Bash(
+            "for d in /proc/[0-9]*; do tr '\\0' ' ' 2>/dev/null < $d/cmdline | grep -qE -- "
+            f"'^sh -c : {JOBS_DIR}/{job_id}.exi[t]' && kill -9 ${{d#/proc/}}; done; kill -9 {pid}",
+            "lose the watcher, then end the process", 30, 500)
+        assert jobs.wait(job_id, 5) == "exited (exit code unknown: adopted process)"
+        assert jobs.last_running() is None
+        assert "status: exited (exit code unknown: adopted process)" in jobs.bash_job(job_id)
+        waits = [script for script in scripts if "slept=0" in script]
+        assert len(waits) == 2 and all(script.count("settle() {") == 1 for script in waits)
+
+        manager.Bash("nohup sleep 43 > /dev/null 2>&1 &", "leave", 30, 500)
+        ending = _pid_of(manager, "sleep 43")
+        manager.Bash(
+            "mkdir -p /tmp/ending && printf '#!/bin/sh\\nkill -9 %s; sleep 0.3\\nexec /usr/bin/tr "
+            f"\"$@\"\\n' {ending} > /tmp/ending/tr && chmod +x /tmp/ending/tr",
+            "a tr that ends the process whose environment it is asked for", 30, 500)
+        files = manager.Bash(f"ls {JOBS_DIR}", "ls", 30, 5000)
+        meanwhile = ContainerJobs(functools.partial(_with_path, manager.Bash, "/tmp/ending"))
+        assert meanwhile.adopt(ending, "sleep 43", "") == (
+            None, f"Error: process {ending} is not running",
+        )
+        assert manager.Bash(f"ls {JOBS_DIR}", "ls", 30, 5000) == files
+    finally:
+        manager.close()
+        live.remove(force=True)
+
+
 def test_a_job_whose_files_are_gone_is_unknown_not_running() -> None:
     """Review of 2026-11-11 (S6, finding 2): a job whose files are gone (the agent cleared
     ``/tmp``) counted as running for ever, one that had exited 0 included: ``last_running``

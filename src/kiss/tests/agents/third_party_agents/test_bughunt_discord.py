@@ -63,6 +63,8 @@ class _DiscordHandler(RecordingHandler):
                     },
                 ],
             )
+        elif path == "/channels/222/messages":  # a quiet channel
+            self._json(200, [])
         else:
             self._json(404, {"message": "404: Not Found", "code": 0})
 
@@ -130,6 +132,20 @@ class TestDiscordBackendBugs:
         """A genuine snowflake cursor must still be sent as the after param."""
         self.backend.poll_messages("111", "12345", limit=50)
         assert self.server.requests[0]["query"]["after"] == ["12345"]
+
+    def test_empty_first_poll_returns_its_starting_point(self) -> None:
+        """An empty first poll returns the snowflake it started from as the cursor.
+
+        It used to return "0" again, so every later poll started from its
+        own "one second ago" and skipped what was posted between two polls.
+        A failed poll (the unknown channel 333) returns the cursor it got.
+        """
+        msgs, cursor = self.backend.poll_messages("222", "0")
+        assert msgs == [] and cursor != "0"
+        assert self.server.requests[0]["query"]["after"] == [cursor]
+        self.backend.poll_messages("222", cursor)
+        assert self.server.requests[1]["query"]["after"] == [cursor]
+        assert self.backend.poll_messages("333", "0") == ([], "0")
 
     def test_send_message_without_thread_posts_to_channel(self) -> None:
         """send_message without thread_ts posts a plain channel message."""

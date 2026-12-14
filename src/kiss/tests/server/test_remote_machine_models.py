@@ -13,8 +13,9 @@ machine the chat header's drop-down has picked:
   -- its model list (its custom models too) and its default model --
   with the reply stamped ``machine`` and ``forwarded``;
 * ``selectModel`` stamped ``machine`` is the machine's to record (its
-  picker counts the pick) and changes no default model, neither the
-  machine's nor this daemon's;
+  picker counts the pick, which a list asked at the same moment may
+  not show yet) and changes no default model, neither the machine's
+  nor this daemon's;
 * a ``models`` reply echoes its ``getModels``' ``generation`` (the
   page's own, never the machine link's), so the page tells a reply
   asked before its latest pick;
@@ -24,7 +25,9 @@ machine the chat header's drop-down has picked:
 
 from __future__ import annotations
 
-from kiss.tests.server.test_remote_machine_settings import RemoteMachineCase
+import asyncio
+
+from kiss.tests.server.test_remote_machine_settings import REPLY_SECONDS, RemoteMachineCase
 
 
 class TestRemoteMachineModels(RemoteMachineCase):
@@ -44,12 +47,20 @@ class TestRemoteMachineModels(RemoteMachineCase):
         mine = await self._next("models", forwarded=False)
         self.assertNotIn("box-model", [m["name"] for m in mine["models"]])
 
-        # The pick has no reply of its own; box's next list counts it.
+        # The pick has no reply of its own, and reaches box on another connection than
+        # the list is asked on: a list of box's counts it once box has, at once or a
+        # moment later (its count waits for a turn at box's history).
         await self._send(
             {"type": "selectModel", "model": "box-model", "tabId": "t1", "machine": "box"},
         )
-        again = await self._ask_box({"type": "getModels"}, "models")
-        self.assertEqual({m["name"]: m["uses"] for m in again["models"]}["box-model"], 1)
+        async with asyncio.timeout(REPLY_SECONDS):
+            while True:
+                again = await self._ask_box({"type": "getModels"}, "models")
+                uses = {m["name"]: m["uses"] for m in again["models"]}["box-model"]
+                if uses:
+                    break
+                await asyncio.sleep(0.05)
+        self.assertEqual(uses, 1)
         self.assertEqual(again["selected"], listed["selected"])
         await self._send({"type": "getModels"})
         after = await self._next("models", forwarded=False)

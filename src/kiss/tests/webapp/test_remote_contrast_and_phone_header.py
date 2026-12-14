@@ -26,6 +26,10 @@
   with an ellipsis: a machine name loses its end, a directory its
   beginning (the last folder stays in view).  Each name's down chevron
   follows it directly.
+* At a phone width the drop-downs head the window, clear of its top
+  edge, and the tab row (shown once the chat has a sub-agent's tab
+  beside it) stands under them, as it does in a wide window, where the
+  drop-downs lie against the window's top edge.
 """
 
 from __future__ import annotations
@@ -115,6 +119,23 @@ _PHONE_HEADER_JS = (
 }"""
 )
 
+
+# A sub-agent of the chat on screen starts: its tab stands beside the
+# chat's, so the tab row shows.
+_OPEN_SUBAGENT_JS = """() => {
+  window.dispatchEvent(new MessageEvent('message', {data: {
+    type: 'openSubagentTab', tab_id: 'sub-1', description: 'A sub-agent',
+    parent_tab_id: window._testApi.getActiveTabId()}}));
+}"""
+# Where the tab row and the drop-downs' row lie in the window.
+_ROWS_JS = """() => {
+  const box = id => {
+    const r = document.getElementById(id).getBoundingClientRect();
+    return {top: r.top, bottom: r.bottom, height: r.height};
+  };
+  return {tabs: box('tab-bar'), header: box('chat-header'), app: box('app'),
+          viewport: window.innerHeight};
+}"""
 
 # One Bash call and one Edit call with their cards opened (the coloured
 # text of a tool card, each kind on its own fill), then the failures: a
@@ -279,6 +300,16 @@ def test_live_contrast_toggle_and_phone_header(tmp_path: Path) -> None:
                 long_name = page.evaluate(
                     _PHONE_HEADER_JS, "a-machine-with-a-very-long-registered-name-indeed"
                 )
+                page.evaluate(_OPEN_SUBAGENT_JS)
+                page.wait_for_function(
+                    "() => document.getElementById('tab-bar').getClientRects().length > 0"
+                )
+                phone_rows = page.evaluate(_ROWS_JS)
+                page.set_viewport_size({"width": 1400, "height": 900})
+                page.wait_for_function(
+                    "() => document.body.classList.contains('remote-desktop')"
+                )
+                wide_rows = page.evaluate(_ROWS_JS)
             finally:
                 browser.close()
     finally:
@@ -354,3 +385,15 @@ def test_live_contrast_toggle_and_phone_header(tmp_path: Path) -> None:
         short_name,
         long_name,
     )
+
+    # The phone layout: the drop-downs head the window, 12px clear of
+    # its top edge, and the tab row stands under them; the page still
+    # ends at the window's bottom.
+    assert short_name["header"]["top"] == 12 == long_name["header"]["top"], short_name
+    assert phone_rows["header"]["top"] == 12, phone_rows
+    assert phone_rows["tabs"]["height"] > 0, phone_rows
+    assert phone_rows["tabs"]["top"] == phone_rows["header"]["bottom"], phone_rows
+    assert phone_rows["app"]["bottom"] == phone_rows["viewport"] == 844, phone_rows
+    # A wide window has the same two rows, against its top edge.
+    assert wide_rows["header"]["top"] == wide_rows["app"]["top"] == 0, wide_rows
+    assert wide_rows["tabs"]["top"] == wide_rows["header"]["bottom"], wide_rows

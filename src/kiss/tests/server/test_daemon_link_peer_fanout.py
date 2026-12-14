@@ -16,13 +16,17 @@ socket with 1009 and the other daemon showed this machine as
 "unreachable" for its back-off period.
 
 These tests run a real ``RemoteAccessServer`` and real websocket
-clients: a link peer that authenticated with the local token, one that
-authenticated with the password, and a plain local peer.  The link
-peers get the replies to their own requests and global events; only
-the plain peer gets task copies.  The link peers deliberately keep the
-old 1 MiB frame limit, so if a 2 MB transcript reached them their
-sockets would die — which is exactly what the later ``ping`` proves
-did not happen.
+clients: the link of a machine registered here (admitted by its key,
+every frame sealed; dialled by hand, so that the test reads every
+frame the daemon sends it), a link peer that authenticated with the
+password (the link of a version from before machines had keys), and a
+plain local peer.  The link peers get the replies to their own
+requests and global events; only the plain peer gets task copies.
+The link peers deliberately keep the old 1 MiB frame limit: a 2 MB
+transcript sent to the password peer would close its socket, which is
+exactly what the later ``ping`` proves did not happen.  A machine's
+link is sent its frames deflated, so what it was sent is read frame
+by frame instead.
 """
 
 import asyncio
@@ -36,7 +40,9 @@ from unittest import IsolatedAsyncioTestCase
 from websockets.asyncio.client import ClientConnection, connect
 
 import kiss.agents.sorcar.persistence as th
-from kiss.agents.sorcar import local_endpoint
+from kiss.agents.sorcar import local_endpoint, machine_channel
+from kiss.agents.sorcar import machines as mach
+from kiss.core import pqc
 from kiss.server import agent_state
 from kiss.server.web_server import RemoteAccessServer
 
@@ -44,9 +50,31 @@ ONE_MIB = 1024 * 1024
 BIG_TEXT = "x" * (2 * ONE_MIB)
 
 
-async def _recv_until(
-    ws: ClientConnection, wanted: str, seconds: float,
-) -> dict[str, Any] | None:
+class _MachineLink:
+    """The request socket of a registered machine's link, dialled by hand.
+
+    Every frame after the handshake is sealed by its sender and opened,
+    in order, by its receiver (``machine_channel.Channel``).
+    """
+
+    def __init__(self, ws: ClientConnection, channel: machine_channel.Channel) -> None:
+        self._ws = ws
+        self._channel = channel
+
+    async def send(self, frame: str) -> None:
+        """Seal *frame* and send it."""
+        await self._ws.send(self._channel.seal(frame))
+
+    async def recv(self) -> str:
+        """Return the daemon's next frame, opened."""
+        return str(self._channel.open(await self._ws.recv()))
+
+
+Peer = ClientConnection | _MachineLink
+"""A client of the daemon: one that speaks in the clear, or a machine's link."""
+
+
+async def _recv_until(ws: Peer, wanted: str, seconds: float) -> dict[str, Any] | None:
     """Return the first *wanted* event *ws* receives within *seconds*, else None."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + seconds
@@ -63,7 +91,7 @@ async def _recv_until(
             return event
 
 
-async def _frames_until(ws: ClientConnection, wanted: str, seconds: float) -> list[str]:
+async def _frames_until(ws: Peer, wanted: str, seconds: float) -> list[str]:
     """Return the raw frames *ws* receives up to its first *wanted* event."""
     frames: list[str] = []
     while not frames or json.loads(frames[-1]).get("type") != wanted:
@@ -101,17 +129,45 @@ class TestDaemonLinkPeerFanout(IsolatedAsyncioTestCase):
         agent_state.agent_states.clear()
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
-    async def _connect(self, auth: dict[str, Any], max_size: int | None) -> ClientConnection:
-        """Open a client that authenticates with *auth* and accepts frames up to *max_size*."""
+    async def _open(self, max_size: int | None) -> ClientConnection:
+        """Open a socket to the daemon that accepts frames up to *max_size*; closed at the end."""
         ws = await connect(
             self.endpoint.url, ssl=self.ssl_ctx, compression=None,
             max_size=max_size, close_timeout=2.0,
         )
         self.addAsyncCleanup(ws.close)
+        return ws
+
+    async def _connect(self, auth: dict[str, Any], max_size: int | None) -> ClientConnection:
+        """Open a client that authenticates with *auth* and accepts frames up to *max_size*."""
+        ws = await self._open(max_size)
         await ws.send(json.dumps({"type": "auth", **auth}))
         reply = json.loads(await asyncio.wait_for(ws.recv(), 10.0))
         self.assertEqual(reply.get("type"), "auth_ok", reply)
         return ws
+
+    async def _link(self) -> _MachineLink:
+        """Dial as the link of a machine registered here by its key; frames up to 1 MiB.
+
+        The dialling end of the handshake of ``machine_channel``: the
+        hello in the ``auth`` frame, the daemon's answer in the clear,
+        then the signed finish and the daemon's ``auth_ok``, sealed.
+        """
+        key = pqc.new_sign_key()
+        mach.save_machines([mach.Machine("other", key=machine_channel.encoded(key.public))])
+        self.addCleanup(mach.save_machines, [])
+        ws = await self._open(ONE_MIB)
+        hello, kem = machine_channel.new_hello("other", key.public)
+        await ws.send(json.dumps({"type": "auth", "machine": hello.fields()}))
+        answer = json.loads(await asyncio.wait_for(ws.recv(), 10.0))
+        session, _ = machine_channel.accept(hello, kem, answer, None)
+        channel = session.channel(client=True)
+        link = _MachineLink(ws, channel)
+        await link.send(json.dumps(machine_channel.finish(session, key, role={"link": True})))
+        reply = json.loads(await asyncio.wait_for(link.recv(), 10.0))
+        self.assertEqual(reply.get("type"), "auth_ok", reply)
+        channel.limit = machine_channel.MESSAGE_MAX_BYTES  # admitted: as a link's from here on
+        return link
 
     async def _wait_for_clients(self, links: int, local: int) -> None:
         printer = self.server._printer
@@ -122,16 +178,15 @@ class TestDaemonLinkPeerFanout(IsolatedAsyncioTestCase):
             await asyncio.sleep(0.01)
         raise AssertionError(f"server never registered {links} link + {local} local clients")
 
-    async def _ping(self, ws: ClientConnection) -> None:
+    async def _ping(self, ws: Peer) -> None:
         await ws.send(json.dumps({"type": "ping"}))
         self.assertIsNotNone(await _recv_until(ws, "pong", 5.0), "ping went unanswered")
 
     async def test_link_peers_get_replies_and_global_events_only(self) -> None:
         """Task copies reach the plain peer; link peers keep a 1 MiB limit and survive."""
-        token_auth = {"token": self.endpoint.token}
-        link_local = await self._connect({**token_auth, "link": True}, ONE_MIB)
-        link_remote = await self._connect({"password": "", "link": True}, ONE_MIB)
-        plain = await self._connect(token_auth, 64 * ONE_MIB)
+        machine_link = await self._link()
+        password_link = await self._connect({"password": "", "link": True}, ONE_MIB)
+        plain = await self._connect({"token": self.endpoint.token}, 64 * ONE_MIB)
         await self._wait_for_clients(links=2, local=1)
         printer = self.server._printer
         with printer._ws_lock:
@@ -139,8 +194,8 @@ class TestDaemonLinkPeerFanout(IsolatedAsyncioTestCase):
                              "a password-authenticated link peer must not be a remote client")
 
         # Connection-scoped replies still reach a link peer.
-        await self._ping(link_local)
-        await self._ping(link_remote)
+        await self._ping(machine_link)
+        await self._ping(password_link)
 
         # A streamed token (a fan-out copy) and a tab-stamped transcript
         # larger than the link peers' frame limit: only the plain peer
@@ -170,18 +225,26 @@ class TestDaemonLinkPeerFanout(IsolatedAsyncioTestCase):
         await asyncio.to_thread(
             printer.broadcast, {"type": "tabs_state", "tabs": [], "tabId": ""},
         )
-        for ws in (link_local, link_remote, plain):
+        # What the machine's link was sent up to the first of them holds
+        # no task copy (the transcript, deflated for it, would have
+        # fitted its socket).
+        sent = await _frames_until(machine_link, "tasks_updated", 5.0)
+        self.assertFalse(
+            {"text_delta", "task_events"} & {json.loads(frame).get("type") for frame in sent},
+        )
+        self.assertIsNotNone(await _recv_until(machine_link, "tabs_state", 5.0))
+        for ws in (password_link, plain):
             self.assertIsNotNone(await _recv_until(ws, "tasks_updated", 5.0))
             self.assertIsNotNone(await _recv_until(ws, "tabs_state", 5.0))
 
         # Both link peers are still alive and answer: neither the token
         # nor the 2 MB transcript was pushed at them (the transcript
-        # would have closed their 1 MiB sockets with 1009).
-        await self._ping(link_local)
-        await self._ping(link_remote)
+        # would have closed the password peer's 1 MiB socket with 1009).
+        await self._ping(machine_link)
+        await self._ping(password_link)
 
         # Closing a link peer drops it from the link set.
-        await link_remote.close()
+        await password_link.close()
         for _ in range(300):
             with printer._ws_lock:
                 if len(printer._link_clients) == 1:
@@ -193,7 +256,7 @@ class TestDaemonLinkPeerFanout(IsolatedAsyncioTestCase):
     async def test_the_list_of_projects_is_sent_to_this_daemons_pages_only(self) -> None:
         """``projects`` holds API keys: every page gets it, a link peer nothing of it."""
         token_auth = {"token": self.endpoint.token}
-        link = await self._connect({**token_auth, "link": True}, ONE_MIB)
+        link = await self._link()
         page = await self._connect(token_auth, ONE_MIB)
         other_page = await self._connect(token_auth, ONE_MIB)
         await self._wait_for_clients(links=1, local=2)

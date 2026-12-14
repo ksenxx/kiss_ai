@@ -588,38 +588,39 @@ def _live(lines: list[_Timeline]) -> list[Event]:
     return steps
 
 
-# The Task Progress reports of the offsite task.  The daemon writes one a minute after
-# the task starts, then every ten minutes, and whenever the refresh button is pressed
-# (task_update.py: FIRST_UPDATE_DELAY_S, UPDATE_INTERVAL_S); what it says depends on
-# how far the task is.  Each: the phase of the live script from whose first step the
-# report holds, what writing it costs, the seconds the report says are left (at least,
-# most likely, at most), and the report.
+# The Task Progress reports of the offsite task.  The film's daemon writes one a minute
+# after the task starts, then every ten minutes, and whenever the refresh button is
+# pressed.  That schedule is the film's own: under it the task's first report comes with
+# the press on refresh of the Task Info scene (the real daemon runs the first one with
+# the task's first poll and the next after UPDATE_INTERVAL_S, task_update.py).  What a
+# report says depends on how far the task is.  Each: the phase of the live script from
+# whose first step the report holds, what writing it costs, the seconds the report says
+# are left (at least, most likely, at most: the range the /eta agent states, which the
+# panel shows as it is), and the report.
 FIRST_UPDATE_S = 60
 UPDATE_INTERVAL_S = 600
-# task_update.py: ETA_RANGE_WIDENING.
-ETA_RANGE_WIDENING = 1.75
 UPDATES = (
-    ("fanout", 0.0096, 60, 100, 150, (
+    ("fanout", 0.0096, 34, 100, 262, (
         "<p>Three sub-agents are researching in parallel: one compares flights from SFO and "
         "JFK, one shortlists hotels near Alfama, one checks the meeting room, dinners and "
         "local transport. Nothing is decided yet.</p>"
     )),
-    (f"subagent-done-{FLIGHTS}", 0.0104, 50, 70, 100, (
+    (f"subagent-done-{FLIGHTS}", 0.0104, 29, 70, 175, (
         f"<p>Flights are compared: ${FARE_SFO} round trip from SFO and ${FARE_JFK} from JFK. "
         "The hotels and the meeting room are still being researched. The budget spreadsheet "
         "and the report come next.</p>"
     )),
-    (f"subagent-done-{VENUE}", 0.0113, 40, 55, 80, (
+    (f"subagent-done-{VENUE}", 0.0113, 23, 55, 140, (
         f"<p>Flights are compared: ${FARE_SFO} round trip from SFO and ${FARE_JFK} from JFK. "
         f"The meeting room is found: {VENUE_NAME}, ${VENUE_DAY} a day. The hotel shortlist is "
         "still being checked. The budget spreadsheet and the report come next.</p>"
     )),
-    ("fanout-result", 0.0121, 30, 45, 70, (
+    ("fanout-result", 0.0121, 17, 45, 122, (
         "<p>The research is complete: flights, the meeting room and three hotels under $220 "
         "a night. Two hotels cost the same, so one question to you decides the top pick. "
         "The budget spreadsheet and the report follow your answer.</p>"
     )),
-    ("budget", 0.0127, 20, 30, 45, (
+    ("budget", 0.0127, 11, 30, 79, (
         f"<p>The research is complete and the hotel question is answered: {TOP_HOTEL}. "
         "The budget spreadsheet is being built; the report and the final summary are "
         "left.</p>"
@@ -632,8 +633,7 @@ def _updates(steps: list[Event]) -> list[Event]:
     phases = [step["phase"] for step in steps]
     return [
         {"fromStep": phases.index(phase), "cost": cost, "etaS": best,
-         "etaLowS": round(low / ETA_RANGE_WIDENING), "etaHighS": round(high * ETA_RANGE_WIDENING),
-         "content": content}
+         "etaLowS": low, "etaHighS": high, "content": content}
         for phase, cost, low, best, high, content in UPDATES
     ]
 
@@ -1233,14 +1233,16 @@ TIMELINE_ROLES = {role: [tag] for role, tag in TAGS.items()}
 
 
 def _wallet_run() -> history.Run:
-    """Return the facts of the wallet task's run the chart shows: its eight sub-agents."""
+    """Return what the chart shows of the wallet task's run: its text and its eight sub-agents."""
+    rows: list[Event] = data_history.build()["rows"]
+    prompt = next(row["title"] for row in rows if row["task_id"] == WALLET_TASK_ID)
     agents = [
         history.Agent(history.mask(f"{TAGS[role]} {text}"), start, end, True, role)
         for text, start, end, role in WALLET_AGENTS
     ]
     agents.append(history.Agent(history.mask(MERGE_TEXT), 28.1, 29.4, True, history.MERGE))
     return history.Run(
-        WALLET_TASK_ID, 31.0, agents, queries=[9.5, 21.0], waits=[],
+        WALLET_TASK_ID, prompt, 31.0, agents, queries=[9.5, 21.0], waits=[],
         inputs=[(12.5, "Keep card payments the default.")],
     )
 

@@ -8,9 +8,8 @@
 
 Tasks are persisted in the test session's real SQLite history
 (``KISS_HOME`` is a temporary directory, see ``conftest.py``) and read
-back through ``overview`` / ``transcript_page`` / ``entry_detail`` /
-``context``, so every digest branch is exercised on real rows and
-events.
+back through ``transcript_page`` / ``context``, so every digest branch
+is exercised on real rows and events.
 """
 
 from __future__ import annotations
@@ -108,102 +107,12 @@ def _entries(text: str) -> list[str]:
     return [ln for ln in text.splitlines() if ln.startswith("[")]
 
 
-def test_overview_of_a_running_task_with_children() -> None:
-    """The overview shows status, timing, worker children, user messages,
-    /ask answers, summaries and the transcript tail, in that order."""
-    task_id = _persist("Run the benchmark", _running_task_events())
-    worker = _persist(
-        "Review the diff of module x carefully",
-        [{"type": "tool_call", "name": "Read", "path": "x.py"}],
-        extra={"subagent": {"parent_task_id": task_id}, "endTs": _NOW_MS - 1000,
-               "steps": 4, "cost": 1.234},
-        result="  All   good\nno issues  ",
-    )
-    running_worker = _persist(
-        "Run the tests", [], extra={"subagent": {"parent_task_id": task_id}, "startTs": 0},
-    )
-    side = _persist(
-        "how many trials are done?", [],
-        extra={"subagent": {"parent_task_id": task_id, "side_channel": True}},
-        result="<p>2 of 10</p>",
-    )
-
-    text = task_digest.overview(task_id)
-    head, _, rest = text.partition("== Sub-agent tasks")
-    assert f"Task id: {task_id}" in head
-    assert "Task prompt: Run the benchmark" in head
-    assert "Status: running" in head
-    assert "Model: test-model" in head
-    assert "Work dir: /work/dir" in head
-    assert "Elapsed: 1 min" in head
-    assert "Spend: Steps: 3/100, Budget: $0.30" in head
-    assert "Last event: " in head and " ago)" in head
-    assert "Now: " in head and "UTC (local: " in head
-    assert "OLD CONTEXT MUST NOT APPEAR" not in text
-    assert "SYSTEM TEXT MUST NOT APPEAR" not in text
-    assert "NEW_TAB" not in text and "USAGE_INFO" not in text
-
-    children, _, rest = rest.partition("== User messages")
-    assert children.startswith(" (2; plus 1 side-channel /ask or task-update runs not listed) ==")
-    assert (
-        f"[{worker}] steps=4, cost=$1.23, started " in children
-        and ", finished: All good no issues\n    task: Review the diff of module x carefully"
-        in children
-    )
-    # ``startTs: 0`` (a legacy row) falls back to the row's insertion time.
-    row = task_digest.load_task(running_worker)
-    assert row is not None and int(row["start_ts"] or 0) == 0
-    created = task_digest._fmt_ts(int(float(row["timestamp"]) * 1000))
-    assert (
-        f"[{running_worker}] steps=0, cost=$0.00, started {created}, running\n"
-        "    task: Run the tests" in children
-    )
-    assert task_digest._fmt_ts(0) == "unknown"
-    assert side not in children
-
-    users, _, rest = rest.partition("== Previous /ask answers")
-    assert users.startswith(" after the initial prompt (1) ==")
-    assert "USER: please also report the cost" in users
-    assert "/ask how many" not in users
-
-    asks, _, rest = rest.partition("== Progress summaries")
-    assert asks.startswith(" (2 of 2) ==")
-    assert "ASK ANSWER: Q: how many trials are done?\nA: <p>2 of 10 trials are done.</p>" in asks
-    assert "ASK ANSWER: Q: second question\nA: (no answer)" in asks
-
-    summaries, _, tail = rest.partition("== Last ")
-    assert summaries.startswith(" written by the task (1) ==")
-    assert "SUMMARY: First summary: started the run" in summaries
-    assert tail.startswith("13 of 13 transcript entries ==")
-    entries = _entries(tail)
-    assert entries[0] == "[0] THOUGHT: Plan: run it."
-    assert entries[1] == "[1] ASSISTANT: Starting the run."
-    assert entries[2] == (
-        '[2] TOOL CALL Bash({"description": "start", "command": "python bench.py --status"})'
-    )
-    assert "[3] OUTPUT: trial 1 done\ntrial 2 done\n" + "x" * 474 + " …[426 more chars]\n" in tail
-    assert "[4] RESULT: " in tail
-    assert entries[5] == "[5] SUMMARY: First summary: started the run"
-    assert entries[6] == "[6] RESULT: Summary recorded."
-    assert entries[7] == "[7] ASK ANSWER: Q: how many trials are done?"
-    assert entries[8] == "[8] USER: please also report the cost"
-    assert entries[9] == "[9] ASK ANSWER: Q: second question"
-    assert entries[10] == (
-        '[10] TOOL CALL Edit({"path": "paper.tex", "old_string": "old", "new_string": ""})'
-    )
-    assert "[11] RESULT (error): Edit failed" in tail
-    assert "[12] CUSTOM_NOTE: a note" in tail
-    # Whitespace-only streamed text and a text-less event leave no entry.
-    assert len(entries) == 13
-    assert tail.rstrip().endswith("run_entry(task_id, index) returns one entry in full.")
-
-
-def test_overview_lists_a_child_row_with_text_in_its_number_columns() -> None:
+def test_context_lists_a_child_row_with_text_in_its_number_columns() -> None:
     """A sub-agent row whose ``cost`` and ``end_ts`` hold text is listed, as a running one.
 
     SQLite's dynamic typing lets a foreign tool store text there.
-    ``float("n/a")`` raised out of the parent's whole overview (and its
-    ``/ask`` context), and a text ``end_ts`` read as finished although
+    ``float("n/a")`` raised out of the parent's whole ``/ask`` context,
+    and a text ``end_ts`` read as finished although
     the row's own header (``end_ms``) says running (sweep 2026-11-11).
     """
     from kiss.agents.sorcar import persistence
@@ -215,10 +124,10 @@ def test_overview_lists_a_child_row_with_text_in_its_number_columns() -> None:
     db.execute("UPDATE task_history SET cost = 'n/a', end_ts = 'soon' WHERE id = ?", (child,))
     db.commit()
     try:
-        (line,) = [ln for ln in task_digest.overview(task_id).splitlines() if child in ln]
+        (line,) = [ln for ln in task_digest.context(task_id).splitlines() if child in ln]
         assert line.startswith(f"[{child}] steps=0, cost=$0.00, started "), line
         assert line.endswith(", running"), line
-        assert "Status: running" in task_digest.overview(child)
+        assert "Status: running" in task_digest.context(child)
     finally:
         # The history is the test session's, read by the tests that run
         # after this one in its process: the row leaves as it came.
@@ -228,17 +137,63 @@ def test_overview_lists_a_child_row_with_text_in_its_number_columns() -> None:
         db.commit()
 
 
-def test_overview_of_a_finished_task_without_children_or_summaries() -> None:
-    """A finished task shows its result and end time; empty sections say ``(none)``."""
+def test_context_as_of_an_instant_reads_the_usage_of_the_children_it_lists() -> None:
+    """What a child held at a past instant is looked up for the rows the section shows.
+
+    The events of every finished child were queried, one query a child:
+    of the side channels, which are counted, and of the workers the
+    section leaves out between its first and last ones.
+    """
+    from kiss.agents.sorcar import persistence
+
+    start = int(time.time() * 1000) - 600_000
+    cut = start + 300_000
+    parent = _persist("Fan out", [], extra={"startTs": start})
+    # Each row grew after the cut (a late charge): by then it held what its event states.
+    held = {"type": "usage_info", "text": "Steps: 5, Total tokens: 10,000, Budget: $0.5000, ",
+            "total_steps": 5, "cost": "$0.5000", "ts": start + 30_000}
+    over = {"startTs": start + 10_000, "endTs": start + 60_000, "steps": 9, "cost": 0.9}
+    kinds: list[tuple[dict[str, Any], dict[str, Any]]] = [
+        *[({}, over)] * 25,  # workers over by the cut: the first 2 and the last 19 are listed
+        *[({"side_channel": True}, over)] * 3,
+        ({}, over | {"endTs": cut + 1000}),  # running at the cut: the 20th of the last ones
+        ({}, over | {"startTs": cut + 1000, "endTs": cut + 2000}),  # not started by the cut
+    ]
+    ids = [
+        _persist("Part", [held], extra={"subagent": {"parent_task_id": parent} | sub} | columns,
+                 result="done")
+        for sub, columns in kinds
+    ]
+    listed, running = ids[:2] + ids[6:25], ids[28]
+    statements: list[str] = []
+    db = persistence._get_db()
+    db.set_trace_callback(statements.append)
+    try:
+        past = task_digest.context(parent, as_of_ms=cut)
+    finally:
+        db.set_trace_callback(None)
+    section = past.partition("== Sub-agent tasks (26) ==\n")[2].partition("\n\n")[0].splitlines()
+    shown = [line[1:].partition("]")[0] for line in section if line.startswith("[")]
+    assert shown == [*listed, running]
+    assert section[4] == "... 4 earlier sub-agent tasks omitted ..."
+    assert all(f"[{one}] steps=5, cost=$0.50, started " in past for one in listed)
+    assert f"[{running}] steps=0, cost=$0.00, started " in past and ", running\n" in past
+    assert f"[{ids[0]}] steps=9, cost=$0.90, started " in task_digest.context(parent)
+    queried = [one for one in ids if any(f"'{one}'" in sql for sql in statements)]
+    assert queried == listed
+
+
+def test_context_of_a_finished_task_without_children() -> None:
+    """A finished task shows its result and end time; a task without sub-agents says ``(none)``."""
     start = _NOW_MS - 3_700_000
     task_id = _persist(
         "Only a prompt", [{"type": "result", "text": "success: true\nsummary: done"}],
         extra={"startTs": start, "endTs": start + 3_661_000},
         result="Done: " + "r" * 300,
     )
-    text = task_digest.overview(task_id)
+    text = task_digest.context(task_id)
     assert "Status: finished (Done: " + "r" * 194 + " …[106 more chars])" in text
-    finished = task_digest.overview(_persist("Finish", [
+    finished = task_digest.context(_persist("Finish", [
         {"type": "tool_call", "name": "finish",
          "extras": {"success": True, "summary_in_html": "<p>ok</p>"}},
     ]))
@@ -246,53 +201,51 @@ def test_overview_of_a_finished_task_without_children_or_summaries() -> None:
     assert "Elapsed: 1 h 1 min 1 s" in text
     assert "Ended: " in text
     assert "Spend: not recorded yet" in text
-    assert text.count("(none)") == 4
-    assert (
-        "== Last 1 of 1 transcript entries ==\n[0] TASK RESULT: success: true\nsummary: done"
-        in text
+    assert "== Sub-agent tasks (0) ==\n(none)\n" in text
+    assert text.endswith(
+        "== Transcript (1 entries, oldest first) ==\n[0] TASK RESULT: success: true\nsummary: done"
     )
 
-    bare = task_digest.overview(_persist("Nothing yet", []))
+    bare = task_digest.context(_persist("Nothing yet", []))
     assert "Transcript entries: 0" in bare
     assert "Last event:" not in bare
-    assert "(no transcript entries yet)" in bare
+    assert bare.endswith("(no transcript entries yet)")
 
     # A legacy row without ``start_ts`` is timed from its insertion timestamp.
-    legacy = task_digest.overview(_persist("Legacy", [], extra={"startTs": 0}))
+    legacy = task_digest.context(_persist("Legacy", [], extra={"startTs": 0}))
     assert "Started: unknown" not in legacy
     assert "Started: 20" in legacy and "Elapsed: 0 min " in legacy
 
     # A late charge (a reviewer's or a gate's, after the run) is persisted as
     # a textless ``usage_info`` carrying the new totals, which the spend
     # line must show instead of the earlier, smaller textual event.
-    late = task_digest.overview(_persist("Late charge", [
+    late = task_digest.context(_persist("Late charge", [
         {"type": "usage_info", "text": "Steps: 3/100, Budget: $1.0000/$5.00, "},
         {"type": "usage_info", "text": "", "total_tokens": 12345, "cost": "$2.0000",
          "cost_usd": 2.0, "total_steps": 4},
     ]))
     assert "Spend: Steps: 4, Total tokens: 12,345, Budget: $2.0000" in late
     assert "Budget: $1.0000" not in late
-
-
-def test_overview_omits_middle_summaries_and_keeps_last_three_asks() -> None:
-    """Fifteen summaries print as the first 2 + last 10; only the last 3 /ask answers show."""
-    events: list[dict[str, Any]] = [{"type": "prompt", "text": "p"}]
-    for i in range(15):
-        events.append({"type": "tool_call", "name": "summary", "description": f"summary {i}"})
-    for i in range(5):
-        events.append({"type": "ask_answer", "question": f"q{i}", "text": f"a{i}"})
-    task_id = _persist("p", events)
-    text = task_digest.overview(task_id)
-    section = text.partition("== Progress summaries written by the task (15) ==")[2]
-    section = section.partition("== Last ")[0]
-    lines = [ln for ln in section.strip().splitlines()]
-    assert lines[0] == "[0] SUMMARY: summary 0"
-    assert lines[1] == "[1] SUMMARY: summary 1"
-    assert lines[2] == "... 3 earlier summaries omitted (see run_transcript) ..."
-    assert lines[3] == "[5] SUMMARY: summary 5"
-    assert lines[-1] == "[14] SUMMARY: summary 14"
-    asks = text.partition("== Previous /ask answers (3 of 5) ==")[2].partition("== Progress")[0]
-    assert "Q: q1\n" not in asks and "Q: q2\n" in asks and "Q: q4\n" in asks
+    # One whose totals are no figures (a damaged row's, a foreign tool's) is
+    # passed over: the digest is rendered with the last spend that is one
+    # (the conversion of the first of these raised out of both calls), an
+    # empty or false counter like any other that is no integer (those were
+    # shown as 0 steps or tokens, S14-R3).  One with a cost and no counters
+    # counts none.
+    textless = {"type": "usage_info", "text": ""}
+    damaged = _persist("Damaged totals", [
+        {"type": "usage_info", "text": "Steps: 3/100, Budget: $1.0000/$5.00, "},
+        *(textless | totals for totals in (
+            {"cost_usd": "unknown"}, {"cost_usd": float("nan")},
+            {"cost_usd": 3.0, "total_steps": "x"}, {"cost_usd": 3.0, "total_tokens": [7]},
+            {"cost_usd": 3.0, "total_steps": True}, {"cost_usd": 3.0, "total_steps": []},
+            {"cost_usd": 3.0, "total_tokens": False}, {"cost_usd": 3.0, "total_tokens": None},
+        )),
+    ])
+    for shown in (task_digest.context(damaged), task_digest.transcript_page(damaged, 0, 5)):
+        assert "Spend: Steps: 3/100, Budget: $1.0000/$5.00, \n" in shown
+    costed = task_digest.context(_persist("Cost only", [textless | {"cost_usd": 0.5}]))
+    assert "Spend: Steps: 0, Total tokens: 0, Budget: $0.5000\n" in costed
 
 
 def test_transcript_pages_filters_and_reports_errors() -> None:
@@ -358,18 +311,6 @@ def test_transcript_of_a_finished_subagent_merges_extras_and_clips_per_kind() ->
     ]
 
 
-def test_step_returns_one_entry_in_full() -> None:
-    """``entry_detail`` (rsi7d's ``run_entry``) returns the unclipped entry and rejects bad
-    indices."""
-    task_id = _persist("Run the benchmark", _running_task_events())
-    full = task_digest.entry_detail(task_id, 3)
-    assert full == "[3] OUTPUT: trial 1 done\ntrial 2 done\n" + "x" * 900
-    assert task_digest.entry_detail(task_id, 13) == "Error: entry index 13 out of range (0..12)."
-    assert task_digest.entry_detail(task_id, -1) == "Error: entry index -1 out of range (0..12)."
-    assert task_digest.entry_detail("no-such-task", 0) == "Error: no task with id 'no-such-task'."
-    assert task_digest.overview("  ") == "Error: no task id given."
-
-
 def test_event_time_prefers_ts_and_falls_back_to_the_row_timestamp() -> None:
     """The ``Last event`` line uses the event's ``ts``; without one, the events row time."""
     # Measured from now, not from the module-level _NOW_MS: the digest computes the
@@ -379,7 +320,7 @@ def test_event_time_prefers_ts_and_falls_back_to_the_row_timestamp() -> None:
         {"type": "prompt", "text": "p"},
         {"type": "tool_call", "name": "Bash", "ts": stamped},
     ])
-    assert f"Last event: {task_digest._fmt_ts(stamped)} (10 min " in task_digest.overview(task_id)
+    assert f"Last event: {task_digest._fmt_ts(stamped)} (10 min " in task_digest.context(task_id)
     task = task_digest.load_task(task_id)
     assert task is not None
     last = task["events"][-1]
@@ -392,17 +333,17 @@ def test_event_time_prefers_ts_and_falls_back_to_the_row_timestamp() -> None:
     assert task_digest._event_ms({"ts": None, "_timestamp": "bad"}) == 0
     # A number that is no time (a foreign writer's Infinity, an integer no float
     # holds) counts as no time, and one past the calendar is shown as unknown:
-    # neither takes the overview or the /ask context down.
+    # neither takes the /ask context down.
     for unusable in (float("inf"), float("-inf"), 10**400):
         assert task_digest._event_ms({"ts": unusable}) == 0
         assert task_digest._event_ms({"_timestamp": unusable}) == 0
     endless = _persist("p", [{"type": "tool_call", "name": "Bash", "ts": float("inf")}])
-    assert "Last event" not in task_digest.overview(endless)
-    assert "== Task ==" in task_digest.context(endless)
+    undated = task_digest.context(endless)
+    assert "== Task ==" in undated and "Last event" not in undated
     far = _persist("p", [{"type": "tool_call", "name": "Bash", "ts": 1e300}])
-    assert "Last event: unknown (0 min 0 s ago)" in task_digest.overview(far)
+    assert "Last event: unknown (0 min 0 s ago)" in task_digest.context(far)
     unstamped = _persist("p", [{"type": "tool_call", "name": "Bash"}])
-    assert "Last event: " in task_digest.overview(unstamped)
+    assert "Last event: " in task_digest.context(unstamped)
     assert task_digest.load_task("missing") is None
 
 
@@ -429,28 +370,66 @@ def test_context_of_a_running_task_with_children_and_progress_log(tmp_path: Path
         "Run the benchmark", _running_task_events() + write_log, extra={"work_dir": str(tmp_path)},
     )
     worker = _persist(
-        "Run the tests", [], extra={"subagent": {"parent_task_id": task_id}},
+        "Review the diff of module x carefully",
+        [{"type": "tool_call", "name": "Read", "path": "x.py"}],
+        extra={"subagent": {"parent_task_id": task_id}, "endTs": _NOW_MS - 1000,
+               "steps": 4, "cost": 1.234},
+        result="  All   good\nno issues  ",
+    )
+    running_worker = _persist(
+        "Run the tests", [], extra={"subagent": {"parent_task_id": task_id}, "startTs": 0},
     )
     side = _persist(
         "how many trials are done?", [],
         extra={"subagent": {"parent_task_id": task_id, "side_channel": True}},
     )
     text = ask_sea.task_context(task_id)
-    head, _, rest = text.partition("== Sub-agent tasks (1) ==\n")
+    head, _, rest = text.partition("== Sub-agent tasks (2) ==\n")
     assert head.startswith("== Task ==\n" + f"Task id: {task_id}\n")
+    assert "Task prompt: Run the benchmark" in head and "Model: test-model" in head
     assert "Status: running" in head and f"Work dir: {tmp_path}" in head
-    assert "Last event: " in head and "Now: " in head and "UTC (local: " in head
+    assert "Elapsed: 1 min" in head and "Spend: Steps: 3/100, Budget: $0.30" in head
+    assert "Last event: " in head and " ago)" in head
+    assert "Now: " in head and "UTC (local: " in head
+    assert "OLD CONTEXT MUST NOT APPEAR" not in text
     assert "SYSTEM TEXT MUST NOT APPEAR" not in text
+    assert "NEW_TAB" not in text and "USAGE_INFO" not in text
     children, _, rest = rest.partition("== Progress log written by the task (newest entries) ==\n")
-    assert children.startswith(f"[{worker}] steps=0, cost=$0.00, started ")
+    assert (
+        f"[{worker}] steps=4, cost=$1.23, started " in children
+        and ", finished: All good no issues\n    task: Review the diff of module x carefully"
+        in children
+    )
+    # ``startTs: 0`` (a legacy row) falls back to the row's insertion time.
+    row = task_digest.load_task(running_worker)
+    assert row is not None and int(row["start_ts"] or 0) == 0
+    created = task_digest._fmt_ts(int(float(row["timestamp"]) * 1000))
+    assert (
+        f"[{running_worker}] steps=0, cost=$0.00, started {created}, running\n"
+        "    task: Run the tests" in children
+    )
+    assert task_digest._fmt_ts(0) == "unknown"
     assert side not in children
     log, _, transcript = rest.partition("== Transcript (15 entries, oldest first) ==\n")
     assert log == "# live log\nstep one\nstep two\n\n"
     assert "root line" not in text
+    # Whitespace-only streamed text and a text-less event leave no entry.
     entries = _entries(transcript)
     assert len(entries) == 15
     assert entries[0] == "[0] THOUGHT: Plan: run it."
+    assert entries[1] == "[1] ASSISTANT: Starting the run."
+    assert entries[2] == (
+        '[2] TOOL CALL Bash({"description": "start", "command": "python bench.py --status"})'
+    )
+    assert "[4] RESULT: " in transcript
+    assert entries[5] == "[5] SUMMARY: First summary: started the run"
+    assert entries[6] == "[6] RESULT: Summary recorded."
     assert entries[7] == "[7] ASK ANSWER: Q: how many trials are done?"
+    assert "\nA: <p>2 of 10 trials are done.</p>\n[8] USER: please also report the cost\n" in text
+    assert "[9] ASK ANSWER: Q: second question\nA: (no answer)\n" in transcript
+    assert entries[10] == (
+        '[10] TOOL CALL Edit({"path": "paper.tex", "old_string": "old", "new_string": ""})'
+    )
     assert "[11] RESULT (error): Edit failed" in transcript
     assert entries[12] == "[12] CUSTOM_NOTE: a note"
     assert entries[13].startswith("[13] TOOL CALL Write(")

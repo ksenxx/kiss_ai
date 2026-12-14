@@ -16,6 +16,8 @@
 //     after a move (the poll is captured and fired by hand);
 //   * unchanged bounds are not written again, and a window with no
 //     size (hidden) is not recorded;
+//   * the popup that closes takes back the note that it is being
+//     opened (kissAppWindowOpening, which appWindow.html wrote);
 //   * storage that throws is tolerated;
 //   * any other window (no name: a tab, the Linux app window) is left
 //     alone: nothing saved, nothing listened to.
@@ -34,6 +36,7 @@ const SOURCE = fs.readFileSync(
   'utf8',
 );
 const KEY = 'kissAppWindowBounds';
+const OPENING = 'kissAppWindowOpening';
 
 /**
  * A jsdom window named `name` with `bounds` and `storage` as its
@@ -81,11 +84,15 @@ function countingStorage() {
     store.writes += 1;
     store.values[key] = value;
   };
+  store.removeItem = key => {
+    delete store.values[key];
+  };
   return store;
 }
 
 function testPopupBoundsAreKept() {
   const storage = countingStorage();
+  storage.values[OPENING] = '1';
   const polls = [];
   const win = makeWindow(
     'kiss-app-window',
@@ -113,6 +120,7 @@ function testPopupBoundsAreKept() {
     height: 480,
   });
   assert.strictEqual(storage.writes, 2, 'a resize is saved');
+  assert.strictEqual(storage.values[OPENING], '1', 'the popup may connect yet');
 
   setBounds(win, [10, 20, 640, 480]);
   win.dispatchEvent(new win.Event('pagehide'));
@@ -121,6 +129,10 @@ function testPopupBoundsAreKept() {
     storage.writes,
     3,
     'the window closing saves its last bounds',
+  );
+  assert.ok(
+    !(OPENING in storage.values),
+    'the window closing takes back the note that it is being opened',
   );
 
   // A move raises no event: the once-a-second look catches it.
@@ -152,6 +164,9 @@ function testStorageThatThrowsIsTolerated() {
     setItem: () => {
       throw new Error('QuotaExceededError');
     },
+    removeItem: () => {
+      throw new Error('SecurityError');
+    },
   };
   const win = makeWindow('kiss-app-window', [1, 2, 300, 400], storage);
   // jsdom reports an exception thrown by a listener to the window's
@@ -162,13 +177,18 @@ function testStorageThatThrowsIsTolerated() {
   setBounds(win, [1, 2, 301, 400]);
   win.dispatchEvent(new win.Event('resize'));
   win.dispatchEvent(new win.Event('pagehide'));
-  assert.deepStrictEqual(errors, [], 'a failing write is swallowed');
+  assert.deepStrictEqual(
+    errors,
+    [],
+    'a failing write and a failing removal are swallowed',
+  );
   win.close();
 }
 
 function testOtherWindowsAreLeftAlone() {
   for (const name of ['', 'something-else']) {
     const storage = countingStorage();
+    storage.values[OPENING] = '1';
     const win = makeWindow(name, [100, 50, 800, 600], storage);
     setBounds(win, [100, 50, 640, 480]);
     win.dispatchEvent(new win.Event('resize'));
@@ -177,6 +197,11 @@ function testOtherWindowsAreLeftAlone() {
       storage.writes,
       0,
       `nothing saved for window name ${name}`,
+    );
+    assert.strictEqual(
+      storage.values[OPENING],
+      '1',
+      `the note of the popup is not window ${name}'s to take back`,
     );
     win.close();
   }

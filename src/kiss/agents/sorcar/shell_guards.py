@@ -97,7 +97,7 @@ from kiss.agents.sorcar.shell_scan import (
 #: backtracked through it, quadratic again.  A backquote is such a
 #: separator, for them and for ``_WORD``: read across, every backquote of
 #: a run rescanned the rest of the text.
-_END = r"(?=\s|$|[;&|)\"'>#`])"
+_END = r"(?=\s|$|[;&|)\"'<>#`])"
 _WORD = r"[^\s;&|<>()#`][^\s;&|<>()`]*"
 _ARGS_LAZY = r"(?:" + _WORD + r"[ \t]+)*?"
 _UNSEPARATED = r"[^\s;&|()`]*"
@@ -416,6 +416,9 @@ _A_NUMBER = (_SOME, "-1", "1")
 _TERM = r"(?:\$?[A-Za-z_]\w*|\$\{[A-Za-z_]\w*\}|\$[0-9#?!$]|0|[1-9]\d{0,8})"
 _SUM = re.compile(r"\$\(\(\s*" + _TERM + r"(?:\s*\+\s*" + _TERM + r")*\s*\)\)")
 _ADDEND = re.compile(r"\d{0,9}|\x00")
+#: The number of a ``shift`` the guard follows: what bash reads as one (``str.isdigit`` holds
+#: for ``¹`` too, which ``int`` refuses), short enough for ``int`` to convert.
+_SHIFTED = re.compile(r"[0-9]{1,9}")
 #: The values a variable may hold (``None``: it is unset): of one nobody assigned, of one a
 #: program set, of one that is empty, of one the guard cannot bound.
 _UNSET: frozenset[str | None] = frozenset({None})
@@ -599,44 +602,43 @@ def _decoded(text: str) -> str:
     return _ANSI.sub(_ansi, text)
 
 
-def _braced(braces: re.Match[str]) -> list[str]:
+def _braced(braces: re.Match[str]) -> Iterable[str]:
     """Return the words the brace expansion *braces* (:data:`_BRACES`) stands for.
 
-    Its parts, or the numbers or the letters of its sequence; itself where bash expands
-    nothing (a number to a letter).
+    Its parts (the last one holds the rest of more than :data:`_MAX_ALTERNATIVES`), or the
+    numbers or the letters of its sequence, made as they are read; itself where bash
+    expands nothing (a number to a letter).
     """
     if braces[1] is not None:
-        return str(braces[1]).split(",")
+        return str(braces[1]).split(",", _MAX_ALTERNATIVES)
     first, last = str(braces[2]), str(braces[3])
     numeric = first.lstrip("-").isdigit()
     if numeric != last.lstrip("-").isdigit():
         return [str(braces[0])]
     start, end = (int(first), int(last)) if numeric else (ord(first), ord(last))
     step = 1 if end >= start else -1
-    return [str(at) if numeric else chr(at) for at in range(start, end + step, step)]
+    return (str(at) if numeric else chr(at) for at in range(start, end + step, step))
 
 
 def _alternatives(text: str) -> list[str]:
     """Return the words bash's brace expansion makes of *text* (``/tmp/{a,b}``, ``x{1..3}``).
 
-    More than :data:`_MAX_ALTERNATIVES` of them when the guard cannot read them all: the
-    braces left stay as written.
+    More than :data:`_MAX_ALTERNATIVES` of them when the guard cannot read them all: it
+    stops at the first word too many, and the braces left stay as written.
     """
     words = [text]
-    while len(words) <= _MAX_ALTERNATIVES:
+    while True:
         expanded: list[str] = []
         for word in words:
             braces = _BRACES.search(word)
-            if braces is None:
-                expanded.append(word)
-            else:
-                expanded.extend(
-                    word[:braces.start()] + part + word[braces.end():]
-                    for part in _braced(braces))
+            parts = [word] if braces is None else (
+                word[:braces.start()] + part + word[braces.end():] for part in _braced(braces))
+            expanded.extend(itertools.islice(parts, _MAX_ALTERNATIVES + 1 - len(expanded)))
+            if len(expanded) > _MAX_ALTERNATIVES:
+                return expanded
         if expanded == words:
-            break
+            return words
         words = expanded
-    return words
 
 
 def _closing(text: str, start: int, opener: str = "(", closer: str = ")") -> int:
@@ -1099,18 +1101,17 @@ def _exits(commands: list[SimpleCommand], index: int) -> bool:
     return False
 
 
-def _shell_readers(commands: list[SimpleCommand]) -> dict[int, bool]:
+def _shell_readers(
+        commands: list[SimpleCommand], callers: dict[int, SimpleCommand]) -> dict[int, bool]:
     """Return the ids of what hands its standard input to a shell as its script, each with
     whether that shell is the one that runs the command (a ``source``).
 
     Each shell of *commands* without ``-c`` (behind a runner too), the groups around it and
-    the command whose text or function it is a command of (``f(){ bash; }; echo .. | f``):
-    it inherits their input, or a command of the group hands it on (``echo .. | { bash; }``,
-    ``echo .. | (cat | bash)``).
+    the command whose text or function it is a command of (``f(){ bash; }; echo .. | f``,
+    *callers*): it inherits their input, or a command of the group hands it on
+    (``echo .. | { bash; }``, ``echo .. | (cat | bash)``).
     """
     readers: dict[int, bool] = {}
-    callers = {id(command.script): command for command in commands
-               if command.script is not None}
     for command in commands:
         argv = command.argv()
         if not argv:
@@ -1790,6 +1791,8 @@ class _Guard:
             if not all(command is top[0] or _within(command, held) for command in commands):
                 continue
             argv = top[0].argv()
+            if not argv:
+                continue  # an assignment (``echo=yes``): no program prints anything
             name = posixpath.basename(argv[0].text)
             if name in ("echo", "printf"):
                 outputs = self.prints(argv, _HERE) or [""]
@@ -2254,7 +2257,7 @@ class _Guard:
         counts = self.values[prefix + "#"]
         count = next(iter(counts))
         by = argv[1].text if len(argv) == 2 else "1" if len(argv) == 1 else ""
-        if count is None or len(counts) != 1 or not by.isdigit() or self.late:
+        if count is None or len(counts) != 1 or not _SHIFTED.fullmatch(by) or self.late:
             self.store(prefix + "*", self.elements() | _UNSET)
             return
         total, moved = int(count), int(by)
@@ -2420,12 +2423,12 @@ class _Guard:
             self.orred or group.piped or group.reader is not None or group.background
             or group.asynchronous)
 
-    def arrives(self, command: SimpleCommand, base: int, callers: dict[int, SimpleCommand],
-                certain: bool, here: str | None) -> None:
+    def arrives(self, command: SimpleCommand, base: int, certain: bool,
+                here: str | None) -> None:
         """Bring the frames above the first *base* ones in line with where *command* runs.
 
         The frames of the groups it is not in end; those of the groups it is in open
-        (:meth:`opens`; *callers* maps the group of a text to the command that runs it).
+        (:meth:`opens`; :attr:`callers` maps the group of a text to the command that runs it).
         At each level a ``&&`` list is a frame of its own: what a command after ``&&``
         assigns holds for the rest of the list, and may not hold after it; a command
         that may follow ``||`` ends the list before it, and is a list by itself.  In a
@@ -2446,7 +2449,7 @@ class _Guard:
             position += 1
         self.leaves(position)
         for node in chain[depth:]:
-            caller = callers.get(id(node))
+            caller = self.callers.get(id(node))
             kind = node.kind if isinstance(node, Group) else None
             if caller is None and kind not in _SUBSTITUTIONS:
                 fails = node.conditional and kind in (None, "{")
@@ -2461,7 +2464,7 @@ class _Guard:
                 body = (certain and caller is None and node.kind == "{" and node.conditional
                         and (outer is None or outer.kind in _LOOPS or (
                             outer.kind in ("(", "{") and not outer.conditional
-                            and id(outer) not in callers)))
+                            and id(outer) not in self.callers)))
                 self.opens(node, caller, body, here)
 
     def reads(self, script: str, cwd: str | None, depth: int, kind: str,
@@ -3011,9 +3014,9 @@ class _Guard:
             if [command.words for command in marked if not _marks(command)] == [
                     command.words for command in commands]:
                 commands, self.forked, self.marked = marked, False, True
-        readers = _shell_readers(commands)
         callers = {id(command.script): command for command in commands
                    if command.script is not None}
+        readers = _shell_readers(commands, callers)
         fed: _Feeds = {}
         for command in commands:
             for node, plain in _receivers(command) if command.words else ():
@@ -3022,7 +3025,7 @@ class _Guard:
         entered = self.inherits, self.callers, self.early
         self.inherits, self.callers = self.inlet, callers
         try:
-            return self.walks(commands, unseen, readers, callers, certain, fed, text, depth)
+            return self.walks(commands, unseen, readers, certain, fed, text, depth)
         finally:
             self.leaves(base)
             self.forked, self.marked, self.counted, self.orred, self.written = flags
@@ -3142,8 +3145,7 @@ class _Guard:
             self.late -= 1
 
     def walks(self, commands: list[SimpleCommand], unseen: bool, readers: dict[int, bool],
-              callers: dict[int, SimpleCommand], certain: bool,
-              fed: _Feeds, text: str, depth: int) -> bool:
+              certain: bool, fed: _Feeds, text: str, depth: int) -> bool:
         """Return whether one of the *commands* of *text* ends the task (see :meth:`refuses`).
 
         The commands are walked in the order they start.  After a ``cd``, *anchor* is the
@@ -3184,7 +3186,7 @@ class _Guard:
             # ``$PWD`` here: that directory while the ``cd`` before is proven
             here = where if where is not None and (not moved or (proven and linked)) else self.start
             self.weak = False
-            self.arrives(command, base, callers, certain, here)
+            self.arrives(command, base, certain, here)
             if self.marked and _marks(command):
                 self.turns(command.group, command.words[0].text == _ELSE)
                 continue

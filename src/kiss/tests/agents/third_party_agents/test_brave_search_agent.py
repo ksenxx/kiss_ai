@@ -356,10 +356,17 @@ def test_empty_query_makes_no_request(backend, brave_server, tool: str) -> None:
 
 
 def test_brave_web_search_output_truncated(backend) -> None:
-    """List-heavy responses are truncated to the 8000-char output cap."""
+    """A list-heavy response is shortened to the 8000-char cap and stays valid JSON.
+
+    The encoded text used to be sliced at 8000 characters, which cut it
+    inside a JSON token; now whole results are dropped from the end and
+    the answer says so.
+    """
     raw = backend.brave_web_search("huge")
-    assert len(raw) == 8000
-    assert raw.startswith('{"ok": true')
+    result = json.loads(raw)
+    assert len(raw) <= 8000
+    assert result["ok"] is True and result["truncated"] is True
+    assert result["results"] and all(r["url"] for r in result["results"])
 
 
 def test_brave_news_search_happy_path(backend, brave_server) -> None:

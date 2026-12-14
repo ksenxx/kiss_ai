@@ -211,12 +211,13 @@ def test_stop_at_the_timeout_acquire_leaves_the_guard_free() -> None:
 
 
 # (innermost frame, its caller) of a thread waiting on its child's pipes: the
-# readiness wait of ``_read_some`` and of ``communicate`` on POSIX, then the
+# readiness wait of ``_read_some`` and of ``communicate`` on POSIX (whose loop
+# is ``subprocess._communicate_io_posix`` since Python 3.15), then the
 # poll and the reader-thread join that stand for them on Windows, where
 # ``Thread.join`` is :func:`kiss.core.thread_join.bounded_join`.
 _PIPE_WAITS = {
     ("select", "_pipe_readable"),
-    ("select", "_communicate"),
+    ("select", "_communicate_io_posix"),
     ("_windows_pipe_readable", "_pipe_readable"),
     ("bounded_join", "_communicate"),
 }

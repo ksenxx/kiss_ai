@@ -52,6 +52,7 @@ from kiss.core.models.anthropic_model import (
     price_modifier_factor,
 )
 from kiss.core.models.model import (
+    _UNDECODABLE_JSON,
     SYSTEM_CACHE_BREAK,
     Attachment,
     CLITextModel,
@@ -68,6 +69,7 @@ from kiss.core.models.model import (
     strip_system_cache_break,
 )
 from kiss.core.processes import run_process_group
+from kiss.core.tool_interrupt import call_without_injection
 
 logger = logging.getLogger(__name__)
 
@@ -176,10 +178,16 @@ def claude_subscription_env() -> dict[str, str] | None:
     """
     from kiss.core.config import DEFAULT_CONFIG
 
-    if not DEFAULT_CONFIG.claude_code_use_subscription:
+    return _subscription_env(
+        DEFAULT_CONFIG.claude_code_use_subscription, DEFAULT_CONFIG.CLAUDE_CODE_OAUTH_TOKEN
+    )
+
+
+def _subscription_env(use_subscription: bool, token: str) -> dict[str, str] | None:
+    """Return :func:`claude_subscription_env` under the switch and the panel's token given."""
+    if not use_subscription:
         return None
     env = environ_without(_API_KEY_ENV_VARS)
-    token = DEFAULT_CONFIG.CLAUDE_CODE_OAUTH_TOKEN
     if token:
         env["CLAUDE_CODE_OAUTH_TOKEN"] = token
     return env
@@ -251,8 +259,10 @@ def claude_auth_status(timeout: float = 20.0) -> dict[str, Any]:
     ``email`` when logged in) plus ``installed`` (the CLI is on PATH),
     ``useSubscription`` (the switch), ``hasToken`` (a
     ``CLAUDE_CODE_OAUTH_TOKEN`` is configured) and, when the CLI could not
-    be run or answered no JSON, ``error`` with the reason.  Never raises:
-    the settings panel shows whatever this returns.
+    be run or answered no JSON, ``error`` with the reason.  The switch and
+    the token are read once: the CLI is asked under the settings the
+    status names, whatever the panel saves meanwhile.  Never raises: the
+    settings panel shows whatever this returns.
 
     Args:
         timeout: Seconds to wait for the CLI.
@@ -262,12 +272,14 @@ def claude_auth_status(timeout: float = 20.0) -> dict[str, Any]:
     """
     from kiss.core.config import DEFAULT_CONFIG
 
+    use_subscription = bool(DEFAULT_CONFIG.claude_code_use_subscription)
+    token = DEFAULT_CONFIG.CLAUDE_CODE_OAUTH_TOKEN
     status: dict[str, Any] = {
         "installed": False,
         "loggedIn": False,
         "authMethod": "none",
-        "useSubscription": bool(DEFAULT_CONFIG.claude_code_use_subscription),
-        "hasToken": bool(DEFAULT_CONFIG.CLAUDE_CODE_OAUTH_TOKEN),
+        "useSubscription": use_subscription,
+        "hasToken": bool(token),
     }
     path = shutil.which("claude")
     if path is None:
@@ -275,7 +287,8 @@ def claude_auth_status(timeout: float = 20.0) -> dict[str, Any]:
         return status
     status["installed"] = True
     try:
-        proc = run_process_group([path, "auth", "status"], timeout, env=claude_subscription_env())
+        env = _subscription_env(use_subscription, token)
+        proc = run_process_group([path, "auth", "status"], timeout, env=env)
     except (OSError, subprocess.SubprocessError) as e:
         status["error"] = f"`claude auth status` failed: {e}"
         return status
@@ -557,7 +570,7 @@ def _is_tool_calls_object(text: str) -> bool:
     """
     try:
         parsed = json.loads(text, strict=False)
-    except json.JSONDecodeError:
+    except _UNDECODABLE_JSON:
         return False
     return bool(_iter_tool_calls_lists(parsed))
 
@@ -572,7 +585,10 @@ def _may_still_parse(content: str, candidates: Iterable[int], end: int) -> bool:
     So the innermost candidate is tried first and the text is cut at
     *end* (just past an inner object's ``}``, outside any string on the
     candidates' parity): a decode that fails at the cut wants more text
-    and may still parse, one that fails earlier is broken for good.
+    and may still parse, one that fails earlier is broken for good.  So
+    is one holding an integer past the decoder's digit limit.  One
+    nested past its recursion limit keeps the objects inside it, which
+    that scanner skips with it once it closes.
 
     Args:
         content: The streamed text so far.
@@ -587,6 +603,10 @@ def _may_still_parse(content: str, candidates: Iterable[int], end: int) -> bool:
             if exc.pos >= end - start:
                 return True
             continue
+        except ValueError:
+            continue
+        except RecursionError:
+            return True
         return True
     return False
 
@@ -1127,18 +1147,24 @@ class ClaudeCodeModel(CLITextModel):
 
         Called at ``message_stop`` and, for a stream cut short before it,
         when the usage is handed out, so an interrupted message is billed
-        from its last cumulative snapshot exactly once.
+        from its last cumulative snapshot exactly once: a Stop injected
+        during the fold is raised when it has ended, never between the
+        sum and the clearing of what was summed.
 
         Args:
             unbilled_refusal: The message ended in a refusal Anthropic
                 does not bill; its usage is marked :data:`_UNBILLED`.
         """
         if self._open_message_usage:
-            if unbilled_refusal:
-                self._open_message_usage[_UNBILLED] = "refusal"
-            _merge_usage(self._partial_usage, self._open_message_usage, add=True)
-            self._request_usages.append(self._open_message_usage)
-            self._open_message_usage = {}
+            call_without_injection(self._fold_open_message, unbilled_refusal)
+
+    def _fold_open_message(self, unbilled_refusal: bool) -> None:
+        """Move the open message's usage into the aggregate and the per-request list."""
+        if unbilled_refusal:
+            self._open_message_usage[_UNBILLED] = "refusal"
+        _merge_usage(self._partial_usage, self._open_message_usage, add=True)
+        self._request_usages.append(self._open_message_usage)
+        self._open_message_usage = {}
 
     def take_partial_usage_response(self) -> Any:
         """Return (and consume) usage seen before a failed generation.
@@ -1275,7 +1301,8 @@ class ClaudeCodeModel(CLITextModel):
                         text = block.get("text", "")
                         if text:
                             content += text
-                            object_spans.feed(text)
+                            if stop_on_tool_calls:
+                                object_spans.feed(text)
                             self._invoke_token_callback(text)
                 if stop_on_tool_calls and content and not draining:
                     # The deltas already located the blocks when they streamed.
@@ -1316,9 +1343,9 @@ class ClaudeCodeModel(CLITextModel):
                     text = delta.get("text", "")
                     if text:
                         content += text
-                        closed_spans = object_spans.feed(text)
                         self._invoke_token_callback(text)
                         if stop_on_tool_calls:
+                            closed_spans = object_spans.feed(text)
                             # The key may straddle two deltas: look at the
                             # new text plus the tail it extends.
                             if not seen_tool_calls_hint:
@@ -1386,8 +1413,15 @@ class ClaudeCodeModel(CLITextModel):
                                     draining = True
                                     continue
                             if found_tool_calls and not _inside_invoke(content):
-                                trailing = content[last_tc_end:].strip()
-                                if trailing and not trailing.startswith("{"):
+                                # A ``{`` after the call may open the next
+                                # one for as long as it is a candidate: one
+                                # that closed as a call moved ``last_tc_end``
+                                # past it, any other is the imagined result.
+                                trailing = content[last_tc_end:].lstrip()
+                                if trailing and not (
+                                    trailing[0] == "{"
+                                    and object_spans.is_open(len(content) - len(trailing))
+                                ):
                                     drain_tail = content[last_tc_end:]
                                     content = content[:last_tc_end]
                                     self._stopped_for_tool_calls = True

@@ -33,8 +33,9 @@ Three tools make the mechanical steps deterministic:
 
 * :func:`writer_task` returns the task text of a writing round, with
   the user's instructions, the review to answer, the rules on
-  experiments and ablations, the ``/discover`` route to a stronger
-  method or result, and the report contract.
+  experiments and ablations, the search for a stronger method or
+  result that an installation's private package adds
+  (:mod:`kiss.core.singularity`), and the report contract.
 * :func:`reviewer_task` returns the task text of a fresh review
   round: the staged PDF only, no earlier reviews, notes or memory,
   the venue's scores and a final ``Recommendation:`` line.
@@ -54,7 +55,7 @@ from pathlib import Path
 from typing import Any
 
 from kiss.agents.seas.base.base_sea import BaseSea
-from kiss.agents.seas.discover.discover_sea import DiscoverSea
+from kiss.core import singularity
 from kiss.core.kiss_tmp import kiss_tmp_dir
 from kiss.server.agent_state import current_agent
 
@@ -92,6 +93,14 @@ REVIEWER_TIMEOUT_SECONDS = 3600
 
 DISPATCH_TIMEOUT_SECONDS = 24 * 3600
 """Seconds a ``run_agent`` call waits for the whole loop (the ``timeout`` of :func:`settings`)."""
+
+_search = singularity.module("seas.discover.paper_loop")
+_SEARCH_ROUTE: str = _search.COORDINATOR_ROUTE if _search else ""
+_SEARCH_RULE: str = _search.WRITER_RULE if _search else ""
+_SEARCH_BLOCK: str = _search.WRITER_BLOCK if _search else ""
+"""What an installation's private package adds on the search for a stronger method or
+result: the end of the coordinator's triage step, the end of the writer's rule on
+experiments, and the block that ends every writer task.  A release has no such search."""
 
 SYSTEM_PROMPT = f"""\
 # Revise-and-review loop coordinator
@@ -157,8 +166,8 @@ Reviews go to `<work dir>/reports/<stem>-round<N>-review.txt`.
    venue's scale, decide the verdict yourself, log it, and call `loop_status` again
    with `overrides="<round>=<verdict>"`.
 4. On CONTINUE, triage each weakness: a writing fix; an allowed experiment, ablation or
-   benchmark (the writer runs it; a stronger method or result goes through the `/discover`
-   SEA its task names); or a ruled-out point, stated in the paper as a limitation that
+   benchmark (the writer runs it{_SEARCH_ROUTE}); or a ruled-out point, stated in the paper \
+as a limitation that
    narrows the claim (a ruled-out control for the central claim narrows the central
    claim; it is never confessed as a flaw and left standing). Put ruled-out points,
    allowed benchmarks and the remaining budget into `coordinator_notes` of
@@ -209,8 +218,7 @@ Rules for this round:
 - Experiments: when the instructions or the review ask for evidence the paper lacks (a
   baseline, an ablation, a benchmark, a stronger result), run it on the benchmarks the
   instructions name; when they name none, use the area's standard public benchmarks and
-  say which in the paper. When a stronger method or result is wanted, run that search
-  through `/discover` as the block below says and put its measured result in the paper.
+  say which in the paper.{search_rule}
   Commit the scripts and the raw results next to the paper; every new number enters the
   paper through its macros.
 - Never remove a negative result, inflate a claim, or mention a review, a round or an
@@ -228,34 +236,23 @@ Rules for this round:
   and report what is left undone.
 """
 """The rules of every writer task, a ``str.format`` template: ``{scratch_dir}`` is the
-coordinator's scratch dir, where the writer leaves its longer report."""
-
-_DISCOVER_RULES = f"""\
-Slash command for a stronger method or result:
-- `/discover`: {DiscoverSea().description()}
-
-Run it with `run_agent(agent="discover", task=<task>, max_budget=<share of your budget>,
-timeout=<seconds>)`. The task names the method's files next to the paper, the dev
-evaluation command or benchmark, the metric, the goal the review sets and the round limit
-the budget allows, and ends with "Do not change this repository": this directory holds
-uncommitted paper edits that the loop's commits and resets would swallow, so the loop runs
-in a lab copy under the child's scratch dir and reports `best.patch` with the dev and
-held-out metrics. Apply the patch to the method's files (`git apply <path>`), re-run the
-evaluation yourself, put the measured numbers in the paper, and call `/discover` again while
-the goal is unmet and the budget allows.
-"""
-"""The ``/discover`` block that ends every writer task: what the SEA does and how to run it."""
+coordinator's scratch dir, where the writer leaves its longer report, and
+``{search_rule}`` is :data:`_SEARCH_RULE`."""
 
 
 class ReviseAndReviewPaperSea(BaseSea):
     """The ``/revise_and_review_paper`` SEA."""
 
     def description(self) -> str:
-        """Return the one-sentence help text shown by ``/revise_and_review_paper help``."""
+        """Return the one-sentence help text shown by ``/revise_and_review_paper help``.
+
+        The sentence is the same in every installation: ``sea docs`` prints it
+        in the commands table of the released pages.
+        """
         return (
             "Writes a research paper with /write_paper from your writing instructions, has "
             "/review_paper review it as a fresh reviewer under your review instructions, and "
-            "repeats the revise-and-review loop (with experiments, ablations or /discover runs "
+            "repeats the revise-and-review loop (with experiments or ablations "
             "when the review asks for evidence) until the review says strong accept or the paper "
             "cannot improve further; use `/revise_and_review_paper Writing: <...> Review: <...>`."
         )
@@ -337,7 +334,9 @@ def writer_task(
         parts += ["Notes from the loop coordinator:", coordinator_notes.strip(), ""]
     agent = current_agent()
     scratch_dir = agent._scratch_dir() if agent is not None else f"{kiss_tmp_dir().as_posix()}/"
-    parts += [_WRITER_RULES.format(scratch_dir=scratch_dir).rstrip(), "", _DISCOVER_RULES.rstrip()]
+    parts.append(_WRITER_RULES.format(scratch_dir=scratch_dir, search_rule=_SEARCH_RULE).rstrip())
+    if _SEARCH_BLOCK:
+        parts += ["", _SEARCH_BLOCK.rstrip()]
     return "\n".join(parts)
 
 
@@ -478,14 +477,12 @@ def _decision(progress: list[tuple[int, float]], max_rounds: int) -> str:
         return f"STOP: the review says {TARGET_VERDICT}; the target is reached."
     if len(progress) >= max_rounds:
         return f"STOP: {len(progress)} rounds reached the cap of {max_rounds}."
-    if len(progress) >= 3:
-        improved = [progress[i] > max(progress[:i]) for i in range(1, len(progress))]
-        if not improved[-1] and not improved[-2]:
-            return (
-                "STOP: the last two rounds raised neither the recommendation nor the scores; "
-                "the paper cannot be improved further with the evidence allowed. Report the "
-                "best round."
-            )
+    if len(progress) >= 3 and max(progress[-2:]) <= max(progress[:-2]):
+        return (
+            "STOP: the last two rounds raised neither the recommendation nor the scores; "
+            "the paper cannot be improved further with the evidence allowed. Report the "
+            "best round."
+        )
     return f"CONTINUE: revise the paper for round {len(progress) + 1}."
 
 

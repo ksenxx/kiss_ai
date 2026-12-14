@@ -55,6 +55,11 @@
   // How long a closed viewer waits for its worker to free the document
   // (a message round trip) before stopping the worker regardless.
   const DESTROY_TIMEOUT_MS = 2000;
+  // A worker that hangs (it spins on a malformed stream) sends no
+  // `error` event: one that answers nothing of what it owes (the
+  // document, a page, a draw) for this long is treated as dead.  Every
+  // answer restarts the clock, so a long document is not cut short.
+  const WORKER_TIMEOUT_MS = 60000;
 
   let pdfjsPromise = null;
   let pdfjsAttempts = 0;
@@ -220,7 +225,10 @@
       pages: [],
       scale: 1,
       fitWidth: true,
+      stopped: false, // failed or disposed: nothing is drawn any more
       disposed: false,
+      owed: 0, // requests the worker has not answered yet
+      watchdog: 0, // timer of the worker's silence while it owes one
       observer: null,
       resizeObserver: null,
       pinch: null, // {startDistance, startScale, focusX, focusY}
@@ -232,7 +240,40 @@
       hidden: false, // the scroller had no width at the last resize
     };
 
+    /**
+     * Nothing of the document is drawn or listened for from here on
+     * (the viewer failed, or is disposed); harmless twice.
+     */
+    function stop() {
+      state.stopped = true;
+      document.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      scroller.removeEventListener('scroll', onScroll);
+      scroller.removeEventListener('wheel', onWheel);
+      scroller.removeEventListener('touchstart', onTouchStart);
+      scroller.removeEventListener('touchmove', onTouchMove);
+      scroller.removeEventListener('touchend', onTouchEnd);
+      scroller.removeEventListener('touchcancel', onTouchEnd);
+      clearTimeout(state.wheelTimer);
+      clearTimeout(state.watchdog);
+      cancelAnimationFrame(state.scrollFrame);
+      if (state.observer) state.observer.disconnect();
+      if (state.resizeObserver) state.resizeObserver.disconnect();
+      // A failed viewer stays on screen with its note: the bitmaps of
+      // the pages that left it are not kept until it is closed.
+      for (const entry of state.pages) dropCanvas(entry);
+    }
+
+    /**
+     * The document cannot be shown: say why, in place of its pages.
+     * The note stays until the tab is closed; the pages are let go of
+     * now, with their boxes.
+     */
     function fail(err) {
+      stop();
+      state.pages = [];
+      pagesBox.replaceChildren();
+      zoomOut.disabled = zoomLevel.disabled = zoomIn.disabled = true;
       status.textContent = '';
       const note = el(
         'div',
@@ -299,7 +340,7 @@
       // would stack a second pending frame dispose() cannot see.
       cancelAnimationFrame(state.scrollFrame);
       state.scrollFrame = 0;
-      if (state.disposed || !state.pages.length) return;
+      if (state.stopped || !state.pages.length) return;
       if (document.activeElement === pageInput) return;
       pageInput.value = String(currentPage());
     }
@@ -443,7 +484,7 @@
      * is cancelled first, so it cannot land after a newer zoom.
      */
     function renderPage(entry) {
-      if (state.disposed) return;
+      if (state.stopped) return;
       const scale = state.scale;
       if (entry.renderTask && entry.renderScale === scale) return;
       cancelRender(entry);
@@ -465,9 +506,9 @@
       });
       entry.renderTask = task;
       entry.renderScale = scale;
-      task.promise.then(
+      awaitWorker(task.promise).then(
         () => {
-          if (state.disposed || entry.renderTask !== task) return;
+          if (state.stopped || entry.renderTask !== task) return;
           entry.renderTask = null;
           entry.renderedScale = scale;
           entry.canvas = canvas;
@@ -475,7 +516,7 @@
         },
         err => {
           // Cancelled by a newer render or by dispose: nothing to show.
-          if (state.disposed || entry.renderTask !== task) return;
+          if (state.stopped || entry.renderTask !== task) return;
           // The draw itself failed (a decoder error): say so in the
           // page's box, in place of a blank or an older zoom's canvas.
           // That canvas is gone with its scale: a return to that zoom
@@ -524,6 +565,7 @@
      * canvases; the final draw comes when the fingers lift).
      */
     function setScale(scale, fitWidth, focusX, focusY, draw) {
+      if (state.stopped) return;
       scale = clamp(scale, MIN_SCALE, MAX_SCALE);
       const fx = focusX === undefined ? scroller.clientWidth / 2 : focusX;
       const fy = focusY === undefined ? scroller.clientHeight / 2 : focusY;
@@ -643,8 +685,8 @@
     }
 
     /**
-     * Drop pdf.js's handle on the port and stop the viewer's own
-     * worker; harmless twice.
+     * Drop pdf.js's handle on the port, stop the viewer's own worker
+     * and let go of the loading task; harmless twice.
      *
      * pdf.js takes a document's fonts (document.fonts, a style sheet)
      * and the SVG of its filters out of the page only when the worker
@@ -661,6 +703,7 @@
       state.pdfWorker = null;
       state.worker = null;
       const transport = state.loadingTask && state.loadingTask._transport;
+      state.loadingTask = null;
       if (!transport) return;
       transport.fontLoader.clear();
       transport.filterFactory.destroy();
@@ -674,13 +717,40 @@
      */
     function onWorkerError(ev) {
       stopWorker();
-      if (state.disposed) return;
+      if (state.stopped) return;
       const detail = ev && ev.message ? ': ' + ev.message : '';
       fail(new Error('the PDF worker failed' + detail));
     }
 
+    /** The worker hung: the viewer fails as it does when the worker dies. */
+    function onWorkerSilent() {
+      onWorkerError({
+        message: 'no answer for ' + WORKER_TIMEOUT_MS / 1000 + ' s',
+      });
+    }
+
+    /** (Re)start the clock of the worker's silence; none when nothing is owed. */
+    function watchWorker() {
+      clearTimeout(state.watchdog);
+      if (state.stopped || !state.owed) return;
+      state.watchdog = setTimeout(onWorkerSilent, WORKER_TIMEOUT_MS);
+    }
+
+    function workerAnswered() {
+      state.owed--;
+      watchWorker();
+    }
+
+    /** Count *promise* as owed by the worker until it settles; returns it. */
+    function awaitWorker(promise) {
+      state.owed++;
+      watchWorker();
+      promise.then(workerAnswered, workerAnswered);
+      return promise;
+    }
+
     function show(pdfjs) {
-      if (state.disposed) return undefined;
+      if (state.stopped) return undefined;
       state.worker = new Worker(pdfjs.workerUrl, {type: 'module'});
       state.worker.addEventListener('error', onWorkerError);
       state.pdfWorker = pdfjs.lib.PDFWorker.create({port: state.worker});
@@ -696,15 +766,17 @@
         wasmUrl: PDFJS_ROOT + 'wasm/',
         iccUrl: PDFJS_ROOT + 'iccs/',
       });
-      return state.loadingTask.promise
+      return awaitWorker(state.loadingTask.promise)
         .then(doc => {
-          if (state.disposed) return;
+          if (state.stopped) return;
           const gets = [];
-          for (let i = 1; i <= doc.numPages; i++) gets.push(doc.getPage(i));
+          for (let i = 1; i <= doc.numPages; i++) {
+            gets.push(awaitWorker(doc.getPage(i)));
+          }
           return Promise.all(gets);
         })
         .then(pages => {
-          if (!pages || state.disposed) return;
+          if (!pages || state.stopped) return;
           state.observer = new IntersectionObserver(onIntersect, {
             root: scroller,
             rootMargin: '100% 0px',
@@ -754,7 +826,7 @@
     loadPdfJs()
       .then(show)
       .catch(err => {
-        if (state.disposed) return;
+        if (state.stopped) return;
         fail(err);
         // Nothing of this document will be drawn: its worker is
         // stopped now, not when the tab is closed.
@@ -764,13 +836,7 @@
     function dispose() {
       if (state.disposed) return;
       state.disposed = true;
-      document.removeEventListener('keydown', onKeyDown);
-      document.removeEventListener('pointerdown', onPointerDown, true);
-      clearTimeout(state.wheelTimer);
-      cancelAnimationFrame(state.scrollFrame);
-      if (state.observer) state.observer.disconnect();
-      if (state.resizeObserver) state.resizeObserver.disconnect();
-      for (const entry of state.pages) cancelRender(entry);
+      stop();
       // Free the document on both sides of the port, then drop pdf.js's
       // handle on the port and stop the viewer's own worker.  A worker
       // with no document to free (getDocument threw, the worker failed,

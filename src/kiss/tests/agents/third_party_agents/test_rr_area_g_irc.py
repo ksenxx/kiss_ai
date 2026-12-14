@@ -15,7 +15,7 @@ Fixes under test, driven against a real loopback TCP listener
 (``irc_test_utils.IRCServer``; no mocks or test doubles):
 
 - the reader owns the socket it was started with and exits once
-  ``self._sock`` no longer refers to it;
+  that socket is closed (a reconnect closes the one in place);
 - PING is answered with a direct PONG on the owned socket;
 - ``disconnect()`` never joins from the reader thread itself.
 """
@@ -142,6 +142,6 @@ class TestDisconnectGuard:
         thread.join(timeout=5.0)
         assert not thread.is_alive()
         assert errors == []
-        # The guard skips the join; the reader slot is left for the
-        # next connect() to overwrite.
-        assert backend._reader_thread is thread
+        # The guard skips the join: the reader, no longer held, ends on
+        # its own with its closed socket.
+        assert backend._reader_thread is None

@@ -52,6 +52,31 @@ _WINDOWS_BASH_CANDIDATES = (
     r"C:\Program Files (x86)\Git\bin\bash.exe",
 )
 
+#: Where a daemon publishes the workspace of its running channel task, for
+#: the channel tools it builds itself (:mod:`kiss.agents.sorcar.channel_workspace`).
+WORKSPACE_ENV_VAR = "KISS_CHANNEL_WORKSPACE"
+
+
+def child_environ() -> dict[str, str]:
+    """Return the environment of a process this one starts: a copy of its own to add to.
+
+    Copied name by name: ``dict(os.environ)``, ``os.environ.copy()`` and
+    ``{**os.environ}`` list the names and then look each one up, and
+    raise ``KeyError`` for a variable another thread removed in between
+    (a settings save that takes a key out, a channel task that leaves
+    its workspace).
+
+    Without :data:`WORKSPACE_ENV_VAR`: it is the choice of whatever
+    channel task runs in this process, and nothing a child reads (a
+    channel CLI is told its account).  A command of another task that
+    was given it, a test session among them, found a workspace held
+    that it had not entered, and a shell or a helper started meanwhile
+    kept it for good.
+    """
+    env = {name: value for name in os.environ if (value := os.environ.get(name)) is not None}
+    env.pop(WORKSPACE_ENV_VAR, None)
+    return env
+
 
 def suppress_error_dialogs() -> None:
     """Keep this process, and the children it starts, from blocking on a Windows error dialog.
@@ -299,6 +324,7 @@ _WINDOWS_JOBS: dict[int, int] = {}
 # lock for every later child of the daemon.
 _WINDOWS_JOBS_LOCK = threading.RLock()
 _JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION = 1
+_JOB_OBJECT_BASIC_PROCESS_ID_LIST = 3
 _CREATE_SUSPENDED = 0x00000004
 
 
@@ -329,6 +355,102 @@ def _windows_job_active_processes(job: int) -> int:  # pragma: no cover — Wind
         None,
     )
     return int(info.ActiveProcesses) if ok else 0
+
+
+def _windows_job_pids(kernel32: Any, job: int) -> list[int]:  # pragma: no cover — Windows-only
+    """Return the pids of the processes in Job Object *job*.
+
+    The job fills the buffer it is given and says how many processes
+    it has: a list the buffer cut short is asked for again with room
+    for twice that many, since the job may have taken more by then.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    room = 64
+    while True:
+
+        class _Pids(ctypes.Structure):
+            _fields_ = [
+                ("NumberOfAssignedProcesses", wintypes.DWORD),
+                ("NumberOfProcessIdsInList", wintypes.DWORD),
+                ("ProcessIdList", ctypes.c_size_t * room),
+            ]
+
+        pids = _Pids()
+        kernel32.QueryInformationJobObject(
+            ctypes.c_void_p(job),
+            _JOB_OBJECT_BASIC_PROCESS_ID_LIST,
+            ctypes.byref(pids),
+            ctypes.sizeof(pids),
+            None,
+        )
+        if pids.NumberOfAssignedProcesses <= room:
+            return list(pids.ProcessIdList[: pids.NumberOfProcessIdsInList])
+        room = 2 * pids.NumberOfAssignedProcesses
+
+
+def _windows_pin_job_members(pid: int, pinned: list[int]) -> None:  # pragma: no cover — Windows
+    """Add to *pinned* a handle on every process in the Job Object of *pid* but *pid* itself.
+
+    The caller holds ``_WINDOWS_JOBS_LOCK``, keeps a Stop from being
+    raised in here (between the opening of a handle and its entry in
+    the list) and closes the handles (:func:`_windows_unpin_members`).
+    They are what the end of the job's processes is waited for with
+    (:func:`_windows_all_exited`): the job itself counts a process out
+    as soon as it is terminated, and lists none from then on, while the
+    process still holds its files.  The handles are therefore opened
+    before the job is terminated, and a process the job starts between
+    the two is not among them.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    job = _WINDOWS_JOBS.get(pid)
+    if job is None:
+        return
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+    in_job = wintypes.BOOL()
+    for member in _windows_job_pids(kernel32, job):
+        handle = _windows_pin_process(member) if member != pid else None
+        if handle is None:
+            continue
+        # The number may be another process's by now: only a member is waited for.
+        if (
+            kernel32.IsProcessInJob(
+                ctypes.c_void_p(handle), ctypes.c_void_p(job), ctypes.byref(in_job)
+            )
+            and in_job.value
+        ):
+            pinned.append(handle)
+        else:
+            unpin_process(handle)
+
+
+def _windows_unpin_members(pinned: list[int]) -> None:  # pragma: no cover — Windows-only
+    """Close the handles in *pinned* and empty it.
+
+    The caller keeps a Stop from being raised in here, between two closings.
+    """
+    while pinned:
+        unpin_process(pinned.pop())
+
+
+def _windows_all_exited(pinned: list[int], deadline: float) -> bool:  # pragma: no cover — Windows
+    """Wait until every process behind the handles *pinned* has exited, at most until *deadline*.
+
+    A process that has exited has closed its files; one that is only
+    terminated may not have yet.
+    """
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+    for handle in pinned:
+        while kernel32.WaitForSingleObject(ctypes.c_void_p(handle), 0) != 0:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.01)
+    return True
 
 
 def _windows_enrol_in_job(proc: subprocess.Popen[Any]) -> None:  # pragma: no cover — Windows-only
@@ -684,7 +806,11 @@ def terminate_process_group(proc: subprocess.Popen[Any], grace: float = 5.0) -> 
     time that signal is sent (see :func:`kill_process_group`), so an
     exited leader waits as a zombie while its descendants run out their
     grace.  Windows has no ``SIGTERM``: both rounds terminate the Job
-    Object.  Same precondition as :func:`kill_process_group`: a caller
+    Object, whose processes end one after another; each round's wait
+    is for every process the job had when this was called, since a
+    process holds its files until it has exited (a file they wrote to
+    can be deleted once this returns, unless one of them outlived both
+    waits).  Same precondition as :func:`kill_process_group`: a caller
     that has already ``poll()``ed *proc* as exited must skip this call
     (``if proc.poll() is None: terminate_process_group(proc)``) unless
     it knows a descendant is still running.
@@ -693,17 +819,35 @@ def terminate_process_group(proc: subprocess.Popen[Any], grace: float = 5.0) -> 
         proc: A child started with :func:`popen_process_group`.
         grace: Seconds to wait after each signal.
     """
+    members: list[int] = []  # Windows: handles on the other processes of the Job Object
     try:
-        kill_process_group(proc.pid, signal.SIGTERM)
-    except OSError:
-        proc.terminate()
-    if not _group_exited(proc, grace):
-        kill_process_tree(proc)
-    with contextlib.suppress(subprocess.TimeoutExpired):
-        proc.wait(timeout=grace)
+        if IS_WINDOWS:  # pragma: no cover — Windows-only branch
+            locked_call(
+                _WINDOWS_JOBS_LOCK, call_without_injection,
+                _windows_pin_job_members, proc.pid, members,
+            )
+        try:
+            kill_process_group(proc.pid, signal.SIGTERM)
+        except OSError:
+            proc.terminate()
+        if not _group_exited(proc, grace, members):
+            kill_process_tree(proc)
+        deadline = time.monotonic() + grace
+        if members:  # pragma: no cover — Windows-only branch
+            _windows_all_exited(members, deadline)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+    finally:
+        if members:  # pragma: no cover — Windows-only branch
+            # A Stop raised on the way into the first call, before that call holds
+            # one off, has skipped the closing: the second call does it then.
+            try:
+                call_without_injection(_windows_unpin_members, members)
+            finally:
+                _windows_unpin_members(members)
 
 
-def _group_exited(proc: subprocess.Popen[Any], grace: float) -> bool:
+def _group_exited(proc: subprocess.Popen[Any], grace: float, members: list[int]) -> bool:
     """Wait for *proc*'s whole group to be gone, at most *grace* seconds, without reaping *proc*.
 
     The leader is only watched (:func:`exited_unreaped`), never reaped
@@ -718,14 +862,16 @@ def _group_exited(proc: subprocess.Popen[Any], grace: float) -> bool:
     the caller reaped already (against the precondition of
     :func:`terminate_process_group`) whose pid a stranger now holds
     has no group of ours left to wait for.  On Windows the first round
-    terminated the whole Job Object, so the leader's exit is the
-    group's.
+    terminated the whole Job Object, whose other processes may end
+    after the leader: they are waited for through *members*, the
+    handles the caller opened on them before that round
+    (:func:`_windows_pin_job_members`).
     """
     deadline = time.monotonic() + grace
     if not _wait_exited(proc, deadline):
         return False
     if IS_WINDOWS:  # pragma: no cover — Windows-only branch
-        return True
+        return _windows_all_exited(members, deadline)
     if proc.returncode is not None and pid_alive(proc.pid):  # pragma: no cover — pid recycled
         return True
     while _other_group_members(proc.pid):
@@ -944,7 +1090,12 @@ _REAP_GRACE_SECONDS = 2.0
 
 
 def run_process_group(
-    args: list[str], timeout: float, env: dict[str, str] | None = None
+    args: list[str],
+    timeout: float,
+    env: dict[str, str] | None = None,
+    between_slices: Callable[[], None] | None = None,
+    cwd: str | None = None,
+    graceful: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     """Run *args* to completion in its own process group, bounded by *timeout*.
 
@@ -955,7 +1106,9 @@ def run_process_group(
     cuts short (a Stop landing as ``KeyboardInterrupt`` or an injected
     exception), which ``subprocess.run`` would leave running.  The wait
     is taken in slices of :data:`_STOP_POLL_SECONDS`, between which an
-    injected Stop is raised (never inside a blocking wait).  The reap
+    injected Stop is raised (never inside a blocking wait) and
+    *between_slices* is called: what it raises ends the run the same
+    way, for a caller whose Stop is an event it has to look at.  The reap
     after the kill waits for the child itself, at most
     :data:`_REAP_GRACE_SECONDS`, never for its pipes: a grandchild that
     outlived the kill in its own session (or on Windows without
@@ -966,6 +1119,14 @@ def run_process_group(
         args: The command line.
         timeout: Seconds the child may run.
         env: The child environment, or ``None`` to inherit.
+        between_slices: Called after each slice the child is still
+            running at, or ``None``; it raises to end the run.
+        cwd: The child's working directory, or ``None`` to inherit.
+        graceful: End a child that is cut short with ``SIGTERM`` first
+            (:func:`terminate_process_group`, each of its two waits
+            :data:`_REAP_GRACE_SECONDS`), not with ``SIGKILL`` at once:
+            for a child that cleans up after itself, as git removes the
+            ``.lock`` files it holds.
 
     Returns:
         The completed process with its decoded output.
@@ -974,6 +1135,8 @@ def run_process_group(
         OSError: When the command could not be started.
         subprocess.TimeoutExpired: When the child did not exit within
             *timeout*; it and its group have been killed and reaped.
+        BaseException: What *between_slices* raised; the child and its
+            group have been killed and reaped.
     """
     # The Popen is held from before the spawn, which runs inside the
     # ``try``: a Stop raised as the spawning call returns reaches the
@@ -993,6 +1156,7 @@ def run_process_group(
             encoding="utf-8",
             errors="replace",
             env=env,
+            cwd=cwd,
         )
         if IS_WINDOWS:  # pragma: no cover — Windows-only branch
             proc._readerthread = partial(_read_claimed_pipe, owners)  # type: ignore[attr-defined]
@@ -1007,13 +1171,17 @@ def run_process_group(
                 if time.monotonic() >= deadline:
                     exc.timeout = timeout  # the caller's, not the last slice's
                     raise
+                if between_slices is not None:
+                    between_slices()
     except BaseException:
         if getattr(proc, "pid", None) is None:
             raise  # never spawned; ``Popen.__init__`` closed what it had opened
         # ``communicate`` may have reaped the child before the exception
         # landed: its group id could be a stranger's by then (see
         # :func:`kill_process_group`), so only a live child is killed.
-        if proc.returncode is None:
+        if proc.returncode is None and graceful:
+            terminate_process_group(proc, _REAP_GRACE_SECONDS)
+        elif proc.returncode is None:
             kill_process_tree(proc)
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=_REAP_GRACE_SECONDS)
@@ -1413,6 +1581,7 @@ def run_capped(
     cwd: str | os.PathLike[str] | None = None,
     env: dict[str, str] | None = None,
     keep_stderr: int = 0,
+    merge_stderr: bool = False,
     last_full_line: bool = False,
 ) -> CappedOutput:
     """Run *cmd*, keeping at most *limit* bytes of its stdout.
@@ -1439,6 +1608,9 @@ def run_capped(
         env: The child environment, or ``None`` to inherit.
         keep_stderr: Stderr bytes to keep in ``stderr``; ``0`` discards
             stderr without reading it.
+        merge_stderr: Send stderr down the stdout pipe instead: the two
+            are one stream in ``stdout``, in the order written and under
+            the one *limit* (a build log whose errors are on stderr).
         last_full_line: Cut an incomplete ``stdout`` (capped or timed
             out) back to its last complete line, dropping that newline;
             a head without any newline is kept as is.
@@ -1464,9 +1636,13 @@ def run_capped(
         # the new thread's bootstrap, so one is likely delivered right
         # there), and the handler kills and reaps the child, which
         # nothing else would once the timer is dead.
+        if merge_stderr:
+            stderr = subprocess.STDOUT
+        else:
+            stderr = subprocess.PIPE if keep_stderr else subprocess.DEVNULL
         start_process_group(
             proc, cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE if keep_stderr else subprocess.DEVNULL,
+            stderr=stderr,
         )
         stdout = proc.stdout
         assert stdout is not None
@@ -1602,7 +1778,7 @@ def _windows_process_identity(pid: int) -> str | None:  # pragma: no cover — W
         kernel32.CloseHandle(handle)
 
 
-def process_identity(pid: int) -> str | None:
+def process_identity(pid: int, *, utc: bool = False) -> str | None:
     """Return a fingerprint of *pid* (start time + executable) that a recycled pid cannot share.
 
     Callers record it when they capture a pid and compare before every
@@ -1613,6 +1789,11 @@ def process_identity(pid: int) -> str | None:
 
     Args:
         pid: Process id to fingerprint.
+        utc: Have ``ps`` print the start time in UTC and the C locale.
+            It prints the time zone and locale of whoever asks
+            otherwise, so an identity that another process compares
+            with its own reading (a stamp stored on disk) needs this
+            on both sides.  The Windows reading depends on neither.
 
     Returns:
         The identity string, or ``None`` when the process is gone or
@@ -1620,9 +1801,10 @@ def process_identity(pid: int) -> str | None:
     """
     if IS_WINDOWS:  # pragma: no cover — Windows-only branch
         return _windows_process_identity(pid) if pid <= _MAX_WINDOWS_PID else None
+    ps = ["ps", "-ww", "-p", str(pid), "-o", "lstart=", "-o", "command="]
     try:
         result = _run_helper(
-            ["ps", "-ww", "-p", str(pid), "-o", "lstart=", "-o", "command="],
+            ["env", "TZ=UTC0", "LC_ALL=C", *ps] if utc else ps,
             capture_output=True,
             text=True,
             timeout=5,

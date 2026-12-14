@@ -7,13 +7,15 @@
 // like the other voice settings): the microphone the voice trigger and
 // dictation listen on, the speaker the page's speech and sounds play
 // on, and a mute of all of them.  The Settings sheet's "Voice and
-// Speech" subpanel edits them (chat.html #cfg-audio-*).  main.js and
-// voice.js ask `window.KissAudio` before they open the microphone or
-// start a clip, and start every clip through its `play`, which is
-// what lets a mute stop the ones that sound.  voice.js hears of
-// another microphone through the window event `kiss-audio-mic`, which
-// also fires when another page of the profile chose it (its `storage`
-// event).
+// Speech" subpanel edits them (chat.html #cfg-audio-*); its "Sounds"
+// subpanel shows the speaker again, as the "Output device" of the
+// sounds (#cfg-sounds-device*), and says when the page is muted.
+// main.js, kissSounds.js and voice.js ask `window.KissAudio` before
+// they open the microphone or start a clip, and start every clip
+// through its `play`, which is what lets a mute stop the ones that
+// sound.  voice.js hears of another microphone through the window
+// event `kiss-audio-mic`, which also fires when another page of the
+// profile chose it (its `storage` event).
 //
 // A browser names its devices only to a page that may use the
 // microphone, so the lists hold "System default" alone until then:
@@ -35,6 +37,15 @@
   const devicesBtn = document.getElementById('cfg-audio-devices');
   const note = document.getElementById('cfg-audio-note');
   const muteBtn = document.getElementById('cfg-audio-mute');
+  // The speaker again, in the "Sounds" subpanel: one choice, shown in
+  // both, with the button that has the devices named and the note of
+  // a browser that will not name them.
+  const soundsSelect = document.getElementById('cfg-sounds-device');
+  const soundsDevicesBtn = document.getElementById('cfg-sounds-devices');
+  const soundsNote = document.getElementById('cfg-sounds-device-note');
+  // Whether this browser plays a clip on a speaker of the page's
+  // choice (the Android browsers do not).
+  const routesSound = 'setSinkId' in global.HTMLMediaElement.prototype;
   // Undefined where the page is not served securely: no device can be
   // listed there, and none opened.
   const media = global.navigator.mediaDevices;
@@ -53,6 +64,15 @@
     } catch (_e) {}
   }
 
+  /** The storage the choices are kept in, or null where the page has none. */
+  function choicesArea() {
+    try {
+      return global.localStorage;
+    } catch (_e) {
+      return null;
+    }
+  }
+
   // The choices: device ids ('' is the browser's default device).
   let mic = stored(MIC_KEY);
   let speaker = stored(SPEAKER_KEY);
@@ -61,6 +81,14 @@
   let devices = [];
   // The clips play() started, less the ones seen to be over.
   const started = new Set();
+  // How often the page was muted: a clip asked for before a mute does
+  // not start after it, lifted or not.
+  let mutes = 0;
+  // The latest reading of the devices and the latest request for the
+  // microphone: an earlier one answered late is not what the lists and
+  // the note show.
+  let readings = 0;
+  let requests = 0;
 
   function announceMic() {
     global.dispatchEvent(new global.CustomEvent('kiss-audio-mic'));
@@ -93,13 +121,18 @@
   function renderDevices() {
     fillSelect(micSelect, 'audioinput', 'Microphone', mic);
     fillSelect(speakerSelect, 'audiooutput', 'Speaker', speaker);
+    fillSelect(soundsSelect, 'audiooutput', 'Speaker', speaker);
     // A browser that identifies no device is waiting for the page to
     // be allowed the microphone.
     devicesBtn.hidden = !media || devices.some(d => d.deviceId);
+    // "Sounds" lists speakers only: where the browser cannot play on
+    // one of them there is nothing to have named.
+    soundsDevicesBtn.hidden = devicesBtn.hidden || !routesSound;
   }
 
   function renderMute() {
     muteBtn.setAttribute('aria-pressed', muted ? 'true' : 'false');
+    document.getElementById('cfg-sounds-muted').hidden = !muted;
   }
 
   /**
@@ -111,13 +144,16 @@
     muted = next;
     renderMute();
     if (!muted) return;
+    mutes++;
     started.forEach(player => player.pause());
     started.clear();
   }
 
   function refreshDevices() {
+    const reading = ++readings;
     media.enumerateDevices().then(
       found => {
+        if (reading !== readings) return;
         devices = found;
         renderDevices();
       },
@@ -126,8 +162,10 @@
   }
 
   function showNote(text) {
-    note.textContent = text;
-    note.hidden = !text;
+    for (const el of [note, soundsNote]) {
+      el.textContent = text;
+      el.hidden = !text;
+    }
   }
 
   /**
@@ -135,18 +173,22 @@
    * its devices, and list them.  The microphone is released at once.
    */
   function listDevices() {
+    const request = ++requests;
     media.getUserMedia({audio: true}).then(
       stream => {
         stream.getTracks().forEach(track => track.stop());
+        if (request !== requests) return;
         showNote('');
         refreshDevices();
       },
-      err =>
+      err => {
+        if (request !== requests) return;
         showNote(
           'The browser names no device while this page may not use the ' +
             'microphone: ' +
             (err.message || err.name),
-        ),
+        );
+      },
     );
   }
 
@@ -160,6 +202,28 @@
   }
 
   /**
+   * The speaker the user chose.
+   *
+   * @returns {string} Its device id; '' for the browser's default one.
+   */
+  function speakerId() {
+    return speaker;
+  }
+
+  /**
+   * Choose the speaker the page's speech and sounds play on, for this
+   * browser.  The next clip to start plays there, and both lists of
+   * the Settings sheet show it.
+   *
+   * @param {string} id Its device id; '' for the browser's default one.
+   */
+  function setSpeaker(id) {
+    speaker = id;
+    store(SPEAKER_KEY, speaker);
+    renderDevices();
+  }
+
+  /**
    * Whether the user muted the page's sounds and speech.
    *
    * @returns {boolean} True when nothing may sound.
@@ -169,11 +233,20 @@
   }
 
   /**
-   * Start *player* now, unless the user muted the page while the clip
-   * waited for its speaker.
+   * Whether a clip asked for at the count of mutes *asked* may not
+   * sound any more: the page is muted, or was since.
    */
-  function start(player) {
-    if (muted) {
+  function silenced(asked) {
+    return muted || asked !== mutes;
+  }
+
+  /**
+   * Start *player* now, unless the user muted the page while the clip
+   * waited for its speaker: since *asked*, the count of mutes when the
+   * clip was asked for.
+   */
+  function start(player, asked) {
+    if (silenced(asked)) {
       return Promise.reject(
         new global.DOMException('Sounds and speech are muted', 'AbortError'),
       );
@@ -218,16 +291,27 @@
    *     that the browser keeps on the speaker of an earlier start.
    */
   function play(player) {
+    return route(player, mutes);
+  }
+
+  // play() for a clip asked for at the count of mutes *asked*.
+  function route(player, asked) {
     if (typeof player.setSinkId !== 'function' || player.sinkId === speaker) {
-      return start(player);
+      return start(player, asked);
     }
     // A refused speaker gives way to the default one, not to the one
-    // an earlier start left the player on.
+    // an earlier start left the player on.  A speaker the user chose
+    // while this one answered is where the clip goes instead.  A clip
+    // muted meanwhile sounds on no speaker: it ends as a muted one
+    // (start), not as one that its owner fetches again.
+    const chosen = speaker;
     return player
-      .setSinkId(speaker)
+      .setSinkId(chosen)
       .catch(() => player.setSinkId(''))
-      .catch(() => refusedDefaultSpeaker(player))
-      .then(() => start(player));
+      .catch(() => silenced(asked) || refusedDefaultSpeaker(player))
+      .then(() =>
+        speaker === chosen ? start(player, asked) : route(player, asked),
+      );
   }
 
   micSelect.addEventListener('change', () => {
@@ -235,48 +319,71 @@
     store(MIC_KEY, mic);
     announceMic();
   });
-  speakerSelect.addEventListener('change', () => {
-    speaker = speakerSelect.value;
-    store(SPEAKER_KEY, speaker);
-  });
+  speakerSelect.addEventListener('change', () =>
+    setSpeaker(speakerSelect.value),
+  );
+  soundsSelect.addEventListener('change', () => setSpeaker(soundsSelect.value));
   muteBtn.addEventListener('click', () => {
     setMuted(!muted);
     store(MUTED_KEY, muted ? '1' : '0');
   });
-  // Same-origin pages of the profile follow each other.
+  // Same-origin pages of the profile follow each other.  The event
+  // waits its turn on this page, and what it carries can be older than
+  // a choice made here since: the storage holds the latest.  With no
+  // key, the other page cleared the storage: every choice is gone.
+  // Only the choice the event tells of is read (another one that the
+  // storage holds by then has an event of its own to come), and what
+  // listens starts over (voice.js) for another microphone only, not
+  // for the one it has.  An event of another storage (a frame that
+  // cleared its session storage) tells of no choice: one the browser
+  // had no room to keep is not undone by it.
   global.addEventListener('storage', event => {
-    if (!event) return;
-    if (event.key === MIC_KEY) {
-      mic = event.newValue || '';
+    const area = choicesArea();
+    if (!event || !area || event.storageArea !== area) return;
+    const all = event.key === null;
+    if (all || event.key === MIC_KEY) {
+      const had = mic;
+      mic = stored(MIC_KEY);
       renderDevices();
-      announceMic();
-    } else if (event.key === SPEAKER_KEY) {
-      speaker = event.newValue || '';
-      renderDevices();
-    } else if (event.key === MUTED_KEY) {
-      setMuted(event.newValue === '1');
+      if (mic !== had) announceMic();
     }
+    if (all || event.key === SPEAKER_KEY) {
+      speaker = stored(SPEAKER_KEY);
+      renderDevices();
+    }
+    if (all || event.key === MUTED_KEY) setMuted(stored(MUTED_KEY) === '1');
   });
 
-  if (!('setSinkId' in global.HTMLMediaElement.prototype)) {
+  if (!routesSound) {
     speakerSelect.disabled = true;
     speakerSelect.title =
       'This browser cannot play on a speaker of your choice: it uses the ' +
       "system's.";
+    // "Sounds" says so where its list would be: a list that does
+    // nothing is not offered.
+    document.getElementById('cfg-sounds-device-field').hidden = true;
+    document.getElementById('cfg-sounds-device-fixed').hidden = false;
   }
   renderDevices();
   renderMute();
   if (media) {
     refreshDevices();
     // The list is read again when a device comes or goes, and whenever
-    // the subpanel is unfolded: the page may have been allowed the
-    // microphone since (the voice trigger, dictation).
+    // one of the two subpanels is unfolded: the page may have been
+    // allowed the microphone since (the voice trigger, dictation).
     media.addEventListener('devicechange', refreshDevices);
-    document
-      .getElementById('voice-speech-toggle')
-      .addEventListener('click', refreshDevices);
+    for (const id of ['voice-speech-toggle', 'sounds-toggle']) {
+      document.getElementById(id).addEventListener('click', refreshDevices);
+    }
     devicesBtn.addEventListener('click', listDevices);
+    soundsDevicesBtn.addEventListener('click', listDevices);
   }
 
-  global.KissAudio = {micId, muted: isMuted, play};
+  global.KissAudio = {
+    micId,
+    muted: isMuted,
+    play,
+    speaker: speakerId,
+    setSpeaker,
+  };
 })(window);

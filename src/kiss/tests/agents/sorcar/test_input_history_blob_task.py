@@ -57,7 +57,7 @@ class TestBlobTaskTexts:
         _set_task_timestamp(plain_id, 1000.0)
         self.blob_id, _chat = th._add_task("placeholder")
         _set_task_timestamp(self.blob_id, 1001.0)
-        _store_blob_task(self.blob_id, b"/discover the parser \xff\xfe")
+        _store_blob_task(self.blob_id, b"/ask about the parser \xff\xfe")
         th._record_steer_input("fix the typo")
 
     def teardown_method(self) -> None:
@@ -70,19 +70,19 @@ class TestBlobTaskTexts:
         assert all(isinstance(text, str) for text in history)
         assert history[0] == "fix the typo"
         assert history[1:] == [
-            "/discover the parser \ufffd\ufffd",
+            "/ask about the parser \ufffd\ufffd",
             "fix the login bug in the portal",
         ]
         json.dumps({"type": "inputHistory", "tasks": history})
 
     def test_ghost_completion_decodes_the_blob(self) -> None:
-        matches = th._prefix_match_tasks("/disc")
-        assert matches == ["/discover the parser \ufffd\ufffd"]
+        matches = th._prefix_match_tasks("/ask")
+        assert matches == ["/ask about the parser \ufffd\ufffd"]
         assert th._prefix_match_tasks("fix the l") == ["fix the login bug in the portal"]
 
     def test_slash_command_usage_counts_the_blob_row(self) -> None:
         usage = th._load_slash_command_usage()
-        assert usage == {"discover": (1, 1001.0)}
+        assert usage == {"ask": (1, 1001.0)}
 
     @pytest.mark.parametrize("junk", ["'abc'", "x'00ff'", "9e999"])
     def test_slash_command_usage_survives_a_junk_timestamp(self, junk: str) -> None:
@@ -91,13 +91,13 @@ class TestBlobTaskTexts:
             conn.execute(
                 f"UPDATE task_history SET timestamp = {junk} WHERE id = ?", (self.blob_id,),
             )
-        assert th._load_slash_command_usage() == {"discover": (1, 0.0)}
-        assert sea_commands_event(["discover"])["recent"] == ["discover"]
+        assert th._load_slash_command_usage() == {"ask": (1, 0.0)}
+        assert sea_commands_event(["ask"])["recent"] == ["ask"]
 
     def test_the_replay_session_of_the_blob_row_is_json(self) -> None:
         session = th._load_chat_events_by_task_id(self.blob_id)
         assert session is not None
-        assert session["task"] == "/discover the parser \ufffd\ufffd"
+        assert session["task"] == "/ask about the parser \ufffd\ufffd"
         json.dumps(session)
 
 

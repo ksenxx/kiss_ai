@@ -17,7 +17,9 @@ A guest of the machine (:mod:`kiss.core.guest`) gets the machine's
 ``signal-cli`` on an account store of their own, in their KISS home
 (:func:`_cli_command`): the Signal account of the OS account is never
 read, and a file a guest attaches is one the guest may read
-(:func:`_attachment`).
+(:func:`_attachment`).  An account other than ``default``
+(:mod:`.channel_accounts`) links a device of its own: its account store
+is in the account's folder (:func:`_named_store`).
 
 Usage::
 
@@ -34,7 +36,6 @@ import logging
 import os
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -49,11 +50,26 @@ from pathlib import Path
 from typing import Any
 
 from kiss.agents.seas.base.base_sea import ChannelSea
+from kiss.agents.sorcar.channel_workspace import current_workspace
+from kiss.agents.third_party_agents import channel_accounts
+from kiss.agents.third_party_agents._account_inbox import (
+    account_inbox,
+    clear_sign_in_files,
+    parked_envelopes,
+    release_claim,
+    release_saved_claim,
+    replace_sign_in,
+    sign_in_change,
+    sign_in_id,
+    trim_inbox,
+)
 from kiss.agents.third_party_agents._channel_agent_utils import (
     BaseChannelAgent,
     ChannelConfig,
+    NotDone,
     ToolMethodBackend,
     channel_main,
+    dump_bounded,
     write_private_file,
 )
 from kiss.agents.third_party_agents._device_auth import ConsentSession
@@ -62,10 +78,9 @@ from kiss.core.brand import PRODUCT_NAME
 from kiss.core.browser_handoff import BROWSER_TAB, DEFAULT_BROWSER, open_for_user
 from kiss.core.config import kiss_home
 from kiss.core.processes import (
+    exit_status_unreaped,
     exited_unreaped,
-    kill_process_group,
     pid_handed_on,
-    popen_process_group,
     start_process_group,
     terminate_process_group,
 )
@@ -312,8 +327,8 @@ def _qr_svg(rows: list[list[bool]], scale: int = 8) -> str:
     )
 
 
-def _write_link_page(uri: str) -> Path:
-    """Write the linking QR page and return its path.
+def _write_link_page(uri: str, rows: list[list[bool]], path: Path) -> None:
+    """Write the linking QR page.
 
     The page carries the QR as an inline SVG (black on white, the
     polarity a phone camera expects) and the provisioning URI itself.
@@ -323,12 +338,9 @@ def _write_link_page(uri: str) -> Path:
 
     Args:
         uri: The ``sgnl://linkdevice`` provisioning URI.
-
-    Returns:
-        Path of the written HTML file.
+        rows: The QR module matrix of *uri* (:func:`_qr_rows`).
+        path: The HTML file to write, in the folder of the account that is linked.
     """
-    rows = _qr_rows(uri)
-    path = _config.path.parent / "link-qr.html"
     write_private_file(
         path,
         "<!doctype html><html><head><meta charset='utf-8'>"
@@ -341,7 +353,20 @@ def _write_link_page(uri: str) -> Path:
         f"<p style='font-size:12px;color:#555;word-break:break-all'>{escape(uri)}</p>"
         "</body></html>",
     )
-    return path
+
+
+def _drop_abandoned_links(folder: Path) -> None:
+    """Delete the files of link attempts that a killed process left in *folder*.
+
+    An attempt deletes its own two files when it ends
+    (:meth:`SignalLinkSession._end`) and lasts ``_LINK_LIFETIME`` at
+    most, so a file twice that old has no attempt left that would.
+    """
+    oldest = time.time() - 2 * _LINK_LIFETIME
+    for left in folder.glob("link-qr-*"):
+        with suppress(OSError):  # gone meanwhile: another attempt dropped it
+            if left.stat().st_mtime < oldest:
+                left.unlink()
 
 
 def _cli_executable(signal_cli: str) -> str:
@@ -367,6 +392,18 @@ def _guest_dir() -> Path:
     return kiss_home() / "connectors" / "signal"
 
 
+def _named_store() -> Path | None:
+    """Return the signal-cli account store of the bound account, or ``None`` for ``default``.
+
+    The device a named account links is that account's: its store is in
+    the account's folder, next to its config, and goes when the account
+    is signed out.  The account ``default`` keeps the store it always had.
+    """
+    if current_workspace() == channel_accounts.DEFAULT:
+        return None
+    return _config.account_path("cli")
+
+
 def _cli_command(signal_cli: str) -> list[str]:
     """Return the words every signal-cli command line starts with, for whoever is current.
 
@@ -375,7 +412,8 @@ def _cli_command(signal_cli: str) -> list[str]:
     ``signal-cli`` (the one on the daemon's ``PATH``, whatever path was
     typed or stored) with ``--config``, signal-cli's option for its
     account store, naming a folder of the guest's KISS home: the account
-    a guest links lives there, and the owner's is never read.
+    a guest links lives there, and the owner's is never read.  A named
+    account of either runs on its own store (:func:`_named_store`).
 
     Args:
         signal_cli: The configured command name or path of signal-cli.
@@ -383,9 +421,10 @@ def _cli_command(signal_cli: str) -> list[str]:
     Returns:
         The program and its leading global options.
     """
-    if not guest.active():
-        return [_cli_executable(signal_cli)]
-    return [_cli_executable("signal-cli"), "--config", str(_guest_dir() / "cli")]
+    store = _named_store()
+    if guest.active():
+        return [_cli_executable("signal-cli"), "--config", str(store or _guest_dir() / "cli")]
+    return [_cli_executable(signal_cli), *(["--config", str(store)] if store else [])]
 
 
 @contextmanager
@@ -467,10 +506,21 @@ def _attachment(file_path: str) -> Iterator[str]:
 
 
 class SignalLinkSession(ConsentSession):
-    """A pending ``signal-cli link`` waiting for the phone to scan the QR."""
+    """A pending ``signal-cli link`` waiting for the phone to scan the QR.
+
+    The session owns the process group of the command and two files in
+    the account's folder that are named for this attempt alone: the one
+    the command prints into and the QR page.  :meth:`_end` ends the
+    group and deletes both files: when the constructor fails, when the
+    poll thread ends, and when the session is cancelled with no poll
+    thread running.  An attempt therefore never deletes the page of the
+    attempt that replaced it.  A session that was made is the active
+    Signal sign-in (:meth:`ConsentSession.register`): no attempt is
+    ever between its start and an owner that ends it.
+    """
 
     def __init__(self, signal_cli: str) -> None:
-        """Start ``signal-cli link`` and capture its provisioning URI.
+        """Start ``signal-cli link``, capture its provisioning URI and register the session.
 
         Args:
             signal_cli: Path of the signal-cli binary.
@@ -478,117 +528,117 @@ class SignalLinkSession(ConsentSession):
         Raises:
             RuntimeError: When signal-cli cannot be started or prints no
                 provisioning URI within a minute.
+            ValueError: When the bound account is no account name or a
+                link is on the way to its folder; nothing is started then.
+            Exception: When the QR page cannot be made (a URI too long
+                for a QR code, a folder that cannot be written) or the
+                poll thread cannot be started; the command is ended then.
         """
+        attempt = _config.account_path(f"link-qr-{uuid.uuid4().hex}")
+        _drop_abandoned_links(attempt.parent)
+        self.page = attempt.with_suffix(".html")
+        self._printed = attempt.with_suffix(".log")
+        self._process: subprocess.Popen[Any] = object.__new__(subprocess.Popen)
+        # No thread polls yet: until one does, cancel() ends the attempt itself.
+        self._thread = threading.Thread()
+        cmd = [*_cli_command(signal_cli), "link", "-n", _LINK_DEVICE_NAME]
+        # From before the start to the registration: an interrupt as the
+        # start returns, or before the poll thread has the attempt, ends
+        # the command too.
         try:
-            # stderr is merged into stdout: both are drained by one reader
-            # thread, so a chatty signal-cli can never fill a pipe and
-            # stall (its log output goes to stderr).  signal-cli is a
-            # launcher script in front of java, so it runs in its own
-            # process group and is ended as a group (see _terminate).
-            with guest.helper():
-                self._process = popen_process_group(
-                    [*_cli_command(signal_cli), "link", "-n", _LINK_DEVICE_NAME],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    stdin=subprocess.DEVNULL,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    env=guest.helper_env(),
+            try:
+                # The command prints into a file, stderr (its log and its
+                # errors) included.  Nothing here reads a pipe: a chatty
+                # signal-cli cannot fill one, and a process the launcher left
+                # behind cannot keep one open with a reader waiting on it.
+                _start_capture(self._process, cmd, self._printed, stderr=subprocess.STDOUT)
+            except OSError as e:
+                raise RuntimeError(f"could not start {signal_cli!r}: {e}") from None
+            deadline = time.monotonic() + 60.0
+            while (
+                not self._find_uri()
+                and time.monotonic() < deadline
+                and not exited_unreaped(self._process)
+            ):
+                time.sleep(0.1)
+            uri = self._find_uri()
+            if not uri:
+                raise RuntimeError(
+                    f"signal-cli link failed: {self._last_message('no provisioning URI')}"
                 )
-        except OSError as e:
-            raise RuntimeError(f"could not start {signal_cli!r}: {e}") from None
-        self._output: list[str] = []
-        self._output_done = threading.Event()
-        self._reader = threading.Thread(target=self._read_output, daemon=True)
-        self._reader.start()
-        deadline = time.monotonic() + 60.0
-        while (
-            time.monotonic() < deadline and not self._find_uri() and not self._output_done.is_set()
-        ):
-            self._output_done.wait(0.1)
-        uri = self._find_uri()
-        if not uri:
-            self._reap()
-            raise RuntimeError(
-                f"signal-cli link failed: {self._last_message('no provisioning URI')}"
-            )
-        super().__init__("signal", _LINK_LIFETIME, 1.0)
-        self.signal_cli = signal_cli
-        self.verification_uri = uri
-        self.page = _write_link_page(uri)
-        self.qr_text = _qr_text(_qr_rows(uri))
+            super().__init__("signal", _LINK_LIFETIME, 1.0)
+            self.signal_cli = signal_cli
+            self.verification_uri = uri
+            rows = _qr_rows(uri)
+            _write_link_page(uri, rows, self.page)
+            self.qr_text = _qr_text(rows)
+            self.register()
+        except BaseException:
+            self.cancel()
+            raise
 
-    def _read_output(self) -> None:
-        assert self._process.stdout is not None
-        for line in self._process.stdout:
-            self._output.append(line.rstrip("\n"))
-        self._output_done.set()
+    def _output(self) -> str:
+        """Return what the command has printed so far."""
+        return self._printed.read_text(encoding="utf-8", errors="replace")
 
     def _find_uri(self) -> str:
-        for line in list(self._output):
-            match = _LINK_URI_RE.search(line)
-            if match:
-                return match.group(1)
-        return ""
+        """Return the provisioning URI the command has printed, once its line is whole.
+
+        A line without its newline is still being written, and its start
+        is no URI to show; it counts once the command has exited.
+        """
+        exited = exited_unreaped(self._process)  # before the read: nothing is added after it
+        output = self._output()
+        if not exited:
+            output = output[: output.rfind("\n") + 1]
+        match = _LINK_URI_RE.search(output)
+        return match.group(1) if match else ""
 
     def _last_message(self, default: str) -> str:
         """Return the last non-URI output line (signal-cli's error text)."""
-        lines = [ln.strip() for ln in self._output if ln.strip() and not _LINK_URI_RE.search(ln)]
+        lines = [
+            ln.strip()
+            for ln in self._output().splitlines()
+            if ln.strip() and not _LINK_URI_RE.search(ln)
+        ]
         return (lines[-1] if lines else default)[:300]
 
-    def _terminate(self, sig: int = signal.SIGTERM) -> None:
-        """Signal the whole ``signal-cli link`` process group, if still alive.
+    def _end(self) -> None:
+        """End the command's process group and delete the two files of this attempt.
 
-        Signalling only the launcher would leave the java process it
-        started running (and holding the output pipe open); on Windows
-        that is the only way to end ``signal-cli.bat`` at all.
-
-        Args:
-            sig: POSIX signal to send; Windows always ends the tree.
+        The whole group is ended, within two grace periods
+        (:func:`_end_group`): signal-cli is a launcher script in front of
+        java, and what a launcher that has exited left running goes too.
+        Both files hold the provisioning URI, which is single-use, so they
+        are deleted whether or not the group could be ended.  Ending an
+        attempt that has ended changes nothing.
         """
-        if self._process.poll() is None:
-            try:
-                kill_process_group(self._process.pid, sig)
-            except ProcessLookupError:
-                pass
-            except OSError:
-                self._process.kill()
-
-    def _reap(self) -> None:
-        """End the process if still running, wait for it, and release its pipe."""
-        if self._process.poll() is None:
-            self._terminate()
-            try:
-                self._process.wait(timeout=5.0)
-            except subprocess.TimeoutExpired:
-                # Windows has no SIGKILL; there the group is force-ended anyway.
-                self._terminate(getattr(signal, "SIGKILL", signal.SIGTERM))
-                self._process.wait(timeout=5.0)
-        self._reader.join(timeout=5.0)
-        if self._process.stdout is not None:
-            self._process.stdout.close()
+        try:
+            _end_group(self._process)
+        finally:
+            for owned in (self.page, self._printed):
+                with suppress(OSError):
+                    owned.unlink()
 
     def _run(self) -> None:
-        """Poll like any consent session, then always reap the process."""
+        """Poll like any consent session, then always end the attempt."""
         try:
             super()._run()
         finally:
-            self._reap()
-            page = getattr(self, "page", None)
-            if page is not None:
-                # The provisioning URI is single-use; do not leave it on disk.
-                Path(page).unlink(missing_ok=True)
+            self._end()
 
     def _poll_once(self) -> dict[str, Any] | None:
-        """Report the linked account once ``signal-cli link`` has exited."""
-        code = self._process.poll()
+        """Report the linked account once ``signal-cli link`` has exited.
+
+        The launcher is looked at without being reaped: its pid stays its
+        own until :meth:`_end` has signalled its group.
+        """
+        code = exit_status_unreaped(self._process)
         if code is None:
             return None
-        self._output_done.wait(5.0)
         if code != 0:
             raise RuntimeError(f"linking failed: {self._last_message(f'exit code {code}')}")
-        match = _ASSOCIATED_RE.search("\n".join(self._output))
+        match = _ASSOCIATED_RE.search(self._output())
         number = match.group(1) if match else _single_account(self.signal_cli)
         if not number:
             raise RuntimeError(
@@ -598,12 +648,15 @@ class SignalLinkSession(ConsentSession):
         return {"phone_number": number}
 
     def cancel(self) -> None:
-        """Stop waiting and end the ``signal-cli link`` process.
+        """Stop waiting and end the attempt.
 
-        The poll thread reaps the process on its way out.
+        The poll thread ends it on its way out, at its next wake-up.  A
+        session that has none running (its constructor failed before the
+        registration, or its thread could not be started) is ended here.
         """
         super().cancel()
-        self._terminate()
+        if not self._thread.is_alive():
+            self._end()
 
 
 def _single_account(signal_cli: str) -> str:
@@ -656,13 +709,19 @@ def _discard_empty(capture: Path) -> None:
             capture.unlink()
 
 
-def _start_capture(process: subprocess.Popen[Any], cmd: list[str], capture: Path) -> None:
+def _start_capture(
+    process: subprocess.Popen[Any],
+    cmd: list[str],
+    capture: Path,
+    stderr: int = subprocess.DEVNULL,
+) -> None:
     """Start *process* running *cmd* with its stdout going straight into the new file *capture*.
 
     The operating system writes what the command prints into the file, so
     none of it depends on this process reading or decoding it, nor on the
     command ending by itself.  The file is created 0600 since it holds the
-    user's messages; stderr (signal-cli's log) is discarded.  signal-cli
+    user's messages or a linking secret; stderr (signal-cli's log) is
+    discarded unless *stderr* sends it into the file too.  signal-cli
     may be a launcher script in front of java, so it runs in its own
     process group and is ended as a group (see :func:`_end_group`).  It
     is a helper of the daemon here as in :func:`_run_signal_cli`: a
@@ -673,6 +732,7 @@ def _start_capture(process: subprocess.Popen[Any], cmd: list[str], capture: Path
             from before the start (see ``start_process_group``).
         cmd: The signal-cli command line.
         capture: The file to create; its folder is created when missing.
+        stderr: Where stderr goes: ``subprocess.STDOUT`` for the file.
 
     Raises:
         Exception: When the file cannot be created or the command cannot
@@ -688,7 +748,7 @@ def _start_capture(process: subprocess.Popen[Any], cmd: list[str], capture: Path
                 cmd,
                 stdin=subprocess.DEVNULL,
                 stdout=printed,
-                stderr=subprocess.DEVNULL,
+                stderr=stderr,
                 env=guest.helper_env(),
             )
     except Exception:
@@ -859,7 +919,7 @@ def _saved_batch_result(capture: Path, views: list[str], warning: dict[str, str]
     return f'{json.dumps(report)[:-1]}, "messages": [{", ".join(views[:shown])}]}}'
 
 
-def _capture_entries(capture: Path, own_number: str) -> list[dict[str, Any]]:
+def _capture_entries(capture: Path, own_number: str) -> tuple[list[dict[str, Any]], bool]:
     """Return the channel messages of what a gateway's signal-cli printed into *capture*.
 
     Called once :func:`_end_group` has reported signal-cli's process group
@@ -871,16 +931,19 @@ def _capture_entries(capture: Path, own_number: str) -> list[dict[str, Any]]:
     ``Infinity``, which ``json`` reads and JSON lacks.  A line nested too
     deep for the interpreter to make an entry of what ``json`` read counts
     as not JSON too.  Such a line costs no other line.  A gateway receives
-    every minute, so the file is removed here, once every line of it has
-    been handed on as it was printed: its messages are the caller's now.
-    (One that cannot be removed is left at that.)  A file with a line that
-    was not, being no JSON (the last line of a signal-cli that was stopped,
+    every minute, so a file whose every line was handed on as it was
+    printed is to go (:func:`_forget`), once the caller has its messages
+    in another file or has returned them.  A file with a line that was
+    not, being no JSON (the last line of a signal-cli that was stopped,
     cut short) or having lost a byte to U+FFFD, stays; a warning names the
     file, which is not read again.
 
     Args:
         capture: The file signal-cli printed into.
         own_number: The account's phone number.
+
+    Returns:
+        The messages, and whether the file is to go.
 
     Raises:
         OSError: When the capture cannot be read; it stays.
@@ -910,10 +973,17 @@ def _capture_entries(capture: Path, own_number: str) -> list[dict[str, Any]]:
             len(lines),
             capture,
         )
-    else:
+    return entries, not inexact
+
+
+def _forget(capture: Path | None) -> None:
+    """Remove a gateway's *capture* whose messages are kept elsewhere now, or the caller's.
+
+    One that cannot be removed is left at that; ``None`` is a capture that stays.
+    """
+    if capture is not None:
         with suppress(OSError):
             capture.unlink()
-    return entries
 
 
 def _link_instructions(session: SignalLinkSession, opened_in: str = "") -> str:
@@ -971,8 +1041,7 @@ def _link_instructions(session: SignalLinkSession, opened_in: str = "") -> str:
 class SignalChannelBackend(ToolMethodBackend):
     """Channel backend for Signal via signal-cli."""
 
-    # Cap on parked envelopes of other chats kept in the channel state;
-    # beyond it the OLDEST of them are dropped (with a log).
+    # Cap on the envelopes of other chats kept in the account's inbox (:func:`.trim_inbox`).
     _QUEUE_MAX = 500
     # Seconds a gateway's ``signal-cli receive`` may run before it is stopped.
     _RECEIVE_DEADLINE: float = 30
@@ -982,6 +1051,8 @@ class SignalChannelBackend(ToolMethodBackend):
         self._signal_cli: str = "signal-cli"
         self._connection_info: str = ""
         self._channel_state: dict[str, Any] | None = None
+        # The id of the sign-in that named the account (:func:`.sign_in_id`); None: bound to none.
+        self._sign_in: str | None = None
 
     def bind_channel_state(self, state: dict[str, Any]) -> None:
         """Receive the channel runner's state dict for envelope parking.
@@ -989,21 +1060,34 @@ class SignalChannelBackend(ToolMethodBackend):
         Called by ``ChannelRunner._run_tick`` right before
         :meth:`poll_messages`.  ``signal-cli receive`` is destructive
         (the server acks every delivered envelope), so envelopes that
-        cannot be returned this tick — foreign senders, overflow past
-        the poll limit — are parked in ``state["pending_envelopes"]``,
-        which the runner persists via ``save_channel_state``.
+        cannot be returned this tick are kept: those of the gateway's
+        chat past the poll limit in ``state["pending_envelopes"]``,
+        which the runner persists via ``save_channel_state``, and those
+        of other chats in the account's inbox (:meth:`poll_messages`).
 
         Args:
             state: The runner's loaded channel-state dict.
         """
         self._channel_state = state
 
+    def poll_saved(self) -> bool:
+        """Take the last poll's envelopes of this chat out of the account's inbox.
+
+        The runner has saved them in the state (:func:`.release_saved_claim`).
+
+        Returns:
+            Whether envelopes left the inbox: the state is then to be saved again.
+        """
+        return release_saved_claim(_config, self._channel_state, self._sign_in)
+
     def connect(self) -> bool:
         """Load Signal config."""
+        sign_in = sign_in_id(_config)  # read first: a later replacement makes it stale
         cfg = _config.load()
         if not cfg:  # pragma: no branch
             self._connection_info = "No Signal config found."
             return False
+        self._sign_in = sign_in
         self._phone_number = cfg["phone_number"]
         self._signal_cli = cfg.get("signal_cli_path", "signal-cli")
         self._connection_info = f"Signal configured for {self._phone_number}"
@@ -1040,7 +1124,7 @@ class SignalChannelBackend(ToolMethodBackend):
         result = _run_signal_cli(self._account_command(*args), timeout)
         return result.stdout, result.stderr, result.returncode
 
-    def _receive(self) -> list[dict[str, Any]]:
+    def _receive(self) -> tuple[list[dict[str, Any]], Path | None]:
         """Run a gateway's ``signal-cli receive`` to its end and return the messages it printed.
 
         signal-cli prints straight into a new file under ``received/``, as
@@ -1054,8 +1138,16 @@ class SignalChannelBackend(ToolMethodBackend):
         (:func:`_end_group`, called once more if it raises) and leaves the
         file as it is, since nothing of it was handed on.
 
+        Returns:
+            The messages, and the file for the caller to remove
+            (:func:`_forget`) once it has them in another file or has
+            returned them; ``None`` for a file that stays
+            (:func:`_capture_entries`).
+
         Raises:
-            Exception: When signal-cli could not be started, which received
+            Exception: When a link is on the way to the file in the bound
+                account's folder, before anything is started; when
+                signal-cli could not be started, which received
                 nothing and leaves at most an empty file; when its process
                 was reaped elsewhere, so that what it started could not be
                 ended and its file, which the error names, cannot be taken
@@ -1063,7 +1155,7 @@ class SignalChannelBackend(ToolMethodBackend):
                 left is not read by a later call.
         """
         name = f"gateway-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex}.jsonl"
-        capture = _config.path.parent / "received" / name
+        capture = _config.account_path("received", name)
         # Held from before signal-cli is started, as in ``receive_messages``.
         process: subprocess.Popen[Any] = object.__new__(subprocess.Popen)
         try:
@@ -1085,7 +1177,8 @@ class SignalChannelBackend(ToolMethodBackend):
                 "what it had printed by then is handled",
                 self._RECEIVE_DEADLINE,
             )
-        return _capture_entries(capture, self._phone_number)
+        entries, to_go = _capture_entries(capture, self._phone_number)
+        return entries, capture if to_go else None
 
     def poll_messages(
         self, channel_id: str, oldest: str, limit: int = 10
@@ -1109,15 +1202,21 @@ class SignalChannelBackend(ToolMethodBackend):
           which ones to act on).
         - With a *channel_id*, only that chat's envelopes are
           returned (at most *limit* per tick, queued ones first).  The
-          rest of the consumed envelopes are parked in the channel
-          state bound via :meth:`bind_channel_state`: matching overflow
-          beyond *limit* is delivered on subsequent ticks, and
-          envelopes of other chats are kept there (capped at
-          ``_QUEUE_MAX``, oldest dropped with a log).  That state is
-          this gateway's own (one file per chat,
-          :func:`~kiss.agents.third_party_agents._channel_agent_utils.derive_state_path`):
-          a gateway of another chat does not see what this one parked,
-          so two gateways on one account take each other's messages.
+          rest of the consumed envelopes are kept: matching overflow
+          beyond *limit* in the channel state bound via
+          :meth:`bind_channel_state`, which is this gateway's own, for
+          its next ticks; envelopes of other chats in the account's
+          inbox (:func:`.account_inbox`; capped at ``_QUEUE_MAX``,
+          :func:`.trim_inbox`), where the gateway of their chat
+          finds them at its next poll.  One account's ``receive`` is
+          one stream, whichever gateway runs it, so the gateways of
+          two chats of an account hand each other's messages on.
+          This chat's envelopes are in the inbox too, those just
+          received included, from before the file signal-cli printed
+          them into goes until the runner has saved them in the state
+          (:meth:`poll_saved`): a tick that dies anywhere on the way
+          leaves each of them in a file, for the next poll
+          (:func:`.release_claim`).
         - With a *channel_id* but NO bound state (a custom stateless
           runner), envelopes of other chats are DROPPED with a warning
           log — cross-chat reply leakage must be impossible — and
@@ -1129,25 +1228,33 @@ class SignalChannelBackend(ToolMethodBackend):
         ``_RECEIVE_DEADLINE`` (a long backlog) is stopped, and every line
         it wrote until it was ended is handled like those of a run that
         ended by itself.  The file is removed, when it can be, once all
-        its lines have been handed on as printed.  One that stays is not
-        read again; unless it merely could not be removed, it holds what
-        was not handed on as printed (a line that is not JSON or not
-        UTF-8; a ``receive`` that could not be ended or read, which
-        returns no message; a tick that was interrupted or died).
+        its lines have been handed on as printed and their messages are
+        in the inbox, or returned where there is no state to keep them
+        for.  One that stays is not read again; unless it merely could
+        not be removed, it holds what was not handed on as printed (a
+        line that is not JSON or not UTF-8; a ``receive`` that could not
+        be ended or read, which returns no message; a tick that was
+        interrupted or died before its messages were in the inbox).
+
+        Raises:
+            OSError: Before anything is received, when the account's
+                inbox cannot be read or the account's sign-in was
+                replaced since this backend was wired: a ``receive``
+                would take messages that have nowhere to go.
         """
+        if channel_id and self._channel_state is not None:
+            with account_inbox(_config, self._sign_in):
+                pass
         try:
-            received = self._receive()
+            received, capture = self._receive()
         except Exception as e:
             logger.warning("signal-cli receive failed, no message was handled: %s", e)
             return [], oldest
+        state = self._channel_state
+        if not channel_id or state is None:
+            _forget(capture)  # nowhere to keep them: they are the caller's as they are returned
         if not channel_id:
             return received, oldest
-        state = self._channel_state
-        queued: list[dict[str, Any]] = []
-        if state is not None:
-            queued = [e for e in state.get("pending_envelopes", []) if isinstance(e, dict)]
-        matching = [e for e in queued if _chat_of(e) == channel_id]
-        matching += [e for e in received if _chat_of(e) == channel_id]
         if state is None:
             dropped = [e for e in received if _chat_of(e) != channel_id]
             if dropped:
@@ -1158,20 +1265,30 @@ class SignalChannelBackend(ToolMethodBackend):
                     channel_id,
                     sorted({str(e["user"]) for e in dropped}),
                 )
-            return matching, oldest
-        overflow = matching[max(limit, 0) :] if limit > 0 else []
-        delivered = matching[: max(limit, 0)] if limit > 0 else matching
+            return [e for e in received if _chat_of(e) == channel_id], oldest
+        queued = parked_envelopes(state, self._sign_in)
+        # The envelopes of other chats: those just received, and those an
+        # earlier version of this gateway parked in its own state.
         foreign = [e for e in queued if _chat_of(e) != channel_id]
         foreign += [e for e in received if _chat_of(e) != channel_id and not self.is_from_bot(e)]
-        if len(foreign) > self._QUEUE_MAX:
-            logger.warning(
-                "Dropping %d oldest foreign-sender Signal envelope(s): "
-                "the pending-envelope queue is capped at %d",
-                len(foreign) - self._QUEUE_MAX,
-                self._QUEUE_MAX,
-            )
-            foreign = foreign[-self._QUEUE_MAX :]
-        state["pending_envelopes"] = overflow + foreign
+        with account_inbox(_config, self._sign_in) as kept:
+            release_claim(kept, state, self._sign_in)  # of a tick that died after its save
+            # This chat's: what the gateways of other chats received for it,
+            # then what was just received.  They stay until :meth:`poll_saved`.
+            mine = [e for e in kept if _chat_of(e) == channel_id]
+            mine += [e for e in received if _chat_of(e) == channel_id]
+            waiting = [e for e in kept if _chat_of(e) != channel_id]
+            waiting += [e for e in foreign if e not in waiting]
+            trim_inbox(_config, waiting, self._QUEUE_MAX, _chat_of)
+            kept[:] = mine + waiting
+        _forget(capture)  # every message of it is in the inbox now
+        state["inbox_claim"] = mine
+        # Oldest first: what this gateway kept, then the inbox's.
+        matching = [e for e in queued if _chat_of(e) == channel_id] + mine
+        delivered = matching[:limit] if limit > 0 else matching
+        state["pending_envelopes"] = matching[len(delivered) :]
+        if self._sign_in is not None:
+            state["sign_in"] = self._sign_in
         return delivered, oldest
 
     def send_message(self, channel_id: str, text: str, thread_ts: str = "") -> None:
@@ -1247,13 +1364,17 @@ class SignalChannelBackend(ToolMethodBackend):
             that is not valid JSON as text; "saved_to" names the file
             holding every line as printed, and a "warning" says when
             signal-cli had to be stopped.  A failure comes as an "error":
-            without "saved_to" when signal-cli could not be started, or
+            without "saved_to" when signal-cli could not be started (or
+            was not, a link being on the way to the account's folder), or
             printed nothing and had to be stopped; with it when the call
             failed once signal-cli had run, since the file may then hold
             messages that were not shown.
         """
         name = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex}.jsonl"
-        capture = _config.path.parent / "received" / name
+        try:
+            capture = _config.account_path("received", name)
+        except ValueError as e:  # a link is on the way to the account's folder
+            return json.dumps({"ok": False, "error": str(e)})
         # Held from before signal-cli is started: whatever is raised from then on, even
         # as the call that starts it returns, the ``finally`` has the process to end.
         process: subprocess.Popen[Any] = object.__new__(subprocess.Popen)
@@ -1330,7 +1451,7 @@ class SignalChannelBackend(ToolMethodBackend):
                 contacts = [_contact_summary(c) for c in json.loads(stdout)]
             except json.JSONDecodeError:
                 contacts = []
-            return json.dumps({"ok": True, "contacts": contacts})[:8000]
+            return dump_bounded({"ok": True, "contacts": contacts}, indent=None)
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -1367,7 +1488,7 @@ class SignalChannelBackend(ToolMethodBackend):
                 groups = json.loads(stdout)
             except json.JSONDecodeError:
                 groups = []
-            return json.dumps({"ok": True, "groups": groups}, indent=2)[:8000]
+            return dump_bounded({"ok": True, "groups": groups})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -1429,7 +1550,7 @@ class SignalAgent(BaseChannelAgent):
         "re-run authentication over a working configuration.\n"
         "2. To connect, call authenticate_signal() with no phone number. It runs "
         "`signal-cli link` and returns status 'consent_required' with a QR code "
-        "(monospace text, also written to link-qr.html, which it opens for the user "
+        "(monospace text, also written to the HTML page 'qr_page', which it opens for the user "
         "by itself: in the Browser tab on every KISS surface when 'opened_in' is "
         "'browser_tab', else in the user's default browser on this machine when it "
         "can) and its sgnl:// URI.\n"
@@ -1449,10 +1570,28 @@ class SignalAgent(BaseChannelAgent):
     def __init__(self) -> None:
         super().__init__("Signal Agent")
         self._backend = SignalChannelBackend()
+        self._backend._sign_in = sign_in_id(_config)
         cfg = _config.load()
         if cfg:  # pragma: no branch
             self._backend._phone_number = cfg["phone_number"]
             self._backend._signal_cli = cfg.get("signal_cli_path", "signal-cli")
+
+    def _use_account(self, phone_number: str, signal_cli: str) -> None:
+        """Save a Signal account as the sign-in and wire the backend to it, as one step.
+
+        Args:
+            phone_number: The account's number in E.164 format.
+            signal_cli: Path to the signal-cli binary that has the account.
+        """
+        with sign_in_change(_config):
+            replace_sign_in(
+                _config,
+                {"phone_number": phone_number, "signal_cli_path": signal_cli},
+                "phone_number",
+            )
+            self._backend._phone_number = phone_number
+            self._backend._signal_cli = signal_cli
+            self._backend._sign_in = sign_in_id(_config)
 
     def _is_authenticated(self) -> bool:
         """Return True if the backend is authenticated."""
@@ -1499,7 +1638,7 @@ class SignalAgent(BaseChannelAgent):
 
             Without ``phone_number`` this runs ``signal-cli link`` and
             returns a ``consent_required`` answer carrying the linking QR
-            code (as monospace text, and written to ``link-qr.html``):
+            code (as monospace text, and written to the page ``qr_page``):
             show it to the user (ask_user_question) to scan from Signal on
             their phone, then call finish_signal_auth().  With
             ``phone_number`` the already registered/linked signal-cli
@@ -1524,9 +1663,7 @@ class SignalAgent(BaseChannelAgent):
                 signal_cli, note = "signal-cli", {"note": _GUEST_CLI_NOTE}
             if phone_number.strip():
                 ConsentSession.cancel_active("signal")
-                _config.save({"phone_number": phone_number.strip(), "signal_cli_path": signal_cli})
-                agent._backend._phone_number = phone_number.strip()
-                agent._backend._signal_cli = signal_cli
+                agent._use_account(phone_number.strip(), signal_cli)
                 return json.dumps(
                     {
                         "ok": True,
@@ -1539,7 +1676,6 @@ class SignalAgent(BaseChannelAgent):
                 session = SignalLinkSession(signal_cli)
             except Exception as e:
                 return json.dumps({"ok": False, "error": str(e)})
-            session.register()
             opened_in = open_for_user(session.page.as_uri())
             return json.dumps(
                 {
@@ -1579,20 +1715,27 @@ class SignalAgent(BaseChannelAgent):
             if not isinstance(session, SignalLinkSession) or session.result is None:
                 return json.dumps({"ok": False, "error": f"Signal linking failed: {status}"})
             number = str(session.result["phone_number"])
-            _config.save({"phone_number": number, "signal_cli_path": session.signal_cli})
-            agent._backend._phone_number = number
-            agent._backend._signal_cli = session.signal_cli
+            agent._use_account(number, session.signal_cli)
             return json.dumps({"ok": True, "message": "Signal linked.", "phone_number": number})
 
         def clear_signal_auth() -> str:
-            """Clear the stored Signal configuration.
+            """Clear the stored Signal configuration, and the device a named account linked.
 
             Returns:
-                Status message.
+                Status message: when that device cannot be removed, why,
+                and the configuration is left as it is.
             """
             ConsentSession.cancel_active("signal")
-            _config.clear()
-            agent._backend._phone_number = ""
+            store = _named_store()
+            if store is not None and store.exists():
+                try:
+                    shutil.rmtree(store)
+                except OSError as exc:  # a NotDone: the disconnect keeps the account
+                    return NotDone(f"Signal configuration not cleared: {type(exc).__name__}: {exc}")
+            with sign_in_change(_config):
+                clear_sign_in_files(_config)
+                agent._backend._phone_number = ""
+                agent._backend._sign_in = sign_in_id(_config)
             return "Signal configuration cleared."
 
         return [check_signal_auth, authenticate_signal, finish_signal_auth, clear_signal_auth]
@@ -1601,6 +1744,7 @@ class SignalAgent(BaseChannelAgent):
 def _make_backend() -> SignalChannelBackend:
     """Create a configured backend for channel poll mode."""
     backend = SignalChannelBackend()
+    backend._sign_in = sign_in_id(_config)
     cfg = _config.load()
     if not cfg:  # pragma: no branch
         print("Not configured. Run: kiss-signal -t 'authenticate'")

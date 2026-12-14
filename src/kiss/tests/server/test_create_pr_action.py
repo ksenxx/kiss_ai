@@ -32,7 +32,7 @@ import re
 import shutil
 import subprocess
 import tempfile
-import threading
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -43,16 +43,19 @@ import pytest
 from websockets.asyncio.client import connect
 
 import kiss.agents.sorcar.persistence as th
-from kiss.agents.sorcar import local_endpoint
-from kiss.agents.sorcar.git_worktree import _reclaim_process_lock, repo_lock
+from kiss.agents.sorcar import commit_message, git_worktree, local_endpoint
+from kiss.agents.sorcar.git_worktree import repo_lock
 from kiss.core.utils import rmtree_force
+from kiss.server import pr_flow
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.conftest import nproc_limit_lowered_to_one, thread_start_can_be_starved
 from kiss.tests.local_ws import LocalReader, LocalWriter, open_local_connection
+from kiss.tests.server.pause import Pause
 from kiss.tests.server.test_remote_machine_settings import REPLY_SECONDS, RemoteMachineCase
 
 TAB = "tab-pr"
 ON_ANOTHER_HOST = "Open the pull request on your Git host."
+MOVED = "The checkout changed while the pull request was being prepared. Press Create PR again."
 NOT_INCLUDED = " (uncommitted changes are not included)"
 # An owner github.com cannot have (a name there holds no "--"), so a test
 # that lets gh ask about one of its repositories reaches nobody's.
@@ -99,10 +102,26 @@ def _branch(work: Path, name: str, *subjects: str) -> None:
         _commit(work, f"{name.replace('/', '-')}-{number}.txt", subject)
 
 
-def _checkout_under_the_lock(work: Path, branch: str) -> None:
-    """Check *branch* out in *work* as another tab's git step does: under the repository's lock."""
+def _git_under_the_lock(work: Path, *args: str) -> None:
+    """Run git in *work* as another tab's git step does: under the repository's lock."""
     with repo_lock(work):
-        _git(work, "checkout", "-q", branch)
+        _git(work, *args)
+
+
+def _lose_the_base(work: Path, step: str, base: str, frame_locals: dict[str, Any]) -> bool:
+    """Act as another git user at the press's own git *step*: a *matching* of :class:`Pause`.
+
+    At its ``rev-parse`` of ``origin/main`` the ref is pruned; at its
+    ``rev-list`` the commit *base* the ref named is lost.
+    """
+    args = frame_locals["args"]
+    if args[0] == step == "rev-parse" and "refs/remotes/origin/main" in args[-1]:
+        _git(work, "update-ref", "-d", "refs/remotes/origin/main")
+    if args[0] == step == "rev-list":
+        lost = work / ".git" / "objects" / base[:2] / base[2:]
+        lost.chmod(0o644)  # git's object files are read-only, which stops an unlink on Windows
+        lost.unlink()
+    return False
 
 
 def _outcome(done: dict[str, Any]) -> tuple[bool, bool, str, str]:
@@ -241,6 +260,24 @@ class TestCreatePr(_NoGhLogin, _DaemonCase):
         ))
         self.assertEqual(_git(bare, "branch", "--format=%(refname:short)"), "main")
 
+    async def test_a_base_lost_as_the_press_reads_it_is_not_nothing_to_push(self) -> None:
+        """No commit to compare with is an error: ``..HEAD`` would count an empty range."""
+        for step, said in (
+            ("rev-parse", "Could not find the default branch of origin"),
+            ("rev-list", "Could not count the commits to push: "),
+        ):
+            with self.subTest(step):
+                work, bare = _repo(self.root, step)
+                _branch(work, "feature", "one commit")
+                lose = partial(_lose_the_base, work, step, _git(work, "rev-parse", "origin/main"))
+
+                with Pause(git_worktree._git.__code__, lose):
+                    done = (await _press(self, work))[-1]
+
+                self.assertEqual(_outcome(done)[:3], (False, False, ""))
+                self.assertIn(said, done["message"])
+                self.assertEqual(_git(bare, "branch", "--format=%(refname:short)"), "main")
+
     async def test_a_folder_that_cannot_be_pushed_says_why(self) -> None:
         plain = self.root / "plain"
         plain.mkdir()
@@ -315,31 +352,97 @@ class TestCreatePr(_NoGhLogin, _DaemonCase):
         _git(work, "checkout", "-q", "-b", "private")
         _commit(work, "private.txt", "Private notes")
         _git(work, "checkout", "-q", "main")
-        lock = repo_lock(work)
-        another_tab = threading.Thread(target=_checkout_under_the_lock, args=(work, "private"))
 
-        # The press's first step takes the repository's lock and then waits for
-        # the one held here.  Another tab's checkout queues behind that step, so
-        # it runs while the description of the two commits is being written.
-        with _reclaim_process_lock(work):
-            press = asyncio.ensure_future(_press(self, work))
-            while lock.acquire(blocking=False):
-                lock.release()
-                await asyncio.sleep(0.01)
-            another_tab.start()
-        writing, toast, done = await press
-        another_tab.join()
-
-        moved = (
-            "The checkout changed while the pull request was being prepared. "
-            "Press Create PR again."
+        writing, toast, done = await self._press_while_another_tab_runs(
+            work, "checkout", "-q", "private",
         )
+
         self.assertEqual(writing["message"], "Writing the pull request description…")
-        self.assertEqual((toast["severity"], toast["message"]), ("error", moved))
-        self.assertEqual(_outcome(done), (False, False, "", moved))
+        self.assertEqual((toast["severity"], toast["message"]), ("error", MOVED))
+        self.assertEqual(_outcome(done), (False, False, "", MOVED))
         self.assertEqual(_git(work, "rev-parse", "--abbrev-ref", "HEAD"), "private")
         self.assertEqual(_git(bare, "branch", "--format=%(refname:short)"), "main")
         self.assertEqual(_git(bare, "log", "-1", "--format=%s", "main"), "base")
+
+    async def _press_while_another_tab_runs(
+        self, work: Path, *git_step: str,
+    ) -> list[dict[str, Any]]:
+        """Press Create PR in *work*; *git_step* runs there while the description is written.
+
+        The press is held where it starts to write the description of
+        its commits, the repository's lock let go: another tab's git
+        step takes that lock and has ended before the press goes on.
+        """
+        writer = commit_message.generate_commit_message_from_diff.__code__
+        with Pause(writer, lambda _locals: True) as pause:
+            press = asyncio.ensure_future(_press(self, work))
+            try:
+                async with asyncio.timeout(REPLY_SECONDS):
+                    while not pause.paused.is_set():
+                        assert not press.done(), press.result()
+                        await asyncio.sleep(0.01)
+                    await asyncio.to_thread(_git_under_the_lock, work, *git_step)
+            finally:
+                pause.release()
+            return await press
+
+    async def test_a_remote_pointed_elsewhere_while_the_description_is_written_gets_nothing(
+        self,
+    ) -> None:
+        work, bare = _repo(self.root, "repointed")
+        _branch(work, "f", "Add one", "Add two")
+        elsewhere = self.root / "elsewhere.git"
+        _git(self.root, "clone", "-q", "--bare", str(bare), str(elsewhere))
+
+        done = (await self._press_while_another_tab_runs(
+            work, "remote", "set-url", "origin", str(elsewhere),
+        ))[-1]
+
+        # The two commits were compared with the default branch of the remote as it was.
+        self.assertEqual(_outcome(done), (False, False, "", MOVED))
+        for remote in (bare, elsewhere):
+            self.assertEqual(_git(remote, "branch", "--format=%(refname:short)"), "main")
+
+    async def test_a_destination_that_moved_while_the_description_is_written_gets_nothing(
+        self,
+    ) -> None:
+        """The remote, its default branch and that branch's commit are read again as well."""
+        moves = {
+            "another-remote": ("config", "branch.f.remote", "other"),
+            "another-default-branch": ("remote", "set-head", "origin", "f"),
+            "fetched-base": ("fetch", "-q", "origin"),
+        }
+        for name, git_step in moves.items():
+            with self.subTest(name):
+                work, bare = _repo(self.root, name)
+                _branch(work, "f", "Add one")
+                _git(work, "push", "-q", "origin", "f")
+                _commit(work, "two.txt", "Add two")
+                _git(work, "remote", "add", "other", str(bare))
+                # The remote's main has both commits by now, which is news here until a fetch.
+                _git(work, "push", "-q", str(bare), "f:main")
+                pushed = _git(bare, "for-each-ref")
+
+                done = (await self._press_while_another_tab_runs(work, *git_step))[-1]
+
+                self.assertEqual(_outcome(done), (False, False, "", MOVED))
+                self.assertEqual(_git(bare, "for-each-ref"), pushed)
+
+    async def test_a_remote_pointed_elsewhere_after_the_push_does_not_move_the_page(self) -> None:
+        work, bare = self._on_github("pushed", "https://github.com/acme/widgets.git")
+        _branch(work, "f", "Add f")
+
+        def point_origin_elsewhere(_locals: dict[str, Any]) -> bool:
+            _git(work, "remote", "set-url", "origin", "https://github.com/acme/gadgets.git")
+            return False
+
+        # The pull request is opened once the push is done and the repository's lock let go.
+        with Pause(pr_flow._open_pull_request.__code__, point_origin_elsewhere):
+            done = (await _press(self, work))[-1]
+
+        page = "https://github.com/acme/widgets/compare/main...f?"
+        self.assertTrue(done["url"].startswith(page), done)
+        self.assertEqual(_git(bare, "rev-parse", "f"), _git(work, "rev-parse", "HEAD"))
 
     def _on_github(self, name: str, url: str) -> tuple[Path, Path]:
         """Make a repository whose ``origin`` is *url*, which git rewrites to a bare one here.

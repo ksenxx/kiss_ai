@@ -58,7 +58,7 @@ const {
   MEDIA,
 } = require('./simplify2_harness');
 const {MACHINES} = require('./settings_helpers');
-const {showSection} = require('./ui_antipattern_harness');
+const {showSection, key} = require('./ui_antipattern_harness');
 const {cssRule, installTokenisedCss} = require('./designTokens');
 
 const NOW = Date.now() / 1000;
@@ -258,8 +258,8 @@ function testHeaderShowsMachineThenDirectory() {
   const sep = byId(win, 'chat-header-sep');
   assert.strictEqual(
     Array.from(header.children, el => el.id).join(','),
-    'chat-machine-wrap,chat-header-sep,chat-workdir-wrap,chat-project-sep,chat-project-wrap',
-    'machine, ">", directory -- in that order -- then the project',
+    'chat-header-icon,chat-machine-wrap,chat-header-sep,chat-workdir-wrap,chat-project-sep,chat-project-wrap',
+    'the app\'s icon, machine, ">", directory -- in that order -- then the project',
   );
   // The project's drop-down is off the row while no project exists
   // (projectsPage.test.js covers it).
@@ -642,6 +642,7 @@ function testRemoteChooseOpensThePicker() {
   const {win, posted} = makePage();
   send(win, {type: 'configData', config: {work_dir: '/work/ws'}});
   assert.strictEqual(win.document.getElementById('folder-picker'), null);
+  const select = byId(win, 'chat-workdir');
   pick(win, CHOOSE);
   assert.strictEqual(
     currentDir(win),
@@ -654,6 +655,35 @@ function testRemoteChooseOpensThePicker() {
     picker.querySelector('#folder-picker-title').textContent,
     'Open Folder as Working Directory',
   );
+  // It opens in the flow of the page, right under the chat header: a
+  // region named by its title, with nothing modal about it.
+  const host = byId(win, 'chat-panels');
+  assert.deepStrictEqual(
+    [
+      picker.getAttribute('role'),
+      picker.getAttribute('aria-labelledby'),
+      picker.parentNode,
+      picker.previousElementSibling,
+      host.previousElementSibling,
+    ],
+    ['region', 'folder-picker-title', host, null, byId(win, 'chat-header')],
+  );
+  assert.strictEqual(win.document.querySelector('[aria-modal]'), null);
+  // The page beside it stays in use: a press outside it leaves it open
+  // and so does an Escape outside it; an Escape in it closes it and
+  // hands the keyboard to the drop-down, which a pick need not have
+  // left it on (a phone's own picker does not).
+  for (const type of ['pointerdown', 'mousedown', 'click'])
+    byId(win, 'output').dispatchEvent(new win.MouseEvent(type, {bubbles: true}));
+  assert.ok(key(win, win.document.body, 'Escape'), 'nothing takes the key');
+  assert.ok(!picker.hidden, 'still open');
+  const pathBox = picker.querySelector('.folder-picker-input');
+  pathBox.focus();
+  assert.strictEqual(key(win, pathBox, 'Escape'), false, 'the Escape is taken');
+  assert.ok(picker.hidden, 'closed');
+  assert.strictEqual(win.document.activeElement, select);
+  pick(win, CHOOSE);
+  assert.ok(!picker.hidden, 'and opens again');
   // The browser lists through the daemon.
   const listing = msgs(posted, 'listDir').pop();
   assert.ok(/^picker:/.test(listing.token));
@@ -1096,12 +1126,14 @@ function testOrphanedFileTabBrowsesTheGlobalDir() {
     before,
     'a hidden Explorer is only marked stale',
   );
-  // The Explorer and Source Control sections of the task-info panel
-  // follow the new workspace on their own.
+  // The Explorer and Source Control views of the task-info panel
+  // follow the new workspace on their own: the Explorer, whose tab is
+  // the picked one, at once and Source Control when its tab is picked.
   click(win, byId(win, 'meta-drawer'));
   const listing = msgs(posted, 'listDir').pop();
   assert.strictEqual(listing.path, '/new');
   assert.strictEqual(listing.workDir, '/new');
+  click(win, byId(win, 'meta-scm-tab'));
   const status = msgs(posted, 'gitStatus').pop();
   assert.strictEqual(status.workDir, '/new');
 }

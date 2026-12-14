@@ -552,6 +552,14 @@ class TestSearch:
         assert _texts(view.search("big", usage)) == ["c/big.py"]
         assert _texts(view.search("", {"e.py": 0}))[0] == "a/old.py", "zero counts are not frequent"
         assert _texts(view.search("", usage, limit=2)) == ["b/new.py", "c/big.py"]
+        # Both names end with the query, so the later mention leads.  The first has
+        # one character more in lowercase, where the query is found: measured against
+        # its own length the match ended one past its end, ahead of every other.
+        folded = FileView(["\u0130abc", "xyzabc"])
+        assert _texts(folded.search("abc", {"\u0130abc": 1, "xyzabc": 2})) == [
+            "xyzabc",
+            "\u0130abc",
+        ]
 
     def test_match_cap_bounds_the_candidates_but_keeps_close_matches(self) -> None:
         paths = [f"dir{i:05d}/x_file.py" for i in range(MATCH_CAP + 50)]
@@ -569,6 +577,13 @@ class TestSearch:
         assert "README.md" in view and "readme.md" in view
         assert "App.py" not in view and "src/App" not in view
         assert _texts(view.search("readme", {"Readme.md": 3})) == ["README.md", "readme.md"]
+        # No entry is the empty path, which a recorded "./" or "~/" mention is to its
+        # view.  A view without entries found it between its blob's two separators and
+        # looked up a first path it does not have: the picker never answered again.
+        assert "" not in view and "" not in FileView([])
+        empty = file_index.Picker(FileView([]), FileView([]), FileView([]))
+        usage = {"./": 1, "~/": 1}
+        assert empty.search("", usage) == [] and empty.search("~", usage) == []
 
     def test_wide_container_entries_rank_after_every_other_match(self) -> None:
         view = FileView(["src/tests/test_long_name.py", "runs/r1/test.py", "runs/r2/test.py"], 1)
@@ -810,42 +825,88 @@ class TestRegistry:
         assert done.wait(10.0)
         assert reg._indexes[str(root)] is not index
 
+    def test_refresh_during_the_first_scan_of_a_root_is_not_lost(self, tmp_path: Path) -> None:
+        """A change made while a root is scanned for the first time reaches the picker.
+
+        The scan has listed the root and waits for its ``.gitignore`` (the
+        reader is held at its entry) when a task ends: a file is new, and a
+        refresh is asked for.  The root had no index yet, so the refresh was
+        dropped as one of a root nobody asked about, and the index the scan
+        then published lacked the file until it went stale.
+        """
+        root = tmp_path / "root"
+        touch(root, "early.py", ".gitignore")
+        reg = _registry(tmp_path, tmp_path / "home")
+        held = EntryGate(file_index._read_file_into.__code__)
+        threading.setprofile(held)  # carried by the worker and the reader thread it starts
+        try:
+            reg.ensure(str(root))
+            assert held.reached.wait(10.0), "the scan read no .gitignore"
+            touch(root, "late.py")
+            reg.refresh(str(root))
+            held.release.set()
+            idle = threading.Event()
+            reg.ensure(str(tmp_path / "other"), idle.set)
+            assert idle.wait(10.0)
+            assert local_view(reg, str(root)).paths == ["early.py", "late.py", ".gitignore"]  # type: ignore[union-attr]
+        finally:
+            threading.setprofile(None)
+            held.release.set()
+            reg.stop()
+
     @posix_only("named pipes")
-    def test_refresh_absorbed_by_a_job_older_than_the_running_scan_is_not_lost(
-        self, tmp_path: Path,
-    ) -> None:
-        # A FIFO in place of the persisted listings holds the worker between
-        # taking the first job and starting its scan, where the second job is
-        # queued: older than that scan, it would be skipped as satisfied by
-        # it, but the refresh it absorbs comes after the scan.
+    def test_listings_cache_that_is_no_file_is_not_waited_on(self, tmp_path: Path) -> None:
+        """A named pipe where a root's persisted listings go is no cache.
+
+        The one worker opened it to read the listings and waited for a
+        writer that never came, with the build of every other root behind
+        it: the picker stayed at "loading".  Only a regular file is read
+        now, and the root is scanned as one that has no listings.
+        """
         root = tmp_path / "root"
         touch(root, "a.py")
         reg = _registry(tmp_path, tmp_path / "home")
         fifo = reg._cache_path(str(root))
         fifo.parent.mkdir()
         os.mkfifo(fifo)
+        try:
+            assert _build(reg, str(root)).paths == ["a.py"]
+        finally:
+            try:  # a worker that waits is given its writer, so that no thread is left behind
+                os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+            except OSError:
+                pass  # ENXIO: nobody reads the pipe (or the scan's listings replaced it)
+            reg.stop()
+
+    def test_refresh_absorbed_by_a_job_older_than_the_running_scan_is_not_lost(
+        self, tmp_path: Path,
+    ) -> None:
+        # The worker is held where it reads the persisted listings, between
+        # taking the first job and starting its scan, where the second job is
+        # queued: older than that scan, it would be skipped as satisfied by
+        # it, but the refresh it absorbs comes after the scan.
+        root = tmp_path / "root"
+        touch(root, "a.py")
+        reg = _registry(tmp_path, tmp_path / "home")
+        held = EntryGate(file_index._load_listings.__code__)
 
         def change_behind_the_scan() -> None:
             touch(root, "b.py")
             reg.refresh(str(root))
 
+        threading.setprofile(held)  # carried by the worker thread the first request starts
         try:
             reg.ensure(str(root), change_behind_the_scan)
-            fd = None
-            deadline = time.monotonic() + 10.0
-            while fd is None:
-                assert time.monotonic() < deadline, "the worker never read the listings"
-                try:
-                    fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
-                except OSError:  # ENXIO until the worker's read has opened it
-                    time.sleep(0.01)
+            assert held.reached.wait(10.0), "the worker never read the listings"
             reg.ensure(str(root))
-            os.close(fd)  # end of file: no listings, so the scan starts
+            held.release.set()  # no listings, so the scan starts
             idle = threading.Event()
             reg.ensure(str(tmp_path / "other"), idle.set)
             assert idle.wait(10.0)
             assert local_view(reg, str(root)).paths == ["a.py", "b.py"]  # type: ignore[union-attr]
         finally:
+            threading.setprofile(None)
+            held.release.set()
             reg.stop()
 
     def test_default_cache_dir_follows_kiss_home(self, tmp_path: Path) -> None:

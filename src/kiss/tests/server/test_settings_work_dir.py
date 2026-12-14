@@ -348,7 +348,9 @@ class _WireCapturingWebPrinter(WebPrinter):
         self.wire: list[dict[str, Any]] = []
         self._wire_lock = threading.Lock()
 
-    def _send_to_conn(self, conn_id: str, data: Payload, ahead: bool = False) -> None:
+    def _send_to_conn(
+        self, conn_id: str, data: Payload, ahead: bool = False, user: str = "",
+    ) -> None:
         self._capture(data)
 
     def _send_to_ws_clients(self, data: Payload, tab_id: str = "", about: str = "") -> None:
