@@ -1,1 +1,0 @@
-Implement all the proposed changes after showing empirical evidence of improvement for each proposal. 

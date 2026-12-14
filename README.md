@@ -32,7 +32,7 @@
   <sub>64-bit Linux &middot; x86-64 and ARM64 &middot; <a href="#linux-installer">how to install it</a></sub>
 </p>
 
-[![Version](https://img.shields.io/badge/version-2026.12.5-blue?style=flat-square)](https://pypi.org/project/kiss-agent-framework/)
+[![Version](https://img.shields.io/badge/version-2026.12.6-blue?style=flat-square)](https://pypi.org/project/kiss-agent-framework/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green?style=flat-square)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.15-blue?style=flat-square)](https://www.python.org/)
 [![Website](https://img.shields.io/badge/website-kisssorcar.github.io-1976d2?style=flat-square)](https://kisssorcar.github.io/)
@@ -44,7 +44,7 @@
 
 # KISS Sorcar
 
-### Open-source general-purpose AI agent for long-horizon tasks and AI discovery and optimization
+### Open-source general-purpose AI agent for long-horizon tasks
 
 **KISS Sorcar is a free, simple, local-first, bring-your-own-key AI agent framework.** It runs as a browser/mobile web app served by a local daemon, and offers a Python client API for scripting tasks. Your prompts and code go directly to the model provider or local endpoint you configure, never through our servers. Multi-model workflows take a paragraph of prompt, not a pipeline: complex AI systems and techniques can be replaced with a paragraph of prompt in KISS Sorcar.
 
@@ -136,21 +136,11 @@ Thirty tasks is a small sample (the pooled 95% interval, 63.8 to 85.9, contains 
 curl -fsSL https://raw.githubusercontent.com/ksenxx/kiss_ai/main/scripts/install.sh | bash
 ```
 
-- **One-liner workflow**:
-  1. Clones or updates `~/.kiss/kiss_ai`.
-  2. Runs `install.sh` to build the app in `~/.kiss/kiss` and start the `kiss-web` daemon.
-  3. On a first installation, sets the default working directory to your home directory (shown selected in the chat header drop-down and changeable in **Settings**).
-
 From a local checkout, run the equivalent command:
 
 ```bash
 git clone https://github.com/ksenxx/kiss_ai.git && cd kiss_ai && ./install.sh
 ```
-
-- **What it needs**: `install.sh` asks no question and needs no administrator password, no compiler and no Homebrew. It downloads what is missing (uv, Python 3.15, Chromium, cloudflared) into your home directory, and skips any installed `uv` that is too old to provide Python 3.15 or to read `uv.lock`.
-- **Updating across Python versions**: When an update moves to a newer Python minor version (such as 3.14 to 3.15), `install.sh` stages the new Python environment first without touching the running install. On macOS and Linux, if no `kiss-web` daemon is running or if `--deferred-update` matches the running daemon's PID, `install.sh` installs the update directly regardless of `KISS_SKIP_LAUNCH`; otherwise, if a single compatible `kiss-web` daemon is running and `KISS_SKIP_LAUNCH` is unset or empty, `install.sh` hands the update to that daemon, which installs it once no task is running and admits no new task while it runs (progress goes to `update.log` in the running daemon's state directory, `~/.kiss/update.log` by default). If a running daemon is too old or does not answer, if multiple daemons are running, or if `KISS_SKIP_LAUNCH` is non-empty for a different running daemon (or recording the handoff fails), `install.sh` stops and asks you to stop `kiss-web` and run the install again.
-- **Development checkout environment**: When you run `./install.sh` from a development checkout whose own `.venv` uses an older Python minor version (such as 3.14 after moving to 3.15), it rebuilds that `.venv` on Python 3.15 from `uv.lock` without rewriting the lock file. Programs still running from the old `.venv` keep working because the old environment is kept in `.venv/.replaced` until you delete that folder. If the rebuild fails, the old `.venv` is restored and the install finishes with a warning; if `.python-version` still pins the old version, the install warns you to update or remove it. Checkouts without a `.venv`, symlinked `.venv` folders, and the bootstrap clone `~/.kiss/kiss_ai` are left alone.
-- **Windows**: The one-line command above is for macOS and Linux. On Windows, use the [Windows setup program](#windows-setup-program), or open Git Bash in a checkout and run `./install.sh` there. Either way, the install is refused when the path of your home folder or of the checkout holds an apostrophe.
 
 ### Mac installer package
 
@@ -176,11 +166,6 @@ git clone https://github.com/ksenxx/kiss_ai.git && cd kiss_ai && ./install.sh
   KISS-Sorcar-Setup.exe /S
   ```
 
-- **What it does**: It unpacks a copy of the sources into `%USERPROFILE%\.kiss\kiss_pkg` and runs `install.sh` through Git Bash. A PC without Git for Windows first gets the portable Git for Windows in `%LOCALAPPDATA%\Programs\Git`. `install.sh` builds the app in `%USERPROFILE%\.kiss\kiss` and starts the `kiss-web` daemon, which also starts at every logon of that user (a per-user "Run" registry entry, without a console window). It adds a **KISS Sorcar** shortcut to the Start Menu, puts the `sorcar` command (`sorcar.cmd`) in `%USERPROFILE%\.local\bin` and adds that folder to the user's PATH.
-- **After the install**: KISS Sorcar opens in its own window. Enter the API key of a model provider in **Settings** before your first task.
-- **Updating**: Windows cannot replace the files of a running program, so on Windows the installer stops `kiss-web` before it updates the app and starts it again afterwards (on macOS and Linux the daemon keeps running during an ordinary update, or installs a Python-version upgrade itself once idle). It refuses to update while tasks are running, and when `kiss-web` cannot be stopped it says why, leaves the files of the installed app as they are, and asks you to end the program that listens on the daemon's port (8787 by default) and run the install again. Close every other program that runs from the installed app first, a `sorcar` in a terminal for one: a file such a program holds open cannot be replaced, and when the update fails with `uv sync failed` the installer asks you to close those programs and run the install again.
-- **Uninstalling**: Open **Settings > Apps > Installed apps** (**Apps & features** on Windows 10), find **KISS Sorcar** and click **Uninstall**. This removes the app, the Start Menu shortcut, the logon start and the `sorcar` command. Your settings, API keys and history stay in `%USERPROFILE%\.kiss`. When `kiss-web` cannot be stopped, the uninstaller shows the reason and asks whether to remove KISS Sorcar anyway, since the files of a program that still runs would stay behind: **No** keeps it installed, so that you can end `kiss-web` in the Task Manager, or sign out and in again, and uninstall once more. A silent uninstall (`/S`) answers **No**.
-- **Building it**: `scripts/build-windows-exe.sh` builds the program from a checkout with NSIS (`makensis`: `brew install makensis` on macOS, `apt install nsis` on Linux). `scripts/release.sh` builds `installers/KISS-Sorcar-Setup.exe` for every release and commits it with the version bump.
 
 ### Linux installer
 
@@ -192,12 +177,6 @@ bash ~/Downloads/KISS-Sorcar-Linux.run
 
 It runs the same `install.sh` for the user who runs it on 64-bit Linux (x86-64 and ARM64) and needs no root, no git, no Python and no curl: `wget` is enough, which is what an Ubuntu desktop ships. The machine must be online: the installer downloads Python, the libraries and Chromium, about 1 GB.
 
-- **What it does**: It unpacks a copy of the sources into `~/.kiss/kiss_pkg` and runs `install.sh`, which builds the app in `~/.kiss/kiss`, puts the `sorcar` command in `~/.local/bin` and starts the `kiss-web` daemon as a systemd user service, which also starts whenever the machine starts. On a first installation, the default working directory is your home directory (changeable in **Settings**).
-- **After the install**: KISS Sorcar opens in its own window; on a machine without a display (a server reached over ssh) the installer prints the remote-access password and the address to open from another device: the public tunnel URL when the daemon runs a tunnel, and otherwise (nobody has signed in yet, as on a first install) the machine's LAN addresses, with a note that signing in under **Settings > Access my machine from the Internet** opens the tunnel and that `kiss-web --url` then prints the public URL. Enter the API key of a model provider in **Settings** before your first task.
-- **Tested on**: Ubuntu 24.04 LTS, 26.04 LTS and 26.10, Debian 13, Fedora 44 and 45, openSUSE Tumbleweed and Arch Linux, on x86-64 and ARM64 (Arch Linux on x86-64 only).
-- **Chromium's libraries**: A desktop install has the system libraries the agent's browser needs. A minimal system (a server, a container) may lack them; the installer installs them when it runs as root or `sudo` asks no password, and otherwise prints the command that does: `sudo ~/.kiss/kiss/.venv/bin/python -m playwright install-deps chromium`.
-- **Building it**: `scripts/build-linux-run.sh` builds the installer from a checkout; it needs only `tar` and `gzip`. `scripts/release.sh` builds `installers/KISS-Sorcar-Linux.run` for every release and commits it with the version bump.
-- **Checking it**: `scripts/check-linux-run.sh <image> ANTHROPIC_API_KEY` installs it in a clean container of a distribution (`ubuntu:26.04`, `fedora:45`) and runs two tasks there; `scripts/check-linux-vm.sh <template> ANTHROPIC_API_KEY` does the same in a virtual machine ([lima](https://lima-vm.io) templates such as `ubuntu-26.04` and `fedora-45`), where it also restarts the machine and opens the app's window on a display; `scripts/check-linux-install.sh` runs the same check on a Linux machine that has KISS Sorcar installed.
 
 ### Docker
 
@@ -267,14 +246,6 @@ export AWS_REGION=us-east-1           # default when unset
 ```
 
 - **Ambient credentials**: With neither set, requests are signed with what boto3's default credential chain finds, so a profile in `~/.aws` (an SSO profile, or an `aws login` session of AWS CLI 2.32 or later), a web-identity token, or ECS container credentials configures Bedrock too. Credentials that come only from EC2 instance metadata are not detected.
-
-#### Settings: API keys
-
-The machine owner can configure API keys, a custom model endpoint, and custom HTTP headers in the Settings panel of the web app. Browser-local preferences remain per browser.
-
-- **Where keys are kept**: Saved keys are sealed on disk in `api_keys.env.kpq` (ML-KEM-1024, AES-256-GCM, ML-DSA-87) instead of being kept as plain text. The file is `~/.kiss/api_keys.env.kpq`, sealed to the machine's key in `~/.kiss/keys/` (here and below, `~/.kiss` is `$KISS_HOME` when that is set). A copy of the file alone (a backup, a synced folder) reveals nothing. Sealing does not protect the keys from someone who has the daemon's OS account or the whole disk.
-- **Keys in a shell**: Once the keys are sealed, `~/.kiss/api_keys.env` is a two-line loader with no secret in it. A shell that sources it (`. ~/.kiss/api_keys.env`) still gets the keys: the loader runs `~/.kiss/bin/kiss-keys export --sealed`. From a checkout, `uv run kiss-keys export` prints the stored `export KEY=value` lines.
-- **Plain-text keys**: Plain `export KEY=value` lines left in `api_keys.env` by an older release or written by hand are sealed when the daemon starts or when a key is next saved. If a store cannot be sealed (the installed `cryptography` library has no ML-KEM, the machine's keys are damaged or readable by other accounts, or `api_keys.env` is a symlink to a file kept elsewhere, unless that file is the `api_keys.env` of another KISS home whose store is already sealed, where a save seals the keys into that home's store), the keys stay in the plain file and keep working: a failed attempt is logged with its reason, a save rewrites the plain file so that only its owner can read it, and the sealing at daemon start skips a store behind any symlink. A sealed store that does not open on this machine is never overwritten; saving a key fails instead.
 
 #### Settings: Custom Models
 
