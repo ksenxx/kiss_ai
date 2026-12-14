@@ -14,6 +14,7 @@ the user's logged-in browser profile.  Same for negative PIDs
 """
 
 import sys
+from contextlib import ExitStack
 
 import pytest
 
@@ -51,6 +52,6 @@ def test_resolve_user_data_dir_reuses_profile_with_pid0_lock(tmp_path) -> None:
     _make_lock(profile, 0)
     tool = WebUseTool(user_data_dir=str(profile))
     try:
-        assert tool._resolve_user_data_dir() == str(profile)
+        assert tool._resolve_user_data_dir(ExitStack()) == str(profile)
     finally:
         tool.close()

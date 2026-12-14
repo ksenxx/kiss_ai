@@ -25,11 +25,17 @@ Usage::
 
 from __future__ import annotations
 
+import html
 import json
+import math
 import os
 import re
 import sys
 import threading
+import time
+from datetime import UTC, datetime
+from itertools import chain
+from operator import itemgetter
 from typing import Any
 
 import requests
@@ -40,8 +46,9 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     ChannelConfig,
     ToolMethodBackend,
     channel_main,
-    config_file_lock,
-    write_private_file,
+    clear_enrollment,
+    dump_bounded,
+    enroll_credential,
 )
 from kiss.agents.third_party_agents._device_auth import (
     FOLLOW_ITS_INSTRUCTIONS,
@@ -188,11 +195,79 @@ def _sender_field(msg: dict[str, Any], field: str) -> str:
     return str(user.get(field) or "")
 
 
+# Most chats, and most team channels, that one ``recent_messages`` call reads.
+_MAX_RECENT_CONVERSATIONS = 20
+# Messages asked of a conversation per request, the most Graph serves at once (the events
+# and deleted messages that are left out must not use up the page), and the most pages
+# read of one conversation.
+_RECENT_PAGE = 50
+_MAX_RECENT_PAGES = 3
+# A poll that has not reached its cursor after _POLL_PAGES pages or _POLL_SECONDS gives
+# up, so that a listing that never ends cannot hold a gateway's tick for good.
+_POLL_PAGES = 500
+_POLL_SECONDS = 300.0
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _epoch(graph_time: str | None) -> float:
+    """Return a Graph timestamp (``2026-12-07T10:15:30.123Z``) as epoch seconds, 0.0 for none."""
+    return datetime.fromisoformat(graph_time).timestamp() if graph_time else 0.0
+
+
+def _creation(post: dict[str, Any]) -> tuple[float, str]:
+    """Return when a ``chatMessage`` was created (epoch seconds) and its id: the order of a poll."""
+    return _epoch(post.get("createdDateTime")), post.get("id", "")
+
+
+def _thread(post: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return a ``chatMessage`` and the replies Graph sent with it (a chat message has none)."""
+    return [post, *(post.get("replies") or [])]
+
+
+def _last_change(post: dict[str, Any]) -> float:
+    """Return when a ``chatMessage``, or a reply to it, last changed, in epoch seconds.
+
+    ``inf`` when Graph left replies to it for a further request
+    (``replies@odata.nextLink``): one of those may have changed last.
+    """
+    if "replies@odata.nextLink" in post:
+        return math.inf
+    return max(_epoch(msg.get("lastModifiedDateTime")) for msg in _thread(post))
+
+
+def _recent_message(msg: dict[str, Any], where: str, me: str) -> dict[str, Any]:
+    """Return a Graph ``chatMessage`` as ``recent_messages`` reports it.
+
+    Args:
+        msg: The ``chatMessage`` object.
+        where: The name of the chat or channel it was read from.
+        me: The Graph id of the signed-in user.
+
+    Returns:
+        A ``{"time", "sender", "where", "text", "mine"}`` dict.  The
+        sender is the user or the app that posted; the text is the
+        subject of a channel post that has one, then the body (an HTML
+        body without its tags).
+    """
+    sender = msg.get("from") or {}
+    user = sender.get("user") or {}
+    body = msg.get("body") or {}
+    text = str(body.get("content") or "")
+    if body.get("contentType") == "html":
+        text = html.unescape(_HTML_TAG_RE.sub(" ", text))
+    return {
+        "time": _epoch(msg.get("createdDateTime")),
+        "sender": (user or sender.get("application") or {}).get("displayName") or "",
+        "where": where,
+        "text": ": ".join(part for part in (msg.get("subject"), " ".join(text.split())) if part),
+        "mine": user.get("id") == me,
+    }
+
+
 class MSTeamsChannelBackend(ToolMethodBackend):
     """Channel backend for Microsoft Teams via Graph API."""
 
     def __init__(self, graph_base: str = _GRAPH_BASE) -> None:
-        self._tenant_id: str = ""
         self._bot_id: str = ""
         self._access_token: str = ""
         self._connection_info: str = ""
@@ -221,9 +296,7 @@ class MSTeamsChannelBackend(ToolMethodBackend):
         if handle is None:
             self._connection_info = "No MS Teams credential in the Muse vault."
             return False
-        cfg = _raw_config()
-        self._tenant_id = str(cfg.get("tenant_id") or "")
-        self._bot_id = str(cfg.get("bot_id") or "")
+        self._bot_id = str(_raw_config().get("bot_id") or "")
         self._http = MuseBoundarySession("msteams")
         # Published last: a request that sees the token set sees the
         # boundary session too (see ``_wire_deferred``).
@@ -289,6 +362,25 @@ class MSTeamsChannelBackend(ToolMethodBackend):
             result["ok"] = False
         return result
 
+    def _read(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        """GET *path* like :meth:`_get`, raising when the request is refused.
+
+        Args:
+            path: Graph path below the base URL.
+            params: Query parameters.
+
+        Returns:
+            Graph's JSON answer.
+
+        Raises:
+            RuntimeError: No MS Teams credential could be wired, or the
+                answer has an HTTP error status.
+        """
+        result = self._get(path, params)
+        if result.get("ok") is False:
+            raise RuntimeError(f"MS Teams GET {path}: {str(result.get('error', result))[:300]}")
+        return result
+
     def connect(self) -> bool:
         """Wire the vault credential and validate it with one Graph read.
 
@@ -314,59 +406,275 @@ class MSTeamsChannelBackend(ToolMethodBackend):
     def poll_messages(
         self, channel_id: str, oldest: str, limit: int = 10
     ) -> tuple[list[dict[str, Any]], str]:
-        """Poll MS Teams channel for new messages."""
-        if not channel_id or ":" not in channel_id:  # pragma: no branch
+        """Return the channel's posts created after the cursor *oldest*, oldest first.
+
+        Graph has no time filter and no ordering for a channel: it lists
+        the posts by the latest activity in their threads, newest first
+        (:meth:`_recent_channels`).  The pages are read as Graph links
+        them until one ends with a thread that last changed no later
+        than the cursor (every thread after it is older still) or the
+        listing ends: a poll that stopped earlier would move the cursor
+        past the posts of the pages it left unread.  Without a cursor
+        only the first page is read, so a gateway starts at the newest
+        posts.  Of the posts created after the cursor the oldest *limit*
+        are returned, with those created at the same instant as the last
+        of them, and the cursor moves to that instant: a backlog is
+        drained over the following polls, and an old post that was
+        edited or replied to since is not returned again.
+
+        Args:
+            channel_id: ``<team id>:<channel id>``.
+            oldest: Creation time of the last post already returned, as
+                Graph wrote it; ``"0"`` or empty for none.
+            limit: Most posts to return.
+
+        Returns:
+            The posts as message dicts, system events left out, and the
+            new cursor.
+
+        Raises:
+            RuntimeError: Graph refused a request, which is not an
+                empty channel, or linked a next page that cannot be
+                read (not under the Graph base, read already, or past
+                the ``_POLL_PAGES`` pages and ``_POLL_SECONDS`` of a
+                poll): the cursor stays where it is.
+        """
+        team_id, _, chan_id = channel_id.partition(":")
+        if not team_id or not chan_id:
             return [], oldest
-        team_id, chan_id = channel_id.split(":", 1)
-        try:
-            params: dict[str, Any] = {"$top": limit, "$orderby": "lastModifiedDateTime asc"}
-            if oldest and oldest != "0":
-                params["$filter"] = f"lastModifiedDateTime gt {oldest}"
-            url = f"/teams/{team_id}/channels/{chan_id}/messages"
-            result = self._get(url, params=params)
-            msgs = result.get("value", [])
-            messages: list[dict[str, Any]] = []
-            new_oldest = oldest
-            for msg in msgs:  # pragma: no branch
-                last_modified = msg.get("lastModifiedDateTime", "")
-                new_oldest = last_modified
-                if msg.get("messageType", "message") != "message":
-                    continue  # system event: nobody to answer
-                msg_id = msg.get("id", "")
-                body = msg.get("body", {})
-                messages.append(
-                    {
-                        "ts": msg_id,
-                        "thread_ts": msg_id,
-                        "user": _sender_field(msg, "id"),
-                        "text": body.get("content", ""),
-                        "id": msg_id,
-                        "last_modified": last_modified,
-                    }
-                )
-            return messages, new_oldest
-        except Exception:
-            return [], oldest
+        since = 0.0 if oldest in ("", "0") else _epoch(oldest)
+        path = f"/teams/{team_id}/channels/{chan_id}/messages"
+        params: dict[str, Any] | None = {
+            "$top": _RECENT_PAGE if since else min(limit, _RECENT_PAGE),
+            "$expand": "replies",
+        }
+        posts: dict[str, dict[str, Any]] = {}
+        followed: set[str] = set()
+        deadline = time.monotonic() + _POLL_SECONDS
+        while True:
+            page = self._read(path, params)
+            rows = page["value"]
+            posts.update((row.get("id", ""), row) for row in rows)
+            link = page.get("@odata.nextLink", "")
+            if not since or not link or (rows and _last_change(rows[-1]) <= since):
+                break
+            if (
+                link in followed
+                or not link.startswith(f"{self._graph_base}/")
+                or len(followed) == _POLL_PAGES
+                or time.monotonic() > deadline
+            ):
+                raise RuntimeError(f"MS Teams GET {path}: cannot read the next page {link[:300]}")
+            followed.add(link)
+            path, params = link.removeprefix(self._graph_base), None
+        new = sorted((post for post in posts.values() if _creation(post)[0] > since), key=_creation)
+        end = limit
+        while 0 < end < len(new) and _creation(new[end])[0] == _creation(new[end - 1])[0]:
+            end += 1
+        batch = new[:end]
+        messages = [
+            {
+                "ts": post.get("id", ""),
+                "thread_ts": post.get("id", ""),
+                "user": _sender_field(post, "id"),
+                "text": post.get("body", {}).get("content", ""),
+                "id": post.get("id", ""),
+                "last_modified": post.get("lastModifiedDateTime", ""),
+            }
+            for post in batch
+            if post.get("messageType", "message") == "message"  # a system event: nobody to answer
+        ]
+        return messages, batch[-1]["createdDateTime"] if batch else oldest
 
     def send_message(self, channel_id: str, text: str, thread_ts: str = "") -> None:
-        """Send a Teams channel message."""
-        if ":" not in channel_id:  # pragma: no branch
-            return
-        team_id, chan_id = channel_id.split(":", 1)
-        if thread_ts:  # pragma: no branch
-            self._post(
-                f"/teams/{team_id}/channels/{chan_id}/messages/{thread_ts}/replies",
-                {"body": {"content": text, "contentType": "html"}},
-            )
-        else:
-            self._post(
-                f"/teams/{team_id}/channels/{chan_id}/messages",
-                {"body": {"content": text, "contentType": "html"}},
-            )
+        """Post *text* to a Teams channel, or as a reply in the thread *thread_ts*.
+
+        Args:
+            channel_id: ``<team id>:<channel id>``.
+            text: The HTML body.
+            thread_ts: Id of the post to reply to; empty for a new post.
+
+        Raises:
+            ValueError: *channel_id* is not ``<team id>:<channel id>``.
+            RuntimeError: Graph refused the post: the caller retries and
+                keeps the reply instead of counting it delivered.
+        """
+        team_id, _, chan_id = channel_id.partition(":")
+        if not team_id or not chan_id:
+            raise ValueError(f"MS Teams destination {channel_id!r} is not '<team id>:<channel id>'")
+        path = f"/teams/{team_id}/channels/{chan_id}/messages"
+        if thread_ts:
+            path += f"/{thread_ts}/replies"
+        result = self._post(path, {"body": {"content": text, "contentType": "html"}})
+        if result.get("ok") is False:
+            raise RuntimeError(f"MS Teams POST {path}: {str(result.get('error', result))[:300]}")
 
     def is_from_bot(self, msg: dict[str, Any]) -> bool:
         """Check if a message is from the bot."""
         return bool(msg.get("user", "") == self._bot_id)
+
+    def recent_messages(self, since: float, limit: int) -> list[dict[str, Any]]:
+        """List the newest messages of the signed-in user's chats and team channels.
+
+        Reads only, with GET requests: nothing is marked as read and
+        nothing is sent.  Each chat with a message since *since*
+        (:meth:`_recent_chats`) and each of the first channels of the
+        joined teams (:meth:`_recent_channels`) is read a page of
+        :data:`_RECENT_PAGE` messages at a time, whatever *limit* is
+        (:meth:`_conversation`).  System events, deleted messages and
+        messages without text are left out.
+
+        Args:
+            since: Epoch seconds from which messages are wanted.
+            limit: Most messages to return.
+
+        Returns:
+            ``{"time", "sender", "where", "text", "mine"}`` dicts, newest
+            first (see :mod:`kiss.agents.third_party_agents.recent_messages`).
+
+        Raises:
+            RuntimeError: No MS Teams credential is stored, or Graph
+                refused a request.
+        """
+        me = self._read("/me")["id"]
+        found: list[dict[str, Any]] = []
+        for path, params, where in self._recent_chats(since) + self._recent_channels():
+            found += self._conversation(path, params, where, me, since, limit)
+        found.sort(key=itemgetter("time"), reverse=True)
+        return found[:limit]
+
+    def _conversation(
+        self,
+        path: str,
+        params: dict[str, Any] | None,
+        where: str,
+        me: str,
+        since: float,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        """Read the messages of the window from the first pages of one chat or channel.
+
+        Graph lists a conversation by its latest changes, so an old
+        message that was edited or reacted to, and an old channel post
+        somebody replied to, come before newer messages and can fill a
+        page.  The next page (``@odata.nextLink``, requested as Graph
+        gives it) is therefore read too, :data:`_MAX_RECENT_PAGES` pages
+        at most.  Whatever a next page holds changed, and so was
+        written, no later than the last entry of the page before it
+        changed (:func:`_last_change`): the reading stops when that
+        change is older than *since*, when *limit* of the messages
+        found are as new as it, or when a page is empty or gives no
+        link into Graph.
+
+        Args:
+            path: Graph path of the conversation's messages.
+            params: Query parameters of its first page.
+            where: The name of the chat or channel.
+            me: The Graph id of the signed-in user.
+            since: Epoch seconds from which messages are wanted.
+            limit: Most messages the caller keeps of all conversations.
+
+        Returns:
+            The messages written since *since* as :func:`_recent_message`
+            reports them, the replies Graph sent with a channel post
+            among them, without system events, deleted messages and
+            messages without text.
+
+        Raises:
+            RuntimeError: Graph refused a request.
+        """
+        found: list[dict[str, Any]] = []
+        for _ in range(_MAX_RECENT_PAGES):
+            page = self._read(path, params)
+            rows = page["value"]
+            for msg in chain.from_iterable(map(_thread, rows)):
+                if msg.get("messageType", "message") != "message" or msg.get("deletedDateTime"):
+                    continue  # a system event, a deleted message
+                message = _recent_message(msg, where, me)
+                if message["time"] >= since and message["text"]:
+                    found.append(message)
+            link = page.get("@odata.nextLink", "")
+            if not rows or not link.startswith(f"{self._graph_base}/"):
+                break
+            oldest = _last_change(rows[-1])
+            if oldest < since or sum(message["time"] >= oldest for message in found) >= limit:
+                break
+            path, params = link.removeprefix(self._graph_base), None
+        return found
+
+    def _recent_chats(self, since: float) -> list[tuple[str, dict[str, Any], str]]:
+        """Return the request that reads each chat with a message since *since*.
+
+        Graph lists the chats newest message first, each with a preview
+        of that message, so a quiet chat costs no request: of the first
+        :data:`_MAX_RECENT_CONVERSATIONS` chats, those whose preview is
+        inside the window are read, filtered to the messages that
+        changed since the whole second before *since* (Graph's ``gt`` is
+        strict, and a message written at *since* is wanted).
+
+        Args:
+            since: Epoch seconds from which messages are wanted.
+
+        Returns:
+            ``(path, query parameters, name of the chat)`` per chat; a
+            chat without a topic is a ``direct message`` or a ``group chat``.
+        """
+        chats = self._read(
+            "/me/chats",
+            {
+                "$top": _MAX_RECENT_CONVERSATIONS,
+                "$expand": "lastMessagePreview",
+                "$orderby": "lastMessagePreview/createdDateTime desc",
+            },
+        )["value"]
+        second_before = datetime.fromtimestamp(math.ceil(since) - 1, UTC)
+        changed = second_before.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        # Graph ignores a $filter whose property is not the $orderby one.
+        query = {
+            "$top": _RECENT_PAGE,
+            "$orderby": "lastModifiedDateTime desc",
+            "$filter": f"lastModifiedDateTime gt {changed}",
+        }
+        return [
+            (
+                f"/me/chats/{chat['id']}/messages",
+                query,
+                chat.get("topic")
+                or ("direct message" if chat.get("chatType") == "oneOnOne" else "group chat"),
+            )
+            for chat in chats
+            if _epoch((chat.get("lastMessagePreview") or {}).get("createdDateTime")) >= since
+        ]
+
+    def _recent_channels(self) -> list[tuple[str, dict[str, Any], str]]:
+        """Return the request that reads each of the first channels of the joined teams.
+
+        Graph has no time filter for a channel and lists its posts by
+        the latest activity in their threads, so a channel is read from
+        its first page on, for the first :data:`_MAX_RECENT_CONVERSATIONS`
+        channels of the teams that are not archived.  ``$expand=replies``
+        makes Graph send the replies to a post with it; the replies it
+        leaves for a further request are not read.
+
+        Returns:
+            ``(path, query parameters, "<team> / <channel>")`` per channel.
+        """
+        channels: list[tuple[str, dict[str, Any], str]] = []
+        for team in self._read("/me/joinedTeams")["value"]:
+            if len(channels) >= _MAX_RECENT_CONVERSATIONS:
+                break
+            if team.get("isArchived"):
+                continue
+            listed = self._read(f"/teams/{team['id']}/channels", {"$select": "id,displayName"})
+            for channel in listed["value"]:
+                channels.append(
+                    (
+                        f"/teams/{team['id']}/channels/{channel['id']}/messages",
+                        {"$top": _RECENT_PAGE, "$expand": "replies"},
+                        f"{team.get('displayName', '')} / {channel.get('displayName', '')}",
+                    )
+                )
+        return channels[:_MAX_RECENT_CONVERSATIONS]
 
     def list_teams(self, limit: int = 20) -> str:
         """List Microsoft Teams the bot/user is a member of.
@@ -385,7 +693,7 @@ class MSTeamsChannelBackend(ToolMethodBackend):
                 {"id": t.get("id", ""), "name": t.get("displayName", "")}
                 for t in result.get("value", [])
             ]
-            return json.dumps({"ok": True, "teams": teams}, indent=2)[:8000]
+            return dump_bounded({"ok": True, "teams": teams})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -400,7 +708,7 @@ class MSTeamsChannelBackend(ToolMethodBackend):
         """
         try:
             result = self._get(f"/teams/{team_id}")
-            return json.dumps({"ok": True, **result}, indent=2)[:8000]
+            return dump_bounded({"ok": True, **result})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -426,8 +734,7 @@ class MSTeamsChannelBackend(ToolMethodBackend):
                 }
                 for c in result.get("value", [])
             ]
-            payload = {"ok": True, "channels": channels}
-            return json.dumps(payload, indent=2)[:8000]
+            return dump_bounded({"ok": True, "channels": channels})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -458,7 +765,7 @@ class MSTeamsChannelBackend(ToolMethodBackend):
                 }
                 for m in result.get("value", [])
             ]
-            return json.dumps({"ok": True, "messages": messages}, indent=2)[:8000]
+            return dump_bounded({"ok": True, "messages": messages})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -527,7 +834,7 @@ class MSTeamsChannelBackend(ToolMethodBackend):
                 {"id": c.get("id", ""), "topic": c.get("topic", ""), "type": c.get("chatType", "")}
                 for c in result.get("value", [])
             ]
-            return json.dumps({"ok": True, "chats": chats}, indent=2)[:8000]
+            return dump_bounded({"ok": True, "chats": chats})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -576,7 +883,7 @@ class MSTeamsChannelBackend(ToolMethodBackend):
                 }
                 for m in result.get("value", [])
             ]
-            return json.dumps({"ok": True, "members": members}, indent=2)[:8000]
+            return dump_bounded({"ok": True, "members": members})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -687,10 +994,14 @@ def _muse_authenticate(
     credential.  Only proven credentials replace the live enrollment:
     the non-secret ``tenant_id``/``bot_id`` metadata is
     written to ``config.json``, and the secret material goes straight
-    into the vault, never to disk outside it.  If the swap itself fails
-    midway, the pre-call config bytes are restored — the vault is never
-    cleared, because whichever credential it holds at that point (the
-    untouched old one or the just-validated new one) is worth keeping.
+    into the vault, never to disk outside it.  The two are one
+    enrollment (:func:`enroll_credential`): a competing sign-in or clear
+    lands whole before or after it, and a store that did not land puts
+    the previous metadata back.  The vault is never cleared, because
+    whichever credential it holds at that point (the untouched old one
+    or the just-validated new one) is worth keeping; once the
+    enrollment is committed, a backend that cannot be wired is reported
+    and the enrollment stays.
 
     Args:
         backend: The agent's MS Teams backend to (re)wire.
@@ -701,49 +1012,26 @@ def _muse_authenticate(
     Returns:
         JSON string with the validation result.
     """
-    import contextlib
-
-    from kiss.agents.third_party_agents.muse_auth.client import store_credentials
-
     try:
         failure = _probe_candidate_credentials(backend, info)
     except Exception as e:
         return json.dumps({"ok": False, "error": str(e)})
     if failure:
         return json.dumps({"ok": False, "error": failure})
+    meta = {"tenant_id": tenant_id}
+    if bot_id:
+        meta["bot_id"] = bot_id
     try:
-        prev_raw: str | None = _config.path.read_text()
-    except OSError:
-        prev_raw = None
-    try:
-        meta = {"tenant_id": tenant_id}
-        if bot_id:
-            meta["bot_id"] = bot_id
-        _config.save(meta)
-        store_credentials("msteams", info, [])
-        if backend._wire_muse():  # pragma: no branch - credential was just stored
-            backend._connection_info = "Authenticated with Microsoft Teams (Muse-auth)"
-            return json.dumps({"ok": True, "message": "MS Teams credentials saved (Muse-auth)."})
-        error = json.dumps(  # pragma: no cover - defense in depth
-            {"ok": False, "error": backend._connection_info}
-        )
+        enroll_credential(_config.path, meta, "msteams", info)
+        wired = backend._wire_muse()
     except Exception as e:
-        error = json.dumps({"ok": False, "error": str(e)})
-    # Restore the pre-call config bytes; a failed swap must not leave
-    # half-migrated state (the restored bytes are exactly what was
-    # already on disk, so no new secret lands in the file).
-    with contextlib.suppress(Exception):
-        if prev_raw is None:
-            _config.clear()
-        else:
-            # Atomic 0600 restore, serialized against every other
-            # config writer via the shared config lock.
-            with config_file_lock(_config.path):
-                write_private_file(_config.path, prev_raw)
-    backend._access_token = ""
-    backend._http = requests
-    backend._tenant_id = ""
-    return error
+        backend._access_token = ""
+        backend._http = requests
+        return json.dumps({"ok": False, "error": str(e)})
+    if not wired:  # pragma: no cover - the credential was just stored
+        return json.dumps({"ok": False, "error": backend._connection_info})
+    backend._connection_info = "Authenticated with Microsoft Teams (Muse-auth)"
+    return json.dumps({"ok": True, "message": "MS Teams credentials saved (Muse-auth)."})
 
 
 class MSTeamsAgent(BaseChannelAgent):
@@ -903,34 +1191,27 @@ class MSTeamsAgent(BaseChannelAgent):
                 Status message.
             """
             ConsentSession.cancel_active("msteams")
-            _config.clear()
-            agent._backend._tenant_id = ""
+            # One clear: a sign-in lands whole before it or whole after.
+            clear_enrollment(_config.path, "msteams")
             agent._backend._access_token = ""
             agent._backend._http = requests
-            from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
-
-            if muse_auth_enabled():
-                from kiss.agents.third_party_agents.muse_auth.client import clear_credentials
-
-                clear_credentials("msteams")
             return "MS Teams authentication cleared."
 
         return [check_msteams_auth, authenticate_msteams, finish_msteams_auth, clear_msteams_auth]
 
 
 def _make_backend() -> MSTeamsChannelBackend:
-    """Create a configured backend for channel poll mode."""
-    backend = MSTeamsChannelBackend()
-    from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
-    from kiss.agents.third_party_agents.muse_auth.client import MuseAuthError
+    """Create a backend for channel poll mode.
 
-    if muse_auth_enabled():
-        try:
-            wired = backend._wire_muse()
-        except MuseAuthError:
-            wired = False
-        if wired:
-            return backend
+    Only the stored sign-in is checked here.  The caller's ``connect()``
+    wires the Muse boundary, once: wired here too, every tick minted a
+    surrogate that ``connect()`` replaced.
+    """
+    from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
+    from kiss.agents.third_party_agents.muse_auth.client import vault_has_credentials
+
+    if muse_auth_enabled() and vault_has_credentials("msteams"):
+        return MSTeamsChannelBackend()
     print("Not authenticated. Run: kiss-msteams -t 'authenticate'")
     sys.exit(1)
 

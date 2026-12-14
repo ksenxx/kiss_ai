@@ -12,8 +12,7 @@
 //   a press switches to, the contrast and auto buttons are pressed
 //   while on;
 // * the task-info strip holds Settings, Terminal, Browser, Git commit
-//   and Create pull request; a button the server adds after them for
-//   another view of the daemon leaves the page for its data-href;
+//   and Create pull request;
 // * a button leaves the task-info drawer that would cover what it
 //   opens (Settings, Terminal, Browser and Git commit), while a docked
 //   desktop panel stays; closing the Settings sheet hands the focus to
@@ -31,87 +30,27 @@
 const assert = require('assert');
 const {VirtualConsole} = require('jsdom');
 const {
-  makePage,
   send,
   click,
   byId,
   ofType,
   plain,
   settle,
-  openChat,
-  stubRaf,
-  stubDesktop,
-  stubMonaco,
-  installXtermStub,
 } = require('./simplify2_harness');
 const {makeRunner} = require('./ui_antipattern_harness');
+const {
+  CHATS_STRIP,
+  INFO_STRIP,
+  windows,
+  makeStripPage,
+  stripButtons,
+  buttonName,
+} = require('./sidebarFooterStrip_helpers');
 
-// The buttons of the two strips, left to right: each by its id, a font
-// button, which has none, by its step.
-const CHATS_STRIP = [
-  'theme-btn',
-  'contrast-btn',
-  'theme-auto-btn',
-  'font-step -1',
-  'font-step 1',
-];
-const INFO_STRIP = [
-  'settings-btn',
-  'terminal-btn',
-  'browser-btn',
-  'autocommit-btn',
-  'create-pr-btn',
-];
 const PHONE_UA =
   'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Mobile/15E148';
 
-const windows = [];
 const {test, report} = makeRunner({windows});
-
-/**
- * A remote chat page showing one idle chat, over the harness's xterm
- * and Monaco stand-ins (`xterm`, `editors`: what each was given).
- * `desktop` docks the two panels; `fontSize` is the saved text size;
- * `virtualConsole` receives the page's jsdom errors; `userAgent` is
- * the browser the page takes itself to run in; `viewButtons` is the
- * HTML the server put after the buttons of the task-info strip.
- */
-function makeStripPage({
-  desktop = false,
-  fontSize,
-  virtualConsole,
-  userAgent,
-  viewButtons,
-} = {}) {
-  const made = {};
-  const page = makePage({
-    bodyClass: 'remote-chat',
-    placeholders: {VIEW_BUTTONS: viewButtons},
-    virtualConsole: virtualConsole,
-    userAgent: userAgent,
-    extraScripts: ['terminalTab.js', 'contentContextMenu.js'],
-    beforeScripts: win => {
-      stubRaf(win);
-      made.xterm = installXtermStub(win);
-      made.editors = stubMonaco(win);
-      if (desktop) stubDesktop(win);
-      if (fontSize) win.localStorage.setItem('kissRemoteFontSize', fontSize);
-    },
-  });
-  windows.push(page.win);
-  openChat(page.win);
-  return Object.assign(page, made);
-}
-
-/** The buttons of the strip `id`, in document order. */
-function stripButtons(win, id) {
-  return Array.from(byId(win, id).querySelectorAll('button'));
-}
-
-/** What CHATS_STRIP and INFO_STRIP call the strip button `btn`. */
-function buttonName(btn) {
-  return btn.id || 'font-step ' + btn.dataset.fontStep;
-}
 
 /** The button of the Chats strip that moves the text size by `step` px. */
 function fontButton(win, step) {
@@ -284,21 +223,6 @@ async function main() {
       win.document.activeElement,
       byId(win, 'meta-drawer-btn'),
     );
-  });
-
-  await test('a view button leaves the page for its data-href', async () => {
-    const {win} = makeStripPage({
-      viewButtons:
-        '<button type="button" id="view-btn" class="sidebar-tool-btn"' +
-        ' data-href="#other-view"></button>',
-    });
-    assert.deepStrictEqual(
-      stripButtons(win, 'meta-footer').map(buttonName),
-      INFO_STRIP.concat('view-btn'),
-    );
-    // (jsdom follows a link to a place in the page, and no other.)
-    click(win, byId(win, 'view-btn'));
-    assert.strictEqual(win.location.hash, '#other-view');
   });
 
   await test('a phone has no drawer toggle: the closed sheet focuses New chat', async () => {

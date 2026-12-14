@@ -158,8 +158,8 @@
     return {type: 'askUserDone', tabId: command.tabId};
   }
 
-  // When the next Task Progress report is due (task_update.py:
-  // FIRST_UPDATE_DELAY_S after the start, then every UPDATE_INTERVAL_S).
+  // When the next Task Progress report is due, on the film's own schedule
+  // (data_run.py: FIRST_UPDATE_S after the start, then every UPDATE_INTERVAL_S).
   function updateDue() {
     return run.update ? run.update.at + live.updateIntervalS * 1000
       : run.starts[live.taskId] + live.firstUpdateS * 1000;

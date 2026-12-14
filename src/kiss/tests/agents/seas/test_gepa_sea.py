@@ -31,7 +31,6 @@ from typing import Any
 
 import pytest
 
-from kiss.agents.seas.discover import discover_sea
 from kiss.agents.seas.gepa import gepa_sea
 from kiss.agents.seas.gepa.gepa_sea import GepaSea
 from kiss.agents.sorcar import persistence as th
@@ -127,7 +126,7 @@ def _flat(text: str) -> str:
 
 
 def test_the_instructions_are_the_official_gepa_loop_as_short_pseudocode() -> None:
-    """``GEPA_INSTRUCTIONS`` is the official loop as pseudocode, no longer than /discover's."""
+    """``GEPA_INSTRUCTIONS`` is the official loop as pseudocode, short enough to read whole."""
     instructions = gepa_sea.GEPA_INSTRUCTIONS
     assert instructions.startswith(_HEADING + "\n\n")
     assert instructions.endswith("```")
@@ -225,10 +224,9 @@ def test_the_instructions_are_the_official_gepa_loop_as_short_pseudocode() -> No
         "parents (ints), component, ids, before, after (lists of scores in the order of ids)",
     ):
         assert phrase in flat, phrase
-    # As short as the /discover pseudocode: no more lines, no wider.
-    discover = discover_sea.DISCOVERY_INSTRUCTIONS
-    assert len(_pseudocode(instructions)) <= len(_pseudocode(discover))
-    assert max(map(len, instructions.splitlines())) <= max(map(len, discover.splitlines()))
+    # Short pseudocode: at most 129 lines, none wider than 94 columns.
+    assert len(_pseudocode(instructions)) <= 129
+    assert max(map(len, instructions.splitlines())) <= 94
 
 
 def test_system_prompt_appends_the_instructions_once_at_the_end() -> None:

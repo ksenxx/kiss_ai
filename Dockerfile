@@ -16,8 +16,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # uv builds the app's Python environment (install.sh would download it
 # itself; baking it in keeps the first start shorter).  Releases before
-# 0.11.15 carry two file-write/deletion advisories.
-ENV UV_VERSION=0.12.19
+# 0.11.15 carry two file-write/deletion advisories, and a release that
+# knows no CPython 3.15 to download (0.12.19 knows none) cannot build
+# the environment: install.sh would fetch another uv beside it.
+ENV UV_VERSION=0.13.13
 RUN ARCH=$(uname -m) && \
     case "$ARCH" in \
         x86_64)  TARGET="x86_64-unknown-linux-gnu" ;; \

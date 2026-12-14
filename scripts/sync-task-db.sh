@@ -45,12 +45,14 @@
 #     neither pass sends one (see src/kiss/scripts/running_tasks.py); it
 #     travels on the next sync, finished.  A pass whose in-flight tasks
 #     could not be told moves nothing.
-#     The one write to existing rows is the web app's own schema migration:
-#     the two machines may be on different releases, so a column one
-#     database lacks is added to it with the other's declaration (as the web
-#     app adds it when it opens an older database), and ``is_cron`` is
+#     The writes to existing rows are the web app's own.  One is its schema
+#     migration: the two machines may be on different releases, so a column
+#     one database lacks is added to it with the other's declaration (as the
+#     web app adds it when it opens an older database), and ``is_cron`` is
 #     worked out, from the traces a cron run leaves, for the rows written
-#     before the column existed -- the flag is only ever set, never cleared.
+#     before the column existed.  The other is ``has_events``, the mark a
+#     task gets with its first event: a row whose events arrive after it is
+#     given it.  Either flag is only ever set, never cleared.
 #     ``chat_summaries`` is a cache (one row per chat: a few-word summary and
 #     the launch time of the chat's newest task) that is neither append-only
 #     nor kept up to date incrementally -- the web app rewrites a chat's row
@@ -251,6 +253,7 @@ if REMOTE_RENAMED="$(ssh "$TARGET" 'python3 - "$HOME/.kiss" adopt' < "$LEGACY_TA
     [[ -z "$REMOTE_RENAMED" ]] || info "$TARGET: $REMOTE_RENAMED"
     REMOTE_DB_STATE="$(ssh "$TARGET" 'python3 -' <<'PY' 2>/dev/null || echo unknown
 import os
+import pathlib
 import sqlite3
 
 path = os.path.expanduser("~/.kiss/history.db")
@@ -258,7 +261,7 @@ if not os.path.isfile(path):
     print("missing")
     raise SystemExit
 try:
-    con = sqlite3.connect("file:" + path + "?mode=ro", uri=True)
+    con = sqlite3.connect(pathlib.Path(path).absolute().as_uri() + "?mode=ro", uri=True)
     tables = {row[0] for row in con.execute(
         "SELECT name FROM sqlite_master WHERE type='table'")}
     con.close()
@@ -313,9 +316,23 @@ con.close()' "$DB" "$SNAPSHOT" \
 # not just its rows: the web app takes a table it finds to be complete, and
 # gives a database without one a row per chat from the user of the chat's
 # first task, which is what a delta's chats get as well (sync_db.py).
+#
+# So are the messages that wait in a shared chat for its owner's answer
+# (``write_requests``): each is kept under who wrote it on its machine, and
+# "the owner of this machine" is another person on the next one, where the
+# message would wait as that owner's -- in the place of one of their own,
+# since a chat holds one per sender.
+#
+# So are a machine's scheduled jobs (``cron``, the rows of ``kiss-cron``):
+# a job that travelled would fire on both machines.  The machine a database
+# is replaced on gets its own jobs and waiting messages back from the copy
+# the replacement kept (carry_over_tables.py).
 # ---------------------------------------------------------------------------
 cat > "$OMIT_PROJECTS" <<'PY'
-"""Take the sending machine's projects and shares out of the snapshot named by argv[1]."""
+"""Take what is the sending machine's own out of the snapshot named by argv[1].
+
+Its projects, its shares, its waiting messages and its jobs.
+"""
 import sqlite3
 import sys
 
@@ -326,8 +343,9 @@ with con:
         con.execute("DELETE FROM projects")
     if any(c[1] == "project_id" for c in con.execute("PRAGMA table_info(chat_summaries)")):
         con.execute("UPDATE chat_summaries SET project_id = ''")
-    if con.execute("PRAGMA table_info(shares)").fetchall():
-        con.execute("DELETE FROM shares")
+    for table in ("shares", "write_requests", "cron"):
+        if con.execute(f"PRAGMA table_info({table})").fetchall():
+            con.execute(f"DELETE FROM {table}")
     con.execute("DROP TABLE IF EXISTS chat_owners")
 con.close()
 PY
@@ -458,9 +476,12 @@ remote_fingerprint() {
     printf '%s' "$answer"
 }
 
+# A read-only open names its database in a file: URI.  as_uri() escapes the
+# path, so that a '#', '?' or '%' in it stays part of the file's name instead
+# of starting the URI's fragment, its query or an escape.
 count_tasks() {
-    python3 -c 'import sqlite3, sys
-con = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
+    python3 -c 'import pathlib, sqlite3, sys
+con = sqlite3.connect(pathlib.Path(sys.argv[1]).absolute().as_uri() + "?mode=ro", uri=True)
 print(con.execute("SELECT count(*) FROM task_history").fetchone()[0])' "$1"
 }
 
@@ -538,8 +559,9 @@ download_remote_db() {
     step "Downloading $expected task(s) from $TARGET ..."
     ssh "$TARGET" "gzip -1 -c \"$REMOTE_SNAPSHOT\"" | gzip -dc > "$incoming" \
         || { incomplete "Downloading the task database from $TARGET failed."; return 0; }
-    got="$(python3 -c 'import sqlite3, sys
-con = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro&immutable=1", uri=True)
+    got="$(python3 -c 'import pathlib, sqlite3, sys
+uri = pathlib.Path(sys.argv[1]).absolute().as_uri() + "?mode=ro&immutable=1"
+con = sqlite3.connect(uri, uri=True)
 if con.execute("PRAGMA quick_check").fetchone()[0] != "ok":
     raise SystemExit("the downloaded database is corrupt")
 print(con.execute("SELECT count(*) FROM task_history").fetchone()[0])' "$incoming")" \
@@ -936,6 +958,7 @@ carry_over_counters() {
 cat > "$TMP_DIR/remote-snapshot.py" <<'PY'
 """Copy this machine's live task database to a self-contained snapshot."""
 import os
+import pathlib
 import sqlite3
 
 database = os.path.expanduser("~/.kiss/history.db")
@@ -945,7 +968,7 @@ if os.path.exists(snapshot):
 con = sqlite3.connect(database, timeout=60)
 con.execute("VACUUM INTO ?", (snapshot,))
 con.close()
-con = sqlite3.connect("file:" + snapshot + "?mode=ro", uri=True)
+con = sqlite3.connect(pathlib.Path(snapshot).absolute().as_uri() + "?mode=ro", uri=True)
 print(con.execute("SELECT count(*) FROM task_history").fetchone()[0])
 con.close()
 PY

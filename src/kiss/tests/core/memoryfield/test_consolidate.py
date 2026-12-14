@@ -18,6 +18,7 @@ from kiss.core.memoryfield import consolidate
 from kiss.core.memoryfield.index import VectorIndex, hashed_embedding
 from kiss.core.memoryfield.pages import MemoryDir, PageChangedError
 from kiss.core.memoryfield.tools import MemoryTools
+from kiss.core.utils import replace_waiting_for_readers
 
 PG = (
     "The staging Postgres listens on port 6433 and the replica on 6434. "
@@ -69,10 +70,27 @@ class _DeletesAfterListing:
 
 
 class _StopsAtDelete:
-    """Profile hook: a Stop (``KeyboardInterrupt``) that lands as a merge starts to delete."""
+    """Profile hook: a Stop (``KeyboardInterrupt``) that lands as a merge removes a member.
+
+    The delete has found the member to be the page it expects, and the page is still there.
+    """
+
+    def __call__(self, frame: FrameType, event: str, arg: object) -> None:
+        if (event == "call" and frame.f_code is replace_waiting_for_readers.__code__
+                and frame.f_locals["target"].parent.name == consolidate.REMOVED_DIR):
+            raise KeyboardInterrupt
+
+
+class _DeletesFirst:
+    """Profile hook of a merge: another task deletes a member as the merge starts to delete
+    it, and a Stop lands before the merge has run another line."""
+
+    def __init__(self, memory: MemoryDir) -> None:
+        self.memory = memory
 
     def __call__(self, frame: FrameType, event: str, arg: object) -> None:
         if event == "call" and frame.f_code is MemoryDir.delete.__code__:
+            self.memory.delete(frame.f_locals["name"])
             raise KeyboardInterrupt
 
 
@@ -122,6 +140,42 @@ class _RestoresDuringMerge:
     def _sleeps(self, frame: FrameType, event: str, arg: object) -> None:
         if event == "c_call" and arg is time.sleep:
             self.settled.set()
+
+
+class _ListsDuringMerge:
+    """Profile hook of a merge: another thread lists the merges as the merged page is written.
+
+    The listing has found the record the merge wrote first, and reads it once ``withdrawn``
+    is set.
+    """
+
+    def __init__(self, memory: MemoryDir) -> None:
+        self.memory = memory
+        self.found = threading.Event()
+        self.withdrawn = threading.Event()
+        self.thread = threading.Thread(target=self._list)
+        self.listed: list[dict[str, object]] | None = None
+
+    def __call__(self, frame: FrameType, event: str, arg: object) -> None:
+        if (
+            event == "call"
+            and frame.f_code is MemoryDir.write.__code__
+            and frame.f_locals["self"] is self.memory
+        ):
+            self.thread.start()
+            assert self.found.wait(60)
+
+    def _list(self) -> None:
+        sys.setprofile(self._reads)
+        try:
+            self.listed = consolidate.merges(self.memory)
+        finally:
+            sys.setprofile(None)
+
+    def _reads(self, frame: FrameType, event: str, arg: object) -> None:
+        if event == "call" and frame.f_code is Path.read_text.__code__:
+            self.found.set()
+            assert self.withdrawn.wait(60)
 
 
 UNTOUCHED = "a page of this name exists that the merge did not write"
@@ -290,14 +344,45 @@ def test_a_merge_never_destroys_what_another_task_wrote_meanwhile(tmp_path: Path
     assert memory.read("pg-d").body == "merged\nAdded by hand: the pager rota is weekly.\n"
 
 
-@pytest.mark.parametrize("recorded", [True, False])
-def test_a_merge_stopped_halfway_can_still_be_undone(tmp_path: Path, recorded: bool) -> None:
-    """Stopped as it starts to delete, or as the write of the merged page returns,
-    before the merge has recorded what it wrote (*recorded* false)."""
+@pytest.mark.parametrize("stopped_first", [False, True])
+def test_a_member_another_task_deletes_as_the_merge_does_is_not_restored(
+    tmp_path: Path, stopped_first: bool
+) -> None:
+    """Round 2 (C2-R2): the merge recorded a member as deleted before its delete held the
+    memory's lock, so a member another task deleted in between, with the merge stopped
+    there, came back at the undo and its tombstone went.  Round 3 (C2-RR2): so did a member
+    the merge had recorded and was stopped before removing (*stopped_first*), which another
+    task deleted afterwards.  The delete now moves the member into the merge's archive
+    under that lock, and only a member moved there is the merge's to restore."""
     tools = make_tools(tmp_path / "memory")
     memory = tools.memory
     pg_family(tools)
     (family,) = consolidate.families(tools.index)
+    previous = sys.getprofile()
+    sys.setprofile(_StopsAtDelete() if stopped_first else _DeletesFirst(memory))
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            consolidate.commit(memory, family, "merged", "", "")
+    finally:
+        sys.setprofile(previous)
+    if stopped_first:
+        memory.delete("pg-a")  # by another task, after the Stop
+    (record,) = consolidate.merges(memory)
+    assert record["deleted"] == []
+    assert consolidate.restore(memory, record["id"]) == (["pg-c"], {})
+    assert memory.page_names() == ["pg-b", "pg-c"]  # pg-a: deleted by the other task
+    assert (tmp_path / "memory" / ".tombstones" / "pg-a").is_file()
+
+
+@pytest.mark.parametrize("recorded", [True, False])
+def test_a_merge_stopped_halfway_can_still_be_undone(tmp_path: Path, recorded: bool) -> None:
+    """Stopped as it removes a member it has recorded, or as the write of the merged page
+    returns, before the merge has recorded what it wrote (*recorded* false)."""
+    tools = make_tools(tmp_path / "memory")
+    memory = tools.memory
+    pg_family(tools)
+    (family,) = consolidate.families(tools.index)
+    memory.delete("pg-a")  # by another task, since the family was read
     previous = sys.getprofile()
     sys.setprofile(_StopsAtDelete() if recorded else _StopsAfterWrite(memory))
     try:
@@ -305,12 +390,15 @@ def test_a_merge_stopped_halfway_can_still_be_undone(tmp_path: Path, recorded: b
             consolidate.commit(memory, family, "merged", "", "")
     finally:
         sys.setprofile(previous)
-    # The merged page is written, no member is deleted, and the archive is complete.
-    assert memory.page_names() == ["pg-a", "pg-b", "pg-c"]
+    # The merged page is written, the merge has deleted no member, and the archive is
+    # complete.  The member the merge was about to delete is not listed as deleted.
+    assert memory.page_names() == ["pg-b", "pg-c"]
     merged = memory.read("pg-c")
     assert merged.body == "merged\n"
     (record,) = consolidate.merges(memory)
-    assert "deleted" not in record and ("written" in record) is recorded
+    assert record["deleted"] == []
+    assert ("written" in record) is recorded
+    left = dict.fromkeys(record["deleted"], UNTOUCHED)
     # Edited by hand since, the page stays: a line added to its body, a comment added to its
     # frontmatter or to the line of its time, a blank line added at its end is in no archive.
     path = memory.page_path("pg-c")
@@ -322,16 +410,62 @@ def test_a_merge_stopped_halfway_can_still_be_undone(tmp_path: Path, recorded: b
         merged.raw + "\n",
     ):
         path.write_text(edited, encoding="utf-8", newline="\n")
-        assert consolidate.restore(memory, record["id"]) == (
-            [], dict.fromkeys(["pg-a", "pg-b", "pg-c"], UNTOUCHED))
+        assert consolidate.restore(memory, record["id"]) == ([], left | {"pg-c": UNTOUCHED})
         assert memory.read("pg-c").raw == edited
     path.write_text(merged.raw, encoding="utf-8", newline="\n")
     if not recorded:
         # All the stopped merge could not tell of its page: the time of the write.
         set_stamp(memory, "pg-c", "updated", "2026-01-01T00:00:00Z")
-    assert consolidate.restore(memory, record["id"]) == (
-        ["pg-c"], dict.fromkeys(["pg-a", "pg-b"], UNTOUCHED))
+    assert consolidate.restore(memory, record["id"]) == (["pg-c"], left)
     assert memory.read("pg-c").body == family.target.body
+    assert memory.page_names() == ["pg-b", "pg-c"]  # pg-a: deleted by the other task
+    # The record of a merge that an earlier version left interrupted names no member as
+    # deleted: every member that is gone comes back.
+    file = tmp_path / "memory" / ".archive" / record["id"] / "merge.json"
+    file.write_text(json.dumps({k: v for k, v in record.items() if k not in ("id", "deleted")}))
+    (file.parent / consolidate.REMOVED_DIR).rmdir()  # that version's archive has none
+    assert consolidate.restore(memory, record["id"]) == (
+        ["pg-a"],
+        dict.fromkeys(["pg-b", "pg-c"], UNTOUCHED),
+    )
+
+
+def test_restore_leaves_the_merged_page_deleted_once_another_task_deleted_it(
+    tmp_path: Path,
+) -> None:
+    tools = make_tools(tmp_path / "memory")
+    memory = tools.memory
+    pg_family(tools)
+    (family,) = consolidate.families(tools.index)
+    merge = consolidate.commit(memory, family, "merged", "", "")
+    memory.delete("pg-c")
+    assert consolidate.restore(memory, merge.id) == (
+        ["pg-a", "pg-b"],
+        {"pg-c": "the page was deleted since the merge"},
+    )
+    assert memory.page_names() == ["pg-a", "pg-b"]
+    assert [p.name for p in (tmp_path / "memory" / ".tombstones").iterdir()] == ["pg-c"]
+
+
+def test_a_listing_leaves_out_a_merge_withdrawn_while_it_reads(tmp_path: Path) -> None:
+    """A merge whose write fails (the newest member was rewritten meanwhile) removes the
+    record it wrote first: a listing that found the record must not fail on reading it."""
+    tools = make_tools(tmp_path / "memory")
+    memory = tools.memory
+    pg_family(tools)
+    (family,) = consolidate.families(tools.index)
+    tools.memory_write("pg-c", PG + "Rewritten by another task.")
+    hook = _ListsDuringMerge(memory)
+    previous = sys.getprofile()
+    sys.setprofile(hook)
+    try:
+        with pytest.raises(PageChangedError):
+            consolidate.commit(memory, family, "merged", "", "")
+    finally:
+        sys.setprofile(previous)
+        hook.withdrawn.set()
+    hook.thread.join(60)
+    assert hook.listed == []
 
 
 def test_a_restore_waits_for_its_merge_to_be_committed(tmp_path: Path) -> None:

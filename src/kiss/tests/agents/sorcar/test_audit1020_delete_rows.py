@@ -254,6 +254,9 @@ class TestDeleteRows:
         sub-task commits once the deletion has asked for ``BEGIN
         IMMEDIATE``; the sub-task is then in the tree the deletion
         removes, not left behind pointing at a parent that is gone.
+        The row names no owner, so no process runs its task: one that a
+        live process runs keeps the whole tree
+        (``test_delete_chat_task.TestTaskOfAnotherProcess``).
         """
         parent, chat_id = th._add_task("parent")
         peer = sqlite3.connect(str(th._DB_PATH), timeout=30)

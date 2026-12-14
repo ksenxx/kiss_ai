@@ -47,6 +47,7 @@ from typing import Any
 
 import pytest
 
+from kiss.agents.sorcar import web_stealth
 from kiss.agents.sorcar import web_use_tool as wut
 from kiss.agents.sorcar.web_use_tool import WebUseTool
 from kiss.core.tool_interrupt import ToolCallInterrupted, inject_async_exception
@@ -463,6 +464,39 @@ def test_find_live_page_gives_up_on_an_unknown_target(tool, service, monkeypatch
         tool._find_live_page("no-such-target")
 
 
+@posix_only("the browser is frozen with SIGSTOP")
+def test_find_live_page_gives_up_at_its_deadline_whatever_the_tabs_of_a_silent_browser(
+    tool, service, monkeypatch
+):
+    """A browser that answers for none of its tabs is waited for once, not once per tab.
+
+    The deadline was looked at after a whole scan, and each tab of a
+    browser that does not answer takes the scan a CDP timeout: with four
+    tabs the 0.5 s search took twelve seconds.  Looked at before each
+    tab only, it left the tab asked last its whole CDP timeout: the
+    0.5 s search took three seconds.
+    """
+    svc, _printer = service
+    tool.show_browser()
+    for _ in range(3):
+        tool._find_live_page(svc.open_for_agent().target_id)
+    monkeypatch.setattr(wut, "_LIVE_PAGE_TIMEOUT", 0.5)
+    pid = _daemon_browser_pid(tool)
+    os.kill(pid, signal.SIGSTOP)
+    resume = threading.Timer(60, os.kill, args=(pid, signal.SIGCONT))
+    resume.daemon = True
+    resume.start()
+    try:
+        started = time.monotonic()
+        with pytest.raises(RuntimeError, match="did not show up"):
+            tool._find_live_page("no-such-target")
+        elapsed = time.monotonic() - started
+    finally:
+        resume.cancel()
+        os.kill(pid, signal.SIGCONT)
+    assert elapsed < wut._CDP_CALL_TIMEOUT_SECS, f"the search took {elapsed:.1f}s"
+
+
 def test_tab_browser_hides_its_headless_user_agent(tool, service, server):
     """The daemon's browser (headless on a server) must not announce ``HeadlessChrome``
     to sites, or the user would meet bot challenges in every streamed tab."""
@@ -621,6 +655,100 @@ def test_a_followed_popup_that_crashed_is_closed_on_leaving_and_on_reattach(tool
     assert tool.go_to_url(f"{server}/inert").startswith("Page:")
     _wait(lambda: popup not in svc._pages, "crashed popup closed for the new tab")
     assert first in svc._pages and tool._live_tab in svc._pages
+
+
+def _crash_as_asked_about(
+    svc: BrowserTabService, tab_id: str, page: Any, crashed: threading.Event, args: dict[str, Any]
+) -> bool:
+    """Pause matcher: crash *page*, the Browser tab *tab_id*, once, and tell its listeners."""
+    if args["page"] is page and not crashed.is_set():
+        crashed.set()
+        with page.expect_event("crash"):
+            svc.navigate(tab_id, "go", "chrome://crash")
+    return False
+
+
+def test_a_tab_that_crashes_while_the_tool_switches_to_it_is_not_its_page(tool, service, server):
+    """A tab whose renderer crashes as the tool adopts it is refused: the tool stays where it was.
+
+    The crash handler acted on the tool's page alone, which the tab
+    became only after the browser had been asked about it: a crash on
+    the way went unheard, and every later call was made on a page that
+    answers nothing.  Refused, it took the page the tool was on with
+    it: the next call went on in another tab or browser.
+    """
+    svc, _printer = service
+    tool.show_browser()
+    first = tool._page
+    known = set(svc._pages)
+    tool.go_to_url(f"{server}/form")
+    tool.click(2)
+    _wait(lambda: tool._page.url == f"{server}/inert", "popup adopted")
+    popup = tool._page
+    tab_id = _wait(lambda: next(iter(set(svc._pages) - known), None), "popup registered")
+    pages = tool._context.pages
+    assert tool.go_to_url(f"tab:{pages.index(first)}").startswith("Page: Form")
+    crashed = threading.Event()
+    crash = functools.partial(_crash_as_asked_about, svc, tab_id, popup, crashed)
+    with Pause(WebUseTool._target_id.__code__, crash):
+        reply = tool.go_to_url(f"tab:{pages.index(popup)}")
+    assert crashed.is_set()
+    assert reply == f"Error navigating to tab:{pages.index(popup)}: The tab crashed."
+    assert tool._page is first and tool.get_page_content().startswith("Page: Form")
+
+
+def _crash_only_tab_as_first_asked_about(
+    svc: BrowserTabService, crashed: threading.Event, args: dict[str, Any]
+) -> bool:
+    """Pause matcher: crash the service's only tab, once, as the tool asks which page it is."""
+    if not crashed.is_set():
+        ((tab_id, rec),) = svc._pages.items()
+        page = args["page"]
+        info = page.context.new_cdp_session(page).send("Target.getTargetInfo")
+        if info["targetInfo"]["targetId"] == rec.target_id:
+            crashed.set()
+            with page.expect_event("crash"):
+                svc.navigate(tab_id, "go", "chrome://crash")
+    return False
+
+
+def test_a_tab_that_crashes_while_the_tool_looks_for_it_is_not_picked_up(tool, service, server):
+    """A new tab whose renderer crashes while the tool looks for its page is closed, not adopted.
+
+    The crash handler was armed when the page was adopted, after the
+    search had asked the browser which page it is: the browser names a
+    crashed page all the same, the crash went unheard, and the switch
+    was announced on a page that answers nothing.
+    """
+    svc, _printer = service
+    crashed = threading.Event()
+    crash = functools.partial(_crash_only_tab_as_first_asked_about, svc, crashed)
+    with Pause(WebUseTool._target_id.__code__, crash):
+        reply = tool.show_browser()
+    assert crashed.is_set() and reply.endswith(": The tab crashed.")
+    _wait(lambda: not svc._pages, "crashed tab closed")
+    assert tool.go_to_url(f"{server}/inert").startswith("Page:")
+
+
+def test_a_tab_that_crashed_in_the_background_is_not_the_one_to_go_on_in(tmp_path, server):
+    """With the tool's tab closed, browsing goes on in a fresh page, not in a crashed tab.
+
+    The newest tab still open was taken, crashed or not: its crash, in
+    the background, had been heard and forgotten.
+    """
+    tool = WebUseTool(user_data_dir=str(tmp_path / "profile"))
+    try:
+        tool.go_to_url(f"{server}/form")
+        crashed = tool._context.new_page()
+        assert tool.go_to_url("tab:1").startswith("Page:")
+        assert tool.go_to_url("tab:0").startswith("Page: Form")
+        with crashed.expect_event("crash"), pytest.raises(web_stealth.playwright_api().Error):
+            crashed.goto("chrome://crash")
+        tool._page.close()
+        assert tool.go_to_url(f"{server}/inert").startswith("Page:")
+        assert tool._page is not crashed
+    finally:
+        tool.close()
 
 
 def test_user_navigation_in_the_tab_is_what_comes_back_headless(tool, service, server):
@@ -1603,3 +1731,102 @@ def test_a_tool_attached_to_the_users_chrome_leaves_it_running_for_a_hand_off_ta
         chrome.stop()
     assert tool._page.url == f"{server}/cookies" and not tool._live
     assert SESSION_COOKIE not in tool.get_page_content(text_only=True)
+
+
+@pytest.mark.parametrize("attaching", [False, True], ids=["letting-go", "attaching"])
+def test_a_stop_never_leaves_the_users_chrome_taken_for_the_tools_own(
+    tool, service, server, attaching
+):
+    """Whatever a Stop leaves the tool holding of an attached Chrome is marked as the user's.
+
+    The mark went first when the tool let go (a Stop in the disconnect
+    left the user's page and context looking like a browser the tool had
+    launched: driven on as its own, its context closed by the next
+    close) and came last when it attached.  The Stop lands in the
+    disconnect, or while the tool takes the context of the tab it
+    adopts: the one step between the mark's old place and what it marks
+    that a Stop can be aimed at without replacing code.
+    """
+    chrome = _UserChrome(_dead_port())
+    try:
+        chrome.launch()
+        chrome.new_page(f"{server}/inert")
+        url = f"http://localhost:{chrome.port}"
+        entered = web_stealth.playwright_api().Page.context.fget if attaching else wut._cdp_call
+        if not attaching:
+            assert tool.attach_to_chrome(url).startswith("Page:")
+        fired = threading.Event()
+        with (
+            Pause(entered.__code__, functools.partial(_stop_once, fired)),
+            pytest.raises(ToolCallInterrupted),
+        ):
+            tool.attach_to_chrome(url) if attaching else tool.close_browser()
+        assert fired.is_set()
+        assert tool._browser is not None and tool._attached_url == url
+        assert tool.close_browser().startswith("Browser closed.")
+        assert tool._attached_url is None and tool._browser is None and tool._context is None
+        assert chrome.is_connected()
+        assert tool.attach_to_chrome(url).startswith("Page:")
+    finally:
+        chrome.stop()
+
+
+@pytest.mark.parametrize(
+    ("switching", "resuming"),
+    [
+        (WebUseTool._kill_browser_process, WebUseTool._restore_session),
+        (WebUseTool._live_connected, WebUseTool._restore_session),
+        (WebUseTool._live_connected, WebUseTool._goto),
+    ],
+    ids=["close", "restore", "navigation"],
+)
+def test_a_stop_during_a_switch_or_while_its_session_comes_back_loses_none_of_it(
+    tool, service, server, switching, resuming
+):
+    """A Stop landing between the two browsers of a switch leaves the session to the next call.
+
+    The session was this call's alone once the browser it was read from
+    had closed: a Stop at the end of that close, or while the Browser
+    tab was attached, lost the login and the page.  The session a
+    switch left behind was likewise let go of before it was back: a
+    second Stop, while its cookies or its page came back, lost it too.
+    """
+    tool.go_to_url(f"{server}/login")
+    tool.go_to_url(f"{server}/cookies")
+    for entered in (switching, resuming):
+        fired = threading.Event()
+        with (
+            Pause(entered.__code__, functools.partial(_stop_once, fired)),
+            pytest.raises(ToolCallInterrupted),
+        ):
+            tool.show_browser() if entered is not resuming else tool.get_page_content()
+        assert fired.is_set()
+        assert not tool._live and tool._stranded_session is not None
+    assert SESSION_COOKIE in tool.get_page_content(text_only=True)
+    assert tool._page.url == f"{server}/cookies" and tool._stranded_session is None
+
+
+@pytest.mark.parametrize("visible", [True, False], ids=["into the tab", "out of the tab"])
+def test_a_stop_while_the_page_of_a_switch_reopens_leaves_it_to_the_next_call(
+    tool, service, server, visible
+):
+    """A Stop on the page's way into the other browser of a switch loses neither it nor the login.
+
+    The session was let go of once the other browser had its cookies:
+    a Stop while its page opened there left that browser on a blank
+    page, with nothing to say which page it had been.
+    """
+    tool.go_to_url(f"{server}/login")
+    tool.go_to_url(f"{server}/cookies")
+    if not visible:
+        assert SESSION_COOKIE in tool.show_browser()
+    fired = threading.Event()
+    with (
+        Pause(WebUseTool._open_url.__code__, functools.partial(_stop_once, fired)),
+        pytest.raises(ToolCallInterrupted),
+    ):
+        tool.show_browser(visible)
+    assert fired.is_set()
+    assert not tool._live and tool._stranded_session is not None
+    assert SESSION_COOKIE in tool.get_page_content(text_only=True)
+    assert tool._page.url == f"{server}/cookies" and tool._stranded_session is None

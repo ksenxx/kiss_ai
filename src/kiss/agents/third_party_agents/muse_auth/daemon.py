@@ -44,16 +44,18 @@ from urllib.parse import urlparse, urlsplit, urlunsplit
 
 import requests
 import urllib3.connection
-from requests.adapters import HTTPAdapter
 from urllib3 import connectionpool
 
+from kiss.agents.third_party_agents.muse_auth import bounded_http
 from kiss.agents.third_party_agents.muse_auth._common import (
+    HOST_PORT_RE,
     PATH_CREDENTIAL_PLACEHOLDER,
     PROTOCOL_VERSION,
     SURROGATE_PREFIX,
     _is_ip_literal,
     canonical_host,
     canonical_host_entry,
+    listener_alive,
     muse_auth_dir,
     recv_frame,
     scratch_root,
@@ -75,11 +77,6 @@ from kiss.core.file_lock import lock_exclusive, unlock
 
 _HOP_HEADERS = ("connection", "keep-alive", "transfer-encoding", "content-length", "host")
 _UNDECODED_HEADERS = ("content-encoding", "transfer-encoding", "content-length")
-
-
-# The bracket alternative accepts any IPv6 spelling; the bracket
-# contents are validated as a real IP by _valid_host_part.
-_PORT_SUFFIX_RE = re.compile(r"(?P<host>\[[^\]]+\]|[^:]+):(?P<port>[0-9]{1,5})")
 
 
 def _valid_host_part(host_part: str) -> bool:
@@ -119,7 +116,8 @@ def _invalid_hosts_reason(hosts: Any) -> str:
         if not isinstance(host, str):
             return f"invalid enrollment host {str(host)[:80]!r}"
         candidate = host.strip().lower()
-        pinned = _PORT_SUFFIX_RE.fullmatch(candidate)
+        # The bracket contents are validated as a real IP by _valid_host_part.
+        pinned = HOST_PORT_RE.fullmatch(candidate)
         if pinned:
             if int(pinned.group("port")) > 65535:
                 return f"invalid enrollment host {str(host)[:80]!r}"
@@ -205,20 +203,6 @@ def _scrub_credential_bytes(body: bytes, value: str, replacement: str) -> bytes:
     decoded = body.decode("latin-1")
     scrubbed = _credential_regex(value).sub(replacement, decoded)
     return scrubbed.encode("latin-1")
-
-
-def _scrub_url_path_token(url: str, value: str, replacement: str) -> str:
-    """Replace every spelling of *value* in *url* with *replacement*.
-
-    Args:
-        url: Absolute URL (e.g. a redirect target).
-        value: The real credential value.
-        replacement: The surrogate or placeholder to substitute.
-
-    Returns:
-        The normalized URL.
-    """
-    return _scrub_credential_text(url, value, replacement)
 
 
 def _path_credential_url(url: str, surrogate: str, value: str) -> str:
@@ -345,6 +329,98 @@ def _spliced_url(
     return url
 
 
+def _time_left(deadline: float) -> float:
+    """Return the seconds left for the next hop of a boundary request.
+
+    The client waits for the reply only a little longer than the
+    request's timeout and may then retry, so the timeout is a budget
+    for the whole redirect chain: a hop that got the full timeout again
+    could start (and write) after the caller had given up.
+
+    Args:
+        deadline: ``time.monotonic()`` value the request must end by.
+
+    Returns:
+        The remaining seconds, which is the hop's timeout.
+
+    Raises:
+        requests.Timeout: When the deadline has passed; no hop starts.
+    """
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise requests.Timeout("the request ran out of time before its next hop")
+    return left
+
+
+def _send_hop(
+    session: requests.Session,
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    body: bytes | None,
+    deadline: float,
+) -> requests.Response:
+    """Send one hop of a boundary request and read its whole answer by *deadline*.
+
+    The timeout of a request bounds each read of its socket, not the
+    answer: an API that sent its body a little at a time kept the
+    request, and the worker serving it, for as long as it liked.  The
+    body is therefore read here as it arrives, and the time is checked
+    after each piece.  What is read without coming back here (the
+    answer's head, a redirect's body, the start of an encoded body)
+    ends with the session's deadline, which shuts the connection down
+    (:func:`~.bounded_http.session_within`).
+
+    Args:
+        session: The session to send on.
+        method: HTTP method.
+        url: The URL to send to, the credential spliced in.
+        headers: Outgoing headers.
+        body: Request body bytes, or None.
+        deadline: ``time.monotonic()`` value the request must end by.
+
+    Returns:
+        The response, its body read (redirects are not followed).
+
+    Raises:
+        requests.Timeout: When *deadline* has passed before the hop
+            starts or before its body is whole.
+    """
+    resp = session.request(
+        method,
+        url,
+        headers=headers,
+        data=body,
+        timeout=_time_left(deadline),
+        allow_redirects=False,
+        stream=True,
+    )
+    pieces: list[bytes] = []
+    # The socket the answer comes on (see _GatedSendMixin.endheaders);
+    # none when the hop was sent without the send gate.
+    sock: socket.socket | None = getattr(_SEND_GATE, "sock", None)
+    try:
+        while True:
+            # Each read may take the time that is left, not the hop's
+            # whole timeout again: an answer that stalls part-way ends
+            # at the deadline like one that trickles.  (The socket of an
+            # answer read to its end may be closed already.)
+            left = _time_left(deadline)
+            if sock is not None and sock.fileno() != -1:
+                sock.settimeout(left)
+            piece = resp.raw.read1(1 << 16, decode_content=True)
+            if not piece:
+                break
+            pieces.append(piece)
+    finally:
+        # A body read whole has given its connection back already; one
+        # that was not takes its connection with it.
+        resp.close()
+    resp._content = b"".join(pieces)
+    resp._content_consumed = True  # type: ignore[attr-defined]
+    return resp
+
+
 class _CredentialRotatedError(Exception):
     """The pinned credential generation changed before the head write.
 
@@ -364,8 +440,11 @@ class _CredentialRotatedError(Exception):
 _SEND_GATE = threading.local()
 
 
-class _GatedSendMixin(urllib3.connection.HTTPConnection):
+class _GatedSendMixin(bounded_http.WatchedConnection):
     """Connection mixin: emit the request head under the send gate.
+
+    The connection's socket ends with the deadline of the request it is
+    made for (:class:`~.bounded_http.WatchedConnection`).
 
     ``urllib3`` composes the whole request head (request line — which
     carries path/query-placed credentials — plus all headers) via
@@ -407,6 +486,10 @@ class _GatedSendMixin(urllib3.connection.HTTPConnection):
             # Plain-HTTP pools connect lazily inside send(); do the
             # DNS/TCP setup now, before the gate takes the vault lock.
             self.connect()
+        # The socket the answer will come on, for the reads of _send_hop
+        # (http.client takes it from the connection when the answer
+        # says the connection closes after it).
+        _SEND_GATE.sock = self.sock
         with gate():
             super().endheaders(message_body, encode_chunked=encode_chunked)
 
@@ -433,21 +516,10 @@ class _GatedHTTPSConnectionPool(connectionpool.HTTPSConnectionPool):
     ConnectionCls = _GatedHTTPSConnection  # pyright: ignore[reportAssignmentType]
 
 
-class _GatedSendAdapter(HTTPAdapter):
+class _GatedSendAdapter(bounded_http.WatchedAdapter):
     """Requests adapter whose connections honor the send gate."""
 
-    def init_poolmanager(self, *args: Any, **kwargs: Any) -> None:
-        """Build the pool manager, then swap in the gated pool classes.
-
-        Args:
-            *args: Positional pool-manager options from HTTPAdapter.
-            **kwargs: Keyword pool-manager options from HTTPAdapter.
-        """
-        super().init_poolmanager(*args, **kwargs)
-        self.poolmanager.pool_classes_by_scheme = {
-            "http": _GatedHTTPConnectionPool,
-            "https": _GatedHTTPSConnectionPool,
-        }
+    pools = {"http": _GatedHTTPConnectionPool, "https": _GatedHTTPSConnectionPool}
 
 
 def _peer_uid(conn: socket.socket) -> int:
@@ -481,7 +553,6 @@ class MuseAuthDaemon:
             hosts_provider=self.vault.enrolled_hosts,
             insecure_hosts_provider=self.vault.enrolled_insecure_hosts,
         )
-        self._server: socket.socket | None = None
         self._stop = threading.Event()
 
     def _handle(self, request: dict[str, Any]) -> dict[str, Any]:
@@ -507,7 +578,7 @@ class MuseAuthDaemon:
         if op == "store_credentials":
             return self._store_credentials(request)
         if op == "clear_credentials":
-            self.vault.clear(request["service"])
+            self.vault.clear(request["service"], request.get("generation"))
             return {"ok": True}
         if op == "generation":
             return {"ok": True, "generation": self.vault.generation(request["service"])}
@@ -519,9 +590,10 @@ class MuseAuthDaemon:
                 return {"ok": False, "error": f"service '{service}' is not enrolled in the vault"}
         if op == "mint_surrogate":
             service = request["service"]
-            if not self.vault.has_credentials(service):
+            try:
+                return {"ok": True, "surrogate": self.vault.mint_surrogate(service)}
+            except KeyError:
                 return {"ok": False, "error": f"service '{service}' is not enrolled in the vault"}
-            return {"ok": True, "surrogate": self.vault.mint_surrogate(service)}
         if op == "grant":
             grant_id = self.sentinel.add_grant(
                 request["service"],
@@ -644,6 +716,12 @@ class MuseAuthDaemon:
             Sentinel refuses, or ``{"ok": False, "error": ...}`` on
             surrogate/credential problems.
         """
+        # The request's time budget runs from where its caller started it
+        # (``deadline``: the monotonic clock is the machine's), so the
+        # wait for a worker spends it, and a slow credential resolution
+        # (a token exchange) too.  A frame without one starts it here.
+        budget_end = time.monotonic() + float(request.get("timeout", 120.0))
+        deadline = min(budget_end, float(request.get("deadline", budget_end)))
         headers = {str(k): str(v) for k, v in request.get("headers", {}).items()}
         surrogate = ""
         for key, value in headers.items():
@@ -756,7 +834,7 @@ class MuseAuthDaemon:
                 url,
                 out_headers,
                 body,
-                float(request.get("timeout", 120.0)),
+                deadline,
                 placement=placement,
                 cred_name=cred_name,
                 cred_value=cred_value,
@@ -816,7 +894,7 @@ class MuseAuthDaemon:
         url: str,
         headers: dict[str, str],
         body: bytes | None,
-        timeout: float,
+        deadline: float,
         placement: str = "header",
         cred_name: str = "Authorization",
         cred_value: str = "",
@@ -840,7 +918,9 @@ class MuseAuthDaemon:
             headers: Outgoing headers (for header placement, including
                 the real credential).
             body: Request body bytes, or None.
-            timeout: Per-request timeout in seconds.
+            deadline: ``time.monotonic()`` value the whole chain must
+                end by: each hop gets the time left as its timeout and
+                none starts after it (:func:`_time_left`).
             placement: ``"header"`` (credential in *cred_name* header),
                 ``"query"`` (credential spliced into the URL query as
                 ``cred_name=cred_value`` just before each send), or
@@ -864,44 +944,48 @@ class MuseAuthDaemon:
         # The boundary must be immune to ambient environment configs:
         # an HTTP(S)_PROXY would re-route credentialed requests through
         # an unauthorized intermediary and a ~/.netrc would overwrite
-        # the swapped Authorization header after the swap.
-        session = requests.Session()
-        session.trust_env = False
+        # the swapped Authorization header after the swap; the session is
+        # (bounded_http.session_within).  Its connections end at the
+        # request's deadline wherever the exchange is: a head that
+        # trickles, a redirect's body that requests reads by itself and
+        # an encoded body that urllib3 reads in a loop of its own never
+        # come back to _send_hop's look at the clock.
         # Gated connections: every send in this session re-checks the
         # pinned credential generation under the vault lock at the
         # instant the request head is written to the connected socket
         # (see _GatedSendMixin), so a rotation that completes during
         # connection setup — DNS, TCP, TLS — aborts the request instead
         # of emitting the old-generation credential.
-        session.mount("http://", _GatedSendAdapter())
-        session.mount("https://", _GatedSendAdapter())
-        _SEND_GATE.check = functools.partial(self._generation_gate, service, generation)
-        try:
-            return self._send_and_follow(
-                session,
-                service,
-                method,
-                url,
-                headers,
-                body,
-                timeout,
-                placement,
-                cred_name,
-                cred_value,
-                generation,
-                path_surrogate,
+        with bounded_http.session_within(_time_left(deadline), _GatedSendAdapter) as session:
+            _SEND_GATE.check = functools.partial(
+                self._generation_gate, service, generation, deadline
             )
-        except _CredentialRotatedError:
-            return (
-                f"the '{service}' credential changed mid-request; "
-                "re-connect the agent backend and retry"
-            )
-        finally:
-            _SEND_GATE.check = None
+            try:
+                return self._send_and_follow(
+                    session,
+                    service,
+                    method,
+                    url,
+                    headers,
+                    body,
+                    deadline,
+                    placement,
+                    cred_name,
+                    cred_value,
+                    generation,
+                    path_surrogate,
+                )
+            except _CredentialRotatedError:
+                return (
+                    f"the '{service}' credential changed mid-request; "
+                    "re-connect the agent backend and retry"
+                )
+            finally:
+                _SEND_GATE.check = _SEND_GATE.sock = None
 
     @contextlib.contextmanager
-    def _generation_gate(self, service: str, generation: str | None) -> Any:
-        """Hold the vault lock and re-check a request's pinned generation.
+    def _generation_gate(self, service: str, generation: str | None, deadline: float) -> Any:
+        """Hold the vault lock and re-check a request's pinned generation and its time.
 
         The transport writes the credential-bearing request head inside
         this context (see :class:`_GatedSendMixin`): the check and the
@@ -910,14 +994,22 @@ class MuseAuthDaemon:
         before the check (aborting the request) or after the credential
         bytes were emitted — never in between.
 
+        The request's time is checked here too, the last moment before
+        the head is written: the connection setup and the wait for the
+        lock come after the check that started the hop, and a head
+        written after them could reach the API when the caller had
+        already given up (and retried).
+
         Args:
             service: Connector service name.
             generation: The vault generation the request is pinned to;
                 ``None`` skips the check (nothing was resolved).
+            deadline: ``time.monotonic()`` value the request must end by.
 
         Raises:
             _CredentialRotatedError: When the credential was replaced
                 after this request was authorized.
+            requests.Timeout: When *deadline* has passed.
 
         Yields:
             None while the vault lock is held.
@@ -925,6 +1017,7 @@ class MuseAuthDaemon:
         with self.vault.locked():
             if generation is not None and self.vault.generation(service) != generation:
                 raise _CredentialRotatedError(service)
+            _time_left(deadline)
             yield
 
     def _send_and_follow(
@@ -935,7 +1028,7 @@ class MuseAuthDaemon:
         url: str,
         headers: dict[str, str],
         body: bytes | None,
-        timeout: float,
+        deadline: float,
         placement: str,
         cred_name: str,
         cred_value: str,
@@ -955,7 +1048,7 @@ class MuseAuthDaemon:
                 already authorized by Sentinel).
             headers: Outgoing headers.
             body: Request body bytes, or None.
-            timeout: Per-request timeout in seconds.
+            deadline: ``time.monotonic()`` value the chain must end by.
             placement: ``"header"``, ``"query"``, or ``"path"``.
             cred_name: Header or query parameter carrying the credential.
             cred_value: The real credential value.
@@ -982,14 +1075,7 @@ class MuseAuthDaemon:
             # window.  The lock is never held across a response wait,
             # so a peer-triggered rotation cannot deadlock.
             sent = _spliced_url(url, placement, cred_name, cred_value, path_surrogate)
-            resp = session.request(
-                method,
-                sent,
-                headers=headers,
-                data=body,
-                timeout=timeout,
-                allow_redirects=False,
-            )
+            resp = _send_hop(session, method, sent, headers, body, deadline)
             # The credential stays pinned to the origin of the initially
             # authorized request for the WHOLE redirect chain: comparing
             # against the immediately previous hop would let an
@@ -1018,7 +1104,7 @@ class MuseAuthDaemon:
                     # copy of the real credential (raw or any
                     # percent-encoded spelling) back to the surrogate
                     # marker; authorized pinned-origin hops re-inject it.
-                    next_url = _scrub_url_path_token(next_url, path_token, path_surrogate)
+                    next_url = _scrub_credential_text(next_url, path_token, path_surrogate)
                 next_parsed = urlparse(next_url)
                 next_host = canonical_host(next_parsed.hostname or "")
                 # Same ORIGIN (scheme, host, and effective port) as the
@@ -1037,7 +1123,7 @@ class MuseAuthDaemon:
                 # above; scrub again as defense in depth).
                 display_next = next_url
                 if placement == "path":
-                    display_next = _scrub_url_path_token(
+                    display_next = _scrub_credential_text(
                         display_next.replace(path_surrogate, PATH_CREDENTIAL_PLACEHOLDER),
                         path_token,
                         PATH_CREDENTIAL_PLACEHOLDER,
@@ -1092,14 +1178,7 @@ class MuseAuthDaemon:
                             headers[cred_name] = cred_value
                 url = next_url
                 sent = _spliced_url(url, placement, cred_name, cred_value, path_surrogate)
-                resp = session.request(
-                    method,
-                    sent,
-                    headers=headers,
-                    data=body,
-                    timeout=timeout,
-                    allow_redirects=False,
-                )
+                resp = _send_hop(session, method, sent, headers, body, deadline)
             return resp
 
     def _serve_connection(self, conn: socket.socket) -> None:
@@ -1161,15 +1240,12 @@ class MuseAuthDaemon:
         lock_file = open(state_dir / "daemon.lock", "a+b")
         lock_exclusive(lock_file)
         try:
-            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            try:
-                probe.connect(str(path))
-                probe.close()
+            # A busy listener (full accept backlog) is alive too: only
+            # a path nobody listens on is stale and may be unlinked.
+            if listener_alive(path):
                 return
-            except OSError:
-                probe.close()
-                with contextlib.suppress(OSError):
-                    path.unlink()
+            with contextlib.suppress(OSError):
+                path.unlink()
             server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             server.bind(str(path))
             os.chmod(path, 0o600)
@@ -1179,7 +1255,6 @@ class MuseAuthDaemon:
             unlock(lock_file)
             lock_file.close()
         server.settimeout(0.5)
-        self._server = server
         # Sweep abandoned candidate-validation scratch files at startup
         # (a validation caller killed before its finally ran would have
         # left one) and periodically thereafter, so a scratch secret's
@@ -1203,22 +1278,27 @@ class MuseAuthDaemon:
                     conn, _ = server.accept()
                 except TimeoutError:
                     continue
-                if not slots.acquire(blocking=False):
+                # A connection that arrives after the stop is not
+                # served: the process is about to exit under it.
+                if self._stop.is_set() or not slots.acquire(blocking=False):
                     conn.close()
                     continue
                 threading.Thread(
                     target=self._serve_with_slot, args=(conn, slots), daemon=True
                 ).start()
         finally:
-            server.close()
-            # Only this daemon's own socket file is removed.  A daemon
-            # leaving on its own (state directory gone) holds no lock,
-            # so a successor spawned by a client that already saw the
-            # dead listener may have unlinked and re-bound the path;
-            # unlinking blindly would take the successor's socket down.
+            # Only this daemon's own socket file is removed, and BEFORE
+            # the listener closes.  A successor binds only once its
+            # probe finds no listener here, so while this one is open
+            # the path is still this daemon's (the open socket also
+            # keeps its inode number from being reused).  Closing first
+            # let a successor unlink the dead path and bind its own
+            # between the close and this unlink, which then took the
+            # successor's live socket down.
             with contextlib.suppress(OSError):
                 if path.stat().st_ino == bound_inode:
                     path.unlink()
+            server.close()
 
     def _serve_with_slot(self, conn: socket.socket, slots: threading.BoundedSemaphore) -> None:
         """Serve one connection then release its worker slot.

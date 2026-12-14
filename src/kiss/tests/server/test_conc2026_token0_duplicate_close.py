@@ -61,8 +61,8 @@ class _ReopenAfterAbsentClose:
         self._tab_id = tab_id
         self.fired = False
 
-    def __call__(self, tab_id: str) -> int:
-        result: int = self._real(tab_id)
+    def __call__(self, tab_id: str, save: bool = True) -> int:
+        result: int = self._real(tab_id, save)
         if tab_id == self._tab_id and result == 0 and not self.fired:
             self.fired = True
             self._reopen()
@@ -294,11 +294,11 @@ class TestToken0DuplicateClose(_Base):
         real_close = self.server.tab_registry.close_tab
         real_update = self.server._registry_update_tab
 
-        def gated_close(tab_id: str) -> int:
+        def gated_close(tab_id: str, save: bool = True) -> int:
             if tab_id == "t" and threading.current_thread().name == "f1-close":
                 close_at_registry.set()
                 assert replay_published.wait(10)
-            return real_close(tab_id)
+            return real_close(tab_id, save)
 
         def gated_update(tab_id: str, **kwargs: Any) -> int:
             result = real_update(tab_id, **kwargs)

@@ -29,13 +29,19 @@ and the runner's own task-thread sites directly.
 
 from __future__ import annotations
 
+import asyncio
+import faulthandler
 import subprocess
 import sys
 import threading
 from collections.abc import Callable
+from concurrent.futures import Future as ConcurrentFuture
+from functools import partial
 from typing import Any
 
 import pytest
+from websockets.asyncio.client import connect
+from websockets.asyncio.server import ServerConnection, serve
 
 from kiss.agents.sorcar.persistence import TASK_USAGE_LOCK
 from kiss.core.locked import locked_call
@@ -205,8 +211,13 @@ def run_hammer(name: str) -> None:
 
 def _hammer_isolated(name: str) -> None:
     """Run :func:`run_hammer` for *name* in a child process and relay its verdict."""
+    _run_isolated(f"run_hammer({name!r})")
+
+
+def _run_isolated(call: str) -> None:
+    """Run *call*, a call of a function of this module, in a child process and relay its verdict."""
     proc = subprocess.run(
-        [sys.executable, "-c", f"import {__name__} as m; m.run_hammer({name!r})"],
+        [sys.executable, "-c", f"import {__name__} as m; m.{call}"],
         capture_output=True, text=True, timeout=120, check=False,
     )
     assert proc.returncode == 0, proc.stderr[-3000:]
@@ -323,3 +334,77 @@ def test_a_stop_as_the_bash_flush_timer_starts_still_sends_the_output() -> None:
         event.get("text", "") for event in printer.emitted if event.get("type") == "system_output"
     )
     assert "second\n" in sent
+
+
+async def _serve_page(
+    printer: WebPrinter, endpoints: asyncio.Queue[ServerConnection], endpoint: ServerConnection,
+) -> None:
+    """Connection handler: *endpoint* is a local page of *printer* until it closes."""
+    printer.add_client(endpoint, local=True)
+    await endpoints.put(endpoint)
+    await endpoint.wait_closed()
+    printer.remove_client(endpoint)
+
+
+def _send_under_profile(
+    printer: WebPrinter, endpoint: ServerConnection, profile: Any, raised: list[BaseException],
+) -> None:
+    """Thread body: hand a send to *endpoint* over under the profile hook, noting what it raises."""
+    sys.setprofile(profile)
+    try:
+        printer._schedule_send(endpoint, "one")
+    except BaseException as exc:  # noqa: BLE001 — the injected Stop is expected
+        raised.append(exc)
+    finally:
+        sys.setprofile(None)
+
+
+async def _stop_in_send_hand_off(left: bool) -> None:
+    """Stop a sender where it has taken the lock of its send's future (*left*: to cancel it)."""
+    printer = WebPrinter()
+    printer._loop = asyncio.get_running_loop()
+    endpoints: asyncio.Queue[ServerConnection] = asyncio.Queue()
+    async with serve(partial(_serve_page, printer, endpoints), "127.0.0.1", 0) as server:
+        port = next(iter(server.sockets)).getsockname()[1]
+        async with connect(f"ws://127.0.0.1:{port}") as client:
+            endpoint = await endpoints.get()
+            if left:  # as when the page's handler ended under a fan-out that had picked it
+                printer.remove_client(endpoint)
+            taker = ConcurrentFuture.cancel if left else ConcurrentFuture.add_done_callback
+            profile = stop_as_it_takes_its_lock(taker, WebPrinter._schedule_send)
+            raised: list[BaseException] = []
+            sender = threading.Thread(
+                target=_send_under_profile, args=(printer, endpoint, profile, raised), daemon=True,
+            )
+            sender.start()
+            await asyncio.to_thread(sender.join)
+            assert [type(exc) for exc in raised] == [KeyboardInterrupt]
+            if left:
+                return
+            assert await client.recv() == "one"
+            while printer._pending_sends[endpoint]:
+                await asyncio.sleep(0.01)
+            assert printer._send_backlog[endpoint] == 0
+
+
+def run_stopped_send(left: bool) -> None:
+    """Child-process body of the test below; a loop that is blocked ends it with the stacks."""
+    faulthandler.dump_traceback_later(60, exit=True)
+    asyncio.run(_stop_in_send_hand_off(left))
+
+
+@pytest.mark.parametrize("left", [False, True])
+def test_a_stop_as_a_send_is_handed_over_leaves_the_event_loop_running(left: bool) -> None:
+    """The forced Stop landing where a sender took the lock of its send's future blocks no loop.
+
+    A task thread hands each send to the daemon's event loop and then
+    takes the lock of the send's ``concurrent.futures.Future`` itself:
+    to register the callback that takes the send off the page's
+    backlog, or (*left*) to cancel the send of a page that unregistered
+    meanwhile.  The Stop raised as that ``Condition.__enter__`` returned
+    left the lock held (gh-74174), and the loop, which takes it to chain
+    the send and to complete it, waited for it for good: no page of the
+    daemon was served again.  The send was never taken off the backlog
+    either.  In a child process: a blocked loop cannot be unblocked.
+    """
+    _run_isolated(f"run_stopped_send({left!r})")

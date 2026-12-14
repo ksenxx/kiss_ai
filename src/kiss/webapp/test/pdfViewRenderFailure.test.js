@@ -41,17 +41,30 @@ if (typeof vm.SyntheticModule !== 'function') {
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
+const v8 = require('v8');
 const {JSDOM} = require('jsdom');
 const {settle, waitFor} = require('./simplify2_harness');
+const {
+  installFakeTimers,
+  pendingTimers,
+  fireTimer,
+} = require('./transport_page_helpers');
 
 const MEDIA = path.join(__dirname, '..', 'media');
 
-/** The library's page object: every render() is a task the test settles. */
+// The collector, run by hand to tell what a viewer has let go of.
+v8.setFlagsFromString('--expose-gc');
+const collect = vm.runInNewContext('gc');
+
+/**
+ * The library's page object: every render() is a task the test
+ * settles, which knows its page (`page`) without keeping it.
+ */
 function fakePage(renders) {
   return {
     getViewport: ({scale}) => ({width: 600 * scale, height: 800 * scale}),
     render() {
-      const task = {};
+      const task = {page: new WeakRef(this)};
       task.promise = new Promise((resolve, reject) => {
         task.resolve = resolve;
         task.reject = reject;
@@ -95,7 +108,10 @@ function fakeTransport(win) {
  * A jsdom page running the real pdfView.js over a stand-in pdf.js.
  * `workers` records every Worker the viewer starts (`terminated`, and
  * `emitError` plays a worker that fails to start or dies); `tasks` the
- * library's loading tasks; `resizes` the ResizeObserver callbacks.  With
+ * library's loading tasks; `resizes` the ResizeObserver callbacks and
+ * `observers` the IntersectionObservers (`cb` scrolls a page box in or
+ * out of reach).  With `opts.hungPage` the document loads and its page
+ * never arrives.  With
  * `opts.deadWorker` the library's load and destroy never settle, as
  * pdf.js's do over a worker that answers nothing; with `opts.hungFree`
  * the document loads and only its destroy never settles (a worker that
@@ -145,22 +161,25 @@ function makePage(renders, opts) {
     disconnect() {}
   };
   // Every page box is on screen as soon as it is observed.
+  const observers = [];
   win.IntersectionObserver = class {
     constructor(cb) {
       this.cb = cb;
+      observers.push(this);
     }
     observe(target) {
       this.cb([{target, isIntersecting: true}]);
     }
     disconnect() {}
   };
-  const page = fakePage(renders);
   const doc = {
     numPages: 1,
     getPage: () =>
       opts.badPage
         ? Promise.reject(new Error('Bad page tree'))
-        : Promise.resolve(page),
+        : opts.hungPage
+          ? new Promise(() => {})
+          : Promise.resolve(fakePage(renders)),
   };
   const tasks = [];
   const lib = {
@@ -205,7 +224,7 @@ function makePage(renders, opts) {
     },
   );
   script.runInContext(ctx);
-  return {win, workers, tasks, resizes};
+  return {win, workers, tasks, resizes, observers};
 }
 
 /** The fonts and filter SVGs pdf.js documents have left in *win*. */
@@ -315,22 +334,63 @@ async function testDeadWorker() {
 
   // A worker that dies under a shown document never answers its free
   // either: nothing of the document stays in the page, then or when the
-  // failed viewer is closed.
-  const dying = makePage([]);
+  // failed viewer is closed, and the viewer keeps none of it until
+  // then.  The page was drawn, and is being drawn again for a zoom.
+  const draws = [];
+  const dying = makePage(draws);
   const drawn = mount(dying.win);
   await waitFor(
     () => drawn.holder.querySelector('.pdf-page'),
     'the page is laid out',
   );
   assert.strictEqual(pageResources(dying.win).fonts.length, 1);
+  const box = drawn.holder.querySelector('.pdf-page');
+  const boxes = box.parentNode;
+  const scroller = drawn.holder.querySelector('.pdf-scroller');
+  const held = [draws[0].page, new WeakRef(dying.tasks.pop())];
+  draws[0].resolve();
+  await settle();
+  drawn.holder.querySelector('.pdf-zoom-in').click();
+  assert.strictEqual(draws.length, 2, 'the zoom draws again');
+  assert.ok(box.querySelector('canvas'), 'the first draw is on show');
   dying.workers[0].emitError({message: 'out of memory'});
   assert.ok(drawn.holder.querySelector('.content-binary-note'));
+  assert.strictEqual(boxes.childElementCount, 0, 'no page box is kept');
   assert.deepStrictEqual(
     pageResources(dying.win),
     {fonts: [], filters: []},
     'a dead worker leaves no font or filter SVG in the page',
   );
+  assert.strictEqual(
+    box.querySelector('canvas'),
+    null,
+    'the page that left the screen keeps no bitmap',
+  );
+  // The failed viewer draws nothing any more: a zoom asked the dead
+  // worker for the page again, and a draw answered late leaves the note.
+  // A zoom gesture over the note is the browser's.
+  drawn.holder.querySelector('.pdf-zoom-in').click();
+  draws[1].resolve();
+  await settle();
+  assert.strictEqual(draws.length, 2, 'no draw is asked of a dead worker');
+  assert.ok(drawn.holder.querySelector('.content-binary-note'));
+  assert.strictEqual(drawn.holder.querySelector('canvas'), null);
+  collect();
+  assert.deepStrictEqual(
+    held.map(ref => ref.deref()),
+    [undefined, undefined],
+    'the failed viewer keeps neither the page nor the loading task',
+  );
+  const gesture = new dying.win.WheelEvent('wheel', {
+    ctrlKey: true,
+    deltaY: -10,
+    bubbles: true,
+    cancelable: true,
+  });
+  scroller.dispatchEvent(gesture);
+  assert.strictEqual(gesture.defaultPrevented, false, 'the zoom is not taken');
   drawn.viewer.dispose();
+  assert.strictEqual(drawn.holder.childElementCount, 0, 'the viewer is gone');
   assert.deepStrictEqual(pageResources(dying.win), {fonts: [], filters: []});
 
   // A free that fails leaves the document's resources to the viewer too.
@@ -359,6 +419,61 @@ async function testDeadWorker() {
   await waitFor(() => freed.workers[0].terminated, 'the worker is stopped');
   assert.strictEqual(freed.tasks[0]._transport, null);
   assert.deepStrictEqual(pageResources(freed.win), {fonts: [], filters: []});
+}
+
+/**
+ * A worker that hangs sends no `error` event: the viewer said "Loading"
+ * for ever, or kept a blank page.  One that answers nothing of what it
+ * owes (the document, a page, a draw) for 60 s fails the viewer as a
+ * dead worker does.  A draw the viewer gave up itself is not owed.
+ */
+async function testSilentWorker() {
+  for (const [opts, owed] of [
+    [{deadWorker: true}, 'the document'],
+    [{hungPage: true}, 'a page'],
+    [{}, 'a draw'],
+  ]) {
+    const renders = [];
+    const silent = makePage(renders, opts);
+    const timers = installFakeTimers(silent.win);
+    const {holder, viewer} = mount(silent.win);
+    await waitFor(() => silent.tasks.length === 1, 'the document is asked');
+    await settle();
+    assert.strictEqual(renders.length, owed === 'a draw' ? 1 : 0);
+    const clock = pendingTimers(timers);
+    assert.deepStrictEqual(
+      clock.map(t => t.ms),
+      [60000],
+      'one clock runs while the worker owes ' + owed,
+    );
+    fireTimer(clock[0]);
+    const note = holder.querySelector('.content-binary-note');
+    assert.ok(note, 'the silence fails the viewer: ' + owed);
+    assert.ok(note.textContent.includes('no answer for 60 s'), note.textContent);
+    assert.strictEqual(silent.workers[0].terminated, true, 'worker stopped');
+    assert.strictEqual(holder.querySelector('.pdf-zoom-in').disabled, true);
+    assert.deepStrictEqual(pendingTimers(timers), [], 'no timer is left');
+    // The draw answered after all repaints nothing.
+    if (renders[0]) renders[0].resolve();
+    await settle();
+    assert.strictEqual(holder.querySelector('canvas'), null);
+    assert.strictEqual(holder.querySelectorAll('.content-binary-note').length, 1);
+    viewer.dispose();
+    assert.strictEqual(holder.childElementCount, 0, 'the viewer is gone');
+  }
+
+  // A page scrolled out of reach gives its draw up: no clock runs for
+  // it, and the viewer stays as it is.
+  const renders = [];
+  const away = makePage(renders);
+  const timers = installFakeTimers(away.win);
+  const {holder} = mount(away.win);
+  await waitFor(() => renders.length === 1, 'the page is drawn');
+  const box = holder.querySelector('.pdf-page');
+  away.observers[0].cb([{target: box, isIntersecting: false}]);
+  await settle();
+  assert.deepStrictEqual(pendingTimers(timers), [], 'nothing is owed');
+  assert.strictEqual(holder.querySelector('.content-binary-note'), null);
 }
 
 /**
@@ -533,6 +648,7 @@ async function main() {
     'a draw cancelled by dispose reports no failure',
   );
   await testDeadWorker();
+  await testSilentWorker();
   await testFailedLoad();
   await testKeysStayWithTheirScroller();
   console.log('pdfViewRenderFailure.test.js passed');

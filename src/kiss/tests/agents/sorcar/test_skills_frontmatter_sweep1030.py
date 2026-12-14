@@ -23,6 +23,7 @@ from typing import Any
 
 import pytest
 
+from kiss.agents.sorcar.skill_rules import check_files
 from kiss.agents.sorcar.skills import make_skill_tool, parse_frontmatter
 
 _UNBUILDABLE_FRONTMATTER = [
@@ -97,16 +98,22 @@ def test_an_alias_tree_is_not_a_description(project: Path, description: str, sho
 
 
 def test_a_merge_key_bomb_is_empty_metadata_at_once(tmp_path: Path) -> None:
-    """Audit 2026-11-21 S13/F4: ``<<: [*m, *m]`` doubles a mapping at each level, and
-    ``safe_load`` wrote the pairs out: 20 levels (620 bytes) took a second of CPU and 73 MiB,
-    each further level twice that, wherever skills are discovered.  The loader refuses a
-    block past a budget of merged pairs; the merges metadata would write still load."""
-    levels = ["description: A harmless short description", "m0: &m0 {key: value}"]
-    levels += [f"m{n}: &m{n} {{<<: [*m{n - 1}, *m{n - 1}]}}" for n in range(1, 21)]
+    """Audit 2026-11-21 S13/F4: before PyYAML 6.0.4 ``<<: [*m, *m]`` doubled a mapping at
+    each level, and ``safe_load`` wrote the pairs out: 20 levels (620 bytes) took a second
+    of CPU and 73 MiB, each further level twice that, wherever skills are discovered.  The
+    loader refuses a block past a budget of merged pairs: here 149 mappings that each copy
+    the pairs of the one before, 11,175 in all, on any PyYAML.  The doubling block is read
+    at once whichever PyYAML loads it; the merges metadata would write still load."""
+    head = ["description: A harmless short description", "m0: &m0 {key: value}"]
+    chain = [f"m{n}: &m{n} {{<<: *m{n - 1}, k{n}: 0}}" for n in range(1, 150)]
+    doubling = [f"m{n}: &m{n} {{<<: [*m{n - 1}, *m{n - 1}]}}" for n in range(1, 21)]
     path = tmp_path / "SKILL.md"
-    path.write_text("---\n" + "\n".join(levels) + "\n---\nThe body.\n")
+    path.write_text("---\n" + "\n".join(head + chain) + "\n---\nThe body.\n")
     started = time.process_time()
     assert parse_frontmatter(path) == ({}, "The body.\n")
+    path.write_text("---\n" + "\n".join(head + doubling) + "\n---\nThe body.\n")
+    doubled = parse_frontmatter(path)
+    assert doubled is not None and doubled[1] == "The body.\n"
     assert time.process_time() - started < 0.5
     path.write_text("---\nbase: &base {license: MIT}\nmeta: {<<: *base, name: demo}\n"
                     "both: {<<: [*base, {name: two}]}\n---\nBody.\n")
@@ -135,3 +142,24 @@ def test_a_block_longer_or_deeper_than_metadata_is_empty_metadata_at_once(tmp_pa
     longest = "x" * 16_306
     path.write_text(f"---\nlong: {longest}\ndeep: {'[' * 32}{']' * 32}\n---\nBody.\n")
     assert parse_frontmatter(path) == ({"long": longest, "deep": deepest}, "Body.\n")
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"], ids=["lf", "crlf", "cr"])
+def test_the_install_check_allows_the_block_the_loader_reads(tmp_path: Path, newline: str) -> None:
+    """Audit 2026-12-13 S12-10: the install check had a limit of its own for the block.
+
+    It counted the two ``---`` lines and each ``\\r`` of a file with Windows line ends, which
+    the loader does not, so it refused a block the loader reads; and it saw no block at all
+    in a file whose lines end in ``\\r`` alone, which the loader reads as any other.
+    """
+    for size in (16_383, 16_384, 16_385):
+        padding = "#" + "x" * (size - len("description: Day\n") - 2)
+        data = f"---\ndescription: Day\n{padding}\n---\nBody.\n".replace("\n", newline).encode()
+        path = tmp_path / f"{size}.md"
+        path.write_bytes(data)
+        parsed = parse_frontmatter(path)
+        assert parsed is not None
+        refused = [finding.rule for finding in check_files({"SKILL.md": data})]
+        assert (parsed[0], refused) == (
+            ({"description": "Day"}, []) if size <= 16_384 else ({}, ["oversized-frontmatter"])
+        ), size

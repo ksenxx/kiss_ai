@@ -119,6 +119,13 @@ class GeminiScript:
         refusals: How many of the next requests are answered with an
             HTTP 503 and no body before the scripted response, so a test
             can drive the SDK's own retry (``http_options.retry_options``).
+        refusal_seconds: How long the body of a refusal takes.  0 (the
+            default) refuses with no body at once; otherwise the 503 has
+            no ``Content-Length`` and its body is the error JSON, then a
+            space every 25 ms (bytes that reset a byte-level read
+            deadline while the SDK reads the error to its end), then
+            the end of the connection.  ``serving`` is set once the
+            error is written.
         refuse_thinking: The message of the HTTP 400 that answers a
             request carrying a ``thinkingConfig``, as a model without
             thinking refuses one; empty (the default) refuses none.
@@ -138,6 +145,7 @@ class GeminiScript:
         self.pretty = False
         self.newline = "\r\n"
         self.refusals = 0
+        self.refusal_seconds = 0.0
         self.refuse_thinking = ""
         self.refuse_levels: set[str] = set()
         self.serving = threading.Event()
@@ -204,6 +212,9 @@ class _Handler(BaseHTTPRequestHandler):
         if self.script.refusals > 0:
             self.script.refusals -= 1
             self.send_response(503)
+            if self.script.refusal_seconds:
+                self._send_slow_refusal()
+                return
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
@@ -242,6 +253,20 @@ class _Handler(BaseHTTPRequestHandler):
             self.wfile.write(b"data: {")
             self.wfile.flush()
             self.connection.close()
+
+    def _send_slow_refusal(self) -> None:
+        """Send a refusal's body over ``refusal_seconds``, or until the client hangs up."""
+        self.end_headers()  # no Content-Length: the body ends with the connection
+        error = {"code": 503, "message": "overloaded", "status": "UNAVAILABLE"}
+        ends = time.monotonic() + self.script.refusal_seconds
+        try:
+            self.wfile.write(json.dumps({"error": error}).encode())
+            self.script.serving.set()
+            while time.monotonic() < ends and not self.script.release.wait(timeout=0.025):
+                self.wfile.write(b" ")
+                self.wfile.flush()
+        except OSError:
+            return
 
     def _write_keepalives(self) -> None:
         """Trickle SSE blank lines until released or the client hangs up."""

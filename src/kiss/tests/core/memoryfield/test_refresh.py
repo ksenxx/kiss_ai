@@ -225,6 +225,34 @@ def test_refresh_lists_pages_past_their_review_date(tmp_path: Path) -> None:
     assert "licence" not in out and "mangled" not in out
 
 
+class _FrontmatterReads:
+    """Profile hook: counts the calls of ``VectorIndex.frontmatters`` made while it is installed."""
+
+    count = 0
+
+    def __call__(self, frame: FrameType, event: str, arg: object) -> None:
+        if event == "call" and frame.f_code is VectorIndex.frontmatters.__code__:
+            self.count += 1
+
+
+def test_refresh_decodes_the_frontmatter_of_a_memory_once(tmp_path: Path) -> None:
+    """The review listing and the stale listing read one decoded copy of the index."""
+    tools = MemoryTools(tmp_path / "memory", embed=hashed_embedding, domains={"tides": "d"})
+    tools.memory_write("price", "The plan costs 20 dollars a month.", review_after="2020-06-30")
+    tools.memory_write("tides/table", "High water is at noon.")
+    set_stamp(tools, "price", "verified", "2020-01-05T00:00:00Z")
+    reads = _FrontmatterReads()
+    previous = sys.getprofile()
+    sys.setprofile(reads)
+    try:
+        out = tools.memory_refresh(stale_days=365)
+    finally:
+        sys.setprofile(previous)
+    assert reads.count == 2  # one for each memory
+    assert "  price  (review after 2020-06-30)\n" in out
+    assert "  price  (verified 2020-01-05T00:00:00Z)\n" in out and "table" not in out
+
+
 def test_near_duplicates_skips_mismatched_dimensions(tmp_path: Path) -> None:
     """Rows embedded at different dimensions in one index file are not compared."""
     memory = MemoryDir(tmp_path / "memory")

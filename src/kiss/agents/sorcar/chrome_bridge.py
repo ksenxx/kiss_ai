@@ -422,10 +422,10 @@ def start_if_enabled(enabled: bool | None = None) -> None:
     )
 
 
-def extension_connected() -> bool:
-    """Whether this process serves a bridge an extension is connected to (starts nothing)."""
+def connected_bridge() -> ChromeBridge | None:
+    """The bridge this process serves, if an extension is connected to it (starts nothing)."""
     bridge = ChromeBridge._instance
-    return bridge is not None and bridge.extension_connected
+    return bridge if bridge is not None and bridge.extension_connected else None
 
 
 class _Connection:
@@ -440,10 +440,12 @@ class _Connection:
 
     def __init__(self, ws: ServerConnection):
         self.ws = ws
+        self.number = 0  # of the connection among all the bridge had, once it has this one
         self.lock = threading.RLock()  # serializes sends
         self.pending: dict[int, Future] = {}
         self.listeners: dict[int, TabListener] = {}  # the number of an attach -> who listens
         self.pending_lock = threading.RLock()  # of pending and listeners
+        self.removed: set[int] = set()  # the tabs its browser closed (no id is used twice)
 
 
 class ChromeBridge:
@@ -454,9 +456,11 @@ class ChromeBridge:
     answers or the timeout expires.
 
     Attributes:
-        on_tab_removed: Called with the id of every tab the browser
-            closed, on the thread that reads the connection (it must
-            not wait); ``None`` for nobody.
+        on_tab_removed: Called with the number of a connection and the
+            id of every tab its browser closed, on the thread that
+            reads the connection (it must not wait); ``None`` for
+            nobody.  :meth:`tab_gone` acts on it unless a later
+            connection showed a tab of that id.
     """
 
     _instance: ChromeBridge | None = None
@@ -529,6 +533,9 @@ class ChromeBridge:
         self._token = secrets.token_hex(16)
         self._ids = count(1)
         self._conn: _Connection | None = None
+        self._latest: _Connection | None = None  # the last to connect, connected or not
+        # The id of each tab that is shown -> the number of the connection that showed it last.
+        self._shown: dict[int, int] = {}
         self._connected = threading.Event()
         self._extension_version = extension_version()
         self._outdated = False  # the last extension to say hello was an older copy
@@ -538,12 +545,59 @@ class ChromeBridge:
         self._conn_lock = threading.RLock()
         self._server: Server | None = None
         self._server_thread: threading.Thread | None = None  # serves _server
-        self.on_tab_removed: Callable[[int], None] | None = None
+        self.on_tab_removed: Callable[[int, int], None] | None = None
 
     @property
     def extension_connected(self) -> bool:
         """True while an authenticated extension connection is live."""
         return self._conn is not None
+
+    def tab_shown(self, origin: int, tab_id: int, show: Callable[[], object]) -> None:
+        """Call *show* for the tab *tab_id* an action of the connection *origin* worked in.
+
+        Only while that connection is the last to have connected, and
+        its browser has not closed the tab: another browser's tab ids
+        are its own, so an answer that outlived its connection shows
+        nothing.  A removal is noted before :attr:`on_tab_removed` is
+        called, and for nobody too: it may be read before the action's
+        caller gets here (the reader wakes the caller and reads on).
+        *show* runs under the lock a connecting browser takes its place
+        under, in one step with :meth:`tab_gone`: it must not wait.
+
+        Args:
+            origin: The number of the connection that answered the
+                action (:meth:`call_from`).
+            tab_id: The browser's id of the tab.
+            show: Shows the tab.
+        """
+        locked_call(self._conn_lock, self._tab_shown, origin, tab_id, show)
+
+    def _tab_shown(self, origin: int, tab_id: int, show: Callable[[], object]) -> None:
+        latest = self._latest
+        if latest is not None and latest.number == origin and tab_id not in latest.removed:
+            self._shown[tab_id] = origin
+            show()
+
+    def tab_gone(self, origin: int, tab_id: int, close: Callable[[], object]) -> None:
+        """Call *close* for the tab *tab_id* the browser of the connection *origin* closed.
+
+        Unless a later connection showed a tab of that id since, which
+        is another browser's tab.  The tab counts as closed whatever
+        became of the connection: a removal read before its browser
+        left, or another one connected, still closes what shows that
+        tab.  *close* runs under the lock of :meth:`tab_shown`.
+
+        Args:
+            origin: The number of the connection that said so.
+            tab_id: The browser's id of the tab.
+            close: Closes what shows the tab.
+        """
+        locked_call(self._conn_lock, self._tab_gone, origin, tab_id, close)
+
+    def _tab_gone(self, origin: int, tab_id: int, close: Callable[[], object]) -> None:
+        if self._shown.get(tab_id, origin) <= origin:
+            self._shown.pop(tab_id, None)
+            close()
 
     @property
     def port(self) -> int:
@@ -766,6 +820,10 @@ class ChromeBridge:
             ChromeBridgeError: if no extension is connected, the command
                 times out, or the extension reports an error.
         """
+        return self.call_from(cmd, args, timeout)[0]
+
+    def call_from(self, cmd: str, args: dict[str, Any] | None, timeout: float) -> tuple[Any, int]:
+        """:meth:`call`, and the number of the connection that answered (see :meth:`tab_shown`)."""
         conn = self._conn
         if conn is None and self._outdated:
             raise ChromeBridgeError(
@@ -784,7 +842,7 @@ class ChromeBridge:
                 "If it is installed, keep Developer mode on (Chrome switches the extension "
                 "off without it) and click its toolbar icon to wake it."
             )
-        return self._request(conn, cmd, args, timeout)
+        return self._request(conn, cmd, args, timeout), conn.number
 
     def attach_debugger(self, tab_id: int, listener: TabListener, timeout: float) -> int:
         """Attach the extension's debugger to a tab; what it says of the tab goes to *listener*.
@@ -1016,7 +1074,9 @@ class ChromeBridge:
             with self._conn_lock:
                 if self._server is None:  # stopped while this handshake was in flight
                     return  # closed on return: the extension looks for a live bridge
+                conn.number = next(self._ids)
                 old, self._conn = self._conn, conn
+                self._latest = conn
                 self._connected.set()
                 self._outdated = False
             if old is not None:  # a second Chrome profile connected: keep the newest
@@ -1066,9 +1126,10 @@ class ChromeBridge:
         listener of the attachment they name: one that is over has none.
         """
         if msg["type"] == "tab_removed":
+            conn.removed.add(msg["tabId"])
             removed = self.on_tab_removed
             if removed is not None:
-                removed(msg["tabId"])
+                removed(conn.number, msg["tabId"])
             return
         watch = msg.get("watch", 0)  # no attach has the number 0
         with conn.pending_lock:

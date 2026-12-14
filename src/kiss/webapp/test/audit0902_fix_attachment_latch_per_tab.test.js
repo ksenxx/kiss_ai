@@ -18,6 +18,20 @@
 // second must be deduplicated within B only.  Finally A's decode fails:
 // A's parked submit is dropped (its photo is gone), A's latch clears, and a
 // later Enter in A sends.
+//
+// Audit 2026-12 (W6-4): the send that waits for its photo acts, once the
+// photo is there, as an Enter pressed at that moment.  It looked at the
+// check of a folder picked in the header only before the wait: a folder
+// picked during the wait was not waited for, and an Enter the check held
+// did not end the wait, so the photo's arrival sent the newer draft to
+// the folder being left, or after the check had refused the folder.
+//
+// Review of that fix (W6-R1, W6-R2): the wait still sent by itself after
+// a check that had refused the folder, timed out or been superseded with
+// no second Enter, and the check's answer sent a prompt whose photo had
+// failed meanwhile, the error chip gone with it.  The send that waits
+// is the check's from the moment the folder is picked
+// (folderCheckOwnsTheWaitingSend).
 
 'use strict';
 
@@ -30,8 +44,489 @@ const {
   settle,
   failDecode,
   chipPending,
+  removeChip,
 } = require('./attachment_helpers');
-const {clickTab, send} = require('./simplify2_harness');
+const {
+  clickTab,
+  send,
+  pickMachine,
+  recordTimers,
+  fireTimers,
+  sendTabsState,
+  openRunningTask,
+} = require('./simplify2_harness');
+const {pick, answerWorkDirCheck} = require('./workdir_helpers');
+const {MACHINES} = require('./settings_helpers');
+
+const NOW = Date.now() / 1000;
+// The daemon's settings: the chat is in /work/one, the others can be picked.
+const TWO_FOLDERS = {
+  work_dir: '/work/one',
+  recent_work_dirs: [
+    {path: '/work/one', ts: NOW},
+    {path: '/work/two', ts: NOW - 60},
+    {path: '/work/three', ts: NOW - 120},
+  ],
+};
+
+/**
+ * A page whose chat, in /work/one, waits to send `draft A` until its
+ * photo is converted (the decode is parked).
+ */
+async function waitingSend() {
+  const page = makePage('audit0902-attachlatch-main.js');
+  const {win, decodes} = page;
+  win._testApi.endLaunch();
+  send(win, {type: 'configData', config: TWO_FOLDERS, apiKeys: {}});
+  const heic = new win.File([new Uint8Array([1, 2, 3])], 'A.heic', {
+    type: 'image/heic',
+  });
+  paste(win, heic);
+  await settle(() => decodes.length >= 1);
+  typeAndEnter(win, 'draft A');
+  return page;
+}
+
+/**
+ * The same, with /work/two picked in the header since: the daemon has
+ * not answered the check.
+ */
+async function waitingSendAndPick() {
+  const page = await waitingSend();
+  pick(page.win, '/work/two');
+  return page;
+}
+
+/** What `page` has submitted so far, as [prompt, folder] pairs. */
+function sent(page) {
+  return submits(page.posted).map(m => [m.prompt, m.workDir]);
+}
+
+async function folderPickedDuringTheWait() {
+  // The photo arrives first.  A later Enter waits for the check and is
+  // the tab's send from then on: nothing goes out with the photo, and
+  // the check's answer sends the draft to the folder picked.
+  let page = await waitingSendAndPick();
+  typeAndEnter(page.win, 'task for two');
+  removeChip(page.win, 'A.heic');
+  await settle();
+  assert.deepStrictEqual(sent(page), [], 'nothing to the folder being left');
+  answerWorkDirCheck(page.win, page.posted, '/work/two');
+  await settle();
+  assert.deepStrictEqual(sent(page), [['task for two', '/work/two']]);
+  page.win.close();
+
+  // The check's answer first: the Enter it held goes on to wait for the
+  // photo itself, and goes out once.
+  page = await waitingSendAndPick();
+  typeAndEnter(page.win, 'task for two');
+  answerWorkDirCheck(page.win, page.posted, '/work/two');
+  removeChip(page.win, 'A.heic');
+  await settle();
+  assert.deepStrictEqual(sent(page), [['task for two', '/work/two']]);
+  page.win.close();
+
+  // The check's answer first, and another machine is picked for the
+  // chat before the photo arrives: the Enter was for this machine, so
+  // nothing goes to the other one and the draft stays in the box.
+  page = await waitingSendAndPick();
+  send(page.win, {type: 'machines', machines: MACHINES, checkedAt: 1});
+  typeAndEnter(page.win, 'task for two');
+  answerWorkDirCheck(page.win, page.posted, '/work/two');
+  pickMachine(page.win, 'gpu-box');
+  removeChip(page.win, 'A.heic');
+  await settle();
+  assert.deepStrictEqual(sent(page), [], 'BUG: sent to another machine');
+  assert.strictEqual(
+    page.win.document.getElementById('task-input').value,
+    'task for two',
+  );
+  page.win.close();
+
+  // The check refuses the folder first: the draft stays in the box, and
+  // the photo's arrival sends nothing.
+  page = await waitingSendAndPick();
+  typeAndEnter(page.win, 'task for two');
+  answerWorkDirCheck(page.win, page.posted, '/work/two', 'No such directory');
+  removeChip(page.win, 'A.heic');
+  await settle();
+  assert.deepStrictEqual(sent(page), [], 'a refused folder sends nothing');
+  const box = page.win.document.getElementById('task-input');
+  assert.strictEqual(box.value, 'task for two', 'the draft stays');
+  page.win.close();
+
+  // No second Enter: the send whose photo arrives during the check waits
+  // for the check's answer, like an Enter pressed then.
+  page = await waitingSendAndPick();
+  removeChip(page.win, 'A.heic');
+  await settle();
+  assert.deepStrictEqual(sent(page), [], 'the send waits for the folder');
+  answerWorkDirCheck(page.win, page.posted, '/work/two');
+  await settle();
+  assert.deepStrictEqual(sent(page), [['draft A', '/work/two']]);
+  page.win.close();
+}
+
+async function folderCheckOwnsTheWaitingSend() {
+  const box = page => page.win.document.getElementById('task-input');
+
+  // W6-R2, one Enter and a folder the daemon refuses, before or after
+  // the photo is there: nothing goes to the folder being left, and the
+  // draft, edited meanwhile or not, is the user's to send.
+  for (const draft of ['draft A', 'edited for two']) {
+    const page = await waitingSendAndPick();
+    const photoFirst = draft === 'draft A';
+    if (photoFirst) removeChip(page.win, 'A.heic');
+    else box(page).value = draft;
+    await settle();
+    answerWorkDirCheck(page.win, page.posted, '/work/two', 'No such directory');
+    if (!photoFirst) removeChip(page.win, 'A.heic');
+    await settle();
+    assert.deepStrictEqual(sent(page), [], 'a refused folder ends the send');
+    typeAndEnter(page.win, draft);
+    assert.deepStrictEqual(sent(page), [[draft, '/work/one']]);
+    page.win.close();
+  }
+
+  // The same for a check the daemon does not answer, and for one that a
+  // second pick supersedes: that pick's answer sends nothing either.
+  let page = await waitingSend();
+  const timers = recordTimers(page.win, 10000);
+  pick(page.win, '/work/two');
+  fireTimers(timers);
+  removeChip(page.win, 'A.heic');
+  await settle();
+  assert.deepStrictEqual(sent(page), [], 'a check given up ends the send');
+  page.win.close();
+  page = await waitingSendAndPick();
+  pick(page.win, '/work/three');
+  answerWorkDirCheck(page.win, page.posted, '/work/three');
+  removeChip(page.win, 'A.heic');
+  await settle();
+  assert.deepStrictEqual(sent(page), [], 'a superseded check ends the send');
+  assert.strictEqual(box(page).value, 'draft A', 'the draft stays');
+  page.win.close();
+
+  // The folder is taken before the photo is there: the send waits for
+  // the photo again and goes to that folder.
+  page = await waitingSendAndPick();
+  answerWorkDirCheck(page.win, page.posted, '/work/two');
+  assert.deepStrictEqual(sent(page), [], 'the photo is waited for');
+  removeChip(page.win, 'A.heic');
+  await settle();
+  assert.deepStrictEqual(sent(page), [['draft A', '/work/two']]);
+  page.win.close();
+
+  // W6-R1: the photo fails while the check keeps the send, the one
+  // that waited or a second Enter's.  The folder's answer sends nothing
+  // without it: the prompt and the error stay for an Enter that sees it.
+  for (const prompt of ['draft A', 'task for two']) {
+    page = await waitingSendAndPick();
+    if (prompt !== 'draft A') typeAndEnter(page.win, prompt);
+    await failDecode(page.decodes, 0, 'A failed');
+    answerWorkDirCheck(page.win, page.posted, '/work/two');
+    await settle();
+    assert.deepStrictEqual(sent(page), [], 'no send without the photo');
+    assert.strictEqual(box(page).value, prompt);
+    const chips = page.win.document.getElementById('file-chips');
+    assert.match(chips.textContent, /A failed/, 'the error stays');
+    typeAndEnter(page.win, prompt);
+    assert.deepStrictEqual(sent(page), [[prompt, '/work/two']]);
+    page.win.close();
+  }
+
+  // A message for a running task is that task's, whatever folder is
+  // picked meanwhile: its wait goes on and it goes out with the photo.
+  page = await waitingSend();
+  const tabId = page.win._testApi.getActiveTabId();
+  send(page.win, {type: 'status', running: true, tabId});
+  pick(page.win, '/work/two');
+  removeChip(page.win, 'A.heic');
+  await settle();
+  assert.deepStrictEqual(
+    page.posted.filter(m => m.type === 'appendUserMessage').map(m => m.prompt),
+    ['draft A'],
+  );
+
+  // A registered machine's check outlives the tab its folder was picked
+  // in: it goes on to ask the machine, with no send of that tab to keep.
+  send(page.win, {type: 'machines', machines: MACHINES, checkedAt: 1});
+  page.win._testApi.createNewTab();
+  const picker = page.win._testApi.getActiveTabId();
+  sendTabsState(page.win, [{tabId}, {tabId: picker}]);
+  pickMachine(page.win, 'gpu-box');
+  send(page.win, {
+    type: 'machineWorkDirs',
+    machine: 'gpu-box',
+    workDir: '/gpu/ws',
+    recentWorkDirs: [
+      {path: '/gpu/ws', ts: NOW},
+      {path: '/gpu/data', ts: NOW - 60},
+    ],
+  });
+  pick(page.win, '/gpu/data');
+  sendTabsState(page.win, [{tabId}]);
+  assert.strictEqual(page.win._testApi.getActiveTabId(), tabId, 'closed');
+  const check = page.posted
+    .filter(m => m.type === 'listDir' && m.machine === 'gpu-box')
+    .find(m => String(m.token).startsWith('workdir:'));
+  send(page.win, {
+    type: 'dirListing',
+    token: check.token,
+    machine: 'gpu-box',
+    path: '/gpu/data',
+    entries: [],
+  });
+  assert.deepStrictEqual(
+    page.posted.filter(m => m.type === 'setWorkDir').map(m => m.workDir),
+    ['/gpu/data'],
+  );
+  page.win.close();
+}
+
+/**
+ * Review of W4-1 (W4-R2): a prompt that waits for a registered machine
+ * to take the folder picked there (its `set` answer) is a send of its
+ * photos too.  One that fails, before that answer or after it, keeps
+ * the prompt in the box with its error chip: the machine's answer sent
+ * the bare prompt and cleared the error.
+ */
+async function machineFolderWaitsWithThePhotos() {
+  for (const failsFirst of [true, false]) {
+    const page = makePage('audit0902-attachlatch-main.js');
+    const {win, posted, decodes} = page;
+    win._testApi.endLaunch();
+    send(win, {type: 'configData', config: TWO_FOLDERS, apiKeys: {}});
+    send(win, {type: 'machines', machines: MACHINES, checkedAt: 1});
+    pickMachine(win, 'gpu-box');
+    const dirs = {
+      type: 'machineWorkDirs',
+      machine: 'gpu-box',
+      workDir: '/gpu/ws',
+      recentWorkDirs: [
+        {path: '/gpu/ws', ts: NOW},
+        {path: '/gpu/data', ts: NOW - 60},
+      ],
+    };
+    send(win, dirs);
+    pick(win, '/gpu/data');
+    const check = posted.filter(m => m.type === 'listDir').pop();
+    send(win, {
+      type: 'dirListing',
+      token: check.token,
+      machine: 'gpu-box',
+      path: '/gpu/data',
+      entries: [],
+    });
+    const asked = posted.filter(m => m.type === 'setWorkDir').pop();
+    assert.strictEqual(asked.machine, 'gpu-box', 'the machine is asked');
+    const heic = new win.File([new Uint8Array([1, 2, 3])], 'A.heic', {
+      type: 'image/heic',
+    });
+    paste(win, heic);
+    await settle(() => decodes.length >= 1);
+    typeAndEnter(win, 'what is in this image?');
+    if (failsFirst) await failDecode(decodes, 0, 'A failed');
+    send(win, {...dirs, workDir: '/gpu/data', set: true, token: asked.token});
+    if (!failsFirst) await failDecode(decodes, 0, 'A failed');
+    await settle();
+    assert.deepStrictEqual(sent(page), [], 'BUG: sent without its photo');
+    const box = win.document.getElementById('task-input');
+    assert.strictEqual(box.value, 'what is in this image?', 'the draft stays');
+    assert.ok(win.document.querySelector('.file-chip.error'), 'and the error');
+    win.close();
+  }
+}
+
+/** A page whose chat follows the default folder /work/one, and its box. */
+function pageInWorkOne() {
+  const page = makePage('audit0902-attachlatch-main.js');
+  page.win._testApi.endLaunch();
+  send(page.win, {type: 'configData', config: TWO_FOLDERS, apiKeys: {}});
+  page.box = page.win.document.getElementById('task-input');
+  return page;
+}
+
+/** Paste a PNG; the returned predicate is true once the page has read it. */
+function pastePng(win) {
+  const read = watchNextRead(win);
+  paste(
+    win,
+    new win.File([new Uint8Array([137, 80, 78, 71])], 'local.png', {
+      type: 'image/png',
+    }),
+  );
+  return read;
+}
+
+/**
+ * Second review of W4-R1 (W4-RR1): the send a folder check released
+ * waits for its photo, a PNG the page is still reading, as the Enter it
+ * was.  Another machine becomes the chat's meanwhile (the pick of
+ * another surface) and a folder is picked there: that folder's check
+ * took the send over as one for the new machine, and the machine's
+ * answer sent the prompt and the local file there with no second Enter.
+ */
+async function machinePickedWhileThePhotoIsRead() {
+  const page = pageInWorkOne();
+  const {win, posted, box} = page;
+  send(win, {type: 'machines', machines: MACHINES, checkedAt: 1});
+  pick(win, '/work/two');
+  const read = pastePng(win);
+  typeAndEnter(win, 'task for this machine');
+  answerWorkDirCheck(win, posted, '/work/two');
+  send(win, {type: 'machineChanged', machine: 'gpu-box'});
+  const dirs = {
+    type: 'machineWorkDirs',
+    machine: 'gpu-box',
+    workDir: '/gpu/ws',
+    recentWorkDirs: [
+      {path: '/gpu/ws', ts: NOW},
+      {path: '/gpu/data', ts: NOW - 60},
+    ],
+  };
+  send(win, dirs);
+  pick(win, '/gpu/data');
+  await settle(read);
+  const check = posted.filter(m => m.type === 'listDir').pop();
+  send(win, {
+    type: 'dirListing',
+    token: check.token,
+    machine: 'gpu-box',
+    path: '/gpu/data',
+    entries: [],
+  });
+  const asked = posted.filter(m => m.type === 'setWorkDir').pop();
+  send(win, {...dirs, workDir: '/gpu/data', set: true, token: asked.token});
+  await settle();
+  assert.deepStrictEqual(sent(page), [], 'BUG: sent to the machine picked since');
+  assert.strictEqual(box.value, 'task for this machine', 'the draft stays');
+  // It is the user's to send where the chat is headed now.
+  typeAndEnter(win, 'task for this machine');
+  assert.deepStrictEqual(
+    submits(posted).map(m => [m.machine, m.machineWorkDir, m.attachments.length]),
+    [['gpu-box', '/gpu/data', 1]],
+  );
+  win.close();
+}
+
+/**
+ * Second review of W4-R1 (W4-RR2): the chat follows the default folder
+ * again (/work/one picked after /work/two), and the send its check
+ * released waits for the PNG.  A Settings save on another surface makes
+ * /work/three the default meanwhile: the prompt went there, a folder
+ * nobody had picked or seen at Enter.  It stays in the box; with no such
+ * change it goes to /work/one, and a message for a running task is that
+ * task's, whatever the folder.
+ */
+async function defaultFolderMovedWhileThePhotoIsRead() {
+  const moved = {type: 'workDirChanged', workDir: '/work/three'};
+  for (const moves of [false, true]) {
+    const page = pageInWorkOne();
+    const {win, posted, box} = page;
+    pick(win, '/work/two');
+    answerWorkDirCheck(win, posted, '/work/two');
+    pick(win, '/work/one');
+    const read = pastePng(win);
+    typeAndEnter(win, 'task for one');
+    answerWorkDirCheck(win, posted, '/work/one');
+    if (moves) send(win, moved);
+    await settle(read);
+    assert.deepStrictEqual(
+      sent(page),
+      moves ? [] : [['task for one', '/work/one']],
+      'BUG: sent to a folder that became the default during the wait',
+    );
+    assert.strictEqual(box.value, moves ? 'task for one' : '');
+    win.close();
+  }
+
+  const {win, posted} = pageInWorkOne();
+  openRunningTask(win, posted, 'A task');
+  const read = pastePng(win);
+  typeAndEnter(win, 'more for the task');
+  send(win, moved);
+  await settle(read);
+  assert.deepStrictEqual(
+    posted.filter(m => m.type === 'appendUserMessage').map(m => m.prompt),
+    ['more for the task'],
+  );
+  win.close();
+}
+
+/**
+ * Second review (W6-RR1, W6-RR2): the send that waits for its photo
+ * keeps the route of its Enter.  A folder picked on another machine
+ * since, or the late listing of a folder picked there before, is not
+ * for it: that folder's check took the send over and retargeted it,
+ * or kept it in the box when the other machine refused the folder.
+ */
+async function waitingSendKeepsItsRoute() {
+  const dirs = {
+    type: 'machineWorkDirs',
+    machine: 'gpu-box',
+    workDir: '/gpu/ws',
+    recentWorkDirs: [
+      {path: '/gpu/ws', ts: NOW},
+      {path: '/gpu/data', ts: NOW - 60},
+    ],
+  };
+  /** gpu-box lists /gpu/data (the check *req*) and answers the set. */
+  function machineAnswers(page, req, answer) {
+    send(page.win, {
+      type: 'dirListing',
+      token: req.token,
+      machine: 'gpu-box',
+      path: '/gpu/data',
+      entries: [],
+    });
+    const asked = page.posted.filter(m => m.type === 'setWorkDir').pop();
+    send(page.win, {...dirs, set: true, token: asked.token, ...answer});
+  }
+  const lastCheck = page => page.posted.filter(m => m.type === 'listDir').pop();
+
+  // Enter here, then gpu-box and a folder of it are picked: the machine
+  // takes the folder, and the photo's arrival sends nothing there.
+  let page = await waitingSend();
+  send(page.win, {type: 'machines', machines: MACHINES, checkedAt: 1});
+  pickMachine(page.win, 'gpu-box');
+  send(page.win, dirs);
+  pick(page.win, '/gpu/data');
+  machineAnswers(page, lastCheck(page), {workDir: '/gpu/data'});
+  removeChip(page.win, 'A.heic');
+  await settle();
+  assert.deepStrictEqual(sent(page), [], 'BUG: retargeted to gpu-box');
+  assert.strictEqual(
+    page.win.document.getElementById('task-input').value,
+    'draft A',
+  );
+  page.win.close();
+
+  // A folder of gpu-box is picked, then this machine and Enter: the
+  // late listing and the machine's refusal, before the Enter or after
+  // it, leave the send for this machine alone.
+  for (const listingFirst of [true, false]) {
+    page = makePage('audit0902-attachlatch-main.js');
+    const {win, decodes} = page;
+    win._testApi.endLaunch();
+    send(win, {type: 'configData', config: TWO_FOLDERS, apiKeys: {}});
+    send(win, {type: 'machines', machines: MACHINES, checkedAt: 1});
+    pickMachine(win, 'gpu-box');
+    send(win, dirs);
+    pick(win, '/gpu/data');
+    const req = lastCheck(page);
+    pickMachine(win, '');
+    if (listingFirst) machineAnswers(page, req, {error: 'refused'});
+    paste(win, new win.File([new Uint8Array([1])], 'A.heic', {type: 'image/heic'}));
+    await settle(() => decodes.length >= 1);
+    typeAndEnter(win, 'local send');
+    if (!listingFirst) machineAnswers(page, req, {error: 'refused'});
+    removeChip(win, 'A.heic');
+    await settle();
+    assert.deepStrictEqual(sent(page), [['local send', '/work/one']]);
+    win.close();
+  }
+}
 
 /**
  * Watch the next FileReader the page builds.  The page's only reader is
@@ -212,6 +707,12 @@ async function main() {
   );
   assert.strictEqual(inp.value, 'DRAFT OF THE NEW TAB', 'the new draft stays');
   win.close();
+  await folderPickedDuringTheWait();
+  await folderCheckOwnsTheWaitingSend();
+  await machineFolderWaitsWithThePhotos();
+  await machinePickedWhileThePhotoIsRead();
+  await defaultFolderMovedWhileThePhotoIsRead();
+  await waitingSendKeepsItsRoute();
   console.log(
     'audit0902_fix_attachment_latch_per_tab: all tests passed',
   );

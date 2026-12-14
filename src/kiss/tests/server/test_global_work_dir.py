@@ -21,12 +21,14 @@ connections that simulate two clients.
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import os
 import shutil
 import tempfile
 import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
@@ -41,6 +43,12 @@ from kiss.tests.local_ws import (
     open_local_connection,
 )
 from kiss.tests.server.conftest import file_names, redirect_persistence, restore_persistence
+from kiss.tests.server.pause import Pause
+
+
+def _is_asked_of(folder: str, local: dict[str, Any]) -> bool:
+    """Whether the call entered with the locals *local* asks about the path *folder*."""
+    return bool(local.get("path") == folder)
 
 
 class TestGlobalWorkDir(IsolatedAsyncioTestCase):
@@ -424,6 +432,26 @@ class TestStartupWorkDir(IsolatedAsyncioTestCase):
         os.environ["HOME"] = os.environ["USERPROFILE"] = root
         self.assertEqual(vc.startup_work_dir(), "")
         self.assertFalse(self.config.exists())
+
+    async def test_a_folder_stored_while_a_first_start_looks_is_kept(self) -> None:
+        # A first start finds no folder stored and goes on to store the home
+        # directory.  The folder another daemon's user picked in between was
+        # replaced by it, and the home directory led the recent folders.
+        home, picked = str(self.home), str(self.kept)
+        looked = Pause(vc.is_root_dir.__code__, functools.partial(_is_asked_of, home))
+        with ThreadPoolExecutor(max_workers=1) as pool, looked:
+            starting = pool.submit(vc.startup_work_dir)
+            self.assertTrue(looked.paused.wait(30))
+            vc.record_recent_work_dir(picked, {"work_dir": picked})
+            looked.release()
+            self.assertEqual(starting.result(30), picked)
+        self.assertEqual(self._stored()["work_dir"], picked)
+        self.assertEqual([row["path"] for row in vc.recent_work_dirs()], [picked])
+
+    async def test_a_home_directory_that_is_no_folder_is_stored_without_a_row(self) -> None:
+        self.home.rmdir()
+        self.assertEqual(vc.startup_work_dir(), str(self.home))
+        self.assertEqual(self._stored(), {"work_dir": str(self.home)})
 
     async def test_a_daemon_starts_on_a_config_file_it_cannot_read(self) -> None:
         self.config.mkdir()  # a directory where the file belongs: every read and write fails

@@ -18,7 +18,7 @@ fresh temporary directory and the config paths resolve ``$KISS_HOME`` lazily.
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -34,6 +34,7 @@ from kiss.tests.agents.third_party_agents.google_test_utils import (
 )
 from kiss.tests.agents.third_party_agents.recording_http import (
     RecordingHandler,
+    RecordingServer,
     serve_recording,
 )
 
@@ -62,6 +63,8 @@ _CONDENSED_EVENT = {
     "attendees": [{"email": "dev@example.com", "responseStatus": "accepted"}],
     "htmlLink": "https://calendar.google.com/event?eid=ev1",
 }
+
+_LONG_EVENTS = [_EVENT | {"id": f"long{n}", "summary": "s" * 410} for n in range(30)]
 
 _CALENDARS = {
     "items": [
@@ -92,6 +95,23 @@ class _CalendarRequestHandler(RecordingHandler):
             page: dict[str, Any] = {"items": [_EVENT]}
             if query.get("pageToken") == ["tok-1"]:
                 page["nextPageToken"] = "tok-2"
+            if query.get("q") == ["long"]:  # thirty long events, by pages as Calendar serves them
+                start = int(query.get("pageToken", ["0"])[0])
+                end = start + int(query["maxResults"][0])
+                page = {"items": _LONG_EVENTS[start:end]}
+                if end < len(_LONG_EVENTS):
+                    page["nextPageToken"] = str(end)
+            if query.get("q") == ["long token"]:  # the id is the longest text of the event
+                long_event = _EVENT | {"id": "i" * 2000, "summary": "s" * 1900}
+                page = {"items": [long_event], "nextPageToken": "t" * 4100}
+            if query.get("q") == ["huge token"]:
+                page = {"items": [], "nextPageToken": "t" * 8000}
+            if query.get("q") == ["huge id"]:
+                page = {"items": [_EVENT | {"id": "i" * 9000}]}
+            if query.get("q") == ["stuck"]:  # the long page whatever is asked for, five times
+                asked = cast(RecordingServer, self.server).requests
+                stuck = sum(request["query"].get("q") == ["stuck"] for request in asked)
+                page = {"items": _LONG_EVENTS[: 30 if stuck <= 5 else 1], "nextPageToken": "30"}
             self._reply(200, json.dumps(page))
         elif self.command == "GET" and "/events/" in path:
             self._reply(200, json.dumps(_EVENT))
@@ -183,6 +203,62 @@ def test_list_events_with_filters(backend) -> None:
     assert query["timeMax"] == ["2025-06-08T00:00:00Z"]
     assert query["q"] == ["standup"]
     assert query["maxResults"] == ["5"]
+
+
+def test_list_events_over_the_cap_come_by_shorter_pages(backend) -> None:
+    """A page over 8000 characters is fetched again, shorter: its token names what follows it.
+
+    The long page was cut and kept the token of the whole page, so the
+    events cut were skipped by whoever went on from that token.
+    """
+    b, _ = backend
+    ids: list[str] = []
+    token = "0"
+    while token:
+        raw = b.gcal_list_events(query="long", page_token=token)
+        result = json.loads(raw)
+        assert len(raw) <= 8000 and result["ok"] is True and "truncated" not in result
+        ids += [event["id"] for event in result["events"]]
+        token = result.get("next_page_token", "")
+    assert ids == [event["id"] for event in _LONG_EVENTS]
+    # One event too long for a result is cut inside its text: the token and the id never are.
+    raw = b.gcal_list_events(query="long token")
+    result = json.loads(raw)
+    assert len(raw) <= 8000 and result["truncated"] is True
+    assert result["next_page_token"] == "t" * 4100
+    [event] = result["events"]
+    assert event["id"] == "i" * 2000 and 0 < len(event["summary"]) < 1900
+
+
+def test_list_events_that_cannot_be_cut_to_the_cap_are_an_error(backend) -> None:
+    """A result whose token or event id alone is over 8000 characters is refused, not cut.
+
+    An empty page with such a token was returned whole, over the cap; the
+    id of the one event of a page was cut, and named no event any more.
+    """
+    b, _ = backend
+    for query in ("huge token", "huge id"):
+        raw = b.gcal_list_events(query=query)
+        assert json.loads(raw) == {
+            "ok": False,
+            "error": "The result does not fit in 8000 characters.",
+        }
+
+
+def test_list_events_asks_once_for_a_shorter_page(backend) -> None:
+    """A server that answers with the long page all the same is asked for a shorter one once.
+
+    The shorter page was asked for, with the same size, for as long as
+    the answer was too long: for ever, with a server that ignores the size.
+    """
+    b, server = backend
+    before = len(server.requests)
+    raw = b.gcal_list_events(query="stuck")
+    result = json.loads(raw)
+    assert len(server.requests) - before == 2
+    assert len(raw) <= 8000 and result["truncated"] is True and "next_page_token" not in result
+    kept = [event["id"] for event in result["events"]]
+    assert 1 < len(kept) < 30 and kept == [event["id"] for event in _LONG_EVENTS[: len(kept)]]
 
 
 def test_list_events_pagination(backend) -> None:

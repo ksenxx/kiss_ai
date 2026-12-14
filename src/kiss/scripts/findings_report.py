@@ -14,7 +14,9 @@ on one line, to a file of its own (``SYSTEM.md``, "One line per finding")::
 writes the counts and the table as an HTML fragment (to standard output
 without ``-o``), so the report is not composed from the children's prose.
 A malformed line is named with its file, its number and what is wrong
-with it, and the run exits 1 without writing a report.
+with it, and the run exits 1 without writing a report.  A report is put
+in place whole: whoever reads ``<report.html>`` meanwhile gets all of the
+previous one or all of the new one.
 """
 
 from __future__ import annotations
@@ -26,6 +28,8 @@ import sys
 from collections import Counter
 from pathlib import Path
 from typing import Any
+
+from kiss.core.utils import atomic_write_text
 
 KINDS = ("bug", "test", "doc", "lint", "open")
 """What a finding is about."""
@@ -51,6 +55,9 @@ def problem(entry: Any) -> str:
     for key, kind in FIELDS.items():
         if type(entry[key]) is not kind:
             return f"{key} is not {'an integer' if kind is int else 'a string'}"
+        # JSON can escape half of a surrogate pair (``"\ud800"``), which no UTF-8 report holds.
+        if kind is str and entry[key].encode("utf-8", "ignore").decode("utf-8") != entry[key]:
+            return f"{key} holds an unpaired surrogate"
     if entry["line"] < 0:
         return "line is negative"
     if entry["kind"] not in KINDS:
@@ -68,12 +75,14 @@ def read_findings(path: Path) -> tuple[list[dict[str, Any]], list[str]]:
     A line ends at a newline only (a string may hold any other line
     separator) and a blank line is skipped.  An error names *path*, the
     line's number and what is wrong with it; a file that cannot be read is
-    one error.
+    one error.  A byte of the file's name that is no UTF-8 is a ``?`` in
+    ``source``, which is written into a UTF-8 report.
     """
     try:
         lines = path.read_text(encoding="utf-8").split("\n")
     except (OSError, UnicodeDecodeError) as error:
         return [], [f"{path}: {error}"]
+    source = path.stem.encode("utf-8", "replace").decode("utf-8")
     findings: list[dict[str, Any]] = []
     errors: list[str] = []
     for number, line in enumerate(lines, 1):
@@ -88,7 +97,7 @@ def read_findings(path: Path) -> tuple[list[dict[str, Any]], list[str]]:
         if wrong:
             errors.append(f"{path}:{number}: {wrong}")
         else:
-            findings.append(entry | {"source": path.stem})
+            findings.append(entry | {"source": source})
     return findings, errors
 
 
@@ -153,7 +162,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.write(report)
         return 0
     try:
-        args.output.write_text(report, encoding="utf-8")
+        atomic_write_text(args.output, report, create_mode=0o666)
     except OSError as error:
         print(f"findings-report: {args.output}: {error}", file=sys.stderr)
         return 1

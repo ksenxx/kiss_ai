@@ -280,8 +280,57 @@ function testLostWorktreeResultRearmsTheBar() {
   console.log('  ok - an outage re-arms a worktree bar whose result it swallowed');
 }
 
+// Audit 2026-12 (W6-1): a press named the tab only.  Delivered late
+// (the transport holds a press made while the socket closes for the
+// next connection), after another surface settled the bar's worktrees
+// and a later task of the tab left its own, it merged or deleted that
+// task's work.  A press now says which worktrees its bar was shown
+// for, and the daemon refuses one shown for others.
+function testBarButtonsNameTheWorktreesOfTheirBar() {
+  const {win, posted} = makePage();
+  const tabId = win._testApi.getActiveTabId();
+  const done = name => ({
+    type: 'worktree_done',
+    branch: name,
+    worktreeDir: '/repo/.kiss-worktrees/' + name,
+    worktrees: [{branch: name, worktreeDir: '/repo/.kiss-worktrees/' + name}],
+    tabId,
+  });
+  const pressed = () =>
+    plain(posted.filter(m => m.type === 'worktreeAction').pop());
+  send(win, done('task-a'));
+  clickBarButton(win, 'Auto-commit and merge');
+  assert.deepStrictEqual(pressed(), {
+    type: 'worktreeAction',
+    action: 'merge',
+    tabId,
+    worktrees: done('task-a').worktrees,
+  });
+  // The bar of a later task, built while its tab is in the background,
+  // names that task's worktrees.
+  win._testApi.createNewTab();
+  send(win, done('task-b'));
+  win._testApi.switchToTab(tabId);
+  clickBarButton(win, 'Do nothing');
+  assert.deepStrictEqual(
+    [pressed().action, pressed().worktrees],
+    ['nothing', done('task-b').worktrees],
+  );
+  // So does Discard, sent by its confirmation.
+  send(win, {type: 'worktree_result', tabId, success: false, retryable: true});
+  clickBarButton(win, 'Discard');
+  click(win, win.document.querySelector('.wt-bar .wt-confirm-yes'));
+  assert.deepStrictEqual(
+    [pressed().action, pressed().worktrees],
+    ['discard', done('task-b').worktrees],
+  );
+  win.close();
+  console.log('  ok - a bar button names the worktrees its bar was shown for');
+}
+
 function main() {
   testWorktreeBarHasDoNothing();
+  testBarButtonsNameTheWorktreesOfTheirBar();
   testAutocommitDoneAndClearLeaveWorktreeBarAlone();
   testMidTaskWorktreeEventsRenderWithoutBar();
   testMidTaskWorktreeResultOnBackgroundTab();

@@ -75,6 +75,32 @@ function askQuestionCall(win, tab, question) {
   });
 }
 
+// A tool may ask through the agent's question callback without being
+// ask_user_question (/improve's request_sorcar_permission): the
+// transcript holds that tool's call and no stored event carries the
+// question, so the daemon's askUser event is all the page gets of it.
+function permissionCall(win, tab) {
+  send(win, {
+    type: 'tool_call',
+    name: 'request_sorcar_permission',
+    extras: {targets: 'SYSTEM.md'},
+    callId: 43,
+    tabId: tab,
+    ts: Date.now(),
+  });
+}
+
+// The words of the Question panels on screen, in order; the one that
+// waits for its answer ends in ' *'.
+function questionsShown(win) {
+  return Array.from(
+    win.document.querySelectorAll('#output .tc-question'),
+    panel =>
+      panel.querySelector('.tc-question-body').dataset.rawText +
+      (panel.classList.contains('tc-question-pending') ? ' *' : ''),
+  );
+}
+
 function pressEnter(win) {
   key(win, win.document.getElementById('task-input'), 'Enter');
 }
@@ -310,14 +336,122 @@ test('a tool_result with no preceding tool call panel falls back to the plain pa
   assert.ok(win.document.querySelector('#output .bash-panel'));
 });
 
-test('askUser before any tool call panel still enters answer mode', () => {
+test('a question asked without an ask_user_question call is shown from its askUser while it is open', () => {
   const {win, posted, tab} = makePage(true);
-  send(win, {type: 'askUser', question: 'No panel yet?', tabId: tab});
+  // An earlier question, of other words, that got no answer (its call
+  // was stopped) is not this one either.
+  askQuestionCall(win, tab, 'Which branch?');
+  send(win, {type: 'askUser', question: 'Which branch?', tabId: tab});
+  send(win, {type: 'askUserDone', tabId: tab});
+  send(win, {type: 'tool_result', is_error: true, content: 'x', tabId: tab});
+  permissionCall(win, tab);
+  const ask = {
+    type: 'askUser',
+    question: 'Allow **SYSTEM.md**?',
+    questionId: 'q1',
+    tabId: tab,
+  };
+  send(win, ask);
   assert.ok(answering(win));
+  assert.deepStrictEqual(
+    questionsShown(win),
+    ['Which branch?', 'Allow **SYSTEM.md**? *'],
+    'BUG - the answer box is open for a question the tab does not show',
+  );
+  const panel = win.document.querySelector('#output .tc-question-asked');
+  assert.ok(panel.querySelector('.tc-h-question .tc-question-hint'));
+  assert.ok(panel.querySelector('.tc-question-body strong'), 'Markdown');
+  assert.ok(!panel.classList.contains('collapsed'), 'open, to be read');
+  // The daemon asks an open question again after every replay.
+  send(win, ask);
+  assert.strictEqual(questionsShown(win).length, 2, 'shown once');
   posted.length = 0;
   win.document.getElementById('task-input').value = 'fine';
   pressEnter(win);
   assert.strictEqual(ofType(posted, 'userAnswer').length, 1);
+  // Closed, the question leaves the transcript, as in a replay; what
+  // the asking tool returns is its result, not the user's words.
+  send(win, {type: 'askUserDone', tabId: tab});
+  assert.deepStrictEqual(questionsShown(win), ['Which branch?']);
+  send(win, {
+    type: 'tool_result',
+    content: 'Permission granted: SYSTEM.md',
+    tabId: tab,
+    ts: Date.now(),
+  });
+  assert.ok(!win.document.querySelector('.tc-question-answer'));
+  assert.strictEqual(
+    win.document.querySelector(
+      '#output .ev.tc:not(.tc-question) .bash-panel-content',
+    ).textContent,
+    'Permission granted: SYSTEM.md',
+  );
+});
+
+test('such a question is not taken for an earlier one: in a hidden tab, after a replay, at the end of its task', () => {
+  const {win, tab} = makePage(true);
+  const inp = win.document.getElementById('task-input');
+  // The same words were asked before, by ask_user_question, and answered.
+  askQuestionCall(win, tab, 'Allow SYSTEM.md?');
+  send(win, {type: 'askUser', question: 'Allow SYSTEM.md?', tabId: tab});
+  send(win, {type: 'askUserDone', tabId: tab});
+  send(win, {type: 'tool_result', content: 'not yet', tabId: tab, ts: 1});
+  win._testApi.createNewTab();
+  permissionCall(win, tab);
+  const ask = {
+    type: 'askUser',
+    question: 'Allow SYSTEM.md?',
+    questionId: 'q1',
+    tabId: tab,
+  };
+  send(win, ask);
+  assert.strictEqual(win._testApi.getActiveTabId(), tab, 'brought forward');
+  assert.deepStrictEqual(
+    questionsShown(win),
+    ['Allow SYSTEM.md?', 'Allow SYSTEM.md? *'],
+    'BUG - the answered question is the one marked as waiting',
+  );
+  // A replay rebuilds the transcript from the stored events, which
+  // hold the earlier question and its answer but not the open one: the
+  // answer box stays open, the daemon asks the open one again, and the
+  // answer being typed stands.
+  const replay = (question, answer) =>
+    send(win, {
+      type: 'task_events',
+      tabId: tab,
+      task: 'improve',
+      task_id: 't1',
+      chat_id: 'chat-q',
+      events: [
+        {
+          type: 'tool_call',
+          name: 'ask_user_question',
+          extras: {question},
+          callId: 41,
+          ts: 1,
+        },
+        {type: 'tool_result', callId: 41, content: answer, ts: 2},
+      ],
+    });
+  inp.value = 'ye';
+  replay('Allow SYSTEM.md?', 'not yet');
+  assert.ok(answering(win), 'BUG - the earlier answer closed the open one');
+  send(win, ask);
+  assert.deepStrictEqual(
+    questionsShown(win),
+    ['Allow SYSTEM.md?', 'Allow SYSTEM.md? *'],
+  );
+  assert.strictEqual(inp.value, 'ye');
+  // The task ends with the question open: it goes, the stored one stays.
+  send(win, {type: 'status', running: false, tabId: tab});
+  assert.deepStrictEqual(questionsShown(win), ['Allow SYSTEM.md?']);
+  assert.ok(!answering(win));
+  // A question an ask_user_question call asks later is closed by its
+  // replayed answer, as ever.
+  askQuestionCall(win, tab, 'Region?');
+  send(win, {type: 'askUser', question: 'Region?', tabId: tab});
+  replay('Region?', 'eu');
+  assert.ok(!answering(win));
 });
 
 test('the question of a background tab is answered from that tab, not the one on screen', () => {
@@ -738,6 +872,89 @@ test('a send that waits for an attachment keeps its route', async () => {
   assert.strictEqual(inp.value, 'a prompt with a photo');
 });
 
+// Audit 2026-12 (W6-5): the question came and went during the wait
+// (another window answered it), so the composer holds the answer that
+// was being typed above the parked prompt: a draft.  The wait only
+// looked at whether a question was pending when the photo arrived, and
+// sent that draft, the unsent answer included, as a message.
+test('a send that waited for an attachment through a question that came and went sends nothing', async () => {
+  const {win, posted, tab} = makePage(true);
+  win._testApi.endLaunch();
+  const {inp} = await pasteHeic(win);
+  inp.value = 'compare the photo';
+  pressEnter(win);
+  await settle();
+  send(win, {type: 'askUser', question: 'Q?', tabId: tab});
+  inp.value = 'an answer not sent yet';
+  send(win, {type: 'askUserDone', tabId: tab});
+  const draft = 'an answer not sent yet\ncompare the photo';
+  assert.strictEqual(inp.value, draft);
+  posted.length = 0;
+  win.document
+    .querySelector('.file-chip .fc-rm')
+    .dispatchEvent(new win.MouseEvent('click', {bubbles: true}));
+  await settle(() => !win.document.querySelector('.file-chip'));
+  assert.deepStrictEqual(
+    ofType(posted, 'appendUserMessage').map(m => m.prompt),
+    [],
+    'the wait that the question ended sends nothing',
+  );
+  assert.strictEqual(inp.value, draft, 'the draft waits for its own Enter');
+  pressEnter(win);
+  assert.deepStrictEqual(
+    ofType(posted, 'appendUserMessage').map(m => m.prompt),
+    [draft],
+  );
+});
+
+// Audit 2026-12 (W6-6): the daemon refuses a message of the tab while a
+// question waits there.  The composer is the question's answer box: the
+// refused prompt went into it when it was empty (Enter then sent it as
+// the answer), and was dropped when an answer was being typed.  It
+// belongs with the parked prompt, and comes back with the question's end.
+test('a prompt refused while a question waits goes to the parked prompt, never into the answer', () => {
+  const {win, posted, tab} = makePage(true);
+  const inp = win.document.getElementById('task-input');
+  const refuse = () => {
+    const sent = ofType(posted, 'appendUserMessage').pop();
+    send(win, {
+      type: 'error',
+      code: 'prompt_refused',
+      text: 'refused',
+      tabId: tab,
+      promptIds: [sent.promptId],
+    });
+  };
+  inp.value = 'a message the daemon refuses';
+  pressEnter(win);
+  send(win, {type: 'askUser', question: 'Approve?', tabId: tab});
+  inp.value = 'yes, go';
+  refuse();
+  assert.strictEqual(inp.value, 'yes, go', 'the answer is left alone');
+  pressEnter(win);
+  assert.deepStrictEqual(
+    ofType(posted, 'userAnswer').map(a => a.answer),
+    ['yes, go'],
+  );
+  assert.strictEqual(inp.value, 'a message the daemon refuses');
+  // The same with an empty answer box: the prompt does not fill it.
+  pressEnter(win);
+  send(win, {type: 'askUser', question: 'Again?', tabId: tab});
+  refuse();
+  assert.strictEqual(inp.value, '', 'the answer box stays empty');
+  assert.ok(answering(win));
+  send(win, {type: 'askUserDone', tabId: tab});
+  assert.strictEqual(inp.value, 'a message the daemon refuses');
+  // A prompt typed since, parked by the question, is the newer draft:
+  // the refused one does not replace it.
+  pressEnter(win);
+  inp.value = 'a newer prompt';
+  send(win, {type: 'askUser', question: 'Third?', tabId: tab});
+  refuse();
+  send(win, {type: 'askUserDone', tabId: tab});
+  assert.strictEqual(inp.value, 'a newer prompt');
+});
+
 test('the send button answers too', () => {
   const {win, posted, tab} = makePage(true);
   askQuestionCall(win, tab, 'Button?');
@@ -791,8 +1008,13 @@ test('an answer too large for one frame stays in the answer box, with the reason
 
   // The answer is too long with the question that travels with it.
   // Another surface answers: the reason goes with the question, and
-  // what was typed stays.
+  // what was typed stays.  (Megabytes are more Markdown than marked can
+  // parse: the question is shown as plain text, and answered all the
+  // same.)
+  const shown = () => win.document.querySelectorAll('.tc-question').length;
+  const shownBefore = shown();
   refused('q2', 'q'.repeat(33 * MIB), 'x'.repeat(33 * MIB));
+  assert.strictEqual(shown() - shownBefore, 1, 'BUG - the question is not shown');
   send(win, {type: 'askUserDone', tabId: tab});
   assert.deepStrictEqual(reasons(), []);
   assert.strictEqual(inp.value.length, 33 * MIB);

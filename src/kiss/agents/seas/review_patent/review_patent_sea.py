@@ -33,7 +33,12 @@ from kiss.agents.seas.review_paper.review_paper_sea import (
     _verdict,
     read_paper,
 )
-from kiss.agents.seas.write_paper.write_paper_sea import _duplicated_sentences, _hits, _section
+from kiss.agents.seas.write_paper.write_paper_sea import (
+    _duplicated_sentences,
+    _failed_gates,
+    _hits,
+    _section,
+)
 from kiss.agents.seas.write_patent.write_patent_sea import check_patent
 
 DEFAULT_WORD_LIMIT = 2500
@@ -333,8 +338,7 @@ def check_patent_review(review_path: str, word_limit: int = DEFAULT_WORD_LIMIT) 
     lines += _section(
         "non-ASCII lines", non_ascii, -1, "plain ASCII unless quoting the application"
     )
-    failed = sum(line.endswith(" FAIL") or " FAIL; " in line for line in lines)
-    lines.append(f"summary: {failed} gate(s) failed")
+    lines.append(f"summary: {_failed_gates(lines[1:])} gate(s) failed")
     return "\n".join(lines)
 
 

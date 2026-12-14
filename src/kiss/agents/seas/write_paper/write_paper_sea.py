@@ -43,13 +43,19 @@ the SEA contract in :mod:`kiss.agents.seas.base.base_sea`.
 from __future__ import annotations
 
 import glob
+import hashlib
+import os
 import re
 import shutil
-import subprocess
+from bisect import bisect_right
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any
 
 from kiss.agents.seas.base.base_sea import BaseSea
+from kiss.core.config import machine_home
+from kiss.core.file_lock import exclusive_file_lock
+from kiss.core.processes import run_capped
 
 SYSTEM_PROMPT = """\
 # Paper-writing agent
@@ -350,7 +356,7 @@ when the task caps the reviewer's share, sum the costs the reviewers' results re
 - `run_commands_parallel` takes a JSON array of strings: double every backslash, prefer
   `grep -E 'a|b'` over `\\\\|`, and run multi-line Python through Bash with a heredoc.
 
-## Lessons from recent runs (rsi7d)
+## Lessons from recent runs
 
 - Before the first `Edit` of any artifact file (`artifact/tools/*.py`,
   `artifact/README.md`, the .bib, a log), `Read` it (or the region you will change) in
@@ -613,8 +619,12 @@ def _blank(match: re.Match[str]) -> str:
 
 
 def _uncommented(source: str) -> str:
-    """Return *source* without ``%`` comments (escaped ``\\%`` is kept)."""
-    return re.sub(r"(?<!\\)%.*", "", source)
+    """Return *source* without ``%`` comments.
+
+    A ``%`` after an odd number of backslashes is an escaped percent sign and is kept;
+    after an even number (``\\\\%``: a line break, then a comment) it starts a comment.
+    """
+    return re.sub(r"(?<!\\)((?:\\\\)*)%.*", r"\1", source)
 
 
 def _prose(source: str) -> str:
@@ -659,6 +669,18 @@ def _section(name: str, items: list[str], limit: int, note: str = "") -> list[st
     return lines
 
 
+def _failed_gates(gates: list[str]) -> int:
+    """Return how many gate verdict lines of *gates* say ``FAIL``.
+
+    Only the unindented verdict lines are read: the indented items under them quote the
+    checked text, which may itself say ``FAIL``.  A line that names a file (the report's
+    heading, the bib files) is not a gate and must not be passed.
+    """
+    return sum(
+        not line.startswith(" ") and (line.endswith(" FAIL") or " FAIL; " in line) for line in gates
+    )
+
+
 def _duplicated_sentences(prose: str) -> list[str]:
     """Return ``L<a>, L<b>: <sentence>`` for every sentence that occurs more than once.
 
@@ -688,12 +710,14 @@ def _abstract_words(abstract: str) -> int:
 
     Citations, references and labels are dropped with their keys; other
     commands (``\\emph{word}``, ``\\Speedup{}``) lose their name and braces
-    but keep their text, as the reader sees it.
+    but keep their text, as the reader sees it.  What is left without a
+    letter or digit (the period after a dropped ``\\cite{key}``) is not a word.
     """
     keyed = r"\\(?:cite[A-Za-z]*|[a-zA-Z]*ref|label)\*?(?:\[[^\]]*\])*\{[^}]*\}"
     text = re.sub(keyed, " ", abstract)
     text = re.sub(r"\\[A-Za-z]+\*?", " ", text)
-    return len(re.sub(r"[{}\[\]~]", " ", text).split())
+    words = re.sub(r"[{}\[\]~]", " ", text).split()
+    return sum(any(c.isalnum() for c in word) for word in words)
 
 
 def _only(prose: str, start: int, end: int) -> str:
@@ -743,12 +767,19 @@ def _concessions(text: str) -> list[str]:
     boundary = _SENTENCE_END + r"|\}\s+(?=[A-Z\\])|\n[ \t]*\n"
     ends = [m.end() for m in re.finditer(boundary, text)]
     found: dict[int, str] = {}
+    line, counted = 1, 0
     for m in re.finditer(_CONCESSIONS, text, flags=re.IGNORECASE):
-        start = max((e for e in ends if e <= m.start()), default=0)
-        end = min((e for e in ends if e > m.end()), default=len(text))
+        i = bisect_right(ends, m.start())
+        start = ends[i - 1] if i else 0
+        if start in found:
+            continue
+        i = bisect_right(ends, m.end())
+        end = ends[i] if i < len(ends) else len(text)
+        # The matches come in text order, so the lines are counted on from the last sentence.
+        line, counted = line + text.count("\n", counted, start), start
         sentence = re.sub(r"\s+", " ", text[start:end]).strip()
-        found.setdefault(start, f"L{text.count(chr(10), 0, start) + 1}: {sentence[:120]}")
-    return [found[k] for k in sorted(found)]
+        found[start] = f"L{line}: {sentence[:120]}"
+    return list(found.values())
 
 
 def _abstract_orphans(source: str, prose: str, abstract: re.Match[str]) -> list[str]:
@@ -756,13 +787,14 @@ def _abstract_orphans(source: str, prose: str, abstract: re.Match[str]) -> list[
 
     A macro counts when the preamble defines it with ``\\newcommand`` (the
     template's rule: every reported number is a macro defined once).  A
-    number is reused only as a whole token (``10`` is not reused by ``100``).
+    number is reused only as a whole token (``10`` is not reused by ``100``
+    or ``10.5``, but it is by the ``10.`` that ends a sentence).
     """
     body = prose[: abstract.start()] + prose[abstract.end() :]
     defined = set(re.findall(r"\\(?:re)?newcommand\*?\s*\{?(\\[A-Za-z]+)", source))
     numbers = set(re.findall(r"(?<![\w.])\d+(?:[.,]\d+)*%?(?!\w)", abstract.group(1)))
     macros = set(re.findall(r"\\[A-Za-z]+", abstract.group(1))) & defined
-    orphans = [n for n in numbers if not re.search(rf"(?<![\w.]){re.escape(n)}(?![\w.])", body)]
+    orphans = [n for n in numbers if not re.search(rf"(?<![\w.]){re.escape(n)}(?!\w|\.\d)", body)]
     orphans += [m for m in macros if not re.search(rf"{re.escape(m)}(?![A-Za-z])", body)]
     return sorted(orphans)
 
@@ -782,6 +814,9 @@ def _bib_entries(
 
     A suspect line matches ``_BIB_SUSPECTS`` (placeholder authors, ``XXXX``
     arXiv ids, ...) and is listed as ``<file> L<line>: ...<context>...``.
+    A name gets ``.bib`` appended unless it ends in it (``refs.v1`` is
+    ``refs.v1.bib``, as BibTeX reads it), and a file named twice (by
+    *bib_path* and by the paper) is read once.
     """
     names = [bib_path] if bib_path else []
     names += sorted(_keys(source, r"\\(?:bibliography|addbibresource)\{([^}]*)\}"))
@@ -793,8 +828,8 @@ def _bib_entries(
         if not path.is_absolute():
             path = tex_path.parent / path
         if path.suffix != ".bib":
-            path = path.with_suffix(".bib")
-        if path.is_file():
+            path = path.with_name(path.name + ".bib")
+        if path.is_file() and not any(path.samefile(seen) for seen in read):
             text = path.read_text(encoding="utf-8")
             keys |= set(re.findall(r"@\w+\s*\{\s*([^,\s]+)\s*,", text))
             read.append(str(path))
@@ -863,7 +898,7 @@ def check_paper(tex_path: str, bib_path: str = "") -> str:
         "hedged or question headings",
         _hedged_headings(prose),
         0,
-        "conventional headings: no comma, question mark or \"not\" in a title",
+        'conventional headings: no comma, question mark or "not" in a title',
     )
     lines += _section(
         "concessions in the body",
@@ -890,39 +925,77 @@ def check_paper(tex_path: str, bib_path: str = "") -> str:
     lines += _section("\\ref without \\label", sorted(refs - labels), 0)
     cites = _keys(live, r"\\cite[A-Za-z]*\*?(?:\[[^\]]*\])*\{([^}]*)\}")
     entries, read, suspects = _bib_entries(path, live, bib_path)
+    failed = _failed_gates(lines[1:])
     if read:
-        lines.append(f"bib files: {', '.join(read)}")
-        lines += _section("\\cite without bib entry", sorted(cites - entries), 0)
-        lines += _section("bib entries never cited", sorted(entries - cites), 0)
-        lines += _section(
+        bib = _section("\\cite without bib entry", sorted(cites - entries), 0)
+        bib += _section("bib entries never cited", sorted(entries - cites), 0)
+        bib += _section(
             "fabricated-reference signatures", suspects, 0, "open the source and fix the entry"
         )
+        failed += _failed_gates(bib)
+        lines += [f"bib files: {', '.join(read)}"] + bib
     else:
         lines.append("bib files: none found (pass bib_path to check the citations) CHECK")
-    failed = sum(line.endswith(" FAIL") or " FAIL; " in line for line in lines)
     lines.append(f"summary: {failed} gate(s) failed")
     return "\n".join(lines)
 
 
 def _find_tex_binary(name: str, tex_bin: str) -> str:
-    """Return the path of TeX program *name*: from *tex_bin*, then PATH, then TeX Live."""
+    """Return the path of TeX program *name*: from *tex_bin*, then PATH, then TeX Live.
+
+    The path is absolute: the build runs the program in the paper's directory, where
+    a relative *tex_bin* or ``PATH`` entry would name another file.  In *tex_bin* as on
+    ``PATH`` it has the extension Windows gives a program (``pdflatex.exe``): the bare
+    name is no file there, and the build reported the TeX of a *tex_bin* as not found.
+    """
     if tex_bin:
-        return str(Path(tex_bin).expanduser() / name)
+        program = os.path.abspath(Path(tex_bin).expanduser() / name)
+        return shutil.which(program) or program
     found = shutil.which(name)
     if found:
-        return found
+        return os.path.abspath(found)
     candidates = sorted(glob.glob(f"/usr/local/texlive/*/bin/*/{name}"))
     return candidates[-1] if candidates else ""
 
 
+_PASS_SECONDS = 600
+"""Seconds one TeX program may run before it is killed."""
+
+_PASS_OUTPUT_BYTES = 16 * 1024 * 1024
+"""Output kept of one program of a build; a TeX program that prints more is killed."""
+
+_KILLED = 124
+"""Exit code :func:`_run` reports for a program it killed (the one ``timeout(1)`` uses)."""
+
+
 def _run(cmd: list[str], cwd: Path) -> tuple[int, str]:
-    """Run *cmd* in *cwd* and return ``(exit code, combined output)``."""
+    """Run *cmd* in *cwd* and return ``(exit code, combined output)``.
+
+    Stdout and stderr are one stream, in the order the program wrote them.  The wait
+    ends on the task's Stop, which kills the program
+    (:func:`kiss.core.processes.run_capped`).  A program that cannot be started, or is
+    killed because it ran longer than ``_PASS_SECONDS`` or printed more than
+    ``_PASS_OUTPUT_BYTES`` on the two together, is a failed pass: the exit code is not
+    zero and the last output line says why as a TeX error line (``! ...``).
+    """
     if not cmd[0] or not Path(cmd[0]).is_file():
         return 127, f"{cmd[0] or 'program'}: not found"
-    proc = subprocess.run(
-        cmd, cwd=cwd, capture_output=True, text=True, errors="replace", timeout=600
-    )
-    return proc.returncode, proc.stdout + proc.stderr
+    try:
+        out = run_capped(
+            cmd, limit=_PASS_OUTPUT_BYTES, timeout=_PASS_SECONDS, cwd=cwd, merge_stderr=True
+        )
+    except OSError as e:
+        return 126, f"! {e}"
+    text = out.stdout.decode(errors="replace")
+    if out.timed_out or out.truncated:
+        why = (
+            f"no exit after {_PASS_SECONDS} s"
+            if out.timed_out
+            else f"more than {_PASS_OUTPUT_BYTES} bytes of output"
+        )
+        # ``stem``: the program as the report names it, without the ``.exe`` of Windows
+        return _KILLED, f"{text}\n! {Path(cmd[0]).stem} killed: {why}"
+    return out.returncode, text
 
 
 def _status(program: str, code: int) -> str:
@@ -944,23 +1017,50 @@ def _bibliography_pass(cwd: Path, stem: str, source: str, tex_bin: str) -> list[
     return [_status(program, code)] + [f"    {line[:140]}" for line in flagged[:_MAX_ITEMS]]
 
 
-def _summarize_log(log: str) -> tuple[list[str], list[str], list[str], str]:
-    """Return errors, undefined references and citations, overfull boxes over 10 pt, pages."""
+def _summarize_log(
+    log: str, pdf: Path | None = None
+) -> tuple[list[str], list[str], list[str], str]:
+    """Return errors, undefined references and citations, overfull boxes over 10 pt, pages.
+
+    The pages are those of the PDF the run said it wrote: ``"?"`` when it wrote none (no
+    pages, a fatal error) or wrote another kind of file (a DVI under ``\\pdfoutput=0``).
+    With *pdf* given they are ``"?"`` as well unless that file has the size the run said
+    it wrote: an earlier build's PDF is not the one of a record that names another file
+    or that the document itself printed.
+    """
     errors = [
         line.strip()
         for line in log.splitlines()
         if line.startswith("!") or re.match(r".+:\d+: ", line)
     ]
+    # TeX breaks a long output line at 79 characters, even inside a word; biblatex quotes
+    # the key as 'key', and a page is not always a number (``on page iv``).  A key has at
+    # most 300 characters: a quote that never closes is not looked for to the end of the
+    # log from every warning.
+    flat = log.replace("\n", "")
     undefined = sorted(
-        set(re.findall(r"(?:Reference|Citation) `([^']*)' on page \d+ undefined", log))
+        set(re.findall(r"(?:Reference|Citation) [`']([^']{0,300})' on page \S+ undefined", flat))
     )
+    if not undefined and re.search(r"There were undefined (?:references|citations)", flat):
+        undefined = ["not named in the build output: see the log"]
     overfull = []
-    for m in re.finditer(r"Overfull \\[hv]box \(([\d.]+)pt too (?:wide|high)\)([^\n]*)", log):
+    for m in re.finditer(
+        r"Overfull \\[hv]box \((\d+(?:\.\d*)?)pt too (?:wide|high)\)([^\n]*)", log
+    ):
         where = re.search(r"at lines? ([\d-]+)", m.group(2))
         if float(m.group(1)) > 10.0:
             overfull.append(f"{m.group(1)}pt at lines {where.group(1) if where else '?'}")
-    pages = re.search(r"Output written on .*?\((\d+) pages?", log)
-    return errors, undefined, overfull, pages.group(1) if pages else "?"
+    # TeX names the file it wrote last of all, so the record is the last of its kind; it
+    # is read from there alone, with the line breaks of a long file name removed, and to
+    # its end: a file name may itself hold ``.pdf (2 pages)``.
+    start = log.rfind("Output written on ")
+    record = log[start : start + 512].replace("\n", "") if start >= 0 else ""
+    written = re.match(r'Output written on .*?\.pdf"? \((\d+) pages?, (\d+) bytes\)\.', record)
+    try:
+        ours = pdf is None or (written and pdf.stat().st_size == int(written.group(2)))
+    except OSError:
+        ours = False
+    return errors, undefined, overfull, written.group(1) if written and ours else "?"
 
 
 _FLOAT_LABEL = re.compile(
@@ -988,7 +1088,7 @@ def float_pages(aux_path: Path) -> list[str]:
 def last_page_fill(pdf_path: Path) -> str:
     """Return how full the last page is, as ``N%`` of the fullest page's text lines.
 
-    ``"?"`` when pdftotext is not installed.
+    ``"?"`` when pdftotext is not installed, cannot be run or does not finish.
 
     Args:
         pdf_path: The built PDF.
@@ -997,17 +1097,46 @@ def last_page_fill(pdf_path: Path) -> str:
     if not pdftotext or not pdf_path.is_file():
         return "?"
     try:
-        text = subprocess.run(
-            [pdftotext, "-layout", str(pdf_path), "-"], capture_output=True, text=True,
-            errors="replace", timeout=120, check=False,
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
+        out = run_capped(
+            [pdftotext, "-layout", str(pdf_path), "-"], limit=_PASS_OUTPUT_BYTES, timeout=120
+        )
+    except OSError:
         return "?"
-    pages = [p for p in text.split("\f") if p.strip()]
-    if not pages:
+    pages = [p for p in out.stdout.decode(errors="replace").split("\f") if p.strip()]
+    if not pages or out.timed_out or out.truncated:
         return "?"
     counts = [sum(1 for line in page.splitlines() if line.strip()) for page in pages]
     return f"{100 * counts[-1] // max(counts)}%"
+
+
+_BUILD_LOCK_SECONDS = 600
+"""Seconds a build waits for another build in the same directory before it gives up."""
+
+
+def _build_lock(directory: Path) -> AbstractContextManager[bool]:
+    """Return the lock that one build at a time holds on output *directory*.
+
+    A build writes its files in place and its passes read each other's ``.aux``, ``.log``
+    and ``.pdf``: two tasks (or two kiss processes) building the same document at once
+    would mix them.  The lock file is kept under the KISS home, named after the
+    directory, so the document's own folder gets no extra file.
+
+    Raises:
+        TimeoutError: On entry, when another build still held the lock after
+            ``_BUILD_LOCK_SECONDS`` (:func:`_busy` is the report of that).
+    """
+    name = hashlib.sha256(os.fsencode(directory)).hexdigest()[:16]
+    return exclusive_file_lock(
+        machine_home() / "build-locks" / f"{name}.lock", timeout=_BUILD_LOCK_SECONDS
+    )
+
+
+def _busy(directory: Path) -> str:
+    """Return the report of a build that never got the build lock of *directory*."""
+    return (
+        f"not built: another build in {directory} was still running after "
+        f"{_BUILD_LOCK_SECONDS} s; build again when it is done"
+    )
 
 
 def build_paper(tex_path: str, tex_bin: str = "") -> str:
@@ -1035,25 +1164,36 @@ def build_paper(tex_path: str, tex_bin: str = "") -> str:
         return "pdflatex not found: install TeX Live or pass tex_bin"
     cwd, stem = path.parent, path.stem
     latex = [pdflatex, "-interaction=nonstopmode", "-file-line-error", path.name]
-    code, log = _run(latex, cwd)
-    report = [_status("pdflatex 1", code)]
-    report += _bibliography_pass(cwd, stem, path.read_text(encoding="utf-8"), tex_bin)
-    for i in (2, 3):
-        code, log = _run(latex, cwd)
-        report.append(_status(f"pdflatex {i}", code))
-    errors, undefined, overfull, pages = _summarize_log(log)
-    report += _section("errors", errors, 0)
-    report += _section("undefined references or citations", undefined, 0)
-    report += _section("overfull boxes over 10pt", overfull, 0)
-    pdf = cwd / f"{stem}.pdf"
-    report.append(f"pages: {pages}")
-    report.append(f"last page fill: {last_page_fill(pdf)}")
-    report += _section("floats (label: number on page)", float_pages(cwd / f"{stem}.aux"), -1)
-    report.append(f"pdf: {pdf}" if pdf.is_file() else "pdf: not written FAIL")
-    report.append(f"log: {cwd / f'{stem}.log'}")
-    return "\n".join(report)
+    try:
+        with _build_lock(cwd):
+            code, log = _run(latex, cwd)
+            report = [_status("pdflatex 1", code)]
+            report += _bibliography_pass(cwd, stem, path.read_text(encoding="utf-8"), tex_bin)
+            for i in (2, 3):
+                if code == _KILLED:
+                    break  # a pass that hung or flooded the terminal would do so again
+                code, log = _run(latex, cwd)
+                report.append(_status(f"pdflatex {i}", code))
+            # The PDF is this build's only when the last pass said it wrote one of that
+            # size: after a pass without pages, with a fatal error or to another file an
+            # earlier build's PDF is still there.
+            pdf = cwd / f"{stem}.pdf"
+            errors, undefined, overfull, pages = _summarize_log(log, pdf)
+            report += _section("errors", errors, 0)
+            report += _section("undefined references or citations", undefined, 0)
+            report += _section("overfull boxes over 10pt", overfull, 0)
+            written = pages != "?"
+            report.append(f"pages: {pages}")
+            report.append(f"last page fill: {last_page_fill(pdf) if written else '?'}")
+            report += _section(
+                "floats (label: number on page)", float_pages(cwd / f"{stem}.aux"), -1
+            )
+            report.append(f"pdf: {pdf}" if written else "pdf: not written FAIL")
+            report.append(f"log: {cwd / f'{stem}.log'}")
+            return "\n".join(report)
+    except TimeoutError:
+        return _busy(cwd)
 
 
 DISPATCH_TIMEOUT_SECONDS = 21600
 """Seconds a ``run_agent`` call waits for a ``/write_paper`` run: six hours."""
-

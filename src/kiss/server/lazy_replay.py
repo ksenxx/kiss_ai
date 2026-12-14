@@ -60,15 +60,16 @@ OUTLINE = -1
 #: Part of what a finished task shows beside its Trajectory panel: its
 #: result cards and suggested follow-up.
 RESULT = -2
-#: Part of the events behind the status row and the Task Info panel:
-#: the task's settings and its last usage report.
+#: Part of the events behind the status row, the Task Info panel and
+#: the task's own panel: the task's settings, its last usage report
+#: and the files its prompt was sent with (``attachments``).
 STATUS = -3
 #: Part of the events that show nothing: never sent lazily.
 DROPPED = -4
 #: The version of the layout: a first piece kept by another one is laid
 #: out again (:func:`first_piece`).  Raised with every change to what
 #: :func:`plan_transcript` or :meth:`Plan.finished` make of a transcript.
-LAYOUT = 3
+LAYOUT = 4
 
 _STREAM_TYPES = frozenset(persistence.STREAM_EVENT_TYPES)
 #: The banners: one plain panel each.
@@ -104,7 +105,8 @@ class Light(NamedTuple):
     media: bool = False
     #: The event's time in epoch milliseconds, when it has one.
     ts: object = None
-    #: The ids a typed message was sent under, or those a ``steer_settled`` names.
+    #: The ids a typed message was sent under, or those a ``steer_settled`` or a
+    #: ``steer_edited`` names.
     ids: tuple[str, ...] = ()
     #: A ``steer_settled`` of messages the user deleted.
     deleted: bool = False
@@ -117,9 +119,12 @@ def _js_truthy(value: object) -> bool:
 
 def _count(value: object) -> int:
     """A reported step count as an int, 0 for anything that is not a usable number."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return 0
-    return int(value)
+    try:
+        return int(value) if math.isfinite(value) else 0
+    except OverflowError:  # an int no float can hold
+        return 0
 
 
 def _reported_steps(kind: str, total_steps: object, step_count: object, text: object) -> int:
@@ -195,11 +200,21 @@ def light_from_event(ev: dict[str, Any]) -> Light:
     return _light(ev.get("type"), ev, ev.get("text"), images, media, ev.get("_timestamp"))
 
 
-def light_from_row(row: sqlite3.Row) -> Light:
-    """The :class:`Light` record of a ``persistence._scan_task_events`` row (not an odd one)."""
+def light_from_row(row: sqlite3.Row) -> Light | None:
+    """The :class:`Light` record of a ``persistence._scan_task_events`` row (not an odd one).
+
+    ``None`` for a row whose facts cannot be decoded though they are
+    JSON to SQLite (a number past the int conversion limit, a value
+    nested too deep): the decoder drops its event for the same reason
+    (``persistence._decode_event_row``).
+    """
     facts: dict[str, Any] = {}
     if row["facts"]:
-        facts = dict(zip(persistence.EVENT_SCAN_FIELDS, json.loads(row["facts"])))
+        try:
+            values = json.loads(row["facts"])
+        except (ValueError, RecursionError):
+            return None
+        facts = dict(zip(persistence.EVENT_SCAN_FIELDS, values))
     # The scan reads of a text what the layout does: whether a
     # ``system_output`` has one, and the head of a ``usage_info``'s.
     text = "" if row["merges"] else row["usage_text"]
@@ -260,7 +275,8 @@ class _Layout:
         self.births: dict[int, _Panel] = {}
         #: Positions of the tool results that found words in the Thinking panel.
         self.sealed: set[int] = set()
-        #: Positions of the ``task_settings`` events and of the last ``usage_info``.
+        #: Positions of the ``task_settings`` and ``attachments`` events and of the
+        #: last ``usage_info``.
         self.settings: list[int] = []
         self.usage = -1
 
@@ -396,6 +412,9 @@ class _Layout:
         One the agent read keeps its panel, and the event is sent with
         it: the page takes the panel's buttons off.  One the user
         deleted leaves the page: neither it nor the event is sent.
+
+        A ``steer_edited`` is sent the same way, with the panel of the
+        message it gives a new text (``editSteerText``).
         """
         named = [self.typed[name] for name in light.ids if name in self.typed]
         if not light.deleted:
@@ -437,13 +456,13 @@ class _Layout:
             if self.steps > 0 and light.steps:
                 self.steps = light.steps
             self.usage = position
-        elif kind == "task_settings":
+        elif kind in ("task_settings", "attachments"):
             self.settings.append(position)
         elif kind == "followup_suggestion":
             self.add(position, _STOP, RESULT)
         elif kind == "ask_answer":
             self.add(position, _KEPT)
-        elif kind == "steer_settled":
+        elif kind in ("steer_settled", "steer_edited"):
             self.settle(position, light)
         elif kind in _BANNER_TYPES or (kind == "autocommit_done" and not light.quiet):
             self.add(position)
@@ -651,6 +670,8 @@ class Stored:
         for row in rows:
             if not row["odd"]:
                 light = light_from_row(row)
+                if light is None:
+                    continue
             elif row["seq"] in odd:
                 light = light_from_event(odd[row["seq"]])
             else:

@@ -24,10 +24,12 @@ import asyncio
 import base64
 import shutil
 import sqlite3
+import sys
 import tempfile
 import threading
 import time
 from pathlib import Path
+from types import FrameType
 from typing import Any
 from unittest import TestCase
 
@@ -142,13 +144,17 @@ def rich_transcript() -> list[dict[str, Any]]:
 
 
 def typed_transcript() -> list[dict[str, Any]]:
-    """A task two messages were typed into: the user deleted one, then the agent read the other."""
+    """A task two messages were typed into and reworded while they waited: the user deleted
+    one, then the agent read the other."""
     typed = {"type": "prompt", "steer": True, "queued": True}
+    edited = {"type": "steer_edited", "steer": True}
     return [
         {"type": "prompt", "text": "Go."},
         *_thoughts("Working."),
         {**typed, "text": "read me", "promptIds": ["p-1"]},
         {**typed, "text": "drop me", "promptIds": ["p-2"]},
+        {**edited, "text": "read me first", "promptIds": ["p-1"]},
+        {**edited, "text": "drop me now", "promptIds": ["p-2"]},
         _call("Bash", command="ls", description="look"),
         _done("Bash", "a.txt"),
         {"type": "steer_settled", "steer": True, "promptIds": ["p-2", "p-0"], "deleted": True},
@@ -211,6 +217,26 @@ def own(events: list[dict[str, Any]], kind: str) -> list[dict[str, Any]]:
     return [ev for ev in events if ev.get("type") == kind]
 
 
+class _FlushWatch:
+    """``sys.setprofile`` hook: who flushes the event queue, and an event queued behind the stamp.
+
+    The event is queued as ``_task_events_stamp`` returns: the scan that
+    follows is of the transcript the stamp names.
+    """
+
+    def __init__(self, task_id: str) -> None:
+        self.task_id = task_id
+        self.flushed_for: list[str] = []
+
+    def __call__(self, frame: FrameType, event: str, arg: object) -> None:
+        """Note the caller of each flush; queue a late event once the stamp is read."""
+        if event == "call" and frame.f_code is th._flush_chat_events.__code__:
+            assert frame.f_back is not None
+            self.flushed_for.append(frame.f_back.f_code.co_name)
+        elif event == "return" and frame.f_code is th._task_events_stamp.__code__:
+            th._queue_chat_event({"type": "warning", "text": "late"}, self.task_id)
+
+
 class _DatabaseCase(TestCase):
     """A temporary history database and an ``AgentServer`` whose broadcasts are captured."""
 
@@ -244,11 +270,11 @@ class _DatabaseCase(TestCase):
     def _persist(self, task: str, stream: list[Any], chat_id: str = "") -> tuple[str, str]:
         """Add a finished task with *stream* as its transcript; return (task_id, chat_id).
 
-        A ``str`` in *stream* is stored as it is: a row that is not an event.
+        A ``str`` or ``bytes`` in *stream* is stored as it is: a row that is not an event.
         """
         task_id, chat_id = th._add_task(task, chat_id=chat_id)
         for ev in stream:
-            if isinstance(ev, str):
+            if isinstance(ev, (str, bytes)):
                 th._flush_chat_events()
                 db = th._get_db()
                 seq = db.execute(
@@ -354,6 +380,27 @@ class TestLazyReplay(_DatabaseCase):
             ["usage_info", "usage_info", "autocommit_done", "text_end", "llm_call", "task_done"],
         )
         self.assertEqual(len(sent) + 6, len(whole))
+
+    def test_first_piece_brings_the_files_the_task_was_sent_with(self) -> None:
+        sent = {
+            "type": "attachments",
+            "images": [{"path": "shot.png", "mime": "image/png", "b64": "c2hvdA=="}],
+            "files": [{"name": "spec.pdf", "mime": "application/pdf"}],
+        }
+        task_id, chat_id = self._persist("with files", [sent, *rich_transcript()])
+        # The task's panel shows them before any other panel is opened.  The
+        # picture is the transcript's first, the tool result's its second.
+        (shown,) = own(self._resume(chat_id, task_id), "attachments")
+        handle = {"taskId": task_id, "index": 0}
+        self.assertEqual(
+            (shown["images"], shown["files"]),
+            ([{"path": "shot.png", "mime": "image/png", "lazy": handle}], sent["files"]),
+        )
+        outline = self.server.task_events_piece(task_id, -1)
+        self.assertEqual(own(outline, "attachments"), [])
+        self.assertEqual(
+            [im["lazy"]["index"] for ev in outline for im in ev.get("images", [])], [1],
+        )
 
     def test_latest_task_of_a_chat_and_its_neighbour_are_sent_lazily(self) -> None:
         first_id, chat_id = self._persist("first", rich_transcript())
@@ -462,17 +509,19 @@ class TestLazyReplay(_DatabaseCase):
         # The deleted message is no panel of the trajectory and no message of the task.
         self.assertEqual(stub["count"], 6)
         self.assertEqual([message["promptIds"] for message in stub["steers"]], [["p-1"]])
-        # The message read comes with the event that takes its buttons off;
-        # of the deleted one neither the message nor its deletion is sent.
+        # The message read comes with its new text and with the event that takes
+        # its buttons off; of the deleted one neither the message, nor its new
+        # text, nor its deletion is sent.
         outline = self.server.task_events_piece(task_id, -1)
         self.assertEqual(
             kinds(outline),
-            ["prompt", "thinking_start", "thinking_delta", "thinking_end", "prompt", "Bash",
-             "Bash=", "steer_settled", "thinking_start", "thinking_delta", "thinking_end",
-             "finish", "finish=", "~result"],
+            ["prompt", "thinking_start", "thinking_delta", "thinking_end", "prompt",
+             "steer_edited", "Bash", "Bash=", "steer_settled", "thinking_start",
+             "thinking_delta", "thinking_end", "finish", "finish=", "~result"],
         )
         self.assertEqual(
-            [ev["promptIds"] for ev in outline if ev.get("steer")], [["p-1"], ["p-1"]],
+            [(ev["promptIds"], ev.get("text")) for ev in outline if ev.get("steer")],
+            [(["p-1"], "read me"), (["p-1"], "read me first"), (["p-1"], None)],
         )
         # A page that loads the task while the first message still waits is
         # sent that message, waiting, from the recording.
@@ -482,13 +531,15 @@ class TestLazyReplay(_DatabaseCase):
         assert session is not None
         printer.ensure_recording_for_task(live_id)
         try:
-            for ev in stream[:10]:
+            for ev in stream[:12]:
                 printer.broadcast({**ev, "taskId": live_id})
             recording = printer.peek_recording_for_task(live_id)
             live = _replay_events(session, recording, live_id, lazy=True, live=True)
+            steers = [ev for ev in live if ev.get("steer")]
             self.assertEqual(
-                [(ev["type"], ev["promptIds"], ev["queued"]) for ev in live if ev.get("steer")],
-                [("prompt", ["p-1"], True)],
+                [(ev["type"], ev["promptIds"], ev["text"], ev.get("queued")) for ev in steers],
+                [("prompt", ["p-1"], "read me", True),
+                 ("steer_edited", ["p-1"], "read me first", None)],
             )
         finally:
             printer.cleanup_task(live_id)
@@ -606,6 +657,61 @@ class TestTranscriptSources(_DatabaseCase):
         )
         self.assertIn("[truncated: this system_output event was 4 MB]", folded[0]["text"])
         self.assertEqual(folded[4]["images"][0]["lazy"], {"taskId": task_id, "index": 0})
+
+    def test_a_row_that_cannot_be_decoded_hides_no_other(self) -> None:
+        """A row SQLite reads and Python cannot is left out, however the transcript is read.
+
+        A BLOB that is no UTF-8 text and a number past the int
+        conversion limit raise a plain ``ValueError``.  It escaped the
+        eager loader, the lazy layout and the transcript check: one
+        such row hid the task's whole transcript.  So did a step count
+        that decodes and that no float can hold, whose
+        ``OverflowError`` escaped the lazy layout: it counts as none.
+        """
+        number = "9" * 5000
+        task_id, _chat_id = self._persist("damaged", [
+            b"\xff",
+            '{"type": "result", "text": "bad", "total_steps": ' + number + "}",
+            # Too long to load, and what is kept of it cannot be decoded either.
+            '{"type": "text_delta", "n": ' + number + ', "text": "'
+            + "x" * th.MAX_EVENT_ROW_CHARS + '"}',
+            {"type": "result", "text": "good"},
+        ])
+        self.assertTrue(th._task_has_transcript_events(task_id))
+        session = th._load_chat_events_by_task_id(task_id)
+        assert session is not None
+        events = session["events"]
+        assert isinstance(events, list)
+        self.assertEqual([ev["text"] for ev in events], ["good"])
+        shown = _first_piece_events(task_id, lazy_replay.first_piece(task_id))
+        self.assertEqual([ev["text"] for ev in own(shown, "result")], ["good"])
+        steps = "9" * 400
+        counted, _chat_id = self._persist("counted", [
+            '{"type": "usage_info", "text": "", "total_steps": ' + steps + "}",
+            '{"type": "result", "text": "big", "step_count": ' + steps + "}",
+            {"type": "result", "text": "good"},
+        ])
+        shown = _first_piece_events(counted, lazy_replay.first_piece(counted))
+        self.assertEqual([ev["text"] for ev in own(shown, "result")], ["big", "good"])
+        self.assertEqual([ev["steps"] for ev in own(shown, "lazy_steps")], [0])
+
+    def test_cold_scan_flushes_once_and_is_of_the_transcript_at_its_stamp(self) -> None:
+        """The stamp's flush is the scan's: an event queued behind it waits for the next read.
+
+        The scan flushed a second time, which could only wait (for the
+        writer, or for a journal lock a peer holds): it reads no event
+        past the stamp.
+        """
+        task_id, _ = self._persist("rich", rich_transcript())
+        watch = _FlushWatch(task_id)
+        sys.setprofile(watch)
+        try:
+            stored = lazy_replay.transcript(task_id, [])
+        finally:
+            sys.setprofile(None)
+        self.assertEqual(watch.flushed_for, ["_task_events_stamp"])
+        grown = lazy_replay.transcript(task_id, [])
+        self.assertEqual(len(grown.plan.lights), len(stored.plan.lights) + 1)
 
     def test_scan_is_kept_while_the_transcript_stands_and_only_for_the_last_tasks(self) -> None:
         task_id, _ = self._persist("rich", rich_transcript())
@@ -742,6 +848,8 @@ class TestFetchOverTheDaemonAndTheLink(TestCase):
         self._saved_cfg = (vc.CONFIG_DIR, vc.CONFIG_PATH)
         vc.CONFIG_DIR = self.tmpdir / "config"
         vc.CONFIG_PATH = vc.CONFIG_DIR / "config.json"
+        # A daemon takes a machine that proves its remote password.
+        vc.save_config({"remote_password": "pw-box"})
         certfile, keyfile = self.tmpdir / "cert.pem", self.tmpdir / "key.pem"
         _generate_self_signed_cert(certfile, keyfile)
         self.port = find_free_port()
@@ -756,7 +864,9 @@ class TestFetchOverTheDaemonAndTheLink(TestCase):
         self._thread.start()
         asyncio.run_coroutine_threadsafe(self.server.start_async(), self.loop).result(60)
         mach.save_machines([])
-        self.machine = mach.add_machine("box", f"https://127.0.0.1:{self.port}", "")
+        self.machine = mach.add_and_introduce(
+            "box", f"https://127.0.0.1:{self.port}", "pw-box",
+        ).machine
         self.task_id, _ = th._add_task("rich")
         for ev in rich_transcript():
             th._queue_chat_event(dict(ev), task_id=self.task_id)

@@ -974,7 +974,9 @@ class _HtmlToMarkdownParser(SkippingHTMLParser):
         last = self._last_code
         if last and last[1] == pos and not lead and not self._opens_at(pos):
             pos, core = last[0], last[2] + core
-        span = _code_span(core, _ends_autolink(self.text[:pos] + lead, _code_span(core)))
+        span = _code_span(core)
+        if _ends_autolink(self.text[:pos] + lead, span):
+            span = _code_span(core, padded=True)
         self.text = f"{self.text[:pos]}{lead}{span}{trail}"
         self._last_code = (pos + len(lead), pos + len(lead) + len(span), core)
 

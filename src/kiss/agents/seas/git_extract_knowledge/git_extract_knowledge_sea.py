@@ -30,7 +30,7 @@ under the same name share one memory and rebuild it in turn):
 
 The first run also registers a daily cron job (:func:`schedule_daily_update`)
 that runs this SEA again with the task ``update <repo>`` at
-:data:`DAILY_UPDATE_HOUR_PACIFIC` o'clock America/Los_Angeles time, so
+:data:`DAILY_UPDATE_HOUR` o'clock local time, so
 the memory follows the repository.  ``update`` runs are incremental:
 only changed files and new commits are indexed, and the agent revises
 the pages the changes affect.  ``ask <question>`` answers from the
@@ -43,10 +43,12 @@ SEA contract in :mod:`kiss.agents.seas.base.base_sea`.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import re
 import shlex
 import sys
+from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -56,14 +58,18 @@ from kiss.agents.seas.git_extract_knowledge.git_knowledge_index import (
     IndexReport,
     KnowledgeError,
     format_report,
+    index_lock,
+    index_locked,
     is_url,
+    memory_domains,
     memory_location,
     now_iso,
     resolve_repo,
     store_path,
 )
-from kiss.agents.seas.git_extract_knowledge.git_knowledge_index import index_repo as _index_repo
 from kiss.agents.seas.git_extract_knowledge.git_knowledge_store import KINDS, Block, KnowledgeStore
+from kiss.core.config import kiss_home
+from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.memoryfield.pages import MemoryDir
 from kiss.core.memoryfield.tools import MemoryTools
 
@@ -73,8 +79,8 @@ MODULE = "kiss.agents.seas.git_extract_knowledge.git_extract_knowledge_sea"
 LOOKUP_PAGE = "knowledge-lookup"
 """Name of the tool-written page that tells agents how to query the block store."""
 
-DAILY_UPDATE_HOUR_PACIFIC = 4
-"""Hour (America/Los_Angeles) of the daily memory refresh."""
+DAILY_UPDATE_HOUR = 4
+"""Hour of the daily memory refresh, in the local time of the machine that runs the job."""
 
 DAILY_UPDATE_BUDGET_USD = 25.0
 """Default budget (USD) of one daily refresh: the SEA run that re-indexes the
@@ -82,18 +88,18 @@ repository and revises the pages.  Indexing costs nothing; the revision of
 the pages of a busy day (dozens of commits, several pages rewritten) is what
 this pays for."""
 
-DAILY_UPDATE_RELAY_BUDGET_USD = 2.0
-"""Extra budget of the cron job's relay session — the one that only calls
-``run_agent`` and relays its result — on top of the refresh's own budget.
-The nested run's spending is attributed to the relay when it returns, so the
-job's budget is the sum of the two."""
-
 DAILY_UPDATE_MODEL = "claude-fable-5-1"
 """Model of the daily refresh (the cron job and the nested SEA run).  Pinned:
 an unattended job must not silently follow the daemon's default model."""
 
 DAILY_UPDATE_TIMEOUT_SECONDS = 4 * 3600
-"""Per-run timeout of the daily refresh job (a big repository can take a while)."""
+"""Timeout of the nested refresh run (a big repository can take a while); the cron job
+that relays to it has no time limit of its own."""
+
+LOCK_TIMEOUT = 60.0
+"""Seconds a page tool or ``schedule_daily_update`` waits for another caller doing the
+same to the same memory or to the cron store (each holds its lock for milliseconds), and
+a lookup of the block store for a run that is indexing into it."""
 
 JOB_NAME_PREFIX = "git-knowledge daily update: "
 """Cron job names are this prefix plus the repository's memory slug."""
@@ -114,8 +120,8 @@ DAILY_PROMPT = (
 The ``timeout``, ``max_budget`` and ``model`` arguments matter: the
 nested run gets the daemon's defaults for whatever the directive leaves out
 — a 300-second timeout (``agent_dispatch``), the configured default budget
-(thousands of dollars, not the job's) and the daemon's current model —
-whatever the cron job's own settings say.
+(thousands of dollars) and the daemon's current model — whatever model the
+cron job itself runs on.
 """
 
 SYSTEM_PROMPT = """\
@@ -224,7 +230,7 @@ repeated.
 - The final `finish` summary is HTML (`<h3>`, `<p>`, `<ul>`), never Markdown.
 
 
-## Lessons from recent runs (rsi7d)
+## Lessons from recent runs
 - Page size: the limit is title + summary + body <= 8,192 bytes, not the body alone. Write
   the body to a file, `wc -c` it, and only pass it to `write-page` / `write_knowledge_page`
   when it is <= 7,600 bytes; when it is over, cut whole bullets or move the oldest section
@@ -315,12 +321,15 @@ def canonical_spec(spec: str) -> str:
 
 
 def _memory_tools(repo: Path) -> tuple[str, MemoryTools]:
-    """Return ``(slug, MemoryTools)`` addressing the repository's domain memory."""
-    from kiss.agents.sorcar.sorcar_agent import _memory_settings, _repo_memory_domains
+    """Return ``(slug, MemoryTools)`` addressing the repository's domain memory.
 
-    domains = _repo_memory_domains(str(repo))
-    slug = next(iter(domains))
-    return slug, MemoryTools(_memory_settings()[1], domains=domains)
+    Raises:
+        KnowledgeError: When *repo* is not a git work tree (any more).
+    """
+    from kiss.agents.sorcar.sorcar_agent import _memory_settings
+
+    domains = memory_domains(repo)
+    return next(iter(domains)), MemoryTools(_memory_settings()[1], domains=domains)
 
 
 def note_block(name: str, page_text: str) -> Block:
@@ -328,12 +337,74 @@ def note_block(name: str, page_text: str) -> Block:
     return Block("note", f"note:{name}", f"page {name}", page_text)
 
 
+@contextlib.contextmanager
+def _locked(lock: Path) -> Iterator[None]:
+    """Hold the inter-process lock file *lock* for the block.
+
+    Raises:
+        KnowledgeError: When another process holds it for :data:`LOCK_TIMEOUT` seconds.
+    """
+    try:
+        with exclusive_file_lock(lock, timeout=LOCK_TIMEOUT):
+            yield
+    except TimeoutError as exc:
+        raise KnowledgeError(str(exc)) from exc
+
+
+@contextlib.contextmanager
+def _store_at_rest(db: Path) -> Iterator[KnowledgeStore | None]:
+    """Yield the block store *db* for a lookup, with no index run at work in it.
+
+    Between two batches of a run a re-indexed file has no blocks and the counts are
+    not those of the HEAD the store names, so a lookup holds the run's lock while
+    it reads.  ``None`` where no store is: a lookup does not create one
+    (``knowledge_status`` took the empty one for an index and reported a blank
+    "last indexed HEAD").
+
+    Raises:
+        KnowledgeError: When a run is still indexing after :data:`LOCK_TIMEOUT` seconds.
+    """
+    if not db.exists():
+        yield None
+        return
+    store = KnowledgeStore(db)
+    with index_lock(store, LOCK_TIMEOUT):
+        yield store
+
+
+def _unfinished_run(store: KnowledgeStore | None) -> str:
+    """What a lookup adds to its answer when the last index run into *store* did not finish
+    (``index_locked`` clears the mark with its last write), and nothing otherwise."""
+    started = store.get_meta("unfinished") if store else ""
+    if not started:
+        return ""
+    return (
+        f"\n\nWarning: the index run started at {started} did not finish, so blocks may be "
+        "missing or out of date; run index_repo again."
+    )
+
+
+def notes_lock_path(db: Path) -> Path:
+    """The lock file held while the ``note`` blocks of the store *db* are brought in line
+    with the pages: by the full mirror and by each page write and delete with its own
+    note.  Unserialised, a mirror that had read a page put its note back after the page
+    and the note were deleted."""
+    return db.with_name(db.name + ".notes.lock")
+
+
 def sync_note_blocks(memory_dir: Path, store: KnowledgeStore) -> int:
-    """Mirror every curated page of *memory_dir* into ``note`` blocks; return the count."""
+    """Mirror every curated page of *memory_dir* into ``note`` blocks; return the count.
+
+    The pages are read first and the notes replaced in one transaction, so a page
+    that cannot be read leaves the previous mirror in place.
+    """
     pages = MemoryDir(memory_dir)
-    store.delete(kind="note")
-    blocks = [note_block(name, pages.read(name).raw) for name in pages.page_names()]
-    return store.upsert(blocks, now_iso())
+    with _locked(notes_lock_path(store.path)):
+        blocks = []
+        for name in pages.page_names():
+            with contextlib.suppress(FileNotFoundError):  # deleted since it was listed
+                blocks.append(note_block(name, pages.read(name).raw))
+        return store.replace_kind("note", blocks, now_iso())
 
 
 def lookup_page(repo: Path, slug: str, report: IndexReport) -> str:
@@ -367,8 +438,8 @@ The memory of the repository `{repo}` has two tiers.
    `author:<email>`, `dir:src`.
 
 Last indexed {report.head[:12]} on {now_iso()} ({report.mode} run, {report.seconds} s).
-Refreshed every morning at {DAILY_UPDATE_HOUR_PACIFIC:02d}:00 America/Los_Angeles (PDT or
-PST) by the cron job "{JOB_NAME_PREFIX}{slug}" while the kiss-web daemon runs.
+Refreshed every morning at {DAILY_UPDATE_HOUR:02d}:00, local time of the machine that runs
+it, by the cron job "{JOB_NAME_PREFIX}{slug}" while the kiss-web daemon runs.
 """
 
 
@@ -397,17 +468,20 @@ def index_repo(repo: str) -> str:
     try:
         path = _repo(repo)
         store = KnowledgeStore(store_path(path))
-        report = _index_repo(path, store)
-        slug, memory_dir = memory_location(path)
-        MemoryDir(memory_dir).write(
-            LOOKUP_PAGE, lookup_page(path, slug, report),
-            title=f"How to look up knowledge about {path.name}",
-            summary=(
-                f"Where the memory of the repository {path.name} lives (curated pages and "
-                f"the knowledge.sqlite3 block store) and the shell commands that query it."
-            ),
-        )
-        notes = sync_note_blocks(memory_dir, store)
+        # Held until the page and its note are written: a run that had released the
+        # lock wrote them after those of a later run, and they named the older HEAD.
+        with index_lock(store):
+            report = index_locked(path, store)
+            slug, memory_dir = memory_location(path)
+            MemoryDir(memory_dir).write(
+                LOOKUP_PAGE, lookup_page(path, slug, report),
+                title=f"How to look up knowledge about {path.name}",
+                summary=(
+                    f"Where the memory of the repository {path.name} lives (curated pages and "
+                    f"the knowledge.sqlite3 block store) and the shell commands that query it."
+                ),
+            )
+            notes = sync_note_blocks(memory_dir, store)
     except KnowledgeError as exc:
         return f"Error: {exc}"
     return format_report(report) + f"\ncurated pages mirrored as note blocks: {notes}"
@@ -421,31 +495,38 @@ def knowledge_status(repo: str) -> str:
 
     Returns:
         The memory directory, block store path, last indexed HEAD and
-        time, block counts per kind, and the names of the curated pages.
+        time, block counts per kind, and the names of the curated pages,
+        followed by a warning when the last index run did not finish.
     """
     try:
         path = _repo(repo)
         slug, memory_dir = memory_location(path)
+        db = store_path(path)
+        with _store_at_rest(db) as store:
+            if store is None:
+                return (
+                    f"No memory yet for {path}: run index_repo first (would live in "
+                    f"{memory_dir})."
+                )
+            counts = store.counts()
+            head = store.get_meta("head")  # none in a store that holds only the notes of pages
+            indexed = f"at {store.get_meta('indexed_at')} ({store.get_meta('mode')} run)"
+            unfinished = _unfinished_run(store)
     except KnowledgeError as exc:
         return f"Error: {exc}"
-    db = store_path(path)
-    if not db.exists():
-        return f"No memory yet for {path}: run index_repo first (would live in {memory_dir})."
-    store = KnowledgeStore(db)
-    counts = store.counts()
     lines = [
         f"repository: {path}",
         f"memory slug: {slug}",
         f"memory directory: {memory_dir}",
         f"block store: {db}",
-        f"last indexed HEAD: {store.get_meta('head')} at {store.get_meta('indexed_at')} "
-        f"({store.get_meta('mode')} run)",
+        f"last indexed HEAD: {head} {indexed}" if head
+        else "last indexed HEAD: (not indexed yet: run index_repo)",
         f"blocks: {sum(counts.values())} (" + ", ".join(
             f"{kind} {counts[kind]}" for kind in KINDS if kind in counts
         ) + ")",
         "curated pages: " + (", ".join(MemoryDir(memory_dir).page_names()) or "(none)"),
     ]
-    return "\n".join(lines)
+    return "\n".join(lines) + unfinished
 
 
 def knowledge_search(
@@ -467,23 +548,28 @@ def knowledge_search(
     Returns:
         One hit per paragraph: key, title, and a snippet with the matched
         words in brackets.  Read a whole block with ``knowledge_read``.
+        A warning follows when the last index run did not finish.
     """
     try:
-        store = KnowledgeStore(store_path(_repo(repo)))
+        db = store_path(_repo(repo))
+        wanted = [kind.strip() for kind in kinds.split(",") if kind.strip()]
+        unknown = [kind for kind in wanted if kind not in KINDS]
+        if unknown:
+            return f"Error: unknown block kinds {unknown}; choose from {', '.join(KINDS)}."
+        with _store_at_rest(db) as store:
+            hits = store.search(
+                query, k=min(max(k, 1), 100), kinds=wanted, path_prefix=path_prefix,
+            ) if store else []
+            unfinished = _unfinished_run(store)
     except KnowledgeError as exc:
         return f"Error: {exc}"
-    wanted = [kind.strip() for kind in kinds.split(",") if kind.strip()]
-    unknown = [kind for kind in wanted if kind not in KINDS]
-    if unknown:
-        return f"Error: unknown block kinds {unknown}; choose from {', '.join(KINDS)}."
-    hits = store.search(query, k=min(max(k, 1), 100), kinds=wanted, path_prefix=path_prefix)
     if not hits:
-        return f"No blocks match {query!r}."
+        return f"No blocks match {query!r}." + unfinished
     parts = [
         f"{i}. {hit.block.key}\n   {hit.block.title}\n   {hit.snippet.replace(chr(10), ' | ')}"
         for i, hit in enumerate(hits, start=1)
     ]
-    return "\n".join(parts)
+    return "\n".join(parts) + unfinished
 
 
 def knowledge_read(repo: str, key: str) -> str:
@@ -493,14 +579,20 @@ def knowledge_read(repo: str, key: str) -> str:
         repo: A local path inside the repository or a clone URL.
         key: The block key as shown by ``knowledge_search`` (for example
             ``file:src/a.py``, ``commit:<sha>``, ``change:<sha>:<path>``).
+
+    Returns:
+        The block's key, title and text, followed by a warning when the last
+        index run did not finish.
     """
     try:
-        block = KnowledgeStore(store_path(_repo(repo))).get(key)
+        with _store_at_rest(store_path(_repo(repo))) as store:
+            block = store.get(key) if store else None
+            unfinished = _unfinished_run(store)
     except KnowledgeError as exc:
         return f"Error: {exc}"
     if block is None:
-        return f"No block with key {key!r}."
-    return f"{block.key}\n{block.title}\n\n{block.text}"
+        return f"No block with key {key!r}." + unfinished
+    return f"{block.key}\n{block.title}\n\n{block.text}" + unfinished
 
 
 def list_knowledge_pages(repo: str) -> str:
@@ -596,17 +688,20 @@ def write_knowledge_page(
     Returns:
         A confirmation with the page size, or an error message.
     """
+    title, summary = _clean_front_matter(title, summary)
     try:
         path = _repo(repo)
         slug, tools = _memory_tools(path)
+        memory_dir = memory_location(path)[1]
+        db = store_path(path)
+        with _locked(notes_lock_path(db)):
+            result = tools.memory_write(f"{slug}/{name}", content, title=title, summary=summary)
+            if not result.startswith("Error"):
+                page = MemoryDir(memory_dir).read(name)
+                # ``page.name``: *name* may carry the ``.md`` the page's name does not.
+                KnowledgeStore(db).upsert([note_block(page.name, page.raw)], now_iso())
     except KnowledgeError as exc:
         return f"Error: {exc}"
-    title, summary = _clean_front_matter(title, summary)
-    result = tools.memory_write(f"{slug}/{name}", content, title=title, summary=summary)
-    if result.startswith("Error"):
-        return result
-    page = MemoryDir(memory_location(path)[1]).read(name)
-    KnowledgeStore(store_path(path)).upsert([note_block(name, page.raw)], now_iso())
     return result
 
 
@@ -620,24 +715,27 @@ def delete_knowledge_page(repo: str, name: str) -> str:
     try:
         path = _repo(repo)
         slug, tools = _memory_tools(path)
+        memory_dir = memory_location(path)[1]
+        db = store_path(path)
+        with _locked(notes_lock_path(db)):
+            result = tools.memory_delete(f"{slug}/{name}")
+            if not result.startswith("Error") and db.exists():
+                page = MemoryDir(memory_dir).page_path(name).stem  # without any ``.md``
+                KnowledgeStore(db).delete(key=f"note:{page}")
     except KnowledgeError as exc:
         return f"Error: {exc}"
-    result = tools.memory_delete(f"{slug}/{name}")
-    if not result.startswith("Error"):
-        KnowledgeStore(store_path(path)).delete(key=f"note:{name}")
     return result
 
 
 def daily_update_schedule() -> str:
     """The 5-field cron expression of the daily refresh.
 
-    The cron scheduler (:data:`kiss.agents.sorcar.cron_agent.SCHEDULE_TZ`)
-    evaluates every cron expression in America/Los_Angeles wall-clock time,
-    whatever the daemon machine's own time zone, so the expression names
-    :data:`DAILY_UPDATE_HOUR_PACIFIC` o'clock directly and follows daylight
-    saving by itself.
+    The cron scheduler (:func:`kiss.agents.sorcar.cron_agent.compute_next_run`)
+    evaluates every cron expression in the local wall-clock time of the
+    machine it runs on, so the expression names :data:`DAILY_UPDATE_HOUR`
+    o'clock directly and follows daylight saving by itself.
     """
-    return f"0 {DAILY_UPDATE_HOUR_PACIFIC} * * *"
+    return f"0 {DAILY_UPDATE_HOUR} * * *"
 
 
 def daily_update_job(repo: str, max_budget: float = DAILY_UPDATE_BUDGET_USD) -> dict[str, str]:
@@ -645,8 +743,8 @@ def daily_update_job(repo: str, max_budget: float = DAILY_UPDATE_BUDGET_USD) -> 
 
     Args:
         repo: A local path inside the repository or a clone URL.
-        max_budget: Budget (USD) of the nested SEA run; the job gets
-            :data:`DAILY_UPDATE_RELAY_BUDGET_USD` more for its relay session.
+        max_budget: Budget (USD) of the nested SEA run, which the prompt
+            passes to ``run_agent``; the cron job has none of its own.
 
     Raises:
         KnowledgeError: When *repo* is not a git repository or clone URL.
@@ -662,8 +760,6 @@ def daily_update_job(repo: str, max_budget: float = DAILY_UPDATE_BUDGET_USD) -> 
             model=DAILY_UPDATE_MODEL,
         ),
         "model_name": DAILY_UPDATE_MODEL,
-        "max_budget": str(max_budget + DAILY_UPDATE_RELAY_BUDGET_USD),
-        "timeout": str(DAILY_UPDATE_TIMEOUT_SECONDS),
     }
 
 
@@ -671,30 +767,38 @@ def schedule_daily_update(repo: str, max_budget: float = DAILY_UPDATE_BUDGET_USD
     """Register the daily cron job that refreshes the repository's memory.
 
     The job runs this SEA with the task ``update <repo>`` every day at
-    :data:`DAILY_UPDATE_HOUR_PACIFIC` o'clock America/Los_Angeles (the
+    :data:`DAILY_UPDATE_HOUR` o'clock local time (the
     kiss-web daemon must be running for cron jobs to fire).  Idempotent:
     an existing up-to-date job for this repository is reported, not
-    duplicated; an existing job for it whose schedule, model, budget or
+    duplicated (a paused one stays paused and is reported as such); an
+    existing job for it whose schedule, model or
     prompt differ (created by an older version of this SEA, or with
-    another budget) is replaced.
+    another budget, which the prompt carries) is replaced.  One caller at
+    a time, across processes: two calls for one repository with different
+    budgets both found no job and each created its own.
 
     Args:
         repo: A local path inside the repository or a clone URL; the job
             stores the URL, or the checkout's root directory, so it does
             not depend on any working directory.
-        max_budget: Budget of the nested SEA run in USD (the job itself
-            gets :data:`DAILY_UPDATE_RELAY_BUDGET_USD` more for its relay).
+        max_budget: Budget of the nested SEA run in USD.
 
     Returns:
         The created or existing job (id, schedule, next run), or an error.
     """
-    from kiss.agents.sorcar.cron_agent import SCHEDULE_TZ, cron_job, load_jobs
-
     try:
         wanted = daily_update_job(repo, max_budget)
         task_marker = f"= {f'update {canonical_spec(repo)}'!r}\n"  # in every prompt version
+        with _locked(kiss_home() / "knowledge" / "schedule.lock"):
+            return _reconcile_daily_job(wanted, task_marker)
     except KnowledgeError as exc:
         return f"Error: {exc}"
+
+
+def _reconcile_daily_job(wanted: dict[str, str], task_marker: str) -> str:
+    """Leave exactly the job *wanted* for the repository *task_marker* names; report it."""
+    from kiss.agents.sorcar.cron_agent import cron_job, load_jobs
+
     replaced: list[str] = []
     current: dict[str, Any] | None = None
     for job in load_jobs():
@@ -705,29 +809,34 @@ def schedule_daily_update(repo: str, max_budget: float = DAILY_UPDATE_BUDGET_USD
             and job.get("prompt") == wanted["prompt"]
             and job.get("schedule") == wanted["schedule"]
             and job.get("model_name") == wanted["model_name"]
-            and float(job.get("max_budget") or 0) == float(wanted["max_budget"])
-            and float(job.get("timeout") or 0) == float(wanted["timeout"])
         ):
             current = job
             continue
-        cron_job("remove", job_id=str(job["id"]))
+        removal = cron_job("remove", job_id=str(job["id"]))
+        if removal.startswith("error"):
+            return f"Error: outdated job {job['id']} was not removed: {removal}"
         replaced.append(str(job["id"]))
     note = f"Removed outdated job(s) {', '.join(replaced)}.\n" if replaced else ""
-    if current is not None:
-        when = datetime.fromtimestamp(float(current["next_run_at"]), SCHEDULE_TZ)
-        return (
-            f"{note}Already scheduled: job {current['id']} ({wanted['name']}), schedule "
-            f"{current['schedule']!r} Pacific time, next run "
-            f"{when.isoformat(timespec='minutes')}."
+    if current is None:
+        return note + cron_job(
+            "create", name=wanted["name"], schedule=wanted["schedule"], prompt=wanted["prompt"],
+            model_name=wanted["model_name"],
         )
-    return note + cron_job(
-        "create", name=wanted["name"], schedule=wanted["schedule"], prompt=wanted["prompt"],
-        model_name=wanted["model_name"], max_budget=wanted["max_budget"],
-        timeout=wanted["timeout"],
+    if not current.get("enabled", True):
+        return (
+            f"{note}Paused: job {current['id']} ({wanted['name']}), schedule "
+            f"{current['schedule']!r} local time, does not run until it is resumed with "
+            f"cron_job('resume', job_id={str(current['id'])!r})."
+        )
+    next_run = current.get("next_run_at")
+    when = (
+        datetime.fromtimestamp(float(next_run)).astimezone().isoformat(timespec="minutes")
+        if next_run else "not set"
     )
-
-
-# ----- the SEA class --------------------------------------------------------------
+    return (
+        f"{note}Already scheduled: job {current['id']} ({wanted['name']}), schedule "
+        f"{current['schedule']!r} local time, next run {when}."
+    )
 
 
 # ----- CLI ----------------------------------------------------------------------

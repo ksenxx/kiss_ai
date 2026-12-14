@@ -25,6 +25,10 @@ single request, which :func:`goto_retrying_network_change` retries, and
 with the page's errors as the message.  Under a full-suite load the page
 once loaded without the handle (2026-10-29), and a 30 s wait for it, with
 the script fetched as a second request, gave no cause.
+
+The page also has ``media/browserTab.js``: the address of the streamed
+browser tab resets itself when it loses the focus and selects all when
+it gets it, and the menu takes the focus while it is open.
 """
 
 from __future__ import annotations
@@ -41,6 +45,7 @@ from playwright.sync_api import Page, Position, sync_playwright
 from kiss.tests.conftest import goto_retrying_network_change
 
 MENU_JS = Path(__file__).resolve().parents[2] / "webapp" / "media" / "contentContextMenu.js"
+TAB_JS = MENU_JS.with_name("browserTab.js")
 
 PAGE = b"""<!DOCTYPE html><html><body>
 <main><span id="a">VISIBLE_A</span><span hidden>HIDDEN_ATTRIBUTE</span><span \
@@ -55,6 +60,7 @@ style="display:none">HIDDEN_DISPLAY</span><script>window.__inline = 'NOT_VISIBLE
 <textarea id="composer">NEW CHAT DRAFT</textarea>
 <div id="cases"></div>
 <script>/*MENU_JS*/</script>
+<script>/*TAB_JS*/</script>
 <script>
 window.__inputs = [];
 window.__value = el => (el.value === undefined ? el.textContent : el.value);
@@ -69,11 +75,12 @@ window.__menu = ContentContextMenu.installContentContextMenu(document, {
 
 
 class _Handler(http.server.BaseHTTPRequestHandler):
-    """Serve the fixture page with the production context-menu script inlined."""
+    """Serve the fixture page with the two production scripts inlined."""
 
     def do_GET(self) -> None:  # noqa: N802  (http.server API)
         """Answer every path with the page."""
         body = PAGE.replace(b"/*MENU_JS*/", MENU_JS.read_bytes())
+        body = body.replace(b"/*TAB_JS*/", TAB_JS.read_bytes())
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
         self.send_header("Content-Length", str(len(body)))
@@ -159,6 +166,82 @@ def _page() -> Iterator[Page]:
         server.server_close()
         thread.join(timeout=30)
     assert not thread.is_alive(), "fixture HTTP server failed to stop"
+
+
+@pytest.mark.timeout(180)
+def test_paste_of_a_clipboard_with_no_text_changes_nothing() -> None:
+    """A clipboard with no text reads as ``''``: Paste leaves the selection
+    it would have replaced and fires no ``input``.  Spaces are text."""
+    with _page() as page:
+        _menu(page, "#txt", "select-all")
+        page.evaluate("() => navigator.clipboard.writeText('')")
+        page.evaluate("() => { window.__inputs.length = 0; }")
+        _menu(page, "#txt", "paste")
+        # The paste's read of the clipboard is answered before this later one.
+        assert page.evaluate("() => navigator.clipboard.readText()") == ""
+        txt = "document.getElementById('txt')"
+        left = page.evaluate(
+            f"() => [{txt}.value, {txt}.selectionStart, {txt}.selectionEnd, window.__inputs]"
+        )
+        assert left == ["ab", 0, 2, []]
+        assert _paste(page, "#txt", "  ") == "  "
+
+
+@pytest.mark.timeout(180)
+def test_the_menu_keeps_the_draft_and_selection_of_the_browser_tab_address() -> None:
+    """The menu over the browser tab's address is part of the edit: the
+    draft and its selection stay while it is open (a page that navigates
+    meanwhile included) and when it closes, Paste replaces that selection
+    only, and focus that goes on to another control ends the edit."""
+    with _page() as page:
+        page.evaluate(
+            """() => {
+              window.__view = BrowserTabView.create('t', {send: () => {}});
+              document.body.appendChild(window.__view.el);
+              window.__view.state({url: 'https://site.invalid/'});
+            }"""
+        )
+        address = ".browser-url"
+
+        def edit() -> list[object]:
+            """The address's text and selection, and whether it has the focus."""
+            found: list[object] = page.evaluate(
+                """() => {
+                  const a = document.querySelector('.browser-url');
+                  return [a.value, a.selectionStart, a.selectionEnd, document.activeElement === a];
+                }"""
+            )
+            return found
+
+        page.fill(address, "https://draft.invalid/docs")
+        page.evaluate("() => document.querySelector('.browser-url').setSelectionRange(8, 13)")
+        # On the selected "draft": a right-click beside a selection moves the caret there.
+        left = page.evaluate(
+            """() => {
+              const style = getComputedStyle(document.querySelector('.browser-url'));
+              const pen = document.createElement('canvas').getContext('2d');
+              pen.font = style.font;
+              return parseFloat(style.paddingLeft) + pen.measureText('https://dra').width;
+            }"""
+        )
+        on_draft: Position = {"x": left, "y": 5}
+        page.click(address, button="right", position=on_draft)
+        page.evaluate("() => window.__view.state({url: 'https://moved.invalid/'})")
+        assert edit() == ["https://draft.invalid/docs", 8, 13, False]
+        page.keyboard.press("Escape")
+        assert edit() == ["https://draft.invalid/docs", 8, 13, True]
+
+        page.evaluate("() => navigator.clipboard.writeText('X')")
+        page.click(address, button="right", position=on_draft)
+        page.click('#sorcar-content-context-menu .sorcar-ctx-item[data-action="paste"]')
+        page.wait_for_function(
+            "() => document.querySelector('.browser-url').value === 'https://X.invalid/docs'",
+            timeout=10000,
+        )
+
+        page.click(address, button="right")
+        page.click("#composer")
+        assert _value(page, address) == "https://moved.invalid/"
 
 
 @pytest.mark.timeout(180)

@@ -24,8 +24,9 @@ Covers the scheduler behaviour added on top of the base cron agent:
   job, and a command job reaches the console scripts of the scheduler's
   interpreter (the bare ``kiss-<channel>`` launcher of such a tick).
 
-Everything runs against the real JSON store under an isolated
-``KISS_HOME`` (fixture reused from ``test_cron_agent``); only the
+Everything runs against the real job store (the ``cron`` table of
+``history.db``) of an isolated ``KISS_HOME`` (fixture reused from
+``test_cron_agent``); only the
 daemon-client boundary of prompt jobs is captured, as in
 ``test_cron_agent.test_prompt_job_runs_as_generated_sea``.
 
@@ -153,33 +154,27 @@ def test_work_dir_removed_after_failure_and_leftover_files(tmp_path: Path) -> No
     assert list(_runs_dir(tmp_path).iterdir()) == []
 
 
-def test_prompt_job_runs_in_private_work_dir_and_stops_on_timeout(
+def test_prompt_job_runs_in_private_work_dir_without_a_time_limit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from kiss.agents.sorcar import daemon_client
 
     captured: list[dict[str, Any]] = []
     seen_dirs: list[bool] = []
-    stopped = daemon_client.TaskResult(text="", success=False, cost=0.0, tokens=0, steps=0)
 
     def capture_run(prompt: str, **kwargs: Any) -> daemon_client.TaskResult:
-        """The first run finishes; the next two never do until cron kills them."""
+        """The first run finishes at once; the second takes longer than the stored timeout."""
         captured.append(kwargs)
         seen_dirs.append(Path(str(kwargs["work_dir"])).is_dir())
-        if len(captured) == 1:
-            return daemon_client.TaskResult(
-                text="hello", success=True, cost=0.0, tokens=0, steps=0,
-            )
-        kwargs["running"].set()
-        kwargs["cancel"].wait()
         if len(captured) == 2:
-            raise daemon_client.CancelledError("stopped", stopped, confirmed=True)
-        raise daemon_client.CancelledError("no terminal status", stopped, confirmed=False)
+            time.sleep(1.5)
+        return daemon_client.TaskResult(
+            text=f"hello {len(captured)}", success=True, cost=0.0, tokens=0, steps=0,
+        )
 
     monkeypatch.setattr(daemon_client, "run", capture_run)
     job = _create(cron_job(
         "create", name="llm", prompt="say hi", schedule="every 1m", deliver="none",
-        timeout="0.5",
     ))
     _set_job_fields(job["id"], next_run_at=1.0)
     assert tick(2.0) == 1
@@ -188,33 +183,18 @@ def test_prompt_job_runs_in_private_work_dir_and_stops_on_timeout(
     assert work_dir.name.startswith(job["id"] + "-")
     assert seen_dirs == [True]
     assert not work_dir.exists()
-    assert captured[0]["timeout"] is None and captured[0]["record_timeout"] == 0.5
-    assert _stored(job["id"])["last_summary"] == "hello"
+    assert captured[0]["timeout"] is None and captured[0]["record_timeout"] is None
+    assert _stored(job["id"])["last_summary"] == "hello 1"
 
-    # A run that outlives the job's ``timeout`` is handed back to cron
-    # as a job, which kills it: reported as stopped, directory removed.
-    _set_job_fields(job["id"], next_run_at=1.0)
+    # A prompt job has no time limit: a ``timeout`` an older version
+    # stored on the job is not applied, so a run that outlives it is
+    # waited for and recorded like any other.
+    _set_job_fields(job["id"], next_run_at=1.0, timeout=0.5)
     assert tick(3.0) == 1
     stored = _stored(job["id"])
-    assert stored["last_status"] == "error"
-    assert "did not finish within" in stored["last_summary"]
-    assert "was stopped" in stored["last_summary"]
+    assert (stored["last_status"], stored["last_summary"]) == ("ok", "hello 2")
+    assert captured[1]["record_timeout"] is None
     assert list(_runs_dir(tmp_path).iterdir()) == []
-
-    # A stop the daemon never confirmed means the task may still be using
-    # the directory: it is kept, and the summary says so instead of
-    # claiming the task was stopped.
-    _set_job_fields(job["id"], next_run_at=1.0)
-    assert tick(4.0) == 1
-    stored = _stored(job["id"])
-    kept = Path(str(captured[2]["work_dir"]))
-    assert stored["last_status"] == "error"
-    assert "was not confirmed" in stored["last_summary"]
-    assert "MAY STILL BE RUNNING" in stored["last_summary"]
-    assert str(kept) in stored["last_summary"]
-    assert "was stopped" not in stored["last_summary"]
-    assert kept.is_dir()
-    assert [path.name for path in _runs_dir(tmp_path).iterdir()] == [kept.name]
 
 
 def test_overlapping_tick_runs_idle_jobs_and_skips_the_running_one(tmp_path: Path) -> None:
@@ -497,7 +477,7 @@ def test_gateway_command_builds_channel_cli_tick() -> None:
 
 def test_gateway_command_is_schedulable_as_command_job() -> None:
     # The produced command is a plain shell line that cron_job("create")
-    # accepts as a command job (never a prompt job).  The real tick of that
+    # accepts as a command job (the form a gateway costs no tokens in).  The real tick of that
     # command is exercised in
     # tests/agents/third_party_agents/test_cron_agent.py.
     command = gateway_command("telegram", "-100123")
@@ -658,39 +638,29 @@ def test_command_job_reaches_the_console_scripts_of_its_interpreter(
     ]
 
 
-def test_gateway_described_as_prompt_job_is_refused() -> None:
-    # The failure mode behind the "tick-OK" posts: an LLM session scheduled
-    # to "run a gateway tick" posts a status line into the chat on every
-    # run.  create and ensure both refuse it and point at gateway_command.
+def test_gateway_described_as_prompt_job_is_scheduled_as_asked() -> None:
+    # A gateway tick is best a command job (gateway_command), and the cron
+    # agent is told so, but a prompt that describes one is not refused:
+    # the user who asks for an LLM session on every tick gets that job,
+    # with the delivery targets as given, from create and from ensure.
     prompt = (
         "Run one Slack gateway tick on #sorcar with pairing enabled and "
         "report whether any user messages are waiting."
     )
-    for action in ("create", "ensure"):
-        parsed = yaml.safe_load(cron_job(
-            action, name="gw-prompt", prompt=prompt, schedule="every 5m",
-            deliver="slack:C0AKYSNLB7W",
-        ))
-        assert "gateway_command" in parsed["error"], parsed
-        assert "tick-OK" in parsed["error"]
-    assert load_jobs() == []
-    # Ordinary jobs about an API gateway (even its heartbeat) or a poll of a
-    # chat are normal prompt jobs: all three word groups must be present.
-    _create(cron_job(
-        "create", name="api",
-        prompt="Poll the API gateway health endpoint and alert me if it is down.",
-        schedule="every 1h",
+    created = _create(cron_job(
+        "create", name="gw-prompt", prompt=prompt, schedule="every 5m",
+        deliver="slack:C0AKYSNLB7W",
     ))
-    _create(cron_job(
-        "create", name="logs",
-        prompt="Summarize heartbeat failures in the API gateway logs.",
-        schedule="every 1h",
+    stored = _stored(created["id"])
+    assert (stored["prompt"], stored["command"]) == (prompt, "")
+    assert stored["deliver"] == "slack:C0AKYSNLB7W"
+    ensured = yaml.safe_load(cron_job(
+        "ensure", name="gw-prompt", prompt=prompt, schedule="every 5m",
+        deliver="slack:C0AKYSNLB7W",
     ))
-    _create(cron_job(
-        "create", name="chat", prompt="Summarize the new messages in #general.",
-        schedule="every 1h",
-    ))
-    assert {job["name"] for job in load_jobs()} == {"api", "logs", "chat"}
+    assert ensured["exists"]["id"] == created["id"]
+    assert len(load_jobs()) == 1
+    assert "explicitly asks for a prompt job" in cron_agent.CRON_DISPATCH_PREAMBLE
 
 
 _CHATTY_GATEWAY_CLI = """#!/usr/bin/env python3

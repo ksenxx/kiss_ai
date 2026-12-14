@@ -4,9 +4,10 @@
 # add your name here
 """End-to-end tests for the Hermes-style cron automations (cron_agent).
 
-Everything runs against the real JSON job store under an isolated
-``KISS_HOME`` — no mocks or test doubles (``monkeypatch`` is used
-only to isolate environment variables, ``sys.argv``, and the
+Everything runs against the real job store (the ``cron`` table of
+``history.db``) of an isolated ``KISS_HOME`` — no mocks or test
+doubles (``monkeypatch`` is used only to isolate environment
+variables, the history database's path, ``sys.argv``, and the
 module-level daemon endpoint-file default between tests).  The only
 branches not exercised here are ``_run_prompt_job``'s successful /
 silent / timed-out LLM paths: they submit a task to the kiss-web

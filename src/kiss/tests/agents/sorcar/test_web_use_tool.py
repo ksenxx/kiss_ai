@@ -10,6 +10,7 @@ import signal
 import sys
 import threading
 import time
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -390,7 +391,7 @@ CONTAINED = {
 DRAWN_JS = "() => new Promise((drawn) => requestAnimationFrame(() => requestAnimationFrame(drawn)))"
 
 # A form whose submission the server answers only after SLOW_POST_SECS,
-# longer than the 5 s bound of the positioned click in ``_human_click``.
+# longer than the 5 s that ``_human_click`` gives the glided point to be hittable.
 SLOW_FORM_PAGE = b"""<!DOCTYPE html>
 <html><head><title>Slow Form</title></head>
 <body>
@@ -1260,7 +1261,7 @@ class TestConcurrentProfileAccess:
 
         tool = WebUseTool(user_data_dir=profile, headless=True)
         try:
-            resolved = tool._resolve_user_data_dir()
+            resolved = tool._resolve_user_data_dir(ExitStack())
             assert resolved == f"{profile}_1"
         finally:
             tool.close()
@@ -1279,7 +1280,7 @@ class TestConcurrentProfileAccess:
 
         tool = WebUseTool(user_data_dir=profile, headless=True)
         try:
-            resolved = tool._resolve_user_data_dir()
+            resolved = tool._resolve_user_data_dir(ExitStack())
             assert resolved == f"{profile}_3"
         finally:
             tool.close()
@@ -1288,7 +1289,7 @@ class TestConcurrentProfileAccess:
         """_resolve_user_data_dir returns None when user_data_dir is None."""
         tool = WebUseTool(user_data_dir=None, headless=True)
         try:
-            assert tool._resolve_user_data_dir() is None
+            assert tool._resolve_user_data_dir(ExitStack()) is None
         finally:
             tool.close()
 

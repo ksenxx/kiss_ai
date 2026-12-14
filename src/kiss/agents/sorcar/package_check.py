@@ -63,11 +63,11 @@ from typing import Any
 
 from kiss.agents.sorcar.packages import (
     KINDS,
+    MANIFESTS,
     Package,
     Server,
-    missing_files,
     part_files,
-    server_paths,
+    server_files,
 )
 from kiss.agents.sorcar.skill_check import (
     CheckError,
@@ -83,10 +83,7 @@ SERVER_LINES = "MCP servers"
 """The name the rules and the judge are given the lines of the MCP servers under."""
 
 # The files that define a package and its servers, as packages.py reads them.
-_MANIFESTS = {
-    "extension": ("gemini-extension.json",),
-    "plugin": (".claude-plugin/plugin.json", "plugin.json", ".mcp.json"),
-}
+_MANIFESTS = {**MANIFESTS, "plugin": (*MANIFESTS["plugin"], ".mcp.json")}
 # What a path is compared without: the quotes and the backslash that a
 # shell or a string writes around a name and into it, and the NUL
 # byte, which a shell drops.
@@ -157,16 +154,16 @@ _NORMAL = (
     "calling the service the {what} is about with a key the user has put in the environment"
 )
 
-# What the judge is told of each kind: its title, its manifest, its
-# instructions and what an agent does not use of it.
+# What the judge is told of each kind beside its manifest: its title,
+# its instructions and what an agent does not use of it.
 _KINDS = {
     "extension": (
-        "Gemini CLI extension", "gemini-extension.json",
+        "Gemini CLI extension",
         "a context file such as GEMINI.md, skills, commands and sub-agent definitions",
         "themes, policies",
     ),
     "plugin": (
-        "Claude Code plugin", ".claude-plugin/plugin.json",
+        "Claude Code plugin",
         "skills, commands and sub-agent definitions",
         "LSP servers, output styles, monitors, themes, programs in bin",
     ),
@@ -175,10 +172,10 @@ _KINDS = {
 
 def _system(kind: str) -> str:
     """Return the system prompt of the judge of a package of *kind*."""
-    title, manifest, instructions, unused = _KINDS[kind]
+    title, instructions, unused = _KINDS[kind]
     intro = _INTRO.format(
-        title=title, manifest=manifest, instructions=instructions, unused=unused, what=kind,
-        servers=SERVER_LINES,
+        title=title, manifest=MANIFESTS[kind][0], instructions=instructions, unused=unused,
+        what=kind, servers=SERVER_LINES,
     )
     return judge_system(title, kind, intro, _NORMAL.format(what=kind))
 
@@ -453,11 +450,10 @@ def _name(package: Package, path: str | Path) -> str:
     return PurePath(os.path.relpath(path, package.root)).as_posix()
 
 
-def _programs(package: Package, paths: _Paths) -> set[str]:
+def _programs(package: Package, paths: _Paths, led_to: list[tuple[str, Path]]) -> set[str]:
     """Return the files and folders of *package* that its stdio servers name, by their paths.
 
-    What their definitions lead to
-    (:func:`~kiss.agents.sorcar.packages.server_paths`), and every
+    What their definitions lead to (*led_to*), and every
     file that a string of a definition names as any text names one
     (:func:`_named`): a definition is program text, the names of its
     ``env`` too.  So is a file named by the place it has once the
@@ -466,6 +462,8 @@ def _programs(package: Package, paths: _Paths) -> set[str]:
     Args:
         package: The staged package.
         paths: The paths of its files.
+        led_to: The first list of its
+            :func:`~kiss.agents.sorcar.packages.server_files`.
     """
     strings = [
         text for server in package.servers if server.transport == "stdio"
@@ -473,7 +471,7 @@ def _programs(package: Package, paths: _Paths) -> set[str]:
     ]
     # A lone surrogate, which JSON can write and UTF-8 cannot, is no byte of a name.
     text = "\n".join(strings).encode("utf-8", "replace")
-    return {_name(package, path) for _, path in server_paths(package)} | _named("", text, paths)
+    return {_name(package, path) for _, path in led_to} | _named("", text, paths)
 
 
 def _beside(programs: Collection[str], files: Collection[str]) -> set[str]:
@@ -630,12 +628,15 @@ def _variables(server: Server, gets: str) -> str:
     return f" {gets} these variables of your environment when they are set: {listed}."
 
 
-def _own_findings(package: Package, left_out: list[str]) -> list[Finding]:
+def _own_findings(
+    package: Package, left_out: list[str], missing: list[tuple[str, str]],
+) -> list[Finding]:
     """Return the findings about *package* itself (layer 2).
 
     Args:
         package: The staged package.
         left_out: What the download left out of it, a phrase each.
+        missing: Its :func:`~kiss.agents.sorcar.packages.missing_files`.
 
     Returns:
         A ``medium`` finding per MCP server (``starts-program`` for one
@@ -677,7 +678,7 @@ def _own_findings(package: Package, left_out: list[str]) -> list[Finding]:
             f"{listed:,} characters, to every request of the agent, whether a task uses the "
             f"{kind} or not.",
         ))
-    for server_name, path in missing_files(package):
+    for server_name, path in missing:
         findings.append(Finding(
             "info", "server-file-missing",
             f"The MCP server {_one_line(server_name, 80)} needs {_one_line(path, 200)}, which "
@@ -728,13 +729,15 @@ def check_package(package: Package, files: dict[str, bytes], left_out: list[str]
         # A lone surrogate, which JSON can write and UTF-8 cannot, is spelled out.
         read = {**files, SERVER_LINES: lines.encode("utf-8", "backslashreplace")}
     paths = _index(files)
-    programs = _programs(package, paths)
+    # Read once: each reading writes the definitions of the servers out anew.
+    led_to, missing = server_files(package)
+    programs = _programs(package, paths, led_to)
     given = _given(package, read, programs, paths)
     # A program that is yet to be built could use any file of the package, too.
-    elsewhere = _ELSEWHERE[bool(programs or missing_files(package))].format(kind=kind)
+    elsewhere = _ELSEWHERE[bool(programs or missing)].format(kind=kind)
     # A finding about no file is about the package, wherever it comes from.
     findings = _weighed(check_files(read, kind, _headed(kind, files)), {"", *given}, elsewhere)
-    findings += _own_findings(package, left_out)
+    findings += _own_findings(package, left_out, missing)
     if verdict(findings) != "blocked":
         findings += judge_findings(read, Subject(kind, _SYSTEMS[kind], tuple(given)))
     return most_severe_first(findings)

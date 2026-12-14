@@ -23,7 +23,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from collections.abc import Callable, Collection
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, Any
 from kiss.agents.sorcar import chrome_bridge, projects
 from kiss.agents.sorcar.machines import local_machine_name
 from kiss.agents.sorcar.persistence import (
+    TaskRunningError,
     _chat_project,
     _chat_projects,
     _chat_task_tree,
@@ -41,7 +42,6 @@ from kiss.agents.sorcar.persistence import (
     _get_project,
     _list_projects,
     _load_slash_command_usage,
-    _load_task_result,
     _load_task_tags,
     _next_task_parent,
     _next_task_parent_among,
@@ -79,10 +79,15 @@ from kiss.server import access, agent_state
 from kiss.server.agent_state import AgentState
 from kiss.server.json_printer import (
     IdentifiedPrompt,
+    OwedEcho,
+    continued_task_of,
+    epoch_of,
     heard_user,
     name_prompts,
+    owed_files,
     prompt_ids_of,
     reaches_agent,
+    sent_as,
     sent_by,
     user_of,
 )
@@ -93,10 +98,12 @@ from kiss.server.task_runner import (
     _continued_task_named,
     _prompt_of,
     _result_event,
+    _sender_stamps,
     _stop_requested,
     contains_task_tags,
     parse_task_tags,
     pending_attachments,
+    wire_entries,
 )
 
 if TYPE_CHECKING:
@@ -288,6 +295,28 @@ def _flag_waiting(echo: dict[str, Any], owner: AgentState | None, prompt: object
         echo["queued"] = True
 
 
+STEER_EDIT_EMPTY = "A message cannot be empty: delete it instead."
+STEER_EDIT_GONE = "This message waits no longer: it was not edited."
+STEER_EDIT_SENDER_ONLY = "Only who wrote a message can edit it."
+"""Why ``editSteerMessage`` is refused (``_cmd_edit_steer_message``)."""
+
+
+def _reworded(message: object, text: str) -> IdentifiedPrompt:
+    """Return the queued *message* reading *text* instead.
+
+    What the message was sent with stays: the ids its page names it by,
+    the task it continues and its sender.
+
+    Args:
+        message: A message of ``pending_user_messages``.
+        text: Its new words.
+    """
+    return IdentifiedPrompt(
+        text, tuple(prompt_ids_of(message)), continued_task_of(message), user_of(message),
+        epoch_of(message),
+    )
+
+
 def _parse_int(value: Any) -> int | None:
     """Parse a frontend-supplied JSON value as an int.
 
@@ -310,6 +339,19 @@ def _parse_int(value: Any) -> int | None:
     except (TypeError, ValueError, OverflowError):
         # OverflowError: JSON ``1e400`` arrives as infinity.
         return None
+
+
+def _stop_names_another_run(cmd: dict[str, Any], state: AgentState) -> bool:
+    """Whether the ``stop`` *cmd* names, by its start, another run than the one *state* executes.
+
+    A page sends the start of the run its tab showed as Stop was
+    pressed (``runStartTs``: the ``startTs`` of that run's status).  A
+    Stop that names none (a client other than the page, a status that
+    carried no start) is for whatever runs, and so is one that reaches
+    a state without a stamp (a sub-agent's: ``AgentState.run_start_ms``).
+    """
+    named = _parse_int(cmd.get("runStartTs"))
+    return bool(named) and 0 < state.run_start_ms != named
 
 
 def _parse_scale(value: Any) -> float:
@@ -396,6 +438,21 @@ def _stored_machine() -> str:
 
     stored = sanitize_config(_read_stored_config(CONFIG_PATH, strict=True))
     return str(stored.get("last_machine", ""))
+
+
+def _renamed_pick(old: str, new: str, stored: dict[str, Any]) -> dict[str, Any]:
+    """Return the pick to store for a machine renamed from *old* to *new*: none unless it is picked.
+
+    A change for :func:`~kiss.core.user_config.update_config`.
+
+    Args:
+        old: The machine's name before the rename.
+        new: Its name now.
+        stored: The stored configuration.
+    """
+    from kiss.core.user_config import sanitize_config
+
+    return {"last_machine": new} if sanitize_config(stored).get("last_machine") == old else {}
 
 
 def _local_user_name() -> str:
@@ -567,6 +624,15 @@ _TRICKS_PUBLISH_LOCK = threading.Lock()
 # which a Stop is injected into, takes it too (``_move_chat_to_project``).
 _PROJECTS_PUBLISH_LOCK = threading.RLock()
 _TASK_TAGS_PUBLISH_LOCK = threading.Lock()
+# Held where chats are shared between users, while a message written
+# with ask is recorded to wait, and while a waiting one is allowed,
+# denied or withdrawn: two answers to one message, or a second message
+# of a user who has one waiting, are decided one after the other.  Held
+# too while what takes the right to ask away is written and the
+# messages it made void are dropped (a share, a chat's project), so
+# that no second command gives the right back in between.  Taken before
+# ``_state_lock`` and the projects' lock, never while holding either.
+_WRITE_REQUESTS_LOCK = threading.Lock()
 
 
 def broadcast_tricks_data(printer: Any, conn_id: str) -> None:
@@ -581,6 +647,11 @@ def broadcast_tricks_data(printer: Any, conn_id: str) -> None:
     no connection to the pages of the user the calling code runs for
     (``WebPrinter._send_global``), never to another user's.
 
+    Every list says that this daemon answers a stamped add or edit with
+    a ``trickResult`` (``trickResults``, see
+    ``_CommandsMixin._edit_my_injection``): a page then takes no list,
+    which may be another window's, for the answer to one of its own.
+
     Args:
         printer: Any printer exposing ``broadcast(event)``.
         conn_id: The connection to answer alone (``""`` reaches every
@@ -589,7 +660,8 @@ def broadcast_tricks_data(printer: Any, conn_id: str) -> None:
     from kiss.server.tricks import read_tricks_data
 
     with _TRICKS_PUBLISH_LOCK:
-        broadcast_to_conn(printer, {"type": "tricksData", **read_tricks_data()}, conn_id)
+        event = {"type": "tricksData", "trickResults": True, **read_tricks_data()}
+        broadcast_to_conn(printer, event, conn_id)
 
 
 def _any_running(task_ids: list[str], chat_id: str = "") -> bool:
@@ -639,6 +711,12 @@ def refusal_event(cmd: dict[str, Any], text: str) -> dict[str, Any]:
     was told of its user, which may be out of date by then: it puts
     the text back when the refusal of that very answer comes.
 
+    So is a refused move of a chat (``setChatProject``): ``code:
+    "chat_project_refused"`` and the ``chatId``.  A page lists the chat
+    under the project it was moved to before the daemon answers: when
+    the refusal comes it asks for the projects again (``getProjects``)
+    and lists the chat where it is.
+
     Args:
         cmd: The refused command; the event names its tab when it has one.
         text: The reason, as the sender reads it (a text of
@@ -654,6 +732,8 @@ def refusal_event(cmd: dict[str, Any], text: str) -> dict[str, Any]:
             answerId=str_field(cmd, "answerId"),
             questionId=str_field(cmd, "questionId"),
         )
+    if cmd.get("type") == "setChatProject":
+        event.update(code="chat_project_refused", chatId=str_field(cmd, "chatId"))
     return event
 
 
@@ -688,7 +768,7 @@ def chat_reach(viewer: access.Viewer, chat_id: str) -> str:
         chat_id: The chat session id.
 
     Returns:
-        ``""``, ``read``, ``full`` or ``owner``.
+        ``""``, ``read``, ``ask``, ``full`` or ``owner``.
     """
     mode = access.chat_mode(viewer, chat_id)
     if mode or not chat_id:
@@ -716,8 +796,8 @@ def mode_of(viewer: access.Viewer, kind: str, object_id: object) -> str:
         object_id: What a command names; anything but a string names nothing.
 
     Returns:
-        ``""``, ``read``, ``full`` or ``owner``.  A chat counts as far
-        as a tab that shows it reaches (:func:`chat_reach`).
+        ``""``, ``read``, ``ask``, ``full`` or ``owner``.  A chat counts
+        as far as a tab that shows it reaches (:func:`chat_reach`).
     """
     if viewer.owner and not viewer.others:
         return access.OWNER
@@ -789,8 +869,9 @@ class _CommandsMixin:
     # on a thread pool, so two concurrent adoptions would otherwise
     # interleave and leave the disk or the clients on the loser.
     # Ordering: taken BEFORE ``_state_lock`` and ``_save_config_lock``,
-    # never while holding either.
-    _work_dir_lock = threading.Lock()
+    # never while holding either.  Reentrant: a ``saveConfig`` holds it
+    # from its settings to the adoption of its folder.
+    _work_dir_lock = threading.RLock()
 
     # Admission barrier for the self-update: ``True`` from the moment
     # the web server decides to spawn ``install.sh`` (the idle poller's
@@ -800,6 +881,12 @@ class _CommandsMixin:
     # (:data:`agent_state.STATE_LOCK`).  A class-level default keeps
     # it valid on every ``AgentServer`` instance.
     _update_installing: bool = False
+
+    # The ``time.monotonic()`` until which no new task is admitted
+    # either: an installer was told that none is in flight and stops
+    # or restarts this daemon next (the web server's
+    # ``_active_tabs_holding_runs``).  Under ``_state_lock`` as well.
+    _restart_hold_until: float = 0.0
 
     # History deletes in flight (``_delete_history``).  The delete's
     # liveness check runs under ``_state_lock`` but its database write
@@ -838,7 +925,9 @@ class _CommandsMixin:
         _state_lock: threading.RLock
         _history_delete_done: threading.Condition
         _shutdown_stopping: bool
+        _admission: object
         _default_model: str
+        _models_revision: int
         _complete_seq: int
         _complete_seq_latest: dict[str, int]
         _complete_queue: (
@@ -867,6 +956,7 @@ class _CommandsMixin:
         def _publish_tabs_state(self, ack: str = "") -> None: ...
         def revoke(self, grantee: str | None = None) -> None: ...
         def _tab_address(self, tab_id: str) -> str: ...
+        def _tab_viewer(self, tab_id: str) -> access.Viewer: ...
         def _complete(
             self,
             query: str,
@@ -879,9 +969,15 @@ class _CommandsMixin:
         ) -> None: ...
 
         def _run_task(self, cmd: dict[str, Any]) -> None: ...
-        def _stop_task(
-            self, tab_id: str = "", run_token: str = "",
-        ) -> None: ...
+        def _removed_user_refusal(self, cmd: dict[str, Any]) -> str: ...
+        def _asking(
+            self, tab_id: str, task_id: str,
+        ) -> contextlib.AbstractContextManager[None]: ...
+        def _signal_stop(
+            self, tab_id: str, run_token: str, state: AgentState | None = None,
+        ) -> Callable[[], None] | None: ...
+        @staticmethod
+        def _enforce_stop(tab_id: str, watchdog: Callable[[], None] | None) -> None: ...
         def _interrupt_tool_of_locked(
             self,
             owner_state: AgentState,
@@ -928,6 +1024,7 @@ class _CommandsMixin:
             replay_id: str = "",
             recovery: bool = False,
             lazy: bool = False,
+            marker: dict[str, Any] | None = None,
         ) -> None: ...
         def _defer_replay(
             self,
@@ -937,7 +1034,7 @@ class _CommandsMixin:
             conn_id: str,
         ) -> None: ...
         def _new_chat(self, tab_id: str) -> None: ...
-        def _close_tab(self, tab_id: str, ack: str = "") -> None: ...
+        def _close_tab(self, tab_id: str, ack: str = "", run_token: str = "") -> None: ...
         def _dispose_if_closed(self, tab_id: str) -> None: ...
         def _registry_update_tab(
             self,
@@ -974,7 +1071,7 @@ class _CommandsMixin:
             self, tab_id: str, outcome: PrOutcome, work_dir: str = "", reply_to: str = "",
         ) -> None: ...
         def _handle_worktree_action(
-            self, action: str, tab_id: str = "",
+            self, action: str, tab_id: str = "", shown: list[Any] | None = None,
         ) -> dict[str, Any]: ...
 
     def _broadcast_to_conn(self, event: dict[str, Any], conn_id: str) -> None:
@@ -1213,7 +1310,10 @@ class _CommandsMixin:
                 that sends none.
 
         Returns:
-            ``""`` when they may, else the refusal's text.
+            ``""`` when they may, else the refusal's text:
+            ``access.ASK_FIRST`` for somebody who may write there with
+            ask, whose message then waits for an owner of the chat
+            (:meth:`_ask_to_write`).
         """
         registry = self.tab_registry
         if not tab_id or registry.user_of(state.tab_id) != registry.user_of(tab_id):
@@ -1260,6 +1360,10 @@ class _CommandsMixin:
         A task takes ``full`` on the chat it runs in, ``read`` on the
         task the page says it continues (``continueTaskId``) and
         ``full`` on the project the page names for it (``projectId``).
+        Somebody who may write to the chat with ask and is refused
+        nothing else is told so (``access.ASK_FIRST``): their message
+        waits for an owner of the chat (:meth:`_ask_to_write`).  Ask
+        on the project alone starts no chat in it and puts none there.
         Callers hold ``_state_lock``; :meth:`_warm` read the modes.
 
         Args:
@@ -1275,11 +1379,15 @@ class _CommandsMixin:
         project_id = cmd.get("projectId")
         if isinstance(project_id, str):
             needs.append(("project", project_id, access.FULL))
+        asks = ""
         for kind, object_id, needed in needs:
             refusal = access.refusal(sender.mode(kind, object_id), needed) if object_id else ""
-            if refusal:
+            if refusal == access.ASK_FIRST:
+                # The chat is asked first: the project's answer counts where the chat has none.
+                asks = asks or (refusal if kind == "chat" else access.ASK_NEEDS_CHAT)
+            elif refusal:
                 return refusal
-        return ""
+        return asks
 
     def _warm(self, sender: _Sender, cmd: dict[str, Any], chats: bool = False) -> None:
         """Read what *sender* may do with what *cmd* may be for, before its handler locks.
@@ -1393,19 +1501,42 @@ class _CommandsMixin:
             cmd: The ``run`` command.
 
         Returns:
-            ``""`` when the sender may, else the refusal's text.
+            ``""`` when the sender may, else the refusal's text; that
+            of a prompt that will wait for an owner of its chat
+            (``access.ASK_FIRST``) too, which starts nothing either.
         """
         sender = self._sender(cmd)
         if sender.viewer.owner and not sender.viewer.others:
             return ""
-        tab_id = str_field(cmd, "tabId")
         self._warm(sender, cmd, chats=True)
         with self._state_lock:
-            shown, running, asked = self._run_reach_locked(cmd, tab_id)
-            reached = running if running is not None else asked
-            if reached is not None:
-                return self._drive_refusal(sender, tab_id, reached, _prompt_of(cmd))
-            return self._run_refusal(sender, cmd, self._run_chat_locked(cmd, tab_id, shown))
+            return self._prompt_verdict_locked(sender, cmd)[0]
+
+    def _prompt_verdict_locked(
+        self, sender: _Sender, cmd: dict[str, Any],
+    ) -> tuple[str, str, bool]:
+        """Under ``_state_lock``: why the prompt of the ``run`` *cmd* is refused, and its chat.
+
+        Args:
+            sender: Who sent the command; :meth:`_warm` read the modes.
+            cmd: The ``run`` command.
+
+        Returns:
+            The refusal's text (``""`` when the sender may send it),
+            the chat the prompt is for (that of the running task it
+            is a message to, else the one a new task would run in;
+            ``""`` for one that does not exist yet), and whether it
+            is to start a task of its own rather than a message to a
+            running one.
+        """
+        tab_id = str_field(cmd, "tabId")
+        shown, running, asked = self._run_reach_locked(cmd, tab_id)
+        reached = running if running is not None else asked
+        if reached is not None:
+            refusal = self._drive_refusal(sender, tab_id, reached, _prompt_of(cmd))
+            return refusal, reached.chat_id, False
+        chat_id = self._run_chat_locked(cmd, tab_id, shown)
+        return self._run_refusal(sender, cmd, chat_id), chat_id, True
 
     def _active_tabs(self) -> list[str]:
         """Return ``"<tabId>(task=<task_id>)"`` for each running task whoever is current may follow.
@@ -1514,7 +1645,28 @@ class _CommandsMixin:
                 {"type": "notice", "text": text, "tabId": tab_id},
             )
 
-    def _cmd_run(self, cmd: dict[str, Any]) -> None:
+    def _broadcast_early_files(self, cmd: dict[str, Any], tab_id: str) -> None:
+        """Show the launching tab what the prompt of *cmd* was sent with, as its run is announced.
+
+        The ``attachments`` event follows the ``clear`` that opens the
+        run's transcript, on which the page puts the task's panel up,
+        goes to *tab_id* alone and is never recorded: the panel shows
+        the files while the task has no row, and for a run that ends
+        without one (a run refused for want of a model).  The recorded
+        event follows once the task has its row
+        (``_on_run_task_id_allocated``) and names the same files.
+        Nothing is sent for a prompt sent without files, and nothing is
+        decoded, so the caller may hold ``_state_lock``.
+
+        Args:
+            cmd: The ``run`` command.
+            tab_id: Frontend tab id that owns the run.
+        """
+        previews = self.printer.sent_file_previews(wire_entries(cmd.get("attachments")), "")
+        if previews:
+            self.printer.broadcast({"type": "attachments", "tabId": tab_id, **previews})
+
+    def _cmd_run(self, cmd: dict[str, Any], allowed_chat: str = "") -> None:
         """Start an agent task in a background thread.
 
         Initializes the tab's agent chat id (if empty) and broadcasts
@@ -1526,6 +1678,18 @@ class _CommandsMixin:
         (e.g. a fast history click right after submit) can be routed
         to the correct task process without racing the worker
         thread's first broadcast.
+
+        The prompt of somebody who may write to its chat with ask
+        starts nothing: it waits for an owner of the chat
+        (:meth:`_ask_to_write`), whose Allow hands it back here.
+
+        Args:
+            cmd: The ``run`` command.
+            allowed_chat: The chat an owner allowed this very prompt
+                to start a task in (where chats are shared between
+                users, :meth:`_ask_to_write`); ``""`` for a command
+                as it was sent.  Never read from the command, which
+                its sender writes.
         """
         tab_id = cmd.get("tabId", "")
         prompt = _prompt_of(cmd)
@@ -1537,6 +1701,8 @@ class _CommandsMixin:
         # as the submit acknowledgment: it carries the byte-truncated
         # prompt back to the submitting client even when no task can
         # start (pinned by the prompt-truncation transport tests).
+        # One prompt is echoed to its sender's page alone: the message
+        # that waits to be allowed (below).
         echo = name_prompts(
             {"type": "setTaskText", "text": str(prompt or ""), "tabId": tab_id}, prompt,
         )
@@ -1545,12 +1711,12 @@ class _CommandsMixin:
             self._broadcast_to_conn(echo, str_field(cmd, "connId"))
             logger.debug("Ignoring run command without tabId")
             return
-        self.printer.broadcast(echo)
         steer = False
         admitted: _Steer | None = None
         thread: threading.Thread | None = None
         state: AgentState | None = None
         chat_id = ""
+        view = ""
         pin = ""
         typed = isinstance(prompt, str) and bool(prompt.strip())
         # Nothing is decoded here: a running owner takes the files as
@@ -1561,12 +1727,40 @@ class _CommandsMixin:
         sender = self._sender(cmd)
         self._warm(sender, cmd, chats=True)
         with self._state_lock:
+            refusal, asked_chat, fresh = self._prompt_verdict_locked(sender, cmd)
+        if refusal == access.ASK_FIRST and asked_chat and not allowed_chat:
+            # Written with ask: recorded outside the lock, like every
+            # write to the history.  Whatever changes meanwhile, the
+            # prompt runs only through an owner's Allow, which asks
+            # nobody again: what it does not cover is refused below.
+            # No task starts, so the echo is the acknowledgment of the
+            # page that sent the message and nothing to the others,
+            # which would name the tab after a task that never ran
+            # (the run an owner allows is echoed to all of them, once
+            # it is admitted).  A message a run left over comes from
+            # no page (``_redispatch_leftover_prompts``): nobody
+            # awaits its echo.
+            if str_field(cmd, "connId"):
+                self._broadcast_to_conn(echo, str_field(cmd, "connId"))
+            self._ask_to_write(sender.viewer, cmd, asked_chat, fresh)
+            return
+        if not allowed_chat:
+            self.printer.broadcast(echo)
+        with self._state_lock:
             # A history delete in flight (``_delete_history``) writes
             # outside this lock: admit no new task until it is over.
             while self._history_deletes:
                 self._history_delete_done.wait()
             prev = agent_state.find_by_tab(tab_id)
             shown, running, asked = self._run_reach_locked(cmd, tab_id)
+            if allowed_chat and (
+                running is not None or asked is not None or _any_running([], allowed_chat)
+            ):
+                # An allowed message starts a task of its own in a chat
+                # that is idle, in this very lock hold: it is never
+                # queued on a task that started since the owner pressed
+                # Allow, nor run beside one, and it waits on.
+                return
             if prev is not None and prev.merge_in_progress():
                 # An in-flight merge/discard owns the tab's state (and
                 # its worktree agent); replacing it would orphan the
@@ -1579,14 +1773,16 @@ class _CommandsMixin:
                 )
                 return
             reached = running if running is not None else asked
-            refusal = (
-                self._drive_refusal(sender, tab_id, reached, prompt) if reached is not None else ""
+            refusal = "" if reached is None else (
+                self._removed_user_refusal(cmd)
+                or self._drive_refusal(sender, tab_id, reached, prompt)
             )
             if refusal:
                 # The line is for a running task of somebody else's that
                 # its sender may only read, or for one of their own in a
-                # chat they may write into no longer: it goes back to
-                # the composer, and the tab keeps showing that task.
+                # chat they may write into no longer, or its sender is a
+                # user no more: it goes back to the composer, and the
+                # tab keeps showing that task.
                 self._broadcast_prompt_refused(tab_id, refusal, prompt)
                 return
             if running is not None:
@@ -1628,9 +1824,11 @@ class _CommandsMixin:
                     cmd=cmd,
                 )
                 return
-            elif self._update_installing:
+            elif self._update_installing or time.monotonic() < self._restart_hold_until:
                 # The self-update installer is (about to be) running
-                # and will restart this daemon: a task started now
+                # and will restart this daemon, or an installer run
+                # from a terminal was just told that no task is in
+                # flight and does so next: a task started now
                 # would be killed mid-flight.  Checked under the same
                 # lock the idle poller arms the flag under, so a
                 # submit can never slip between its "no active tasks"
@@ -1653,15 +1851,21 @@ class _CommandsMixin:
                     self._refuse_unanswered_prompts(tab_id, [prompt])
                     return
                 chat_id = self._run_chat_locked(cmd, tab_id, shown)
+                if allowed_chat and chat_id != allowed_chat:
+                    # The tab shows another chat since the owner pressed
+                    # Allow: the message is for no other, and waits on.
+                    return
                 refusal = self._run_refusal(sender, cmd, chat_id)
-                if refusal:
+                if refusal and (refusal != access.ASK_FIRST or chat_id != allowed_chat):
                     self._refuse_run(tab_id, refusal, cmd=cmd)
                     return
                 chat_id = chat_id or uuid.uuid4().hex
+                # The chat the tab showed, which a run refused for
+                # capacity gives back, and the task the tab is pinned
+                # on, which the run continues from (the runner consumes
+                # the pin at its start).
+                view, pin = self._tab_view_locked(tab_id)
                 self._tab_chat_views[tab_id] = chat_id
-                # The task the tab is pinned on, which the run continues
-                # from (the runner consumes the pin at its start).
-                pin = self._tab_view_locked(tab_id)[1]
                 state_key = uuid.uuid4().hex
                 cmd["_state_key"] = state_key
                 state = AgentState(
@@ -1678,8 +1882,11 @@ class _CommandsMixin:
                     server_owned=True,
                     stop_event=threading.Event(),
                 )
+                state.admitted_by = self._admission
                 state.user_answer_queue = queue.Queue(maxsize=1)
                 state.client_run_token = _client_task_id_of(cmd)
+                state.run_start_ms = int(time.time() * 1000)
+                state.sender = _sender_stamps(cmd)
                 # Stamp the submitted prompt NOW: ``_run_task`` only
                 # sets ``last_user_prompt`` once its per-subtask loop
                 # starts, which is AFTER the worktree/tools/agent-
@@ -1692,7 +1899,7 @@ class _CommandsMixin:
                     # Carry the previous task's agent (it may hold a
                     # pending worktree) over to the new run's state.
                     state.agent = prev.agent
-                    state.frontend_closed = prev.frontend_closed
+                    state.frontend_closed = prev.frontend_closed and not prev.closed_by_run
                     agent_state.unregister(prev.task_id, prev)
                 thread = threading.Thread(
                     target=self._run_task, args=(cmd,), daemon=True
@@ -1712,6 +1919,8 @@ class _CommandsMixin:
         # ``thread`` and ``state`` are created together above, so a
         # non-None thread guarantees the state.
         assert state is not None
+        if allowed_chat:
+            self.printer.broadcast(echo)
         publish_generation: int | None = None
         try:
             # The run's folder and model, where its command names none:
@@ -1760,9 +1969,21 @@ class _CommandsMixin:
                             state.stop_event = None
                             state.user_answer_queue = None
                             agent_state.unregister(state.task_id, state)
+                            if self._tab_view_locked(tab_id) == (chat_id, pin):
+                                # No replay gave the tab another chat
+                                # since admission: it shows the chat it
+                                # showed before, not one that has no task.
+                                if view:
+                                    self._tab_chat_views[tab_id] = view
+                                else:
+                                    del self._tab_chat_views[tab_id]
+                            # Not admitted after all: a message an owner
+                            # allowed waits on (``allowed_chat``).
+                            del cmd["_state_key"]
                             self._refuse_run(
                                 tab_id, "Cannot start task: the tab limit is reached.", cmd=cmd,
                             )
+                            self._hand_back_messages_locked(state)
                             return
                 # A ``closeTab`` dispatched on another connection can
                 # land between this run's state registration and the
@@ -1833,6 +2054,7 @@ class _CommandsMixin:
                     # is published: a successor must not start and then
                     # have its spinner/transcript ended by this failure.
                     self._report_run_start_failure(tab_id, cmd, exc)
+                    self._hand_back_messages_locked(state)
             if never_started:
                 # Disposal can acquire a repository lock; worktree setup
                 # takes that lock before STATE_LOCK, never in reverse.
@@ -1848,13 +2070,35 @@ class _CommandsMixin:
             cmd["_pre_cancelled"] = True
             self._run_task(cmd)
 
+    def _hand_back_messages_locked(self, state: AgentState) -> None:
+        """Under ``_state_lock``: give back the messages typed into the unstarted run of *state*.
+
+        The run was refused or failed to start.  A message admitted
+        before it announced itself (:meth:`_admit_steer`) is echoed by
+        that announcement alone (:meth:`_announce_run_locked`).  One it
+        has not echoed goes back to its composer, named by its owed
+        echo: the blocks a ``<task>`` message is queued as do not keep
+        its id.  No agent reads the queues any more, so they are
+        emptied.
+
+        Args:
+            state: The state the run was admitted on.
+        """
+        self._refuse_unanswered_prompts(state.tab_id, state.unattributed_prompt_echoes)
+        state.unattributed_prompt_echoes.clear()
+        state.pending_user_messages.clear()
+        state.pending_user_attachments.clear()
+        state.queued_followup_tasks.clear()
+        state.queued_followup_files.clear()
+
     def _announce_run_locked(
         self, state: AgentState, cmd: dict[str, Any], publication: int | None, pin: str,
     ) -> None:
         """Under ``_state_lock``: tell the launching tab that its run starts.
 
         Sends the task text, the ``clear`` that empties the tab for the
-        run's chat, the submit-time notice and the echo of every
+        run's chat, the submit-time notice, the files the prompt was
+        sent with (:meth:`_broadcast_early_files`) and the echo of every
         message typed since admission; the task text and the ``clear``
         name the run's prompt (``promptIds``), which is taken from
         here on (:meth:`_note_prompts_taken`): no refusal follows.
@@ -1887,6 +2131,7 @@ class _CommandsMixin:
                 for none).
         """
         tab_id, chat_id = state.tab_id, state.chat_id
+        state.publication = publication
         prompt = _prompt_of(cmd)
         self._note_prompts_taken(tab_id, prompt)
         view, shown_pin = self._tab_view_locked(tab_id)
@@ -1920,11 +2165,13 @@ class _CommandsMixin:
         }
         self.printer.broadcast(name_prompts(start, prompt))
         self._broadcast_run_notice(cmd, tab_id)
+        self._broadcast_early_files(cmd, tab_id)
         for text in state.unattributed_prompt_echoes:
             self._note_prompts_taken(tab_id, text)
             echo = name_prompts(
                 {"type": "prompt", "text": str(text), "tabId": tab_id, "steer": True}, text,
             )
+            echo.update(self.printer.sent_file_previews(owed_files(text), "", echo))
             _flag_waiting(echo, state, text)
             self.printer.broadcast(echo)
 
@@ -1975,10 +2222,21 @@ class _CommandsMixin:
         Somebody who may only read the task the tab reaches
         (``_resolve_running_state``) is refused: the button gets its
         ``stop_ack``, not accepted, and the sender the reason.  The
-        task is checked and stopped in one hold of ``_state_lock``,
+        task is checked and signalled in one hold of ``_state_lock``,
         under which no tab comes to show another task, so that
-        ``_stop_task`` finds the task that was checked: a Stop that
-        was checked while its tab showed none stops none.
+        ``_signal_stop`` finds the task that was checked: a Stop that
+        was checked while its tab showed none stops none.  The Stop's
+        watchdog waits for the task, which ends its run under that
+        lock, so it is started after the hold (``_enforce_stop``).
+
+        A page names the run its tab showed as the button was pressed,
+        by the start that run's status announced (``runStartTs``): a
+        click is sent once (``_ONCE_ONLY`` in ``media/transport.js``),
+        but one held back by a dropped connection arrives when another
+        task may run on the tab.  A Stop for another run than the one
+        found stops nothing: its sender gets a ``stop_ack`` marked
+        ``stale`` and the status of the run the tab shows, in the hold
+        that checked, so that the page's next Stop names that run.
         """
         tab_id = str_field(cmd, "tabId")
         run_token = _client_task_id_of(cmd)
@@ -1987,9 +2245,28 @@ class _CommandsMixin:
         with self._state_lock:
             state = self._resolve_running_state(tab_id, run_token)
             refusal = self._drive_refusal(sender, tab_id, state) if state is not None else ""
-            if not refusal:
-                self._stop_task(tab_id, run_token=run_token)
+            stale = not refusal and state is not None and _stop_names_another_run(cmd, state)
+            if stale:
+                assert state is not None
+                conn_id = str_field(cmd, "connId")
+                self._broadcast_to_conn(
+                    {"type": "stop_ack", "accepted": False, "stale": True, "tabId": tab_id},
+                    conn_id,
+                )
+                self._broadcast_to_conn(
+                    {
+                        "type": "status",
+                        "running": True,
+                        "tabId": tab_id,
+                        "startTs": state.run_start_ms,
+                    },
+                    conn_id,
+                )
                 return
+            watchdog = None if refusal else self._signal_stop(tab_id, run_token)
+        if not refusal:
+            self._enforce_stop(tab_id, watchdog)
+            return
         self._broadcast_to_conn(
             {"type": "stop_ack", "accepted": False, "tabId": tab_id}, str_field(cmd, "connId"),
         )
@@ -2127,9 +2404,6 @@ class _CommandsMixin:
         offset = _parse_int(cmd.get("offset", 0))
         generation = _parse_int(cmd.get("generation", 0))
         limit = _parse_int(cmd.get("limit", 0))
-        tag = cmd.get("tag", "")
-        machine = cmd.get("machine", "")
-        work_dir = cmd.get("workDir", "")
         self._get_history(
             query,
             # A JSON integer has no size limit; SQLite's OFFSET and
@@ -2139,10 +2413,10 @@ class _CommandsMixin:
             0 if offset is None else max(0, min(offset, 2**62)),
             0 if generation is None else generation,
             cmd.get("connId", ""),
-            tag if isinstance(tag, str) else "",
-            machine if isinstance(machine, str) else "",
-            work_dir if isinstance(work_dir, str) else "",
-            _opt_str(cmd.get("project")) or "",
+            str_field(cmd, "tag"),
+            str_field(cmd, "machine"),
+            str_field(cmd, "workDir"),
+            str_field(cmd, "project"),
             # The rows of the page; none asked for is the default.
             0 if limit is None else max(0, min(limit, 2**62)),
             viewer=sender_of(cmd),
@@ -2280,43 +2554,65 @@ class _CommandsMixin:
         for user, viewer in self.printer.connected_viewers().items():
             self.printer.broadcast_to_user(user, projects_event(viewer, with_chats))
 
-    def _set_share(
-        self, viewer: access.Viewer, kind: str, object_id: str, grantee: str, mode: str,
-        people: Collection[str],
-    ) -> str:
-        """Share a task, a chat or a project with a user, change how, or stop sharing it.
+    def _ask_to_write(
+        self, viewer: access.Viewer, cmd: dict[str, Any], chat_id: str, fresh: bool = False,
+    ) -> None:
+        """Take the message of *cmd*, which its sender may write into chat *chat_id* with ask.
 
-        :func:`access.set_share <kiss.server.access.set_share>`, and
-        when that changed who the object is shared with: every page
-        lists its history again (``tasks_updated``), a project's change
-        sends each connected user their ``projects`` and the chats that
-        are in them, and the tabs of *grantee* show what that user may
-        see now (``AgentServer.revoke``: a tab stops following a run its
-        user may no longer read).  Blocking (reads and writes the history).
+        Where chats are shared between users, such a message waits
+        until an owner of the chat allows it.  A machine of one user
+        shares nothing, so its access rules send no message here
+        (``access.ASK_FIRST`` is the verdict of no chat); one that
+        comes is given back to its page with the reason: its sender
+        need not ask (``access.ASK_NO_MORE``).  The running state of
+        the tab, which its page raised for a prompt that was to start
+        a task, is lowered with it (:meth:`_refuse_run`).
 
         Args:
-            viewer: Who asks; only the owner of the object may.
-            kind: ``"task"``, ``"chat"`` or ``"project"``.
-            object_id: The id of the task, chat or project.
-            grantee: The address of the user to share it with.
-            mode: ``"read"``, ``"full"`` or ``""`` to stop sharing.
-            people: The addresses that may sign in to this machine.
-
-        Returns:
-            ``""`` when done, else why not (one of the texts of
-            ``access.set_share``).
+            viewer: Who sent the command.
+            cmd: The ``run`` or ``appendUserMessage`` command.
+            chat_id: The chat the message is for.
+            fresh: Whether the message was to start a task of its own
+                (a ``run`` in a tab that shows no running task).
         """
-        before = access.shares(viewer, kind, object_id)
-        error = access.set_share(viewer, kind, object_id, grantee, mode, people)
-        if access.shares(viewer, kind, object_id) != before:
-            self.printer.broadcast({"type": "tasks_updated"})
-            if kind == "project":
-                with _PROJECTS_PUBLISH_LOCK:
-                    self._publish_projects(with_chats=True)
-            self.revoke(grantee)
-        return error
+        tab_id = str_field(cmd, "tabId")
+        if fresh:
+            self._refuse_run(tab_id, access.ASK_NO_MORE, cmd=cmd)
+        else:
+            self._broadcast_prompt_refused(tab_id, access.ASK_NO_MORE, _prompt_of(cmd))
 
-    def _publish_chat_project(self, chat_id: str, project_id: str) -> None:
+    @staticmethod
+    def _waiting_writes(viewer: access.Viewer, chat_id: str) -> list[dict[str, Any]]:
+        """Return the messages that wait in chat *chat_id* as a page of *viewer* shows them.
+
+        The messages somebody wrote into the chat with ask, which wait
+        until an owner of the chat allows them (:meth:`_ask_to_write`).
+        None on a machine of one user, where nobody writes with ask.
+
+        Args:
+            viewer: The user of the page.
+            chat_id: The chat.
+        """
+        return []
+
+    def _publish_write_requests(self, chat_id: str) -> None:
+        """Tell every tab that shows chat *chat_id* which messages wait there for its user.
+
+        Nothing on a machine of one user, where no message waits
+        (:meth:`_waiting_writes`).
+        """
+
+    def _end_void_writes(self) -> None:
+        """Drop the waiting messages whose senders may write with ask no longer; tell their chats.
+
+        Called after a change of what somebody may do in a chat (its
+        project or a task of it went).  Nothing on a machine of one
+        user, where no message waits (:meth:`_waiting_writes`).
+        """
+
+    def _publish_chat_project(
+        self, chat_id: str, project_id: str, *, global_events: bool = False,
+    ) -> None:
         """Tell every connected user who may read chat *chat_id* the project it is in now.
 
         The ``chatProject`` of somebody who may not see the project
@@ -2328,16 +2624,20 @@ class _CommandsMixin:
         Args:
             chat_id: The chat that moved.
             project_id: The project it is in now; ``""`` for none.
+            global_events: Stamp each event with the empty tab id, for a
+                run that moves its own chat: sent from the run's thread
+                without that stamp, they would be events of its task.
         """
+        stamp = {"tabId": ""} if global_events else {}
         for user, viewer in self.printer.connected_viewers().items():
             mode = mode_of(viewer, "chat", chat_id)
             if mode:
                 seen = project_id if mode_of(viewer, "project", project_id) else ""
                 self.printer.broadcast_to_user(
-                    user, {"type": "chatProject", "chatId": chat_id, "projectId": seen},
+                    user, {"type": "chatProject", "chatId": chat_id, "projectId": seen, **stamp},
                 )
             if mode != access.OWNER:
-                self.printer.broadcast_to_user(user, {"type": "tasks_updated"})
+                self.printer.broadcast_to_user(user, {"type": "tasks_updated", **stamp})
 
     def _refuse_project(self, cmd: dict[str, Any], project_id: str, text: str) -> None:
         """Answer a ``saveProject`` that wrote nothing with a ``projectError``.
@@ -2462,13 +2762,15 @@ class _CommandsMixin:
         Every connected user gets their ``projects``, and those the
         project was shared with, who saw its chats through it, a nudge
         to list their history again (``tasks_updated``); their tabs
-        then show what is left to them (``AgentServer.revoke``).
+        then show what is left to them (``AgentServer.revoke``), and
+        after that what they wrote into its chats with ask waits no
+        longer (:meth:`_end_void_writes`).
         """
         project_id = _opt_str(cmd.get("projectId")) or ""
         with _PROJECTS_PUBLISH_LOCK:
             grantees = {
                 user: viewer for user, viewer in self.printer.connected_viewers().items()
-                if mode_of(viewer, "project", project_id) in (access.READ, access.FULL)
+                if mode_of(viewer, "project", project_id) in access.SHARED_MODES
             }
             if not _delete_project(project_id):
                 return
@@ -2477,6 +2779,7 @@ class _CommandsMixin:
                 self.printer.broadcast_to_user(user, {"type": "tasks_updated"})
         for viewer in grantees.values():
             self.revoke(viewer.user)
+        self._end_void_writes()
 
     def _cmd_set_project_pinned(self, cmd: dict[str, Any]) -> None:
         """Persist the pin of a project.  Every connected user gets their ``projects``."""
@@ -2494,25 +2797,32 @@ class _CommandsMixin:
         one it entered show what that user may see now
         (``AgentServer.revoke``): the tasks they read can be others
         while the mode of the chat is what it was (a task of it that
-        is shared with them alone keeps it readable).  A project that
-        is gone is an ``error`` to the sender, and nothing is written.
+        is shared with them alone keeps it readable).  What somebody
+        wrote into the chat with ask, who may ask there no longer,
+        waits no longer: dropped in the hold the chat is moved in, so
+        that a second command that moves the chat back at once leaves
+        no message waiting through both.  A project that is gone is an
+        ``error`` to the sender, named as every refusal of the command
+        is (:func:`refusal_event`), and nothing is written.
         """
         chat_id = _opt_str(cmd.get("chatId"))
         project_id = cmd.get("projectId")
         if chat_id is None or not isinstance(project_id, str):
             return
-        with _PROJECTS_PUBLISH_LOCK:
+        with _WRITE_REQUESTS_LOCK, _PROJECTS_PUBLISH_LOCK:
             viewers = list(self.printer.connected_viewers().values())
             reached = [mode_of(viewer, "chat", chat_id) for viewer in viewers]
             left = _chat_project(chat_id)
             try:
                 _set_chat_project(chat_id, project_id)
             except LookupError:
-                self._send_error_to_sender(
-                    "This project no longer exists.", cmd, "setChatProject",
+                refusal = refusal_event(cmd, "This project no longer exists.")
+                self._broadcast_to_conn(
+                    {**refusal, "command": "setChatProject"}, cmd.get("connId", ""),
                 )
                 return
             self._publish_chat_project(chat_id, project_id)
+            void = access.drop_void_writes()
         for viewer, before in zip(viewers, reached):
             after = mode_of(viewer, "chat", chat_id)
             # A chat of their own shows what it showed.
@@ -2521,6 +2831,8 @@ class _CommandsMixin:
             )
             if after != before or through:
                 self.revoke(viewer.user)
+        for voided in void:
+            self._publish_write_requests(voided)
 
     def _answer_task_tags(self, cmd: dict[str, Any], event: dict[str, Any]) -> None:
         """Send the ``taskTags`` *event* to the sender of *cmd* alone.
@@ -2548,29 +2860,6 @@ class _CommandsMixin:
         with _TASK_TAGS_PUBLISH_LOCK:
             answer = _read_task_tags(task_id, running)
             self._answer_task_tags(cmd, _task_tags_event(task_id, *answer))
-
-    def _cmd_get_task_result(self, cmd: dict[str, Any]) -> None:
-        """Tell the requesting client the result of a task and the task it suggested next.
-
-        Asked by a client that shows a task's outcome on a screen of
-        its own.  Answered to the sender alone with a
-        ``taskResult``: ``result`` is the final summary as the agent
-        wrote it (HTML, or the plain text of a failure) and ``suggested``
-        its ``finish(suggested_next_task=...)``, both ``""`` for a task
-        that has none or does not exist.  A history that cannot be read
-        is answered too, with the failure as ``error``: the asker would
-        otherwise wait out its timeout.
-        """
-        task_id = str(cmd.get("taskId") or "")
-        event: dict[str, Any] = {
-            "type": "taskResult", "taskId": task_id, "result": "", "suggested": "",
-        }
-        try:
-            event["result"], event["suggested"] = _load_task_result(task_id) or ("", "")
-        except (sqlite3.Error, OSError) as e:
-            logger.warning("Could not read the result of task %s", task_id, exc_info=True)
-            event["error"] = f"Could not read the task's result: {e}."
-        self._broadcast_to_conn(event, cmd.get("connId", ""))
 
     def _cmd_set_task_tags(self, cmd: dict[str, Any]) -> None:
         """Store the tags the user edited in the Task Info panel on a finished task's row.
@@ -2696,7 +2985,10 @@ class _CommandsMixin:
         what is left to them (``AgentServer.revoke``), and a tab in
         which another user than the sender read a deleted chat closes,
         as one does whose share was taken back: nothing of the chat is
-        left to read.
+        left to read.  Last, a message that waited to be allowed
+        through a share of a deleted task waits no longer
+        (:meth:`_end_void_writes`; those of a deleted chat went with
+        it).
 
         The liveness check and the admission of new runs form one
         critical section under ``_state_lock``: ``_cmd_run`` registers
@@ -2710,6 +3002,10 @@ class _CommandsMixin:
         earlier read is known to the check only through its parent,
         which that read may not have named yet (a child that finished
         meanwhile), while ``delete`` removes the tree as it is then.
+
+        A task another process runs on the same history (a ``kiss`` CLI
+        run, a second daemon) has no state here: ``delete`` knows it by
+        its row and refuses the same way (``TaskRunningError``).
 
         A history the read or the delete fails on is a refusal too,
         worded with the failure: the rows are still there.
@@ -2736,22 +3032,21 @@ class _CommandsMixin:
         try:
             grantees = [
                 viewer for viewer in self.printer.connected_viewers().values()
-                if mode_of(viewer, kind, key) in (access.READ, access.FULL)
+                if mode_of(viewer, kind, key) in access.SHARED_MODES
             ]
             task_ids = tree(key)
             with self._state_lock:
                 if _any_running(task_ids, chat_id):
-                    refused = self._refuse_delete(
-                        cmd, what, "its task is still running. Stop it first.",
-                    )
-            if not refused:
-                delete(key)
-                # Timed and stored in one lock hold, as a maximum: a
-                # delete that read the clock first and stored last would
-                # move the cut back before the later deletion, whose
-                # prompt a page then keeps (its refresh is a delta).
-                with self._state_lock:
-                    self._input_history_cut = max(self._input_history_cut, time.time())
+                    raise TaskRunningError
+            delete(key)
+            # Timed and stored in one lock hold, as a maximum: a
+            # delete that read the clock first and stored last would
+            # move the cut back before the later deletion, whose
+            # prompt a page then keeps (its refresh is a delta).
+            with self._state_lock:
+                self._input_history_cut = max(self._input_history_cut, time.time())
+        except TaskRunningError:
+            refused = self._refuse_delete(cmd, what, "its task is still running. Stop it first.")
         except (sqlite3.Error, OSError) as e:
             logger.warning("Could not delete %s %s", what, key, exc_info=True)
             refused = self._refuse_delete(cmd, what, str(e))
@@ -2770,6 +3065,7 @@ class _CommandsMixin:
                 for tab_id, shown, _ in self.tab_registry.bound_tabs():
                     if shown == chat_id and not deleter.owns(self._tab_address(tab_id)):
                         self._close_tab(tab_id)
+            self._end_void_writes()
         if "generation" in cmd:
             self._broadcast_to_conn(
                 {"type": "historyDeleted", "generation": cmd["generation"], "refused": refused},
@@ -2868,7 +3164,9 @@ class _CommandsMixin:
             if not isinstance(answer, str):
                 answer = "" if answer is None else str(answer)
             user = cmd.get("user")
-            answer = sent_by(answer, user if isinstance(user, str) else "")
+            answer = sent_by(
+                answer, user if isinstance(user, str) else "", str_field(cmd, "userEpoch"),
+            )
             if isinstance(question_id, str) and question_id:
                 late = question_id != owner.pending_ask_id
             else:
@@ -3060,10 +3358,10 @@ class _CommandsMixin:
         ):
             # Each block is a task of its sender's, who may not be the
             # user the run is for.
-            blocks = [sent_by(block, user_of(prompt)) for block in parse_task_tags(prompt)]
+            blocks = [sent_as(block, prompt) for block in parse_task_tags(prompt)]
             if continued_task_id:
                 blocks[0] = IdentifiedPrompt(
-                    blocks[0], continued_task_id=continued_task_id, user=user_of(prompt),
+                    blocks[0], (), continued_task_id, user_of(prompt), epoch_of(prompt),
                 )
             owner.queued_followup_tasks.extend(blocks)
             owner.queued_followup_files.extend(list(attachments or []) for _ in blocks)
@@ -3074,7 +3372,7 @@ class _CommandsMixin:
             and not self._unheard(owner, prompt)
         ):
             self._deliver_user_answer(
-                owner, owner.user_answer_queue, sent_by(str(prompt), user_of(prompt)), tab_id,
+                owner, owner.user_answer_queue, sent_as(str(prompt), prompt), tab_id,
             )
             return False
         if owner.followup_queue_closed and not _reruns_after_teardown(owner):
@@ -3083,6 +3381,7 @@ class _CommandsMixin:
         if continued_task_id and contains_task_tags(prompt):
             prompt = IdentifiedPrompt(
                 prompt, tuple(prompt_ids_of(prompt)), continued_task_id, user_of(prompt),
+                epoch_of(prompt),
             )
         owner.pending_user_messages.append(prompt)
         owner.pending_user_attachments.append(list(attachments or []))
@@ -3146,7 +3445,11 @@ class _CommandsMixin:
         if owner_task != owner.task_id:
             owner_task = ""
         if not owner_task:
-            owner.unattributed_prompt_echoes.append(prompt)
+            # The echo owed to the row shows the files the agent is given
+            # with the message: none of an answer's.
+            owner.unattributed_prompt_echoes.append(
+                OwedEcho(prompt, wire_entries(attachments) if remember else []),
+            )
         return remember, owner_task
 
     def _voice_chat_run_locked(self, cmd: dict[str, Any]) -> AgentState | None:
@@ -3275,7 +3578,7 @@ class _CommandsMixin:
 
     def _echo_injected_prompt(
         self, tab_id: str, prompt: str, owner_task: str, publication: int | None,
-        remember: bool = True,
+        remember: bool = True, files: list[dict[str, Any]] | None = None,
     ) -> None:
         """Broadcast a queued follow-up prompt back to the tab's viewers.
 
@@ -3305,6 +3608,11 @@ class _CommandsMixin:
         to a pending ``ask_user_question``: it is still echoed, but an
         answer is not prompt history.
 
+        The echo shows the files the message was sent with (*files*):
+        its pictures and the names of its other files
+        (``JsonPrinter.sent_file_previews``), charged to *owner_task*
+        where the echo is recorded.
+
         Args:
             tab_id: The frontend tab id the user typed into.
             prompt: The queued follow-up text.
@@ -3313,10 +3621,13 @@ class _CommandsMixin:
                 :meth:`_queue_prompt_on_owner`), or ``""`` when the task row
                 is not allocated yet.
             publication: The tab publication captured at admission, for
-                fencing a pre-allocation echo that has no task id yet;
+                fencing an echo no running task routes: one that has no
+                task id yet, and one whose task ended meanwhile;
                 ``None`` (which matches none) when the owner's own
                 announcement echoes the message.
             remember: Whether to save *prompt* for autocomplete.
+            files: The wire entries of the files the agent is given
+                with the message (``wire_entries``), if any.
         """
         text = str(prompt)
         if remember:
@@ -3330,6 +3641,7 @@ class _CommandsMixin:
         echo = name_prompts(
             {"type": "prompt", "text": text, "tabId": tab_id, "steer": True}, prompt,
         )
+        echo.update(self.printer.sent_file_previews(files or [], owner_task, echo))
         if owner_task:
             echo["taskId"] = owner_task
             with self._state_lock:
@@ -3341,6 +3653,11 @@ class _CommandsMixin:
                     # to viewers still subscribed after any concurrent
                     # rebind.
                     echo.pop("tabId")
+                elif self.tab_registry.generation(tab_id) != publication:
+                    # The task ended and the tab was given another
+                    # conversation during the history write: the echo is
+                    # recorded under its task and sent to no one.
+                    echo["recordOnly"] = True
                 # A finished task has no stream: the asking tab gets
                 # the echo, which the printer records under its task
                 # (``TAB_STAMPED_TASK_EVENT_TYPES``).
@@ -3397,7 +3714,9 @@ class _CommandsMixin:
         The answering session is dispatched with the owner as its
         ``parent_task_id``: the daemon applies the ask SEA's
         ``prompt(task)`` (which names that id as the task the question
-        is about) and ``system_prompt``.
+        is about) and ``system_prompt``.  The dispatch is done in what
+        :meth:`_asking` returns, which is asked for here, on the
+        thread that delivers the question.
 
         Args:
             tab_id: The frontend tab whose ``/ask`` produced this
@@ -3434,22 +3753,24 @@ class _CommandsMixin:
         wire_attachments = [a for a in attachments or [] if isinstance(a, dict)]
         epoch_getter = getattr(owner_agent, "_usage_epoch", None)
         epoch = epoch_getter() if callable(epoch_getter) else None
+        asking = self._asking(tab_id, owner_task_id)
 
         def _run() -> None:
             spent: daemon_client.TaskResult | None = None
             try:
-                result = daemon_client.run(
-                    question,
-                    sea_path=str(sea_path),
-                    parent_task_id=owner_task_id,
-                    parent_tab_id=tab_id,
-                    side_channel=True,
-                    chat_id=chat_id,
-                    endpoint_file=endpoint_file,
-                    timeout=_ASK_TIMEOUT_SECONDS,
-                    stop_on_timeout=True,
-                    attachments=wire_attachments,
-                )
+                with asking:
+                    result = daemon_client.run(
+                        question,
+                        sea_path=str(sea_path),
+                        parent_task_id=owner_task_id,
+                        parent_tab_id=tab_id,
+                        side_channel=True,
+                        chat_id=chat_id,
+                        endpoint_file=endpoint_file,
+                        timeout=_ASK_TIMEOUT_SECONDS,
+                        stop_on_timeout=True,
+                        attachments=wire_attachments,
+                    )
                 spent = result
                 text, success = result.text, result.success
             except Exception as exc:
@@ -3642,7 +3963,9 @@ class _CommandsMixin:
         message to (:meth:`_drive_refusal`): somebody else's task that
         they may only read, or their own in a chat they may write into
         no longer, where only the answer to the task's open question
-        is still taken.  Either refusal is an ``error``
+        is still taken.  And nothing is taken from a sender who is a
+        user no more (:meth:`_removed_user_refusal`), asked in the lock
+        hold that admits the message.  Each refusal is an ``error``
         with ``code: "prompt_refused"`` addressed to the tab (the page
         cleared its composer on submit and restores the text from
         it), without :meth:`_refuse_run`'s ``status running:false``:
@@ -3651,6 +3974,10 @@ class _CommandsMixin:
         raised it again.  We also echo the queued prompt
         back to every viewer of the tab as a ``prompt`` event so the
         user sees their queued message in the chat surface.
+
+        The message of somebody who may write to the task's chat with
+        ask is queued nowhere: it waits for an owner of the chat
+        (:meth:`_ask_to_write`).
         """
         tab_id = cmd.get("tabId", "")
         prompt = _prompt_of(cmd)
@@ -3660,25 +3987,27 @@ class _CommandsMixin:
         # chosen and the message queued in ONE locked step, so a task
         # finishing meanwhile cannot strand the follow-up.
         attachments = pending_attachments(cmd.get("attachments", []))
-        chat_id = pin = ""
+        chat_id = pin = question = asked_chat = ""
         publication = 0
+        admitted: _Steer | None = None
         sender = self._sender(cmd)
         self._warm(sender, cmd, chats=True)
         with self._state_lock:
             owner = self._running_owner_locked(tab_id)
-            refusal = (
+            refusal = self._removed_user_refusal(cmd) or (
                 self._drive_refusal(sender, tab_id, owner, prompt) if owner is not None else ""
             )
-            if refusal:
+            if owner is not None and refusal == access.ASK_FIRST and owner.chat_id:
+                # Written with ask: recorded outside the lock.
+                asked_chat = owner.chat_id
+            elif refusal:
                 self._broadcast_prompt_refused(tab_id, refusal, prompt)
                 return
-            if owner is not None:
+            elif owner is not None:
                 admitted = self._admit_steer(
                     owner, prompt, tab_id, attachments, _continued_task_named(cmd),
                 )
-                question = ""
             else:
-                admitted = None
                 question = _ask_question_of(prompt)
                 if not question:
                     self._refuse_prompt(tab_id, prompt)
@@ -3688,7 +4017,9 @@ class _CommandsMixin:
                 chat_id = self._shown_view_locked(tab_id)[0]
                 pin = self._tab_view_locked(tab_id)[1]
                 publication = self.tab_registry.generation(tab_id)
-        if question:
+        if asked_chat:
+            self._ask_to_write(sender.viewer, cmd, asked_chat)
+        elif question:
             self._deliver_idle_ask(
                 cmd, prompt, tab_id, question, chat_id, _continued_task_named(cmd) or pin,
                 publication, sender,
@@ -3758,6 +4089,96 @@ class _CommandsMixin:
             ]
             event: dict[str, Any] = {
                 "type": "steer_settled", "steer": True, "promptIds": deleted, "deleted": True,
+            }
+            if _persisted_task_id(owner.agent) == owner.task_id:
+                event["taskId"] = owner.task_id
+            else:
+                event["tabId"] = tab_id
+            self.printer.broadcast(event)
+
+    def _refuse_steer_edit(self, cmd: dict[str, Any], text: str) -> None:
+        """Tell the sender of the ``editSteerMessage`` *cmd* that the message keeps its text.
+
+        With an ``error`` on its own connection that names the message
+        and the edit (``code: "steer_edit_refused"``, ``promptIds``,
+        ``editId``): the page puts the reason *text* under the message,
+        in place of the editor that sent this edit.
+        """
+        refusal = {
+            **refusal_event(cmd, text), "code": "steer_edit_refused",
+            "editId": str_field(cmd, "editId"),
+        }
+        self._broadcast_to_conn(
+            name_prompts(refusal, _prompt_of({**cmd, "prompt": ""})), str_field(cmd, "connId"),
+        )
+
+    def _cmd_edit_steer_message(self, cmd: dict[str, Any]) -> None:
+        """Give a message the running agent has not read yet a new text.
+
+        The Edit button of a waiting message names the message as the
+        Delete button does (``promptIds``) and sends its new words
+        (``text``).  While the message is still in the queue, it is
+        replaced there by one that reads *text* and keeps what the
+        first was sent with: its ids, its sender, the task it continues
+        and its files.  A ``steer_edited`` event gives every viewer of
+        the task, and a later replay, the new text of the message's
+        panel.  The words change, not what the message is: it stays a
+        message of the queue, which the agent reads at its next step,
+        whatever a message that reads so would be when sent anew (a
+        ``/ask`` line, a ``<task>``).
+
+        The answer, the event or a refusal, names the edit as the page
+        that sent it does (``editId``): several pages may be editing
+        the same message, and each editor closes on its own answer.
+
+        Refused (:meth:`_refuse_steer_edit`): an edit to no text, one
+        of a message the agent has read meanwhile or whose task is
+        over (nothing waits to be edited), and one of somebody else's
+        message.  The agent takes instructions from the user its task
+        runs for alone (:meth:`_unheard`): nobody else puts words into
+        a message of theirs.
+
+        A task without a row yet has recorded no echo (see
+        :meth:`_queue_prompt_on_owner`): the durable copy it owes is
+        given the new text with the message, and only the asking tab
+        is told.
+        """
+        tab_id = cmd.get("tabId", "")
+        named = _prompt_of({**cmd, "prompt": ""})
+        text = cmd.get("text")
+        if not isinstance(text, str) or not text.strip():
+            self._refuse_steer_edit(cmd, STEER_EDIT_EMPTY)
+            return
+        sender = self._sender(cmd)
+        self._warm(sender, cmd)
+        with self._state_lock:
+            owner = self._running_owner_locked(tab_id)
+            indexes = _waiting_steers(owner, prompt_ids_of(named)) if owner is not None else []
+            if owner is None or not indexes:
+                self._refuse_steer_edit(cmd, STEER_EDIT_GONE)
+                return
+            messages = owner.pending_user_messages
+            machine_owner = access.viewer_of({})
+            editor = heard_user(user_of(named), machine_owner)
+            refusal = self._drive_refusal(sender, tab_id, owner)
+            if not refusal and any(
+                heard_user(user_of(messages[index]), machine_owner) != editor for index in indexes
+            ):
+                refusal = STEER_EDIT_SENDER_ONLY
+            if refusal:
+                self._refuse_steer_edit(cmd, refusal)
+                return
+            edited = [i for index in indexes for i in prompt_ids_of(messages[index])]
+            for index in indexes:
+                messages[index] = _reworded(messages[index], text)
+            owner.unattributed_prompt_echoes[:] = [
+                OwedEcho(_reworded(echo, text), owed_files(echo))
+                if set(edited).intersection(prompt_ids_of(echo)) else echo
+                for echo in owner.unattributed_prompt_echoes
+            ]
+            event: dict[str, Any] = {
+                "type": "steer_edited", "steer": True, "promptIds": edited, "text": text,
+                "editId": str_field(cmd, "editId"),
             }
             if _persisted_task_id(owner.agent) == owner.task_id:
                 event["taskId"] = owner.task_id
@@ -3850,7 +4271,9 @@ class _CommandsMixin:
             loaded_task_id: The task the user loaded in the tab, if any.
             publication: The tab publication at admission.
             sender: Who typed the message: the question and its answer
-                are written into the task, which takes ``full`` on it.
+                are written into the task, which takes ``full`` on it;
+                the message of somebody who may write there with ask
+                waits for an owner of the chat (:meth:`_ask_to_write`).
         """
         parent = _next_task_parent_among(
             chat_id, loaded_task_id, access.visible_tasks_sql(sender.viewer),
@@ -3861,6 +4284,9 @@ class _CommandsMixin:
             )
             return
         refusal = access.refusal(sender.mode("task", parent), access.FULL)
+        if refusal == access.ASK_FIRST and chat_id:
+            self._ask_to_write(sender.viewer, cmd, chat_id)
+            return
         if refusal:
             self._broadcast_prompt_refused(tab_id, refusal, prompt)
             return
@@ -3897,7 +4323,8 @@ class _CommandsMixin:
         the queueing happen here; :meth:`_deliver_steer` echoes and
         dispatches once the lock is released, except that a message
         admitted before *owner* announced itself is echoed by that
-        announcement (:meth:`_announce_run_locked`).
+        announcement (:meth:`_announce_run_locked`), or given back when
+        the run never starts (:meth:`_hand_back_messages_locked`).
 
         ``/ask <question>`` is a live side-channel Q&A over the running
         task's persisted events: routed to a background ``ask_sea``
@@ -3985,8 +4412,11 @@ class _CommandsMixin:
             prompt: The user's message, as typed.
             tab_id: Frontend tab id the message was typed into.
         """
+        # An answer to a pending question is given to the agent without
+        # its files (``_route_prompt_to_owner``), so it shows none.
         self._echo_injected_prompt(
             tab_id, prompt, steer.owner_task, steer.publication, steer.remember,
+            wire_entries(cmd.get("attachments")) if steer.remember else [],
         )
         if steer.ask_question is None:
             return
@@ -4096,6 +4526,7 @@ class _CommandsMixin:
                 replay_id=replay_id,
                 recovery=cmd.get("recovery") is True,
                 lazy=cmd.get("lazy") is True,
+                marker=done,
             )
         except BaseException as e:
             # Whatever ended the replay, the asker waits for the marker.
@@ -4165,15 +4596,32 @@ class _CommandsMixin:
         """Clean up backend state for a closed frontend tab.
 
         The command's ``ack`` token, when it sends one, rides the
-        snapshot that omits the tab (see :meth:`_cmd_open_tab`).
+        snapshot that omits the tab (see :meth:`_cmd_open_tab`).  An
+        API client's close of its own tab names its run (``taskId``,
+        the run token, as on its ``stop``): the tab stays once another
+        run was started in it (:meth:`_close_tab`).
         """
         tab_id = cmd.get("tabId", "")
         if tab_id:
-            self._close_tab(tab_id, _opt_str(cmd.get("ack")) or "")
+            self._close_tab(tab_id, _opt_str(cmd.get("ack")) or "", _client_task_id_of(cmd))
 
     # -- Browser tab: the daemon machine's browser streamed to every surface.
     # Browser page ids travel as ``tab_id`` (never ``tabId``, which names
     # chat tabs and is canonicalised by the API layer).
+
+    def _cmd_office_open(self, cmd: dict[str, Any]) -> None:
+        """Answer with the link that shows KISS Office to the sender in a tab.
+
+        Replies with an ``officeLink`` event (the dict of
+        :func:`~kiss.server.office.office_reply`: the ``url``, or the
+        ``error``), stamped with the sender's ``connId``.  The link is for
+        the user ``ServerApi.dispatch`` stamped the command with, never
+        for one the page names.
+        """
+        from kiss.server.office import office_reply
+
+        report = functools.partial(office_reply, sender_of(cmd).user, str_field(cmd, "theme"))
+        self._reply_from_thread("officeLink", report, cmd.get("connId", ""), "office-link")
 
     def _cmd_browser_open(self, cmd: dict[str, Any]) -> None:
         """Open a page in the machine's browser and announce it on every surface.
@@ -4549,10 +4997,14 @@ class _CommandsMixin:
 
         Somebody who does not own the tab's chat is refused
         (:meth:`_repository_refusal`) with a failed ``worktree_result``
-        on their own connection; the worktree stays pending.
+        on their own connection; the worktree stays pending.  So is a
+        press of a bar that was shown for other worktrees than the
+        ones pending now (the command's ``worktrees``): the pages keep
+        the bar of what is pending.
         """
         action = cmd.get("action", "")
         wt_tab_id = cmd.get("tabId", "")
+        shown = cmd.get("worktrees")
         refusal = self._repository_refusal(cmd)
         if refusal:
             self._broadcast_to_conn(
@@ -4564,7 +5016,9 @@ class _CommandsMixin:
             )
             return
         try:
-            result = self._handle_worktree_action(action, wt_tab_id)
+            result = self._handle_worktree_action(
+                action, wt_tab_id, shown if isinstance(shown, list) else None,
+            )
         except Exception as e:
             logger.debug("Worktree action error", exc_info=True)
             # The action died part-way (a git or filesystem error): a
@@ -4578,8 +5032,9 @@ class _CommandsMixin:
         # ``action`` tells the pages a merge from a discard: a report the
         # task wrote in the worktree is shown once it is merged, and
         # dropped when the worktree is discarded.
-        self.printer.broadcast(
+        self._broadcast_to_conn(
             {"type": "worktree_result", "tabId": wt_tab_id, "action": action, **result},
+            str_field(cmd, "connId") if result.get("stale") else "",
         )
 
     def _cmd_get_config(self, cmd: dict[str, Any]) -> None:
@@ -4657,10 +5112,13 @@ class _CommandsMixin:
             # A guest's: the machine's settings without its credentials
             # (``apiKeys`` below holds the guest's own keys alone), the
             # work folder of the guest's home instead of the owner's
-            # folders, and no chat for spoken tasks (that one is the
-            # owner's).
+            # folders, no chat for spoken tasks (that one is the
+            # owner's) and nobody who may sign in (a machine may keep
+            # its users apart: a guest is told of the users they see
+            # by the ``users`` event alone).
             cfg.update(dict.fromkeys(_MACHINE_SECRETS, ""))
             cfg.update(voice_chat_id="", work_dir=guest.work_dir(""), recent_work_dirs=[])
+            cfg["allowed_users"] = []
         else:
             # The chat every surface sends its spoken tasks to: drawn for
             # the first page that asks, so a page knows it before its
@@ -4715,9 +5173,8 @@ class _CommandsMixin:
         sends another frame.  Both are sent as soon as the settings are
         stored, before the ``models`` reply: a listing may wait for
         SEAs that are slow to say whether they are models, and a daemon
-        that forwarded the save waits for the ``configData`` alone and
-        adopts a changed password from it
-        (``sidebar_panels._adopt_machine_password``).  Every other
+        that forwarded the save waits for the ``configData`` alone.
+        Every other
         password-authenticated client is shut out at once and asked for
         the new password, as is the requesting one when it emptied the
         password (the transport sends it the shut-out instead of these
@@ -4750,9 +5207,9 @@ class _CommandsMixin:
         after the ``models`` reply and the other fields are saved all
         the same.
 
-        A guest's save stores the guest's API keys and nothing else
-        (:meth:`_save_guest_keys`): the settings of the machine are its
-        owner's.
+        The save of somebody who is not the owner is carried out by
+        :meth:`_saved_for_guest` instead: the settings of the machine
+        are its owner's.
         """
         from kiss.core.user_config import (
             apply_config_to_env,
@@ -4761,8 +5218,7 @@ class _CommandsMixin:
             save_config,
         )
 
-        if user_context.current() is not None:
-            self._save_guest_keys(cmd)
+        if self._saved_for_guest(cmd):
             return
         cfg = cmd.get("config", {})
         if not isinstance(cfg, dict):
@@ -4787,43 +5243,52 @@ class _CommandsMixin:
             refused_model = cfg.pop("default_model")
         conn_id = cmd.get("connId", "")
         failure = ""
-        with _CommandsMixin._save_config_lock:
-            prev_password = load_config().get("remote_password", "")
-            try:
-                save_config(cfg)
-                apply_config_to_env(load_config())
+        # One save at a time, from its settings to its folder and its
+        # answer (``_apply_new_work_dir`` and ``_send_config_data`` take
+        # this reentrant lock again): a save landing between the
+        # settings and the folder of another left the settings of one
+        # beside the folder of the other, a pair nobody saved.
+        with _CommandsMixin._work_dir_lock:
+            with _CommandsMixin._save_config_lock:
+                # A model list being built is of the settings and the
+                # API keys before this save (``_refresh_default_model``).
+                self._models_revision += 1
+                prev_password = load_config().get("remote_password", "")
+                try:
+                    save_config(cfg)
+                    apply_config_to_env(load_config())
 
-                # Persist API keys INSIDE ``_save_config_lock``: each
-                # ``save_api_key`` edits the canonical key store and the
-                # shell RC, and serializing the writes under the same lock
-                # that already guards config.json keeps two concurrent
-                # ``saveConfig`` calls from interleaving.  An empty value
-                # deletes the key from every store (canonical file, legacy
-                # systemd mirror, shell RC) — that is the settings panel's
-                # delete path.
-                _save_api_keys(cmd)
-            except OSError as e:  # a ``TimeoutError`` on the config lock too
-                logger.warning("saveConfig failed", exc_info=True)
-                failure = f"Could not save the settings: {e}"
-        if failure:
-            self._send_error_to_sender(failure, cmd, "saveConfig")
-            # ``prev_password`` here too: the password is stored before
-            # the API keys, so a failed key write may leave it changed.
+                    # Persist API keys INSIDE ``_save_config_lock``: each
+                    # ``save_api_key`` edits the canonical key store and the
+                    # shell RC, and serializing the writes under the same lock
+                    # that already guards config.json keeps two concurrent
+                    # ``saveConfig`` calls from interleaving.  An empty value
+                    # deletes the key from every store (canonical file, legacy
+                    # systemd mirror, shell RC) — that is the settings panel's
+                    # delete path.
+                    _save_api_keys(cmd)
+                except OSError as e:  # a ``TimeoutError`` on the config lock too
+                    logger.warning("saveConfig failed", exc_info=True)
+                    failure = f"Could not save the settings: {e}"
+            if failure:
+                self._send_error_to_sender(failure, cmd, "saveConfig")
+                # ``prev_password`` here too: the password is stored before
+                # the API keys, so a failed key write may leave it changed.
+                self._send_config_data(conn_id, prev_password)
+                return
+
+            # Outside ``_save_config_lock``: ``_apply_new_work_dir`` takes
+            # that (non-reentrant) lock itself to persist the directory.
+            # The directory in use is not checked again (the sheet sends it
+            # back with every save); another one must exist.
+            if new_work_dir and not (
+                (new_work_dir == self.work_dir or os.path.isdir(new_work_dir))
+                and self._apply_new_work_dir(new_work_dir)
+            ):
+                self._refuse_work_dir(conn_id)
+            # The save's answer, before the model list: a listing may wait
+            # for every SEA that is slow to say whether it is a model.
             self._send_config_data(conn_id, prev_password)
-            return
-
-        # Outside ``_save_config_lock``: ``_apply_new_work_dir`` takes
-        # that (non-reentrant) lock itself to persist the directory.
-        # The directory in use is not checked again (the sheet sends it
-        # back with every save); another one must exist.
-        if new_work_dir and not (
-            (new_work_dir == self.work_dir or os.path.isdir(new_work_dir))
-            and self._apply_new_work_dir(new_work_dir)
-        ):
-            self._refuse_work_dir(conn_id)
-        # The save's answer, before the model list: a listing may wait
-        # for every SEA that is slow to say whether it is a model.
-        self._send_config_data(conn_id, prev_password)
         # Echoes the save's ``generation`` like ``getModels``.
         self._get_models(conn_id, request_generation(cmd))
         if refused_model:
@@ -4841,29 +5306,17 @@ class _CommandsMixin:
         # box is clear).
         chrome_bridge.start_if_enabled()
 
-    def _save_guest_keys(self, cmd: dict[str, Any]) -> None:
-        """Store the API keys of a guest's ``saveConfig`` in the guest's own key store.
+    def _saved_for_guest(self, cmd: dict[str, Any]) -> bool:
+        """Carry the ``saveConfig`` *cmd* out for a guest of the machine; whether it was one's.
 
-        Every other field of the save is ignored: the settings of the
-        machine, its remote password and its default folder are the
-        owner's.  The key store is the ``api_keys.env`` of the guest's
-        home, which only the guest's model calls read: neither the
-        machine's file nor the daemon's environment gets the key.  The
-        replies are those of the owner's save: an ``error`` when the
-        store could not be written, the ``configData`` as the guest
-        gets it (:meth:`_config_data_event`) and the ``models`` list.
+        This daemon serves one user: every save is the owner's, and
+        nothing is done here.  A daemon that serves several stores what
+        a guest may set for themselves and answers the guest.
 
         Args:
-            cmd: The guest's ``saveConfig`` command.
+            cmd: The ``saveConfig`` command.
         """
-        conn_id = cmd.get("connId", "")
-        try:
-            _save_api_keys(cmd)
-        except OSError as e:
-            logger.warning("saveConfig of a guest failed", exc_info=True)
-            self._send_error_to_sender(f"Could not save the settings: {e}", cmd, "saveConfig")
-        self._send_config_data(conn_id)
-        self._get_models(conn_id, request_generation(cmd))
+        return False
 
     def _cmd_get_my_models(self, cmd: dict[str, Any]) -> None:
         """Send the custom models from ``~/.kiss/MY_MODELS.json``.
@@ -5027,18 +5480,19 @@ class _CommandsMixin:
         """
         from kiss.core.models.model_info import save_custom_model
 
-        def field(key: str) -> str:
-            value = cmd.get(key, "")
-            return value if isinstance(value, str) else ""
-
         try:
-            error = save_custom_model(
-                name=field("name"),
-                endpoint=field("endpoint"),
-                api_key=field("apiKey"),
-                headers=field("headers"),
-                original_name=field("originalName"),
-            )
+            # Counted under the lock of the settings: a model list being
+            # built is of the custom models before this one
+            # (``_refresh_default_model``).
+            with _CommandsMixin._save_config_lock:
+                self._models_revision += 1
+                error = save_custom_model(
+                    name=str_field(cmd, "name"),
+                    endpoint=str_field(cmd, "endpoint"),
+                    api_key=str_field(cmd, "apiKey"),
+                    headers=str_field(cmd, "headers"),
+                    original_name=str_field(cmd, "originalName"),
+                )
         except OSError as e:
             # A failed write (permissions, disk full) must answer the
             # client instead of killing its connection's dispatch.
@@ -5064,10 +5518,13 @@ class _CommandsMixin:
                 event).
             command: The request's type (``addTrick``, ``saveMyModel``, ...).
         """
-        self._broadcast_to_conn(
-            {"type": "error", "text": error, "command": command},
-            cmd.get("connId", ""),
-        )
+        event: dict[str, Any] = {"type": "error", "text": error, "command": command}
+        # Two requests of one type may await their answers (two
+        # custom-model saves): the refusal echoes the number its request
+        # was stamped with (see :func:`request_generation`).
+        if generation := request_generation(cmd):
+            event["generation"] = generation
+        self._broadcast_to_conn(event, cmd.get("connId", ""))
 
     def _cmd_delete_my_model(self, cmd: dict[str, Any]) -> None:
         """Delete one custom model from ``~/.kiss/MY_MODELS.json``.
@@ -5081,7 +5538,10 @@ class _CommandsMixin:
         error = None
         if isinstance(name, str) and name:
             try:
-                error = delete_custom_model(name)
+                # Counted like a save of one (``_cmd_save_my_model``).
+                with _CommandsMixin._save_config_lock:
+                    self._models_revision += 1
+                    error = delete_custom_model(name)
             except OSError as e:
                 logger.warning("deleteMyModel failed", exc_info=True)
                 error = f"Could not write ~/{HOME_DIR}/MY_MODELS.json: {e}"
@@ -5316,15 +5776,19 @@ class _CommandsMixin:
         self._answer_pick(cmd, self.tab_registry.pick(tab_id, work_dir=picked))
         if user_context.current() is not None:
             return
-        try:
-            with _CommandsMixin._save_config_lock:
+        # Recorded, read back and sent as one step, under the locks a
+        # ``configData`` reply and an adoption send under: a list read
+        # here and sent after the list (or the ``workDirChanged``) of a
+        # later folder put every surface back on the older list.
+        with _CommandsMixin._work_dir_lock, _CommandsMixin._save_config_lock:
+            try:
                 record_recent_work_dir(folder)
-        except OSError:  # a ``TimeoutError`` on the config lock too
-            logger.warning("Could not record a picked folder", exc_info=True)
-            return
-        self.printer.broadcast({"type": "recentWorkDirs", "dirs": recent_work_dirs()})
+            except OSError:  # a ``TimeoutError`` on the config lock too
+                logger.warning("Could not record a picked folder", exc_info=True)
+                return
+            self.printer.broadcast({"type": "recentWorkDirs", "dirs": recent_work_dirs()})
 
-    def _cmd_set_machine(self, cmd: dict[str, Any]) -> None:
+    def _cmd_set_machine(self, cmd: dict[str, Any], renamed_from: str | None = None) -> None:
         """Make ``machine`` the global machine new chats run on.
 
         Sent when the user picks a machine in any surface's chat-header
@@ -5347,21 +5811,32 @@ class _CommandsMixin:
         the file last gave or took here (``_last_machine``), no pick
         passes for the machine already picked, and a sender this
         daemon has no machine to name for gets the ``error`` alone.
+
+        With *renamed_from* (no field of a client's command: the
+        daemon following the rename of a registered machine), the
+        pick is made only where the file names that machine, read
+        under the config lock and again in the step that writes the
+        file: a machine picked since the rename was noticed, here or
+        by another daemon on the same file, stays picked.
         """
         machine = cmd.get("machine", "")
         if not isinstance(machine, str):
             return
-        from kiss.core.user_config import save_config
+        from kiss.core.user_config import save_config, update_config
 
         with _CommandsMixin._save_config_lock:
             # A file that cannot be read leaves the remembered machine.
+            stored = None
             with contextlib.suppress(OSError):
-                self._last_machine = _stored_machine()
-                if self._last_machine == machine:
-                    return
+                stored = self._last_machine = _stored_machine()
+            if stored == machine or renamed_from not in (None, stored):
+                return
             in_force = self._last_machine
             try:
-                save_config({"last_machine": machine})
+                if renamed_from is None:
+                    save_config({"last_machine": machine})
+                elif not update_config(functools.partial(_renamed_pick, renamed_from, machine)):
+                    return
             except OSError as e:  # a ``TimeoutError`` on the config lock too
                 logger.warning("setMachine failed", exc_info=True)
                 self._send_error_to_sender(
@@ -5381,6 +5856,7 @@ class _CommandsMixin:
         "stop": _cmd_stop,
         "interruptTool": _cmd_interrupt_tool,
         "deleteSteerMessage": _cmd_delete_steer_message,
+        "editSteerMessage": _cmd_edit_steer_message,
         "forceSteerMessage": _cmd_force_steer_message,
         "getModels": _cmd_get_models,
         "selectModel": _cmd_select_model,
@@ -5393,7 +5869,6 @@ class _CommandsMixin:
         "setChatPinned": _cmd_set_chat_pinned,
         "getTaskTags": _cmd_get_task_tags,
         "setTaskTags": _cmd_set_task_tags,
-        "getTaskResult": _cmd_get_task_result,
         "deleteTask": _cmd_delete_task,
         "deleteChat": _cmd_delete_chat,
         "getProjects": _cmd_get_projects,
@@ -5432,6 +5907,7 @@ class _CommandsMixin:
         "addTrick": _cmd_add_trick,
         "deleteTrick": _cmd_delete_trick,
         "editTrick": _cmd_edit_trick,
+        "officeOpen": _cmd_office_open,
         "browserOpen": _cmd_browser_open,
         "browserClose": _cmd_browser_close,
         "browserNavigate": _cmd_browser_navigate,

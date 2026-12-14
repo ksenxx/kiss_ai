@@ -33,10 +33,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 from typing import Any
 
 from kiss.server.remote_tabs import RemoteTabs
 from kiss.tests.local_ws import open_local_connection
+from kiss.tests.remote_daemon import start_remote_daemon
 from kiss.tests.server.pause import Pause
 from kiss.tests.server.remote_tabs_probe import machine_of
 from kiss.tests.server.test_remote_tabs import RemoteTabsHarness, _FinishingModel
@@ -76,9 +78,18 @@ class TestUnbindEndsSubAgentTabs(RemoteTabsHarness):
 
     async def test_rebinding_to_another_machine_ends_the_sub_agent_tabs(self) -> None:
         """A submit naming another machine displaces the stream and ends its sub-agent tabs."""
+        # A second daemon like box: a machine has one entry in the registry,
+        # so a second name for box's daemon would take the place of "box".
+        endpoint = f"http://127.0.0.1:{self.model_port}/v1"
+        box2 = await asyncio.to_thread(
+            start_remote_daemon, Path(self.tmpdir) / "remote-home-2", password="pw-remote-2",
+            config={"custom_endpoint": endpoint, "custom_api_key": "k", "max_budget": 100},
+            env=self.remote_env,
+        )
+        self.addCleanup(box2.stop)
         added = await self._ask({
             "type": "machineAction", "action": "add", "name": "box2",
-            "address": self.remote.url, "machinePassword": "pw-remote",
+            "address": box2.url, "machinePassword": "pw-remote-2",
         }, "machines")
         self.assertEqual(added["error"], "")
         tab = "tab-rebind-parent"
@@ -160,6 +171,44 @@ class TestUnbindEndsSubAgentTabs(RemoteTabsHarness):
         await self._until("tabs_state")
         self.assertEqual(machine_of(remote_tabs, tab), "")
         self.assertEqual(remote_tabs._unbinds, {})
+
+    async def _close_as_run(self, tab: str, token: str) -> None:
+        """Send the ``closeTab`` of the API client whose run *token* had *tab*, and wait for it."""
+        await self._send({"type": "closeTab", "tabId": tab, "taskId": token})
+        await self._send({"type": "getInputHistory"})  # answered in order, to this connection
+        await self._until("inputHistory")
+
+    async def test_an_api_clients_close_leaves_the_tab_a_later_command_took(self) -> None:
+        """A run's client closes its tab by the run's token once the run is over.
+
+        The router unbound whatever the tab was bound by when the close
+        came, a page's later submit included, and sent the machine a
+        close that named no run (V5-RR2).
+        """
+        remote_tabs = self.server._server_api.remote_tabs
+        registry = self.server._agent_server.tab_registry
+        run = {"type": "run", "prompt": "Say hello", "model": self.model, "workDir": self.tmpdir}
+        remote, local = "api-tab-on-the-box", "api-tab-here"
+        await self._send({**run, "tabId": remote, "taskId": "run-on-the-box", "machine": "box"})
+        await self._run_until_idle(remote)
+        await self._send({**run, "tabId": local, "taskId": "run-here"})
+        await self._run_until_idle(local)
+        for tab in (remote, local):  # a page's follow-up takes each tab to the machine
+            await self._submit(tab, "Say hello again", "box")
+            await self._run_until_idle(tab)
+
+        await self._close_as_run(remote, "run-on-the-box")
+        await self._close_as_run(local, "run-here")
+        for tab in (remote, local):
+            self.assertEqual(machine_of(remote_tabs, tab), "box")
+            self.assertTrue(registry.has_tab(tab), f"{tab} left the surfaces")
+
+        fresh = "api-tab-closed-by-its-run"
+        await self._send({**run, "tabId": fresh, "taskId": "run-closed", "machine": "box"})
+        await self._run_until_idle(fresh)
+        await self._close_as_run(fresh, "run-closed")
+        self.assertEqual(machine_of(remote_tabs, fresh), "")
+        self.assertFalse(registry.has_tab(fresh))
 
     async def test_retiring_the_root_spares_a_sub_agent_tab_that_rebound_meanwhile(self) -> None:
         """A sub-agent tab bound elsewhere while its old stream ends is not ended with it.

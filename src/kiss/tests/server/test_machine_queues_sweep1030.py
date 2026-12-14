@@ -49,6 +49,7 @@ from pathlib import Path
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
+from kiss.agents.sorcar import machine_channel
 from kiss.agents.sorcar import machines as mach
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.conftest import find_free_port
@@ -130,9 +131,15 @@ class TestMachineQueues(IsolatedAsyncioTestCase):
         """Register *name* at the silent listener with a pinned certificate.
 
         With the pin the link really connects (and stalls in the TLS
-        handshake) rather than failing at once on a missing pin.
+        handshake) rather than failing at once on a missing pin.  The
+        entry holds a key, as that of every machine that was added
+        does (this one is no daemon's): an entry without a key is an
+        older version's, which a link enrols before it dials.
         """
-        machine = mach.Machine(name=name, url=self.silent_url, password="pw")
+        machine = mach.Machine(
+            name=name, url=self.silent_url,
+            key=machine_channel.encoded(b"the key of no daemon"),
+        )
         machine.cert_file().parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(self.certfile, machine.cert_file())
         mach.save_machines([*mach.load_machines(), machine])

@@ -9,27 +9,40 @@ scripted local Messages server (:mod:`local_anthropic_server`); the tests
 check which tool calls get a keep-alive, what each ping sends, that pings
 never enter the conversation, and that their cost lands in the budget.
 The OpenAI-compatible adapter needs no keep-alive and is checked to send
-none.
+none.  The last tests end a tool call while the keep-alive asks the
+budget, and deliver a task Stop where the keep-alive sets its stop event.
 """
 
 from __future__ import annotations
 
+import _thread
+import functools
+import sys
+import threading
 import time
+from types import FrameType
 from typing import Any
 
 import pytest
+from anthropic import Anthropic
 from pydantic import BaseModel
 
 import kiss.core.prompt_cache_keepalive as keepalive
+from kiss.core import stop_signal, tool_interrupt
 from kiss.core.config import DEFAULT_CONFIG
 from kiss.core.kiss_agent import KISSAgent
 from kiss.core.kiss_error import BudgetExceededError
-from kiss.core.models.anthropic_model import KEEP_ALIVE_MAX_TOKENS, KEEP_ALIVE_TEXT
+from kiss.core.models.anthropic_model import (
+    KEEP_ALIVE_MAX_TOKENS,
+    KEEP_ALIVE_TEXT,
+    AnthropicModel,
+)
 from kiss.core.models.model_info import calculate_cost
-from kiss.core.prompt_cache_keepalive import is_long_running_call
+from kiss.core.prompt_cache_keepalive import PromptCacheKeepAlive, is_long_running_call
 from kiss.core.utils import finish
 from kiss.tests.agents.sorcar import local_model_server as openai_server
 from kiss.tests.core import local_anthropic_server as anthropic_server
+from kiss.tests.lock_injection import stop_as_it_takes_its_lock
 
 
 def test_is_long_running_call() -> None:
@@ -404,3 +417,100 @@ def test_ping_cap_follows_the_models_prices() -> None:
     assert keepalive.keep_alive_max_pings("claude-fable-5-1") <= (
         keepalive.KEEP_ALIVE_MAX_SECONDS / keepalive.KEEP_ALIVE_INTERVAL_SECONDS
     )
+
+
+class _SlowBudgetCheck:
+    """A ``may_ping`` that allows the ping, answering only once :attr:`answer_at` is set."""
+
+    def __init__(self) -> None:
+        self.asked = threading.Event()
+        self.answer_at = threading.Event()
+
+    def __call__(self, pings: list[Any]) -> bool:
+        self.asked.set()
+        return self.answer_at.wait(10)
+
+
+@pytest.mark.parametrize("ended_by", ["tool-return", "task-stop"])
+def test_no_ping_follows_a_budget_check_the_tool_call_ended_during(ended_by: str) -> None:
+    """The budget hooks are asked on the ping thread and can take a while.  A tool call that
+    returned meanwhile, or a task stopped meanwhile, gets no ping: a paid request that keeps
+    nothing warm, and one the agent would wait for."""
+    task_stop = threading.Event()
+    check = _SlowBudgetCheck()
+    with anthropic_server.serve([]) as (url, requests):
+        model = AnthropicModel(anthropic_server.MODEL, api_key="local")
+        model.client = Anthropic(api_key="local", base_url=url, max_retries=0)
+        model.conversation = [{"role": "user", "content": "Keep the local test cache warm"}]
+        stop_signal.set_thread_stop_event(task_stop)
+        try:
+            keep_alive = PromptCacheKeepAlive(
+                model, {}, [], time.time() - 300, max_pings=1, may_ping=check
+            )
+        finally:
+            stop_signal.set_thread_stop_event(None)
+        check.answer_at = keep_alive._stop if ended_by == "tool-return" else task_stop
+        with keep_alive:
+            assert check.asked.wait(10), "the keep-alive never asked whether it may ping"
+            if ended_by == "task-stop":
+                task_stop.set()
+    assert requests == []
+
+
+def _stop_inside_the_keepalives_start(
+    then: Any, frame: FrameType | None, event: str, arg: Any
+) -> None:
+    """Profile hook: a Stop lands inside the keep-alive's ``Thread.start()``; *then* takes over."""
+    if event != "c_return" or arg is not _thread.start_joinable_thread:
+        return
+    while frame is not None and frame.f_code is not PromptCacheKeepAlive.__enter__.__code__:
+        frame = frame.f_back
+    if frame is not None:
+        sys.setprofile(then)
+        tool_interrupt.inject_async_exception(threading.get_ident(), KeyboardInterrupt)
+
+
+def _run_stopped_agent(
+    monkeypatch: pytest.MonkeyPatch, url: str, hook: Any, outcome: list[BaseException]
+) -> None:
+    """Run the agent of ``_script`` with the profile *hook*; record what ended the run."""
+    sys.setprofile(hook)
+    try:
+        _run_anthropic_agent(monkeypatch, url, 2)
+    except BaseException as e:  # the Stop is a KeyboardInterrupt
+        outcome.append(e)
+    finally:
+        sys.setprofile(None)
+
+
+@pytest.mark.parametrize(
+    "hook",
+    [
+        stop_as_it_takes_its_lock(threading.Event.set, PromptCacheKeepAlive.stop),
+        functools.partial(
+            _stop_inside_the_keepalives_start,
+            stop_as_it_takes_its_lock(threading.Event.set, PromptCacheKeepAlive.__enter__),
+        ),
+    ],
+    ids=["leaving-the-tool-call", "entering-after-a-first-stop"],
+)
+def test_a_stop_as_the_keepalive_sets_its_stop_event_ends_the_run(
+    monkeypatch: pytest.MonkeyPatch, hook: Any
+) -> None:
+    """A Stop delivered where ``Event.set`` has taken the event's lock is raised once the
+    event is set.  Raised there, it left the lock held by the unwinding agent thread, whose
+    next ``stop()`` (the agent repeats it in a ``finally``) then blocked on it for good, as
+    did the ping thread: the task never ended."""
+    monkeypatch.setitem(globals(), "_SLOW_TOOL_SECONDS", 0.0)
+    known = threading.enumerate()
+    outcome: list[BaseException] = []
+    with anthropic_server.serve(_script(600)) as (url, _requests):
+        task = threading.Thread(
+            target=_run_stopped_agent, args=(monkeypatch, url, hook, outcome), daemon=True
+        )
+        task.start()
+        task.join(30)
+        assert not task.is_alive(), "the agent thread is blocked in the keep-alive's stop()"
+    assert [type(e) for e in outcome] == [KeyboardInterrupt]
+    pingers = [t for t in threading.enumerate() if t.name == "prompt-cache-keepalive"]
+    assert not [t for t in pingers if t not in known], "the ping thread outlived the run"

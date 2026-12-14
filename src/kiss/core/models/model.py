@@ -16,6 +16,7 @@ import ast
 import base64
 import contextlib
 import dataclasses
+import functools
 import hashlib
 import importlib
 import inspect
@@ -29,6 +30,7 @@ import secrets
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 import types as types_module
@@ -59,6 +61,7 @@ from kiss.core.models.stream_abort import (
 from kiss.core.processes import (
     _REAP_GRACE_SECONDS,
     SIGKILL,
+    child_environ,
     exit_status_unreaped,
     exited_unreaped,
     kill_process_group,
@@ -738,7 +741,12 @@ def _record_transcription_fee(transcript: Any) -> None:
     )
 
 
-def transcribe_audio(data: bytes, mime_type: str, api_key: str | None = None) -> str:
+def transcribe_audio(
+    data: bytes,
+    mime_type: str,
+    api_key: str | None = None,
+    cancel: threading.Event | None = None,
+) -> str:
     """Transcribe audio bytes to text using OpenAI's Whisper API.
 
     This is used as a fallback for model providers that do not support audio
@@ -749,7 +757,8 @@ def transcribe_audio(data: bytes, mime_type: str, api_key: str | None = None) ->
     :data:`_TRANSCRIBE_DEADLINE_SECONDS` for the whole call.  That is the
     only retry policy; there is no loop here.  A
     :class:`~kiss.core.models.stream_abort.RequestAbortWatchdog` cuts the
-    request at that deadline, and as soon as the task is stopped.
+    request at that deadline, and as soon as the task is stopped or
+    *cancel* is set.
 
     OpenAI bills the call by the second of audio
     (:data:`WHISPER_USD_PER_SECOND`); the fee goes to the collector the
@@ -760,13 +769,17 @@ def transcribe_audio(data: bytes, mime_type: str, api_key: str | None = None) ->
         mime_type: MIME type of the audio (e.g. ``"audio/mpeg"``).
         api_key: OpenAI API key.  Falls back to the ``OPENAI_API_KEY``
             environment variable when *None*.
+        cancel: An event of the caller's: once it is set no request is
+            sent, and the one under way is cut (the prompt-cache
+            keep-alive's, whose tool call ended; the task goes on).
 
     Returns:
         The transcribed text.
 
     Raises:
         ValueError: If no API key is available.
-        RuntimeError: If the transcription API call fails.
+        RuntimeError: If the transcription API call fails, or *cancel*
+            was set before or during it.
         KeyboardInterrupt: The user pressed Stop during the call.
     """
     import httpx
@@ -788,22 +801,32 @@ def transcribe_audio(data: bytes, mime_type: str, api_key: str | None = None) ->
         with (
             client,
             RequestAbortWatchdog(
-                client._client, _TRANSCRIBE_DEADLINE_SECONDS, "transcription-abort-watchdog"
+                client._client,
+                _TRANSCRIBE_DEADLINE_SECONDS,
+                "transcription-abort-watchdog",
+                cancel,
             ),
         ):
+            # Read with the watchdog armed: it first looks 100 ms from now, after a
+            # fast request has been answered and paid, so a *cancel* set by then
+            # (before the call, during the setup above) is found here.
+            if cancel is not None and cancel.is_set():
+                raise RuntimeError("cancelled before it was sent")
             transcript = client.audio.transcriptions.create(
                 model="whisper-1",
                 file=(f"audio{ext}", data, mime_type),
                 # Reports the seconds of audio, which the fee is computed from.
                 response_format="verbose_json",
             )
+            # The request is paid for: recorded before the watchdog and the
+            # client are left, where a Stop can still end this call.
+            _record_transcription_fee(transcript)
             # An endpoint that does not answer in JSON gives the SDK plain text.
             text = transcript if isinstance(transcript, str) else transcript.text
     except Exception as exc:
         if stop_signal.stop_requested():
             raise stop_error() from exc
         raise RuntimeError(f"Audio transcription failed: {exc}") from exc
-    _record_transcription_fee(transcript)
     return str(text).strip()
 
 
@@ -828,6 +851,54 @@ def _get_attr_or_key(obj: Any, key: str, default: Any = None) -> Any:
     if isinstance(obj, dict):
         return obj.get(key, default)
     return getattr(obj, key, default)
+
+
+def _usd_amount(value: Any) -> float | None:
+    """Return *value* as a USD amount, or ``None`` when it is not one.
+
+    A reported cost is added to the run's spend, where ``NaN`` makes
+    every later budget comparison false and a negative figure refunds
+    the run; an integer beyond the float range does not convert at all.
+
+    Args:
+        value: A cost field of a response's ``usage``.
+
+    Returns:
+        The amount when *value* is a finite, non-negative number (a
+        boolean is not), else ``None``.
+    """
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    return float(value) if 0 <= value <= sys.float_info.max else None
+
+
+def openrouter_reported_cost(response: Any) -> float | None:
+    """Return the USD amount OpenRouter reports it charged for *response*.
+
+    ``usage.cost`` is what OpenRouter charges the user's OpenRouter
+    account.  On a BYOK request (``usage.is_byok``: it ran on the user's
+    own provider key) that is OpenRouter's fee only, and the provider
+    bills ``usage.cost_details.upstream_inference_cost`` to that key, so
+    the two are added.  Without BYOK the provider's charge is already
+    inside ``cost`` (live replies repeat it as ``upstream_inference_cost``).
+    Here, not in the chat adapter, so the decisions adapter reads a reply
+    the same way without loading the OpenAI SDK.
+
+    Args:
+        response: An OpenRouter reply (chat completion, Responses object,
+            final stream chunk, decisions reply) or the dict form of one.
+
+    Returns:
+        ``usage.cost``, plus ``upstream_inference_cost`` when
+        ``usage.is_byok`` is true, or ``None`` when the response has no
+        ``usage.cost`` that is an amount (:func:`_usd_amount`, as is the sum).
+    """
+    usage = _get_attr_or_key(response, "usage")
+    cost = _usd_amount(_get_attr_or_key(usage, "cost"))
+    if cost is None or _get_attr_or_key(usage, "is_byok") is not True:
+        return cost
+    upstream = _get_attr_or_key(_get_attr_or_key(usage, "cost_details"), "upstream_inference_cost")
+    return _usd_amount(cost + (_usd_amount(upstream) or 0.0))
 
 
 def _iter_jsonl(lines: Iterable[str]) -> Iterator[Any]:
@@ -1647,33 +1718,77 @@ def accepted_request_params(method: Any) -> frozenset[str]:
 
 
 def environ_without(names: Collection[str]) -> dict[str, str]:
-    """Return a copy of ``os.environ`` without the variables in *names*.
+    """Return the environment of a child of the calling run, without the variables in *names*.
 
-    Copied key by key with ``get``: a settings save on another thread
-    may delete a variable between the key listing and its lookup, which
-    would make ``dict(os.environ)`` raise.  The API keys the calling run
-    has of its own (a project's, ``config.run_overlay_env``) replace the
-    daemon's in the copy.
+    The daemon's as a child gets it
+    (:func:`~kiss.core.processes.child_environ`), with the API keys the
+    calling run has of its own (a project's, ``config.run_overlay_env``)
+    in place of the daemon's.
 
     Args:
         names: The variable names to leave out.
 
     Returns:
-        The environment copy, for a CLI child.
+        The environment copy, for a CLI child or a command.
     """
     from kiss.core.config import run_overlay_env
 
-    env: dict[str, str] = {}
-    for name in list(os.environ):
-        value = os.environ.get(name)
-        if value is not None:
-            env[name] = value
-    env.update(run_overlay_env())
+    env = child_environ() | run_overlay_env()
     return {name: value for name, value in env.items() if name not in names}
 
 
 REASONING_PASSBACK_FAMILIES = frozenset({"deepseek"})
 """Model families whose API requires every earlier turn's reasoning back when tools are present."""
+
+
+class _HelperLedger:
+    """What a model's helpers spent on the agent's behalf in one conversation.
+
+    A helper call credits the ledger of the conversation it was started
+    in (:meth:`Model.tool_result_text_and_attachments` binds it), so a
+    call that ends after its run (a forced Stop abandoned it) lands
+    neither on the spend nor among the calls of the next run, which
+    reuses the model.  Once its run has billed for the last time
+    (:meth:`Model.end_helper_usage`) no run reads the ledger again,
+    and a call that ends later is charged where that run said
+    (:attr:`late`).
+    """
+
+    def __init__(self) -> None:
+        # Cumulative (USD, tokens, credited call keys); see Model.helper_usage.
+        self.spent: tuple[float, int, frozenset[str]] = (0.0, 0, frozenset())
+        # Every credited helper call as (key, model, USD, tokens), for the
+        # agent's split of its spend by model; see Model.helper_calls.
+        self.calls: tuple[tuple[str, str, float, int], ...] = ()
+        # Where a call that ends after the run's last billing is charged;
+        # None while the run still bills what is credited here.
+        self.late: Callable[[float, int, str, str], None] | None = None
+        # Held to credit a call and to end the ledger: a call is on the
+        # record its run bills last or is charged late, never both.
+        self.lock = threading.RLock()  # reentrant: locked_call needs its owner check
+
+    def credit(
+        self, cost: float, tokens: int, key: str, model: str,
+    ) -> Callable[[float, int, str, str], None] | None:
+        """Add call *key* to the record once; called with :attr:`lock` held.
+
+        The spend in ONE store, then the listing under *model* in one
+        more (once per key: a stop between the two loses the listing,
+        never adds an unbilled one, and a repeated credit lists it).
+
+        Returns:
+            Where the call is to be charged instead (:attr:`late`), for
+            a call the record does not hold when its run has billed for
+            the last time; ``None`` otherwise.
+        """
+        spent, used, keys = self.spent
+        if key not in keys:
+            if self.late is not None:
+                return self.late
+            self.spent = (spent + cost, used + tokens, keys | {key})
+        if model and all(call[0] != key for call in self.calls):
+            self.calls = (*self.calls, (key, model, cost, tokens))
+        return None
 
 
 class Model(ABC):
@@ -1765,19 +1880,10 @@ class Model(ABC):
         # incomplete, refused), whose usage the provider reported; see
         # take_partial_usage_response.
         self._rejected_response: Any = None
-        # Cumulative (epoch, USD, tokens, credited call keys) the model's
-        # helpers (the vision bridge's calls, see
+        # What the model's helpers (the vision bridge's calls, see
         # tool_result_text_and_attachments) spent on the agent's behalf in
-        # this conversation; see helper_usage.
-        self._helper_spent: tuple[object, float, int, frozenset[str]] = (
-            object(),
-            0.0,
-            0,
-            frozenset(),
-        )
-        # Every credited helper call as (key, model, USD, tokens), for the
-        # agent's split of its spend by model; see helper_calls.
-        self._helper_calls: tuple[tuple[str, str, float, int], ...] = ()
+        # this conversation; see helper_usage and helper_calls.
+        self._helper_ledger = _HelperLedger()
         # Called before a helper makes a paid call on the agent's behalf:
         # KISSAgent installs its limit check here (and hand_off_conversation
         # carries it to a replacement model) so a batch of descriptions
@@ -1973,9 +2079,10 @@ class Model(ABC):
         self.conversation = []
         self.usage_info_for_messages = ""
         self._thinking_open = False
-        # A new epoch: helper spend of the previous run is not the next
-        # run's (the agent's mark starts at the old record).
-        self._helper_spent = (object(), 0.0, 0, frozenset())
+        # A new ledger: neither the helper spend of the previous run nor
+        # its helper calls are the next run's (the agent's mark starts at
+        # the new record), a call that run left unfinished included.
+        self._helper_ledger = _HelperLedger()
 
     def rebind_callbacks(
         self,
@@ -2287,12 +2394,14 @@ class Model(ABC):
             if pictures:
                 # Spent on the agent's behalf, outside its billed model
                 # calls: each call is credited as it ends, even when a
-                # stop ends it (helper_usage), for the agent to bill.
+                # stop ends it (helper_usage), for the agent to bill.  The
+                # credit is this conversation's: a call that outlasts it
+                # is not the next one's.
                 described = describe_attachments(
                     pictures,
                     self.model_name,
                     text,
-                    credit=self._credit_helper_usage,
+                    credit=functools.partial(self._credit_helper_usage, ledger=self._helper_ledger),
                     limit_check=self.limit_check,
                 )
                 text = f"{text}\n\n{described}"
@@ -2527,7 +2636,14 @@ class Model(ABC):
         self._rejected_response = None
         return response
 
-    def _credit_helper_usage(self, cost: float, tokens: int, key: str, model: str = "") -> None:
+    def _credit_helper_usage(
+        self,
+        cost: float,
+        tokens: int,
+        key: str,
+        model: str = "",
+        ledger: _HelperLedger | None = None,
+    ) -> None:
         """Add helper call *key*'s spend to :meth:`helper_usage`, once per key.
 
         The vision bridge reports each description call here as soon as
@@ -2536,32 +2652,66 @@ class Model(ABC):
         returns.  ONE store, and a repeated *key* adds nothing, so a
         caller may retry a credit a stop interrupted without billing it
         twice.  The call is then listed under its *model* in
-        :meth:`helper_calls` (one store, once per key, after the spend's:
-        a stop between the two loses the listing, never adds an unbilled
-        one; a retried credit lists it).
+        :meth:`helper_calls` (:meth:`_HelperLedger.credit`).
+
+        A call that ends after its run billed for the last time
+        (:meth:`end_helper_usage`) is charged where that run said
+        instead, outside the ledger's lock; a charge that fails is
+        logged, never raised into the helper.
 
         Args:
             cost: USD the call was billed.
             tokens: Tokens the call used.
             key: A key unique to the call.
             model: The model the call ran on; ``""`` lists nothing.
+            ledger: The record of the conversation the call was started
+                in; ``None`` is the conversation in progress.  The
+                record of a conversation that was reset since is read
+                by no run any more: its run has billed and ended.
         """
-        epoch, spent, used, keys = self._helper_spent
-        if key not in keys:
-            self._helper_spent = (epoch, spent + cost, used + tokens, keys | {key})
-        calls = self._helper_calls
-        if model and all(call[0] != key for call in calls):
-            self._helper_calls = (*calls, (key, model, cost, tokens))
+        ledger = ledger or self._helper_ledger
+        late = locked_call(ledger.lock, ledger.credit, cost, tokens, key, model)
+        if late is None:
+            if ledger is not self._helper_ledger:
+                logger.warning(
+                    "Helper call %s ($%.4f) ended after its run: billed to none", key, cost
+                )
+            return
+        try:
+            late(cost, tokens, key, model)
+        except Exception:
+            logger.warning(
+                "Helper call %s ($%.4f) ended after its run and was not charged",
+                key, cost, exc_info=True,
+            )
+
+    def end_helper_usage(self, late: Callable[[float, int, str, str], None]) -> None:
+        """Have the helper calls that end from now on charged through *late*.
+
+        For a run's last billing (``KISSAgent._settle_helper_usage``):
+        what the record of this conversation holds by now that run
+        bills, and a call that ends later, on a handler a forced Stop
+        abandoned, has no run left to bill it.
+
+        Args:
+            late: Called with the cost, tokens, key and model of each
+                such call, possibly twice per key: it must charge a key
+                once.
+        """
+        ledger = self._helper_ledger
+        locked_call(ledger.lock, setattr, ledger, "late", late)
 
     def helper_calls(self) -> tuple[tuple[str, str, float, int], ...]:
-        """Return every helper call credited to this model, as ``(key, model, USD, tokens)``.
+        """Return the helper calls credited in this conversation, as ``(key, model, USD, tokens)``.
 
         The agent files each under its model in the task's split of spend
         by model (``KISSAgent.helper_charge_hook``): the calls emit no
-        ``llm_call`` of the agent's.  Kept across conversation resets
-        (the keys are unique), so an unfiled call is never lost.
+        ``llm_call`` of the agent's.  A call its run did not file (it was
+        credited after the run's last billing, or a Stop ended the
+        filing) stays with that conversation: the next run, whose totals
+        do not hold its spend, never files it.
         """
-        return self._helper_calls
+        return self._helper_ledger.calls
 
     def helper_usage(self) -> tuple[object, float, int]:
         """Return what this model's helpers spent in this conversation.
@@ -2580,8 +2730,9 @@ class Model(ABC):
             ``(epoch, cost_usd, tokens)``: cumulative since the epoch
             began (construction or :meth:`reset_conversation`).
         """
-        epoch, spent, used, _ = self._helper_spent
-        return (epoch, spent, used)
+        ledger = self._helper_ledger
+        spent, used, _ = ledger.spent
+        return (ledger, spent, used)
 
     @abstractmethod
     def get_embedding(self, text: str, embedding_model: str | None = None) -> list[float]:
@@ -2762,8 +2913,7 @@ def hand_off_conversation(old: Model, new: Model, boundary: int = 0) -> int:
         new.conversation = responses_items_to_chat_messages(old.conversation)
         landed = len(responses_items_to_chat_messages(old.conversation[:boundary]))
     new.usage_info_for_messages = old.usage_info_for_messages
-    new._helper_spent = old._helper_spent
-    new._helper_calls = old._helper_calls
+    new._helper_ledger = old._helper_ledger
     new.limit_check = old.limit_check
     return landed
 
@@ -2814,15 +2964,18 @@ def _parse_docstring_params(docstring: str) -> dict[str, str]:
     return param_descriptions
 
 
-def _accepts_string(schema: dict[str, Any]) -> bool:
+def _accepts_string(schema: dict[str, Any] | bool) -> bool:
     """Return whether a value valid under JSON *schema* may be a string.
 
-    An untyped schema accepts anything; a union accepts a string when
+    An untyped schema accepts anything, as does the boolean schema
+    ``true`` (``false`` accepts nothing); a union accepts a string when
     one of its options does.
 
     Args:
         schema: A parameter's JSON schema.
     """
+    if isinstance(schema, bool):
+        return schema
     options = schema.get("anyOf", []) + schema.get("oneOf", [])
     types = schema.get("type")
     if types is None:
@@ -3072,15 +3225,17 @@ class CLITextModel(Model):
         """
         with self._tools_prompt_installed(self._text_tools(function_map)):
             content, response = self.generate()
-            # Leaving the block flushes held text to the token callback,
-            # which raises KeyboardInterrupt on Stop: the completed turn is
+            # Staged until the turn is handed to the caller.  Leaving the
+            # block flushes held text to the token callback, which raises
+            # KeyboardInterrupt on Stop, and a Stop or a parser error can
+            # end the reading of the calls below: the completed turn is
             # then billed through take_partial_usage_response().
             self._rejected_response = response
-        self._rejected_response = None
         function_calls = self._parse_tool_calls(content)
         if function_calls:
             self._decode_text_arguments(function_calls, function_map)
             self._replace_last_assistant_with_tool_calls(content, function_calls)
+        self._rejected_response = None
         return function_calls, content, response
 
     def _decode_text_arguments(
@@ -3723,7 +3878,9 @@ class _CLIProcess:
             try:
                 remaining = self._remaining()
             except BaseException:
-                self._writer_cancel.set()
+                # ``Event.set`` enters a ``Condition``: a Stop raised as it
+                # takes that lock would leave it held, and close() block on it.
+                call_without_injection(self._writer_cancel.set)
                 raise
             writer.join(timeout=min(remaining, _STOP_POLL_SECONDS))
             if not writer.is_alive() or exited_unreaped(self._proc):
@@ -3858,7 +4015,9 @@ class _CLIProcess:
                 # tool returned, not whatever was left of a deadline
                 # re-armed while the tool ran.
                 self._deadline = time.monotonic() + self._timeout
-            if self._stdout_lines.empty():
+            # ``empty()`` takes the queue's mutex with a plain ``with``: a
+            # Stop raised as it is taken would strand the stdout reader.
+            if call_without_injection(self._stdout_lines.empty):
                 wait = min(self._remaining(), _STOP_POLL_SECONDS)
             else:
                 self._raise_for_caller()
@@ -4041,7 +4200,7 @@ class _CLIProcess:
             if not pid_handed_on(proc):
                 self._signal_tree(SIGKILL)
                 self._reap(_REAP_GRACE_SECONDS)
-            self._writer_cancel.set()
+            call_without_injection(self._writer_cancel.set)  # see send_prompt
             if self._writer is not None and self._writer.is_alive():
                 self._writer.join()
             locked_call(self._stdin_lock, self._close_stdin)
@@ -4066,11 +4225,14 @@ class _CLIProcess:
 # nothing but whitespace — blank lines and CRLF endings included.  That
 # is the shape a model uses to wrap its tool-call JSON in a code block,
 # and it matches the whitespace tolerance of the batch stripper this
-# streaming filter replaced.
-_FENCE_OPENER_RE = re.compile(r"`{3}[ \t]*[A-Za-z0-9_+~.-]{0,20}[ \t\r\n]*\Z")
+# streaming filter replaced.  The spaces before the tag are matched
+# possessively (``*+``): no tag character is white space, so handing part
+# of them to the last run would only repeat a match that failed, once per
+# space of a long run.
+_FENCE_OPENER_RE = re.compile(r"`{3}[ \t]*+[A-Za-z0-9_+~.-]{0,20}[ \t\r\n]*\Z")
 # A trailing run that could still grow into a fence opener followed by a
 # brace once the next streaming chunk arrives.
-_FENCE_PREFIX_RE = re.compile(r"(?:`{1,2}|`{3}[ \t]*[A-Za-z0-9_+~.-]{0,20}[ \t\r\n]*)\Z")
+_FENCE_PREFIX_RE = re.compile(r"(?:`{1,2}|`{3}[ \t]*+[A-Za-z0-9_+~.-]{0,20}[ \t\r\n]*)\Z")
 
 # What the next significant character of a JSON prefix may be.
 _KEY_OR_CLOSE, _KEY, _COLON, _VALUE, _VALUE_OR_CLOSE, _SCALAR, _NEXT = range(7)
@@ -4244,10 +4406,14 @@ class _ToolCallFilteredStream:
         # appending each token to one string copies the whole block per token.
         self._pending: list[str] = []
         self._json: _JsonPrefix | None = None
-        self._held_prefix = ""
+        # A possible fence opener: its matched text, then the white space
+        # that came after a whole opener, one chunk each.
+        self._held_prefix: list[str] = []
         self._fence_open = ""
         self._eat_close = False
-        self._close_buf = ""
+        # The possible closing fence so far: its backticks, and its chunks.
+        self._close_ticks = 0
+        self._close_buf: list[str] = []
         self._invoke: list[str] | None = None
         self._invoke_tail = ""
         self._line_blank = True
@@ -4428,8 +4594,8 @@ class _ToolCallFilteredStream:
             before: The depth-0 text between the previous emission point
                 and the opening brace.
         """
-        combined = self._held_prefix + before
-        self._held_prefix = ""
+        combined = "".join(self._held_prefix) + before
+        self._held_prefix = []
         match = _FENCE_OPENER_RE.search(combined)
         if match:
             self._fence_open = match.group(0)
@@ -4444,15 +4610,21 @@ class _ToolCallFilteredStream:
         The next chunk may complete the opener and its ``{``, so a
         trailing run that could still become a fence opener waits in
         ``_held_prefix`` instead of streaming; it is released the moment
-        anything breaks the pattern, or by :meth:`_flush`.
+        anything breaks the pattern, or by :meth:`_flush`.  White space
+        after a whole opener only lengthens it, so it joins the held
+        chunks without the opener being matched again.
 
         Args:
             tail: The depth-0 text ending the current chunk.
         """
-        combined = self._held_prefix + tail
+        whole_opener = bool(self._held_prefix) and self._held_prefix[0].startswith("```")
+        if whole_opener and not tail.strip(" \t\r\n"):
+            self._held_prefix.append(tail)
+            return
+        combined = "".join(self._held_prefix) + tail
         match = _FENCE_PREFIX_RE.search(combined)
-        self._held_prefix = match.group(0) if match else ""
-        self._emit(combined[: len(combined) - len(self._held_prefix)])
+        self._held_prefix = [match.group(0)] if match else []
+        self._emit(combined[: match.start()] if match else combined)
 
     def _eat_closing_fence(self, text: str) -> str:
         """Consume the closing fence of a suppressed fenced tool call.
@@ -4466,23 +4638,20 @@ class _ToolCallFilteredStream:
             *text* when it turns out not to be a closing fence.
         """
         for index, char in enumerate(text):
-            ticks = self._close_buf.count("`")
-            if ticks == 3:
+            if self._close_ticks == 3:
                 if char in " \t\r":
-                    self._close_buf += char
                     continue
-                self._eat_close = False
-                self._close_buf = ""
-                return text[index + 1 :] if char == "\n" else text[index:]
-            if char == "`":
-                self._close_buf += char
-            elif ticks == 0 and char in " \t\r\n":
-                self._close_buf += char
+                leftover = text[index + 1 :] if char == "\n" else text[index:]
+            elif char == "`":
+                self._close_ticks += 1
+                continue
+            elif self._close_ticks == 0 and char in " \t\r\n":
+                continue
             else:
-                leftover = self._close_buf + text[index:]
-                self._eat_close = False
-                self._close_buf = ""
-                return leftover
+                leftover = "".join(self._close_buf) + text
+            self._eat_close, self._close_ticks, self._close_buf = False, 0, []
+            return leftover
+        self._close_buf.append(text)
         return ""
 
     def _reject(self) -> str:
@@ -4545,11 +4714,10 @@ class _ToolCallFilteredStream:
         tail, self._invoke_tail = self._invoke_tail, ""
         if invoke is not None or tail:
             self._feed("".join(invoke or [tail]))
-        held, self._held_prefix = self._held_prefix, ""
+        held, self._held_prefix = "".join(self._held_prefix), []
         self._emit(held)
         self._release()
-        self._eat_close = False
-        self._close_buf = ""
+        self._eat_close, self._close_ticks, self._close_buf = False, 0, []
 
 
 def _tool_summary_and_params(
@@ -4602,11 +4770,8 @@ def _build_text_based_tools_prompt(function_map: dict[str, Callable[..., Any]]) 
     Returns:
         A formatted prompt string describing available tools and how to call them
         (those marked :func:`~kiss.core.tool_schema.unlisted` are left out),
-        or an empty string if no functions are provided.
+        or an empty string when that leaves no tool to describe.
     """
-    if not function_map:
-        return ""
-
     tools_desc = []
     for func_name, func in function_map.items():
         if is_unlisted(func):
@@ -4628,6 +4793,8 @@ def _build_text_based_tools_prompt(function_map: dict[str, Callable[..., Any]]) 
         ]
         params_str = "\n".join(params) if params else "    (no parameters)"
         tools_desc.append(f"- **{func_name}**: {summary}\n  Parameters:\n{params_str}")
+    if not tools_desc:
+        return ""
 
     return f"""
 ## Available Tools

@@ -28,6 +28,8 @@ from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
+from kiss.core.file_lock import exclusive_file_lock
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS blocks (
@@ -70,6 +72,9 @@ KINDS = (
 
 WRITE_BATCH = 2000
 """Rows per ``executemany`` inside one transaction."""
+
+INIT_LOCK_TIMEOUT = 60.0
+"""Seconds a first open waits for another process creating the same database."""
 
 RANK = "bm25(blocks_fts, 4.0, 1.0, 2.0)"
 """BM25 with the title weighted 4x and the key 2x over the text, so a definition or a
@@ -176,12 +181,19 @@ class KnowledgeStore:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(self._connect()) as conn:
+        # The switch to WAL needs the database to itself and is not covered by the
+        # busy timeout: of two first opens racing for it, one failed at once with
+        # "database is locked".  The mode is stored in the file, so it is set here,
+        # one process at a time, and not again by every connection.
+        lock = self.path.with_name(self.path.name + ".lock")
+        with exclusive_file_lock(lock, timeout=INIT_LOCK_TIMEOUT), closing(
+            self._connect()
+        ) as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(SCHEMA)
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=60)
-        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         return conn
 
@@ -239,6 +251,52 @@ class KnowledgeStore:
                     conn.executemany(sql, batch)
                 written += len(batch)
         return written
+
+    def replace_kind(self, kind: str, blocks: list[Block], updated: str) -> int:
+        """Replace every block of *kind* by *blocks* in one transaction.
+
+        A reader sees the old blocks or the new ones, never neither.
+
+        Args:
+            kind: The kind whose blocks are dropped.
+            blocks: The blocks stored instead (of that kind, with distinct keys).
+            updated: ISO timestamp recorded on every written row.
+
+        Returns:
+            The number of rows written.
+        """
+        rows = [(b.kind, b.key, b.title, b.text, b.path, b.sha, updated) for b in blocks]
+        with closing(self._connect()) as conn, conn:
+            conn.execute("DELETE FROM blocks WHERE kind = ?", (kind,))
+            conn.executemany(
+                "INSERT INTO blocks(kind, key, title, text, path, sha, updated)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+        return len(rows)
+
+    def delete_orphans(self) -> int:
+        """Delete the children an interrupted run wrote before their marker block.
+
+        ``chunk`` and ``symbol`` blocks without the ``file`` block of their path and
+        blob, and ``change`` blocks without the ``commit`` block of their commit.
+        Blocks are written children-first, so these are what a run that died before
+        the marker left behind; when the file or commit is gone by the next run,
+        nothing else would ever remove them.
+
+        Returns:
+            The number of deleted rows.
+        """
+        with closing(self._connect()) as conn, conn:
+            files = conn.execute(
+                "DELETE FROM blocks WHERE kind IN ('chunk', 'symbol') AND (path, sha) NOT IN"
+                " (SELECT path, sha FROM blocks WHERE kind = 'file')"
+            )
+            changes = conn.execute(
+                "DELETE FROM blocks WHERE kind = 'change' AND sha NOT IN"
+                " (SELECT sha FROM blocks WHERE kind = 'commit')"
+            )
+            return int(files.rowcount) + int(changes.rowcount)
 
     def delete(self, kind: str = "", path: str = "", key: str = "") -> int:
         """Delete the blocks matching every given filter.
@@ -316,12 +374,13 @@ class KnowledgeStore:
             ).fetchall()
         return [str(row[0]) for row in rows]
 
-    def iter_blocks(self, kind: str) -> Iterator[Block]:
-        """Yield every block of *kind* in key order."""
+    def iter_blocks(self, kind: str, containing: str = "") -> Iterator[Block]:
+        """Yield every block of *kind* whose text contains *containing*, in key order."""
         with closing(self._connect()) as conn:
             for row in conn.execute(
-                "SELECT kind, key, title, text, path, sha FROM blocks WHERE kind = ? ORDER BY key",
-                (kind,),
+                "SELECT kind, key, title, text, path, sha FROM blocks"
+                " WHERE kind = ? AND instr(text, ?) ORDER BY key",
+                (kind, containing),
             ):
                 yield Block(*row)
 
@@ -351,10 +410,11 @@ class KnowledgeStore:
         tokens = query_tokens(query)
         if not tokens or k <= 0:
             return []
-        hits = self._match(fts_expression(tokens, "AND"), k, tuple(kinds), path_prefix)
+        wanted = tuple(kinds)  # once: an iterator is empty, i.e. "all kinds", the second time
+        hits = self._match(fts_expression(tokens, "AND"), k, wanted, path_prefix)
         if len(hits) < k and len(tokens) > 1:
             seen = {hit.block.key for hit in hits}
-            for hit in self._match(fts_expression(tokens, "OR"), k, tuple(kinds), path_prefix):
+            for hit in self._match(fts_expression(tokens, "OR"), k, wanted, path_prefix):
                 if hit.block.key not in seen and len(hits) < k:
                     hits.append(hit)
         return hits

@@ -444,6 +444,11 @@ def test_search_ends_at_one_deadline_with_what_it_has_by_then(
     started = time.monotonic()
     assert names(search("plugin", "", seconds=0.5)) == ["acme"]
     assert 0.4 < time.monotonic() - started < 15.0
+    # So is the entry an install looks for (sweep 2026-12-13, S7-9: it waited without an end
+    # of its own, for as long as the other thread's fetch took).
+    started = time.monotonic()
+    assert package_registry.entry_manifest("slow/market", "", "slow", "slow", seconds=0.5) == {}
+    assert 0.4 < time.monotonic() - started < 15.0
     assert registry.paths == [*asked, slow]
     release.set()
     patient.join(timeout=60)
@@ -457,6 +462,9 @@ def test_search_ends_at_one_deadline_with_what_it_has_by_then(
     patient.start()
     assert asked_of(registry, 7) == [*asked, slow, late, slow]
     assert names(search("plugin", "", seconds=0.5)) == ["acme", "slow", "late"]
+    assert package_registry.entry_manifest("slow/market", "", "slow", "slow", seconds=0.5) == {
+        "name": "slow", "description": "For acme/solo.",
+    }
     release.set()
     patient.join(timeout=60)
     assert everything[1:] == [["acme", "slow", "late"]]

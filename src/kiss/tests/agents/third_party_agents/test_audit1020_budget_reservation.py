@@ -257,6 +257,7 @@ def test_concurrent_explicit_budget_calls_do_not_refuse_each_other(
             agent_dispatch.launch_agent_job(second)
             assert first.budget == pytest.approx(10.0) and not first.finished
             assert second.finished, "the second request was not refused at registration"
+            assert second.running.is_set(), "no thread will signal a refused job's result"
             assert second.result.startswith("Error: the sorcar agent task could not run: ")
             assert "reserve-parent has no remaining budget" in second.result, second.result
             assert "$10.0000 of its remainder is reserved" in second.result, second.result

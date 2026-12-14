@@ -43,6 +43,7 @@ from typing import Any
 from kiss.agents.sorcar.packages import NAME_RE
 from kiss.agents.sorcar.skill_registry import (
     _ARCHIVE_ERRORS,
+    _DOWNLOAD_SECONDS,
     _MAX_FILE_BYTES,
     _MAX_SKILL_DEPTH,
     _SOURCE_RE,
@@ -388,7 +389,8 @@ def _catalogue(url: str, service: str, read: Callable[[Any], list[_Entry]]) -> l
 
     A thread that finds another one fetching it waits for that one, as
     long as its own downloads may take
-    (:func:`~kiss.agents.sorcar.skill_registry.downloads_within`).
+    (:func:`~kiss.agents.sorcar.skill_registry.downloads_within`), and
+    never longer than one download may.
 
     Args:
         url: The address of the catalogue, a JSON document.
@@ -402,8 +404,8 @@ def _catalogue(url: str, service: str, read: Callable[[Any], list[_Entry]]) -> l
     """
     with _catalogues_lock:
         catalogue = _catalogues.setdefault(url, _Catalogue())
-    left = _block_deadline.get() - time.monotonic()
-    if not catalogue.lock.acquire(timeout=-1 if left == math.inf else max(left, 0.0)):
+    left = min(_block_deadline.get() - time.monotonic(), _DOWNLOAD_SECONDS)
+    if not catalogue.lock.acquire(timeout=max(left, 0.0)):
         if catalogue.due == -math.inf:
             raise RegistryError(f"{service} could not be reached (it took too long to answer).")
         return catalogue.entries
@@ -525,7 +527,46 @@ def _plugins(words: list[str]) -> tuple[list[dict[str, Any]], str]:
     return [item[3] for item in found], note
 
 
-def entry_manifest(repo: str, ref: str, path: str, name: str) -> dict[str, Any]:
+def _asked_marketplace(repo: str) -> list[_Entry] | None:
+    """Return the plugins that the marketplace in *repo* lists now; ``None`` when *repo* has none.
+
+    Read from the repository each time, as a query that names it is
+    answered: it need not be a configured marketplace.
+
+    Raises:
+        RegistryError: GitHub could not be asked, or the file has no
+            list of plugins.
+    """
+    document = _optional_json(f"{_raw_url()}/{repo}/HEAD/.claude-plugin/marketplace.json")
+    return None if document is None else _marketplace_entries(repo, document)
+
+
+def declaring_marketplace(
+    package: str, kind: str, repo: str, ref: str, path: str, name: str,
+) -> str:
+    """Return the marketplace that the search row with the id *package* was found in.
+
+    Args:
+        package: The ``id`` of a row of :func:`search`.
+        kind: ``"extension"`` or ``"plugin"``.
+        repo: The row's ``repo``, *ref* its ``ref``, *path* its
+            ``path`` and *name* its ``name``.
+
+    Returns:
+        The repository of the marketplace a query named and the row
+        was read from; ``""`` for any other row, and for an id that is
+        not that of the row at this place.
+    """
+    place, _, marketplace = package.rpartition(":")
+    if place != f"{kind}:{repo}:{ref}:{path}:{name}" or not _SOURCE_RE.fullmatch(marketplace):
+        return ""
+    return marketplace
+
+
+def entry_manifest(
+    repo: str, ref: str, path: str, name: str, marketplace: str = "",
+    seconds: float = SEARCH_SECONDS,
+) -> dict[str, Any]:
     """Return what a marketplace says of the plugin *name* in the folder *path* of *repo* at *ref*.
 
     A plugin without a ``plugin.json`` has the entry of its marketplace
@@ -538,22 +579,33 @@ def entry_manifest(repo: str, ref: str, path: str, name: str) -> dict[str, Any]:
             default branch.
         path: Its folder in the repository, ``""`` for the root.
         name: Its name.
+        marketplace: The marketplace its search row was found in
+            (:func:`declaring_marketplace`), ``""`` for a row that
+            names none.
+        seconds: How long the marketplaces may take to answer, all
+            together, as those of a :func:`search` may: one not
+            reached by then is not asked.
 
     Returns:
-        The entry of the first configured marketplace that lists the
-        plugin at that place, without the entry's ``source``; ``{}``
-        when none that can be asked does.
+        The entry *marketplace* has now for the plugin at that place:
+        what another marketplace says of it, or said when another
+        search was answered, is not what the row was found as.
+        Without *marketplace*, the entry of the first configured
+        marketplace that lists the plugin there.  Either without the
+        entry's ``source``; ``{}`` when no marketplace that can be
+        asked lists it.
     """
     place = (repo, ref, path, name)
-    for marketplace in marketplaces():
-        try:
-            entries = _marketplace(marketplace)
-        except RegistryError as error:
-            logger.debug("marketplace %s not asked for a manifest: %s", marketplace, error)
-            continue
-        for _, row, manifest in entries:
-            if (row["repo"], row["ref"], row["path"], row["name"]) == place:
-                return manifest
+    with downloads_within(seconds):
+        for asked in [marketplace] if marketplace else marketplaces():
+            try:
+                entries = (_asked_marketplace(asked) or []) if marketplace else _marketplace(asked)
+            except RegistryError as error:
+                logger.debug("marketplace %s not asked for a manifest: %s", asked, error)
+                continue
+            for _, row, manifest in entries:
+                if (row["repo"], row["ref"], row["path"], row["name"]) == place:
+                    return manifest
     return {}
 
 
@@ -590,7 +642,10 @@ def _repository_rows(kind: str, repo: str) -> list[dict[str, Any]]:
     For plugins the repository is a marketplace (every plugin its
     ``marketplace.json`` lists) or, without that file, one plugin
     (``.claude-plugin/plugin.json``).  A repository with none of these
-    files gives no row.
+    files gives no row.  The ``id`` of a marketplace's row ends with
+    *repo*: the marketplace need not be a configured one, and the
+    install of a plugin without a manifest of its own asks it for the
+    plugin's entry (:func:`declaring_marketplace`).
 
     Raises:
         RegistryError: GitHub could not be asked.
@@ -598,9 +653,9 @@ def _repository_rows(kind: str, repo: str) -> list[dict[str, Any]]:
     base = f"{_raw_url()}/{repo}/HEAD/"
     if kind == "extension":
         return _manifest_rows(kind, repo, _optional_json(base + "gemini-extension.json"))
-    marketplace = _optional_json(base + ".claude-plugin/marketplace.json")
-    if marketplace is not None:
-        return [row for _, row, _ in _marketplace_entries(repo, marketplace)]
+    entries = _asked_marketplace(repo)
+    if entries is not None:
+        return [{**row, "id": f"{row['id']}:{repo}"} for _, row, _ in entries]
     return _manifest_rows(kind, repo, _optional_json(base + ".claude-plugin/plugin.json"))
 
 
@@ -634,7 +689,10 @@ def search(
         and its folder there (``""``: the root), which
         :func:`fetch_package` takes; ``source`` and ``url`` say where
         that is; ``stars`` is ``None`` when unknown; ``id`` is unique
-        among the rows.  And with them a sentence for the user when
+        among the rows, and ends with the marketplace when the row is
+        of a plugin listed by the marketplace that *query* names
+        (:func:`declaring_marketplace`).
+        And with them a sentence for the user when
         they are not all there may be (``""`` otherwise): marketplaces
         were left out, GitHub's search stood in for the catalogue of
         extensions, or only the repository the query names was asked.

@@ -68,6 +68,27 @@ def test_tolerant_matches_lists_every_place() -> None:
     assert [m.start for m in matches] == [0, 8]
 
 
+def test_tolerant_matches_of_repeated_lines_are_found_at_once() -> None:
+    """Audit 2026-12-13 S4-3: a text of equal lines matches at every line, each place found once.
+
+    The window at every line was compared whole and each match's lines
+    were scanned again for their indentation: the product of the two
+    lengths (minutes for 40,000 lines), under the lock every ``Write``
+    and ``Edit`` of the daemon takes.  The places still all count (the
+    refusal names their number), overlapping ones included, and the
+    only place of a run keeps its indentation.
+    """
+    started = time.monotonic()
+    matches = tolerant_matches("  x\n" * 40_000, " x\n" * 20_000)
+    assert len(matches) == 20_001
+    assert [(match.start, match.end) for match in matches[:2]] == [(0, 80_000), (4, 80_004)]
+    assert time.monotonic() - started < 15
+    assert [match.start for match in tolerant_matches("a\nb\na\nb\na\n", "a\nb\na\n")] == [0, 4]
+    assert [match.start for match in tolerant_matches("a\na\na\nb\n", "a\na\nb")] == [2]
+    text = "    a\n    b\n    a\n    b\n    c\n"
+    assert tolerant_matches(text, "  a\n  b\n  c\n") == [TolerantMatch(12, len(text), "  ")]
+
+
 def test_reindent_prefixes_the_non_blank_lines() -> None:
     assert reindent("x = 1\n\ny = 2\n", "    ") == "    x = 1\n\n    y = 2\n"
     assert reindent("x = 1", "  ") == "  x = 1"

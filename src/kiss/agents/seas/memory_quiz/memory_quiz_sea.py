@@ -181,16 +181,24 @@ def log_path(root: Path) -> Path:
 
 
 def quizzed_tasks(root: Path) -> set[str]:
-    """Return the ids of the tasks the log of the memory at *root* holds.
+    """Return the ids of the tasks the log of the memory at *root* holds in full.
 
     A line that is not JSON (the torn last line of a run that was
-    killed) is passed over.
+    killed) is passed over, and so is a task with fewer lines of one
+    run than those lines say the run wrote for it (``of``): the run was
+    killed inside them, and another run asks again.  A line without
+    ``of`` (written before the lines were counted) is a whole task.
     """
     path = log_path(root)
     done: set[str] = set()
+    lines: Counter[tuple[str, str]] = Counter()
     for line in path.read_text(encoding="utf-8").splitlines() if path.is_file() else []:
         try:
-            done.add(str(json.loads(line)["task"]))
+            entry = json.loads(line)
+            written = (str(entry["task"]), str(entry.get("job")))
+            lines[written] += 1
+            if lines[written] >= int(entry.get("of", 1)):
+                done.add(written[0])
         except (ValueError, KeyError, TypeError):
             continue
     return done
@@ -500,6 +508,7 @@ def quiz_tasks(
     """
     memories: dict[str, MemoryTools] = {}
     lines: list[str] = []
+    logged = 0
     totals: Counter[str] = Counter()
     stored: list[str] = []
     for task in tasks[:limit]:
@@ -527,9 +536,11 @@ def quiz_tasks(
             stored += [page] if page else []
             for gap in gaps:
                 gap["stored"] = page
-        stamp = {"time": now_iso(), "job": job_id, "task": str(task["id"])}
+        stamp: dict[str, Any] = {"time": now_iso(), "job": job_id, "task": str(task["id"])}
+        stamp["of"] = max(len(records), 1)  # the lines of this task: see quizzed_tasks
         entries = [stamp | record for record in records] or [stamp | {"outcome": NO_QUESTIONS}]
         append_log(root, entries)
+        logged += 1
         totals.update(record["outcome"] for record in records)
         lines.append(task_lines(task, records, note))
     head = (
@@ -546,8 +557,8 @@ def quiz_tasks(
     tail = []
     if len(lines) < min(limit, len(tasks)):
         tail.append("Stopped early: the task's budget is nearly spent.")
-    if len(lines) < len(tasks):
-        tail.append(f"Tasks waiting for another run: {len(tasks) - len(lines)}.")
+    if logged < len(tasks):  # a task that could not be questioned waits too
+        tail.append(f"Tasks waiting for another run: {len(tasks) - logged}.")
     tail += [f"Log: {log_path(root)}", calls.spend()]
     parts = (f"{head}\n{wrote}", "\n".join(lines), "\n".join(tail))
     return "\n\n".join(part for part in parts if part)

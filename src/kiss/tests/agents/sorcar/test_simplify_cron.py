@@ -37,11 +37,12 @@ import yaml
 
 from kiss.agents.sorcar import cron_agent
 from kiss.agents.sorcar.cron_agent import cron_job, load_jobs, save_jobs
+from kiss.tests.persistence_helpers import use_home
 
 
 @pytest.fixture(autouse=True)
 def _isolated_kiss_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    monkeypatch.setenv("KISS_HOME", str(tmp_path))
+    use_home(monkeypatch, tmp_path)
     monkeypatch.setattr(cron_agent, "_daemon_endpoint_file", None)
     with cron_agent._running_lock:
         cron_agent._running.clear()
@@ -231,7 +232,7 @@ def test_malformed_stored_timeout_is_recorded_not_raised(tmp_path: Path) -> None
     stored = load_jobs()[0]
     assert stored["id"] == created["created"]["id"]
     assert stored["last_status"] == "error"
-    assert stored["last_summary"] == "ValueError: could not convert string to float: '1h'"
+    assert stored["last_summary"] == "ValueError: timeout '1h' is not a number"
     assert not list(cron_agent._runs_dir().iterdir())
 
 

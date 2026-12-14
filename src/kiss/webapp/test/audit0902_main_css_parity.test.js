@@ -4,8 +4,10 @@
 // add your name here
 
 // End-to-end (JSDOM cascade) parity tests for the sibling side panels
-// of media/main.css: the three dimming overlays (history sidebar,
-// settings, tricks) and their `.open` state, and the three panel close
+// of media/main.css: the two dimming overlays (the phone drawers of the
+// history sidebar and of the task info; the settings and the promptlets
+// open in the flow of the page, with no overlay) and their `.open`
+// state, and the three panel close
 // buttons (their grouped `:hover` rule is not checked: jsdom's cascade
 // cannot evaluate `:hover`).  main.css used to spell each of them out
 // as its own copy of the same declarations; they are grouped now, and
@@ -59,7 +61,7 @@ function assertSiblingsAgree(win, ids, props, label) {
   }
 }
 
-const OVERLAYS = ['sidebar-overlay', 'settings-overlay', 'tricks-overlay'];
+const OVERLAYS = ['sidebar-overlay', 'meta-overlay'];
 const CLOSE_BTNS = [
   'sidebar-close',
   'settings-panel-close',
@@ -89,13 +91,19 @@ function testOverlaysAgree() {
     win.document.getElementById(id).classList.add('open');
   assertSiblingsAgree(win, OVERLAYS, props, 'open overlays');
   assert.strictEqual(
-    styleOf(win, win.document.getElementById('tricks-overlay'), ['opacity'])
+    styleOf(win, win.document.getElementById('meta-overlay'), ['opacity'])
       .opacity,
     '1',
     'an open overlay is visible',
   );
+  for (const id of ['settings-overlay', 'tricks-overlay'])
+    assert.strictEqual(
+      win.document.getElementById(id),
+      null,
+      `#${id}: the panel has no backdrop`,
+    );
   win.close();
-  console.log('  ok - the three overlays compute the same style');
+  console.log('  ok - the two overlays compute the same style');
 }
 
 function testCloseButtonsAgree() {

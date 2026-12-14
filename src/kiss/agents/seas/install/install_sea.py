@@ -16,16 +16,20 @@ remote-access password ``install.sh`` prints is redacted from the report.
 
 from __future__ import annotations
 
+import contextlib
 import re
 import shlex
 import subprocess
+import threading
+import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Any
 
 from kiss.agents.seas.base.base_sea import WorkerSea
 from kiss.agents.seas.sync.git_sync import repo_key
 from kiss.agents.sorcar.machines import Machine, load_machines, ssh_command
+from kiss.core.processes import kill_process_tree, start_process_group
 
 PRIVATE_REPO_URL = "https://github.com/ksenxx/kiss.git"
 """The private kiss repository; a machine's checkout is the one whose ``origin`` is this."""
@@ -35,6 +39,9 @@ INSTALL_TIMEOUT_SECONDS = 3600
 
 SEARCH_TIMEOUT_SECONDS = 60
 """How long the search for a machine's checkout may take."""
+
+STOP_POLL_SECONDS = 0.1
+"""Longest single wait for an ssh command or a worker, so that a Stop is noticed within it."""
 
 TAIL_LINES = 15
 """Lines of each machine's install output kept in the report."""
@@ -87,28 +94,57 @@ def install_on_machines(machines: str = "") -> str:
         registered = [known[name] for name in wanted]
     if not registered:
         return "No machine is registered (`/machine add user@host`); nothing to install."
+    # A Stop is an exception raised in this thread, between two calls and never inside a
+    # blocking one: the workers are waited for in slices, and told to stop on the way out
+    # (the run used to go on until every machine was done, an hour at worst).
+    stop = threading.Event()
     with ThreadPoolExecutor(max_workers=len(registered)) as pool:
-        blocks = list(pool.map(install_machine, registered))
+        try:
+            runs = [
+                pool.submit(install_machine, machine, INSTALL_TIMEOUT_SECONDS, stop)
+                for machine in registered
+            ]
+            while wait(runs, timeout=STOP_POLL_SECONDS).not_done:
+                pass
+        finally:
+            stop.set()
+    blocks = [run.result() for run in runs]
     failed = sum(1 for block in blocks if ": FAILED" in block.splitlines()[0])
     return f"Installed {len(blocks) - failed} of {len(blocks)} machine(s).\n\n" + "\n\n".join(
         blocks
     )
 
 
-def install_machine(machine: Machine, timeout: int = INSTALL_TIMEOUT_SECONDS) -> str:
+class InstallStopped(Exception):  # noqa: N818 - a stop signal, not an error
+    """The run was stopped: the ssh in flight was ended and no further one is started.
+
+    Only the local ssh is ended: an ``install.sh`` it had started may still run on the machine.
+    """
+
+
+def install_machine(
+    machine: Machine,
+    timeout: int = INSTALL_TIMEOUT_SECONDS,
+    stop: threading.Event | None = None,
+) -> str:
     """Find *machine*'s private kiss checkout, run its ``install.sh`` and return a report block.
 
     Args:
         machine: A registered machine.
         timeout: Seconds the install may run; the checkout search gets
             at most :data:`SEARCH_TIMEOUT_SECONDS` of them.
+        stop: Set by the caller to stop the run.
+
+    Raises:
+        InstallStopped: When *stop* is set before the install has ended.
     """
+    stop = stop or threading.Event()
     head = f"{machine.name} ({machine.ssh or 'no ssh'})"
     if not machine.ssh:
         return f"{head}: FAILED: registered by URL, not as an ssh login; skipped."
     search_timeout = min(SEARCH_TIMEOUT_SECONDS, timeout)
     try:
-        found = _ssh(machine.ssh, FIND_CHECKOUTS, search_timeout)
+        found = _ssh(machine.ssh, FIND_CHECKOUTS, search_timeout, stop)
     except subprocess.TimeoutExpired:
         return f"{head}: FAILED: no answer to the checkout search within {search_timeout} s."
     if found.returncode != 0:
@@ -118,7 +154,7 @@ def install_machine(machine: Machine, timeout: int = INSTALL_TIMEOUT_SECONDS) ->
         return f"{head}: FAILED: no clone of {PRIVATE_REPO_URL} with an install.sh in the home."
     command = f"cd {shlex.quote(checkout)} && ./install.sh --non-interactive"
     try:
-        done = _ssh(machine.ssh, command, timeout)
+        done = _ssh(machine.ssh, command, timeout, stop)
     except subprocess.TimeoutExpired:
         return f"{head}: FAILED: install.sh in {checkout} ran over {timeout} s."
     status = "ok" if done.returncode == 0 else f"FAILED: install.sh exited {done.returncode}"
@@ -139,18 +175,56 @@ def find_checkout(listing: str) -> str:
     return ""
 
 
-def _ssh(login: str, command: str, timeout: int) -> subprocess.CompletedProcess[str]:
-    """Run *command* on *login* with stderr folded into stdout."""
-    return subprocess.run(
-        ssh_command(login, command=command),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        errors="replace",
-        timeout=timeout,
-        check=False,
-    )
+def _ssh(
+    login: str, command: str, timeout: int, stop: threading.Event
+) -> subprocess.CompletedProcess[str]:
+    """Run *command* on *login* with stderr folded into stdout.
+
+    The local ssh runs in a process group of its own, which is killed when it is
+    not done within *timeout* seconds or *stop* is set first.  An ssh that has
+    exited is not done while a process it started keeps its output open (a
+    ``LocalCommand``, a ``ProxyCommand``): the group is killed before ssh is asked
+    for its exit status, as an ssh reaped by the asking left that process running.
+
+    Raises:
+        subprocess.TimeoutExpired: At the timeout.
+        InstallStopped: When *stop* is set, before ssh is started or while it runs.
+    """
+    if stop.is_set():
+        raise InstallStopped
+    args = ssh_command(login, command=command)
+    # Made before the spawn, which runs inside the ``try``: an exception raised as the
+    # spawning call returns finds the child in hand (see ``start_process_group``).
+    proc: subprocess.Popen[str] = object.__new__(subprocess.Popen)
+    deadline = time.monotonic() + timeout
+    try:
+        start_process_group(
+            proc,
+            args,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+        )
+        while True:
+            try:
+                output, _ = proc.communicate(timeout=STOP_POLL_SECONDS)
+                return subprocess.CompletedProcess(args, proc.returncode, output)
+            except subprocess.TimeoutExpired:
+                if stop.is_set():
+                    raise InstallStopped from None
+                if time.monotonic() >= deadline:
+                    raise subprocess.TimeoutExpired(args, timeout) from None
+    finally:
+        # Started and not reaped (``communicate`` reaps once the output has ended): the
+        # group is still this ssh's.
+        if getattr(proc, "pid", None) is not None and proc.returncode is None:
+            kill_process_tree(proc)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=STOP_POLL_SECONDS * 50)
+            assert proc.stdout is not None  # opened as a pipe above
+            proc.stdout.close()
 
 
 def _tail(output: str) -> str:

@@ -545,6 +545,18 @@ READ_BY_VALUE = [
     ("printf '%s\\t-rf\\t/home/u\\n' rm | bash", True),
     ("bash -c $'echo ok\\cJrm -rf /home/u'", True), ("rm -rf $'\\x00'/", True),
     ("printf '%s\\n' 'rm -rf /home/u' | ( cat | bash )", True),
+    # audit 2026-12-13 S11-5: a substitution that only assigns (``echo=yes``) runs no
+    # program and prints nothing; read as an ``echo`` without a command word, it raised
+    ("x=$(echo=yes)", False), ('x=`printf=fmt`; echo "$x"', False),
+    ('rm -rf "$(echo=yes)"/*', True), ('rm -rf "$(echo yes)"/*', False),
+    # audit 2026-12-13 S11-6: a ``shift`` count that is no number to bash (``str.isdigit``
+    # holds for it; ``int`` raised on it, or read the digit bash refuses) or too long for
+    # ``int`` shifts nothing the guard follows: each parameter is any of them
+    ("bash -c 'shift \u00b9; rm -rf \"$1\"' _ build /", True),
+    ("bash -c 'shift \u00b9; rm -rf \"$1\"' _ build out", False),
+    ("bash -c 'shift \u0661; rm -rf \"$1\"' _ / build", True),
+    pytest.param(f"bash -c 'shift {'9' * 5000}; rm -rf \"$1\"' _ build out", False, id="long"),
+    ("bash -c 'shift 1; rm -rf \"$1\"' _ / build", False),
 ]
 
 
@@ -837,6 +849,21 @@ def test_destructive_guard_reads_here_documents_and_unclosed_expansions_once() -
         _any_directory, _unresolved, _unset_cdpath) == DESTRUCTIVE_VERDICT
 
 
+def test_destructive_guard_stops_a_brace_expansion_at_the_first_word_too_many() -> None:
+    """Audit 2026-12-13 S11-8: the guard reads 64 words of a brace expansion and takes more
+    for any text, yet it made every word of a product before it counted them:
+    ``{1..64}{-999..999}`` cost 127 936 words, each with the rest of its word, to drop them
+    all.  It stops at the 65th: a product too large costs what one of 65 words does, in
+    calls (:func:`_guard_calls`).  A product of 64 is still read word by word."""
+    names = "{,1,2,3,4,5,6,7}"
+    assert _guard_calls("rm -rf /tmp/{x,a,b,c,d,e,f,g}" + names)[0] is None
+    assert _guard_calls("rm -rf /tmp/{a,b,c,d,e,f,g,w}" + names)[0] == DESTRUCTIVE_VERDICT
+    (one_more, few), (product, many) = (
+        _guard_calls(command) for command in ("rm -rf {a..e}{1..13}", "rm -rf {1..64}{-999..999}"))
+    assert one_more == product == DESTRUCTIVE_VERDICT  # any text: the root, the work directory
+    assert many < 2 * few, (few, many)
+
+
 def test_bash_keeps_a_work_dir_whose_name_needs_quotes(tmp_path: Path) -> None:
     """The reviewers' repros, end to end: the ``Bash`` tool refuses both quote gaps for a work
     directory with a blank in its name, and the directory keeps its file."""
@@ -1113,12 +1140,15 @@ def test_install_timeout_lift() -> None:
                     "pip --cache-dir /tmp/pip install requests", "npm --prefix app install",
                     "sudo -u root -- apt install -y git",
                     # audit 2026-11-21 S12/F4: across a line continuation
-                    "pip \\\ninstall sample", "sudo apt-get \\\n  install -y gcc", "ma\\\nke"]:
+                    "pip \\\ninstall sample", "sudo apt-get \\\n  install -y gcc", "ma\\\nke",
+                    # audit 2026-12-13 S11-7: an input redirection ends the word, as ``>`` does
+                    "make</dev/null", "npm ci</dev/null", "sudo pip install<requirements.txt"]:
         assert lift_install_timeout(command, 30) == INSTALL_TIMEOUT_SECONDS, command
         assert lift_install_timeout(command, 1800) == 1800, command
     for command in ["uv run pytest", "npm get registry", "grep -R make .", "go test ./...",
                     "pip list", "echo make", "uv run pytest tests/test_build.py",
-                    "npm test # not a build", "go run build.go", "pip \\\nlist"]:
+                    "npm test # not a build", "go run build.go", "pip \\\nlist",
+                    "echo make</dev/null", "cat<Makefile"]:
         assert lift_install_timeout(command, 30) == 30, command
 
 

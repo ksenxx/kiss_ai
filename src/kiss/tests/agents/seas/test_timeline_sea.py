@@ -18,13 +18,17 @@ three more messages in it), a shell here-document (41 to 60), a fixer
 that only ran from 95 to 97, a fixer with no recorded end (98), a late
 reviewer (99 to 104) and the merge resolver (99.5); a task update at
 10 and an ``/ask`` at 31.  A tool call and a message whose events hold
-no time are not drawn.  The fixers and the reviewers are told apart
-by the letters of one word with a number in it, as ``FIX2.md``.
+no time are not drawn.  The user edited three of the messages while
+they waited for the agent: the first twice, the one that holds no
+time, and the last of the wait, which reads as an ``/ask`` question
+since.  The fixers and the reviewers are told apart by the letters of
+one word with a number in it, as ``FIX2.md``.
 """
 
 from __future__ import annotations
 
 import json
+import threading
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -39,6 +43,7 @@ from kiss.agents.sorcar import sea_commands
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.merge_conflict_resolver import conflict_task
 from kiss.agents.sorcar.persistence import _add_task
+from kiss.core.utils import read_text_waiting_for_writer
 from kiss.tests.agents.seas.conftest import persist_task, registered, run_sea
 from kiss.tests.agents.seas.sea_contract import (
     assert_worker_contract,
@@ -96,6 +101,22 @@ def _said(start: int, minute: float, text: str) -> dict[str, Any]:
     return {"type": "prompt", "text": text, "steer": True, "ts": _at(start, minute)}
 
 
+def _edited(start: int, minute: float, text: str, *ids: str) -> dict[str, Any]:
+    """Return the event of the edit at *minute* that gave the waiting messages sent under
+    *ids* the new *text*."""
+    return {
+        "type": "steer_edited", "steer": True, "promptIds": list(ids), "text": text,
+        "editId": "e1", "ts": _at(start, minute),
+    }
+
+
+def _read(start: int, minute: float, *ids: str) -> dict[str, Any]:
+    """Return the event of the agent reading at *minute* the waiting messages sent under *ids*."""
+    return {
+        "type": "steer_settled", "steer": True, "promptIds": list(ids), "ts": _at(start, minute),
+    }
+
+
 def _child(
     parent: str, start: int, text: str, begin: float, end: float | None, side: bool = False
 ) -> str:
@@ -111,10 +132,13 @@ def _child(
     )
 
 
-def _parent(minutes: float | None, events: list[dict[str, Any]], start: int) -> str:
-    """Persist a task that started at *start* and ran *minutes* (``None``: it still runs)."""
+def _parent(
+    minutes: float | None, events: list[dict[str, Any]], start: int, text: str = "the task"
+) -> str:
+    """Persist a task of prompt *text* that started at *start* and ran *minutes* (``None``: it
+    still runs)."""
     ended = 0 if minutes is None else _at(start, minutes)
-    return persist_task("the task", events, None, startTs=start, endTs=ended)
+    return persist_task(text, events, None, startTs=start, endTs=ended)
 
 
 @pytest.fixture
@@ -132,12 +156,16 @@ def toy() -> str:
         _result(start, 20),
         _call(start, 21, "Bash", description="Run the full test suite", command="pytest"),
         _result(start, 21.1, "Started background job j1a2b3c4 (pid 7).\nLog: /tmp/j1a2b3c4.log"),
-        _said(start, 21.5, "Oh, my toy fell down."),
+        _said(start, 21.5, "Oh, my toy.") | {"promptIds": ["m1", "m1b"]},
+        _edited(start, 21.6, "Oh, my toy fell.", "m1", "m1b"),
+        _edited(start, 21.7, "Oh, my toy fell down.", "m1b"),
         _call(start, 22, "bash_job", extras={"job_id": "j1a2b3c4", "action": "wait"}),
         _said(start, 24, "/askme <b>anything</b>"),
-        _said(start, 25, "lost in time") | {"ts": "bad"},
+        _said(start, 25, "lost in time") | {"ts": "bad", "promptIds": ["m3"]},
+        _edited(start, 26, "found", "m3", "m0"),  # edits no message that is drawn
         _said(start, 31, "/ask how far along are you?"),
-        _said(start, 33, "/ask"),
+        _said(start, 33, "/ask") | {"promptIds": ["m4"]},
+        _edited(start, 34, "/ask what now?", "m4"),
         _result(start, 40),
         _call(start, 41, "Bash", description=_WIDE, command="cat > notes.md <<EOF"),
         _call(start, 41.1, "Write", path="notes.md", content="notes"),
@@ -187,14 +215,15 @@ def _texts(path: Path) -> list[str | None]:
     """Return the text of every ``<text>`` of the SVG at *path*, in document order.
 
     Each must be bound to a width (``textLength``, its glyphs squeezed to it) that ends 4 px
-    inside the SVG; none may overlap another or be crossed by a line.  A text is 14 high, 11
-    of it over its baseline.
+    inside the SVG, and tell the viewer to draw every space of it; none may overlap another
+    or be crossed by a line.  A text is 14 high, 11 of it over its baseline.
     """
     root = ET.fromstring(path.read_text(encoding="utf-8"))
     texts = list(root.iter(SVG + "text"))
     boxes = []
     for text in texts:
         assert text.get("lengthAdjust") == "spacingAndGlyphs", text.text
+        assert text.get("{http://www.w3.org/XML/1998/namespace}space") == "preserve", text.text
         x, y, length = (float(text.attrib[name]) for name in ("x", "y", "textLength"))
         assert length > 0 and x + length <= float(root.attrib["width"]) - 4, text.text
         boxes.append((x, x + length, y - 11, y + 3))
@@ -250,7 +279,8 @@ def test_the_openings_are_listed_and_the_chart_shows_every_fact_of_the_run(
     )
     assert "o%27neil%27s%20out" in report and 'toy%20%231.svg" alt=' in report
     assert _texts(target) == [
-        f"Task {toy[:8]}: 7 sub-agents, one row each, in start order",
+        f"Task {toy[:8]}: the task",
+        "7 sub-agents, one row each, in start order",
         "1", "2: 18 min", "3", "4", "5: 19 min", "6: 12 min", "7", "8: 11 min",
         "0 min", "15 min", "30 min", "45 min", "60 min", "75 min", "90 min",
         "auditors (2)", "fixers (2)", "reviewers (1)", "doc reviewers (1)",
@@ -261,7 +291,8 @@ def test_the_openings_are_listed_and_the_chart_shows_every_fact_of_the_run(
         "1: user input: Oh, my toy fell down.",
         "2: 18 min in bash_job: Run the full test suite",
         "3: user input: /askme <b>anything</b>",
-        "4: user input: /ask",
+        # A message that was edited reads as it was left, and stays the input it was sent as.
+        "4: user input: /ask what now?",
         # A note is cut where its line ends: after 70 of the widest characters, 133 of prose
         # or 193 of the mixed text, in which an accent takes no room.
         "5: 19 min in Bash: " + _WIDE[:70] + "…",
@@ -273,15 +304,16 @@ def test_the_openings_are_listed_and_the_chart_shows_every_fact_of_the_run(
     # which its line would cross from the top row; 4 and 7 find the top row free again.
     drawn = {text.text: text for text in _elements(target, "text")}
     rows = [drawn[label].get("y") for label in ("1", "2: 18 min", "3", "4", "7", "8: 11 min")]
-    assert rows == ["30.0", "44.0", "58.0", "30.0", "30.0", "44.0"]
+    assert rows == ["46.0", "60.0", "74.0", "46.0", "46.0", "60.0"]
     # The width a text is bound to is the sum of the Helvetica advances of its characters.
     assert drawn["merge-conflict resolver (1)"].get("textLength") == "139.4"
-    # One bar per sub-agent and a legend swatch per role; the bars start under the three rows.
+    # One bar per sub-agent and a legend swatch per role; the bars start under the two lines
+    # of the caption and the three rows.
     fills = [rect.get("fill") for rect in _elements(target, "rect")]
     assert [fills.count(c) for c in (BLUE, RED, GREEN, ORANGE, BROWN, BAND)] == [3, 3, 2, 2, 2, 5]
     first, second, third = (_elements(target, "rect", fill=BLUE)[i] for i in range(3))
-    assert (first.get("x"), first.get("y"), first.get("width")) == ("87.3", "66.0", "155.8")
-    assert (second.get("x"), second.get("y"), second.get("height")) == ("87.3", "84.0", "17.4")
+    assert (first.get("x"), first.get("y"), first.get("width")) == ("87.3", "82.0", "155.8")
+    assert (second.get("x"), second.get("y"), second.get("height")) == ("87.3", "100.0", "17.4")
     assert third.get("width") == "10"  # the legend swatch
     # The fixer with no recorded end is drawn to the end of the run, minute 104, and pale.
     fixers = _elements(target, "rect", fill=RED)[:2]
@@ -289,11 +321,40 @@ def test_the_openings_are_listed_and_the_chart_shows_every_fact_of_the_run(
         ("606.5", "69.2", None), ("918.1", "51.9", "0.4"),
     ]
     band = _elements(target, "rect", fill=BAND)[0]
-    assert (band.get("x"), band.get("y"), band.get("width")) == ("260.4", "33", "155.8")
+    assert (band.get("x"), band.get("y"), band.get("width")) == ("260.4", "49", "155.8")
     assert len(_elements(target, "line", stroke_dasharray="2,3")) == 2
     lines = _elements(target, "line", stroke="#000")
     assert [(line.get("x1"), line.get("y1")) for line in lines] == [
-        ("256.1", "19"), ("277.7", "47"), ("355.6", "19"), ("788.3", "19"),
+        ("256.1", "35"), ("277.7", "63"), ("355.6", "35"), ("788.3", "35"),
+    ]
+
+
+def test_a_message_reads_as_the_queue_left_it(tmp_path: Path) -> None:
+    """An edit lists every id of each message it rewrote: of two messages that wait under one
+    id it rewrites both when it lists that id twice and the second alone when it lists the
+    second's ids, and none the agent has read by then.  A message the agent read from its
+    queue is an input whatever it reads: an `/ask` line typed before the task had a row waits
+    like any message, and is recorded when it is read."""
+    start = int(time.time() * 1000) - 30 * MINUTE
+    events = [
+        _said(start, 1, "one") | {"promptIds": ["x"]},
+        _said(start, 2, "two") | {"promptIds": ["x", "y"]},
+        _edited(start, 3, "both", "x", "x", "y"),
+        _edited(start, 3.5, "second", "x", "y"),
+        _read(start, 4, "x", "x", "y"),
+        _said(start, 5, "three") | {"promptIds": ["x"]},
+        _edited(start, 6, "third", "x"),
+        _said(start, 7, "/ask is it done?") | {"promptIds": ["z"]},
+        _read(start, 7, "z"),
+        _said(start, 8, "/ask how far?") | {"promptIds": ["q"]},
+    ]
+    run = _parent(10, events, start)
+    _child(run, start, "Summarise the log", 1, 2)
+    target = tmp_path / "queue.svg"
+    draw_timeline(run, '{"writers": ["Summarise"]}', str(target))
+    assert _texts(target)[-4:] == [
+        "1: user input: both", "2: user input: second", "3: user input: third",
+        "4: user input: /ask is it done?",
     ]
 
 
@@ -310,11 +371,12 @@ def test_a_short_run_a_long_one_and_one_that_still_runs_get_their_own_axis(
         f"Timeline written to {target}. Bars: writers (1). {_marks(0, 0, 0, 0)}\n"
     )
     assert _texts(target) == [
-        f"Task {short[:8]}: 1 sub-agent, one row each, in start order",
+        f"Task {short[:8]}: the task",
+        "1 sub-agent, one row each, in start order",
         "0 min", "1 min", "writers (1)",
     ]
     (bar, swatch) = _elements(target, "rect", fill=BLUE)
-    assert (bar.get("x"), bar.get("y"), bar.get("width")) == ("160.0", "24.0", "180.0")
+    assert (bar.get("x"), bar.get("y"), bar.get("width")) == ("160.0", "40.0", "180.0")
     assert not _elements(target, "line", stroke_dasharray="2,3")
 
     start = now - 600 * MINUTE
@@ -346,12 +408,12 @@ def test_a_short_run_a_long_one_and_one_that_still_runs_get_their_own_axis(
     # What the history stamps outside the run is drawn at the end of the axis next to it:
     # the two messages, and the band of the second wait, which ends with the run.
     texts = _texts(target)
-    assert texts[1:15] == ["1", "2: 15 min", "3", "4"] + [f"{hour} h" for hour in range(10)]
+    assert texts[2:16] == ["1", "2: 15 min", "3", "4"] + [f"{hour} h" for hour in range(10)]
     assert texts[-4:] == [
         "1: user input: early", "2: 15 min in Bash: Run the benchmark",
         "3: 20 min in Bash: Run it again", "4: user input: late",
     ]
-    labels = [label.get("x") for label in _elements(target, "text")[1:5]]
+    labels = [label.get("x") for label in _elements(target, "text")[2:6]]
     assert labels == ["73.0", "406.3", "948.0", "973.0"]
     assert _elements(target, "rect", fill=BAND)[1].get("width") == "25.0"
     assert _elements(target, "rect", fill=BLUE)[100].get("height") == "4.0"
@@ -371,17 +433,206 @@ def test_a_short_run_a_long_one_and_one_that_still_runs_get_their_own_axis(
         f"Timeline written to {target}. Bars: role a {long} (1), "
     )
     texts = _texts(target)
-    assert texts[1:10] == [f"{hours} h" for hours in range(0, 577, 72)]
-    assert texts[10:] == [f"role {name} {long} (1)" for name in "abcdefg"] + [
+    assert texts[2:11] == [f"{hours} h" for hours in range(0, 577, 72)]
+    assert texts[11:] == [f"role {name} {long} (1)" for name in "abcdefg"] + [
         f"role h {'W' * 74}…",
         "pale: no end recorded, drawn to the end of the run (9)",
     ]
     # Two legend entries fit a line and a name longer than a line is cut to one: seven roles
     # take four lines, the eighth a fifth and the last entry a sixth.
-    assert len({text.get("y") for text in _elements(target, "text")[10:]}) == 6
+    assert len({text.get("y") for text in _elements(target, "text")[11:]}) == 6
     # A sub-agent with no recorded end runs up to now: the first bar spans the whole axis.
     first = _elements(target, "rect", fill=BLUE)[0]
     assert (first.get("width"), first.get("opacity")) == ("900.0", "0.4")
+
+
+def test_the_caption_shows_the_whole_prompt_in_as_many_lines_as_it_takes(tmp_path: Path) -> None:
+    """The caption is the task and its whole prompt, as it is but for where its lines end.  A
+    line of the prompt stays a line, with its indentation and the spaces between its words, a
+    tab as the spaces up to the next tab stop; it is wrapped between two words where it is
+    full, and inside a word only when the word alone, or the word after the indentation of
+    its line, is wider than a line; a line that shows nothing is left out.  Only a control
+    character is left out and the rest is escaped, so the SVG stays valid: every mark of a
+    tower of accents, a mark of the writing direction, a joiner between the two characters it
+    joins and the tags that make a flag of a region stay.
+    A word is broken between two characters that are drawn apart: a picture made of several
+    characters is whole in one line, unless it alone is wider than a line.  The chart starts
+    under the caption."""
+    start = int(time.time() * 1000) - 10 * MINUTE
+    wide = "WWWW"  # 45.3 px, and 3.3 px for the space before the next: 18 fill a line of 900 px
+    joined = "\U0001f469\u200d\U0001f4bb \u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645"
+    # Pictures of two characters each, 24 px or 13.3 px wide: a woman and a laptop joined into
+    # a programmer, a thumb in a skin tone, a flag of two letters.  37 programmers leave a line
+    # room for half of the next, as do the 36 thumbs and the 65 flags of the lines after it.
+    coder, thumb = "\U0001f469\u200d\U0001f4bb", "\U0001f44d\U0001f3fd"
+    flag = "\U0001f1fa\U0001f1f8"
+    chain = "\u200d".join(["\U0001f469"] * 80)  # one picture by its joiners, 960 px wide
+    # The flag of Scotland: a black flag and six tags, which print nothing of their own.
+    scotland = "\U0001f3f4\U000e0067\U000e0062\U000e0073\U000e0063\U000e0074\U000e007f"
+    prompt = "\n".join([
+        f"  Audit &amp; fix\tthe <parser>  of \"x\" & 'y'\x07\u202e {joined} ",
+        "",
+        " \t\u200d \u200c",
+        " ".join([wide] * 40),
+        "see " + "W" * 200 + " end",  # 79 of them fill a line
+        _ANSWER,
+        coder * 38 + thumb * 37 + flag * 67,
+        chain,
+        f"if ready:  # {scotland}",
+        "    work()",
+        "\xa0\xa0\xa0\xa0rest()",
+        "\tdone( 1,  2 )" + " " * 400 + "x",
+        " " * 400 + "y",
+        '    publish("' + "W" * 74 + '")',  # 892.8 px, and 13.3 px for its indentation
+    ])
+    task = _parent(5, [_said(start, 1, "hello")], start, prompt)
+    _child(task, start, "Summarise the log", 2, 3)
+    target = tmp_path / "caption.svg"
+    assert draw_timeline(task, '{"writers": [""]}', str(target)).startswith("Timeline written")
+    texts = _texts(target)
+    assert texts[:8] == [
+        f"Task {task[:8]}:   Audit &amp; fix{' ' * 8}the <parser>  of \"x\" & 'y'\u202e {joined}",
+        " ".join([wide] * 18), " ".join([wide] * 18), " ".join([wide] * 4),
+        "see", "W" * 79, "W" * 79, "W" * 42 + " end",
+    ]
+    # The next line of the prompt is one word of mixed text, three lines wide: nothing of it
+    # is lost where it is broken.
+    assert "".join(map(str, texts[8:11])) == _ANSWER
+    # The word of pictures is broken before the picture a line has no room for, not inside it.
+    assert texts[11:15] == [coder * 37, coder + thumb * 36, thumb + flag * 65, flag * 2]
+    # The picture wider than a line is broken where a line is full: after 75 of its women.
+    assert texts[15:17] == ["\U0001f469\u200d" * 75, chain[150:]]
+    # The code keeps its flag, its indentation and its spacing.  The spaces a line ends with
+    # are not drawn, and neither is an indentation wider than a line.
+    assert texts[17:23] == [
+        f"if ready:  # {scotland}", "    work()", "\xa0\xa0\xa0\xa0rest()",
+        "        done( 1,  2 )", "x", "y",
+    ]
+    # A word that fits a line only without its indentation keeps it: the word is broken
+    # where the line is full, as a word wider than a line is.
+    assert texts[23:25] == ['    publish("' + "W" * 74, '")']
+    assert texts[25:] == [
+        "1 sub-agent, one row each, in start order",
+        "1", "0 min", "1 min", "2 min", "3 min", "4 min", "5 min", "writers (1)",
+        "1: user input: hello",
+    ]
+    drawn = _elements(target, "text")
+    assert [text.get("y") for text in drawn[:26]] == [f"{14 + 16 * line}.0" for line in range(26)]
+    assert all(float(text.attrib["textLength"]) <= 900 for text in drawn[:26])
+    # An indented line starts where every line does and is as wide as its spaces make it (a
+    # space is 3.336 px wide, one that no line is broken at too; a tag of the flag takes no
+    # room).
+    assert [(text.get("x"), text.get("textLength")) for text in drawn[17:20]] == [
+        ("70.0", "71.4"), ("70.0", "46.7"), ("70.0", "41.3"),
+    ]
+    # The label of the mark, the bar and the height of the picture follow the caption down.
+    (bar, _swatch) = _elements(target, "rect", fill=BLUE)
+    assert (drawn[26].get("y"), bar.get("y")) == ("430.0", "438.0")
+    assert ET.fromstring(target.read_text(encoding="utf-8")).get("height") == "534"
+
+
+def test_the_time_a_caption_takes_grows_with_the_length_of_the_prompt_and_no_faster(
+    tmp_path: Path,
+) -> None:
+    """A prompt of one word eight times as long is drawn in about eight times the time: a line
+    of the word is not measured again for every line before it, which took sixty-four times.
+    Measured in the CPU time of this process."""
+    start = int(time.time() * 1000) - 10 * MINUTE
+    target = tmp_path / "long.svg"
+    spent = []
+    for length in (10_000, 80_000):
+        task = _parent(5, [], start, "W" * length)
+        _child(task, start, "Summarise the log", 2, 3)
+        # Drawn until a quarter of a second of CPU time is spent, and averaged: the clock of
+        # Windows moves in steps of 1/64 s, longer than one drawing of the short prompt
+        # takes, which was then measured as no time at all.
+        draws, before = 0, time.process_time()
+        while time.process_time() - before < 0.25:
+            said = draw_timeline(task, '{"writers": [""]}', str(target))
+            assert said.startswith("Timeline written")
+            draws += 1
+        spent.append((time.process_time() - before) / draws)
+        assert len(_elements(target, "text")) > length / 79
+    assert spent[1] < 24 * spent[0], spent
+
+
+def test_a_chart_drawn_with_no_model_reads_the_roles_off_the_task_texts(
+    toy: str, tmp_path: Path
+) -> None:
+    """`task_timeline` draws a task named by its whole id: sub-agents whose task texts open
+    alike share a role and the merge resolver keeps its own.  Of more openings than colours
+    the most frequent keep a role, the first seen of equals, and the rest are `other`, as is
+    a sub-agent with no task text.  A task the history does not hold, or one that started no
+    sub-agent, has no chart."""
+    target = tmp_path / "toy.svg"
+    target.write_text(sea.task_timeline(toy), encoding="utf-8")
+    assert _texts(target)[17:22] == [
+        "Read-only code audit, $SCOPE=C#. Read /w/AUDIT.md first, fol… (2)",
+        "Read tmp/x/FIX#.md and follow it for section # (2)",
+        "Read tmp/x/REVIEW#.md and follow it for section # (1)",
+        "Read tmp/x/REVIEW#.md and follow it for the docs (1)",
+        "merge-conflict resolver (1)",
+    ]
+    fills = [rect.get("fill") for rect in _elements(target, "rect")]
+    assert [fills.count(c) for c in (BLUE, RED, GREEN, ORANGE, BROWN, BAND)] == [3, 3, 2, 2, 2, 5]
+
+    start = int(time.time() * 1000) - 30 * MINUTE
+    crowd = _parent(20, [], start)
+    for minute, name in enumerate(["a", "a", "b", "b", *"cdefghi"]):
+        _child(crowd, start, f"job {name}", minute, minute + 1)
+    _child(crowd, start, " ", 12, 13)
+    target.write_text(sea.task_timeline(crowd), encoding="utf-8")
+    assert _texts(target)[-8:] == [
+        "job a (2)", "job b (2)", *(f"job {name} (1)" for name in "cdefg"), "other (3)",
+    ]
+    swatches = {rect.get("fill") for rect in _elements(target, "rect", width="10")}
+    assert len(swatches) == 8
+
+    alone = _parent(5, [], start)
+    _child(alone, start, "What has this task done?", 1, 2, side=True)
+    assert [sea.task_timeline(ref) for ref in (alone, "0" * 32, toy[:8])] == ["", "", ""]
+
+
+def _draw_until(
+    done: threading.Event, results: list[str], task: str, roles: str, target: Path
+) -> None:
+    """Thread body: draw *task*'s chart into *target* until *done*; keep what each call said."""
+    while not done.is_set():
+        results.append(draw_timeline(task, roles, str(target)))
+
+
+def test_a_chart_drawn_by_two_calls_at_once_is_one_whole_svg_at_every_moment(
+    toy: str, tmp_path: Path
+) -> None:
+    """Two calls drawing one task into one file, with role names of other lengths: whoever
+    reads the file meanwhile, or after, finds a whole chart, not an emptied or a mixed one."""
+    target = tmp_path / "toy.svg"
+    longer = {f"{role} of the long-named kind": openings for role, openings in _ROLES.items()}
+    done = threading.Event()
+    results: tuple[list[str], list[str]] = ([], [])
+    writers = [
+        threading.Thread(target=_draw_until, args=(done, said, toy, json.dumps(roles), target))
+        for said, roles in zip(results, (_ROLES, longer), strict=True)
+    ]
+    for writer in writers:
+        writer.start()
+    try:
+        deadline = time.monotonic() + 60
+        for read in range(1, 201):  # each after a chart more of both calls, while they draw on
+            while min(len(said) for said in results) < read:
+                assert time.monotonic() < deadline, "a call stopped drawing"
+                time.sleep(0.001)
+            # Windows refuses an open of the name for the moment a call replaces the file:
+            # its readers wait that out, and find the chart of before or the one of after
+            ET.fromstring(read_text_waiting_for_writer(target))
+    finally:
+        done.set()
+        for writer in writers:
+            writer.join(60)
+    assert not any(writer.is_alive() for writer in writers)
+    written = "Timeline written to "
+    assert all(said and all(text.startswith(written) for text in said) for said in results)
+    assert len(_elements(target, "svg")) == 1 and list(tmp_path.iterdir()) == [target]
 
 
 def test_a_task_that_cannot_be_drawn_is_refused_and_nothing_is_written(

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -27,6 +28,7 @@ from typing import Any
 import pytest
 import yaml
 
+import kiss
 import kiss.agents.sorcar.persistence as th
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.fanout_guard import is_implementation_task
@@ -112,6 +114,28 @@ class TestConfigToggles:
         assert DEFAULT_CONFIG.tool_output_default_chars == 8000
         assert DEFAULT_CONFIG.compaction_start_tokens == 100_000
         assert DEFAULT_CONFIG.compaction_step_tokens == 100_000
+
+    def test_system_prompt_hands_off_before_the_harness_does(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """SYSTEM.md names the default share a session ends at, its setting, and an earlier share.
+
+        The fraction went from 0.9 to 0.7 (2026-09-19) while the prompt
+        still told the model to hand off "at roughly 80% of the window":
+        a rule that could not fire, so 410 of the 415 hand-offs of one
+        week (2026-12-06..13) were written by the summarizer from a digest
+        and 5 by the model.  The prompt is one text for every machine, so
+        the share it names is the default, whatever this one has set.
+        """
+        monkeypatch.delenv("KISS_CONTEXT_LIMIT_FRACTION", raising=False)
+        limit = round(Config().context_limit_fraction * 100)
+        prompt = (Path(kiss.__file__).parent / "SYSTEM.md").read_text(encoding="utf-8")
+        section = prompt.split("## Context and Continuation", 1)[1].split("\n## ", 1)[0]
+        percents = [int(p) for p in re.findall(r"(\d+)% of the (?:model's )?window", section)]
+        assert percents and percents[0] == limit, (percents, limit)
+        assert len(percents) == 2 and 0 < percents[1] < limit, (percents, limit)
+        assert "KISS_CONTEXT_LIMIT_FRACTION" in section
+        assert "finish(success=False, is_continue=True" in section
 
     def test_tool_output_cap_env_reaches_bash_and_docker_defaults(self, tmp_path: Path) -> None:
         """KISS_TOOL_OUTPUT_DEFAULT_CHARS sets the Bash default budget in a fresh process.

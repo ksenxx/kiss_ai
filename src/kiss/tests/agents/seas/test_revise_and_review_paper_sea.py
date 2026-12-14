@@ -18,7 +18,6 @@ from pathlib import Path
 from typing import Any
 
 from kiss.agents.seas.base.base_sea import BaseSea
-from kiss.agents.seas.discover import discover_sea
 from kiss.agents.seas.review_paper import review_paper_sea
 from kiss.agents.seas.revise_and_review_paper import revise_and_review_paper_sea as sea
 from kiss.agents.seas.revise_and_review_paper.revise_and_review_paper_sea import (
@@ -115,6 +114,8 @@ def test_sea_methods_follow_the_user_contract() -> None:
     assert sea_commands.base_settings([agent]) == agent.settings({})
     assert_no_removed_getters(sea)
     assert "strong accept" in agent.description()
+    # One help sentence for every installation: ``sea docs`` prints it in the released pages.
+    assert "(with experiments or ablations when the review asks" in agent.description()
     # The task text names the rounds as sub-agents, so the dispatcher lets the
     # coordinator run a writer of its own model family (same_model_conflict).
     shaped = agent.prompt("  Writing: a paper. Review: strict.  ")
@@ -153,17 +154,13 @@ def test_writer_task_first_round_and_revision_rounds() -> None:
     assert "Writing instructions from the user:\nWrite for NeurIPS 2027 at /w/p/p.tex.\n" in first
     assert "Notes from the loop coordinator" not in first
     assert "review at" not in first
-    # The writer rules end with the ``/discover`` block they point at ("below"): the
-    # SEA's own help text and how to run it, never a copy of its loop text.
-    assert first.endswith("report what is left undone.\n\n" + sea._DISCOVER_RULES.rstrip())
-    assert f"- `/discover`: {discover_sea.DiscoverSea().description()}\n" in first
-    assert 'run_agent(agent="discover", task=<task>' in first
-    assert '"Do not change this repository"' in first and "`git apply <path>`" in first
-    assert "reports `best.patch` with the dev and\nheld-out metrics" in first
-    assert discover_sea.DISCOVERY_INSTRUCTIONS not in first
-    assert discover_sea.SECTION_HEADING not in first
+    # The writer rules end the task; only the block of an installation's private
+    # package follows them, where there is one (tested with that package).
+    rules_end = "report what is left undone."
+    assert first.endswith((rules_end + "\n\n" + sea._SEARCH_BLOCK).rstrip())
+    assert first.count(rules_end) == 1
     assert "Do not run a review of your own" in first
-    assert "run that search\n  through `/discover` as the block below says" in first
+    assert "say which in the paper." + sea._SEARCH_RULE + "\n" in first
     assert "ablation" in first
     # The longer report goes to a file the task names in the caller's scratch dir (the
     # agents' temp directory outside a task): the writer's own is deleted when it ends.
@@ -275,6 +272,9 @@ def test_loop_status_stops_after_two_rounds_without_progress(tmp_path: Path) -> 
     four = sea.loop_status(pattern)
     assert "STOP: the last two rounds raised neither the recommendation nor the scores" in four
     assert four.endswith("Report the best round.")
+    # A dip and a recovery that does not beat the best round are no progress either.
+    _review(tmp_path, "p-round3-review.txt", "Recommendation: reject\n")
+    assert "STOP: the last two rounds raised neither" in sea.loop_status(pattern)
 
 
 def test_loop_status_counts_rising_scores_as_progress_and_ignores_confidence(

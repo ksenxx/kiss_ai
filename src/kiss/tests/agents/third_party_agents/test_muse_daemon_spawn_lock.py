@@ -251,6 +251,34 @@ def test_concurrent_threads_spawn_one_daemon(
     assert starts.read_text().split() == [str(pid) for pid in seen]
 
 
+def test_the_daemon_takes_no_code_from_the_working_directory(
+    isolated_kiss_home: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A ``kiss`` package in the caller's working directory is not the daemon's code.
+
+    ``python -m`` looks in the working directory first, and the caller
+    may run in a folder its owner shares with another user of the
+    machine, who could then run code in the daemon that holds the
+    owner's credentials.
+    """
+    setup_muse_env(monkeypatch, MUSE_POLICY)
+    kiss_home = os.environ["KISS_HOME"]
+    marker = tmp_path / "imported"
+    planted = tmp_path / "shared" / "kiss"
+    planted.mkdir(parents=True)
+    (planted / "__init__.py").write_text(f"open({str(marker)!r}, 'w').close()\n")
+    monkeypatch.chdir(planted.parent)
+    try:
+        ensure_daemon()
+        running = _daemon_protocol() == PROTOCOL_VERSION
+    finally:
+        teardown_muse_env()
+        _kill_daemons(kiss_home)
+
+    assert not marker.exists(), "the daemon imported the planted kiss package"
+    assert running
+
+
 def _call_after_barrier(start: threading.Barrier, errors: list[BaseException]) -> None:
     """Wait for every thread to arrive, then call ``ensure_daemon``.
 

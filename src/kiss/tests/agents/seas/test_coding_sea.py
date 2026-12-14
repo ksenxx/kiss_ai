@@ -17,10 +17,14 @@ and skip when Docker is not available.
 from __future__ import annotations
 
 import contextlib
+import gc
 import importlib.util
 import json
+import os
 import re
+import threading
 import time
+import weakref
 from pathlib import Path
 from typing import Any
 
@@ -198,6 +202,30 @@ def test_changed_definitions_and_test_paths() -> None:
     assert changed(go_old, go_old.replace("return", "run()")) == ["Start"]
     js_old = "export async function load() {\n  a\n}\n"
     assert changed(js_old, js_old.replace("  a\n", "  b\n")) == ["load"]
+    # The note is optional, so its work is bounded: a large file of repeated lines (the
+    # diff weighs every pair of equal lines) gets no hint instead of stalling the turn,
+    # and a large rewritten file costs one pass however many lines share an indentation.
+    started = time.monotonic()
+    blank = "\n" * 6000
+    assert changed(blank, blank + "def late():\n    pass\n") == []
+    siblings = "def outer():\n" + "".join(f"    x{i} = {i}\n" for i in range(12000))
+    assert changed("", siblings + "    \n\tdef inner():\n\t\tpass\n") == ["outer", "inner"]
+    assert time.monotonic() - started < 5
+    # So is a diff whose common runs are all short, which costs a search per run over what
+    # is left: lines changed between unique unchanged ones, a file rewritten around its
+    # blank lines.  Past the budget the note is left out (these diffs took 3 s and 6 s
+    # to find `scan`, and half a minute at 2,000 lines).
+    unique = "def scan():\n" + "".join(f"    k{i}\n    a{i}\n" for i in range(4000))
+    assert changed(unique, unique.replace("    a", "    b")) == []
+    spaced = "def scan():\n" + "".join(f"\n    a{i}\n" for i in range(600))
+    assert changed(spaced, spaced.replace("    a", "    b")) == []
+    # a diff within the budget names what encloses a replaced, inserted or deleted line
+    small = "def scan():\n" + "".join(f"    k{i}\n    a{i}\n" for i in range(100))
+    assert changed(small, small.replace("    a7\n", "    b7\n")) == ["scan"]
+    assert changed(small, small.replace("    a7\n", "")) == ["scan"]
+    assert changed(small, small + "def tail():\n    pass\n") == ["tail"]
+    assert changed(small + "def tail():\n    pass\n", small) == ["scan"]
+    assert changed("def tail():\n    pass\n", "") == []
     for path in (
         "tests/test_x.py",
         "pkg/x_test.go",
@@ -513,7 +541,7 @@ def test_generated_trial_sea_binds_to_a_shared_harness(tmp_path: Path) -> None:
     sea = module.TrialSea()
     assert isinstance(sea, BaseSea)
     harness = coding_sea.ContainerHarness.shared(str(tmp_path / "sea-trial" / "config.json"))
-    assert module._harness is harness
+    assert vars(sea)["_harness"] is harness
     # ``prompt(task)`` is the SEA method: the config's instruction wins
     # over the runner's task label.
     assert sea.prompt("label") == "p"
@@ -553,6 +581,7 @@ def test_generated_trial_sea_binds_to_a_shared_harness(tmp_path: Path) -> None:
 
     loaded = sea_commands.load_sea(sea_path)
     assert type(loaded).__name__ == "TrialSea" and loaded.path == sea_path
+    assert vars(loaded)["_harness"] is harness  # every load of the trial shares its state
     run = sea_commands.evaluate_sea([loaded], "label", "task-1")
     assert run.prompt == "p"
     assert run.settings == resolved
@@ -577,6 +606,75 @@ def test_generated_trial_sea_binds_to_a_shared_harness(tmp_path: Path) -> None:
     assert run.system_prompt_hook("ASSEMBLED") == harness.system_prompt()
     assert run.tool_call_hook("ask_user_question", {"question": "?"}) != ALLOW
     assert run.tool_call_hook("Bash", {"command": "ls"}) == ALLOW
+    # The cached harness is the one of the config it read.  A config rewritten within the
+    # file system's time stamp granularity (the same mtime, another trial) gets another
+    # harness with fresh counters; an untouched config keeps the one it has.
+    config_path = tmp_path / "sea-trial" / "config.json"
+    assert coding_sea.ContainerHarness.shared(str(config_path)) is harness
+    stamp = config_path.stat()
+    config_path.write_text(config_path.read_text().replace("kiss-test-trial", "kiss-test-rerun"))
+    os.utime(config_path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    rerun = coding_sea.ContainerHarness.shared(str(config_path))
+    assert rerun is not harness and (rerun.container, rerun.turns) == ("kiss-test-rerun", 0)
+    assert coding_sea.ContainerHarness.shared(str(config_path)) is rerun
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows replaces no file a reader holds open")
+def test_a_trial_rewritten_under_a_reader_is_published_whole(tmp_path: Path) -> None:
+    """Writing a trial again replaces its files; it never empties one in place.
+
+    A daemon in the middle of loading the earlier trial holds that trial's
+    config and SEA: after the rewrite both still read whole, in the earlier
+    text, and the paths hold the new trial's files.
+    """
+    trial = {"container": "kiss-test-first", "workdir": "/app", "prompt": "p", "model": MODEL}
+    sea_path = coding_sea.write_trial_sea(tmp_path, trial)
+    config_path = tmp_path / "config.json"
+    first = (config_path.read_text(), sea_path.read_text())
+    with open(config_path) as config, open(sea_path) as sea:
+        coding_sea.write_trial_sea(tmp_path, trial | {"container": "kiss-test-second"})
+        assert (config.read(), sea.read()) == first
+    assert json.loads(config_path.read_text())["container"] == "kiss-test-second"
+    assert sea_path.read_text() == first[1]
+    stamp, text = coding_sea.config_state(str(config_path))
+    assert (stamp, text) == (config_path.stat().st_mtime_ns, config_path.read_text())
+    # The read waits only for a config being published, and only on Windows, where its open
+    # fails meanwhile (E1-RR10; that loop's tests are test_read_waits_for_in_flight_replace.py).
+    with pytest.raises(FileNotFoundError):
+        coding_sea.config_state(str(tmp_path / "no-trial" / "config.json"))
+
+
+def _loaded_trial(trial_dir: Path) -> BaseSea:
+    """The daemon's own load of a trial SEA written into *trial_dir*."""
+    trial = {"container": "kiss-test-trial", "workdir": "/app", "prompt": "p", "model": MODEL}
+    return sea_commands.load_sea(coding_sea.write_trial_sea(trial_dir, trial))
+
+
+def test_a_harness_lives_while_its_trial_is_live_or_recent(tmp_path: Path) -> None:
+    """A trial that is over leaves no harness behind once later trials took its place.
+
+    Another load of a trial gets the harness the trial has (its turn counter
+    goes on) while a SEA of the trial is alive, or the trial is one of the
+    ``MAX_IDLE_HARNESSES`` asked for last.  After that the harness is gone,
+    though the loader still holds the generated module.
+    """
+    sea = _loaded_trial(tmp_path / "ended")
+    sea_path = tmp_path / "ended" / "sea.py"
+    harness = weakref.ref(vars(sea)["_harness"])
+    del sea
+    gc.collect()
+    again = sea_commands.load_sea(sea_path)  # no SEA was left, but the trial is recent
+    assert harness() is not None and vars(again)["_harness"] is harness()
+    for later in range(coding_sea.MAX_IDLE_HARNESSES):
+        _loaded_trial(tmp_path / f"later-{later}")
+    gc.collect()
+    last = sea_commands.load_sea(sea_path)  # no longer recent, but ``again`` is alive
+    assert harness() is not None and vars(last)["_harness"] is harness()
+    del again, last
+    for later in range(coding_sea.MAX_IDLE_HARNESSES):
+        _loaded_trial(tmp_path / f"later-{later}")
+    gc.collect()
+    assert harness() is None
 
 
 def _docker_client() -> Any:
@@ -728,14 +826,14 @@ def test_shell_notes_report_survivors_and_changed_inputs(tmp_path: Path) -> None
             f"cd /app && nohup sh -c '{wait_go1}; sleep 303 & {wait_go2}' >/dev/null 2>&1 &"
         )
         assert "started by your last shell command(s)" in result["content"]
-        assert not [cmd for _pid, cmd in harness.process_snapshot().values()
+        assert not [cmd for _pid, cmd in (harness.process_snapshot() or {}).values()
                     if cmd.startswith("sleep 303")]
         live.exec_run(["touch", "/tmp/go1"])
         _wait_until(harness, "sleep 303", present=True)
         _wait_until(harness, "sleep 302", present=True)
         result = shell("touch /tmp/go2", "sh -c while [ ! -f /tmp/go1 ]")
         assert result["content"] == "ran"
-        assert [cmd for _pid, cmd in harness.process_snapshot().values()
+        assert [cmd for _pid, cmd in (harness.process_snapshot() or {}).values()
                 if cmd.startswith("sleep 303")]
         result = shell("kill 999999 2>/dev/null; true")
         assert "still running after your last shell" in result["content"]
@@ -873,10 +971,60 @@ def test_shell_notes_adopt_survivors_as_jobs(tmp_path: Path) -> None:
         assert note.count("left running as job") == 8 and "; and 1 more. Before" in note
         assert sorted(cmd for job, cmd in harness.background_jobs.items() if job not in known) == [
             f"sleep {i}" for i in range(310, 319)]
+        # A process listing the container cannot give (it is paused: the exec fails) is
+        # not an empty process table.  Failing before the command, it makes no survivor
+        # of what ran before the turn (the container's init, the earlier jobs); failing
+        # after it, it drops none of the tracked processes.
+        known, tracked = set(harness.background_jobs), set(harness.tracked_pids)
+        live.pause()
+        try:
+            assert harness.on_tool_call("Bash", {"command": "pwd"}) == ALLOW
+        finally:
+            live.unpause()
+        quiet = {"role": "tool", "content": "/app\n"}
+        harness.on_llm_call([quiet])
+        assert harness.on_tool_call("Bash", {"command": "pwd"}) == ALLOW
+        live.pause()
+        try:
+            notes = harness.shell_notes()
+        finally:
+            live.unpause()
+        assert (quiet["content"], set(harness.background_jobs), notes, harness.tracked_pids) == (
+            "/app\n", known, [], tracked) and tracked
+        # Neither is a listing that ran without one of its helpers (an image without
+        # `head`, here until the turn's command puts it back): it lists nothing, its
+        # own shell included, and succeeds.  The command that restores the helper makes
+        # no survivor of the container's init and the earlier jobs.
+        head = live.exec_run(["sh", "-c", "command -v head"]).output.decode().strip()
+        assert live.exec_run(["mv", head, "/tmp/head.away"]).exit_code == 0
+        assert harness.process_snapshot() is None
+        restored = shell(f"mv /tmp/head.away {head}")
+        assert "Harness note" not in restored and harness.process_snapshot()
+        assert (set(harness.background_jobs), harness.tracked_pids) == (known, tracked)
+        # A process whose name holds a line break (here written to /proc/self/comm) is
+        # one record: read line by line it was dropped, so the first census after it
+        # took another name found a "new" process that no command of the turn started.
+        named = ("import os, time; os.write(os.open('/proc/self/comm', os.O_WRONLY), b'a\\nb'); "
+                 "open('/tmp/named', 'w').close()\n"
+                 "while not os.path.exists('/tmp/named.done'): time.sleep(0.1)")
+        live.exec_run(["python3", "-c", named], detach=True)
+        marked = live.exec_run(["sh", "-c", "until [ -e /tmp/named ]; do sleep 0.1; done"])
+        census = harness.process_snapshot() or {}
+        assert marked.exit_code == 0 and live.exec_run(["touch", "/tmp/named.done"]).exit_code == 0
+        assert [cmd for _ppid, cmd in census.values() if "os.O_WRONLY" in cmd]
+        # A listed survivor whose pid another process has by now (it ended, the kernel
+        # gave the pid away: another start time) is not adopted in that process's place.
+        (pid, start), info = next(
+            (key, info) for key, info in (harness.process_snapshot() or {}).items()
+            if info[1] == "sleep 318")
+        note = harness.survivors_note({(pid, start + "0"): info}, [])
+        assert f"still running: {pid} sleep 318 (parent " in note and "left running" not in note
+        assert set(harness.background_jobs) == known
         events = [json.loads(line)
                   for line in (tmp_path / "trajectory.jsonl").read_text().splitlines()]
         failed = [e for e in events if e["event"] == "adopt_failed"]
-        assert len(failed) == 1 and failed[0]["error"].startswith("Error: process ")
+        assert len(failed) == 2 and failed[0]["error"].startswith("Error: process ")
+        assert failed[1]["error"] == f"Error: process {pid} is not running"
         assert [e["event"] for e in events].count("shell_note") == 5
     finally:
         agent.docker_manager.close()
@@ -905,7 +1053,94 @@ def test_shell_notes_off_without_container_or_workdir(tmp_path: Path) -> None:
                 harness.on_llm_call([result])
         else:
             assert harness.on_llm_call([result]) == [result]
-        assert result["content"] == "ran" and harness.file_baseline == {}
+        assert result["content"] == "ran" and harness.file_baseline is None
         assert harness.file_snapshot() is None
 
 
+def test_a_failed_file_listing_is_not_an_empty_tree(tmp_path: Path) -> None:
+    """A file listing whose ``find`` failed is unknown, not a workdir without files.
+
+    The listing is a pipeline, and a pipeline's status is its last
+    command's: a workdir that does not exist read as an empty tree, the
+    baseline after which every file was "created".  Only a directory
+    without files lists as empty; a failed first listing leaves the
+    baseline unknown, also once the workdir is there.
+    """
+    live = _live_container("python:3.11-slim", "mkdir -p /app/empty")
+    if live is None:
+        pytest.skip("Docker is not available")
+    try:
+        harnesses: list[coding_sea.ContainerHarness] = []
+        for workdir in ("/app/missing", "/app/empty"):
+            config = tmp_path / f"config-{len(harnesses)}.json"
+            config.write_text(json.dumps({
+                "container": live.id, "workdir": workdir, "prompt": "p", "model": MODEL,
+                "trajectory": str(tmp_path / "trajectory.jsonl"),
+            }))
+            harnesses.append(coding_sea.ContainerHarness(str(config)))
+            harnesses[-1].on_llm_call([])
+        missing, empty = harnesses
+        assert (missing.file_snapshot(), missing.file_baseline) == (None, None)
+        assert (empty.file_snapshot(), empty.file_baseline) == ({}, {})
+        made = live.exec_run(["sh", "-c", "mkdir /app/missing && touch /app/missing/a"])
+        assert made.exit_code == 0 and set(missing.file_snapshot() or {}) == {"/app/missing/a"}
+        missing.on_llm_call([{"role": "tool", "content": "x"}])
+        assert missing.file_baseline is None
+        assert missing.changed_files_report(missing.file_snapshot()) == "(no file tracking)"
+        # A name with a newline in it listed as two records, of which the second was
+        # dropped, and a rename between two such names as no change: such a tree is
+        # not tracked.  The other characters ``str.splitlines`` breaks at are the name's.
+        assert live.exec_run(["touch", "/app/empty/p\nx"]).exit_code == 0
+        assert empty.file_snapshot() is None
+        assert live.exec_run(["mv", "/app/empty/p\nx", "/app/empty/p\x0bx y"]).exit_code == 0
+        assert set(empty.file_snapshot() or {}) == {"/app/empty/p\x0bx y"}
+        # Nor is one with a name that is not UTF-8: p\xff and p\xfe both read as
+        # p\ufffd, and a rename between two such names as no change.
+        assert live.exec_run(["sh", "-c", "touch \"/app/empty/$(printf 'p\\377')\""]).exit_code == 0
+        assert empty.file_snapshot() is None
+    finally:
+        live.remove(force=True)
+
+
+def _first_docker_client(start: threading.Barrier, clients: list[Any]) -> None:
+    """Ask for the process-wide Docker client once every thread is ready (a thread's body).
+
+    A thread whose peers never all arrive (one was not started, the test
+    gave up) asks for nothing: the barrier is broken, by its own timeout
+    or by the test.
+    """
+    with contextlib.suppress(threading.BrokenBarrierError):
+        start.wait()
+        clients.append(coding_sea._docker_client())
+
+
+def test_simultaneous_first_users_share_one_docker_client() -> None:
+    """Trials that need the process-wide Docker client at the same moment get one client.
+
+    Sixteen threads ask at once while none exists yet: building one takes a
+    round trip to the daemon, during which each of them used to build, and
+    one of them to publish, its own.  The threads are daemons and every
+    wait is bounded, so a thread that cannot start, or a first use that
+    deadlocks, fails the test instead of holding pytest open.
+    """
+    if _docker_client() is None:
+        pytest.skip("Docker is not available")
+    saved, coding_sea._DOCKER_CLIENT = coding_sea._DOCKER_CLIENT, None
+    start = threading.Barrier(16, timeout=60)
+    clients: list[Any] = []
+    threads = [threading.Thread(target=_first_docker_client, args=(start, clients), daemon=True)
+               for _ in range(16)]
+    try:
+        for thread in threads:
+            thread.start()
+        deadline = time.monotonic() + 120
+        for thread in threads:
+            thread.join(max(deadline - time.monotonic(), 0))
+        assert not any(thread.is_alive() for thread in threads), "a first user got no client"
+        assert len(clients) == 16 and {id(client) for client in clients} == {id(clients[0])}
+        assert coding_sea._docker_client() is clients[0]
+    finally:
+        start.abort()  # threads still waiting for a peer that was never started end now
+        for client in {id(client): client for client in clients}.values():
+            client.close()
+        coding_sea._DOCKER_CLIENT = saved

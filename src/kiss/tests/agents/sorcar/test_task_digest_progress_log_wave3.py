@@ -604,6 +604,16 @@ def test_a_here_document_that_creates_the_log_is_replayed_from_its_bash_call(
     echo = f"tee {scratch.as_posix()}/inner/PROGRESS.md <<'EOF'\n{inner}EOF"
     assert tools.Bash(command=echo, description="log") == inner
     assert _log_of(_task(tmp_path, _bash_call(echo, inner), now - 60)) == inner.rstrip()
+    # Nor does one that notes glued on a line follow, and then other text, in the result of
+    # a copy or of any other call: read in one pass (every way to cut the line into notes
+    # was tried, twice the time with each note more: 20 s of this thread's for these).
+    glued = "# Plan\n[exit code: 1]\n" + "Waited on job j1. " * 24 + "\n- keep going\n"
+    (scratch / "glued").mkdir()
+    echo = f"tee {scratch.as_posix()}/glued/PROGRESS.md <<'EOF'\n{glued}EOF"
+    read = [{"type": "tool_call", "name": "Read"}, {"type": "tool_result", "content": glued}]
+    began = time.thread_time()
+    assert _log_of(_task(tmp_path, [*read, *_bash_call(echo, glued)], now - 60)) == glued.rstrip()
+    assert time.thread_time() - began < 2
 
     # Results that do not say the copy was made: the log stays as it was.
     lost = f"cat > {log.as_posix()} <<'EOF'\n# lost\nEOF"
@@ -647,6 +657,7 @@ def test_a_here_document_that_creates_the_log_is_replayed_from_its_bash_call(
         # The note of a sleep spent on a job: on a line of its own, and glued on in older records.
         _bash_call(lost, "[exit code: 1]\n[until 'x': not matched]\nWaited on job j1 (running).\n"),
         _bash_call(lost, "[exit code: 1]Waited on job j1 for up to 60 s instead of sleeping.\n"),
+        _bash_call(lost, "[exit code: 1]\nWaited on job j1 (running).Waited on job j2 (running)."),
         _bash_call(lost.replace("PROGRESS.md", "notes.md"), ""),  # no progress log
         # Shapes the host tool refuses to run: a record of one names no file, or hides commands.
         _bash_call("X=$(pwd); cat > $X/PROGRESS.md <<'EOF'\n# lost\nEOF", ""),

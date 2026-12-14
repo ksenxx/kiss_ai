@@ -150,6 +150,51 @@ function testAFailedRenameExpiresItsRetypedTitle() {
   sendHistory(win, posted, [makeRow({id: 'L', task_id: 5, chat_summary: 'Local'})]);
   assert.strictEqual(title(win, 'L').textContent, 'Local');
   win.close();
+  // Audit 2026-12-13 (W7-11): the rename box, open again while the
+  // bound passes, keeps the expiry's refresh from the title.  Closed
+  // without a new title, by either key, it leaves the stored title and
+  // writes nothing.  A title retyped a second time (`again`) has a
+  // bound of its own: the box closed before that passes leaves the
+  // title, with its expiry armed.
+  for (const [exit, again] of [['Escape', 0], ['Enter', 0], ['Escape', 1]]) {
+    const {win, posted} = openChatsPage();
+    const what = exit + (again ? ', retyped again' : '');
+    const rows = [makeRow({id: 'L', task_id: 5, chat_summary: 'Local'})];
+    freezeClock(win, now);
+    const timers = recordTimers(win, 10100);
+    const later = recordTimers(win, 4100);
+    sendHistory(win, posted, rows);
+    rename(win, 'L', 'Refused title');
+    win.Date.now = () => now + 5000;
+    if (again) rename(win, 'L', 'Refused again');
+    win.Date.now = () => now + 9100;
+    mouse(win, title(win, 'L'), 'dblclick', 2);
+    const box = title(win, 'L').querySelector('input');
+    win.Date.now = () => now + 10100;
+    timers[0].fn();
+    sendHistory(win, posted, rows);
+    assert.strictEqual(title(win, 'L').querySelector('input'), box, 'the box stays');
+    win.Date.now = () => now + 11000;
+    key(win, box, exit);
+    assert.strictEqual(
+      title(win, 'L').textContent,
+      again ? 'Refused again' : 'Local',
+      what + ': BUG - the box put the refused title back for good',
+    );
+    assert.strictEqual(
+      later.length,
+      again,
+      what + ': BUG - the title retyped again has no expiry armed',
+    );
+    if (again) {
+      win.Date.now = () => now + 15100;
+      later[0].fn();
+      sendHistory(win, posted, rows);
+      assert.strictEqual(title(win, 'L').textContent, 'Local', what);
+    }
+    assert.strictEqual(ofType(posted, 'setChatSummary').length, 1 + again, what);
+    win.close();
+  }
   console.log('  ok - a failed rename shows its title for ten seconds only');
 }
 

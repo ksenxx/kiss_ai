@@ -13,7 +13,10 @@
 * F4 — ``_connect_and_resume`` cleaned the replacement connection up
   only when the daemon closed it.  A Stop (``KeyboardInterrupt``)
   landing in the ``resumeSession`` send left the opened, authenticated
-  socket and its reader thread alive for good.  It is closed now.
+  socket and its reader thread alive for good.  It is closed now, and
+  the inbox has it before ``_connect_and_resume`` returns (audit S3-5):
+  handed back for ``reconnect`` to store, it was nobody's to close on
+  the way.
 * F5 — ``_run_ended`` took any ``result`` as proof the task was over,
   so a timeout after a session handoff (``finish(success=False,
   is_continue=True)``) closed the tab of a task still running.  A
@@ -198,8 +201,8 @@ class _RaiseAt:
     """Trace function: raise *error* at the line of *function* holding *text*.
 
     With *command*, only in a frame whose ``cmd`` is of that type.  The
-    frame's connection is kept in :attr:`ws` for the test to inspect
-    (and close, should the client not).
+    frame's connection (its ``ws``, or the one its inbox has) is kept in
+    :attr:`ws` for the test to inspect (and close, should the client not).
     """
 
     def __init__(self, function: Any, text: str, error: BaseException, command: str = "") -> None:
@@ -216,7 +219,8 @@ class _RaiseAt:
             event == "line" and frame.f_lineno == self.line
             and frame.f_locals.get("cmd", {}).get("type", "") == self.command
         ):
-            self.ws = frame.f_locals["ws"]
+            names = frame.f_locals
+            self.ws = names["ws"] if "ws" in names else names["self"].ws
             sys.settrace(None)
             raise self.error
         return self
@@ -313,25 +317,43 @@ def test_the_run_token_echoed_on_a_result_is_no_task_id(
     assert not result.success and result.task_id == task_id, result
 
 
-def test_a_stop_during_the_resume_send_closes_the_replacement_connection(tmp_path: Path) -> None:
-    """F4: a Stop between opening the replacement connection and sending the resume closes it.
+@pytest.mark.parametrize(
+    ("function", "text", "resumes", "stops"),
+    [
+        # opened and authenticated, the resume not sent yet
+        pytest.param(daemon_client._Inbox._connect_and_resume, "local_endpoint.send(ws,", 0, 0,
+                     id="resume-send"),
+        # resumed and being read, the inbox not given it yet
+        pytest.param(daemon_client._Inbox._connect_and_resume, "self.ws, self._frames =", 1, 0,
+                     id="handoff"),
+        # the inbox's: the stop of the abort goes out on it
+        pytest.param(daemon_client._Inbox.reconnect, "self._joiner =", 1, 1, id="handed-over"),
+    ],
+)
+def test_a_stop_while_the_connection_is_replaced_closes_the_replacement(
+    tmp_path: Path, function: Any, text: str, resumes: int, stops: int,
+) -> None:
+    """F4, S3-5: a Stop anywhere between opening the replacement connection and using it closes it.
 
     Before: ``run`` raised the ``KeyboardInterrupt`` but the opened
-    socket (and its reader thread) stayed alive; the daemon never saw
+    socket (and its reader threads) stayed alive; the daemon never saw
     the connection end.
     """
     daemon = _Daemon(tmp_path, "accept")
-    # after the replacement connection was opened and authenticated, before the resume went out
-    stop = _RaiseAt(
-        daemon_client._connect_and_resume, "local_endpoint.send(ws,", KeyboardInterrupt("Stop"))
+    stop = _RaiseAt(function, text, KeyboardInterrupt("Stop"))
+    before = set(threading.enumerate())
     try:
         error, _ = _run(daemon, stop, timeout=30.0, reconnect_seconds=30.0)
         assert isinstance(error, KeyboardInterrupt), repr(error)
-        assert stop.ws is not None, "the Stop did not land at the resume send"
-        assert daemon.resumes == []
+        assert stop.ws is not None, "the Stop did not land"
         assert daemon.reconnect_closed.wait(5), "the replacement connection was left open"
+        assert (len(daemon.resumes), len(daemon.stops)) == (resumes, stops)
         assert stop.ws.state is State.CLOSED
         assert not stop.ws.recv_events_thread.is_alive()
+        for helper in set(threading.enumerate()) - before:
+            if helper.name == "sorcar-local-recv":
+                helper.join(5)
+                assert not helper.is_alive()
     finally:
         if stop.ws is not None:
             stop.ws.close()

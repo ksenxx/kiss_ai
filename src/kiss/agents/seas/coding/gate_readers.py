@@ -850,7 +850,8 @@ def retryable_review_failure(answer: str, error: str) -> bool:
     return not answer.strip()
 
 
-def call_stop_event(seconds: float, done: threading.Event) -> threading.Event:
+def call_stop_event(seconds: float, done: threading.Event,
+                    stop: threading.Event | None = None) -> threading.Event:
     """An event set after *seconds*, or when the calling thread's own stop event is set.
 
     Bound as the stop event of the thread that makes a side call
@@ -861,8 +862,11 @@ def call_stop_event(seconds: float, done: threading.Event) -> threading.Event:
     Args:
         seconds: The deadline.
         done: Set by the caller when the call has ended, which ends the watcher.
+        stop: The event to set instead of a new one: one its owner sets too, to
+            end the call itself.
     """
-    stop = threading.Event()
+    if stop is None:
+        stop = threading.Event()
     threading.Thread(target=_watch_call, name="side-call-deadline", daemon=True,
                      args=(stop, done, stop_signal.get_thread_stop_event(),
                            time.monotonic() + seconds)).start()

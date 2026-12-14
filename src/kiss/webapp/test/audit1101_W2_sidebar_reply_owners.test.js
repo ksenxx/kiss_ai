@@ -45,7 +45,7 @@ const {
   click,
   key,
   byId,
-  showSection,
+  showPane,
   ofType,
   menuItem,
   toast,
@@ -169,7 +169,7 @@ async function main() {
   await test("F1: an earlier job editor's success keeps the newer editor waiting", () => {
     const {win, posted} = makePage();
     send(win, {type: 'daemonStatus', connected: true});
-    showSection(win, 'meta-schedule');
+    showPane(win, 'meta-schedule-tab');
     const jobs = [job('a'), job('b')];
     send(win, {type: 'cronJobs', jobs});
     const list = byId(win, 'meta-schedule-list');
@@ -241,7 +241,7 @@ async function main() {
   await test('F1: the same job saved, cancelled, re-opened and saved again', () => {
     const {win, posted} = makePage();
     send(win, {type: 'daemonStatus', connected: true});
-    showSection(win, 'meta-schedule');
+    showPane(win, 'meta-schedule-tab');
     const jobs = [job('a')];
     send(win, {type: 'cronJobs', jobs});
     const list = byId(win, 'meta-schedule-list');
@@ -292,7 +292,7 @@ async function main() {
   await test('F1: job update replies arriving out of order answer their own editors', () => {
     const {win, posted} = makePage();
     send(win, {type: 'daemonStatus', connected: true});
-    showSection(win, 'meta-schedule');
+    showPane(win, 'meta-schedule-tab');
     const jobs = [job('slow'), job('quick')];
     send(win, {type: 'cronJobs', jobs});
     const list = byId(win, 'meta-schedule-list');
@@ -377,7 +377,7 @@ async function main() {
     const {win, posted} = makePage();
     send(win, {type: 'daemonStatus', connected: true});
     setupMachines(win);
-    showSection(win, 'meta-schedule');
+    showPane(win, 'meta-schedule-tab');
     send(win, {type: 'cronJobs', jobs: [job('a')]});
     const list = byId(win, 'meta-schedule-list');
     let form = editJob(win, 0);
@@ -414,7 +414,7 @@ async function main() {
     const {win, posted} = makePage();
     send(win, {type: 'daemonStatus', connected: true});
     setupMachines(win);
-    showSection(win, 'meta-schedule');
+    showPane(win, 'meta-schedule-tab');
     const jobs = [job('a')];
     send(win, {type: 'cronJobs', jobs});
     const list = byId(win, 'meta-schedule-list');
@@ -477,7 +477,7 @@ async function main() {
     const {win, posted} = makePage();
     send(win, {type: 'daemonStatus', connected: true});
     setupMachines(win);
-    showSection(win, 'meta-schedule');
+    showPane(win, 'meta-schedule-tab');
     const jobs = [job('a')];
     send(win, {type: 'cronJobs', jobs});
     const list = byId(win, 'meta-schedule-list');
@@ -911,7 +911,9 @@ async function main() {
   // does not dismiss it) opens its file for the chat it was opened in,
   // as the menu's New File and Compare items already did; an owner
   // closed meanwhile opens nothing.  The three items used to open the
-  // file for whichever chat was on screen at the click.
+  // file for whichever chat was on screen at the click.  The keyboard
+  // stays in the menu meanwhile: the composer used to take the focus,
+  // so Enter submitted its draft instead of running the menu's item.
   await test('a file menu left open opens for the chat it was opened in', () => {
     const twoChats = () => {
       const page = makePage();
@@ -969,6 +971,8 @@ async function main() {
       },
     };
     const menuOpen = win => !byId(win, 'sidebar-context-menu').hidden;
+    const menuHasKeys = win =>
+      byId(win, 'sidebar-context-menu').contains(win.document.activeElement);
     for (const [name, open] of Object.entries(openers)) {
       // Another chat takes the screen; the owner stays open.
       let {win, posted} = twoChats();
@@ -977,6 +981,7 @@ async function main() {
       let before = ofType(posted, 'openFile').length;
       win._testApi.switchToTab('b1');
       assert.ok(menuOpen(win), name + ': setup: the menu stayed open');
+      assert.ok(menuHasKeys(win), name + ': BUG: the composer took the keys');
       click(win, item);
       const owners = ofType(posted, 'openFile')
         .slice(before)
@@ -993,6 +998,7 @@ async function main() {
       before = ofType(posted, 'openFile').length;
       send(win, {type: 'tabs_state', tabs: tabsOf('b1')});
       assert.ok(menuOpen(win), name + ': setup: the menu stayed open');
+      assert.ok(menuHasKeys(win), name + ': BUG: the composer took the keys');
       click(win, item);
       assert.strictEqual(
         ofType(posted, 'openFile').length,

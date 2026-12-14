@@ -37,7 +37,8 @@ class TolerantMatch:
         indent: The leading whitespace every non-blank line of the file
             carries beyond the old string's line (uniformly), ``""`` when
             the lines do not differ that way; :func:`reindent` adds it to
-            the replacement.
+            the replacement.  Of the only match: ``""`` for each of
+            several, none of which is applied.
     """
 
     start: int
@@ -92,6 +93,36 @@ def _extra_indent(file_lines: list[str], old_lines: list[str]) -> str:
     return extra or ""
 
 
+def _runs(lines: list[str], wanted: list[str]) -> list[int]:
+    """Return each index of *lines* where a run equal to *wanted* starts, overlapping ones too.
+
+    Knuth-Morris-Pratt: a line that ends a partial run is compared with
+    the lines of *wanted* the run's own start allows next, never with
+    the whole of *wanted* at every index (the product of the two
+    lengths in a text of repeated lines).
+    """
+    # fallback[i]: how many lines of ``wanted`` a run of ``i + 1`` of them still ends with
+    fallback = [0] * len(wanted)
+    matched = 0
+    for index in range(1, len(wanted)):
+        while matched and wanted[index] != wanted[matched]:
+            matched = fallback[matched - 1]
+        if wanted[index] == wanted[matched]:
+            matched += 1
+        fallback[index] = matched
+    starts = []
+    matched = 0
+    for index, line in enumerate(lines):
+        while matched and line != wanted[matched]:
+            matched = fallback[matched - 1]
+        if line == wanted[matched]:
+            matched += 1
+        if matched == len(wanted):
+            starts.append(index - matched + 1)
+            matched = fallback[matched - 1]
+    return starts
+
+
 def tolerant_matches(text: str, old: str) -> list[TolerantMatch]:
     """Return every place *old* matches *text* line by line, whitespace aside.
 
@@ -99,7 +130,9 @@ def tolerant_matches(text: str, old: str) -> list[TolerantMatch]:
     :func:`normalize_line` forms equal the old string's, in order.  Its
     span is the original text of those lines, the last line's terminator
     included only when *old* ends with one (so ``old_string="x = 1"``
-    keeps the file line's newline, as the verbatim match would).
+    keeps the file line's newline, as the verbatim match would).  The
+    work is linear in the two texts, whatever the number of matches:
+    the ``Edit`` tools call this under the lock of every write.
 
     Args:
         text: The file's text.
@@ -113,21 +146,24 @@ def tolerant_matches(text: str, old: str) -> list[TolerantMatch]:
     if not old_lines:
         return []
     file_lines = split_lines(text)
-    wanted = [normalize_line(line) for line in old_lines]
-    normalized = [normalize_line(line) for line in file_lines]
+    starts = _runs(
+        [normalize_line(line) for line in file_lines],
+        [normalize_line(line) for line in old_lines],
+    )
     offsets = [0]
     for line in file_lines:
         offsets.append(offsets[-1] + len(line))
+    count = len(old_lines)
+    indent = ""
+    if len(starts) == 1:
+        indent = _extra_indent(file_lines[starts[0] : starts[0] + count], old_lines)
     matches = []
-    count = len(wanted)
-    for index in range(len(file_lines) - count + 1):
-        if normalized[index : index + count] != wanted:
-            continue
-        window = file_lines[index : index + count]
+    for index in starts:
         end = offsets[index + count]
         if not old.endswith("\n"):
-            end -= len(window[-1]) - len(window[-1].rstrip("\r\n"))
-        matches.append(TolerantMatch(offsets[index], end, _extra_indent(window, old_lines)))
+            last = file_lines[index + count - 1]
+            end -= len(last) - len(last.rstrip("\r\n"))
+        matches.append(TolerantMatch(offsets[index], end, indent))
     return matches
 
 

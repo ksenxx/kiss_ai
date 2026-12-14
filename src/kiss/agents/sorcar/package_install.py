@@ -23,6 +23,7 @@ remembered, with the installs of skills
 from __future__ import annotations
 
 import dataclasses
+import errno
 import json
 import logging
 import os
@@ -38,6 +39,8 @@ from kiss.agents.sorcar.package_check import check_package
 from kiss.agents.sorcar.packages import (
     INSTALL_RECORD,
     KINDS,
+    LOCK_SECONDS,
+    MANIFESTS,
     NAME_RE,
     SETTINGS_FILE,
     Package,
@@ -47,6 +50,7 @@ from kiss.agents.sorcar.packages import (
     missing_files,
     missing_variables,
     packages_dir,
+    packages_lock,
 )
 from kiss.agents.sorcar.skill_check import CheckError, _one_line
 from kiss.agents.sorcar.skill_install import (
@@ -55,13 +59,14 @@ from kiss.agents.sorcar.skill_install import (
     _end,
     _installed,
     _refusal,
-    _remove,
     _reviewed,
     _shown,
     _staged_files,
 )
 from kiss.agents.sorcar.skill_registry import RegistryError
 from kiss.agents.sorcar.skill_rules import Finding
+from kiss.agents.sorcar.useful_tools import _open_regular, _unstopped
+from kiss.core.file_lock import exclusive_file_lock
 
 logger = logging.getLogger(__name__)
 
@@ -73,9 +78,6 @@ _MAX_RECORD_BYTES = 4096
 _MAX_FINDINGS = 200
 # The most names one phrase lists.
 _MAX_LISTED = 10
-# Where a plugin's manifest is, as packages.py looks for it; the entry
-# of a marketplace is written as the second (:func:`_take_entry`).
-_PLUGIN_MANIFESTS = (".claude-plugin/plugin.json", "plugin.json")
 # What the agent takes from a package besides its instructions, as
 # (one of them, several of them), in the order of a summary.
 _PARTS = {
@@ -93,17 +95,40 @@ def _listed(items: Sequence[str]) -> str:
     return ", ".join(named)
 
 
+@_unstopped
+def _record_start(path: Path) -> bytes:
+    """Return the first bytes of the install record *path*: one more than a record has at most.
+
+    They are read from a descriptor that is a regular file's, opened
+    without blocking (a named pipe as the record would hold the reply
+    for good), and no more of the file is read, whatever took the
+    record's place or was added to it since anything looked at it.
+
+    Raises:
+        OSError: No regular file is there to read.
+    """
+    fd = _open_regular(path, os.O_RDONLY)
+    if fd is None:
+        raise OSError(errno.EINVAL, "not a regular file", str(path))
+    with open(fd, "rb") as file:
+        return file.read(_MAX_RECORD_BYTES + 1)
+
+
 def _recorded(root: Path) -> tuple[str, str, str]:
     """Return where the package in the folder *root* was installed from.
 
     Returns:
         ``(repo, ref, path)`` as its install wrote them into
         :data:`~kiss.agents.sorcar.packages.INSTALL_RECORD`; three
-        empty strings without a record of such a place.
+        empty strings without a record of such a place: one that is
+        no regular file, or is longer than :data:`_MAX_RECORD_BYTES`,
+        is none.
     """
     try:
-        with open(root / INSTALL_RECORD, "rb") as file:
-            record = json.loads(file.read(_MAX_RECORD_BYTES))
+        start = _record_start(root / INSTALL_RECORD)
+        if len(start) > _MAX_RECORD_BYTES:
+            return "", "", ""
+        record = json.loads(start)
         repo, ref, path = record["repo"], record["ref"], record["path"]
     # RecursionError: a record of nothing but opening brackets.
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
@@ -211,11 +236,13 @@ def search_reply(kind: str, query: str) -> dict[str, Any]:
 
 def _reply(
     kind: str, package: str, status: str, name: str, message: str, findings: list[Finding],
+    review: str = "",
 ) -> dict[str, Any]:
-    """Return the ``packageInstall`` event."""
+    """Return the ``packageInstall`` event; a ``review`` one names itself (``_refusal``)."""
     return {
         "type": "packageInstall", "kind": kind, "id": package, "status": status, "name": name,
         "message": message, "findings": [dataclasses.asdict(finding) for finding in findings],
+        **({"review": review} if status == "review" else {}),
     }
 
 
@@ -251,36 +278,44 @@ def _without_reserved(folder: Path) -> list[str]:
     return removed
 
 
-def _take_entry(folder: Path, repo: str, ref: str, path: str, name: str) -> None:
+def _take_entry(folder: Path, package: str, repo: str, ref: str, path: str, name: str) -> None:
     """Give the unpacked plugin in *folder* the manifest its marketplace has for it, if it has none.
 
     A plugin without a manifest of its own has the entry of its
     marketplace as one
     (:func:`~kiss.agents.sorcar.package_registry.entry_manifest`): only
     the entry says where its skills are, or which MCP servers it has.
-    Written before the plugin is read, the entry is checked, and
+    The marketplace is the one its row was found in, where the row
+    says so
+    (:func:`~kiss.agents.sorcar.package_registry.declaring_marketplace`).
+    Written before the plugin is read (as ``plugin.json``, the second
+    place a plugin's manifest is looked for), the entry is checked, and
     counted in what a review is about, as the plugin's own files are.
 
     Args:
         folder: The unpacked plugin.
+        package: The ``id`` of its row.
         repo: The repository, ``ref`` the version and ``path`` the
             folder it was unpacked from, ``name`` the name of its row.
     """
-    if any(os.path.lexists(folder / manifest) for manifest in _PLUGIN_MANIFESTS):
+    manifests = MANIFESTS["plugin"]
+    if any(os.path.lexists(folder / manifest) for manifest in manifests):
         return
-    entry = package_registry.entry_manifest(repo, ref, path, name)
+    marketplace = package_registry.declaring_marketplace(package, "plugin", repo, ref, path, name)
+    entry = package_registry.entry_manifest(repo, ref, path, name, marketplace)
     if entry:
-        (folder / _PLUGIN_MANIFESTS[1]).write_text(json.dumps(entry), encoding="utf-8")
+        (folder / manifests[1]).write_text(json.dumps(entry), encoding="utf-8")
 
 
 def _install(
-    kind: str, package: str, key: str, repo: str, ref: str, path: str, name: str, force: bool,
+    kind: str, package: str, key: str, repo: str, ref: str, path: str, name: str, review: str,
 ) -> dict[str, Any]:
     """Download, check and install one package; see :func:`install_reply`.
 
     Raises:
-        OSError: The packages folder cannot be written, or a package
-            of the name appeared in it while this one was checked.
+        OSError: The packages folder cannot be written, a package of
+            the name appeared in it while this one was checked, or
+            the packages' lock stayed held (``LOCK_SECONDS``).
     """
     directory = packages_dir(kind)
     taken = "The {} {} is already installed."
@@ -295,33 +330,35 @@ def _install(
             folder, left_out = package_registry.fetch_package(repo, ref, path, Path(staging), kind)
             left_out += _without_reserved(folder)
             if kind == "plugin":
-                _take_entry(folder, repo, ref, path, name)
+                _take_entry(folder, package, repo, ref, path, name)
             staged = load_package(kind, folder, name)
             name = staged.name  # its own, which the row's may not be
             if os.path.lexists(directory / name):
                 return _reply(kind, package, "error", name, taken.format(kind, name), [])
             files = _staged_files(folder)
             digest = _digest(files)
-            findings = _reviewed(key, digest, force)
+            findings = _reviewed(key, digest, review)
             approved = findings is not None
             if findings is None:
                 findings = _most_severe(check_package(staged, files, left_out))
         except (RegistryError, PackageError, CheckError) as error:
             return _reply(kind, package, "error", name, str(error), [])
-        status, message = _refusal(key, name, digest, force, approved, findings)
+        status, message, asked = _refusal(key, name, digest, review, approved, findings)
         if not status:
             record = {"repo": repo, "ref": ref, "path": path}
             (folder / INSTALL_RECORD).write_text(json.dumps(record), encoding="utf-8")
             # Fails when a file or a folder with files took the name
             # while the check ran; an empty folder is replaced, and
-            # nothing is lost with it.
-            os.rename(folder, directory / name)
+            # nothing is lost with it.  Under the lock of who reads a
+            # package again (packages_lock): no package, or this one whole.
+            with exclusive_file_lock(packages_lock(kind), timeout=LOCK_SECONDS):
+                os.rename(folder, directory / name)
             status, message = "installed", _installed(name, approved)
-    return _reply(kind, package, status, name, message, findings)
+    return _reply(kind, package, status, name, message, findings, asked)
 
 
 def install_reply(
-    kind: str, package: str, repo: str, ref: str, path: str, name: str, force: bool,
+    kind: str, package: str, repo: str, ref: str, path: str, name: str, review: str,
 ) -> dict[str, Any]:
     """Install the package of one search row; return the ``packageInstall`` event.
 
@@ -329,24 +366,31 @@ def install_reply(
     staging folder beside the installed packages, read as a package and
     checked; when the check allows it, it is renamed to the package's
     own name.  The MCP servers of a package are findings of the check,
-    so a package that has one is installed only with *force*.
+    so a package that has one is installed only when the user answers
+    the ``review`` reply about it (*review*).
 
     Args:
         kind: ``"extension"`` or ``"plugin"``.
-        package: The row's ``id``, returned as the reply's ``id``.
+        package: The row's ``id``, returned as the reply's ``id``; it
+            says which marketplace a plugin was found in when a query
+            named that marketplace.
         repo: The row's GitHub repository, ``owner/repo``.
         ref: The row's commit, tag or branch, ``""`` for the default branch.
         path: The row's folder in the repository, ``""`` for its root.
         name: The row's name: the name of a plugin whose manifest
             gives none.
-        force: Install what the last ``review`` reply about this row
-            was about: files that changed since are checked first.
+        review: The user's answer to a ``review`` reply, that reply's
+            ``review`` (``""`` answers none): install what the reply
+            was about.  Files that changed since, or that the last
+            ``review`` reply about this row was not about, are checked
+            first.
 
     Returns:
         ``{"type": "packageInstall", "kind", "id", "status", "name",
         "message", "findings"}``.  ``status`` is ``installed``,
-        ``review`` (nothing was installed; a ``force`` request installs
-        it), ``blocked`` (never installed) or ``error`` (unknown kind,
+        ``review`` (nothing was installed; the reply also has
+        ``review``, and a request that names it installs the package),
+        ``blocked`` (never installed) or ``error`` (unknown kind,
         row or repository, a repository that is no package of the
         kind, a name that is installed already, a busy installer, a
         check that could not run); ``name`` is the package's own once
@@ -368,7 +412,7 @@ def install_reply(
     if busy:
         return _reply(kind, package, "error", name, busy, [])
     try:
-        reply = _install(kind, package, key, repo, ref, path, name, force)
+        reply = _install(kind, package, key, repo, ref, path, name, review)
     # Whatever fails (a packages folder that cannot be written, a bug
     # in a check), nothing was installed and the page is told so.
     except Exception as error:  # noqa: BLE001
@@ -379,6 +423,44 @@ def install_reply(
         _end(key)
     logger.info("%s install %s: %s (%s)", kind, key, reply["status"], reply["message"])
     return reply
+
+
+def _take_out(kind: str, name: str) -> Path | None:
+    """Move the installed *kind* package *name* out of the folder of its kind.
+
+    The package is looked for and moved under one lock
+    (:func:`~kiss.agents.sorcar.packages.packages_lock`), which every
+    delete of the kind takes, in whichever process, and none waits
+    for: a delete that waited would look for its package only once
+    the other one is done, and take the one installed under the name
+    since.  The move is one rename (of the link, for a package that
+    is a symbolic link), so nothing reads half a package, and no
+    install takes the name before it: a rename onto a folder with
+    files fails.
+
+    Returns:
+        The hidden folder beside the packages that now holds it and
+        nothing else, for the caller to remove; ``None`` when no
+        installed package has the name.
+
+    Raises:
+        OSError: The package could not be moved, and is where it was;
+            or the lock is held (another delete is looking for its
+            package, a task is making a plugin's data folder).
+    """
+    directory = packages_dir(kind)
+    with exclusive_file_lock(packages_lock(kind), blocking=False) as alone:
+        if not alone:
+            raise OSError(f"the {kind}s are being changed; try again")
+        if name not in {package.name for package in installed_packages(kind)}:
+            return None
+        taken = Path(tempfile.mkdtemp(dir=directory, prefix=".deleting-"))
+        try:
+            os.rename(directory / name, taken / name)
+        except OSError:
+            taken.rmdir()
+            raise
+    return taken
 
 
 def delete_reply(kind: str, name: str) -> dict[str, Any]:
@@ -393,19 +475,22 @@ def delete_reply(kind: str, name: str) -> dict[str, Any]:
         ``ok`` when the package's folder was removed (a symbolic link
         is unlinked, what it names is left alone), else ``message``
         says why not: another *kind*, no installed package of the
-        name, or a folder that could not be removed.
+        name, or a folder that could not be removed.  The package is
+        first moved out of the folder of its kind (:func:`_take_out`):
+        one that cannot be moved stays installed, whole; what cannot
+        be removed of one that was moved stays in the hidden folder
+        the message names, and is no package any more.
     """
     ok = False
     if kind not in KINDS:
         message = _NOT_A_KIND
-    elif not NAME_RE.fullmatch(name) or name not in {
-        package.name for package in installed_packages(kind)
-    }:
-        message = f"There is no {kind} named {_one_line(name, 80)} to delete."
     else:
+        message = f"There is no {kind} named {_one_line(name, 80)} to delete."
         try:
-            _remove(packages_dir(kind) / name)
-            ok, message = True, f"Deleted the {kind} {name}."
+            taken = _take_out(kind, name) if NAME_RE.fullmatch(name) else None
+            if taken is not None:
+                shutil.rmtree(taken)
+                ok, message = True, f"Deleted the {kind} {name}."
         except OSError as error:
             message = f"The {kind} {name} could not be deleted ({error})."
     logger.info("%s delete %s: %s", kind, _one_line(name, 80), message)

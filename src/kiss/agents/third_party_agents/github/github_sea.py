@@ -38,6 +38,8 @@ import json
 import logging
 import os
 import threading
+import time
+from datetime import datetime
 from typing import Any
 from urllib.parse import quote
 
@@ -49,7 +51,9 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     ChannelConfig,
     ToolMethodBackend,
     channel_main,
-    save_json_config,
+    clear_enrollment,
+    dump_bounded,
+    enroll_credential,
 )
 from kiss.agents.third_party_agents._device_auth import (
     FOLLOW_ITS_INSTRUCTIONS,
@@ -70,6 +74,7 @@ from kiss.core.config import kiss_home
 logger = logging.getLogger(__name__)
 
 _TIMEOUT = 30
+_READ_ONLY = "GitHub agent is in read-only mode"
 _JSON_ACCEPT = "application/vnd.github+json"
 _DIFF_ACCEPT = "application/vnd.github.v3.diff"
 _RAW_ACCEPT = "application/vnd.github.raw+json"
@@ -327,6 +332,31 @@ def _condense_commit(commit: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _notification_message(thread: dict[str, Any]) -> dict[str, Any]:
+    """Turn a notification thread of the GitHub API into a ``recent_messages`` entry.
+
+    Args:
+        thread: One object of ``GET /notifications``.
+
+    Returns:
+        ``{"time", "sender", "where", "text", "mine"}``: when the thread
+        was last updated, the repository, and its subject with the
+        reason GitHub notified the user (``review_requested``,
+        ``mention``, ``assign``, ``ci_activity``, ...).  A notification
+        names no author.  The text of a thread without a subject title
+        is empty, so the collector drops it.
+    """
+    subject = thread.get("subject") or {}
+    title = subject.get("title")
+    return {
+        "time": datetime.fromisoformat(thread["updated_at"]).timestamp(),
+        "sender": "",
+        "where": (thread.get("repository") or {}).get("full_name", ""),
+        "text": f"{subject.get('type', '')}: {title} ({thread.get('reason', '')})" if title else "",
+        "mine": False,
+    }
+
+
 class GitHubChannelBackend(ToolMethodBackend):
     """Channel backend for the GitHub REST API.
 
@@ -344,8 +374,26 @@ class GitHubChannelBackend(ToolMethodBackend):
         self._lazy_muse: bool = False
         self._read_only: bool = False
         self._wire_lock = threading.Lock()
+        # One request at a time, and none while a sign-in is put in place (``_publish``).
         self._request_lock = threading.Lock()
         self._connection_info: str = ""
+
+    def _publish(self, token: str, read_only: bool, http: Any = None) -> None:
+        """Put a credential and its mode in place as the one connection requests use.
+
+        Under the lock a request is checked and sent under, so no
+        request goes out with the token of one sign-in and the mode of
+        another.
+
+        Args:
+            token: The access token or its Muse surrogate ("" once cleared).
+            read_only: Whether the sign-in blocks every write.
+            http: The transport of the requests; None keeps the one in place.
+        """
+        with self._request_lock:
+            self._token, self._read_only = token, read_only
+            if http is not None:
+                self._http = http
 
     def _wire_deferred(self) -> bool:
         """Run the Muse wiring :class:`GitHubAgent` deferred, once, before the first request.
@@ -399,27 +447,26 @@ class GitHubChannelBackend(ToolMethodBackend):
             if not surrogate:
                 self._connection_info = "No GitHub credential in the Muse vault or config."
                 return False
-            self._token = surrogate
-            self._http = MuseBoundarySession("github")
             # The credential lives in the vault now; scrub any plaintext
             # copy left in the legacy config (read_only survives).
             _config.scrub_secrets(("token",))
             # The read_only flag lives in config.json; read it leniently
             # so it survives after the token key is migrated out.
-            self._read_only = _relaxed_config().get("read_only", "false") == "true"
-            # Published last: a request that sees ``_muse`` set sees the
+            read_only = _relaxed_config().get("read_only", "false") == "true"
+            self._publish(surrogate, read_only, MuseBoundarySession("github"))
+            # Set last: a request that sees ``_muse`` set sees the
             # whole wired state (see ``_wire_deferred``).
             self._muse = True
-            mode = "read-only" if self._read_only else "read-write"
+            mode = "read-only" if read_only else "read-write"
             self._connection_info = f"GitHub configured ({mode}, Muse-auth)."
             return True
         cfg = _config.load()
         if not cfg:
             self._connection_info = "No GitHub config found."
             return False
-        self._token = cfg["token"]
-        self._read_only = cfg.get("read_only", "false") == "true"
-        mode = "read-only" if self._read_only else "read-write"
+        read_only = cfg.get("read_only", "false") == "true"
+        self._publish(cfg["token"], read_only)
+        mode = "read-only" if read_only else "read-write"
         self._connection_info = f"GitHub configured ({mode})."
         return True
 
@@ -445,18 +492,23 @@ class GitHubChannelBackend(ToolMethodBackend):
         Returns:
             ``(data, "")`` on success — *data* is the decoded JSON (or
             raw text for the diff/raw media types and non-JSON
-            responses) — or ``(None, error)`` on an HTTP error status
-            (or when Muse-auth is on and no GitHub credential can be wired).
+            responses) — or ``(None, error)`` on an HTTP error status,
+            when Muse-auth is on and no GitHub credential can be wired,
+            or when a write is asked of a read-only sign-in.
         """
         if not self._wire_deferred():
             return None, self._connection_info
         url = self._base_url.rstrip("/") + path
-        headers = {
-            "Authorization": f"Bearer {self._token}",
-            "Accept": accept,
-            "X-GitHub-Api-Version": "2022-11-28",
-        }
         with self._request_lock:
+            # Checked on the sign-in the request is sent with: one put in place
+            # since the tool's own check may have changed the mode.
+            if self._read_only and method != "GET":
+                return None, _READ_ONLY
+            headers = {
+                "Authorization": f"Bearer {self._token}",
+                "Accept": accept,
+                "X-GitHub-Api-Version": "2022-11-28",
+            }
             resp = self._http.request(
                 method, url, headers=headers, params=params, json=payload, timeout=_TIMEOUT
             )
@@ -470,15 +522,47 @@ class GitHubChannelBackend(ToolMethodBackend):
             return resp.text, ""
 
     def _read_only_error(self) -> str | None:
-        """Return the read-only refusal, or None when writes are allowed.
+        """Return the refusal of a write tool, or None when writes are allowed.
 
         Returns:
-            An ``{"ok": false, ...}`` JSON string when read-only mode is
-            enabled, otherwise None.
+            An ``{"ok": false, ...}`` JSON string when the backend cannot
+            be wired or its sign-in is read-only, otherwise None.
         """
+        # The wiring loads the mode: check the one the request will run under.
+        if not self._wire_deferred():
+            return json.dumps({"ok": False, "error": self._connection_info})
         if self._read_only:
-            return json.dumps({"ok": False, "error": "GitHub agent is in read-only mode"})
+            return json.dumps({"ok": False, "error": _READ_ONLY})
         return None
+
+    def recent_messages(self, since: float, limit: int) -> list[dict[str, Any]]:
+        """List the user's notifications that GitHub updated since *since*.
+
+        ``GET /notifications`` with ``all=true`` returns the read ones
+        too and marks nothing as read: review requests, mentions,
+        assignments, CI results and activity on watched threads.
+
+        Args:
+            since: Epoch seconds from which notifications are wanted.
+            limit: Most notifications to return (GitHub serves 50 per call).
+
+        Returns:
+            ``{"time", "sender", "where", "text", "mine"}`` dicts, newest
+            first (see :func:`_notification_message`).
+
+        Raises:
+            RuntimeError: GitHub refused the request, or no credential
+                is stored.
+        """
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(since))
+        data, err = self._api(
+            "GET",
+            "/notifications",
+            params={"all": "true", "since": stamp, "per_page": min(limit, 50)},
+        )
+        if err:
+            raise RuntimeError(err)
+        return [_notification_message(thread) for thread in data]
 
     # ------------------------------------------------------------------
     # Read tools
@@ -533,9 +617,10 @@ class GitHubChannelBackend(ToolMethodBackend):
             if err:
                 return json.dumps({"ok": False, "error": err})
             repos = [_condense_repo(r) for r in data.get("items", [])]
-            return json.dumps(
-                {"ok": True, "total_count": data.get("total_count", 0), "repositories": repos}
-            )[:_MAX_OUTPUT]
+            return dump_bounded(
+                {"ok": True, "total_count": data.get("total_count", 0), "repositories": repos},
+                indent=None,
+            )
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -599,9 +684,9 @@ class GitHubChannelBackend(ToolMethodBackend):
             )
             if err:
                 return json.dumps({"ok": False, "error": err})
-            return json.dumps({"ok": True, "issues": [_condense_issue(i) for i in data]})[
-                :_MAX_OUTPUT
-            ]
+            return dump_bounded(
+                {"ok": True, "issues": [_condense_issue(i) for i in data]}, indent=None
+            )
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -667,7 +752,7 @@ class GitHubChannelBackend(ToolMethodBackend):
                 }
                 for c in data
             ]
-            return json.dumps({"ok": True, "comments": comments})[:_MAX_OUTPUT]
+            return dump_bounded({"ok": True, "comments": comments}, indent=None)
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -693,9 +778,10 @@ class GitHubChannelBackend(ToolMethodBackend):
             if err:
                 return json.dumps({"ok": False, "error": err})
             issues = [_condense_issue(i) for i in data.get("items", [])]
-            return json.dumps(
-                {"ok": True, "total_count": data.get("total_count", 0), "issues": issues}
-            )[:_MAX_OUTPUT]
+            return dump_bounded(
+                {"ok": True, "total_count": data.get("total_count", 0), "issues": issues},
+                indent=None,
+            )
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -729,9 +815,10 @@ class GitHubChannelBackend(ToolMethodBackend):
                 }
                 for item in data.get("items", [])
             ]
-            return json.dumps(
-                {"ok": True, "total_count": data.get("total_count", 0), "matches": matches}
-            )[:_MAX_OUTPUT]
+            return dump_bounded(
+                {"ok": True, "total_count": data.get("total_count", 0), "matches": matches},
+                indent=None,
+            )
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -763,9 +850,9 @@ class GitHubChannelBackend(ToolMethodBackend):
             )
             if err:
                 return json.dumps({"ok": False, "error": err})
-            return json.dumps({"ok": True, "pull_requests": [_condense_issue(p) for p in data]})[
-                :_MAX_OUTPUT
-            ]
+            return dump_bounded(
+                {"ok": True, "pull_requests": [_condense_issue(p) for p in data]}, indent=None
+            )
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -872,17 +959,18 @@ class GitHubChannelBackend(ToolMethodBackend):
                     }
                     for e in data
                 ]
-                return json.dumps({"ok": True, "directory": entries})[:_MAX_OUTPUT]
+                return dump_bounded({"ok": True, "directory": entries}, indent=None)
             if data.get("encoding") == "base64":
                 text = base64.b64decode(data.get("content", "")).decode("utf-8", errors="replace")
-                return json.dumps(
+                return dump_bounded(
                     {
                         "ok": True,
                         "path": data.get("path", ""),
                         "size": data.get("size", 0),
                         "content": text,
-                    }
-                )[:_MAX_OUTPUT]
+                    },
+                    indent=None,
+                )
             if data.get("encoding") == "none":
                 # Files 1-100 MB: the contents API omits the inline
                 # content, so re-fetch the raw text directly.
@@ -947,9 +1035,9 @@ class GitHubChannelBackend(ToolMethodBackend):
             )
             if err:
                 return json.dumps({"ok": False, "error": err})
-            return json.dumps({"ok": True, "commits": [_condense_commit(c) for c in data]})[
-                :_MAX_OUTPUT
-            ]
+            return dump_bounded(
+                {"ok": True, "commits": [_condense_commit(c) for c in data]}, indent=None
+            )
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -985,7 +1073,7 @@ class GitHubChannelBackend(ToolMethodBackend):
                 }
                 for b in data
             ]
-            return json.dumps({"ok": True, "branches": branches})[:_MAX_OUTPUT]
+            return dump_bounded({"ok": True, "branches": branches}, indent=None)
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -1369,21 +1457,19 @@ class GitHubAgent(BaseChannelAgent):
                 return json.dumps({"ok": False, "error": f"GitHub rejected the new token: {error}"})
             try:
                 if muse_auth_enabled():
-                    from kiss.agents.third_party_agents.muse_auth.client import (
-                        store_credentials,
-                    )
-
                     meta = dict(_relaxed_config())
                     meta.pop("token", None)
                     meta.pop("oauth_client_id", None)
                     meta["read_only"] = "true" if read_only else "false"
-                    save_json_config(_config.path, meta)
-                    # The store atomically replaces any previous vault
-                    # entry; no clear-then-store window.
-                    store_credentials(
+                    # One enrollment: a store the vault refuses leaves the
+                    # previous settings in place, and the store atomically
+                    # replaces any previous vault entry.
+                    enroll_credential(
+                        _config.path,
+                        meta,
                         "github",
                         grant.vault_credential(session.provider.token_url, session.client_id),
-                        _split_granted_scopes(grant.scope),
+                        scopes=tuple(_split_granted_scopes(grant.scope)),
                     )
                     if not agent._backend.connect():
                         raise RuntimeError(agent._backend._connection_info)
@@ -1394,8 +1480,7 @@ class GitHubAgent(BaseChannelAgent):
                             "read_only": "true" if read_only else "false",
                         }
                     )
-                    agent._backend._token = grant.access_token
-                    agent._backend._read_only = read_only
+                    agent._backend._publish(grant.access_token, read_only)
             except Exception as e:
                 return json.dumps({"ok": False, "error": f"failed to store the GitHub token: {e}"})
             return json.dumps(
@@ -1415,15 +1500,8 @@ class GitHubAgent(BaseChannelAgent):
                 Status message.
             """
             ConsentSession.cancel_active("github")
-            _config.clear()
-            agent._backend._token = ""
-            agent._backend._read_only = False
-            from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
-
-            if muse_auth_enabled():
-                from kiss.agents.third_party_agents.muse_auth.client import clear_credentials
-
-                clear_credentials("github")
+            clear_enrollment(_config.path, "github")
+            agent._backend._publish("", False)
             return "GitHub configuration cleared."
 
         return [check_github_auth, authenticate_github, finish_github_auth, clear_github_auth]

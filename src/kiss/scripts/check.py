@@ -14,6 +14,7 @@ import os
 import queue
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -331,8 +332,29 @@ def stage_env(root: Path = PROJECT_ROOT) -> dict[str, str] | None:
             "UV_PROJECT_ENVIRONMENT": environment}
 
 
+PRIVATE_TREE = "singularity"
+"""The folder of the private features, a Python package that a checkout may
+hold next to ``src/`` and a release does not (``kiss.core.singularity.PACKAGE``,
+spelled here like :data:`WORKTREES_DIR`)."""
+
+
+def checked_trees(root: Path = PROJECT_ROOT) -> list[str]:
+    """The source trees of the checkout at *root* that the lint and the type checkers are given.
+
+    ``src/`` and, in a checkout that has the private features, their
+    package ``singularity/``.  mypy and pyright name its modules
+    ``singularity.*``, as its own imports do: the folder above the
+    package, the root, has no ``__init__.py`` and so is their base.
+
+    Args:
+        root: The project root the check runs on.
+    """
+    private = (root / PRIVATE_TREE / "__init__.py").is_file()
+    return ["src/", f"{PRIVATE_TREE}/"] if private else ["src/"]
+
+
 FIXERS: list[tuple[list[str], str]] = [
-    (uv_run("ruff", "check", "--fix", "src/"), "Auto-fix lint (ruff check --fix)"),
+    (uv_run("ruff", "check", "--fix", *checked_trees()), "Auto-fix lint (ruff check --fix)"),
 ]
 """The auto-fixers ``--fix`` runs before the checks: what they fix never
 reaches the digest, so the digest holds only what a hand must fix.
@@ -358,7 +380,8 @@ CACHE_FILE = (
     / f"check-cache-{hashlib.sha256(os.fsencode(PROJECT_ROOT.resolve())).hexdigest()[:12]}.json"
 )
 """Where the last run's verdict is kept, keyed by a fingerprint of the
-sources: a repeat run on an unchanged tree prints the kept digest
+sources and the stages of the run (:func:`verdict_key`): a repeat run
+of the same stages on an unchanged tree prints the kept digest
 instead of spending two minutes to recompute it (the 2026-10-24 audit
 counted 16 check runs where six were needed).  The file is in the
 agents' temp directory, ``<OS temp dir>/kiss-tmp``, never in the
@@ -384,38 +407,64 @@ verdict: the root files the checks read their rules from, and the pages
 here like :data:`WORKTREES_DIR`; a test holds the two lists together)."""
 
 
+def _file_line(path: Path, name: str) -> bytes:
+    """Return the fingerprint's line for the file *path*: *name*, its size and its mtime.
+
+    Nothing for what is no regular file, or no longer there: the file is
+    looked at once, so one removed meanwhile is a file the tree has not.
+    The name is written as the file system has it: one that is not UTF-8
+    is no text to encode.
+    """
+    try:
+        status = path.stat()
+    except OSError:
+        return b""
+    if not stat.S_ISREG(status.st_mode):
+        return b""
+    return os.fsencode(f"{name}:{status.st_size}:{status.st_mtime_ns}\n")
+
+
 def tree_fingerprint(root: Path = PROJECT_ROOT) -> str:
     """Return a hash of the path, size and mtime of every source file under *root*.
 
     Covers the source trees ``src/`` and ``projects/`` (the type checkers
-    follow the imports of ``src/`` into the packages of ``projects/``) and
-    the files outside them that the checks read
-    (:data:`CHECK_CONFIG_FILES`); caches, ``node_modules`` and ``tmp/``
-    are skipped.
+    follow the imports of ``src/`` into the packages of ``projects/``),
+    ``singularity/`` in a checkout that has the private features
+    (:func:`checked_trees`), and the files outside them that the checks
+    read (:data:`CHECK_CONFIG_FILES`); caches, ``node_modules`` and
+    ``tmp/`` are skipped.
 
     Args:
         root: The repository root.
     """
     digest = hashlib.sha256()
     for name in CHECK_CONFIG_FILES:
-        top = root / name
-        if top.is_file():
-            stat = top.stat()
-            digest.update(f"{name}:{stat.st_size}:{stat.st_mtime_ns}\n".encode())
-    for tree in ("src", "projects"):
+        digest.update(_file_line(root / name, name))
+    for tree in ("src", "projects", PRIVATE_TREE):
         for dirpath, dirnames, filenames in os.walk(root / tree):
             dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
             for name in sorted(filenames):
                 if name.endswith((".pyc", ".pyo")):
                     continue
                 path = Path(dirpath) / name
-                try:
-                    stat = path.stat()
-                except OSError:
-                    continue
-                rel = path.relative_to(root).as_posix()
-                digest.update(f"{rel}:{stat.st_size}:{stat.st_mtime_ns}\n".encode())
+                digest.update(_file_line(path, path.relative_to(root).as_posix()))
     return digest.hexdigest()
+
+
+def verdict_key(stages: list[tuple[list[str], str]], root: Path = PROJECT_ROOT) -> str:
+    """Return what the verdict of *stages* on the tree at *root* is cached under.
+
+    The fingerprint of the tree and the stages themselves.  Which stages
+    run depends on more than the sources: the webapp lint on ``npm`` and
+    on the web app's ``node_modules``, which the fingerprint skips.  A
+    verdict says nothing of a stage that did not run, so it is not the
+    verdict of a run that has one more.
+
+    Args:
+        stages: The ``(command, description)`` pairs of :func:`check_stages`.
+        root: The repository root.
+    """
+    return hashlib.sha256(f"{tree_fingerprint(root)}\n{json.dumps(stages)}".encode()).hexdigest()
 
 
 def _own_cache_dir() -> bool:
@@ -553,6 +602,14 @@ def check_stages(
 ) -> list[tuple[list[str], str]]:
     """Return the stages of a run as ``(command, description)`` pairs, in order.
 
+    The syntax check, the lint and the type checkers are given the trees
+    of :func:`checked_trees`: the private features too, in a checkout that
+    has them.  The generated docs are of the released code alone.  The web
+    app is linted where it is, without its private parts, and once more
+    with them where the private package has the program for that
+    (``singularity/webapp/run-tests.js``, which with ``--lint`` runs the
+    same lint on a copy of the web app that has the private parts filled in).
+
     Args:
         full: Whether pyright and the webapp lint run as well.
         read_only: Whether to leave out the stages that change the tree or
@@ -561,6 +618,7 @@ def check_stages(
             --no-sync``), so that the run can go beside the tests.
         root: The tree the stages check.
     """
+    trees = checked_trees(root)
     stages: list[tuple[list[str], str]] = []
     if not read_only:
         stages += [
@@ -578,18 +636,23 @@ def check_stages(
              "Generate SEA vocabulary tables (sea docs)")
         )
     stages += [
-        (uv_run("python", "-m", "compileall", "-q", "src/", root=root),
+        (uv_run("python", "-m", "compileall", "-q", *trees, root=root),
          "Syntax check (compileall)"),
-        (uv_run("ruff", "check", "src/", root=root), "Lint code (ruff)"),
-        (uv_run("mypy", "src/", root=root), "Type check (mypy)"),
+        (uv_run("ruff", "check", *trees, root=root), "Lint code (ruff)"),
+        (uv_run("mypy", *trees, root=root), "Type check (mypy)"),
     ]
     if full:
-        stages.append((uv_run("pyright", "src/", root=root), "Type check (pyright)"))
+        stages.append((uv_run("pyright", *trees, root=root), "Type check (pyright)"))
         webapp_dir = root / "src" / "kiss" / "webapp"
         if (webapp_dir / "node_modules").is_dir() and shutil.which("npm"):
             stages.append(
                 (["npm", "--prefix", str(webapp_dir), "run", "lint"], "Webapp lint")
             )
+            private_webapp = root / PRIVATE_TREE / "webapp" / "run-tests.js"
+            if private_webapp.is_file():
+                stages.append(
+                    (["node", str(private_webapp), "--lint"], "Webapp lint (private parts)")
+                )
     if read_only:
         stages = [(no_sync(command), description) for command, description in stages]
     return stages
@@ -651,11 +714,12 @@ def main() -> int:
         if args.clean_only:
             return 0
 
+    stages = check_stages(args.full, args.read_only)
     fingerprint = ""
     if args.fix:
         for cmd, description in FIXERS:
             run_command(cmd, description, quiet=True)
-        fingerprint = tree_fingerprint()
+        fingerprint = verdict_key(stages)
         cached = cached_verdict(fingerprint, args.full)
         if cached is not None:
             print("(unchanged tree: the verdict of the previous run follows)")
@@ -664,7 +728,7 @@ def main() -> int:
 
     print("\n🔍 Running all code quality checks...\n")
 
-    failed = run_checks(check_stages(args.full, args.read_only), quiet=args.fix)
+    failed = run_checks(stages, quiet=args.fix)
     verdict = verdict_text(failed)
     print(verdict, end="")
     if args.fix:

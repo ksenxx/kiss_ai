@@ -15,6 +15,7 @@ const {
   pickerSections,
 } = require('./simplify2_harness');
 const {setInput} = require('./attachment_helpers');
+const {swipe} = require('./textAutocomplete_helpers');
 
 const openWindows = [];
 
@@ -437,6 +438,55 @@ function testDismissedGhostReplyStaysAway() {
   }
 }
 
+// Audit 2026-12-13 (W5-2): the suggestion continues the draft from its
+// end, where Tab (or a swipe right) appends it.  A caret moved into the
+// draft (a click, an arrow key: `selectionchange`, no `input`) left it
+// on screen, or let a reply still on its way paint it, and Tab then
+// appended it to a draft that was being edited elsewhere.
+function testGhostFollowsTheCaret() {
+  for (const [when, caret, reported, gesture] of [
+    ['moved before the request', 1, true, 'Tab'],
+    ['moved before the request, the timer ahead of its report', 1, false, 'Tab'],
+    ['moved before the reply', 1, true, 'Tab'],
+    ['moved after the reply', 1, true, 'Tab'],
+    ['moved after the reply, Tab ahead of its report', 1, false, 'Tab'],
+    ['moved after the reply, a swipe ahead of its report', 1, false, 'swipe'],
+    ['left at the end', 3, true, 'swipe'],
+  ]) {
+    const {win, posted, timers} = openPage();
+    const inp = win.document.getElementById('task-input');
+    const overlay = win.document.getElementById('ghost-overlay');
+    const move = () => {
+      inp.setSelectionRange(caret, caret);
+      if (reported) win.document.dispatchEvent(new win.Event('selectionchange'));
+    };
+    for (const ch of 'fix') typeChar(win, ch);
+    if (when.includes('request')) move();
+    fireTimers(timers);
+    assert.strictEqual(
+      posted.some(m => m.type === 'complete'),
+      !when.includes('request'),
+      'a suggestion is asked for while the caret ends the draft: ' + when,
+    );
+    if (when.includes('before the reply')) move();
+    send(win, {type: 'ghost', suggestion: ' the bug', query: 'fix'});
+    if (when.includes('after')) move();
+    const kept = caret === 3;
+    if (reported) {
+      assert.strictEqual(overlay.textContent, kept ? 'fix the bug' : '', when);
+    }
+    const tab = {key: 'Tab', bubbles: true, cancelable: true};
+    const taken =
+      gesture === 'swipe'
+        ? swipe({win}, inp, 10, 10, 100, 10)
+        : new win.KeyboardEvent('keydown', tab);
+    if (gesture === 'Tab') inp.dispatchEvent(taken);
+    assert.strictEqual(inp.value, kept ? 'fix the bug ' : 'fix', when);
+    assert.strictEqual(taken.defaultPrevented, kept, gesture + ': ' + when);
+    assert.strictEqual(overlay.textContent, '', 'no suggestion is left: ' + when);
+  }
+}
+
 function testTypingRequestsCompletions() {
   const {win, posted, timers} = openPage();
   const inp = win.document.getElementById('task-input');
@@ -579,6 +629,67 @@ function testAcceptCompletionPreservesTrailingSpace() {
   );
 }
 
+/** Press `name` in the composer. */
+function pressKey(win, name) {
+  win.document
+    .getElementById('task-input')
+    .dispatchEvent(new win.KeyboardEvent('keydown', {key: name, bubbles: true, cancelable: true}));
+}
+
+/**
+ * A mention pasted after a draft whose suggestions are on show is not
+ * theirs: the list goes at once, so Enter or Tab pressed before the
+ * files arrive puts no suggestion into the mention, and the list of
+ * files that comes then accepts its own item.
+ */
+function testAMentionClosesTheDraftsSuggestions() {
+  for (const name of ['Enter', 'Tab']) {
+    const {win, posted} = openPage();
+    setInput(win, 'fix');
+    send(win, {type: 'completions', completions: COMPLETIONS, query: 'fix'});
+    assert.strictEqual(visible(win), true, 'precondition: the suggestions are on show');
+    const inp = setInput(win, 'fix @a');
+    inp.dispatchEvent(new win.Event('input', {bubbles: true}));
+    pressKey(win, name);
+    // Enter sends the draft as typed; Tab leaves it.
+    assert.deepStrictEqual(
+      posted.filter(m => m.type === 'submit').map(m => m.prompt).concat(inp.value),
+      name === 'Enter' ? ['fix @a', ''] : ['fix @a'],
+      name + ': BUG: a suggestion of the draft was accepted into the mention',
+    );
+    if (name === 'Enter') continue;
+    send(win, {type: 'files', files: [{type: 'file', text: 'app.js'}], prefix: 'a'});
+    pressKey(win, 'Enter');
+    assert.strictEqual(inp.value, 'fix app.js ', "the mention's own list accepts its file");
+  }
+}
+
+/**
+ * The list of files that answers a mention the draft no longer holds
+ * closes nothing that opened since: the draft's suggestions stay, with
+ * their selection.  The list of a mention that is gone still closes.
+ */
+function testALateFilesReplyLeavesTheDraftsSuggestions() {
+  const {win} = openPage();
+  const late = {type: 'files', files: [{type: 'file', text: 'old/notes.md'}], prefix: 'old'};
+  const selected = () => items(win).findIndex(el => el.classList.contains('sel'));
+  setInput(win, 'fix');
+  send(win, {type: 'completions', completions: COMPLETIONS, query: 'fix'});
+  pressKey(win, 'ArrowDown');
+  send(win, late);
+  assert.deepStrictEqual(
+    [visible(win), selected()],
+    [true, 1],
+    "BUG: the files of a mention that is gone closed the draft's suggestions",
+  );
+  setInput(win, '@old');
+  send(win, late);
+  assert.strictEqual(picker(win).textContent.includes('old/notes.md'), true);
+  setInput(win, 'fix');
+  send(win, late);
+  assert.strictEqual(visible(win), false, 'the list of the mention that is gone closes');
+}
+
 function testEmptyCompletionsDoesNotClobberAtMentionPicker() {
   const {win} = openPage();
   setInput(win, 'open @util');
@@ -685,6 +796,7 @@ const tests = [
   testEmptyCompletionsHidesPicker,
   testGhostStillWorks,
   testDismissedGhostReplyStaysAway,
+  testGhostFollowsTheCaret,
   testTypingRequestsCompletions,
   testCompletionsForEmptyInputDoesNotShow,
   testPickerSurvivesMouseDown,
@@ -694,6 +806,8 @@ const tests = [
   testAcceptWordCompletesTheWordBeingTyped,
   testAcceptCompletionPreservesTrailingSpace,
   testEmptyCompletionsDoesNotClobberAtMentionPicker,
+  testAMentionClosesTheDraftsSuggestions,
+  testALateFilesReplyLeavesTheDraftsSuggestions,
   testIdentifierAcceptPreservesExistingText,
   testTrickAcceptPreservesEarlierSentences,
   testIdentifierClickAcceptPreservesExistingText,

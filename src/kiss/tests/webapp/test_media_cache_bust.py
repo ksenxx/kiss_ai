@@ -29,14 +29,21 @@ from websockets.asyncio.server import ServerConnection
 from websockets.datastructures import Headers
 from websockets.http11 import Request
 
+from kiss.scripts import make_chat_sounds
 from kiss.server import web_server
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.conftest import posix_only
 
 
+def _asset_bytes(name: str) -> bytes:
+    """Return the media file *name* as the daemon serves it."""
+    data = web_server._read_media_file(name)
+    assert data is not None, name
+    return data
+
+
 def _asset_hash(name: str) -> str:
-    data = (web_server.MEDIA_DIR / name).read_bytes()
-    return hashlib.sha256(data).hexdigest()[:16]
+    return hashlib.sha256(_asset_bytes(name)).hexdigest()[:16]
 
 
 def _asset_urls(html: str, name: str) -> list[str]:
@@ -64,6 +71,7 @@ class TestPageMediaCacheBust(unittest.TestCase):
             "highlight.min.js",
             "marked.min.js",
             "panelCopy.js",
+            "kissSounds.js",
             "main.js",
         ):
             urls = _asset_urls(html, name)
@@ -83,6 +91,14 @@ class TestPageMediaCacheBust(unittest.TestCase):
             url = f"/media/{name}?v={_asset_hash(name)}"
             self.assertIn(f'"{key}": "{url}"', html)
             self.assertIn(url, shell)
+        # So does every sound Settings > Sounds offers besides those two:
+        # each clip the renderer writes, under the name the page knows it by.
+        self.assertGreaterEqual(len(make_chat_sounds.CLIPS), 8)
+        for clip in make_chat_sounds.CLIPS:
+            name = make_chat_sounds.clip_path(clip).name
+            url = f"/media/{name}?v={_asset_hash(name)}"
+            self.assertIn(f'"{clip}": "{url}"', html)
+            self.assertIn(url, shell)
 
     def test_remote_server_serves_cache_busted_media_urls(self) -> None:
         server = RemoteAccessServer(host="127.0.0.1", port=0)
@@ -97,16 +113,14 @@ class TestPageMediaCacheBust(unittest.TestCase):
         self.assertIsNotNone(response)
         assert response is not None
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(
-            response.body,
-            (web_server.MEDIA_DIR / "main.js").read_bytes(),
-        )
+        self.assertEqual(response.body, _asset_bytes("main.js"))
         self.assertEqual(
             response.headers["Cache-Control"],
             "no-cache, no-store, must-revalidate",
         )
-        # The chat sounds are served as audio under their versioned URLs.
-        for name in ("chat-send.mp3", "chat-receive.mp3"):
+        # The sounds are served as audio under their versioned URLs.
+        clips = [make_chat_sounds.clip_path(clip).name for clip in make_chat_sounds.CLIPS]
+        for name in ("chat-send.mp3", "chat-receive.mp3", *clips):
             clip = Request(
                 path=f"/media/{name}?v={_asset_hash(name)}",
                 headers=Headers(),
@@ -117,10 +131,7 @@ class TestPageMediaCacheBust(unittest.TestCase):
             assert clip_response is not None
             self.assertEqual(clip_response.status_code, 200)
             self.assertEqual(clip_response.headers["Content-Type"], "audio/mpeg")
-            self.assertEqual(
-                clip_response.body,
-                (web_server.MEDIA_DIR / name).read_bytes(),
-            )
+            self.assertEqual(clip_response.body, _asset_bytes(name))
             self.assertTrue(clip_response.body.startswith(b"\xff\xfb"), "an mp3 frame")
 
 

@@ -9,14 +9,16 @@ the task ("R") and the daemon of the machine the user sits at ("L"),
 which shows the task's chat tab over a stream it dialled.
 
 * ``TestTaskMachine``: a real daemon in this process is R.  Real
-  WebSocket peers play what connects to it: the stream of a daemon that
-  announced the capability, of an older one that did not, a chat page
-  on R's machine, a browser elsewhere.  A task is submitted over a peer
+  WebSocket peers play what connects to it: the stream of a registered
+  machine's daemon (a machine link: admitted by the machine's key,
+  every frame sealed), a chat page on R's machine, a browser
+  elsewhere.  A task is submitted over a peer
   and its work runs on the daemon's real task thread (the model loop is
   the only thing stood in for, as in the other server suites).
 * ``TestUserMachine``: a real daemon in this process is L.  It dials a
   daemon stand-in (``kiss.tests.local_ws.fake_daemon``: a real TLS
-  WebSocket server) that plays R and scripts the relay frames.
+  WebSocket server) that admits its links as a daemon does, plays R
+  and scripts the relay frames.
 * ``TestTwoDaemons``: this process's daemon is R, a second real daemon
   in its own process (``kiss.tests.remote_daemon``) is L, with a
   ``$BROWSER`` recorder and an extension peer on its Chrome bridge.
@@ -58,7 +60,7 @@ from concurrent.futures import Future
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import quote, urlsplit
 
 import pytest
@@ -66,10 +68,18 @@ from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import connect
 from websockets.typing import Origin
 
-from kiss.agents.sorcar import chrome_bridge, local_endpoint, mcp_oauth, my_chrome, web_stealth
+from kiss.agents.sorcar import (
+    chrome_bridge,
+    local_endpoint,
+    machine_channel,
+    mcp_oauth,
+    my_chrome,
+    web_stealth,
+)
 from kiss.agents.sorcar import machines as mach
 from kiss.agents.sorcar.chrome_bridge import ChromeBridgeError
 from kiss.agents.third_party_agents._device_auth import LoopbackPkceSession, PkceProvider
+from kiss.core import pqc
 from kiss.core.browser_handoff import (
     BROWSER_TAB,
     DEFAULT_BROWSER,
@@ -81,6 +91,7 @@ from kiss.core.browser_handoff import (
 from kiss.core.user_config import CONFIG_PATH, save_config
 from kiss.server import agent_state, user_browser
 from kiss.server.web_server import RemoteAccessServer
+from kiss.tests import link_stand_in
 from kiss.tests.agents.sorcar.test_chrome_bridge import ExtensionPeer
 from kiss.tests.conftest import find_free_port, posix_only
 from kiss.tests.local_ws import fake_daemon
@@ -165,13 +176,36 @@ class LoopThread:
 class Peer(Frames):
     """One real WebSocket client of a daemon, authenticated with the frame the test chooses."""
 
-    def __init__(self, url: str, auth: dict[str, Any], **connect_args: Any) -> None:
+    def __init__(
+        self, url: str, auth: dict[str, Any], key: pqc.SignKey | None = None,
+        **connect_args: Any,
+    ) -> None:
+        """Connect to *url* and sign in with *auth*.
+
+        With *key*, as the link of the machine that holds it: the
+        dialling end of the handshake of ``machine_channel``, on the
+        connection a link dials with, which seals every later frame.
+        *auth* then travels in the sealed finish, as a link's role does.
+        """
         super().__init__()
-        self._ws = connect(url, compression=None, max_size=None, **connect_args)
+        self._ws = cast(machine_channel.SealedClientConnection, connect(
+            url, compression=None, max_size=None,
+            create_connection=machine_channel.SealedClientConnection, **connect_args,
+        ))
         self._password = str(auth.get("password") or "")
-        self._ws.send(json.dumps({"type": "auth", **auth}))
+        frame = {"type": "auth", **auth}
+        if key is not None:
+            hello, kem = machine_channel.new_hello("peer", key.public)
+            self._ws.send(json.dumps({"type": "auth", "machine": hello.fields()}))
+            answer = json.loads(self._ws.recv(timeout=30))
+            session, _ = machine_channel.accept(hello, kem, answer, None)
+            self._ws.channel = session.channel(client=True)
+            frame = machine_channel.finish(session, key, role=auth)
+        self._ws.send(json.dumps(frame))
         reply = json.loads(self._ws.recv(timeout=30))
         assert reply.get("type") == "auth_ok", reply
+        if self._ws.channel is not None:
+            self._ws.channel.limit = machine_channel.MESSAGE_MAX_BYTES
         self._reader = threading.Thread(target=self._read, name="test-peer", daemon=True)
         self._reader.start()
 
@@ -228,6 +262,7 @@ class Daemon(LoopThread):
         self._work: dict[str, tuple[Callable[[], Any], Future[Any]]] = {}
         self._original_run = patch_sorcar_parent_run(self._run)
         self.peers: list[Peer] = []
+        self._machine_keys: dict[str, pqc.SignKey] = {}
         self.server = RemoteAccessServer(
             host="127.0.0.1", port=find_free_port(), work_dir=str(self.work_dir),
             use_tunnel=False, url_file=tmp / "remote-url.json",
@@ -250,6 +285,7 @@ class Daemon(LoopThread):
                 cleanup()
             restore_sorcar_parent_run(self._original_run)
             agent_state.agent_states.clear()
+            mach.save_machines([])  # the machines whose streams connected
             restore_persistence(self._saved_persistence)
             if self._saved_config is not None:
                 CONFIG_PATH.write_text(self._saved_config)
@@ -268,24 +304,20 @@ class Daemon(LoopThread):
             wait_for(lambda: self._watchers() > before, what="the daemon to record the peer")
         return peer
 
-    def stream(self, daemon_id: str, token: bool = False) -> Peer:
-        """Connect as the stream of a daemon that announced the capability as *daemon_id*.
+    def stream(self, daemon_id: str) -> Peer:
+        """Connect as a stream of the daemon *daemon_id*, a machine registered here by that name.
 
-        Args:
-            daemon_id: The id in its ``auth`` frame.
-            token: Authenticate as an SSH machine's stream does (a
-                local peer) instead of with the password.
+        The stream is that machine's link: its sealed finish announces
+        the capability as *daemon_id*, and the daemon admits it by the
+        machine's key, which is registered the first time it connects.
         """
-        if token:
-            return self._connect(
-                True, partial(Peer.local, self.endpoint_file, userBrowser=daemon_id),
-            )
-        auth = {"password": PASSWORD, "parts": True, "userBrowser": daemon_id}
-        return self._connect(True, partial(Peer, self.url, auth))
-
-    def older_stream(self) -> Peer:
-        """Connect as the stream of a daemon from before the capability."""
-        return self._connect(True, partial(Peer, self.url, {"password": PASSWORD, "parts": True}))
+        key = self._machine_keys.get(daemon_id)
+        if key is None:
+            key = self._machine_keys[daemon_id] = pqc.new_sign_key()
+            entry = mach.Machine(daemon_id, key=machine_channel.encoded(key.public))
+            mach.save_machines([*mach.load_machines(), entry])
+        auth = {"parts": True, "userBrowser": daemon_id}
+        return self._connect(True, partial(Peer, self.url, auth, key))
 
     def viewer(self) -> Peer:
         """Connect as a chat page in a browser elsewhere (a phone through the tunnel)."""
@@ -513,7 +545,7 @@ class TestTaskMachine:
         """A bounded wait, a closed stream and a page that is no web page: this machine's turn."""
         monkeypatch.setattr(user_browser, "OPEN_WAIT_SECS", 0.4)
         daemon.page()  # somebody sits at this machine too: its default browser is seen
-        mac = daemon.stream("mac", token=True)
+        mac = daemon.stream("mac")
         slow, local_file = page_url("slow"), f"file:///tmp/{uuid.uuid4().hex}.html"
         done = daemon.task(mac, "tab-1", lambda: [open_for_user(slow), open_for_user(local_file)])
         mac.wait("userBrowserOpen", url=slow)  # never answered
@@ -547,24 +579,24 @@ class TestTaskMachine:
         wait_for(lambda: not any(w.requests for w in watchers.values()), what="the request to go")
         assert opened(recorder) == []
 
-    def test_a_daemon_that_announced_nothing_is_never_asked(self, daemon: Daemon) -> None:
-        """An older daemon's stream gets no relay frame; its user is handed the page's link."""
-        old = daemon.older_stream()
-        url = page_url("older")
+    def test_a_watcher_that_announced_nothing_is_never_asked(self, daemon: Daemon) -> None:
+        """A browser elsewhere gets no relay frame; its user is handed the page's link."""
+        viewer = daemon.viewer()
+        url = page_url("viewer")
         peer = extension(chrome)
         try:
-            done = daemon.task(old, "tab-1", lambda: (
+            done = daemon.task(viewer, "tab-1", lambda: (
                 my_chrome.call("list_tabs", {"x": 1}, 5), open_for_user(url), my_chrome_tab(url),
             ))
             # Not relayed: both go to this machine's own Chrome.
             assert done.result(60) == ({"did": "list_tabs", "args": {"x": 1}}, MY_CHROME, 41)
         finally:
             peer.close()
-        wait_for(lambda: not chrome_bridge.extension_connected(), what="the extension to leave")
-        url = page_url("older-no-chrome")
-        done = daemon.task(old, "tab-1", partial(open_for_user, url))
+        wait_for(lambda: chrome_bridge.connected_bridge() is None, what="the extension to leave")
+        url = page_url("viewer-no-chrome")
+        done = daemon.task(viewer, "tab-1", partial(open_for_user, url))
         assert done.result(120) == ""
-        assert old.relay_frames() == []
+        assert viewer.relay_frames() == []
 
     def test_one_daemon_decides_by_who_watches_it(
         self, daemon: Daemon, recorder: Path, tmp_path: Path,
@@ -875,43 +907,53 @@ class TestTaskMachine:
 
 
 class StandInSocket(Frames):
-    """One socket a daemon dialled to the stand-in: its ``auth`` frame and what followed."""
+    """One socket a daemon dialled to the stand-in: its finish (*auth*) and what followed."""
 
-    def __init__(self, ws: Any, auth: dict[str, Any]) -> None:
+    def __init__(self, ws: Any, auth: dict[str, Any], channel: machine_channel.Channel) -> None:
         super().__init__()
         self.ws = ws
         self.auth = auth
+        self.channel = channel
 
 
 class StandIn(LoopThread):
     """A daemon stand-in that plays R: a real TLS WebSocket server, registered as machine ``box``.
 
-    It answers ``auth`` and keeps what each socket sends; the test
-    scripts what it sends back.
+    It admits every link that dials it, as a daemon does a registered
+    machine's (the handshake of ``machine_channel``, signed with a key
+    of its own, every later frame sealed), and keeps what each socket
+    sends; the test scripts what it sends back.
     """
 
     def __init__(self, tmp: Path) -> None:
         super().__init__("test-stand-in")
         tmp.mkdir()
         self.sockets: list[StandInSocket] = []
+        self._key = pqc.new_sign_key()
         self._serving = fake_daemon(tmp, self._serve, answer_auth=False)
         endpoint = local_endpoint.read_endpoint(self.call(self._serving.__aenter__()))
         assert endpoint is not None
         self.machine = mach.Machine(
-            name="box", url=f"https://127.0.0.1:{urlsplit(endpoint.url).port}", password="pw-box",
+            name="box", url=f"https://127.0.0.1:{urlsplit(endpoint.url).port}",
+            key=machine_channel.encoded(self._key.public),
         )
         self.machine.cert_file().parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(tmp / "ca.pem", self.machine.cert_file())
         mach.save_machines([self.machine])
 
     async def _serve(self, ws: Any) -> None:
-        auth = json.loads(await ws.recv())
-        await ws.send(json.dumps({"type": "auth_ok", "local": False, "echoesGeneration": True}))
-        dialled = StandInSocket(ws, auth)
+        hello = machine_channel.Hello.parse(json.loads(await ws.recv())["machine"])
+        answer, session = machine_channel.answer(hello, self._key)
+        await ws.send(json.dumps(answer))
+        channel = session.channel(client=False)
+        auth = json.loads(channel.open(await ws.recv()))  # the finish: what the socket is for
+        channel.limit = machine_channel.MESSAGE_MAX_BYTES
+        await ws.send(channel.seal(json.dumps(link_stand_in.AUTH_OK)))
+        dialled = StandInSocket(ws, auth, channel)
         self.sockets.append(dialled)
         try:
             async for raw in ws:
-                dialled.frames.append(json.loads(raw))
+                dialled.frames.append(json.loads(channel.open(raw)))
         except ConnectionClosed:
             pass
 
@@ -919,9 +961,13 @@ class StandIn(LoopThread):
         """Return the socket the bound tab's commands arrive on (``None`` before the first)."""
         return next((s for s in list(self.sockets) if s.of_kind("submit")), None)
 
+    async def _send(self, dialled: StandInSocket, frame: dict[str, Any]) -> None:
+        """Seal *frame* and write it in one step of the loop: frames open in the order sealed."""
+        await dialled.ws.send(dialled.channel.seal(json.dumps(frame)))
+
     def send(self, dialled: StandInSocket, frame: dict[str, Any]) -> None:
         """Send *frame* to the daemon at the other end of *dialled*."""
-        self.call(dialled.ws.send(json.dumps(frame)))
+        self.call(self._send(dialled, frame))
 
     def open(self, dialled: StandInSocket, url: Any) -> tuple[str, int]:
         """Ask the daemon to open *url*; return the surface and Chrome tab it answers."""
@@ -1024,7 +1070,7 @@ class TestUserMachine:
     def test_a_stream_announces_this_daemon_and_a_request_socket_does_not(
         self, daemon: Daemon, box: StandIn,
     ) -> None:
-        """The capability is in the ``auth`` frame of the stream sockets only."""
+        """The capability is in the sealed finish of the stream sockets only."""
         stream = bind(daemon, box, daemon.page())
         assert stream.auth["userBrowser"] == mach.DAEMON_ID and stream.auth["link"] is False
         mach.link_for(box.machine).request({"type": "recordFileUsage"}, "")
@@ -1042,7 +1088,6 @@ class TestUserMachine:
         url = page_url("asked")
         # The task's daemon opens a page once; this one opens whenever it is asked.
         assert [box.open(stream, url), box.open(stream, url)] == [(DEFAULT_BROWSER, 0)] * 2
-        assert stream.of_kind("userBrowserOpened")[0]["password"] == "pw-box"
         for not_a_page in ("file:///etc/hosts", "javascript:alert(1)", "http://[bad", 7):
             assert box.open(stream, not_a_page) == ("", 0)
         assert opened(recorder) == [url, url]
@@ -1052,7 +1097,7 @@ class TestUserMachine:
             assert box.open(stream, page_url("in-chrome")) == (MY_CHROME, 41)
         finally:
             peer.close()
-        wait_for(lambda: not chrome_bridge.extension_connected(), what="the extension to leave")
+        wait_for(lambda: chrome_bridge.connected_bridge() is None, what="the extension to leave")
         # Every other frame of the machine's still reaches the page.
         box.send(stream, {"type": "notice", "tabId": "tab-1", "text": "from the machine"})
         page.wait("notice", text="from the machine")

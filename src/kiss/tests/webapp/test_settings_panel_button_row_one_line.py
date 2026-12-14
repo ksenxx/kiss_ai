@@ -16,15 +16,16 @@ The fix has two halves, both exercised here:
   requirement, so on desktop the row fits without wrapping at all.
 * ``main.css`` marks the buttons ``white-space: nowrap; flex: 0 0 auto``
   and lets ``.config-update-row`` ``flex-wrap``, so a label can never
-  break mid-text — a too-narrow panel (the 90vw mobile sheet) pushes
-  whole buttons onto the next line instead.
+  break mid-text — a too-narrow panel (a phone's, as wide as its
+  window) pushes whole buttons onto the next line instead.
 
 The same rendering checks that a checkbox sits on the first line of its
 label, however many lines the label wraps to.
 
 Everything is measured in a real headless Chromium against the real
 ``media/main.css``, the real ``media/remote-codex.css`` and the real
-``<div id="settings-panel">`` markup from ``media/chat.html``, under the
+``<div id="settings-panel" …>`` markup from ``media/chat.html``, laid
+out as a row of ``#app`` the way the remote page lays it out, under the
 same ``--theme-*`` variables that ``web_server._build_html()`` injects
 into the remote page.
 """
@@ -55,7 +56,7 @@ _BUTTON_IDS = (
 #: Desktop mode only applies at >= 900px wide (see remote-codex.css).
 _DESKTOP_VIEWPORT = ViewportSize(width=1440, height=900)
 
-#: A phone, where the drawer falls back to the responsive 90vw mobile sheet.
+#: A phone, where the settings panel is as wide as the window.
 _PHONE_VIEWPORT = ViewportSize(width=390, height=844)
 
 #: That phone zoomed in to 250%: the checkbox labels, one line each on
@@ -64,14 +65,14 @@ _ZOOMED_PHONE_VIEWPORT = ViewportSize(width=156, height=338)
 
 
 def _extract_settings_panel_markup() -> str:
-    """Return the literal ``<div id="settings-panel">…</div>`` block.
+    """Return the literal ``<div id="settings-panel" …>…</div>`` block.
 
     Balances ``<div>`` / ``</div>`` pairs in the shipped ``chat.html``
     from the panel's opening tag to its matching close tag so the test
     lays out the very same DOM the user sees.
     """
     src = _HTML.read_text(encoding="utf-8")
-    match = re.search(r'<div id="settings-panel">', src)
+    match = re.search(r'<div id="settings-panel"[^>]*>', src)
     assert match, "settings-panel div not found in chat.html"
     start = match.start()
     i = match.end()
@@ -92,17 +93,18 @@ def _extract_settings_panel_markup() -> str:
 
 
 def _build_remote_page(body_class: str = "remote-chat remote-desktop") -> str:
-    """Build the standalone remote page that renders the settings drawer.
+    """Build the standalone remote page that renders the settings panel.
 
     Inlines both real stylesheets in load order, puts *body_class* on
     ``<body>`` exactly like the remote webapp does
     (``remote-chat remote-desktop`` for the docked desktop layout,
-    plain ``remote-chat`` for the 90vw mobile sheet), and re-declares
+    plain ``remote-chat`` for a phone), and re-declares
     the ``--theme-*`` variables (notably the 16px base font that all
     ``rem`` sizes derive from) with the same values
-    ``web_server._build_html()`` injects.  No JavaScript beyond opening
-    the drawer, so the measurements isolate layout from runtime
-    behaviour.
+    ``web_server._build_html()`` injects.  The panel is a child of
+    ``#app``, as in ``chat.html``: a row of the chat pane.  No
+    JavaScript beyond opening the panel, so the measurements isolate
+    layout from runtime behaviour.
 
     Args:
         body_class: Class attribute for ``<body>``.
@@ -138,8 +140,9 @@ def _build_remote_page(body_class: str = "remote-chat remote-desktop") -> str:
   <title>settings action row layout test</title>
 </head>
 <body class="{body_class}">
-  <div id="app"></div>
+  <div id="app">
   {panel}
+  </div>
   <script>
     document.getElementById('settings-panel').classList.add('open');
   </script>
@@ -153,6 +156,10 @@ _MEASURE_JS = """
   const panel = document.getElementById('settings-panel');
   const panelStyle = getComputedStyle(panel);
   const panelRect = panel.getBoundingClientRect();
+  const rowRect = document
+    .getElementById(ids[0])
+    .closest('.config-update-row')
+    .getBoundingClientRect();
   const buttons = ids.map((id) => {
     const el = document.getElementById(id);
     const label = el.querySelector('span');
@@ -177,9 +184,9 @@ _MEASURE_JS = """
   return {
     panelWidth: panelRect.width,
     panelContentRight: panelRect.right - parseFloat(panelStyle.paddingRight),
-    rowHeight: document
-      .querySelector('.config-update-row')
-      .getBoundingClientRect().height,
+    // The column the form is laid out in ends where its rows end.
+    columnRight: rowRect.right,
+    rowHeight: rowRect.height,
     buttons: buttons,
     // Per checkbox on show: the lines its label runs to, and how far the
     // box's centre is from the centre of the label's first line.
@@ -204,7 +211,7 @@ _MEASURE_JS = """
 
 
 def _measure_action_row(viewport: ViewportSize, body_class: str) -> dict:
-    """Lay the settings drawer out in Chromium and measure its action row.
+    """Lay the settings panel out in Chromium and measure its action row.
 
     Args:
         viewport: Size of the browser viewport to render at.
@@ -212,7 +219,7 @@ def _measure_action_row(viewport: ViewportSize, body_class: str) -> dict:
             desktop or the mobile layout.
 
     Returns:
-        The drawer geometry plus a per-button record for each of the
+        The panel geometry plus a per-button record for each of the
         action buttons (see ``_MEASURE_JS``).
     """
     with sync_playwright() as playwright:
@@ -232,13 +239,13 @@ def _measure_action_row(viewport: ViewportSize, body_class: str) -> dict:
 
 @pytest.fixture(scope="module")
 def _measurements():
-    """Measure the action row in the docked desktop settings drawer."""
+    """Measure the action row in the settings panel of the desktop page."""
     return _measure_action_row(_DESKTOP_VIEWPORT, "remote-chat remote-desktop")
 
 
 @pytest.fixture(scope="module")
 def _phone_measurements():
-    """Measure the action row in the narrow 90vw mobile settings sheet."""
+    """Measure the action row in the settings panel of a phone, as wide as its window."""
     return _measure_action_row(_PHONE_VIEWPORT, "remote-chat")
 
 
@@ -281,19 +288,24 @@ def test_action_button_labels_do_not_wrap(_measurements) -> None:
         )
 
 
-def test_action_row_fits_inside_the_desktop_drawer(_measurements) -> None:
-    """The row must fit the drawer's content box, not overflow it.
+def test_action_row_fits_inside_the_desktop_form(_measurements) -> None:
+    """The row must fit the column of the form, not overflow it.
 
     Guards the other half of the fix: ``--settings-panel-w`` has to be
-    wide enough that nowrap buttons stay inside the 16px padding
-    instead of spilling past the panel's edge.
+    wide enough that nowrap buttons stay inside the column the settings
+    are laid out in, which itself ends inside the panel's 16px padding,
+    instead of spilling past its edge.
     """
     last = _measurements["buttons"][-1]
-    assert last["right"] <= _measurements["panelContentRight"] + 0.5, (
+    assert last["right"] <= _measurements["columnRight"] + 0.5, (
         f"{last['text']!r} ends at x={last['right']:.1f} but the "
-        f"drawer's content box ends at "
-        f"x={_measurements['panelContentRight']:.1f} — the button row "
-        "overflows the settings panel."
+        f"form's column ends at "
+        f"x={_measurements['columnRight']:.1f} — the button row "
+        "overflows the settings form."
+    )
+    assert _measurements["columnRight"] <= _measurements["panelContentRight"] + 0.5, (
+        f"the form's column ends at x={_measurements['columnRight']:.1f}, past "
+        f"the panel's content box at x={_measurements['panelContentRight']:.1f}."
     )
 
 
@@ -323,8 +335,8 @@ def test_narrow_sheet_keeps_buttons_inside_and_labels_unwrapped(
 ) -> None:
     """On a phone, labels stay intact and every button remains contained.
 
-    ``main.css`` is shared with the 90vw mobile sheet and the desktop
-    drawer.  Depending on available font metrics, ``flex-wrap`` may
+    ``main.css`` lays the panel out on a phone and on the desktop
+    alike.  Depending on available font metrics, ``flex-wrap`` may
     keep the three buttons on one row or move whole buttons to another;
     it must never wrap inside a label or overflow the panel.
     """

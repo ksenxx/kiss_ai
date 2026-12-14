@@ -10,7 +10,8 @@ and calls ``initialize()`` at the start of every run.  Building a fresh
 and abandons the previous one to the garbage collector — the same
 repeated work ``OpenAICompatibleBase._ensure_client`` removed for the
 OpenAI transports.  The client is rebuilt only when an input it was
-built from (the API key, the workspace-id header) actually changed.
+built from (the API key, on Bedrock the AWS credentials and region)
+actually changed.
 """
 
 from __future__ import annotations
@@ -30,16 +31,8 @@ def _make() -> AnthropicModel:
     return AnthropicModel("claude-under-test", api_key="key-1")
 
 
-def _set_workspace_id(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
-    """Configure the workspace id (the adapter reads the config field) for one test."""
-    monkeypatch.setattr(DEFAULT_CONFIG, "ANTHROPIC_WORKSPACE_ID", value, raising=False)
-
-
-def test_initialize_twice_keeps_the_same_client(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_initialize_twice_keeps_the_same_client() -> None:
     """Two runs with unchanged inputs share one client (and its pool)."""
-    _set_workspace_id(monkeypatch, "")
     model = _make()
     model.initialize("first run")
     first = model.client
@@ -52,28 +45,8 @@ def test_initialize_twice_keeps_the_same_client(
     assert model.conversation == [{"role": "user", "content": "second run"}]
 
 
-def test_changed_workspace_id_rebuilds_the_client(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The workspace header is read per run; a change must reach the client."""
-    _set_workspace_id(monkeypatch, "")
-    model = _make()
-    model.initialize("run without workspace")
-    first = model.client
-    assert "anthropic-workspace-id" not in first.default_headers
-
-    _set_workspace_id(monkeypatch, "wrkspc_changed")
-    model.initialize("run with workspace")
-
-    assert model.client is not first
-    assert model.client.default_headers["anthropic-workspace-id"] == "wrkspc_changed"
-
-
-def test_changed_api_key_rebuilds_the_client(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_changed_api_key_rebuilds_the_client() -> None:
     """A rotated key must not keep authenticating with the old one."""
-    _set_workspace_id(monkeypatch, "")
     model = _make()
     model.initialize("run one")
     first = model.client
@@ -90,22 +63,8 @@ def _any_call(_frame_locals: dict[str, Any]) -> bool:
     return True
 
 
-def _built_for(client: Any) -> str:
-    """The setting *client* was built with: its Bedrock region, or its workspace header."""
-    region = getattr(client, "aws_region", None)
-    return str(region or client.default_headers["anthropic-workspace-id"])
-
-
-@pytest.mark.parametrize(
-    ("name", "field"),
-    [
-        ("claude-under-test", "ANTHROPIC_WORKSPACE_ID"),
-        ("bedrock/us.anthropic.claude-opus-4-6-v1:0", "AWS_REGION"),
-    ],
-    ids=["workspace", "bedrock"],
-)
 def test_a_setting_saved_while_the_client_is_built_keeps_its_own_client(
-    monkeypatch: pytest.MonkeyPatch, name: str, field: str
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The client is built from the very settings its reuse key records.
 
@@ -113,15 +72,17 @@ def test_a_setting_saved_while_the_client_is_built_keeps_its_own_client(
     left the new setting's client under the old setting's key, and a run
     after the old setting was restored kept sending the new one.
     """
-    model = AnthropicModel(name, api_key="key-1", bedrock=name.startswith("bedrock/"))
-    monkeypatch.setattr(DEFAULT_CONFIG, field, "setting-a")
+    model = AnthropicModel(
+        "bedrock/us.anthropic.claude-opus-4-6-v1:0", api_key="key-1", bedrock=True
+    )
+    monkeypatch.setattr(DEFAULT_CONFIG, "AWS_REGION", "setting-a")
     with Pause(AnthropicModel._build_client.__code__, _any_call) as held:
         run = threading.Thread(target=model.initialize, args=("first run",))
         run.start()
         assert held.paused.wait(10), "the client was never built"
-        monkeypatch.setattr(DEFAULT_CONFIG, field, "setting-b")
+        monkeypatch.setattr(DEFAULT_CONFIG, "AWS_REGION", "setting-b")
     run.join(10)
     for setting in ("setting-a", "setting-b"):
-        monkeypatch.setattr(DEFAULT_CONFIG, field, setting)
+        monkeypatch.setattr(DEFAULT_CONFIG, "AWS_REGION", setting)
         model.initialize("next run")
-        assert _built_for(model.client) == setting
+        assert model.client.aws_region == setting

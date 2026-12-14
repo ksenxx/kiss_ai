@@ -37,6 +37,7 @@ from pathlib import Path
 import pytest
 
 import kiss.core.user_config as user_config
+from kiss.core import key_store
 from kiss.core.user_config import (
     API_KEY_ENV_VARS,
     api_keys_env_path,
@@ -134,7 +135,7 @@ def test_concurrent_save_load_and_migrate_never_deadlock() -> None:
         assert not stuck, f"round {round_no}: threads still blocked: {stuck}"
         assert not errors, f"round {round_no}: {errors!r}"
 
-        store = api_keys_env_path().read_text(encoding="utf-8")
+        store = key_store.read(api_keys_env_path().parent)
         gemini_lines = [ln for ln in store.splitlines() if ln.startswith("export GEMINI_API_KEY=")]
         assert len(gemini_lines) == 1, store
         assert gemini_lines[0] in (
@@ -147,10 +148,11 @@ def test_concurrent_save_load_and_migrate_never_deadlock() -> None:
 
     # The migration path really ran: the legacy RC key is now in the store
     # and the environment, and the store is 0600.
-    store = api_keys_env_path().read_text(encoding="utf-8")
+    store = key_store.read(api_keys_env_path().parent)
     assert "export OPENAI_API_KEY=legacy-openai\n" in store
     assert os.environ["OPENAI_API_KEY"] == "legacy-openai"
-    assert stat.S_IMODE(api_keys_env_path().stat().st_mode) == 0o600
+    sealed = api_keys_env_path().with_name(key_store.SEALED_FILE)
+    assert stat.S_IMODE(sealed.stat().st_mode) == 0o600
 
 
 @posix_only("Windows chmod carries no group/other mode bits")

@@ -4,9 +4,9 @@
 # add your name here
 """The MCP config and token-file locks wait for a wedged holder only so long.
 
-``save_mcp_server`` and ``remove_mcp_server`` take the cross-process
-``flock`` on ``$KISS_HOME/mcp.lock``, ``FileTokenStorage.put`` and
-``.clear`` the one next to the token file.  Without a bound
+``save_mcp_server`` takes the cross-process ``flock`` on
+``$KISS_HOME/mcp.lock``, ``FileTokenStorage.put`` and ``.clear`` the
+one next to the token file.  Without a bound
 a holder stopped in a debugger or on a stuck filesystem parked the tool
 thread forever; they now wait ``mcp_servers._LOCK_TIMEOUT_S`` and raise
 ``TimeoutError``, like ``user_config`` and ``machines``.  The tests hold
@@ -57,23 +57,6 @@ def test_save_mcp_server_gives_up_on_a_wedged_project_lock(
     saved = mcp_servers.save_mcp_server(cfg, "project", str(tmp_path))
     assert "demo" in mcp_servers.load_mcp_servers(str(tmp_path))
     assert saved == mcp_servers.project_mcp_config_path(str(tmp_path))
-
-
-def test_remove_mcp_server_gives_up_on_a_wedged_project_lock(
-    tmp_path: Path,
-    quick_timeout: None,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("KISS_HOME", str(tmp_path / "home"))
-    cfg = mcp_servers.MCPServerConfig(name="demo", transport="http", url="http://x/")
-    mcp_servers.save_mcp_server(cfg, "project", str(tmp_path))
-    config_path = mcp_servers.project_mcp_config_path(str(tmp_path))
-    remove = partial(mcp_servers.remove_mcp_server, "demo", str(tmp_path))
-    _assert_times_out(remove, mcp_servers._config_lock_path())
-    assert "demo" in mcp_servers.load_mcp_servers(str(tmp_path)), "timed out: untouched"
-    # Released: the same removal goes through at once.
-    assert remove() == [config_path]
-    assert mcp_servers.load_mcp_servers(str(tmp_path)) == {}
 
 
 def test_token_storage_put_and_clear_give_up_on_a_wedged_lock(

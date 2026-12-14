@@ -50,6 +50,10 @@ _WRITE_OK = "__KISS_WRITE_OK__"
 _NO_PYTHON = "Error: Python required for Edit"
 #: What the Edit scripts print when ``old`` is not in the file verbatim.
 _NOT_FOUND = "Error: String not found in file"
+#: What the Edit scripts print when the file is not the one a match was found in.
+_CHANGED = "Error: File changed since it was read"
+#: How often ``Edit`` matches, whitespace aside, the text of a file that changes meanwhile.
+_MATCH_ATTEMPTS = 3
 #: The note the Read command prints after a window that stops short of EOF.
 _TRUNCATION_NOTE = re.compile(r"\[truncated: \d+ more lines\]")
 #: Payload bytes one shell command carries.  The whole command is a
@@ -101,12 +105,26 @@ def _failure(output: str) -> str:
     return f"Error: {output}"
 
 
-# Shell refusing a resolved target that exists and is not a regular file, in the host
-# Write's words: the publishing ``mv`` would turn a device or a FIFO into a regular file.
-_REGULAR_OR_NEW = (
-    '{ [ ! -e "$KISS_TARGET" ] || [ -f "$KISS_TARGET" ] || { echo "Error: $KISS_TARGET exists'
-    ' and is not a regular file (directory/FIFO/device/socket); refusing to write to it.";'
-    " false; }; } && "
+# Shell refusing a target (``KISS_TARGET``) that exists and is not a regular file, in the
+# host Write's words: the publishing ``mv`` would turn a device or a FIFO into a regular
+# file, and the ``>>`` of an append would wait for a FIFO's reader.
+_NOT_REGULAR = (
+    '{ echo "Error: $KISS_TARGET exists and is not a regular file'
+    ' (directory/FIFO/device/socket); refusing to write to it."; false; }'
+)
+_REGULAR_OR_NEW = f'{{ [ ! -e "$KISS_TARGET" ] || [ -f "$KISS_TARGET" ] || {_NOT_REGULAR}; }} && '
+
+# Shell opening ``KISS_TARGET`` for an append as descriptor 9 and refusing what it opened
+# unless that is a regular file.  The check of the name (:data:`_REGULAR_OR_NEW`) and the
+# open are two steps, and a FIFO put there in between held a plain ``>>`` until its reader
+# came: the read-write open waits for nobody (Linux), the descriptor is what is checked, and
+# ``>> /dev/fd/9`` then appends to that very file.  A file that takes no read-write open (one
+# its user may only write, an append-only one) is opened by the ``>>`` as before.  ``command``
+# keeps a shell in POSIX mode from exiting on the open that failed.
+_OPENED_REGULAR = (
+    _REGULAR_OR_NEW
+    + '{ { command exec 9<>"$KISS_TARGET"; } 2>/dev/null || command exec 9>>"$KISS_TARGET"; } && '
+    + f"{{ [ -f /dev/fd/9 ] || {_NOT_REGULAR}; }} && "
 )
 
 
@@ -134,6 +152,25 @@ def _note(staging: str) -> str:
     target lies in ``/tmp``.
     """
     return f"/tmp/{staging}.note"
+
+
+def _whole(stage: str, data: bytes) -> str:
+    """Shell going on only while the file *stage* (a shell word) holds exactly *data*.
+
+    The pieces of *data* reach the staging file through one command
+    each.  Between two of them the file may be removed or cut, or stay
+    behind in a directory another took the name of, and the ``>>`` of
+    the next piece then starts a new file: published as it was, the
+    target became the data's tail under a report of the whole write.
+    Any other content is answered with an ``Error`` line and fails the
+    command.
+    """
+    digest = hashlib.sha256(data).hexdigest()
+    return (
+        f'{{ [ "$({{ sha256sum < {stage}; }} 2>/dev/null)" = "{digest}  -" ] || {{ echo "Error: '
+        "the staged pieces of this write were lost or changed before it was published; "
+        'nothing was written."; false; }; } && '
+    )
 
 
 def _store_commands(staging: str, target: str, data: bytes) -> list[str]:
@@ -172,8 +209,11 @@ def _store_commands(staging: str, target: str, data: bytes) -> list[str]:
     file, publishing a suffix of the data as the whole and leaving the
     first pieces behind, while the ``cat > target`` keeps the file it
     opened.  The paths are captured whole, a trailing newline included
-    (:func:`_resolved`).  Each command echoes :data:`_WRITE_OK` once its
-    piece landed and nothing (non-zero status) when it did not.
+    (:func:`_resolved`).  The last of several commands publishes the
+    staging file only while it holds the data (:func:`_whole`), into a
+    target that is still a regular file or none.  Each command echoes
+    :data:`_WRITE_OK` once its piece landed and no such line (non-zero
+    status) when it did not.
 
     Args:
         staging: The staging file's name in the resolved target's
@@ -186,13 +226,15 @@ def _store_commands(staging: str, target: str, data: bytes) -> list[str]:
     noted = len(pieces) > 1
     away = f"/tmp/{staging}"
     publish = (
-        f'if [ "$KISS_STAGING" != "${{KISS_TARGET%/*}}/{staging}" ]'
+        (_REGULAR_OR_NEW + _whole('"$KISS_STAGING"', data) if noted else "")
+        + f'if [ "$KISS_STAGING" != "${{KISS_TARGET%/*}}/{staging}" ]'
         ' || { [ -f "$KISS_TARGET" ] && { [ "$(stat -c %h "$KISS_TARGET")" -gt 1 ]'
         ' || [ ! -w "$KISS_TARGET" ]'
         ' || ! chown "$(stat -c %u:%g "$KISS_TARGET")" "$KISS_STAGING" 2>/dev/null'
         ' || ! chmod "$(stat -c %a "$KISS_TARGET")" "$KISS_STAGING"; }; }'
         ' || ! mv -fT "$KISS_STAGING" "$KISS_TARGET" 2>/dev/null; then'
-        ' cat "$KISS_STAGING" > "$KISS_TARGET" && rm -f "$KISS_STAGING"; fi && '
+        # The staging file is opened first: without it the target is not truncated.
+        ' cat < "$KISS_STAGING" > "$KISS_TARGET" && rm -f "$KISS_STAGING"; fi && '
     ) + (f"rm -f {note} && " if noted else "")
     commands = []
     for index, piece in enumerate(pieces):
@@ -245,12 +287,16 @@ def _append_commands(staging: str, target: str, data: bytes) -> list[str]:
 
     One base64 piece (:func:`_pieces`) goes through the shell's ``>>``
     as it is.  Several accumulate in ``/tmp/<staging>``, one command
-    each, and a last command appends that file through one ``>>``.
+    each, and a last command appends that file through one ``>>``,
+    provided it holds the data (:func:`_whole`) and can be opened (a
+    missing target is not created for nothing).
     Either way the target is opened once, for appending, so the data
     lands whole in one file (a link repointed or a file replaced between
     two commands cannot get a part of it), after what another writer
     appended before, as after the ``cat >> target`` a redirected copy
-    stands for (:meth:`DockerTools.Write`).  Each command echoes
+    stands for (:meth:`DockerTools.Write`).  That command refuses a
+    target that is not a regular file, before it opens it and as what
+    it opened (:data:`_OPENED_REGULAR`).  Each command echoes
     :data:`_WRITE_OK` once its part landed.
 
     Args:
@@ -260,20 +306,28 @@ def _append_commands(staging: str, target: str, data: bytes) -> list[str]:
     """
     pieces = _pieces(data)
     stage = f"/tmp/{staging}"
-    into = target if len(pieces) == 1 else stage
+    opened = f"KISS_TARGET={target} && {_OPENED_REGULAR}"
+    if len(pieces) == 1:
+        decode = f"{opened}base64 -d >> /dev/fd/9"
+    else:
+        decode = f"base64 -d >> {stage}"
     commands = [
-        f"base64 -d >> {into} << 'KISS_B64_EOF' && echo {_WRITE_OK}\n"
+        f"{decode} << 'KISS_B64_EOF' && echo {_WRITE_OK}\n"
         f"{base64.b64encode(piece).decode()}\nKISS_B64_EOF"
         for piece in pieces
     ]
     if len(pieces) > 1:
-        commands.append(f"cat {stage} >> {target} && rm -f {stage} && echo {_WRITE_OK}")
+        # The staged file is opened first: without it a missing target is not created.
+        commands.append(
+            f"{_whole(stage, data)}{{ {opened}cat >> /dev/fd/9; }} < {stage} && rm -f {stage}"
+            f" && echo {_WRITE_OK}"
+        )
     return commands
 
 
 def _python_edit_command(
     file_path: str, payload: str, old_len: int, replace_all: bool, exact: bool = False,
-    at: int | None = None,
+    at: int | None = None, snapshot: str = "",
 ) -> str:
     """The Edit replacement in Python, reading ``old``/``new`` from *payload*.
 
@@ -292,8 +346,12 @@ def _python_edit_command(
     CRLF with it) and the ``new`` of a one-line ``old`` found as it is
     takes the file's CRLF too, unless *exact*.  With *at*, the ``old``
     at that byte of the file is the one replaced, wherever else its
-    text occurs; a file that no longer holds it there (changed since
-    the caller read it) is searched as without *at*.  The new text is
+    text occurs, provided the file read is the one the caller found it
+    in (the sha256 of its bytes is *snapshot*).  Any other file is
+    left as it is and answered with :data:`_CHANGED`: the place was
+    matched line by line in a text the file no longer holds, and the
+    same bytes elsewhere, or there inside a longer line, are no such
+    match.  The new text is
     published as the host ``Edit`` publishes it
     (:func:`~kiss.agents.sorcar.useful_tools._write_file`): a sibling
     file renamed over the file (through a symlink, keeping the mode,
@@ -317,6 +375,7 @@ def _python_edit_command(
         replace_all: If True, replace all occurrences.
         exact: If True, match ``old`` verbatim only (no CRLF retry).
         at: Byte offset in the file of the occurrence to replace.
+        snapshot: The sha256 (hex) of the bytes of the file *at* counts in.
 
     Returns:
         A bash command printing the outcome message, or :data:`_NO_PYTHON`.
@@ -326,7 +385,7 @@ def _python_edit_command(
         f'PYTHON=$(command -v python3 || command -v python) || '
         f'{{ echo "{_NO_PYTHON}"; exit 1; }}; '
         f'"$PYTHON" -c "\n'
-        f"import os, stat, sys, uuid\n"
+        f"import hashlib, os, stat, sys, uuid\n"
         f"blob = open(sys.argv[2], 'rb').read()\n"
         f"old = blob[:{old_len}].decode()\n"
         f"new = blob[{old_len}:].decode()\n"
@@ -340,8 +399,10 @@ def _python_edit_command(
         f"    print(f'Error: File not found: {{path}}'); sys.exit(1)\n"
         f"ra = {ra}\n"
         f"at = {at}\n"
-        f"raw = content.encode() if at is not None else b''\n"
-        f"if at is not None and old and raw[at:at + {old_len}] == blob[:{old_len}]:\n"
+        f"if at is not None:\n"
+        f"    raw = content.encode()\n"
+        f"    if hashlib.sha256(raw).hexdigest() != '{snapshot}':\n"
+        f"        print('{_CHANGED}'); sys.exit(1)\n"
         f"    count = 1\n"
         f"    new_content = (raw[:at] + blob[{old_len}:] + raw[at + {old_len}:]).decode()\n"
         f"else:\n"
@@ -389,7 +450,7 @@ def _python_edit_command(
 
 def _perl_edit_command(
     file_path: str, payload: str, old_len: int, replace_all: bool, exact: bool = False,
-    at: int | None = None,
+    at: int | None = None, snapshot: str = "",
 ) -> str:
     """The Edit replacement as a Perl one-liner, for containers without Python.
 
@@ -398,7 +459,9 @@ def _perl_edit_command(
     the editor begins, which is the one published), matches as it does (an LF
     ``old`` is retried as CRLF against a CRLF file and the ``new`` of
     a one-line ``old`` made CRLF, unless *exact*; the ``old`` at byte
-    *at* first) and publishes the same way (a sibling file renamed
+    *at* of the file whose sha256 is *snapshot*, which the container's
+    ``sha256sum`` computes of the bytes read, perl-base having no
+    digest module) and publishes the same way (a sibling file renamed
     over the file, with its mode, owner and group; in place for a file
     with other hard links, a directory refusing the sibling, an owner
     the sibling cannot be given, a refused rename or a file this user
@@ -415,6 +478,7 @@ def _perl_edit_command(
         replace_all: If True, replace all occurrences.
         exact: If True, match ``old`` verbatim only (no CRLF retry).
         at: Byte offset in the file of the occurrence to replace.
+        snapshot: The sha256 (hex) of the bytes of the file *at* counts in.
 
     Returns:
         A bash command whose output matches the Python implementation's messages.
@@ -422,7 +486,7 @@ def _perl_edit_command(
     ra = "1" if replace_all else "0"
     spot = -1 if at is None else at
     return (
-        f"perl -MCwd -MFcntl -e '\n"
+        f"perl -MCwd -MFcntl -MIPC::Open2 -e '\n"
         f"my ($path, $payload) = @ARGV;\n"
         f"open(my $pf, \"<:raw\", $payload) or die \"cannot read $payload\";\n"
         f"local $/; my $blob = <$pf>; close $pf;\n"
@@ -432,7 +496,10 @@ def _perl_edit_command(
         f"  or do {{ print \"Error: File not found: $path\\n\"; exit 1 }};\n"
         f"my $content = <$fh>; close $fh;\n"
         f"my $count = 1;\n"
-        f"if ({spot} >= 0 && length($old) && substr($content, {spot}, length($old)) eq $old) {{\n"
+        f"if ({spot} >= 0) {{\n"
+        f"  my $pid = open2(my $from, my $to, \"sha256sum\"); print $to $content; close $to;\n"
+        f"  my $sum = <$from>; waitpid($pid, 0);\n"
+        f"  if (substr($sum, 0, 64) ne \"{snapshot}\") {{ print \"{_CHANGED}\\n\"; exit 1 }}\n"
         f"  substr($content, {spot}, length($old), $new);\n"
         f"}} else {{\n"
         f"  $count = () = $content =~ /\\Q$old\\E/g;\n"
@@ -839,8 +906,10 @@ class DockerTools:
                     # A task Stop: every later edit would be killed the
                     # same way (an exec and a reaper wait each).
                     return result
-                # Only the success line proves the edit landed.
-                if not _edited(result):
+                # Only the success line proves the edit landed, and only in a
+                # result that is no error: the closest region a failed edit
+                # quotes is the file's text, which may hold such a line.
+                if result.startswith("Error") or not _edited(result):
                     applied = f"edits 1-{index - 1} applied; " if index > 1 else ""
                     return f"Error: edit {index}: {applied}{result.removeprefix('Error: ')}"
                 results.append(f"edit {index}: {result}")
@@ -855,40 +924,47 @@ class DockerTools:
         result = self._replace(file_path, old_string, new_string, replace_all, exact)
         if not result.startswith(_NOT_FOUND):
             return result
-        text = self._text(file_path)
-        if text is None:
-            return result
-        if not replace_all and not exact:
-            matches = tolerant_matches(text, old_string)
+        for _ in range(_MATCH_ATTEMPTS):
+            text = self._text(file_path)
+            if text is None:
+                return result
+            matches = [] if replace_all or exact else tolerant_matches(text, old_string)
             if len(matches) == 1:
                 # The exact replacement again, of the original text of the
                 # matched lines at their place in the file (the container
                 # scripts stay exact; the same text inside a longer line
                 # is not the match), with the file's indentation and line
-                # endings on the new text.
+                # endings on the new text.  The place is one of this text
+                # only: a file that changed since is fetched and matched
+                # again.
                 start = matches[0].start
                 matched = text[start:matches[0].end]
                 new = reindent(new_string, matches[0].indent)
                 if "\r\n" in text and "\r\n" not in new:
                     new = new.replace("\n", "\r\n")
-                return self._replace(
+                retried = self._replace(
                     file_path, matched, new, False, at=len(text[:start].encode()),
+                    snapshot=hashlib.sha256(text.encode()).hexdigest(),
                 )
+                if retried.startswith(_CHANGED):
+                    continue
+                return retried
             if matches:
                 return (
                     f"{_NOT_FOUND}; ignoring runs of blanks and trailing whitespace it "
                     f"matches {len(matches)} places, so add surrounding lines to "
                     f"old_string to make it unique"
                 )
-        region = nearest_region(text, old_string)
-        if region is None:
-            return result
-        first, last, region_text = region
-        region_text = region_text.removesuffix("\n")
-        return (
-            f"{_NOT_FOUND}. The closest region is lines {first}-{last} of {file_path}; "
-            f"pass its text verbatim as old_string:\n{region_text}"
-        )
+            region = nearest_region(text, old_string)
+            if region is None:
+                return result
+            first, last, region_text = region
+            region_text = region_text.removesuffix("\n")
+            return (
+                f"{_NOT_FOUND}. The closest region is lines {first}-{last} of {file_path}; "
+                f"pass its text verbatim as old_string:\n{region_text}"
+            )
+        return f"{_CHANGED}, {_MATCH_ATTEMPTS} times over: nothing was written. Re-issue the Edit."
 
     def _edit_as_rewrite(
         self, pending: PendingEdit, file_path: str, old_string: str, new_string: str,
@@ -933,18 +1009,18 @@ class DockerTools:
 
     def _replace(
         self, file_path: str, old: str, new: str, replace_all: bool, exact: bool = False,
-        at: int | None = None,
+        at: int | None = None, snapshot: str = "",
     ) -> str:
         """Replace *old* with *new* in *file_path* inside the container, verbatim.
 
         An LF *old* missing from a CRLF file is retried as CRLF unless
-        *exact*.  With *at* (a byte offset in the file) the *old* found
-        there is the one replaced; a file that changed since and holds
-        other bytes there is searched as without it.
+        *exact*.  With *at* (a byte offset in the text whose sha256 is
+        *snapshot*) the *old* there is the one replaced; a file that
+        holds another text by now is left as it is (:data:`_CHANGED`).
 
         Returns:
             The script's outcome message (``Successfully replaced ...``,
-            :data:`_NOT_FOUND`, the not-unique error, ...); any other
+            :data:`_NOT_FOUND`, :data:`_CHANGED`, the not-unique error, ...); any other
             output (a traceback of a non-UTF-8 or unwritable file, a
             payload store that failed) as a failure (:func:`_failure`).
         """
@@ -958,7 +1034,9 @@ class DockerTools:
         try:
             result = locked_call(
                 _FILE_WRITE_LOCK, self._run,
-                _python_edit_command(file_path, payload, len(old_bytes), replace_all, exact, at),
+                _python_edit_command(
+                    file_path, payload, len(old_bytes), replace_all, exact, at, snapshot,
+                ),
                 f"Edit {file_path}",
             )
             if _NO_PYTHON in result:
@@ -967,7 +1045,7 @@ class DockerTools:
                 result = locked_call(
                     _FILE_WRITE_LOCK, self._run,
                     _perl_edit_command(
-                        file_path, payload, len(old_bytes), replace_all, exact, at,
+                        file_path, payload, len(old_bytes), replace_all, exact, at, snapshot,
                     ),
                     f"Edit {file_path}",
                 )

@@ -125,7 +125,7 @@ class _ParkingTabRegistry(TabRegistry):
         super().__init__(path)
         self.park_tab = park_tab
         self.parked = threading.Event()
-        self.release = threading.Event()
+        self.unpark = threading.Event()
 
     def update_tab(
         self, tab_id: str, **kwargs: Any,
@@ -133,7 +133,7 @@ class _ParkingTabRegistry(TabRegistry):
         """Park the designated tab's first update, then delegate."""
         if tab_id == self.park_tab and not self.parked.is_set():
             self.parked.set()
-            if not self.release.wait(timeout=60):
+            if not self.unpark.wait(timeout=60):
                 raise TimeoutError("parked too long in update_tab")
         return super().update_tab(tab_id, **kwargs)
 
@@ -252,7 +252,7 @@ class TestPrestartShutdownAndStopHandshake(TestCase):
     def tearDown(self) -> None:
         (self.tmp / "release").write_text("1", encoding="utf-8")
         if self.registry is not None:
-            self.registry.release.set()
+            self.registry.unpark.set()
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline and any(
             s.task_thread is not None and s.task_thread.is_alive()
@@ -336,7 +336,7 @@ class TestPrestartShutdownAndStopHandshake(TestCase):
             "the shutdown sweep never flagged the pre-start run",
         )
 
-        registry.release.set()
+        registry.unpark.set()
         sweeper.join(timeout=30)
         self.assertFalse(sweeper.is_alive(), "shutdown sweep never returned")
         self.assertEqual(
@@ -415,7 +415,7 @@ class TestPrestartShutdownAndStopHandshake(TestCase):
         ack = self.client2.wait_for("stop_ack", tab_id)
         self.assertTrue(ack["accepted"], "pre-start stop was not accepted")
 
-        registry.release.set()
+        registry.unpark.set()
         result = self.client1.wait_for("result", tab_id)
         self.assertEqual(result["text"], _STOP_LABEL)
         self.assertFalse(result["success"])

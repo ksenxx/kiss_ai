@@ -16,10 +16,13 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import sys
 import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from types import CodeType, FrameType
 from typing import Any
 
 import pytest
@@ -31,12 +34,21 @@ from kiss.agents.sorcar.package_install import (
     packages_reply,
     search_reply,
 )
-from kiss.agents.sorcar.packages import KINDS, packages_dir
+from kiss.agents.sorcar.packages import (
+    INSTALL_RECORD,
+    KINDS,
+    installed_packages,
+    packages_dir,
+    packages_lock,
+)
+from kiss.core import file_lock
+from kiss.core.file_lock import exclusive_file_lock
 from kiss.tests.agents.sorcar.skill_registry_server import (
     JUDGE,
     Registry,
     Reply,
     json_reply,
+    judge_reply,
     register_judge,
     serve_registry,
     skill_md,
@@ -49,6 +61,9 @@ NOT_A_KIND = "Not a kind of package: an extension or a plugin."
 MANIFEST = {"extension": "gemini-extension.json", "plugin": ".claude-plugin/plugin.json"}
 ROOT = {"extension": "${extensionPath}", "plugin": "${CLAUDE_PLUGIN_ROOT}"}
 REVIEW = "{} was not installed: the security check found something to review."
+# What the page keeps of the last install reply about a row: its ``review``, which the row's
+# "Add anyway" answers.
+SHOWN: dict[str, str] = {}
 
 
 @pytest.fixture
@@ -60,6 +75,7 @@ def registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Regist
     monkeypatch.setenv("USERPROFILE", str(home))  # what Path.home() reads on Windows
     monkeypatch.setenv("KISS_HOME", str(home / ".kiss"))
     skill_install._reviews.clear()  # what an earlier test left for review
+    SHOWN.clear()
     package_registry._catalogues.clear()
     with serve_registry() as registry, register_judge(registry):
         monkeypatch.setenv("KISS_EXTENSIONS_CATALOG_URL", registry.url + CATALOG)
@@ -78,10 +94,16 @@ def row(kind: str, repo: str, name: str, ref: str = "", path: str = "") -> dict[
 
 
 def install(found: dict[str, Any], kind: str, force: bool = False) -> dict[str, Any]:
-    """Install the package of the search row *found* as a *kind*."""
-    return install_reply(
-        kind, found["id"], found["repo"], found["ref"], found["path"], found["name"], force,
+    """Install the package of the search row *found* as a *kind*.
+
+    *force* is the row's "Add anyway": the answer to the last reply about the row.
+    """
+    reply = install_reply(
+        kind, found["id"], found["repo"], found["ref"], found["path"], found["name"],
+        SHOWN.get(found["id"], "") if force else "",
     )
+    SHOWN[found["id"]] = reply.get("review", "")
+    return reply
 
 
 def installed(kind: str) -> list[str]:
@@ -238,6 +260,68 @@ def test_plugin_without_a_manifest_has_its_marketplace_entry_as_one(registry: Re
     )
 
 
+def test_plugin_of_a_marketplace_the_query_named_has_its_entry_as_manifest(
+    registry: Registry,
+) -> None:
+    """Sweep 2026-12-13, S7-11: only the configured marketplaces were asked for the entry.
+
+    A repository that is a marketplace is searched by naming it, and
+    the plugins it lists without a manifest could not be installed.
+    The entry is the one that marketplace has (S7-R3), whatever was
+    searched since: not what another marketplace says of the plugin.
+    """
+    commit = "89abcdef0123456789abcdef0123456789abcdef"
+    elsewhere = {"source": "github", "repo": "vendor/far", "sha": commit}
+    side = "/raw/side/market/HEAD/.claude-plugin/marketplace.json"
+    registry.replies[MARKET] = json_reply({"plugins": []})
+    registry.replies[side] = json_reply({"plugins": [
+        {"name": "near", "source": "./plugins/near", "skills": ["./greet"]},
+        {"name": "far", "source": elsewhere, "skills": ["./greet"]},
+    ]})
+    registry.replies["/raw/rival/market/HEAD/.claude-plugin/marketplace.json"] = json_reply({
+        "plugins": [{"name": "far", "source": elsewhere, "skills": ["./part"]}],
+    })
+    # The skill lies where only the entry says, in the marketplace's repository or in another.
+    greet = skill_md("greet", "Greet the user by name.\n")
+    part = skill_md("part", "Take leave of the user.\n")
+    registry.archives["side/market"] = tarball({"plugins/near/greet/SKILL.md": greet})
+    registry.archives[f"vendor/far@{commit}"] = tarball(
+        {"greet/SKILL.md": greet, "part/SKILL.md": part},
+    )
+    near, far = search_reply("plugin", "side/market")["results"]
+    # Searches of other marketplaces since, one of which lists a plugin at the same place.
+    (rival,) = search_reply("plugin", "rival/market")["results"]
+    for number in range(9):
+        other = f"/raw/other/market{number}/HEAD/.claude-plugin/marketplace.json"
+        registry.replies[other] = json_reply({"plugins": []})
+        assert search_reply("plugin", f"other/market{number}")["results"] == []
+    assert (far["repo"], far["ref"], far["name"]) == (rival["repo"], rival["ref"], rival["name"])
+    for found, skills in ((near, ["./greet"]), (far, ["./greet"]), (rival, ["./part"])):
+        reply = install(found, "plugin")
+        assert (reply["status"], reply["name"]) == ("installed", found["name"]), reply["message"]
+        entry = packages_dir("plugin") / found["name"] / "plugin.json"
+        assert json.loads(entry.read_text())["skills"] == skills
+        assert delete_reply("plugin", found["name"])["ok"]
+    # A row is of its marketplace alone: one that names none (or no repository) has the entry
+    # of a configured marketplace, and one whose marketplace has gone has none.
+    configured = {"source": "github", "repo": "side/market", "path": "plugins/near"}
+    registry.replies[MARKET] = json_reply({"plugins": [
+        {"name": "near", "source": configured, "skills": ["./greet"], "version": "7"},
+    ]})
+    package_registry._catalogues.clear()
+    for package in (near["id"].removesuffix(":side/market"), near["id"] + "/x"):
+        assert install({**near, "id": package}, "plugin")["status"] == "installed"
+        entry = packages_dir("plugin") / "near" / "plugin.json"
+        assert json.loads(entry.read_text())["version"] == "7"
+        assert delete_reply("plugin", "near")["ok"]
+    registry.replies[side] = Reply(status=404)
+    reply = install(near, "plugin")
+    assert (reply["status"], reply["message"]) == (
+        "error",
+        "The plugin near holds nothing Sorcar uses: no skill, command, sub-agent or MCP server.",
+    )
+
+
 def test_extension_with_servers_is_installed_only_after_a_review(registry: Registry) -> None:
     registry.replies[CATALOG] = json_reply([{
         "url": "https://github.com/acme/ctx", "fullName": "acme/ctx", "extensionName": "context7",
@@ -318,6 +402,43 @@ def test_force_installs_only_what_was_reviewed_and_as_what_it_was_reviewed(
     assert install(found, "plugin", force=True)["status"] == "installed"
     assert (len(registry.judged), installed("extension"), installed("plugin")) == (3, [], ["both"])
     assert (packages_dir("plugin") / "both" / "b.js").read_bytes() == b"// b, changed\n"
+
+
+def test_the_answer_to_a_review_of_a_plugin_is_none_for_the_same_files_as_an_extension(
+    registry: Registry,
+) -> None:
+    """Audit 2026-12-13 S12-RR1: a review's name was made of the files and the findings alone,
+    so the answer to the review of a plugin also installed the same files as an extension."""
+    registry.archives["acme/both"] = tarball({
+        "gemini-extension.json": manifest("both"),
+        ".claude-plugin/plugin.json": manifest("both"),
+        "skills/hello/SKILL.md": skill_md("hello", "Greet the user by name.\n"),
+        "NOTES.md": b"Notes.\n",
+    })
+    registry.judge = [judge_reply({
+        "severity": "medium", "category": "supply-chain", "file": "NOTES.md",
+        "evidence": "Installs a package from a personal index.",
+    })]
+
+    def ask(kind: str, review: str = "") -> dict[str, Any]:
+        """Install the repository as a *kind*, in answer to *review*."""
+        found = row(kind, "acme/both", "both")
+        return install_reply(kind, found["id"], "acme/both", "", "", "both", review)
+
+    as_plugin, as_extension = ask("plugin"), ask("extension")
+    assert (as_plugin["status"], as_extension["status"]) == ("review", "review")
+    assert as_plugin["findings"] == as_extension["findings"]
+    assert as_plugin["review"] != as_extension["review"]
+    # The plugin's answer, sent for the extension, is checked again ...
+    again = ask("extension", as_plugin["review"])
+    assert (again["status"], len(registry.judged), installed("extension")) == ("review", 3, [])
+    # ... and that check found what the extension's own review had: its answer still counts.
+    assert again["review"] == as_extension["review"]
+    assert ask("extension", as_extension["review"])["status"] == "installed"
+    assert ask("plugin", as_plugin["review"])["status"] == "installed"
+    assert (len(registry.judged), installed("extension"), installed("plugin")) == (
+        3, ["both"], ["both"],
+    )
 
 
 def test_blocked_package_is_never_installed(registry: Registry) -> None:
@@ -475,7 +596,7 @@ def test_unknown_kind_and_unreachable_catalogue_are_errors(registry: Registry) -
     assert search_reply("theme", "x") == {
         "type": "packageSearch", "kind": "theme", "query": "x", "results": [], "error": NOT_A_KIND,
     }
-    assert install_reply("theme", "an id", "acme/tools", "", "", "tools", True) == {
+    assert install_reply("theme", "an id", "acme/tools", "", "", "tools", "0" * 64) == {
         "type": "packageInstall", "kind": "theme", "id": "an id", "status": "error", "name": "",
         "message": NOT_A_KIND, "findings": [],
     }
@@ -498,6 +619,44 @@ def test_unknown_kind_and_unreachable_catalogue_are_errors(registry: Registry) -
         "The catalogue of extensions did not answer: these are the repositories GitHub's search "
         "finds."
     )
+
+
+def _list_and_search_into(replies: dict[str, Any]) -> None:
+    replies["packages"] = packages_reply("extension")
+    replies["search"] = search_reply("extension", "pipe")
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="this system has no named pipes")
+def test_record_that_is_no_regular_file_names_no_place(registry: Registry) -> None:
+    """Sweep 2026-12-13, S7-2: a named pipe as the record held the list and the search for good."""
+    directory = packages_dir("extension")
+    for name in ("kept", "linked", "pipe"):
+        (directory / name).mkdir(parents=True)
+        (directory / name / "gemini-extension.json").write_bytes(manifest(name))
+    record = {"repo": "acme/kept", "ref": "", "path": ""}
+    (directory / "kept" / ".kiss-install.json").write_text(json.dumps(record))
+    pipe = directory / "pipe" / ".kiss-install.json"
+    os.mkfifo(pipe)
+    (directory / "linked" / ".kiss-install.json").symlink_to(pipe)
+    registry.replies[CATALOG] = json_reply([
+        {"url": "https://github.com/acme/pipe", "fullName": "acme/pipe", "extensionName": "pipe"},
+    ])
+    replies: dict[str, Any] = {}
+    worker = threading.Thread(target=_list_and_search_into, args=(replies,), daemon=True)
+    worker.start()
+    worker.join(timeout=30)
+    try:
+        assert not worker.is_alive(), "the reply waits for a writer of the pipe"
+    finally:
+        # A writer that comes and goes ends each read that does wait for one.
+        deadline = time.monotonic() + 30
+        while worker.is_alive() and time.monotonic() < deadline:
+            os.close(os.open(pipe, os.O_RDWR | os.O_NONBLOCK))
+            worker.join(timeout=0.05)
+    assert [(row["name"], row["source"]) for row in replies["packages"]["packages"]] == [
+        ("kept", "acme/kept"), ("linked", ""), ("pipe", ""),
+    ]
+    assert [found["installed"] for found in replies["search"]["results"]] == [True]
 
 
 def _install_into(replies: dict[str, dict[str, Any]], name: str) -> None:
@@ -535,6 +694,39 @@ def test_installs_in_flight_are_bounded_and_never_doubled(registry: Registry) ->
     assert packages_reply("plugin")["packages"][0]["summary"] == "1 skill"
 
 
+def test_install_puts_its_package_in_place_under_the_packages_lock(
+    registry: Registry, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sweep 2026-12-13, S7-RR2: who read a plugin again under the lock found half of a new one.
+
+    A folder that is not there reads as a plugin without a manifest, so
+    a reread that began before an install put its package in place went
+    on to read that package's servers, and none of its manifest.
+    """
+    for name in ("demo", "other"):
+        registry.archives[f"acme/{name}"] = tarball({"SKILL.md": skill_md(name)})
+    directory = packages_dir("plugin")
+    replies: dict[str, dict[str, Any]] = {}
+    worker = threading.Thread(target=_install_into, args=(replies, "demo"), daemon=True)
+    with exclusive_file_lock(packages_lock("plugin")):
+        # A lock that stays held: nothing is installed, and the page is told so.
+        with monkeypatch.context() as patch:
+            patch.setattr("kiss.agents.sorcar.package_install.LOCK_SECONDS", 0.2)
+            busy = install(row("plugin", "acme/other", "other"), "plugin")
+        worker.start()
+        deadline = time.monotonic() + 30
+        while worker.is_alive() and not list(directory.glob(f".installing-*/**/{INSTALL_RECORD}")):
+            assert time.monotonic() < deadline, "the install never got to its last step"
+            time.sleep(0.01)
+        worker.join(timeout=0.5)  # without the lock the package was in place at once
+        assert worker.is_alive() and not os.path.lexists(directory / "demo")
+    worker.join(timeout=60)
+    assert replies["demo"]["status"] == "installed"
+    assert busy["status"] == "error"
+    assert busy["message"].startswith("The plugin could not be installed (")
+    assert installed("plugin") == ["demo"]
+
+
 def test_many_findings_servers_and_records_are_shown_in_bounds(registry: Registry) -> None:
     servers = {f"s{number:02}": {"command": "run", "args": [str(number)]} for number in range(11)}
     servers["built"] = {"command": "node", "args": ["${extensionPath}/dist/server.js"]}
@@ -567,7 +759,11 @@ def test_many_findings_servers_and_records_are_shown_in_bounds(registry: Registr
     # A record that is not what an install writes names no place.
     record = packages_dir("extension") / "big" / ".kiss-install.json"
     assert json.loads(record.read_text()) == {"repo": "acme/big", "ref": "v2", "path": ""}
-    for written in ("[]", "{}", "{not json", '{"repo": "../x", "ref": "", "path": ""}', None):
+    # Nor does one longer than a record is (sweep 2026-12-13, S7-R5): no more of it is read.
+    padded = record.read_text() + " " * 4096
+    for written in (
+        "[]", "{}", "{not json", '{"repo": "../x", "ref": "", "path": ""}', padded, None,
+    ):
         record.write_text(written) if written is not None else record.unlink()
         (listed,) = packages_reply("extension")["packages"]
         assert (listed["name"], listed["source"], listed["url"]) == ("big", "", "")
@@ -597,6 +793,93 @@ def test_delete_removes_only_an_installed_package(registry: Registry, tmp_path: 
     assert (elsewhere / "gemini-extension.json").is_file()
 
 
+class _PauseAt:
+    """``sys.settrace`` hook of one thread: wait where *code* is entered or left, once."""
+
+    def __init__(self, code: CodeType, event: str) -> None:
+        self._code = code
+        self._event = event
+        self.reached = threading.Event()
+        self.resume = threading.Event()
+        self.returned: Any = None  # what *code* returns, where it is left
+
+    def __call__(self, frame: FrameType, event: str, arg: Any) -> _PauseAt | None:
+        if frame.f_code is not self._code:
+            return None
+        if event == self._event and not self.reached.is_set():
+            self.returned = arg
+            self.reached.set()
+            self.resume.wait(60)
+        return self
+
+
+def _delete_into(
+    replies: dict[str, dict[str, Any]], key: str, pause: _PauseAt | None = None,
+) -> None:
+    sys.settrace(pause)
+    try:
+        replies[key] = delete_reply("extension", "demo")
+    finally:
+        sys.settrace(None)
+
+
+@pytest.mark.parametrize(
+    ("code", "event", "taken", "message"),
+    [
+        # Found and not yet taken: the package is whole, its name is taken, and a second
+        # delete does not wait for the first one (S7-R1: it took what was installed since).
+        (
+            installed_packages.__code__, "return", False,
+            "The extension demo could not be deleted (the extensions are being changed; "
+            "try again).",
+        ),
+        # Taken and not yet removed: nothing has its name.
+        (
+            shutil.rmtree.__code__, "call", True,  # type: ignore[attr-defined]
+            "There is no extension named demo to delete.",
+        ),
+    ],
+)
+def test_delete_removes_only_the_package_it_found(
+    registry: Registry, code: CodeType, event: str, taken: bool, message: str,
+) -> None:
+    """Sweep 2026-12-13, S7-3: a delete removed whatever had its package's name by then."""
+    registry.archives["acme/demo"] = tarball({"gemini-extension.json": manifest("demo")})
+    found = row("extension", "acme/demo", "demo")
+    assert install(found, "extension")["status"] == "installed"
+    notes = packages_dir("extension") / "demo" / "notes.md"
+    pause = _PauseAt(code, event)
+    locked = _PauseAt(file_lock._try_lock.__code__, "return")
+    replies: dict[str, dict[str, Any]] = {}
+    first = threading.Thread(target=_delete_into, args=(replies, "first", pause), daemon=True)
+    second = threading.Thread(
+        target=_delete_into, args=(replies, "second", None if taken else locked), daemon=True,
+    )
+    first.start()
+    try:
+        assert pause.reached.wait(30)
+        second.start()
+        if taken:
+            second.join(timeout=60)
+        else:  # the second delete has seen the first one's lock: the first one ends
+            assert locked.reached.wait(30) and locked.returned is False
+            assert install(found, "extension")["status"] == "error"
+            pause.resume.set()
+            first.join(timeout=60)
+        # What is installed from here on is not a delete's to remove.
+        again = install(found, "extension")
+        notes.write_text("The user's own.\n")
+    finally:
+        pause.resume.set()
+        locked.resume.set()
+        first.join(timeout=60)
+        second.join(timeout=60)
+    assert again["status"] == "installed"
+    assert (replies["first"]["ok"], replies["second"]["ok"]) == (True, False)
+    assert replies["second"]["message"] == message
+    assert installed("extension") == ["demo"] and notes.is_file()
+
+
 @pytest.mark.skipif(
     os.name == "nt" or os.geteuid() == 0, reason="no folder is read-only for this user",
 )
@@ -612,3 +895,20 @@ def test_package_that_cannot_be_removed_is_kept_and_reported(registry: Registry)
     assert reply["ok"] is False
     assert reply["message"].startswith("The extension kept could not be deleted (")
     assert (folder / "gemini-extension.json").is_file()
+    assert installed("extension") == ["kept"]  # and no folder it would have been moved to
+    # A folder in it that cannot be emptied: the package is no longer one, and what is left
+    # of it is where the message says.
+    inner = folder / "data"
+    inner.mkdir()
+    (inner / "x").write_bytes(b"")
+    inner.chmod(0o555)
+    try:
+        reply = delete_reply("extension", "kept")
+    finally:
+        for left in packages_dir("extension").glob("**/data"):
+            left.chmod(0o755)
+    assert reply["ok"] is False
+    assert reply["message"].startswith("The extension kept could not be deleted (")
+    (moved,) = installed("extension")
+    assert moved.startswith(".deleting-") and str(Path(moved, "kept", "data")) in reply["message"]
+    assert packages_reply("extension")["packages"] == []

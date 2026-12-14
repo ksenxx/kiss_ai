@@ -66,8 +66,10 @@ logger = logging.getLogger(__name__)
 _FRONTMATTER_RE = re.compile(r"\A---[^\S\n]*\n((?:.*\n)*?)---[^\S\n]*\n?")
 
 #: The pairs the ``<<`` keys of one frontmatter block may merge, all told.
-#: Metadata merges a handful; each level of ``m1: {<<: [*m0, *m0]}`` holds
-#: twice the pairs of the one before it, written out in full.
+#: Metadata merges a handful; a mapping that merges the one before it
+#: copies all its pairs, level after level, and before PyYAML 6.0.4 each
+#: level of ``m1: {<<: [*m0, *m0]}`` held twice the pairs of the one
+#: before it, written out in full.
 _MAX_MERGED_PAIRS = 10_000
 
 #: The characters of one frontmatter block.  Metadata is a few hundred
@@ -194,6 +196,20 @@ def _read_regular_file(path: Path) -> str:
         return file.read()
 
 
+def _frontmatter_block(text: str) -> re.Match[str] | None:
+    """Return the frontmatter block that opens *text*, ``None`` when it opens with none.
+
+    *text* is a file's text as a text-mode read gives it, every line
+    ending a ``\\n``.  Group 1 of the match is the block's YAML, which
+    is what :data:`_MAX_FRONTMATTER_CHARS` bounds: for the loader
+    (:func:`parse_frontmatter`) and for the install check's
+    ``oversized-frontmatter`` rule alike.
+    """
+    # Not the pattern alone: it reads a block that no line closes to the
+    # end of the text, line by line, to find that out.
+    return _FRONTMATTER_RE.match(text) if "\n---" in text else None
+
+
 def parse_frontmatter(
     path: Path, budget: ReadBudget | None = None,
 ) -> tuple[dict[str, Any], str] | None:
@@ -220,9 +236,7 @@ def parse_frontmatter(
     if budget is None:
         budget = ReadBudget(sys.maxsize)
     meta: dict[str, Any] = {}
-    # Not the pattern alone: it reads a block that no line closes to the
-    # end of the text, line by line, to find that out.
-    match = _FRONTMATTER_RE.match(text) if "\n---" in text else None
+    match = _frontmatter_block(text)
     body = text
     if match:
         body = text[match.end():]
@@ -333,6 +347,36 @@ def agents_user_skills_dir() -> Path:
 def user_skills_dir() -> Path:
     """Return the native user skills directory (``$KISS_HOME/skills``)."""
     return machine_home() / "skills"
+
+
+def skill_dirs(work_dir: str) -> dict[str, Path]:
+    """Return the skills directory of each source of the user's and of the project's skills.
+
+    In load order, low to high precedence (:func:`discover_skills`).
+    The user's home directory as *work_dir* has no ``project``
+    directory: ``~/.kiss`` is the stock brand's global home, not a
+    project directory, and a task working in the user's home must not
+    load the stale skills of an install this brand's
+    ``machine_home()`` replaced over the live user skills.
+
+    Args:
+        work_dir: The project directory.
+
+    Returns:
+        Source → the directory whose ``<name>/SKILL.md`` folders are
+        that source's skills.
+    """
+    wd = Path(work_dir)
+    directories = {
+        "claude-user": claude_user_skills_dir(),
+        "agents-user": agents_user_skills_dir(),
+        "user": user_skills_dir(),
+        "claude-project": wd / ".claude" / "skills",
+        "agents-project": wd / ".agents" / "skills",
+    }
+    if wd.resolve() != Path.home().resolve():
+        directories["project"] = wd / ".kiss" / "skills"
+    return directories
 
 
 def _description(raw: object, body: str) -> str:
@@ -507,24 +551,10 @@ def discover_skills(work_dir: str) -> dict[str, Skill]:
     # Imported here: ``packages`` imports this module.
     from kiss.agents.sorcar.packages import package_skills
 
-    wd = Path(work_dir)
     skills = _load_bundled_skills(bundled_skills_dir())
     skills.update(package_skills())
-    skills.update(_load_skills_dir(claude_user_skills_dir(), "claude-user"))
-    skills.update(_load_skills_dir(agents_user_skills_dir(), "agents-user"))
-    skills.update(_load_skills_dir(user_skills_dir(), "user"))
-    skills.update(
-        _load_skills_dir(wd / ".claude" / "skills", "claude-project")
-    )
-    skills.update(
-        _load_skills_dir(wd / ".agents" / "skills", "agents-project")
-    )
-    # ``~/.kiss`` is the stock brand's global home, not a project
-    # directory: a task working in the user's home must not load the
-    # stale skills of an install this brand's ``machine_home()`` replaced
-    # over the live user skills scanned above.
-    if wd.resolve() != Path.home().resolve():
-        skills.update(_load_skills_dir(wd / ".kiss" / "skills", "project"))
+    for source, root in skill_dirs(work_dir).items():
+        skills.update(_load_skills_dir(root, source))
     rules = load_permission_rules("skill_permissions")
     if rules:
         skills = {

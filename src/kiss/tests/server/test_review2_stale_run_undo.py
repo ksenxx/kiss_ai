@@ -44,21 +44,25 @@ registry-close call — via wrappers that delegate to the real methods.
 from __future__ import annotations
 
 import shutil
+import sys
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
+from types import FrameType
 from typing import Any, cast
 
 import kiss.agents.sorcar.persistence as _persistence
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
+from kiss.server.tab_registry import TabRegistry
+from kiss.tests.lock_injection import inject_stop
 
 
-class _Base(unittest.TestCase):
-    """Real server + private tab registry + stubbed LLM run."""
+class _ServerCase(unittest.TestCase):
+    """Real server + private tab registry."""
 
     def setUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp(prefix="kiss-stale-undo-")
@@ -77,6 +81,22 @@ class _Base(unittest.TestCase):
         Path(self.work_dir).mkdir(parents=True, exist_ok=True)
         self.server.work_dir = self.work_dir
 
+    def tearDown(self) -> None:
+        with agent_state.STATE_LOCK:
+            agent_state.agent_states.clear()
+        _persistence._close_thread_db()
+        (
+            _persistence._DB_PATH,
+            _persistence._KISS_DIR,
+        ) = self._saved_db
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+
+class _Base(_ServerCase):
+    """Real server + private tab registry + stubbed LLM run."""
+
+    def setUp(self) -> None:
+        super().setUp()
         self._parent_class = cast(Any, SorcarAgent.__mro__[1])
         self._original_run = self._parent_class.run
 
@@ -87,14 +107,7 @@ class _Base(unittest.TestCase):
 
     def tearDown(self) -> None:
         self._parent_class.run = self._original_run
-        with agent_state.STATE_LOCK:
-            agent_state.agent_states.clear()
-        _persistence._close_thread_db()
-        (
-            _persistence._DB_PATH,
-            _persistence._KISS_DIR,
-        ) = self._saved_db
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        super().tearDown()
 
     def _run_cmd(self, tab_id: str) -> dict[str, Any]:
         return {
@@ -173,17 +186,17 @@ class _Base(unittest.TestCase):
 
         orig_close = reg.close_tab
 
-        def gated_close(tab_id: str) -> int:
+        def gated_close(tab_id: str, save: bool = True) -> int:
             park_if_gated()
-            return orig_close(tab_id)
+            return orig_close(tab_id, save)
 
         reg.close_tab = gated_close  # type: ignore[method-assign]
 
         orig_cond = getattr(reg, "close_tab_if_generation", None)
         if orig_cond is not None:
-            def gated_cond(tab_id: str, generation: int) -> bool:
+            def gated_cond(tab_id: str, generation: int, save: bool = True) -> bool:
                 park_if_gated()
-                return bool(orig_cond(tab_id, generation))
+                return bool(orig_cond(tab_id, generation, save))
 
             reg.close_tab_if_generation = gated_cond  # type: ignore[method-assign]
         return entered, release
@@ -372,6 +385,111 @@ class TestRunCloseReopenSweep(_Base):
                     f"{self.server.tab_registry.has_tab(tab_id)}, "
                     f"state_open={state_open}",
                 )
+
+
+class TestStopDuringDisplacement(_ServerCase):
+    """A Stop on the publishing thread cannot leave half of a chat's move to another tab.
+
+    A script's chat override is published on the task's thread, where
+    the runner's Stop is injected.  Binding the chat removes the tab
+    that showed it first: a Stop between the two left the chat in no
+    tab, the removed tab's view in place, and ``flush`` saved that
+    (audit 2026-12-13 V7-3).
+    """
+
+    def test_stop_as_the_other_tab_is_removed_moves_the_chat_whole(self) -> None:
+        server = self.server
+        server._registry_update_tab("other", chat_id="chat", create=True)
+        server._registry_update_tab("tab", create=True)
+        with agent_state.STATE_LOCK:
+            server._tab_chat_views["other"] = "chat"
+
+        def stop_after_the_removal(frame: FrameType, event: str, arg: object) -> None:
+            if event == "return" and frame.f_code is TabRegistry._remove_locked.__code__:
+                sys.setprofile(None)
+                inject_stop(threading.current_thread())
+
+        sys.setprofile(stop_after_the_removal)
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                server._registry_update_tab("tab", chat_id="chat")
+        finally:
+            sys.setprofile(None)
+        rows = [(row["tabId"], row["chatId"]) for row in server.tab_registry.snapshot()]
+        self.assertEqual(rows, [("tab", "chat")])
+        self.assertNotIn("other", server._tab_chat_views)
+        server.tab_registry.flush()
+        saved = TabRegistry(Path(self.tmpdir) / "tabs.json").snapshot()
+        self.assertEqual([(row["tabId"], row["chatId"]) for row in saved], rows)
+
+
+class TestReplayedClose(_ServerCase):
+    """A ``closeTab`` the page sends a second time is the close already decided.
+
+    A page re-sends what a lost connection may not have delivered, its
+    close with the same ``ack`` included.  The tab was closed by the
+    first and another surface has opened a chat in it since: the second
+    removed that tab too (audit 2026-12-13 V7-5).  The decision is
+    saved with the removal it is about, in one write, also when there
+    was no tab to remove (V7-R4): a daemon started from the file takes
+    the close sent again for the one decided, and for no other.
+    """
+
+    def _restarted(self) -> AgentServer:
+        """A server started from the tabs file as it is now (nothing is flushed first)."""
+        restarted = AgentServer()
+        restarted.use_private_tab_registry(Path(self.tmpdir) / "tabs.json")
+        return restarted
+
+    def test_a_close_sent_again_leaves_the_tab_opened_since(self) -> None:
+        server, tab = self.server, "tab-replayed-close"
+        close = {"type": "closeTab", "tabId": tab, "ack": "page1:cookie-1"}
+        server._registry_update_tab(tab, chat_id="first-chat", create=True)
+        server._cmd_close_tab(dict(close))
+        self.assertFalse(server.tab_registry.has_tab(tab))
+        server._replay_session("reopened-chat", tab)
+        server._cmd_close_tab(dict(close))
+        self.assertTrue(server.tab_registry.has_tab(tab), "the replay closed the reopened tab")
+        self.assertEqual(server._tab_chat_views.get(tab), "reopened-chat")
+        # The decision outlives a restart, and a close of its own (a new token) still closes.
+        restarted = self._restarted()
+        restarted._cmd_close_tab(dict(close))
+        self.assertTrue(restarted.tab_registry.has_tab(tab), "the restarted daemon closed it")
+        restarted._cmd_close_tab({**close, "ack": "page1:cookie-2"})
+        self.assertFalse(restarted.tab_registry.has_tab(tab))
+
+    def test_a_close_of_no_tab_is_decided_for_the_daemon_started_next(self) -> None:
+        """A close that found its tab gone is saved: sent again after a restart, it closes none."""
+        tab = "tab-absent-close"
+        close = {"type": "closeTab", "tabId": tab, "ack": "page1:cookie-3"}
+        self.server._cmd_close_tab(dict(close))
+        restarted = self._restarted()
+        restarted._replay_session("opened-since", tab)
+        restarted._cmd_close_tab(dict(close))
+        self.assertTrue(restarted.tab_registry.has_tab(tab), "it closed the tab opened since")
+
+    def test_no_save_names_a_close_decided_with_its_tab_still_there(self) -> None:
+        """A write landing as a close is under way holds the decision and the removal, or neither.
+
+        The close waits for the server's state (held here, as by any
+        command) while another tab is opened, which saves the registry.
+        The decision was noted before that wait and saved by that
+        write, the tab still in the file: a daemon started from it took
+        the close sent again for a replay and never closed the tab.
+        """
+        server, tab = self.server, "tab-close-under-way"
+        close = {"type": "closeTab", "tabId": tab, "ack": "page1:cookie-4"}
+        server._registry_update_tab(tab, chat_id="chat", create=True)
+        closing = threading.Thread(target=server._cmd_close_tab, args=(dict(close),))
+        with agent_state.STATE_LOCK:
+            closing.start()
+            closing.join(0.5)  # it waits for the lock
+            server.tab_registry.open_tab("another-tab")
+            restarted = self._restarted()
+        closing.join(30)
+        self.assertFalse(closing.is_alive())
+        restarted._cmd_close_tab(dict(close))
+        self.assertFalse(restarted.tab_registry.has_tab(tab), "the close sent again closed nothing")
 
 
 if __name__ == "__main__":

@@ -21,16 +21,25 @@ Usage::
 from __future__ import annotations
 
 import json
+import math
+import re
 import sys
+import uuid
+from collections.abc import Iterator
+from datetime import UTC, datetime
 from functools import partial
+from itertools import islice
+from operator import itemgetter
 from pathlib import Path
 from typing import Any
 
 from kiss.agents.seas.base.base_sea import ChannelSea
+from kiss.agents.third_party_agents import channel_accounts
 from kiss.agents.third_party_agents._channel_agent_utils import (
     BaseChannelAgent,
     ToolMethodBackend,
     channel_main,
+    dump_bounded,
     write_private_file,
 )
 from kiss.agents.third_party_agents._google_oauth import GoogleHttp, is_connected
@@ -112,8 +121,14 @@ def _gchat_dir() -> Path:
 
 
 def _service_account_path() -> Path:
-    """Return the path to the service account JSON file."""
-    return _gchat_dir() / "service_account.json"
+    """Return the path to the service account JSON file of the bound account.
+
+    Returns:
+        The file in :func:`_gchat_dir` for the account ``default``, in
+        its ``accounts/<account>/`` folder for another one
+        (:func:`channel_accounts.path`).
+    """
+    return channel_accounts.path(_gchat_dir(), "service_account.json")
 
 
 def _stored_key() -> str:
@@ -184,16 +199,116 @@ def _load_service(key: str = "") -> Any:
     return build("chat", "v1", http=GoogleHttp(_SERVICE), static_discovery=True)
 
 
+# Most spaces whose messages are read in one run, and the fewest messages asked of each:
+# the messages without text that are left out must not use up the page.
+_MAX_RECENT_SPACES = 40
+_MIN_RECENT_PAGE = 100
+# Most pages of one listing that are read (one request each): Chat may answer with fewer
+# entries than asked for and the token of the next page.
+_MAX_LIST_PAGES = 5
+# Start of the custom ID of every message this connector creates: a poll knows them by it.
+_OWN_ID_PREFIX = "client-kiss-"
+# The resource name of a space, as Chat's API takes it.
+_SPACE_NAME = re.compile(r"spaces/[\w-]+")
+
+
+def _pages(collection: Any, request: Any, key: str) -> Iterator[tuple[list[dict[str, Any]], bool]]:
+    """Yield the pages of a ``list`` call of the Chat API, each read when it is asked for.
+
+    Args:
+        collection: The resource *request* comes from (``spaces()`` or
+            ``spaces().messages()``).
+        request: Its ``list`` request for the first page.
+        key: The name of the entries in an answer (``"spaces"`` or
+            ``"messages"``).
+
+    Yields:
+        The entries of a page, in the order Chat lists them, and
+        whether Chat has a page after it.
+    """
+    while request is not None:
+        answer = request.execute()
+        request = collection.list_next(request, answer)
+        yield answer.get(key, []), request is not None
+
+
+def _listed(collection: Any, request: Any, key: str) -> Iterator[dict[str, Any]]:
+    """Yield the entries of the first :data:`_MAX_LIST_PAGES` pages of a ``list`` call.
+
+    The next page is asked for only when the caller wants more entries
+    than the pages so far hold.  The arguments are those of :func:`_pages`.
+    """
+    for page, _ in islice(_pages(collection, request, key), _MAX_LIST_PAGES):
+        yield from page
+
+
+def _text(msg: dict[str, Any]) -> str:
+    """Return what *msg* says, stripped: its text, else the description of its cards."""
+    return str(msg.get("text") or "").strip() or str(msg.get("fallbackText") or "").strip()
+
+
+def _epoch(timestamp: str) -> float:
+    """Return the epoch seconds of *timestamp* (RFC 3339, as Chat writes it), 0.0 for ``""``."""
+    return datetime.fromisoformat(timestamp).timestamp() if timestamp else 0.0
+
+
+def _last_active(space: dict[str, Any]) -> float:
+    """Sort key: when the last message of *space* was sent, 0.0 when Chat does not say."""
+    return _epoch(space.get("lastActiveTime", ""))
+
+
+def _space_label(space: dict[str, Any]) -> str:
+    """Return a readable name for *space*, an entry of ``spaces.list``."""
+    if space.get("spaceType") == "DIRECT_MESSAGE":
+        return "direct message"
+    return str(space.get("displayName") or "group chat")
+
+
+def _member_names(spaces: Any, space: str) -> set[str]:
+    """Return the resource names (``users/...``) of the members of the space named *space*."""
+    memberships = spaces.members().list(parent=space).execute().get("memberships", [])
+    return {membership.get("member", {}).get("name", "") for membership in memberships}
+
+
+def _own_user(spaces: Any, listed: list[dict[str, Any]]) -> str:
+    """Return the resource name (``users/...``) of the signed-in user, ``""`` when unknown.
+
+    No Chat API call that the sign-in's scopes cover names its caller.
+    A direct message has two members, the caller and one other, so the
+    one member that two direct messages share is the caller.
+
+    Args:
+        spaces: The ``spaces()`` resource of the Chat service.
+        listed: The caller's spaces, as ``spaces.list`` returns them.
+
+    Returns:
+        The user's resource name; ``""`` with fewer than two direct
+        messages, and for a Chat bot, whose own membership Chat does
+        not list.
+    """
+    direct = [space["name"] for space in listed if space.get("spaceType") == "DIRECT_MESSAGE"]
+    if len(direct) < 2:
+        return ""
+    shared = _member_names(spaces, direct[0]) & _member_names(spaces, direct[1])
+    return shared.pop() if len(shared) == 1 else ""
+
+
 class GoogleChatChannelBackend(ToolMethodBackend):
-    """Channel backend for Google Chat API."""
+    """Channel backend for Google Chat API.
+
+    A result of more than 8,000 characters is cut inside its values and
+    says ``"truncated": true`` (:func:`dump_bounded`).
+    """
 
     def __init__(self) -> None:
         self._service: Any = None
+        self._prepared = False  # the factory loaded _service for the first connect()
         self._connection_info: str = ""
 
     def connect(self) -> bool:
-        """Authenticate with Google Chat."""
-        service = _load_service()
+        """Authenticate with Google Chat; the connect after the factory keeps its service."""
+        service = self._service if self._prepared else _load_service()
+        self._prepared = False
         if not service:  # pragma: no branch
             self._connection_info = "No Google Chat credentials found."
             return False
@@ -202,61 +317,203 @@ class GoogleChatChannelBackend(ToolMethodBackend):
         return True
 
     def find_channel(self, name: str) -> str | None:
-        """Find a Google Chat space by display name."""
+        """Find a Google Chat space by display name; a resource name (``spaces/<ID>``) is the space.
+
+        Raises:
+            RuntimeError: When no space on the pages searched has the
+                name and Chat lists more: the space was not looked at,
+                which is not the same as there being none.
+        """
         if not self._service:  # pragma: no branch
             return None
+        if _SPACE_NAME.fullmatch(name):
+            return name
+        spaces = self._service.spaces()
+        more = False
         try:
-            resp = self._service.spaces().list(pageSize=100).execute()
-            for space in resp.get("spaces", []):  # pragma: no branch
-                if space.get("displayName") == name:  # pragma: no branch
-                    return str(space["name"])
+            pages = _pages(spaces, spaces.list(pageSize=100), "spaces")
+            for page, more in islice(pages, _MAX_LIST_PAGES):
+                for space in page:
+                    if space.get("displayName") == name:
+                        return str(space["name"])
         except Exception:
-            pass
+            return None
+        if more:
+            raise RuntimeError(
+                f"Google Chat lists more spaces than the {_MAX_LIST_PAGES} pages searched, "
+                f"none of which is named {name!r}"
+            )
         return None
+
+    def is_from_bot(self, msg: dict[str, Any]) -> bool:
+        """Return whether this connector created *msg*: a reply of the gateway or a tool's post.
+
+        Answered, each reply of the gateway started the next task.
+
+        Args:
+            msg: Message dict from :meth:`poll_messages`.
+        """
+        return bool(msg.get("own"))
 
     def poll_messages(
         self, channel_id: str, oldest: str, limit: int = 10
     ) -> tuple[list[dict[str, Any]], str]:
-        """Poll a Google Chat space for new messages."""
+        """Return the next page of the messages of a space after the cursor *oldest*, oldest first.
+
+        The cursor is the creation time of the last message returned,
+        and Chat's filter on it is strict.  While Chat has a further
+        page, the cursor names it as well (``"<time> <time the listing
+        started after> <page token>"``) and the next poll reads on
+        there: a message created at the same time as the last one of a
+        page is not left behind the cursor.  A poll asks for
+        :data:`_MAX_LIST_PAGES` pages at most, the ones that hold
+        nothing included.  When Chat refuses the page token, the
+        listing starts again after the last message returned.
+        A message this connector created is marked ``own``.
+
+        Raises:
+            googleapiclient.errors.HttpError: Chat refused the listing;
+                the runner counts a failed tick and keeps its cursor.
+        """
+        from googleapiclient.errors import HttpError
+
         if not self._service or not channel_id:  # pragma: no branch
             return [], oldest
-        try:
+        last, _, listing = oldest.partition(" ")
+        after, _, token = listing.partition(" ")
+        history = self._service.spaces().messages()
+        page: list[dict[str, Any]] = []
+        for _ in range(_MAX_LIST_PAGES):
             kwargs: dict[str, Any] = {
                 "parent": channel_id,
                 "pageSize": limit,
                 "orderBy": "createTime asc",
             }
-            if oldest and oldest != "0":
-                kwargs["filter"] = f'createTime > "{oldest}"'
-            resp = self._service.spaces().messages().list(**kwargs).execute()
-            raw_msgs = resp.get("messages", [])
-            messages: list[dict[str, Any]] = []
-            new_oldest = oldest
-            for msg in raw_msgs:  # pragma: no branch
-                ts = msg.get("createTime", "")
-                new_oldest = ts
-                messages.append(
-                    {
-                        "ts": ts,
-                        "user": msg.get("sender", {}).get("name", ""),
-                        "text": msg.get("text", ""),
-                        "name": msg.get("name", ""),
-                        "thread": msg.get("thread", {}).get("name", ""),
-                        "thread_ts": msg.get("thread", {}).get("name", ""),
-                    }
-                )
-            return messages, new_oldest
-        except Exception:
-            return [], oldest
+            if token:
+                kwargs["pageToken"] = token
+            else:
+                after = last
+            if after and after != "0":
+                kwargs["filter"] = f'createTime > "{after}"'
+            try:
+                answer = history.list(**kwargs).execute()
+            except HttpError as error:
+                if not token or error.status_code != 400:
+                    raise
+                token = ""  # Chat no longer knows the page
+                continue
+            page, token = answer.get("messages", []), answer.get("nextPageToken", "")
+            if page or not token:
+                break
+        messages = [
+            {
+                "ts": msg.get("createTime", ""),
+                "user": msg.get("sender", {}).get("name", ""),
+                "text": msg.get("text", ""),
+                "name": msg.get("name", ""),
+                "thread": msg.get("thread", {}).get("name", ""),
+                "thread_ts": msg.get("thread", {}).get("name", ""),
+                "own": msg.get("clientAssignedMessageId", "").startswith(_OWN_ID_PREFIX),
+            }
+            for msg in page
+        ]
+        if messages:
+            last = messages[-1]["ts"]
+        return messages, f"{last} {after} {token}" if token else last
+
+    def _create(self, space: str, text: str, thread: str) -> dict[str, Any]:
+        """Create a message in *space* and return it as Chat stored it.
+
+        Its custom ID starts with :data:`_OWN_ID_PREFIX`, by which
+        :meth:`poll_messages` knows it as this connector's own.  For a
+        *thread* (a resource name, else a thread key of this app) Chat
+        is asked to reply there or fail: given the thread alone, it
+        starts a new one.
+        """
+        body: dict[str, Any] = {"text": text}
+        options = {"messageId": _OWN_ID_PREFIX + uuid.uuid4().hex}
+        if thread:
+            body["thread"] = {"name" if thread.startswith("spaces/") else "threadKey": thread}
+            options["messageReplyOption"] = "REPLY_MESSAGE_OR_FAIL"
+        created: dict[str, Any] = (
+            self._service.spaces().messages().create(parent=space, body=body, **options).execute()
+        )
+        return created
 
     def send_message(self, channel_id: str, text: str, thread_ts: str = "") -> None:
-        """Send a Google Chat message."""
+        """Send a Google Chat message, as a reply in the thread *thread_ts* when one is named."""
         if not self._service:  # pragma: no branch
             return
-        body: dict[str, Any] = {"text": text}
-        if thread_ts:  # pragma: no branch
-            body["thread"] = {"name": thread_ts}
-        self._service.spaces().messages().create(parent=channel_id, body=body).execute()
+        self._create(channel_id, text, thread_ts)
+
+    def recent_messages(self, since: float, limit: int) -> list[dict[str, Any]]:
+        """List the newest messages of the spaces the signed-in identity is a member of.
+
+        Reads only, with GET requests: nothing is marked as read.
+        ``spaces.list`` names the spaces.  Those whose last message is
+        older than *since* are left out, and of the rest the
+        :data:`_MAX_RECENT_SPACES` most recently active (one without
+        the time of its last message counts as least active) are read
+        with ``spaces.messages.list``, newest message first, until a
+        space gave *limit* messages with a text.  Chat may answer a
+        listing with a part of what was asked for and the token of the
+        next page, which is followed (:func:`_listed`).  Chat lists
+        neither deleted messages nor join and leave announcements; a
+        message whose text and description of its cards are both blank
+        is left out.  Chat's time filter is strict and is given whole
+        seconds, so it is asked from the whole second before *since*: a
+        message of that second may come back with the others.
+
+        Args:
+            since: Epoch seconds from which messages are wanted.
+            limit: Most messages to return.
+
+        Returns:
+            ``{"time", "sender", "where", "text", "mine"}`` dicts, newest
+            first (see :mod:`kiss.agents.third_party_agents.recent_messages`).
+            ``mine`` is false for every message when :func:`_own_user`
+            cannot tell who the user is.
+
+        Raises:
+            RuntimeError: Google Chat is not connected.
+            googleapiclient.errors.HttpError: Google Chat refused a request.
+        """
+        if self._service is None:
+            raise RuntimeError("Google Chat is not connected")
+        spaces = self._service.spaces()
+        listed = list(_listed(spaces, spaces.list(pageSize=1000), "spaces"))
+        me = _own_user(spaces, listed)
+        active = [
+            space
+            for space in listed
+            if "lastActiveTime" not in space or _last_active(space) >= since
+        ]
+        active.sort(key=_last_active, reverse=True)
+        # Chat's filter is strict (>): from the second before *since* it keeps a message sent at it.
+        after = datetime.fromtimestamp(math.ceil(since) - 1, UTC).isoformat()
+        history = spaces.messages()
+        messages = []
+        for space in active[:_MAX_RECENT_SPACES]:
+            where = _space_label(space)
+            request = history.list(
+                parent=space["name"],
+                pageSize=max(limit, _MIN_RECENT_PAGE),
+                filter=f'createTime > "{after}"',
+                orderBy="createTime desc",
+            )
+            for msg in islice(filter(_text, _listed(history, request, "messages")), limit):
+                sender = msg.get("sender", {})
+                messages.append(
+                    {
+                        "time": _epoch(msg.get("createTime", "")),
+                        "sender": sender.get("displayName") or sender.get("name", ""),
+                        "where": where,
+                        "text": _text(msg),
+                        "mine": me != "" and sender.get("name") == me,
+                    }
+                )
+        messages.sort(key=itemgetter("time"), reverse=True)
+        return messages[:limit]
 
     def list_spaces(self, page_size: int = 20, page_token: str = "") -> str:
         """List Google Chat spaces (rooms and DMs).
@@ -285,7 +542,7 @@ class GoogleChatChannelBackend(ToolMethodBackend):
             result: dict[str, Any] = {"ok": True, "spaces": spaces}
             if resp.get("nextPageToken"):  # pragma: no branch
                 result["next_page_token"] = resp["nextPageToken"]
-            return json.dumps(result, indent=2)[:8000]
+            return dump_bounded(result)
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -301,7 +558,7 @@ class GoogleChatChannelBackend(ToolMethodBackend):
         assert self._service is not None
         try:
             space = self._service.spaces().get(name=space_name).execute()
-            return json.dumps({"ok": True, "space": space}, indent=2)[:8000]
+            return dump_bounded({"ok": True, "space": space})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -326,7 +583,7 @@ class GoogleChatChannelBackend(ToolMethodBackend):
             result: dict[str, Any] = {"ok": True, "members": members}
             if resp.get("nextPageToken"):  # pragma: no branch
                 result["next_page_token"] = resp["nextPageToken"]
-            return json.dumps(result, indent=2)[:8000]
+            return dump_bounded(result)
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -373,7 +630,7 @@ class GoogleChatChannelBackend(ToolMethodBackend):
             result: dict[str, Any] = {"ok": True, "messages": messages}
             if resp.get("nextPageToken"):  # pragma: no branch
                 result["next_page_token"] = resp["nextPageToken"]
-            return json.dumps(result, indent=2)[:8000]
+            return dump_bounded(result)
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -389,7 +646,7 @@ class GoogleChatChannelBackend(ToolMethodBackend):
         assert self._service is not None
         try:
             msg = self._service.spaces().messages().get(name=message_name).execute()
-            return json.dumps({"ok": True, "message": msg}, indent=2)[:8000]
+            return dump_bounded({"ok": True, "message": msg})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -399,17 +656,16 @@ class GoogleChatChannelBackend(ToolMethodBackend):
         Args:
             space_name: Space resource name (e.g. "spaces/ABCDEF").
             text: Message text.
-            thread_key: Optional thread key to reply in an existing thread.
+            thread_key: Optional thread to reply in: its resource name
+                ("spaces/X/threads/Y", as list_messages returns it) or a
+                thread key of this app. Empty starts a new thread.
 
         Returns:
             JSON string with ok status and message name.
         """
         assert self._service is not None
         try:
-            body: dict[str, Any] = {"text": text}
-            if thread_key:  # pragma: no branch
-                body["thread"] = {"name": thread_key}
-            msg = self._service.spaces().messages().create(parent=space_name, body=body).execute()
+            msg = self._create(space_name, text, thread_key)
             return json.dumps(
                 {
                     "ok": True,
@@ -582,6 +838,7 @@ def _make_backend() -> GoogleChatChannelBackend:
         print("Not authenticated. Run: kiss-gchat -t 'authenticate'")
         sys.exit(1)
     backend._service = service
+    backend._prepared = True
     return backend
 
 

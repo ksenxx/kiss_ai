@@ -12,15 +12,26 @@ Read/Bash slices of the trajectory file it used to make.
 
 from __future__ import annotations
 
+import os
 import tempfile
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from kiss.agents.sorcar.handoff_digest import (
+    ARG_CHARS,
+    HANDOFF_ARG_CHARS,
     LAST_CALLS,
+    SUMMARIES_CHARS,
+    SUMMARY_CHARS,
+    _python_symbols,
     describe_written_files,
     handoff_digest,
     parse_tool_calls,
+    steps_digest,
 )
 from kiss.agents.sorcar.relentless_agent import RelentlessAgent
 from kiss.tests.agents.sorcar.local_model_server import (
@@ -30,6 +41,7 @@ from kiss.tests.agents.sorcar.local_model_server import (
     tool_call_body,
     tool_calls_body,
 )
+from kiss.tests.server.pause import Pause
 
 
 def _call(name: str, **args: Any) -> str:
@@ -145,13 +157,63 @@ def test_describe_written_files_reports_size_and_python_symbols() -> None:
     assert describe_written_files(many)[-1] == "- (+5 more)"
 
 
+def _fifo_in_place_of_the_file(frame_locals: dict[str, Any]) -> bool:
+    """A :class:`Pause` matcher: a background job puts a FIFO where the file was."""
+    path = frame_locals["path"]
+    path.unlink()
+    os.mkfifo(path)
+    return False
+
+
+def _describe_into(lines: list[str], paths: list[Path]) -> None:
+    lines.extend(describe_written_files(paths))
+
+
+def _give_a_writer(fifo: Path, reader: threading.Thread) -> None:
+    """Open *fifo* for writing once *reader* waits in its ``open`` of it, for ten seconds at most.
+
+    Without blocking: an ``open`` for writing waits for a reader, and a
+    *reader* that was only slow, or is done with the FIFO, never opens it.
+    """
+    deadline = time.monotonic() + 10
+    while reader.is_alive() and time.monotonic() < deadline:
+        try:
+            os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+        except OSError:  # ENXIO: nobody has it open for reading
+            reader.join(0.05)
+        else:
+            reader.join(10)
+            return
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a FIFO")
+def test_describe_written_files_does_not_wait_for_a_fifo_put_in_place_of_a_file() -> None:
+    """A FIFO that takes a Python file's place after its ``stat`` is not read: no writer comes."""
+    with tempfile.TemporaryDirectory() as td:
+        script = Path(td) / "script.py"
+        script.write_bytes(b"def f():\n    pass\n")
+        lines: list[str] = []
+        digest = threading.Thread(target=_describe_into, args=(lines, [script]), daemon=True)
+        with Pause(_python_symbols.__code__, _fifo_in_place_of_the_file):
+            digest.start()
+            digest.join(10)
+        blocked = digest.is_alive()
+        if blocked:  # a read that waits for a writer is given one, so that the thread ends
+            _give_a_writer(script, digest)
+        assert not blocked
+        assert lines == [f"- {script} (18 bytes)"]
+
+
 def test_handoff_digest_sections() -> None:
     with tempfile.TemporaryDirectory() as td:
         written = Path(td) / "p.py"
         written.write_bytes(b"def parse():\n    pass\n")
         digest = handoff_digest(_messages(), {written})
     assert digest.startswith("## Task\nFix the parser.")
-    assert "## Last progress summaries the session wrote\n- read p.py\n- ran tests" in digest
+    assert (
+        "## Progress summaries the session wrote (all 1, oldest first)\n- read p.py\n- ran tests"
+        in digest
+    )
     assert f"## Files written by the task\n- {written} (22 bytes): parse" in digest
     assert (
         "## Last failing tool calls\n- Bash(command=pytest, description=Test)\n  FAILED test_x"
@@ -193,6 +255,72 @@ def test_handoff_digest_sections() -> None:
     # No summaries, files, errors or calls: only the task section.
     only_task = [{"role": "user", "content": "just a task"}]
     assert handoff_digest(only_task, []) == "## Task\njust a task\n"
+
+
+def _summarized(summaries: list[str]) -> list[dict[str, Any]]:
+    """A trajectory whose session wrote *summaries*, one ``summary`` call each."""
+    messages: list[dict[str, Any]] = [{"role": "user", "content": "task"}]
+    for text in summaries:
+        messages += [
+            {"role": "model", "content": _call("summary", description=text)},
+            {"role": "user", "content": "[summary]: ok"},
+        ]
+    return messages
+
+
+def test_handoff_digest_keeps_every_summary_whole_and_a_command_that_can_be_run_again() -> None:
+    """The summarizer gets all the summaries of the session and the commands of its last calls.
+
+    Session 1 of task 6d9ea3b6 (2026-12-13) ended at the context limit
+    after 186 calls and 16 summaries.  Its digest held the last three
+    summaries, each cut at 1,500 characters, and the log of the last test
+    run as ``.../run1.…``: the hand-off said of itself that calls 1 to 146
+    were not in it, and the next session spent nine steps finding out
+    what the summaries had said.
+    """
+    summaries = [f"Summary {i}: " + f"did step {i}; " * 150 for i in range(1, 8)]
+    assert all(len(text) > SUMMARY_CHARS for text in summaries)
+    command = (
+        "cd /repo/.kiss-worktrees/kiss_wt-1797143946-6bbe619d && L=/tmp/kiss-tmp/task/run1.log; "
+        "timeout 900 pytest tests/server/test_guest_connector_secrets.py -q > $L 2>&1; tail -12 $L"
+    )
+    assert ARG_CHARS < len(command) < HANDOFF_ARG_CHARS
+    ran = [
+        {"role": "model", "content": _call("Bash", command=command, description="Run")},
+        {"role": "user", "content": "[Bash]: 1 failed"},
+    ]
+    digest = handoff_digest(_summarized(summaries) + ran, [])
+    assert "## Progress summaries the session wrote (all 7, oldest first)\n" in digest
+    listed = digest.partition("## Progress summaries")[2].partition("\n## ")[0]
+    assert [listed.index(text.strip()) for text in summaries] == sorted(
+        listed.index(text.strip()) for text in summaries
+    )
+    assert f"8. Bash(command={command}, description=Run) -> 1 failed" in digest
+    # The record a progress summary is written from keeps the short titles.
+    short = f"- Bash(command={command[:ARG_CHARS]}…, description=Run) -> 1 failed"
+    assert short in steps_digest(ran)
+    # An argument is cut where a command stops being one to run again.
+    long = [
+        {"role": "model", "content": _call("Write", content="x" * (HANDOFF_ARG_CHARS + 1))},
+        {"role": "user", "content": "[Write]: ok"},
+    ]
+    assert f"1. Write(content={'x' * HANDOFF_ARG_CHARS}…) -> ok" in handoff_digest(long, [])
+
+
+def test_handoff_digest_clips_the_summaries_older_than_its_budget() -> None:
+    """Counted from the newest back, summaries past the budget are clipped, none is dropped."""
+    size = SUMMARIES_CHARS * 3 // 5
+    old, middle, newest = (f"{name} " + "w" * size for name in ("old", "middle", "newest"))
+    digest = handoff_digest(_summarized([old, middle, newest]), [])
+    assert "## Progress summaries the session wrote (all 3, oldest first)\n" in digest
+    assert newest in digest
+    for text in (old, middle):
+        assert text not in digest
+        assert f"{text[:SUMMARY_CHARS]} …[{len(text) - SUMMARY_CHARS} more chars]" in digest
+    # Summaries that fit the budget together all stay whole, however many there are.
+    many = [f"summary {i} " + "w" * 1800 for i in range(20)]
+    digest = handoff_digest(_summarized(many), [])
+    assert all(text in digest for text in many)
 
 
 def note(text: str) -> str:

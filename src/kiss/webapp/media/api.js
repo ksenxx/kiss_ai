@@ -15,6 +15,7 @@
     'stop',
     'interruptTool',
     'deleteSteerMessage',
+    'editSteerMessage',
     'forceSteerMessage',
     'userAnswer',
     'newChat',
@@ -38,10 +39,7 @@
     'deleteProject',
     'setProjectPinned',
     'setChatProject',
-    // Sharing a task, a chat or a project with another user of the
-    // machine: both are answered by the `shares` event.
-    'getShares',
-    'setShare',
+    // @@singularity:share-commands@@
     'openExternal',
     'getInputHistory',
     'getSeaCommands',
@@ -59,9 +57,9 @@
     'getTunnelStatus',
     'setTunnelMode',
     'startTunnelLogin',
+    'cancelTunnelLogin',
     'tunnelLogout',
-    'setAllowedUsers',
-    'addAllowedUser',
+    // @@singularity:allowed-users-commands@@
     'saveMyModel',
     'deleteMyModel',
     'addTrick',
@@ -80,27 +78,16 @@
     'checkPaths',
     'getReplayImage',
     'getTaskEvents',
+    'getTaskTimeline',
     'getTaskUpdate',
     'getCronJobs',
     'cronAction',
     'getMachines',
+    // What the Machines pane (media/machinesPane.js) does to the
+    // registry and to a machine: add, remove, rename, reboot.
+    'machineAction',
     'getMachineWorkDirs',
-    'getUsers',
-    // The chats between users: the Users subpanel asks for the unread
-    // counts (userChatList), the chat view (media/userChat.js) sends
-    // the rest through the `send` main.js hands it.
-    'userChatList',
-    'userChatOpen',
-    'userChatHistory',
-    'userChatSend',
-    'userChatEdit',
-    'userChatDelete',
-    'userChatReact',
-    'userChatRead',
-    'userChatTyping',
-    'userChatUpload',
-    'userChatUploadCancel',
-    'userChatDownload',
+    // @@singularity:users-commands@@
     'getAppsStatus',
     'appAction',
     'getSkills',
@@ -113,6 +100,7 @@
     'deletePackage',
     'getSpendReport',
     'getRecommendations',
+    'recommendationClicked',
     'listDir',
     'gitStatus',
     'gitLog',
@@ -147,6 +135,7 @@
     'terminalInput',
     'terminalResize',
     'terminalClose',
+    'officeOpen',
   ];
 
   function createSorcarApi(post) {

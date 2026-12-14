@@ -16,10 +16,13 @@ Verifies the contract enforced by the
    exist anywhere in the project's CLI surface.  Each flag is its own
    tripwire (``allow_abbrev=False``; one could be re-added without the
    others), so every one is checked.
+3. The CLI of a connector that has no inbox to poll (Gmail, Google
+   Sheets, Home Assistant, iMessage) has no poll mode.
 """
 
 from __future__ import annotations
 
+import importlib
 import sys
 
 import pytest
@@ -70,5 +73,25 @@ def test_channel_main_rejects_chat_session_flag(
     monkeypatch.setattr(sys, "argv", ["test-cli", flag, "-t", "noop"])
     with pytest.raises(SystemExit) as exc_info:
         channel_main(SlackAgent, "kiss-slack")
+    assert exc_info.value.code == 2
+    assert "unrecognized" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("channel", ["gmail", "gsheets", "homeassistant", "imessage"])
+def test_connector_without_an_inbox_has_no_poll_mode(
+    channel: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The CLI of a connector with nothing to poll refuses ``--channel``.
+
+    These connectors are tools for the agent only: their backends have
+    no ``poll_messages``/``send_message`` for a poller to call, so the
+    flag that starts one must not parse.
+    """
+    module = importlib.import_module(f"kiss.agents.third_party_agents.{channel}.{channel}_sea")
+    monkeypatch.setattr(sys, "argv", ["test-cli", "--channel", "general", "-t", "noop"])
+    with pytest.raises(SystemExit) as exc_info:
+        module.main()
     assert exc_info.value.code == 2
     assert "unrecognized" in capsys.readouterr().err

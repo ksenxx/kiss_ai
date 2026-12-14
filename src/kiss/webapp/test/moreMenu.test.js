@@ -12,7 +12,9 @@
 //    task-info strip included (Escape closing it and handing focus
 //    back to #more-btn is pinned by escapeClosesTopmostPopup.test.js),
 //  - the menu holds exactly five actions (inject promptlet, voice
-//    trigger, save chat, attach files, iPhone Home Screen); appearance
+//    trigger, save chat, attach files, iPhone Home Screen) and, under
+//    them, the Compact mode line, a check box (what it turns on and
+//    off is pinned by compactMode.test.js); appearance
 //    and Settings live on the strip under the Chats list, Terminal,
 //    Browser, Git commit and Create pull request on the strip under the
 //    task-info panel; clicking an item closes the menu,
@@ -34,6 +36,7 @@ const MENU_ITEMS = [
   'share-btn',
   'upload-btn',
   'webclip-btn',
+  'compact-btn',
 ];
 
 function testMenuHoldsExactlyItsFiveActions(win) {
@@ -42,7 +45,7 @@ function testMenuHoldsExactlyItsFiveActions(win) {
   assert.deepStrictEqual(
     Array.from(menu.querySelectorAll('button'), b => b.id),
     MENU_ITEMS,
-    'the "..." menu holds these five buttons and no other',
+    'the "..." menu holds these five actions, the Compact mode line and no other',
   );
   assert.strictEqual(
     menu.querySelector('#tricks-btn .more-item-label').textContent,
@@ -53,13 +56,17 @@ function testMenuHoldsExactlyItsFiveActions(win) {
       item.classList.contains('more-menu-item'),
       '#' + item.id + ' is a menu item',
     );
-    assert.strictEqual(item.getAttribute('role'), 'menuitem');
+    // The Compact mode line is a setting that is on or off.
+    assert.strictEqual(
+      item.getAttribute('role'),
+      item.id === 'compact-btn' ? 'menuitemcheckbox' : 'menuitem',
+    );
     assert.ok(
       item.querySelector('.more-item-label').textContent.trim(),
       '#' + item.id + ' has a visible label',
     );
   }
-  console.log('  ok - the "..." menu holds exactly its five actions');
+  console.log('  ok - the "..." menu holds exactly its five actions and Compact mode');
 }
 
 function testTheOtherActionsLiveOnTheStrips(win) {
@@ -143,6 +150,12 @@ function testOutsideClickAndItemClickCloseMenu() {
   assert.ok(
     !moreMenu.classList.contains('open'),
     'activating an item must close the menu',
+  );
+  click(win, moreBtn);
+  click(win, doc.getElementById('compact-btn'));
+  assert.ok(
+    !moreMenu.classList.contains('open'),
+    'the Compact mode line closes the menu as the actions do',
   );
 
   // Git commit left the menu for the task-info strip: a click on it is

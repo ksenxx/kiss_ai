@@ -462,8 +462,9 @@ NUMBER = "\0number"
 #: the value as written follows it (``D="$HOME/bin/python"``).  Quoted, as a command word,
 #: it runs the program of that name (:attr:`Word.path`); unquoted, bash may split it.
 PATH_VALUE = "\0path:"
-#: The literal end of a value as written: no expansion holds a ``/`` and ends in these.
-_LITERAL_END = re.compile(r"(?:/[\w.+-]+)+\Z", re.ASCII)
+#: The literal end of a value as written, read from its end (:func:`_literal_end`): no
+#: expansion holds a ``/`` and ends in these.
+_LITERAL_END = re.compile(r"(?:[\w.+-]+/)+", re.ASCII)
 #: An integer as written: an operand that evaluates to itself.
 #: (A decimal one: ``08`` is no number to bash, which reads a leading zero as octal.)
 _DECIMAL = r"(?:0|[1-9]\d*)"
@@ -1709,6 +1710,31 @@ class _Functions(dict[str, tuple[frozenset[str], tuple[Word, ...], str | None, "
                 self[name] = (sets, sinks, None, body)
 
 
+def _literal_end(text: str, start: int = 0) -> int | None:
+    """Return where the literal ``/name`` components that end *text* start, ``None`` for none.
+
+    The first such offset from *start* on.  The text is read once, from its end: a
+    search from the left read the rest of a text that ends in none anew for each
+    ``/`` in it.
+    """
+    match = _LITERAL_END.match(text[start:][::-1])
+    return None if match is None else len(text) - match.end()
+
+
+def _joined_sinks(sinks: tuple[Word, ...], more: tuple[Word, ...]) -> tuple[Word, ...]:
+    """Return *sinks* followed by those of *more* that are not among them, in their order.
+
+    The files of a shell's output in either of two states.  Each sink of *more* is
+    looked up by what two words compare by, in a set: looked up in the tuple, the
+    outputs of a text of many branches were compared a cubic number of times.
+    """
+    if more is sinks or not more:
+        return sinks
+    known = {(sink.text, sink.literal, sink.assignment, sink.path) for sink in sinks}
+    return (*sinks, *(sink for sink in more
+                      if (sink.text, sink.literal, sink.assignment, sink.path) not in known))
+
+
 def _numeric(value: str | None) -> bool:
     """Return whether the variable value *value* is an integer for sure."""
     return value is not None and (value == NUMBER or _INTEGER.match(value) is not None)
@@ -1948,7 +1974,7 @@ class _Scanner:
                         if operator in ("&&", "||"):
                             self.line_breaks()
                         else:
-                            list_scope, listed = self.scope(), []
+                            list_scope, listed = pipeline_scope, []
                     self.after_or = operator == "||"
                     self.after_and = operator == "&&"
                     current = None
@@ -2014,7 +2040,7 @@ class _Scanner:
                 number = _numeric(self.read(ours)) and _numeric(self.read(theirs))
                 self.variables[name] = NUMBER if number else None
         self.exported &= exported
-        self.stdout = (*stdout, *(sink for sink in self.stdout if sink not in stdout))
+        self.stdout = _joined_sinks(stdout, self.stdout)
         self.physical, self.nameref = self.physical or physical, self.nameref or nameref
         self.lost, self.startup = self.lost or lost, self.startup or startup
 
@@ -2678,10 +2704,10 @@ class _Scanner:
             # scanned here (the child's ``cd`` and assignments stay its own).
             self.run_text(command, text, name == "eval")
             self.read_script(command, _script_words(argv))
-        elif not self.optimistic and command_text(_nested_shell(argv)) is not None:
+        elif not self.optimistic and (
+                nested := command_text(line := _nested_shell(argv))) is not None:
             # the text of a shell that a runner or an expansion names: read as that shell's
-            line = _nested_shell(argv)
-            scanner = self.shell(command, command_text(line) or "", False, line[1:])
+            scanner = self.shell(command, nested, False, line[1:])
             scanner.nested_command_list()
             command.script = None  # no shell the scan knows: the guards judge it as before
             # (a text without a here-document adds nothing to what the guards judge)
@@ -2715,7 +2741,7 @@ class _Scanner:
                     self.forget(variable)
                 if "PWD" in sets:
                     self.cwd = None
-                self.stdout = (*self.stdout, *(sink for sink in sinks if sink not in self.stdout))
+                self.stdout = _joined_sinks(self.stdout, sinks)
         elif name == "cd":
             self.cwd = None if conditional or self.physical else self.cd(prefix, argv[1:])
         elif name == "pushd":
@@ -2851,7 +2877,7 @@ class _Scanner:
                 and self.unfailing(value[1])))
             # one field, whatever its expansions hold, when its end is a literal ``/name``
             ends = (plain and not conditional and not word.literal
-                    and _LITERAL_END.search(word.text, match.end()) is not None)
+                    and _literal_end(word.text, match.end()) is not None)
             self.variables[match["name"]] = (
                 given if known else NUMBER if number
                 else PATH_VALUE + word.text[match.end():] if ends else None)
@@ -3374,11 +3400,13 @@ class _Scanner:
         command keeps (:attr:`_Functions.scripted`), unless another word
         or a here-string of the command can spell one too.
         """
-        others = [word.text for word in command.words
-                  if not any(word is part for part in script)]
+        if id(command) not in self.functions.holders:
+            return
+        scripted = {id(word) for word in script}
+        others = [word.text for word in command.words if id(word) not in scripted]
         others += [operand.text for _, operator, operand in command.redirections
                    if operator == "<<<"]
-        if not any(map(_LESS.search, others)) and id(command) in self.functions.holders:
+        if not any(map(_LESS.search, others)):
             del self.functions.holders[id(command)]
             self.functions.scripted[id(command)] = command
 
@@ -3659,10 +3687,10 @@ class _Scanner:
                     variable = _VARIABLE.match(parts[-1])
                     value = (self.read(self.variables.get(variable[1] or variable[2]))
                              if variable else None)
-                    end = _LITERAL_END.search(value or "")
-                    if value and value.startswith(PATH_VALUE) and end and not self.nameref:
+                    if (value and value.startswith(PATH_VALUE) and not self.nameref
+                            and (end := _literal_end(value)) is not None):
                         # one field that ends in a literal ``/name``: read as it was assigned
-                        parts[-1:] = [value[len(PATH_VALUE):end.start()], end[0]]
+                        parts[-1:] = [value[len(PATH_VALUE):end], value[end:]]
             else:
                 parts.append(char)
                 self.pos += 1

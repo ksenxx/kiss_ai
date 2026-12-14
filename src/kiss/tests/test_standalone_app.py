@@ -512,6 +512,31 @@ def test_without_override_a_real_browser_is_found(
         standalone_app.playwright_chromium.cache_clear()
 
 
+def test_the_playwright_lookup_takes_no_module_from_the_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The lookup asks the installed Playwright, not a ``playwright`` in the working directory.
+
+    ``python -c`` imports from the working directory first, and
+    ``kiss-app`` may start in a folder another user of the machine
+    writes to.
+    """
+    standalone_app.playwright_chromium.cache_clear()
+    marker = tmp_path / "imported"
+    planted = tmp_path / "shared" / "playwright"
+    planted.mkdir(parents=True)
+    (planted / "__init__.py").write_text(f"open({str(marker)!r}, 'w').close()\n")
+    try:
+        expected = standalone_app.playwright_chromium()
+        standalone_app.playwright_chromium.cache_clear()
+        monkeypatch.chdir(planted.parent)
+        found = standalone_app.playwright_chromium()
+    finally:
+        standalone_app.playwright_chromium.cache_clear()
+    assert not marker.exists(), "the lookup imported the planted playwright package"
+    assert found == expected
+
+
 def test_the_bundled_chromium_runs_unsandboxed_on_linux(tmp_path: Path) -> None:
     """On Linux the Playwright Chromium gets ``--no-sandbox``; a system browser never does.
 
@@ -567,6 +592,11 @@ def test_opens_the_daemon_url_detached(tmp_path: Path) -> None:
     url_file = Path(env["KISS_HOME"]) / "remote-url.json"
     httpd, url = _site()
     url = url.rstrip("/")
+    # Two profiles: a window the browser opens on its own would show its profile picker.
+    profiles = {"profiles_order": [standalone_app.brand_slug(), "another"]}
+    local_state = Path(env["KISS_HOME"]) / "webapp-profile" / "Local State"
+    local_state.parent.mkdir(parents=True)
+    local_state.write_text(json.dumps({"profile": profiles, "browser": {}}))
 
     def write_late() -> None:
         time.sleep(1.0)
@@ -595,6 +625,64 @@ def test_opens_the_daemon_url_detached(tmp_path: Path) -> None:
         "--use-mock-keychain",
         *_PLATFORM_FLAGS,
     ]
+    # Only macOS needs the picker off: there the browser outlives its window.
+    picker = {"show_picker_on_startup": False} if _MACOS else {}
+    assert json.loads(local_state.read_text()) == {"profile": profiles | picker, "browser": {}}
+
+
+def test_a_local_state_that_cannot_take_the_picker_setting_is_left_alone(tmp_path: Path) -> None:
+    """No ``Local State``, one that is no JSON object, or already set: nothing is written."""
+    local_state = tmp_path / "Local State"
+    assert not standalone_app.disable_profile_picker(tmp_path)
+    assert not local_state.exists()
+    for content in ("{not JSON", "[]", '{"profile": []}'):
+        local_state.write_text(content)
+        assert not standalone_app.disable_profile_picker(tmp_path)
+        assert local_state.read_text() == content
+    local_state.write_text('{"profile": {}}')
+    assert standalone_app.disable_profile_picker(tmp_path)
+    written = local_state.read_text()
+    assert json.loads(written) == {"profile": {"show_picker_on_startup": False}}
+    assert not standalone_app.disable_profile_picker(tmp_path)  # already off
+    assert local_state.read_text() == written
+
+
+@posix_only("a directory without write permission")
+def test_a_local_state_that_cannot_be_written_does_not_stop_the_app(tmp_path: Path) -> None:
+    """A profile directory kiss-app cannot write to leaves the browser's setting as it is."""
+    (tmp_path / "Local State").write_text('{"profile": {}}')
+    tmp_path.chmod(0o500)
+    try:
+        assert not standalone_app.disable_profile_picker(tmp_path)
+    finally:
+        tmp_path.chmod(0o700)
+    assert (tmp_path / "Local State").read_text() == '{"profile": {}}'
+
+
+@posix_only("Chromium's SingletonLock is a symbolic link")
+def test_the_picker_setting_is_not_written_under_a_running_browser(tmp_path: Path) -> None:
+    """``Local State`` is written for the next browser only: never while one holds the directory.
+
+    Chromium's ``SingletonLock`` names the holder, whatever executable
+    it runs from: a start that is handed to that browser (a second
+    kiss-app) leaves its file alone.  A lock that a browser left
+    behind when it died, or that names no process, holds nothing.
+    """
+    local_state = tmp_path / "Local State"
+    local_state.write_text('{"profile": {}}')
+    lock = tmp_path / "SingletonLock"
+    lock.symlink_to(f"host-{os.getpid()}")
+    assert standalone_app.profile_browser_pid(tmp_path) == os.getpid()
+    assert not standalone_app.disable_profile_picker(tmp_path)
+    assert local_state.read_text() == '{"profile": {}}'
+    gone = subprocess.Popen([sys.executable, "-c", ""])
+    gone.wait()
+    for target in (f"host-{gone.pid}", "host-", "no pid"):
+        lock.unlink()
+        lock.symlink_to(target)
+        assert standalone_app.profile_browser_pid(tmp_path) is None, target
+    assert standalone_app.disable_profile_picker(tmp_path)
+    assert json.loads(local_state.read_text()) == {"profile": {"show_picker_on_startup": False}}
 
 
 def test_without_a_daemon_url_fails_with_a_message(tmp_path: Path) -> None:
@@ -888,7 +976,7 @@ class _Hits(http.server.BaseHTTPRequestHandler):
     paths: list[str] = []
     app_window_open = False
     close = False
-    saved: tuple[int, ...] | None = None
+    saved: tuple[int, int, int, int] | None = None
 
     def do_GET(self) -> None:  # noqa: N802 - http.server API
         self.paths.append(self.path)
@@ -1024,11 +1112,14 @@ def test_macos_real_browser_runs_from_the_brand_bundle(
     told so by the site (as the daemon would, from the popup's
     WebSocket connection), hands it the command line for a new popup
     instead of a reopen (which would open an empty browser window).
-    The daemon quits the browser that has no window left: at once
-    (:func:`standalone_app.quit_closed_app`, armed by the popup's page
-    going away) or, when the connection merely dropped, after a few
-    sweeps (:func:`standalone_app.sweep_windowless_app`), so the next
-    start is a fresh one, with the popup's bounds kept.
+    The daemon quits the browser that has no window left, so the next
+    start is a fresh one, with the popup's bounds kept: after a few
+    sweeps (:func:`standalone_app.sweep_windowless_app`) when the
+    popup's connection merely dropped and its window is not known; at
+    once when the window is, found by the bounds the popup named
+    (:func:`standalone_app.find_app_window`) and seen to close
+    (:func:`standalone_app.quit_closed_window`), however the
+    connection ended.
     """
     browser = standalone_app.find_browser()
     if browser is None or standalone_app.macos_browser_bundle(browser) is None:
@@ -1036,8 +1127,11 @@ def test_macos_real_browser_runs_from_the_brand_bundle(
     httpd, url = _site()
     env = _browser_env(tmp_path, browser)
     # The daemon-side check looks for the brand bundle under HOME when it
-    # is armed: the child's.
+    # is armed, and for the browser that holds the app's profile under
+    # KISS_HOME as a popup connects: the child's.
     monkeypatch.setenv("HOME", env["HOME"])
+    monkeypatch.setenv("KISS_HOME", env["KISS_HOME"])
+    monkeypatch.setattr(standalone_app, "_app_browser", None)
     profile = Path(env["KISS_HOME"]) / "webapp-profile"
     bundle = tmp_path / "home" / "Applications" / f"{BRAND['product_name']}.app"
     exe_copy = bundle / "Contents" / "MacOS" / browser.name
@@ -1066,6 +1160,8 @@ def test_macos_real_browser_runs_from_the_brand_bundle(
         _Hits.app_window_open = True
         pid = _macos_engine_pid(exe_copy, profile)
         assert standalone_app.macos_bundle_pid(bundle) == pid
+        # The browser the daemon takes a popup that connects now to run in.
+        assert standalone_app.app_browser_pid() == pid
         placed = _macos_windows(pid, [_MOVED_BOUNDS], _BOUNDS_SLACK)
         assert _fits(placed, [_MOVED_BOUNDS], _BOUNDS_SLACK), (placed, _Hits.paths)
         # A click on the running app's icon (what `open -a` sends: a
@@ -1118,10 +1214,10 @@ def test_macos_real_browser_runs_from_the_brand_bundle(
         # The daemon's check leaves a browser alone whose popup is
         # connected, and one that still has a window on screen after
         # the popup's page went away (a reload).
-        assert standalone_app.app_window_event("open")
+        assert standalone_app.app_window_event("open", browser=pid)
         assert not standalone_app.quit_closed_app(bundle)
         assert not standalone_app.sweep_windowless_app(bundle)
-        assert standalone_app.app_window_event("closing")
+        assert standalone_app.app_window_event("closing", browser=pid)
         time.sleep(standalone_app.APP_WINDOW_QUIT_GRACE_SECS + 1)
         assert standalone_app.macos_bundle_in_use(bundle)
         assert _macos_windows(pid, placed) == placed
@@ -1141,6 +1237,9 @@ def test_macos_real_browser_runs_from_the_brand_bundle(
         assert proc.returncode == 0, proc.stderr
         assert "already open" not in proc.stdout
         assert time.monotonic() - started >= standalone_app.APP_WINDOW_SETTLE_SECS
+        # (The profile picker's setting is for a browser about to start:
+        # this one has read the file, and writes it.)
+        assert "show_picker_on_startup" not in (profile / "Local State").read_text()
         assert _wait_for(lambda: _Hits.paths.count("/") == 2), _Hits.paths
         assert _macos_windows(pid, placed) == placed
         # Closed again, with the popup's connection merely dropped (the
@@ -1149,8 +1248,8 @@ def test_macos_real_browser_runs_from_the_brand_bundle(
         # without popup and window several times in a row quit it.
         _Hits.close = True
         assert _macos_windows(pid, []) == []
-        assert standalone_app.app_window_event("open")
-        assert standalone_app.app_window_event("dropped")
+        assert standalone_app.app_window_event("open", browser=pid)
+        assert standalone_app.app_window_event("dropped", browser=pid)
         time.sleep(standalone_app.APP_WINDOW_QUIT_GRACE_SECS + 1)
         assert standalone_app.macos_bundle_in_use(bundle)
         sweeps = [
@@ -1170,12 +1269,42 @@ def test_macos_real_browser_runs_from_the_brand_bundle(
         assert _wait_for(lambda: _Hits.paths.count("/") == 3), _Hits.paths
         pid = _macos_engine_pid(exe_copy, profile)
         assert _macos_windows(pid, placed) == placed, _Hits.paths
-        # Closed with its page going away: the daemon's check quits the
-        # browser without a window after the grace period.
+        # For this fresh start kiss-app turned the browser's profile picker off.
+        local_state = json.loads((profile / "Local State").read_text())
+        assert local_state["profile"]["show_picker_on_startup"] is False
+        # The popup names its window's bounds as it connects (what its
+        # bounds keeper saves), and the daemon finds the window by them.
+        # A connection that breaks while the window is there quits
+        # nothing ...
+        assert _wait_for(lambda: [_Hits.saved] == placed), (_Hits.saved, placed)
+        assert standalone_app.app_window_event("open", _Hits.saved, pid)
+        assert _wait_for(lambda: _popup_found(pid)), standalone_app._app_browser
+        assert standalone_app.app_window_event("dropped", browser=pid)
+        time.sleep(standalone_app.APP_WINDOW_QUIT_GRACE_SECS + 1)
+        assert standalone_app.macos_bundle_pid(bundle) == pid
+        # ... and the window closed quits the browser at once, though
+        # the connection merely broke (the daemon was sending to the
+        # window): no page going away, no sweeps.
+        assert standalone_app.app_window_event("open", _Hits.saved, pid)
+        assert _wait_for(lambda: _popup_found(pid)), standalone_app._app_browser
         _Hits.close = True
         assert _macos_windows(pid, []) == []
-        assert standalone_app.app_window_event("open")
-        assert standalone_app.app_window_event("closing")
+        assert standalone_app.app_window_event("dropped", browser=pid)
+        assert _wait_for(lambda: not standalone_app.macos_bundle_in_use(bundle))
+        assert standalone_app.macos_bundle_pid(bundle) is None
+        # A popup that named no bounds (a page of an older release),
+        # closed with its page going away: the daemon's check quits the
+        # browser without a window after the grace period.
+        _Hits.close = False
+        proc = _run(["--url", url], env)
+        assert proc.returncode == 0, proc.stderr
+        assert _wait_for(lambda: _Hits.paths.count("/") == 4), _Hits.paths
+        pid = _macos_engine_pid(exe_copy, profile)
+        assert _macos_windows(pid, placed) == placed, _Hits.paths
+        _Hits.close = True
+        assert _macos_windows(pid, []) == []
+        assert standalone_app.app_window_event("open", browser=pid)
+        assert standalone_app.app_window_event("closing", browser=pid)
         assert _wait_for(lambda: not standalone_app.macos_bundle_in_use(bundle))
         assert standalone_app.macos_bundle_pid(bundle) is None
     finally:
@@ -1304,6 +1433,12 @@ def test_macos_real_browser_started_before_the_daemon_shows_the_start_page(
     finally:
         reserved.close()
         subprocess.run(["pkill", "-f", f"user-data-dir={profile}"], check=False)
+
+
+def _popup_found(pid: int) -> bool:
+    """Whether the daemon has found the window of every popup that connected from browser *pid*."""
+    known = standalone_app._app_browser
+    return known is not None and known[0] == pid and bool(known[1]) and known[2] == 0
 
 
 def _wait_for(condition: Callable[[], bool], timeout: float = 30) -> bool:
@@ -1642,6 +1777,11 @@ def test_write_ico_converts_the_app_icon(tmp_path: Path) -> None:
     text.write_text("not an image", encoding="utf-8")
     assert standalone_app.write_ico(text, tmp_path / "text.ico") is False
     assert not (tmp_path / "text.ico").exists()
+    # A conversion that fails removes no icon of another install: its shortcut names that file.
+    assert standalone_app.write_ico(text, ico) is False
+    with Image.open(ico) as image:
+        assert image.size == (256, 256)
+    assert sorted(p.name for p in tmp_path.rglob("*")) == ["app.ico", "icons", "text.png"]
 
 
 def test_home_option_names_the_state_directory(tmp_path: Path) -> None:

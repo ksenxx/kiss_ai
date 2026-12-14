@@ -161,7 +161,53 @@ function testBackgroundTabReplayFollowupClickCopies() {
   console.log('PASS background-tab replay followup bar click copies to input');
 }
 
+// A click inserts the suggestion at the caret of the input box and
+// keeps the draft the box already holds: it used to replace the whole
+// box.  A space separates the suggestion from text it would touch, a
+// selection is kept (the suggestion goes in after it), and the caret
+// ends after the inserted text with the box focused.
+function testFollowupClickInsertsIntoDraft() {
+  const {win, posted} = makePage();
+  const tabId = posted.find(m => m.type === 'ready').tabId;
+  win._testApi.hideWelcome();
+  send(win, {type: 'followup_suggestion', text: 'run the tests', tabId});
+  const bar = win.document.querySelector('#output .followup-bar');
+  const box = inputBox(win);
+
+  // Caret at the end of a draft: appended after a space.
+  box.value = 'First fix the lint errors, then';
+  box.setSelectionRange(box.value.length, box.value.length);
+  click(win, bar);
+  assert.strictEqual(box.value, 'First fix the lint errors, then run the tests');
+  assert.strictEqual(box.selectionStart, box.value.length);
+  assert.strictEqual(win.document.activeElement, box, 'the box is focused');
+
+  // Caret inside the draft, between two words: a space on each side
+  // that has none.
+  box.value = 'Please now';
+  box.setSelectionRange(6, 6);
+  click(win, bar);
+  assert.strictEqual(box.value, 'Please run the tests now');
+  assert.strictEqual(box.selectionStart, 'Please run the tests'.length);
+  assert.strictEqual(box.selectionEnd, box.selectionStart);
+
+  // White space already on both sides: none is added.
+  box.value = 'A\n\nB';
+  box.setSelectionRange(2, 2);
+  click(win, bar);
+  assert.strictEqual(box.value, 'A\nrun the tests\nB');
+
+  // A selection is not replaced: the suggestion follows it.
+  box.value = 'keep this';
+  box.setSelectionRange(0, 4);
+  click(win, bar);
+  assert.strictEqual(box.value, 'keep run the tests this');
+  win.close();
+  console.log('PASS followup bar click inserts at the caret, keeping the draft');
+}
+
 testLiveFollowupClickCopies();
+testFollowupClickInsertsIntoDraft();
 testActiveTabReplayFollowupClickCopies();
 testAdjacentTaskFollowupClickCopies();
 testBackgroundTabReplayFollowupClickCopies();

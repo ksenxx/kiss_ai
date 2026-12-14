@@ -152,16 +152,23 @@ function testBashHeaderMatchesTheOtherToolHeaders(win) {
 }
 
 // Every collapsible header the transcript renders, by its markup, with
-// its weight.  A header line is regular; a label that names what a
-// panel holds (`.tr .rl`, the result label inside a tool-result panel,
-// and the /ask answer's label) is the medium step, like a tool's name
-// in its header line.
+// the weight of its innermost part.  Every step's line reads the same:
+// its title at the medium step, what follows it (the one line a folded
+// panel tells of its content) at the regular one.  A tool's line is
+// regular and holds the tool's name in a span of the medium step; the
+// text of a prompt's, the thoughts' and the Trajectory's header is the
+// title itself.  A label that names what a panel holds (`.tr .rl`, the
+// result label inside a tool-result panel, and the /ask answer's
+// label) is the medium step too.
 const HEADER_MARKUP = [
   ['<div class="tc-h">Read</div>', '400'],
+  ['<div class="tc-h"><span class="tc-h-name">Read</span></div>', '500'],
   ['<div class="tr"><span class="rl">Result</span></div>', '500'],
-  ['<div class="system-prompt-h">System prompt</div>', '400'],
-  ['<div class="prompt-h">Prompt</div>', '400'],
-  ['<div class="llm-panel-hdr">Thoughts</div>', '400'],
+  ['<div class="system-prompt-h">System prompt</div>', '500'],
+  ['<div class="prompt-h">Prompt</div>', '500'],
+  ['<div class="llm-panel-hdr">Thoughts</div>', '500'],
+  ['<div class="trajectory-h">Trajectory</div>', '500'],
+  ['<div class="llm-panel-hdr"><span class="collapse-preview">a thought</span></div>', '400'],
   ['<span class="ask-answer-label">Answer</span>', '500'],
   ['<div class="tc-h tc-h-bash">Bash</div>', '400'],
 ];
@@ -170,9 +177,7 @@ function testNoCollapsibleHeaderIsBold(win) {
   const output = win.document.getElementById('output');
   for (const [markup, weight] of HEADER_MARKUP) {
     output.insertAdjacentHTML('beforeend', markup);
-    const el = output.lastElementChild.matches('.tr')
-      ? output.lastElementChild.firstElementChild
-      : output.lastElementChild;
+    const el = output.lastElementChild.firstElementChild || output.lastElementChild;
     const style = win.getComputedStyle(el);
     assert.strictEqual(
       style.getPropertyValue('font-weight'),

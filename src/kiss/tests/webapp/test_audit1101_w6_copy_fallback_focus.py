@@ -187,13 +187,18 @@ def test_copy_fallback_restores_focus_and_selection() -> None:
                 )
                 assert result == {"ok": True, "focus": "other", "clipboard": "late"}
 
-                # The textarea copy itself, which the menu exports for the
-                # page's other copy controls (A/W1-F8).
-                result = page.evaluate(
-                    """async () => [ContentContextMenu.copyViaTextarea(document, 'direct'),
-                                    await navigator.clipboard.readText()]"""
+                # The menu's own textarea copy, where panelCopy.js is not
+                # loaded (the sandboxed preview).
+                page.evaluate("() => { window.PanelCopy = null; }")
+                _menu(page, "#edit", "select-all")
+                _menu(page, "#edit", "copy")
+                page.wait_for_function(
+                    "async () => (await navigator.clipboard.readText()) === 'Editable words'"
                 )
-                assert result == [True, "direct"]
+                result = page.evaluate(
+                    "() => ({focus: window.__focus(), selected: getSelection().toString()})"
+                )
+                assert result == {"focus": "edit", "selected": "Editable words"}
                 assert errors == []
             finally:
                 browser.close()

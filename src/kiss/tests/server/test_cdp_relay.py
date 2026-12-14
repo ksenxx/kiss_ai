@@ -27,10 +27,16 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
+import functools
+import gc
 import json
+import os
 import re
 import shutil
+import signal
 import socket
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -48,10 +54,16 @@ from kiss.agents.sorcar.web_use_tool import WebUseTool
 from kiss.server.browser_tab import _ANSWER_TIMEOUT, BrowserTabService
 from kiss.server.cdp_relay import _HOLD_TIMEOUT, CdpRelay
 from kiss.server.server import AgentServer
+from kiss.tests.conftest import (
+    no_descriptor_left,
+    nproc_limit_lowered_to_one,
+    thread_start_can_be_starved,
+)
 from kiss.tests.server.frame_picture import picture
 from kiss.tests.server.pause import Pause
 from kiss.tests.server.test_browser_tab_service import (
     _PLAYWRIGHT_CACHE,
+    _browser_pid,
     _click,
     _coroutine_name,
     _evaluate,
@@ -562,6 +574,87 @@ def test_a_page_that_hangs_in_an_agents_screenshot_holds_up_no_other_page(
 
 
 @pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+def test_a_screenshot_its_agent_left_behind_ends_with_the_tab_of_its_page(
+    daemon: Any,
+    page_server: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The screenshot of a hung page whose agent has gone ends when the page's tab is closed.
+
+    The page's script hangs on the agent's press and the screenshot the
+    agent asked for next gets no answer; the agent leaves.  The
+    screenshot is taken to its end all the same, and the viewer's click
+    and new size wait for it as they would for the page, which answers
+    neither while its script hangs.  The viewer closes the tab: they
+    end with it, and so does the screenshot, which used to be reported
+    then as a task whose exception was never retrieved.
+    """
+    monkeypatch.setenv("KISS_HEADLESS", "1")
+    server, printer = daemon
+    service = server.browser_tabs
+    hung, viewer = _shown_enlarged(server, printer, page_server, "sharp", "Sharp")
+    relay = service._relay
+    assert relay is not None and service._loop is not None
+    _evaluate(service, hung.tab_id, _HANG_ON_A_PRESS)
+    with ws_sync.connect(hung.cdp_url, max_size=None) as link:
+        agent = _DevTools(link)
+        session = _attached(agent, hung.target_id)
+        press = {"type": "mousePressed", "x": 250, "y": 150, "button": "left", "clickCount": 1}
+        agent.post("Input.dispatchMouseEvent", press, session)
+        agent.post("Page.captureScreenshot", {"format": "png"}, session)
+        _wait(lambda: hung.target_id in relay._held, "the screenshot to hold the page")
+        time.sleep(2 * _ANSWER_TIMEOUT)  # it waits that long for the press, then asks the page
+    _click(server, hung.tab_id, 400, 230)
+    viewer.show(520, 600, scale=2)
+    server._handle_command({"type": "browserClose", "tab_id": hung.tab_id})
+    _wait(lambda: _events(printer, "closeBrowserTab", tab_id=hung.tab_id), "the tab to close")
+    _wait(
+        lambda: not any(
+            _at_work(service, name) for name in ("_take_screenshot", "_input", "_viewport")
+        ),
+        "what waited for the page to end",
+    )
+    gc.collect()  # a task that failed unheard is reported when it is collected
+    assert not [record for record in caplog.records if "never retrieved" in record.getMessage()]
+
+
+@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+def test_the_screenshots_an_agent_that_left_had_not_begun_are_not_taken(
+    daemon: Any, page_server: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The screenshots still waiting for their page's turn when their agent leaves are dropped.
+
+    The page's turn is held, as a screenshot or a change of size under
+    way holds it, while an agent asks for five screenshots of the page
+    and leaves.  Its screenshots leave the queue with it: none is taken
+    once the turn is free, where all five used to be taken for nobody
+    ahead of the viewer's new size, which now goes through at once.
+    """
+    monkeypatch.setenv("KISS_HEADLESS", "1")
+    server, printer = daemon
+    service = server.browser_tabs
+    tab, viewer = _shown_enlarged(server, printer, page_server, "sharp", "Sharp")
+    assert service._loop is not None
+    drawing = service._pages[tab.tab_id].drawing
+    asyncio.run_coroutine_threadsafe(drawing.acquire(), service._loop).result(10)
+    try:
+        with ws_sync.connect(tab.cdp_url, max_size=None) as link:
+            agent = _DevTools(link)
+            session = _attached(agent, tab.target_id)
+            for _ in range(5):
+                agent.post("Page.captureScreenshot", {"format": "png"}, session)
+            _wait(lambda: _at_work(service, "_screenshot") == 5, "the screenshots to queue")
+        _wait(lambda: _at_work(service, "_screenshot") == 0, "the screenshots to leave the queue")
+        assert _at_work(service, "_take_screenshot") == 0
+    finally:
+        service._loop.call_soon_threadsafe(drawing.release)
+    viewer.show(520, 600, scale=2)
+    viewer.frame((1040, 1200), (520, 600))
+    assert _page_metrics(service, tab.tab_id) == [520, 600, 2]
+
+
+@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
 def test_an_agent_whose_pages_tab_closes_as_it_asks_for_a_screenshot_is_told_so(
     daemon: Any, page_server: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -778,6 +871,13 @@ async def _tasks() -> list[str]:
     return sorted(_coroutine_name(task) for task in asyncio.all_tasks() - {asyncio.current_task()})
 
 
+def _at_work(service: BrowserTabService, method: str) -> int:
+    """How many tasks of the loop of *service* run its method *method*."""
+    assert service._loop is not None
+    running = asyncio.run_coroutine_threadsafe(_tasks(), service._loop).result(10)
+    return running.count(f"BrowserTabService.{method}")
+
+
 async def _leaves_with_a_click_held_back(browser_url: str, target_id: str) -> None:
     """An agent leaves a relay to the browser at *browser_url* that holds its click back.
 
@@ -870,6 +970,215 @@ def test_a_relay_that_closes_lets_go_of_the_presses_it_holds_back(
     server, printer = daemon
     tab, _ = _shown_enlarged(server, printer, page_server, "sharp", "Sharp")
     asyncio.run(_closes_holding_a_press_back(server.browser_tabs._cdp_url(), tab.target_id))
+
+
+async def _closes_on_a_browser_that_reads_no_more(browser_url: str, browser: int) -> None:
+    """A relay to the browser at *browser_url*, the process *browser*, closes once that is stopped.
+
+    An agent has sent more than the connection to the stopped browser
+    holds, so the relay waits for the browser to take the rest.
+    """
+    relay = CdpRelay(
+        lambda: browser_url, lambda target: None, _no_screenshot, asyncio.get_running_loop()
+    )
+    version = {"id": 1, "method": "Browser.getVersion"}
+    async with ws_async.connect(relay.url, max_size=None) as agent:
+        await agent.send(json.dumps(version))
+        await asyncio.wait_for(agent.recv(), 30)
+        os.kill(browser, signal.SIGSTOP)
+        try:
+            megabyte = json.dumps({**version, "params": {"filler": "x" * 2**20}})
+            with pytest.raises(TimeoutError):  # the relay takes no more either
+                for _ in range(256):
+                    await asyncio.wait_for(agent.send(megabyte), 2)
+            await asyncio.wait_for(relay.close(), 30)
+        finally:
+            os.kill(browser, signal.SIGCONT)
+
+
+@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+@pytest.mark.skipif(sys.platform != "linux", reason="SIGSTOP and /proc")
+def test_a_browser_that_reads_no_more_keeps_no_relay_from_closing(
+    daemon: Any, page_server: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A relay closes though its browser has stopped taking what an agent sent.
+
+    The agent's connection waited for the browser to take the rest and
+    heard neither the agent leave nor the relay close; the close waited
+    for the connection, and the daemon's shutdown of the browser for
+    the close.
+    """
+    monkeypatch.setenv("KISS_HEADLESS", "1")
+    server, _ = daemon
+    assert server.browser_tabs.open_for_user(page_server) is True
+    browser = _browser_pid(tmp_path / "profile")
+    asyncio.run(_closes_on_a_browser_that_reads_no_more(server.browser_tabs._cdp_url(), browser))
+
+
+async def _closes_on_an_agent_that_reads_no_more(browser_url: str, target_id: str) -> None:
+    """A relay to the browser at *browser_url* closes though an agent of it reads no more.
+
+    The agent has asked the page *target_id* for more than its
+    connection holds, so the relay waits for the agent to take the rest.
+    """
+    served: list[Any] = []  # the relay's end of the agent's connection
+
+    def serving(local: dict[str, Any]) -> bool:
+        served.append(local["agent"])
+        return False
+
+    relay = CdpRelay(
+        lambda: browser_url, lambda target: None, _no_screenshot, asyncio.get_running_loop()
+    )
+    with Pause(CdpRelay._relay.__code__, serving):
+        # Reads no more than two answers ahead of the test, which takes none.
+        async with ws_async.connect(relay.url, max_size=None, max_queue=1) as agent:
+            attach = {"targetId": target_id, "flatten": True}
+            await agent.send(
+                json.dumps({"id": 1, "method": "Target.attachToTarget", "params": attach})
+            )
+            while "result" not in (attached := json.loads(await agent.recv())):
+                pass
+            eight_megabytes = {
+                "method": "Runtime.evaluate",
+                "sessionId": attached["result"]["sessionId"],
+                "params": {"expression": "'x'.repeat(2 ** 23)"},
+            }
+            for sent in range(2, 10):
+                await agent.send(json.dumps({"id": sent, **eight_megabytes}))
+            async with asyncio.timeout(60):
+                while served[0].transport.get_write_buffer_size() < 2**20:
+                    await asyncio.sleep(0.05)
+            await asyncio.wait_for(relay.close(), 30)
+
+
+@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+def test_an_agent_that_reads_no_more_keeps_no_relay_from_closing(
+    daemon: Any, page_server: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A relay closes though an agent has stopped taking what the browser answered it.
+
+    The close of the agent's connection waited for the agent to take
+    what it was sent before, the relay's close for that, and the
+    daemon's shutdown of the browser for the relay.
+    """
+    monkeypatch.setenv("KISS_HEADLESS", "1")
+    server, printer = daemon
+    service = server.browser_tabs
+    assert service.open_for_user(page_server) is True
+    target_id = service._pages[_events(printer, "openBrowserTab")[0]["tab_id"]].target_id
+    asyncio.run(_closes_on_an_agent_that_reads_no_more(service._cdp_url(), target_id))
+
+
+def _leaves_no_descriptor(local: dict[str, Any], limits: contextlib.ExitStack) -> bool:
+    limits.enter_context(no_descriptor_left())
+    return False
+
+
+def _leaves_no_thread(local: dict[str, Any], limits: contextlib.ExitStack) -> bool:
+    if local["self"].name == "kiss-cdp-relay":
+        limits.enter_context(nproc_limit_lowered_to_one())
+    return False
+
+
+@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+@pytest.mark.parametrize(
+    ("entered", "starve"),
+    [
+        (CdpRelay.__init__, _leaves_no_descriptor),
+        pytest.param(
+            threading.Thread.start,
+            _leaves_no_thread,
+            marks=pytest.mark.skipif(
+                not thread_start_can_be_starved(), reason="requires enforced RLIMIT_NPROC"
+            ),
+        ),
+    ],
+    ids=["no descriptor", "no thread"],
+)
+def test_a_browser_whose_relay_cannot_listen_is_not_kept(
+    daemon: Any,
+    page_server: str,
+    monkeypatch: pytest.MonkeyPatch,
+    entered: Callable[..., Any],
+    starve: Callable[..., bool],
+) -> None:
+    """The next open launches a browser with a relay: its page is drawn at its viewer's scale.
+
+    The daemon had no file descriptor left for the relay's port when
+    the browser was launched, or no thread left to serve it.  That
+    browser used to stay, with no tab to close it, and showed the next
+    tab at one pixel per CSS pixel.
+    """
+    pytest.importorskip("resource")  # no limit to lower on Windows
+    monkeypatch.setenv("KISS_HEADLESS", "1")
+    server, printer = daemon
+    service = server.browser_tabs
+    with (
+        contextlib.ExitStack() as limits,
+        Pause(entered.__code__, functools.partial(starve, limits=limits)),
+    ):
+        assert service.open_for_user(page_server) is False
+    assert service.open_for_user(page_server) is True
+    viewer = _Viewer(server, printer, _events(printer, "openBrowserTab")[0]["tab_id"], "c1")
+    viewer.show(500, 400, scale=2)
+    viewer.frame((1000, 800), (500, 400))
+
+
+def _closes_new_pages(browser_url: str) -> None:
+    """Have every page the browser at *browser_url* creates from now on closed at once."""
+    link = ws_sync.connect(browser_url, max_size=None)
+    browser = _DevTools(link)
+    targets = browser.call("Target.getTargets")["result"]["targetInfos"]
+    known = {target["targetId"] for target in targets}
+    browser.call("Target.setDiscoverTargets", {"discover": True})
+
+    def close() -> None:
+        try:
+            while True:
+                event = json.loads(link.recv())
+                info = event.get("params", {}).get("targetInfo", {})
+                if (
+                    event.get("method") == "Target.targetCreated"
+                    and info["type"] == "page"
+                    and info["targetId"] not in known
+                ):
+                    browser.post("Target.closeTarget", {"targetId": info["targetId"]})
+        except ConnectionClosed:
+            pass  # the browser has exited
+
+    threading.Thread(target=close, daemon=True).start()
+
+
+@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+def test_a_browser_that_could_not_create_its_first_page_is_not_kept(
+    daemon: Any, page_server: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A browser whose first page closed while it was created is closed with it.
+
+    No tab was announced, whose close would have closed the browser:
+    it used to stay with its relay, shown by no surface.  The next
+    open launches one that has a tab.
+    """
+    monkeypatch.setenv("KISS_HEADLESS", "1")
+    server, printer = daemon
+    service = server.browser_tabs
+    watched: list[str] = []
+
+    def creating(local: dict[str, Any]) -> bool:
+        if not watched:
+            watched.append(service._cdp_url())
+            _closes_new_pages(watched[0])
+        return False
+
+    with Pause(BrowserTabService._create_page.__code__, creating):
+        service.open_for_user(page_server)
+    _wait(lambda: service._context is None and service._relay is None, "the browser to be closed")
+    # A page closed a moment later was a tab for that moment.
+    shown = {event["tab_id"] for event in _events(printer, "openBrowserTab")}
+    assert shown == {event["tab_id"] for event in _events(printer, "closeBrowserTab")}
+    assert service.open_for_user(page_server) is True
+    assert len({event["tab_id"] for event in _events(printer, "openBrowserTab")} - shown) == 1
 
 
 def test_an_agent_that_connects_once_the_browser_is_gone_is_dropped(page_server: str) -> None:

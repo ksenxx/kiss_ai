@@ -26,11 +26,9 @@ from __future__ import annotations
 
 import json
 import logging
-import queue
 import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler
 from typing import Any
 
 import requests
@@ -40,16 +38,25 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 )
 
 from kiss.agents.seas.base.base_sea import ChannelSea
+from kiss.agents.third_party_agents._account_inbox import (
+    InboxBackend,
+    account_inbox,
+    clear_sign_in_files,
+    replace_sign_in,
+    sign_in_change,
+    sign_in_id,
+)
 from kiss.agents.third_party_agents._backend_utils import (
+    DeadlineRequestHandler,
     ThreadedHTTPServer,
-    drain_queue_messages,
+    announced_length,
+    read_body,
     start_http_server,
     stop_http_server,
 )
 from kiss.agents.third_party_agents._channel_agent_utils import (
     BaseChannelAgent,
     ChannelConfig,
-    ToolMethodBackend,
     channel_main,
 )
 from kiss.core.browser_handoff import portal_handoff
@@ -61,6 +68,8 @@ _DEFAULT_WEBHOOK_PORT = "18086"
 _DEFAULT_API_BASE = "https://api.sgroup.qq.com"
 _DEFAULT_TOKEN_URL = "https://bots.qq.com/app/getAppAccessToken"
 _MAX_BODY_BYTES = 1024 * 1024
+_MAX_INBOX_EVENTS = 1000
+_GROUP_THREAD_PREFIX = "group:"
 
 _OP_DISPATCH = 0
 _OP_HTTP_CALLBACK_ACK = 12
@@ -115,36 +124,23 @@ def _derive_signing_key(secret: str) -> Ed25519PrivateKey:
     return Ed25519PrivateKey.from_private_bytes(seed[:32])
 
 
-def _parse_content_length(value: str | None) -> int | None:
-    """Parse a ``Content-Length`` header value.
-
-    Args:
-        value: The raw header value, or None if the header is missing.
-
-    Returns:
-        The non-negative integer length, or None when the header is
-        missing, negative, or not a plain decimal integer.
-    """
-    if value is None:
-        return None
-    value = value.strip()
-    if not value.isascii() or not value.isdigit():
-        return None
-    return int(value)
-
-
 def _is_valid_port(port: str) -> bool:
     """Return True if ``port`` is a decimal integer between 1 and 65535."""
     return port.isascii() and port.isdigit() and 1 <= int(port) <= 65535
 
 
-class QQChannelBackend(ToolMethodBackend):
+class QQChannelBackend(InboxBackend):
     """Channel backend for the official QQ bot open platform.
 
     Sends group and C2C messages via the v2 HTTP API (with an
     in-memory cached app access token) and receives events via an
-    embedded Ed25519-verified webhook HTTP server.
+    embedded Ed25519-verified webhook HTTP server, which keeps them in
+    the account's inbox for a gateway's poll
+    (:meth:`.InboxBackend.poll_messages`).
     """
+
+    _inbox_config = _config
+    _inbox_chat_key = "channel_id"
 
     def __init__(self) -> None:
         self._appid: str = ""
@@ -156,30 +152,56 @@ class QQChannelBackend(ToolMethodBackend):
         self._token_expiry: float = 0.0
         self._token_lock = threading.Lock()
         self._private_key: Ed25519PrivateKey | None = None
-        self._public_key: Ed25519PublicKey | None = None
+        # The id of the bot's sign-in with the key its events are verified with:
+        # one value, so an event is kept for the sign-in whose key verified it.
+        self._verifier: tuple[str, Ed25519PublicKey] | None = None
         self._group_ids: set[str] = set()
-        self._message_queue: queue.Queue[dict[str, Any]] = queue.Queue()
         self._webhook_server: ThreadedHTTPServer | None = None
         self._webhook_thread: threading.Thread | None = None
         self._connection_info: str = ""
 
-    def _apply_config(self, cfg: dict[str, str]) -> None:
-        """Copy persisted config values onto the backend."""
-        self._appid = cfg["appid"]
-        self._secret = cfg["secret"]
-        self._port = cfg.get("port", "") or _DEFAULT_WEBHOOK_PORT
-        self._api_base = (cfg.get("api_base", "") or _DEFAULT_API_BASE).rstrip("/")
-        self._token_url = cfg.get("token_url", "") or _DEFAULT_TOKEN_URL
-        self._private_key = _derive_signing_key(self._secret)
-        self._public_key = self._private_key.public_key()
+    def _apply_config(self, cfg: dict[str, str], sign_in: str) -> None:
+        """Copy persisted config values onto the backend.
+
+        The cached access token belongs to the bot it was fetched for,
+        so it is dropped; the token lock keeps a fetch that is under way
+        for the previous bot from storing its token afterwards.
+
+        Args:
+            cfg: The stored config.
+            sign_in: The :func:`sign_in_id` of *cfg*: read before it, or
+                under the lock it was saved under.
+        """
+        with self._token_lock:
+            self._sign_in = sign_in
+            self._appid = cfg["appid"]
+            self._secret = cfg["secret"]
+            self._port = cfg.get("port", "") or _DEFAULT_WEBHOOK_PORT
+            self._api_base = (cfg.get("api_base", "") or _DEFAULT_API_BASE).rstrip("/")
+            self._token_url = cfg.get("token_url", "") or _DEFAULT_TOKEN_URL
+            self._private_key = _derive_signing_key(self._secret)
+            self._verifier = (sign_in, self._private_key.public_key())
+            self._access_token = ""
+            self._token_expiry = 0.0
+
+    def _forget_config(self) -> None:
+        """Drop the bot's identity, keys and cached access token."""
+        with self._token_lock:
+            self._appid = ""
+            self._secret = ""
+            self._private_key = None
+            self._verifier = None
+            self._access_token = ""
+            self._token_expiry = 0.0
 
     def connect(self) -> bool:
         """Load the QQ config and start the inbound webhook server."""
+        sign_in = sign_in_id(_config)  # read first: a sign-in that replaces it is found out
         cfg = _config.load()
         if not cfg:
             self._connection_info = "No QQ config found."
             return False
-        self._apply_config(cfg)
+        self._apply_config(cfg, sign_in)
         self._connection_info = f"QQ bot configured for appid {self._appid}"
         if not self._start_webhook_server():
             return False
@@ -189,10 +211,10 @@ class QQChannelBackend(ToolMethodBackend):
         """Start the QQ webhook HTTP server on the configured port."""
         backend = self
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self) -> None:
+        class Handler(DeadlineRequestHandler):  # a sender that stalls or trickles is dropped
+            def do_POST(self) -> None:  # noqa: N802 - http.server naming
                 """Validate and dispatch an inbound QQ webhook payload."""
-                length = _parse_content_length(self.headers.get("Content-Length"))
+                length = announced_length(self)
                 if length is None:
                     self.send_response(400)
                     self.end_headers()
@@ -201,12 +223,17 @@ class QQChannelBackend(ToolMethodBackend):
                     self.send_response(413)
                     self.end_headers()
                     return
-                raw = self.rfile.read(length)
-                if not backend._verify_event_signature(
+                raw = read_body(self, length)
+                if raw is None:  # the sender ended its upload early
+                    self.send_response(400)
+                    self.end_headers()
+                    return
+                sign_in = backend._verify_event_signature(
                     self.headers.get("X-Signature-Ed25519", ""),
                     self.headers.get("X-Signature-Timestamp", ""),
                     raw,
-                ):
+                )
+                if sign_in is None:
                     self.send_response(401)
                     self.end_headers()
                     return
@@ -221,8 +248,9 @@ class QQChannelBackend(ToolMethodBackend):
                 if payload.get("op") == _OP_VALIDATION:
                     self._respond(200, backend._sign_validation(payload.get("d") or {}))
                     return
-                if payload.get("op") == _OP_DISPATCH:
-                    backend._queue_event(payload)
+                if payload.get("op") == _OP_DISPATCH and not backend._queue_event(payload, sign_in):
+                    self._respond(503, {"message": "event not accepted"})
+                    return
                 self._respond(200, {"op": _OP_HTTP_CALLBACK_ACK})
 
             def _respond(self, status: int, body: dict[str, Any]) -> None:
@@ -268,7 +296,9 @@ class QQChannelBackend(ToolMethodBackend):
         signature = self._private_key.sign((event_ts + plain_token).encode("utf-8")).hex()
         return {"plain_token": plain_token, "signature": signature}
 
-    def _verify_event_signature(self, signature_hex: str, timestamp: str, body: bytes) -> bool:
+    def _verify_event_signature(
+        self, signature_hex: str, timestamp: str, body: bytes
+    ) -> str | None:
         """Verify a webhook event's Ed25519 signature.
 
         Args:
@@ -277,39 +307,78 @@ class QQChannelBackend(ToolMethodBackend):
             body: The raw request body.
 
         Returns:
-            True if the signature over ``timestamp + body`` is valid.
+            The id of the sign-in whose key the signature over
+            ``timestamp + body`` is valid for; ``None`` when it is not valid.
         """
-        if self._public_key is None or not signature_hex or not timestamp:
-            return False
+        verifier = self._verifier  # read once: a sign-in may replace it meanwhile
+        if verifier is None or not signature_hex or not timestamp:
+            return None
         try:
-            self._public_key.verify(bytes.fromhex(signature_hex), timestamp.encode("utf-8") + body)
-            return True
+            verifier[1].verify(bytes.fromhex(signature_hex), timestamp.encode("utf-8") + body)
         except Exception:
-            return False
+            return None
+        return verifier[0]
 
-    def _queue_event(self, payload: dict[str, Any]) -> None:
-        """Normalize and queue a dispatch (op 0) event."""
+    def _queue_event(self, payload: dict[str, Any], sign_in: str) -> bool:
+        """Normalize a dispatch (op 0) event and keep it in the account's inbox file.
+
+        The gateway polls once per tick.  Kept only in memory, an event
+        that arrives after that poll, or beyond its limit, would be
+        acknowledged and then dropped with the backend; the file keeps it
+        until a poll takes it.  QQ delivers an event again when its
+        answer was lost: one that still waits there is not kept twice.
+
+        ``thread_ts`` is the event's own id, so two events of the same
+        second get a chat each, and names a group event as one: a reply
+        that a later process retries still goes to the group.
+
+        Args:
+            payload: The verified webhook payload.
+            sign_in: The sign-in whose key verified it (:meth:`_verify_event_signature`).
+
+        Returns:
+            False when the event was not kept and must not be
+            acknowledged: the account was signed out, or signed in as
+            another bot, since the event was verified (it is not the
+            new sign-in's), or the inbox is full or cannot be read.
+        """
         event_type = str(payload.get("t", ""))
         data = payload.get("d") or {}
         author = data.get("author") or {}
+        msg_id = str(data.get("id", ""))
+        ts = str(data.get("timestamp", "")) or msg_id
         if event_type == "GROUP_AT_MESSAGE_CREATE":
             channel_id = str(data.get("group_openid", ""))
             user = str(author.get("member_openid", ""))
+            thread_ts = _GROUP_THREAD_PREFIX + (msg_id or ts)
             self._group_ids.add(channel_id)
         elif event_type == "C2C_MESSAGE_CREATE":
             user = str(author.get("user_openid", ""))
             channel_id = user
+            thread_ts = msg_id or ts
         else:
-            return
-        self._message_queue.put(
-            {
-                "ts": str(data.get("timestamp", "")) or str(data.get("id", "")),
-                "user": user,
-                "text": str(data.get("content", "")).strip(),
-                "channel_id": channel_id,
-                "msg_id": str(data.get("id", "")),
-            }
-        )
+            return True
+        message = {
+            "ts": ts,
+            "thread_ts": thread_ts,
+            "user": user,
+            "text": str(data.get("content", "")).strip(),
+            "channel_id": channel_id,
+            "msg_id": msg_id,
+        }
+        try:
+            with account_inbox(_config, sign_in) as inbox:
+                if not _config.path.exists():  # a clear is under way
+                    return False
+                if msg_id and any(kept.get("msg_id") == msg_id for kept in inbox):
+                    return True  # a redelivery of an event that no poll has taken yet
+                if len(inbox) >= _MAX_INBOX_EVENTS:
+                    return False
+                inbox.append(message)
+        except (OSError, RecursionError) as e:  # not readable, or nested too deep to be one
+            logger.warning("QQ event not kept: %s", e)
+            return False
+        return True
 
     def _get_access_token(self) -> str:
         """Return a cached app access token, refreshing if stale.
@@ -358,28 +427,32 @@ class QQChannelBackend(ToolMethodBackend):
     def poll_messages(
         self, channel_id: str, oldest: str, limit: int = 10
     ) -> tuple[list[dict[str, Any]], str]:
-        """Drain the webhook message queue.
+        """Take the oldest ``limit`` accepted events of the chat out of the account's inbox.
 
-        Drained messages not matching ``channel_id`` are discarded.
+        The events a stopped tick left in the gateway's state come
+        first (:meth:`.InboxBackend.poll_messages`); the cursor is not
+        used.  Events not matching ``channel_id`` are discarded.
         """
-        messages = drain_queue_messages(
-            self._message_queue,
-            limit=limit,
-            keep=lambda msg: not channel_id or msg.get("channel_id") == channel_id,
+        messages, cursor = super().poll_messages(channel_id, oldest, limit)
+        self._group_ids.update(
+            channel_id or str(message.get("channel_id", ""))
+            for message in messages
+            if str(message.get("thread_ts", "")).startswith(_GROUP_THREAD_PREFIX)
         )
-        return messages, oldest
+        return messages, cursor
 
     def send_message(self, channel_id: str, text: str, thread_ts: str = "") -> None:
         """Send a text message to a group or C2C conversation.
 
-        ``channel_id`` values seen in group webhook events are routed to
-        the group endpoint; anything else is treated as a user openid.
-        QQ bot messages have no threads, so ``thread_ts`` is ignored.
+        A reply to a group event (its ``thread_ts`` says so) and a
+        ``channel_id`` seen in a group webhook event are routed to the
+        group endpoint; anything else is treated as a user openid.  QQ
+        bot messages have no threads: ``thread_ts`` is not sent.
 
         Raises:
             RuntimeError: If the API reports an error.
         """
-        if channel_id in self._group_ids:
+        if thread_ts.startswith(_GROUP_THREAD_PREFIX) or channel_id in self._group_ids:
             self._post_text(f"/v2/groups/{channel_id}/messages", text)
         else:
             self._post_text(f"/v2/users/{channel_id}/messages", text)
@@ -434,9 +507,10 @@ class QQAgent(BaseChannelAgent):
     def __init__(self) -> None:
         super().__init__("QQ Agent")
         self._backend = QQChannelBackend()
+        sign_in = sign_in_id(_config)  # read first, as in connect()
         cfg = _config.load()
         if cfg:
-            self._backend._apply_config(cfg)
+            self._backend._apply_config(cfg, sign_in)
 
     def _is_authenticated(self) -> bool:
         """Return True if the backend is authenticated."""
@@ -501,8 +575,9 @@ class QQAgent(BaseChannelAgent):
                 "api_base": (api_base.strip() or _DEFAULT_API_BASE).rstrip("/"),
                 "token_url": token_url.strip() or _DEFAULT_TOKEN_URL,
             }
-            _config.save(cfg)
-            agent._backend._apply_config(cfg)
+            with sign_in_change(_config):  # the files and the backend change as one step
+                replace_sign_in(_config, cfg, "appid")  # another bot's inbox does not outlive it
+                agent._backend._apply_config(cfg, sign_in_id(_config))
             return json.dumps({"ok": True, "message": "QQ bot configured."})
 
         def clear_qq_auth() -> str:
@@ -511,13 +586,9 @@ class QQAgent(BaseChannelAgent):
             Returns:
                 Status message.
             """
-            _config.clear()
-            agent._backend._appid = ""
-            agent._backend._secret = ""
-            agent._backend._access_token = ""
-            agent._backend._token_expiry = 0.0
-            agent._backend._private_key = None
-            agent._backend._public_key = None
+            with sign_in_change(_config):  # a clear removes sign-in and inbox as one step
+                clear_sign_in_files(_config)
+            agent._backend._forget_config()
             return "QQ configuration cleared."
 
         return [check_qq_auth, authenticate_qq, clear_qq_auth]
@@ -526,11 +597,12 @@ class QQAgent(BaseChannelAgent):
 def _make_backend() -> QQChannelBackend:
     """Create a configured backend for channel poll mode."""
     backend = QQChannelBackend()
+    sign_in = sign_in_id(_config)  # read first, as in connect()
     cfg = _config.load()
     if not cfg:
         print("Not configured. Run: kiss-qq -t 'authenticate'")
         sys.exit(1)
-    backend._apply_config(cfg)
+    backend._apply_config(cfg, sign_in)
     return backend
 
 

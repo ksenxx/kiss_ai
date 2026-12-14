@@ -8,13 +8,16 @@ the files on disk and that HEAD, the branch and the index are untouched.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import subprocess
+import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from functools import partial
 from pathlib import Path
-from typing import Any
+from types import FrameType
+from typing import Any, BinaryIO
 
 import pytest
 
@@ -31,7 +34,7 @@ from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 from kiss.agents.sorcar.useful_tools import UsefulTools
 from kiss.core.utils import rmtree_force
 from kiss.tests.conftest import is_root, posix_only
-from kiss.tests.server.pause import Pause
+from kiss.tests.server.pause import Pause, Pauses
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -673,7 +676,7 @@ def test_a_directory_swapped_for_a_link_is_not_followed(tmp_path: Path) -> None:
     # Native Windows cannot open a directory and deletes by pathname (``_delete`` hands over to
     # ``_delete_by_name`` only there, a line no POSIX run reaches): the link is refused as well.
     with pytest.raises(CheckpointError, match="cannot delete sub/new.txt: .* is a link"):
-        checkpoints._delete_by_name(repo, "sub/new.txt", repo)
+        checkpoints._delete_by_name(repo, "sub/new.txt", None, repo)
     assert stray.read_text() == "outside\n"
     # Its removal of empty directories looks into no link either, takes nothing from a
     # directory that holds a file, and ends at a Stop.
@@ -737,20 +740,39 @@ def test_a_file_gone_since_the_plan_is_no_error(tmp_path: Path) -> None:
         (repo / name).parent.mkdir(parents=True)
         (repo / name).write_text("new\n")
     (repo / "d" / "b.txt").write_text("b2\n")
-    rewrite, missing, delete = plan_restore(target, snapshot(str(repo)), repo)
+    rewrite, missing, delete, expected = plan_restore(target, snapshot(str(repo)), repo)
     rmtree_force(repo / "gone")
     (repo / "left" / "y.txt").unlink()
     rmtree_force(repo / "d")
-    apply_restore(target, rewrite, missing, delete, repo)
+    apply_restore(target, rewrite, missing, delete, expected, repo)
     assert (rewrite, missing, delete) == (["d/b.txt"], [], ["gone/deep/x.txt", "left/y.txt"])
     assert not (repo / "left").exists()  # the directory the file left empty still goes
     # A file to replace whose directory went away is written back, directory and all.
     assert (repo / "d" / "b.txt").read_text() == "b1\n"
-    # The pathname deletion of native Windows prunes alike, up to the work dir.
-    (repo / "w" / "deep").mkdir(parents=True)
-    (repo / "w" / "deep" / "z.txt").write_text("new\n")
-    checkpoints._delete_by_name(repo, "w/deep/z.txt", repo / "w")
-    assert (repo / "w").is_dir() and not (repo / "w" / "deep").exists()
+    # The pathname deletion of native Windows prunes alike, up to the work dir.  Round 2
+    # (S1-R2): it deleted whatever was at the path; a file saved since the plan stays now.
+    late = repo / "w" / "deep" / "z.txt"
+    late.parent.mkdir(parents=True)
+    late.write_text("new\n")
+    planned = checkpoints._version(str(late), None)
+    _save(late, "late\n")
+    for version in (planned, None):
+        with pytest.raises(CheckpointError, match=f"cannot delete w/deep/z.txt: {_WRITTEN};"):
+            checkpoints._delete_by_name(repo, "w/deep/z.txt", version, repo / "w")
+        assert late.read_text() == "late\n"
+    # Review 2 (S1-RR2): a file saved between that check and the deletion was deleted by
+    # name.  The planned file is checked and deleted under a name of its own, and what was
+    # saved at the path meanwhile stays.  (Put back where another file took the path, it
+    # is kept beside it: only Windows renames over nothing, so no POSIX run gets there.)
+    saved = checkpoints._version(str(late), None)
+    with _traced(_AsItIsChecked(partial(_save, late, "third\n"), "")):
+        checkpoints._delete_by_name(repo, "w/deep/z.txt", saved, repo / "w")
+    assert [path.name for path in late.parent.iterdir()] == ["z.txt"]
+    assert late.read_text() == "third\n"
+    saved = checkpoints._version(str(late), None)
+    for _gone in range(2):  # the file, then nothing: neither is an error
+        checkpoints._delete_by_name(repo, "w/deep/z.txt", saved, repo / "w")
+        assert (repo / "w").is_dir() and not (repo / "w" / "deep").exists()
 
 
 def test_what_appears_in_a_files_way_after_the_plan_stays(tmp_path: Path) -> None:
@@ -803,3 +825,202 @@ def test_a_link_where_the_checkpoint_has_a_directory_is_replaced(tmp_path: Path)
     assert "rewrote 1 file (d/b.txt); deleted 1 file (d)" in out, out
     assert (repo / "d" / "b.txt").read_text() == "b1\n" and not (repo / "d").is_symlink()
     assert (outside / "b.txt").read_text() == "outside\n"
+
+
+def _save(path: Path, text: str) -> None:
+    """Another program's save of *text* at *path*: a new file moved over the old one."""
+    new = path.with_name("saving")
+    new.write_text(text)
+    new.replace(path)
+
+
+class _AtHeldFile:
+    """A :class:`Pause` matcher on ``_version``: run *step* once, as a taken file is read."""
+
+    def __init__(self, step: Callable[[], object]) -> None:
+        self.step: Callable[[], object] | None = step
+
+    def __call__(self, frame_locals: dict[str, Any]) -> bool:
+        if self.step is not None and frame_locals["name"].startswith(".kiss-rollback-"):
+            step, self.step = self.step, None
+            step()
+        return False
+
+
+_WRITTEN = "it was written after the rollback was planned and no checkpoint holds it. It is kept"
+
+
+@posix_only("a directory made read-only takes no new file")
+@pytest.mark.parametrize("staged", [True, False], ids=["staged", "written-by-git"])
+@pytest.mark.parametrize("late", ["a.py", "new.txt"], ids=["rewritten", "deleted"])
+def test_a_file_saved_while_a_rollback_runs_is_not_lost(
+    tmp_path: Path, late: str, staged: bool,
+) -> None:
+    """Audit 2026-12-13 (S1-1): the restore removed whatever was at a planned path by then.
+
+    An editor's save (a build's output) between the snapshot of the replaced state and the
+    file's turn was deleted or overwritten, and ``before-rollback`` held the version before
+    it: no undo brought it back.  The save lands as the restore starts, with the new files
+    staged for a rename and where git has to write them itself.
+    """
+    repo = _repo(tmp_path / "repo")
+    tools = UsefulTools(work_dir=str(repo))
+    tools.checkpoint("v1")
+    (repo / "a.py").write_text("print('v2')\n")
+    (repo / "new.txt").write_text("new\n")
+    save = partial(_save, repo / late, "late\n")
+    if not staged:
+        (repo / ".git").chmod(0o555)
+    try:
+        with Pause(checkpoints.apply_restore.__code__, _AtFirstEntry(save)):
+            out = tools.rollback("v1")
+    finally:
+        (repo / ".git").chmod(0o755)
+    error = f"Error: rollback to 'v1' failed: cannot delete {late}: {_WRITTEN}"
+    assert out == f"{error}; run the rollback again.", out
+    assert (repo / late).read_text() == "late\n"
+    assert not [path.name for path in repo.iterdir() if path.name.startswith(".kiss-rollback-")]
+    # Run again, the rollback holds the save in its own before-rollback.
+    assert "Rolled" in tools.rollback("v1")
+    assert (repo / "a.py").read_text() == "print('v1')\n" and not (repo / "new.txt").exists()
+    assert "Rolled" in tools.rollback("before-rollback")
+    assert (repo / late).read_text() == "late\n"
+
+
+@posix_only("a file is taken under a name of its own through its directory's descriptor")
+def test_files_written_while_a_rollback_is_planned_or_checks_a_file_stay(tmp_path: Path) -> None:
+    """A write before the plan is confirmed changes nothing; one during a file's check stays."""
+    repo = _repo(tmp_path / "repo")
+    tools = UsefulTools(work_dir=str(repo))
+    tools.checkpoint("v1")
+    (repo / "a.py").write_text("print('v2')\n")
+    (repo / "new.txt").write_text("new\n")
+    # A file saved, and one deleted, between the snapshot and the note of their versions.
+    for change in (partial(_save, repo / "a.py", "late\n"), (repo / "new.txt").unlink):
+        with Pause(checkpoints._versions.__code__, _AtFirstEntry(change)):
+            out = tools.rollback("v1")
+        assert out == ("Error: rollback to 'v1' failed: nothing was changed: files were written "
+                       "while the rollback was planned, which no checkpoint holds. Run the "
+                       "rollback again."), out
+        assert tools.rollback("before-rollback").startswith("Error: unknown checkpoint")
+    assert (repo / "a.py").read_text() == "late\n" and not (repo / "new.txt").exists()
+    # A save as the restore starts, and another while the first one is checked: both stay.
+    late = Pause(checkpoints.apply_restore.__code__,
+                 _AtFirstEntry(partial(_save, repo / "a.py", "later\n")))
+    third = Pause(checkpoints._version.__code__,
+                  _AtHeldFile(partial(_save, repo / "a.py", "third\n")))
+    with Pauses(late, third):
+        out = tools.rollback("v1")
+    (held,) = [path for path in repo.iterdir() if path.name.startswith(".kiss-rollback-")]
+    assert out == (f"Error: rollback to 'v1' failed: cannot delete a.py: {_WRITTEN}, as "
+                   f"{held.name} beside the file now there; run the rollback again."), out
+    assert (held.read_text(), (repo / "a.py").read_text()) == ("later\n", "third\n")
+
+
+class _AsItsModeIsRead:
+    """Trace function: run *step* on a taken file once ``_version`` has read its mode."""
+
+    def __init__(self, step: Callable[[str], object]) -> None:
+        self.step: Callable[[str], object] | None = step
+
+    def __call__(self, frame: FrameType, event: str, arg: object) -> Any:
+        if frame.f_code is not checkpoints._version.__code__:
+            return None
+        taken = frame.f_locals["name"].startswith(".kiss-rollback-")
+        if self.step is not None and taken and "mode" in frame.f_locals:
+            step, self.step = self.step, None
+            step(frame.f_locals["name"])
+        return self
+
+
+def _swap_for_fifo(directory: Path, name: str) -> None:
+    """What another program does to the file *name* of *directory*: put a FIFO in its place."""
+    (directory / name).unlink()
+    os.mkfifo(directory / name)
+
+
+@posix_only("a FIFO")
+def test_a_fifo_put_where_a_file_is_checked_does_not_hold_the_rollback(tmp_path: Path) -> None:
+    """A file swapped for a FIFO between the read of its mode and its opening is not waited on.
+
+    Opening a FIFO to read waits for a writer, here for ever and where a Stop is held back:
+    the file is opened without waiting, and the version is of what was opened.
+    """
+    repo = _repo(tmp_path / "repo")
+    tools = UsefulTools(work_dir=str(repo))
+    tools.checkpoint("v1")
+    (repo / "new.txt").write_text("new\n")
+    previous = sys.gettrace()
+    sys.settrace(_AsItsModeIsRead(partial(_swap_for_fifo, repo)))
+    try:
+        out = tools.rollback("v1")
+    finally:
+        sys.settrace(previous)
+    assert out == (f"Error: rollback to 'v1' failed: cannot delete new.txt: {_WRITTEN}; "
+                   "run the rollback again."), out
+    assert (repo / "new.txt").is_fifo()
+    assert not [path.name for path in repo.iterdir() if path.name.startswith(".kiss-rollback-")]
+
+
+class _AsItIsChecked:
+    """Trace function: run *step* once, as ``_version`` returns for a file named *prefix*-."""
+
+    def __init__(self, step: Callable[[], object], prefix: str = ".kiss-rollback-") -> None:
+        self.step: Callable[[], object] | None = step
+        self.prefix = prefix
+
+    def __call__(self, frame: FrameType, event: str, arg: object) -> Any:
+        if frame.f_code is not checkpoints._version.__code__:
+            return None
+        checked = os.path.basename(frame.f_locals["name"]).startswith(self.prefix)
+        if self.step is not None and checked and event == "return":
+            step, self.step = self.step, None
+            step()
+        return self
+
+
+@contextlib.contextmanager
+def _traced(trace: Callable[[FrameType, str, object], Any]) -> Iterator[None]:
+    """Have *trace* follow the calls of this thread for the length of the block."""
+    previous = sys.gettrace()
+    sys.settrace(trace)
+    try:
+        yield
+    finally:
+        sys.settrace(previous)
+
+
+def _write_in_place(file: BinaryIO, data: bytes) -> None:
+    """What a program that has *file* open does: write it where it is, flush it, close it."""
+    file.write(data)
+    os.fsync(file.fileno())
+    file.close()
+
+
+@posix_only("a file is taken under a name of its own through its directory's descriptor")
+def test_a_file_written_in_place_as_it_is_deleted_is_brought_back(tmp_path: Path) -> None:
+    """Review 2026-12-13 (S1-RR1): a write between a file's check and its deletion was lost.
+
+    A program that had the file open before the rollback wrote, flushed and closed it once
+    the taken file was checked and before it was unlinked: the rollback and its undo both
+    succeeded and neither had the bytes.  The deleted file is read once more through a
+    descriptor of the rollback's own; what was written goes back under the name, with its
+    mode, and fails the rollback like any other late save.
+    """
+    repo = _repo(tmp_path / "repo")
+    tools = UsefulTools(work_dir=str(repo))
+    tools.checkpoint("v1")
+    (repo / "run.sh").write_text("echo v2\n")
+    with open(repo / "run.sh", "r+b", buffering=0) as writer:
+        with _traced(_AsItIsChecked(partial(_write_in_place, writer, b"echo LATE\n"))):
+            out = tools.rollback("v1")
+    assert out == (f"Error: rollback to 'v1' failed: cannot delete run.sh: {_WRITTEN}; "
+                   "run the rollback again."), out
+    assert (repo / "run.sh").read_text() == "echo LATE\n"
+    assert (repo / "run.sh").stat().st_mode & 0o777 == 0o755
+    assert not [path.name for path in repo.iterdir() if path.name.startswith(".kiss-rollback-")]
+    # Run again, the rollback holds the save in its own before-rollback.
+    assert "Rolled" in tools.rollback("v1")
+    assert (repo / "run.sh").read_text() == "echo hi\n"
+    assert "Rolled" in tools.rollback("before-rollback")
+    assert (repo / "run.sh").read_text() == "echo LATE\n"

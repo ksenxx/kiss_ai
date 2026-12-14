@@ -21,9 +21,11 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import io
 import json
 import logging
-import queue
+import secrets
+import socket
 import sys
 import threading
 import time
@@ -34,9 +36,11 @@ from urllib.parse import quote_plus
 import requests
 
 from kiss.agents.seas.base.base_sea import ChannelSea
+from kiss.agents.third_party_agents._account_inbox import INBOX_FILE, account_inbox
 from kiss.agents.third_party_agents._backend_utils import (
     ThreadedHTTPServer,
-    drain_queue_messages,
+    announced_length,
+    refuse_if_stopped,
     start_http_server,
     stop_http_server,
 )
@@ -45,6 +49,7 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     ChannelConfig,
     ToolMethodBackend,
     channel_main,
+    config_file_lock,
 )
 from kiss.core.config import kiss_home
 
@@ -53,6 +58,7 @@ logger = logging.getLogger(__name__)
 _DEFAULT_WEBHOOK_PORT = 18084
 _MAX_TIMESTAMP_SKEW_MS = 60 * 60 * 1000
 _MAX_CALLBACK_BODY_BYTES = 1024 * 1024
+_MAX_INBOX_MESSAGES = 1000
 
 _DINGTALK_DIR = kiss_home() / "third_party_agents" / "dingtalk"
 _config = ChannelConfig(_DINGTALK_DIR, ("webhook_url",))
@@ -127,6 +133,105 @@ def _port_from_config(cfg: dict[str, Any]) -> int:
     return port
 
 
+def _read_body(connection: socket.socket, rfile: io.BufferedIOBase, length: int) -> bytes:
+    """Read the body of a callback within the connection's timeout, taken for the whole body.
+
+    The timeout of the connection bounds each single read, so a sender
+    that keeps a trickle going could hold its handler thread for months.
+
+    Args:
+        connection: The accepted connection.
+        rfile: Its buffered reader.
+        length: The declared length of the body.
+
+    Returns:
+        The bytes received: fewer than *length* when the sender closed early.
+
+    Raises:
+        TimeoutError: When the body is not whole once the timeout has
+            passed; ``http.server`` closes the connection without a status.
+    """
+    allowed = connection.gettimeout() or ThreadedHTTPServer.connection_timeout
+    deadline = time.monotonic() + allowed
+    body = b""
+    try:
+        while len(body) < length:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("The callback body took too long")
+            connection.settimeout(left)
+            chunk = rfile.read1(length - len(body))
+            if not chunk:
+                break
+            body += chunk
+    finally:
+        connection.settimeout(allowed)
+    return body
+
+
+def _verify_inbound(outgoing_token: str, timestamp_ms: str, sign: str) -> bool:
+    """Verify an outgoing-robot callback signature and timestamp skew.
+
+    Accepts everything when no ``outgoing_token`` is configured.
+    """
+    if not outgoing_token:
+        return True
+    try:
+        ts = int(timestamp_ms)
+    except ValueError:
+        return False
+    if abs(int(time.time() * 1000) - ts) > _MAX_TIMESTAMP_SKEW_MS:
+        return False
+    expected = _compute_sign(outgoing_token, timestamp_ms)
+    return hmac.compare_digest(expected, sign)
+
+
+def _keep_message(body: bytes, sign_in: str) -> int:
+    """Keep the message of a verified callback in the account's inbox file.
+
+    A gateway tick polls once and exits; the message waits in the file
+    for the poll of a later tick's backend.  It is kept with the
+    ``sign_in`` id it was received for, which a poll takes it by.
+
+    Args:
+        body: The request body as it was read.
+        sign_in: The ``sign_in`` id of the configuration the listener was
+            started with (empty for one stored before the id existed).
+
+    Returns:
+        The HTTP status to answer: 200 once the message is in the file;
+        400 for a body that is no callback (not a JSON object); 503 when
+        the message was not kept, so that DingTalk sends it again (the
+        inbox is full, the configuration was cleared or replaced
+        meanwhile, or the file cannot be written).
+    """
+    try:
+        payload = json.loads(body)
+        message = {
+            "ts": str(payload.get("createAt", "")),
+            "user": str(payload.get("senderStaffId") or payload.get("senderId") or ""),
+            "username": str(payload.get("senderNick", "")),
+            "text": str((payload.get("text") or {}).get("content", "")),
+            "channel_id": str(payload.get("conversationId", "")),
+            "sign_in": sign_in,
+        }
+    except (ValueError, AttributeError):
+        return 400
+    try:
+        with account_inbox(_config) as inbox:
+            # Read under the inbox lock, which a sign-in and a clear hold while
+            # they change the configuration: a listener of an earlier sign-in
+            # keeps nothing for the one that replaced it.
+            stored = _config.load()
+            current = stored is not None and stored.get("sign_in", "") == sign_in
+            if len(inbox) >= _MAX_INBOX_MESSAGES or not current:
+                return 503
+            inbox.append(message)
+    except OSError:
+        return 503
+    return 200
+
+
 class DingTalkChannelBackend(ToolMethodBackend):
     """Channel backend for DingTalk group robots.
 
@@ -134,7 +239,8 @@ class DingTalkChannelBackend(ToolMethodBackend):
     requests when a ``secret`` is configured.  Receives messages via an
     embedded HTTP server acting as the outgoing-robot callback URL,
     verifying the ``sign`` header when an ``outgoing_token`` is
-    configured.
+    configured, and keeps them in the account's inbox file until a poll
+    takes them.
     """
 
     def __init__(self) -> None:
@@ -142,7 +248,7 @@ class DingTalkChannelBackend(ToolMethodBackend):
         self._secret: str = ""
         self._outgoing_token: str = ""
         self._port: int = _DEFAULT_WEBHOOK_PORT
-        self._message_queue: queue.Queue[dict[str, Any]] = queue.Queue()
+        self._sign_in: str = ""
         self._webhook_server: ThreadedHTTPServer | None = None
         self._webhook_thread: threading.Thread | None = None
         self._send_lock = threading.Lock()
@@ -158,50 +264,43 @@ class DingTalkChannelBackend(ToolMethodBackend):
         self._secret = cfg.get("secret", "")
         self._outgoing_token = cfg.get("outgoing_token", "")
         self._port = _port_from_config(cfg)
+        self._sign_in = cfg.get("sign_in", "")
         self._connection_info = "DingTalk configured"
         return self._start_webhook_server(self._port)
 
     def _start_webhook_server(self, port: int) -> bool:
         """Start the outgoing-robot callback HTTP server."""
-        backend = self
+        # The listener's own copies: a request it accepted is verified and kept
+        # for the configuration it was started with, whatever a reconnect of
+        # this backend loads while the request is still being read.
+        outgoing_token, sign_in = self._outgoing_token, self._sign_in
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self) -> None:
-                raw_length = str(self.headers.get("Content-Length", "")).strip()
-                if not raw_length.isdecimal():
+                length = announced_length(self)
+                if length is None:
                     self.send_response(400)
                     self.end_headers()
                     return
-                length = int(raw_length)
                 if length > _MAX_CALLBACK_BODY_BYTES:
                     self.send_response(413)
                     self.end_headers()
                     return
-                body = self.rfile.read(length)
-                if not backend._verify_inbound(
+                body = _read_body(self.connection, self.rfile, length)
+                refuse_if_stopped(self)
+                if len(body) != length:  # the sender closed before the body was whole
+                    self.send_response(400)
+                    self.end_headers()
+                    return
+                if not _verify_inbound(
+                    outgoing_token,
                     str(self.headers.get("timestamp", "")),
                     str(self.headers.get("sign", "")),
                 ):
                     self.send_response(401)
                     self.end_headers()
                     return
-                try:
-                    payload: dict[str, Any] = json.loads(body.decode("utf-8"))
-                    text = payload.get("text") or {}
-                    backend._message_queue.put(
-                        {
-                            "ts": str(payload.get("createAt", "")),
-                            "user": str(
-                                payload.get("senderStaffId") or payload.get("senderId") or ""
-                            ),
-                            "username": str(payload.get("senderNick", "")),
-                            "text": str(text.get("content", "")),
-                            "channel_id": str(payload.get("conversationId", "")),
-                        }
-                    )
-                except Exception:
-                    pass
-                self.send_response(200)
+                self.send_response(_keep_message(body, sign_in))
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
                 self.wfile.write(b"{}")
@@ -222,22 +321,6 @@ class DingTalkChannelBackend(ToolMethodBackend):
             self._connection_info = error
             return False
         return True
-
-    def _verify_inbound(self, timestamp_ms: str, sign: str) -> bool:
-        """Verify an outgoing-robot callback signature and timestamp skew.
-
-        Accepts everything when no ``outgoing_token`` is configured.
-        """
-        if not self._outgoing_token:
-            return True
-        try:
-            ts = int(timestamp_ms)
-        except ValueError:
-            return False
-        if abs(int(time.time() * 1000) - ts) > _MAX_TIMESTAMP_SKEW_MS:
-            return False
-        expected = _compute_sign(self._outgoing_token, timestamp_ms)
-        return hmac.compare_digest(expected, sign)
 
     def _signed_webhook_url(self) -> str:
         """Return the webhook URL, signed when a secret is configured."""
@@ -268,16 +351,29 @@ class DingTalkChannelBackend(ToolMethodBackend):
     def poll_messages(
         self, channel_id: str, oldest: str, limit: int = 10
     ) -> tuple[list[dict[str, Any]], str]:
-        """Drain the outgoing-robot callback message queue.
+        """Take up to ``limit`` received messages out of the account's inbox.
 
-        Drained messages not matching ``channel_id`` are discarded.
+        Messages of other conversations than ``channel_id`` (when given)
+        are discarded, as are those kept for an earlier sign-in (a sign-in
+        or a clear that was stopped before it removed them); matching ones
+        beyond ``limit`` stay for the next poll.  A backend whose sign-in
+        (the one :meth:`connect` loaded) was cleared or replaced since
+        takes nothing and leaves the inbox as it is: the messages in it
+        are another sign-in's.
         """
-        messages = drain_queue_messages(
-            self._message_queue,
-            limit=limit,
-            keep=lambda msg: not channel_id or msg.get("channel_id") == channel_id,
-        )
-        return messages, oldest
+        with account_inbox(_config) as inbox:
+            stored = _config.load()  # under the inbox lock, like the keeper's check
+            if stored is None or stored.get("sign_in", "") != self._sign_in:
+                return [], oldest
+            messages = [
+                m
+                for m in inbox
+                if m.get("sign_in", "") == self._sign_in
+                and (not channel_id or m.get("channel_id") == channel_id)
+            ]
+            inbox[:] = messages[limit:]
+        taken = [{k: v for k, v in m.items() if k != "sign_in"} for m in messages[:limit]]
+        return taken, oldest
 
     def send_message(self, channel_id: str, text: str, thread_ts: str = "") -> None:
         """Send a DingTalk text message via the incoming webhook.
@@ -416,14 +512,21 @@ class DingTalkAgent(BaseChannelAgent):
             agent._backend._secret = secret.strip()
             agent._backend._outgoing_token = outgoing_token.strip()
             agent._backend._port = port_num
-            _config.save(
-                {
-                    "webhook_url": webhook_url.strip(),
-                    "secret": secret.strip(),
-                    "outgoing_token": outgoing_token.strip(),
-                    "port": str(agent._backend._port),
-                }
-            )
+            inbox = _config.account_path(INBOX_FILE)
+            # One step under the inbox lock, where a callback is admitted: the
+            # messages kept for the configuration that is replaced go with it,
+            # and its listeners keep nothing more (their ``sign_in`` is another).
+            with config_file_lock(inbox):
+                _config.save(
+                    {
+                        "webhook_url": webhook_url.strip(),
+                        "secret": secret.strip(),
+                        "outgoing_token": outgoing_token.strip(),
+                        "port": str(agent._backend._port),
+                        "sign_in": secrets.token_hex(8),
+                    }
+                )
+                inbox.unlink(missing_ok=True)
             return json.dumps({"ok": True, "message": "DingTalk configured."})
 
         def clear_dingtalk_auth() -> str:
@@ -432,7 +535,12 @@ class DingTalkAgent(BaseChannelAgent):
             Returns:
                 Status message.
             """
-            _config.clear()
+            inbox = _config.account_path(INBOX_FILE)
+            # One step under the inbox lock: a message that is being kept is
+            # written first, and one kept for a sign-in that follows stays.
+            with config_file_lock(inbox):
+                _config.clear()
+                inbox.unlink(missing_ok=True)
             agent._backend._webhook_url = ""
             agent._backend._secret = ""
             agent._backend._outgoing_token = ""

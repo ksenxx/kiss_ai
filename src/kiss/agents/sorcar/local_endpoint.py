@@ -46,7 +46,7 @@ from kiss.core import pqc, tls_certs
 from kiss.core.config import machine_home
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.tool_interrupt import call_without_injection
-from kiss.core.utils import atomic_write_text
+from kiss.core.utils import atomic_write_text, read_text_waiting_for_writer
 
 logger = logging.getLogger(__name__)
 
@@ -131,8 +131,19 @@ def write_endpoint(path: Path, endpoint: LocalEndpoint) -> None:
         atomic_write_text(path, json.dumps(asdict(endpoint), indent=2) + "\n", mode=0o600)
 
 
-def read_endpoint(path: Path | None = None) -> LocalEndpoint | None:
+def read_endpoint(path: Path | None = None, wait: bool = False) -> LocalEndpoint | None:
     """Read the endpoint file at *path* (default: :func:`default_endpoint_path`).
+
+    Args:
+        path: The endpoint file.
+        wait: On Windows the name cannot be opened while
+            :func:`write_endpoint` replaces the file.  Whether a file
+            that cannot be opened is waited for
+            (:func:`~kiss.core.utils.read_text_waiting_for_writer`, up
+            to its ten seconds for a file that stays unreadable)
+            instead of taken for missing: for a caller that reads once,
+            outside the endpoint lock, and takes the answer for the
+            daemon's.
 
     Returns:
         The endpoint, or ``None`` when the file is missing, unreadable
@@ -142,7 +153,8 @@ def read_endpoint(path: Path | None = None) -> LocalEndpoint | None:
     if path is None:
         path = default_endpoint_path()
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        text = read_text_waiting_for_writer(path) if wait else path.read_text(encoding="utf-8")
+        data = json.loads(text)
     except (OSError, ValueError):
         return None
     if not isinstance(data, dict):
@@ -218,6 +230,7 @@ def connect(
     open_timeout: float = 10.0,
     max_size: int | None = None,
     parts: bool = False,
+    wait: bool = False,
 ) -> ClientConnection:
     """Connect to the daemon named by *endpoint_file* as a local client.
 
@@ -242,6 +255,10 @@ def connect(
             (:class:`FrameJoiner`): the daemon then sends one above
             :data:`PART_CHARS` as separate ``part`` frames
             (:func:`frame_parts`), else whole.
+        wait: Whether an endpoint file that cannot be opened is waited
+            for (:func:`read_endpoint`) instead of taken for no daemon:
+            for a caller that connects once.  One that retries until a
+            deadline of its own leaves it off.
 
     Returns:
         The authenticated synchronous client connection.
@@ -252,7 +269,7 @@ def connect(
             daemon does not accept the token as local.
     """
     path = endpoint_file if endpoint_file is not None else default_endpoint_path()
-    endpoint = read_endpoint(path)
+    endpoint = read_endpoint(path, wait)
     if endpoint is None:
         raise ConnectionError(
             f"Cannot connect to the sorcar daemon: no endpoint file at {path} "

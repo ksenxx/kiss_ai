@@ -27,6 +27,7 @@ process; nothing is mocked.
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import shutil
@@ -34,17 +35,47 @@ import subprocess
 import sys
 import tempfile
 import textwrap
-import time
+import threading
 from pathlib import Path
+from typing import IO
 
 import pytest
 
+from kiss.agents.sorcar import git_worktree
 from kiss.agents.sorcar.git_worktree import (
     _WORKTREE_SUBDIR,
+    GitDirUnwritableError,
     GitWorktreeOps,
 )
+from kiss.core.file_lock import lock_exclusive
+from kiss.core.kiss_error import KISSError
 from kiss.core.processes import pid_alive, process_identity
-from kiss.tests.conftest import posix_only
+from kiss.tests.conftest import posix_only, wait_for
+from kiss.tests.lock_injection import inject
+
+
+def _open_files() -> set[str]:
+    """The paths this process holds open (Linux: the links of ``/proc/self/fd``)."""
+    paths = set()
+    for fd in os.listdir("/proc/self/fd"):
+        try:
+            paths.add(os.readlink(f"/proc/self/fd/{fd}"))
+        except OSError:  # the descriptor of the listing itself, closed since
+            continue
+    return paths
+
+
+class _StopOnceOpen:
+    """A ``sys.monitoring`` line callback: the runner's Stop, on the first line with *path* open."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self.stopped = False
+
+    def __call__(self, _code: object, _line: int) -> None:
+        if not self.stopped and self.path in _open_files():
+            self.stopped = True  # first: the Stop may be raised before ``inject`` returns
+            inject(threading.current_thread())
 
 
 def _make_repo(path: Path) -> Path:
@@ -75,6 +106,77 @@ def _run_in_other_process(code: str, cwd: Path) -> subprocess.CompletedProcess[s
         [sys.executable, "-c", textwrap.dedent(code)],
         capture_output=True, text=True, check=True, cwd=str(cwd), timeout=120,
     )
+
+
+#: A process that creates the worktree ``argv[3]`` on branch ``argv[2]`` of
+#: the repo ``argv[1]``, prints whether it did, and stays alive as its owner
+#: until its stdin closes.
+_CREATE_AND_STAY = (
+    "import sys; from pathlib import Path\n"
+    "from kiss.agents.sorcar.git_worktree import GitWorktreeOps\n"
+    "repo, branch, wt_dir = sys.argv[1:4]\n"
+    "print(GitWorktreeOps.create(Path(repo), branch, Path(wt_dir)), flush=True)\n"
+    "sys.stdin.read()\n"
+)
+
+#: A process that holds the reclaim lock of the repo ``argv[1]``, says so,
+#: and lets go when its stdin closes.
+_HOLD_RECLAIM_LOCK = (
+    "import sys; from pathlib import Path\n"
+    "from kiss.agents.sorcar.git_worktree import _reclaim_process_lock\n"
+    "with _reclaim_process_lock(Path(sys.argv[1])):\n"
+    "    print('held', flush=True)\n"
+    "    sys.stdin.read()\n"
+)
+
+
+def _append_line(stream: IO[str], lines: list[str]) -> None:
+    lines.append(stream.readline())
+
+
+def _printed_line(proc: subprocess.Popen[str], timeout: float = 60.0) -> str:
+    """The next line *proc* prints, stripped; ``''`` when none comes within *timeout* seconds.
+
+    The read is made on a thread of its own: the caller ends *proc* in its
+    ``finally``, and with it a read that is still waiting.
+    """
+    assert proc.stdout is not None
+    lines: list[str] = []
+    reader = threading.Thread(target=_append_line, args=(proc.stdout, lines), daemon=True)
+    reader.start()
+    reader.join(timeout)
+    return lines[0].strip() if lines else ""
+
+
+def _create_into(created: list[bool], repo: Path, branch: str, wt_dir: Path) -> None:
+    created.append(GitWorktreeOps.create(repo, branch, wt_dir))
+
+
+def _ended_or_waits_for_a_file_lock(thread: threading.Thread) -> bool:
+    """Whether *thread* ended, or is inside :func:`kiss.core.file_lock.lock_exclusive`."""
+    frame = sys._current_frames().get(thread.ident or 0)
+    while frame is not None and frame.f_code is not lock_exclusive.__code__:
+        frame = frame.f_back
+    return frame is not None or not thread.is_alive()
+
+
+def _orphan_of_a_dead_process(repo: Path) -> tuple[str, Path]:
+    """The branch and the folder of a worktree of *repo* whose owner, another process, exited."""
+    proc = _run_in_other_process(
+        f"""
+        from pathlib import Path
+        from kiss.agents.sorcar.git_worktree import _WORKTREE_SUBDIR, GitWorktreeOps
+        repo = Path({str(repo)!r})
+        branch = GitWorktreeOps.new_task_branch(repo)
+        wt_dir = repo / _WORKTREE_SUBDIR / branch.replace("/", "_")
+        assert GitWorktreeOps.create(repo, branch, wt_dir)
+        print(branch)
+        print(wt_dir)
+        """,
+        repo,
+    )
+    branch, wt_dir = proc.stdout.strip().splitlines()[-2:]
+    return branch, Path(wt_dir)
 
 
 _RECLAIM_IN_OTHER_PROCESS = """
@@ -123,33 +225,119 @@ class TestCreateRecordsOwner:
         assert wt_dir.is_dir()
         assert GitWorktreeOps.branch_exists(self.repo, branch)
 
-    def test_create_waits_for_another_process_reclaim(self) -> None:
+    @pytest.mark.parametrize(
+        "lock_mode",
+        [
+            pytest.param(0o644, id="writable"),
+            pytest.param(
+                0o444, id="read-only", marks=posix_only("flock takes a file opened for reading"),
+            ),
+        ],
+    )
+    def test_create_waits_for_another_process_reclaim(self, lock_mode: int) -> None:
         """``create`` runs under the cross-process reclaim lock, so it can
         never interleave with a reclaim sweep that is already enumerating
-        worktrees in another process."""
-        hold_s = 1.5
+        worktrees in another process.  A lock file this process may only
+        read (another user created it) is the same lock: ``create`` went
+        ahead without it while the other process held it."""
+        branch = GitWorktreeOps.new_task_branch(self.repo)
+        wt_dir = self.repo / _WORKTREE_SUBDIR / branch.replace("/", "_")
+        created: list[bool] = []
+        contender = threading.Thread(
+            target=_create_into, args=(created, self.repo, branch, wt_dir), daemon=True,
+        )
         holder = subprocess.Popen(
-            [sys.executable, "-c", textwrap.dedent(f"""
-                import sys, time
-                from pathlib import Path
-                from kiss.agents.sorcar.git_worktree import _reclaim_process_lock
-                with _reclaim_process_lock(Path({str(self.repo)!r})):
-                    print("held", flush=True)
-                    time.sleep({hold_s})
-            """)],
-            stdout=subprocess.PIPE, text=True, cwd=str(self.repo),
+            [sys.executable, "-c", _HOLD_RECLAIM_LOCK, str(self.repo)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, cwd=str(self.repo),
         )
         try:
-            assert holder.stdout is not None
-            assert holder.stdout.readline().strip() == "held"
-            started = time.monotonic()
-            branch = GitWorktreeOps.new_task_branch(self.repo)
-            wt_dir = self.repo / _WORKTREE_SUBDIR / branch.replace("/", "_")
-            assert GitWorktreeOps.create(self.repo, branch, wt_dir)
-            elapsed = time.monotonic() - started
+            assert _printed_line(holder) == "held"
+            (self.repo / ".git" / "kiss-reclaim.lock").chmod(lock_mode)
+            contender.start()
+            assert wait_for(functools.partial(_ended_or_waits_for_a_file_lock, contender))
+            # The other process holds the lock: ``create`` waits for it, and has made nothing.
+            assert contender.is_alive() and not created and not wt_dir.exists()
+            holder.communicate(timeout=60)  # closes its stdin: the holder lets go
+            contender.join(60)
         finally:
+            holder.kill()
             holder.wait(timeout=30)
-        assert elapsed >= hold_s * 0.8, elapsed
+        assert created == [True]
+        assert wt_dir.is_dir()
+
+    @posix_only("modes that deny the file's owner, and a FIFO")
+    def test_nothing_runs_when_the_lock_cannot_be_taken(self) -> None:
+        """A lock file that does not open or cannot be made, or a git dir git
+        failed to name, is no leave to go on unlocked: another process may
+        hold the lock, and the git dir's own folders may take what the git
+        dir does not (the orphan's work was committed there, unlocked).
+        Nor is the open held by a FIFO put where the lock file goes."""
+        stale = Path(self.tmp) / "stale"  # a linked checkout whose repository is gone
+        stale.mkdir()
+        (stale / ".git").write_text(f"gitdir: {self.tmp}/gone/.git/worktrees/stale\n")
+        with pytest.raises(KISSError, match="cannot be locked"):
+            GitWorktreeOps.create(stale, "kiss/wt-unlocked", stale / "kiss_wt-unlocked")
+
+        _branch, wt_dir = _orphan_of_a_dead_process(self.repo)
+        (wt_dir / "notes").write_text("the orphan's work\n")
+        tip = GitWorktreeOps.head_sha(wt_dir)
+        git_dir = self.repo / ".git"
+        lock = git_dir / "kiss-reclaim.lock"
+        lock.chmod(0)
+        if os.access(lock, os.R_OK):
+            pytest.skip("this user (root) opens a file of any mode")
+        with pytest.raises(KISSError, match="cannot open the repository lock"):
+            GitWorktreeOps.reclaim_orphaned_worktrees(self.repo)
+
+        lock.unlink()
+        os.mkfifo(lock)
+        reclaim = subprocess.run(  # an open that waits for the FIFO's other end ends with it
+            [sys.executable, "-c",
+             textwrap.dedent(_RECLAIM_IN_OTHER_PROCESS.format(repo=str(self.repo)))],
+            capture_output=True, text=True, timeout=60,
+        )
+        assert "is not a regular file" in reclaim.stderr, reclaim.stderr
+
+        lock.unlink()
+        git_dir.chmod(0o555)
+        try:
+            with pytest.raises(GitDirUnwritableError, match="cannot create the repository lock"):
+                GitWorktreeOps.reclaim_orphaned_worktrees(self.repo)
+        finally:
+            git_dir.chmod(0o755)
+        assert GitWorktreeOps.head_sha(wt_dir) == tip
+        assert GitWorktreeOps.status_porcelain(wt_dir).split() == ["??", "notes"]
+        assert GitWorktreeOps.reclaim_orphaned_worktrees(self.repo) == 1
+        assert (self.repo / "notes").read_text() == "the orphan's work\n"
+
+    @pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="open files are read from /proc")
+    def test_a_stop_as_the_lock_file_is_looked_at_closes_it(self) -> None:
+        """A Stop between the open of the lock file and the look at what was
+        opened left its descriptor open for good: the opener held it as a
+        bare number, which no file object owned yet."""
+        git_dir = self.repo / ".git"
+        lock = str(git_dir / "kiss-reclaim.lock")
+        Path(lock).touch()
+        stop = _StopOnceOpen(lock)
+        monitoring, tool = sys.monitoring, 4  # 3 is ``kiss.tests.server.pause``
+        opening = [  # the functions between the open and the look, whatever they are called
+            function.__code__ for name, function in vars(git_worktree).items()
+            if name in ("_open_lock_fd", "_open_lock_file")
+        ]
+        monitoring.use_tool_id(tool, "lock-file-stop")
+        monitoring.register_callback(tool, monitoring.events.LINE, stop)
+        for code in opening:
+            monitoring.set_local_events(tool, code, monitoring.events.LINE)
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                git_worktree._open_reclaim_lock(lock, git_dir)
+        finally:
+            for code in opening:
+                monitoring.set_local_events(tool, code, 0)
+            monitoring.register_callback(tool, monitoring.events.LINE, None)
+            monitoring.free_tool_id(tool)
+        assert stop.stopped
+        assert lock not in _open_files()
 
 
 class TestOwnerLiveness:
@@ -185,21 +373,7 @@ class TestOwnerLiveness:
     ) -> None:
         """A worktree whose owning process has exited is an orphan and
         is reclaimed by the next pass."""
-        proc = _run_in_other_process(
-            f"""
-            from pathlib import Path
-            from kiss.agents.sorcar.git_worktree import _WORKTREE_SUBDIR, GitWorktreeOps
-            repo = Path({str(self.repo)!r})
-            branch = GitWorktreeOps.new_task_branch(repo)
-            wt_dir = repo / _WORKTREE_SUBDIR / branch.replace("/", "_")
-            assert GitWorktreeOps.create(repo, branch, wt_dir)
-            print(branch)
-            print(wt_dir)
-            """,
-            self.repo,
-        )
-        branch, wt_dir_s = proc.stdout.strip().splitlines()[-2:]
-        wt_dir = Path(wt_dir_s)
+        branch, wt_dir = _orphan_of_a_dead_process(self.repo)
         assert wt_dir.is_dir()
         dead_pid = GitWorktreeOps.load_owner_pid(self.repo, branch)
         assert dead_pid is not None and dead_pid != os.getpid()
@@ -252,20 +426,23 @@ class TestOwnerLiveness:
         branch, wt_dir = self._create_worktree()
         stranger = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
         try:
-            real_owner_identity = process_identity(os.getpid())
+            real_owner_identity = process_identity(os.getpid(), utc=True)
             assert real_owner_identity is not None
-            assert real_owner_identity != process_identity(stranger.pid)
-            for key, value in (
-                ("kiss-owner-pid", str(stranger.pid)),
-                ("kiss-owner-identity",
-                 f"{stranger.pid}:{GitWorktreeOps._bounded_identity(real_owner_identity)}"),
+            assert real_owner_identity != process_identity(stranger.pid, utc=True)
+            stamp = f"{stranger.pid}:{GitWorktreeOps._bounded_identity(real_owner_identity)}"
+            for key, value, reclaimed in (
+                ("kiss-owner-pid", str(stranger.pid), 0),
+                # The stamp of an earlier version holds a start time in a
+                # zone nobody recorded: it cannot show the pid recycled.
+                ("kiss-owner-identity", stamp, 0),
+                ("kiss-owner-process", stamp, 1),
             ):
                 subprocess.run(
                     ["git", "-C", str(self.repo), "config",
                      f"branch.{branch}.{key}", value],
                     capture_output=True, check=True,
                 )
-            assert GitWorktreeOps.reclaim_orphaned_worktrees(self.repo) == 1
+                assert GitWorktreeOps.reclaim_orphaned_worktrees(self.repo) == reclaimed
             assert not wt_dir.exists()
             assert not GitWorktreeOps.branch_exists(self.repo, branch)
         finally:
@@ -279,11 +456,11 @@ class TestOwnerLiveness:
         branch, wt_dir = self._create_worktree()
         owner = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
         try:
-            identity = process_identity(owner.pid)
+            identity = process_identity(owner.pid, utc=True)
             assert identity is not None
             for key, value in (
                 ("kiss-owner-pid", str(owner.pid)),
-                ("kiss-owner-identity", f"{owner.pid}:{identity}"),
+                ("kiss-owner-process", f"{owner.pid}:{identity}"),
             ):
                 subprocess.run(
                     ["git", "-C", str(self.repo), "config",
@@ -297,6 +474,33 @@ class TestOwnerLiveness:
             owner.wait(timeout=30)
         assert GitWorktreeOps.reclaim_orphaned_worktrees(self.repo) == 1
 
+    @posix_only("`ps` prints the start time in the asker's time zone; Windows reads kernel32")
+    def test_an_owner_in_another_time_zone_keeps_its_worktree(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The owner's stamp and a reader's probe agree whatever ``TZ`` each runs under.
+
+        ``ps`` prints a start time in the time zone of whoever asks, so a
+        daemon and a CLI run with different ``TZ`` read two start times
+        for one process: the live owner looked like a recycled pid and
+        its worktree was merged and deleted under it.
+        """
+        branch = GitWorktreeOps.new_task_branch(self.repo)
+        wt_dir = self.repo / _WORKTREE_SUBDIR / branch.replace("/", "_")
+        command = [sys.executable, "-c", _CREATE_AND_STAY, str(self.repo), branch, str(wt_dir)]
+        with subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+            env={**os.environ, "TZ": "IST-5:30"},
+        ) as owner:
+            try:
+                assert _printed_line(owner) == "True"
+                monkeypatch.setenv("TZ", "PST8")
+                assert GitWorktreeOps.reclaim_orphaned_worktrees(self.repo) == 0
+                assert wt_dir.is_dir()
+            finally:
+                owner.kill()
+        assert GitWorktreeOps.reclaim_orphaned_worktrees(self.repo) == 1
+
     @posix_only("the limit on one argument is the POSIX kernel's")
     def test_owner_with_a_long_command_line_is_stamped_and_recognised(self) -> None:
         """A process with a command line above 128 KB still owns the worktree it creates.
@@ -308,22 +512,16 @@ class TestOwnerLiveness:
         """
         branch = GitWorktreeOps.new_task_branch(self.repo)
         wt_dir = self.repo / _WORKTREE_SUBDIR / branch.replace("/", "_")
-        code = (
-            "import sys, time; from pathlib import Path\n"
-            "from kiss.agents.sorcar.git_worktree import GitWorktreeOps\n"
-            "repo, branch, wt_dir = sys.argv[1:4]\n"
-            "print(GitWorktreeOps.create(Path(repo), branch, Path(wt_dir)), flush=True)\n"
-            "time.sleep(60)\n"
-        )
-        command = [sys.executable, "-c", code, str(self.repo), branch, str(wt_dir)]
+        command = [sys.executable, "-c", _CREATE_AND_STAY, str(self.repo), branch, str(wt_dir)]
         command += ["x" * 1000] * 200  # 200 KB of arguments, each one small
-        with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as owner:
+        with subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        ) as owner:
             try:
-                assert owner.stdout is not None
-                assert owner.stdout.readline().strip() == "True"
+                assert _printed_line(owner) == "True"
                 stamp = subprocess.run(
                     ["git", "-C", str(self.repo), "config",
-                     f"branch.{branch}.kiss-owner-identity"],
+                     f"branch.{branch}.kiss-owner-process"],
                     capture_output=True, text=True, check=True,
                 ).stdout
                 assert stamp.startswith(f"{owner.pid}:") and len(stamp) < 8192
@@ -343,11 +541,11 @@ class TestOwnerLiveness:
         branch, wt_dir = self._create_worktree()
         owner = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
         try:
-            identity = process_identity(owner.pid)
+            identity = process_identity(owner.pid, utc=True)
             assert identity is not None
             for key, value in (
                 ("kiss-owner-pid", str(owner.pid)),
-                ("kiss-owner-identity", f"{owner.pid}:{identity}"),
+                ("kiss-owner-process", f"{owner.pid}:{identity}"),
             ):
                 subprocess.run(
                     ["git", "-C", str(self.repo), "config",
@@ -359,7 +557,7 @@ class TestOwnerLiveness:
             (shim / "ps").write_text("#!/bin/sh\nexit 1\n")
             (shim / "ps").chmod(0o755)
             monkeypatch.setenv("PATH", f"{shim}{os.pathsep}{os.environ['PATH']}")
-            assert process_identity(owner.pid) is None
+            assert process_identity(owner.pid, utc=True) is None
             assert GitWorktreeOps.reclaim_orphaned_worktrees(self.repo) == 0
             assert wt_dir.is_dir()
             assert GitWorktreeOps.branch_exists(self.repo, branch)

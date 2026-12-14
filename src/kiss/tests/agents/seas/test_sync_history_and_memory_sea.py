@@ -14,6 +14,7 @@ is missing.  The databases have the web app's real schema
 
 from __future__ import annotations
 
+import copy
 import io
 import json
 import os
@@ -41,7 +42,12 @@ from kiss.agents.seas.sync_history_and_memory import (
     sync_history_and_memory_sea as sea_module,
 )
 from kiss.agents.seas.sync_history_and_memory.peer_sync import PeerSync
-from kiss.agents.seas.sync_history_and_memory.ssh_peer import PeerError, SshPeer, control_directory
+from kiss.agents.seas.sync_history_and_memory.ssh_peer import (
+    CLOSE_SECONDS,
+    PeerError,
+    SshPeer,
+    control_directory,
+)
 from kiss.agents.seas.sync_history_and_memory.sync_history_and_memory_sea import (
     SyncHistoryAndMemorySea,
     format_reports,
@@ -84,7 +90,9 @@ pytestmark = posix_only("drives the engine through a bash ssh stand-in")
 # home runs python with it on PYTHONPATH, so a ``sitecustomize.py`` there
 # can skew the machine's clock.  A ``<host>.gate`` file under $REMOTE_ROOT
 # holds the machine's commands until the test removes it; the first one
-# to wait there creates ``<host>.gate.reached``.
+# to wait there creates ``<host>.gate.reached``.  A ``<host>.stall`` file
+# makes the machine's master ignore its exit request, whose arrival
+# creates ``<host>.exit``.
 FAKE_SSH = """#!/bin/bash
 socket=""; master=no; control=""
 while [ $# -gt 0 ]; do
@@ -112,7 +120,10 @@ case "$host" in
         fi ;;
 esac
 if [ "$master" = yes ]; then touch "$socket"; exit 0; fi
-if [ "$control" = exit ]; then rm -f "$socket"; exit 0; fi
+if [ "$control" = exit ]; then
+    if [ -e "$REMOTE_ROOT/$host.stall" ]; then touch "$REMOTE_ROOT/$host.exit"; sleep 600; fi
+    rm -f "$socket"; exit 0
+fi
 gate="$REMOTE_ROOT/$host.gate"
 if [ -e "$gate" ]; then touch "$gate.reached"; while [ -e "$gate" ]; do sleep 0.05; done; fi
 export HOME="$REMOTE_ROOT/$host"
@@ -312,8 +323,8 @@ def test_every_machine_ends_up_with_the_union(
     # Each machine's host name is saved, so the CHATS panel can name the
     # rows pulled from it before its daemon ever answers (the fake ssh
     # runs the peers here, on this host).
-    saved = machine_registry._saved_hosts()
-    assert saved["alpha"] == saved["beta"] == history_columns.host_name()
+    saved = machine_registry._saved_records()
+    assert saved["alpha"][0] == saved["beta"][0] == history_columns.host_name()
     assert alpha.pulled["tasks_inserted"] == 1 and alpha.pulled["events_inserted"] == 7
     assert beta.pulled["tasks_inserted"] == 2
     # Pushed after both pulls: each machine receives what the other brought.
@@ -383,6 +394,79 @@ def test_branded_and_stock_installs_sync_with_each_other(
     assert odd.error == "odd (me@odd): unexpected KISS home 'a/b'" and odd.home == ""
 
 
+def test_two_daemons_of_one_login_and_an_ipv6_login_each_sync_their_own_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Machines sharing an ssh login keep a connection and a manifest each, and an IPv6
+    login's history is read on that machine: all end up with the union."""
+    box = Sandbox(tmp_path, monkeypatch, "multi", "2001:db8::1")
+    multi = tmp_path / "remotes" / "multi"
+    make_db(box.db(), {"L1": {}})
+    make_db(box.db("2001:db8::1"), {"V1": {}})
+    for name, port in ((".first", 1111), (".second", 2222)):
+        make_db(multi / name / "history.db", {f"M{port}": {}})
+        (multi / name / "sorcar-local.json").write_text(
+            json.dumps({"url": f"ws://127.0.0.1:{port}/ws"})
+        )
+    machines = [
+        Machine("first", url="https://multi:1111", ssh="me@multi"),
+        Machine("second", url="https://multi:2222", ssh="me@multi"),
+        Machine("six", ssh="me@[2001:db8::1]:2222"),
+    ]
+
+    reports = PeerSync(machines, home=box.home).run()
+
+    assert [report.error for report in reports] == ["", "", ""]
+    assert [report.home for report in reports] == ["~/.first", "~/.second", "~/.kiss"]
+    union = {"L1": 3, "M1111": 3, "M2222": 3, "V1": 3}
+    assert tasks_in(box.db()) == tasks_in(box.db("2001:db8::1")) == union
+    assert tasks_in(multi / ".first" / "history.db") == union
+    assert tasks_in(multi / ".second" / "history.db") == union
+
+
+@pytest.mark.parametrize("first", ["alpha", "beta", "either"])
+def test_the_newest_copy_of_a_page_wins_whichever_machine_is_pulled_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: str
+) -> None:
+    """alpha holds this machine's text of a page, written later; beta another text (or the
+    page's deletion) from in between.  One run leaves alpha's copy on all three: pages with
+    no stamp, with one stamp (the files' times decide), and a page beta deleted."""
+    box = Sandbox(tmp_path, monkeypatch, "alpha", "beta")
+    now = time.time()
+    stamped = "---\nupdated: 2020-01-01T00:00:00Z\n---\n"
+    for host, age, text in (("", 300, "x\n"), ("alpha", 100, "x\n"), ("beta", 200, "y\n")):
+        memory = box.kiss_dir(host) / "memories"
+        (memory / ".tombstones").mkdir(parents=True)
+        pages = {"plain": text, "stamped": stamped + text, "revived": "x\n"}
+        if host == "beta":
+            del pages["revived"]
+            deleted = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - age))
+            (memory / ".tombstones" / "revived").write_text(deleted + "\n")
+        for name, body in pages.items():
+            (memory / f"{name}.md").write_text(body)
+            os.utime(memory / f"{name}.md", (now - age, now - age))
+    sync = PeerSync(box.machines(), home=box.home)
+    if first == "either":  # the run itself: its pool decides which machine is merged first
+        sync.run()
+    else:
+        order = sync.peers if first == "alpha" else sync.peers[::-1]
+        try:
+            for wave in (sync.connect, sync.pull, sync.push):
+                for peer, report in order:
+                    wave(peer, report)
+        finally:
+            for peer, _ in sync.peers:
+                peer.close()
+            shutil.rmtree(sync.control_dir)
+
+    assert [report.conflicts for report in sync.reports] == [[], []]
+    for host in ("", "alpha", "beta"):
+        memory = box.kiss_dir(host) / "memories"
+        texts = [(memory / f"{name}.md").read_text() for name in ("plain", "stamped", "revived")]
+        assert texts == ["x\n", stamped + "x\n", "x\n"], host
+        assert not (memory / ".tombstones" / "revived").exists(), host
+
+
 def test_running_tasks_wait_for_the_next_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -444,7 +528,8 @@ def test_running_tasks_wait_for_the_next_run(
 
 def test_unfinished_filter_reads_the_sources_clock_and_odd_schemas(tmp_path: Path) -> None:
     """The hold-back judges by the clock given, and copes with deltas missing tables or columns."""
-    delta = tmp_path / "delta.db"
+    # URI syntax in the delta's path is part of its name (the delta is read through a file: URI).
+    delta = tmp_path / "de#lta?%41.db"
     make_db(delta, {"t": {"result": "", "end_ts": 0, "timestamp": 1000.0, "event_ts": 1000.0}})
     assert peer_sync.unfinished_tasks(str(delta), now=1100.0) == ["t"]
     assert peer_sync.unfinished_tasks(str(delta), now=1000.0 + peer_sync.RUNNING_WINDOW + 1) == []
@@ -1349,22 +1434,31 @@ def cancel_once_reached(reached: Path, cancel: threading.Event) -> None:
     cancel.set()
 
 
-def merge_waiter() -> threading.Thread | None:
-    """The thread waiting for the lock a merge into this machine's database takes, if any.
+def merge_waiter(waits_in: Any) -> threading.Thread | None:
+    """The thread waiting for the lock a merge into this machine's stores takes, if any.
 
-    ``LockedRunner.run`` is its innermost frame for as long as it waits there.
+    *waits_in* is its innermost frame for as long as it waits there:
+    ``LockedRunner.run`` for the database, ``PeerSync.pull`` for the memory.  ``pull``
+    has the stream it merges by then: without it, a thread seen there is on its way to
+    the request for that stream, not at the lock.
     """
     frames = sys._current_frames()
     for thread in threading.enumerate():
         frame = frames.get(thread.ident or 0)
-        if frame is not None and frame.f_code is peer_sync.LockedRunner.run.__code__:
-            return thread
+        if frame is not None and frame.f_code is waits_in.__code__:
+            if waits_in is not PeerSync.pull or "stream" in frame.f_locals:
+                return thread
     return None
 
 
-def a_merge_waits() -> bool:
-    """Whether a thread waits for the lock a merge into this machine's database takes."""
-    return merge_waiter() is not None
+def a_merge_waits(waits_in: Any) -> bool:
+    """Whether a thread waits for the lock a merge into this machine's stores takes.
+
+    Seen there twice, a tenth of a second apart: at the lock, not passing through.
+    """
+    waiter = merge_waiter(waits_in)
+    time.sleep(0.1)
+    return waiter is not None and merge_waiter(waits_in) is waiter
 
 
 def test_the_stop_of_the_tool_call_ends_a_sync_whose_ssh_never_returns(
@@ -1437,13 +1531,18 @@ def test_the_stop_of_the_task_ends_a_sync_and_reports_its_machines_as_stopped(
     assert tasks_in(box.db()) == {"L1": 3} and tasks_in(box.db("beta")) == {"B1": 3}
 
 
+@pytest.mark.parametrize("waits_in", [peer_sync.LockedRunner.run, PeerSync.pull])
 def test_a_stop_does_not_wait_for_a_merge_into_this_machine(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, waits_in: Any
 ) -> None:
-    """A Stop ends the run although a worker waits to merge here, and that merge never starts."""
+    """A Stop ends the run although a worker waits to merge here, and that merge never starts:
+    neither the one into the database nor (alpha has no history then) the one into the memory."""
     box = Sandbox(tmp_path, monkeypatch, "alpha")
     make_db(box.db(), {"L1": {}})
-    make_db(box.db("alpha"), {"A1": {}})
+    if waits_in is PeerSync.pull:
+        box.memory("alpha").write("note", "theirs\n")
+    else:
+        make_db(box.db("alpha"), {"A1": {}})
     sync = PeerSync(box.machines(), home=box.home)
     stop = threading.Event()
     outcome: list[Any] = []
@@ -1452,16 +1551,96 @@ def test_a_stop_does_not_wait_for_a_merge_into_this_machine(
     )
     with sync.lock:  # held as by another machine's merge, which no Stop ends
         thread.start()
-        assert wait_for(a_merge_waits)
-        waiter = merge_waiter()
+        assert wait_for(partial(a_merge_waits, waits_in))
+        waiter = merge_waiter(waits_in)
         stop.set()
         thread.join(timeout=10)
         assert not thread.is_alive(), "the Stop waited for the merge"
         assert outcome[0][0].error == "alpha (me@alpha): stopped"
+        returned = copy.deepcopy(outcome[0])
     # The lock is free: the merge that waited for it is refused, as every phase after a Stop is.
     assert waiter is not None
     waiter.join(timeout=10)
     assert not waiter.is_alive() and tasks_in(box.db()) == {"L1": 3}
+    assert page_text(box.memory(), "note") == ""
+    assert outcome[0] == returned  # the worker left behind wrote nothing into the run's reports
+
+
+def test_a_stop_pressed_before_the_run_starts_no_ssh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every machine is reported as stopped, and no ssh was started for any of them.
+
+    (Each worker of a wave looks at the Stop as it starts, in the first wave as in the
+    later ones: a Stop pressed as the last worker of a wave ends is seen there.  Nothing a
+    test can wait for marks that moment, so the Stop is pressed here before the first wave.)
+    """
+    hosts = ("flaky1", "flaky2", "flaky3")  # their stand-in counts every ssh started for them
+    box = Sandbox(tmp_path, monkeypatch, *hosts)
+    sync = PeerSync(box.machines(), home=box.home)
+    stop = threading.Event()
+    stop.set()
+    outcome: list[Any] = []
+    thread = threading.Thread(target=sync_under_a_task_stop, args=(sync, stop, outcome))
+    thread.start()
+    thread.join(60)
+    stopped = [f"{host} (me@{host}): stopped" for host in hosts]
+    assert [report.error for report in outcome[0]] == stopped
+    assert not list((box.root / "remotes").glob("*.count")) and not sync.control_dir.exists()
+
+
+def test_a_stop_pressed_during_a_wave_starts_no_ssh_after_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No ssh is started for a machine once the Stop of its run is pressed, although the
+    run's own look at the Stop, once per slice of its wait, is still to come: whoever gets
+    to a machine's next command asks the Stop itself.
+
+    (That command is started here, on the machine's connection, in the place of a worker
+    that got to its next one just then: nothing a test can wait for marks that moment.)
+    """
+    box = Sandbox(tmp_path, monkeypatch, "flaky1")  # its stand-in counts every ssh started
+    gate = box.root / "remotes" / "flaky1.gate"
+    gate.touch()
+    count = box.root / "remotes" / "flaky1.count"
+    sync = PeerSync(box.machines(), home=box.home)
+    stop = threading.Event()
+    outcome: list[Any] = []
+    thread = threading.Thread(
+        target=sync_under_a_task_stop, args=(sync, stop, outcome), daemon=True
+    )
+    thread.start()
+    try:
+        assert wait_for(Path(f"{gate}.reached").exists)
+        started = count.stat().st_size
+        stop.set()
+        with pytest.raises(PeerError, match="stopped"):
+            sync.peers[0][0].run("true")
+        thread.join(timeout=20)
+    finally:
+        gate.unlink()
+    assert not thread.is_alive()
+    assert count.stat().st_size == started + 1  # the close of the connection, and no other ssh
+    assert [report.error for report in outcome[0]] == ["flaky1 (me@flaky1): stopped"]
+
+
+def test_masters_that_do_not_answer_are_closed_at_once_not_one_after_another(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Four masters ignoring their exit request are all asked within one close's deadline,
+    so the run's end costs one such wait, not four; none of the requests is left behind.
+
+    (The deadline is the product's, ``CLOSE_SECONDS``: the run here waits it out once.)"""
+    hosts = ("alpha", "beta", "gamma", "delta")
+    box = Sandbox(tmp_path, monkeypatch, *hosts)
+    for host in hosts:
+        (box.root / "remotes" / f"{host}.stall").touch()
+    sync = PeerSync(box.machines(), home=box.home)
+    assert [report.error for report in sync.run()] == [""] * 4
+    asked = [(box.root / "remotes" / f"{host}.exit").stat().st_mtime for host in hosts]
+    assert max(asked) - min(asked) < CLOSE_SECONDS
+    assert not sync.control_dir.exists()
+    assert wait_for(partial(stand_ins_gone, box), 5), "a stalled exit request outlived the run"
 
 
 def test_an_ssh_ends_when_it_stalls_or_its_run_is_stopped_but_not_while_it_moves(
@@ -1529,7 +1708,7 @@ def test_tool_checks_the_registry_before_syncing(
     save_machines(box.machines())
     assert sync_history_and_memory("alpha, gamma") == "Not registered: gamma (see `/machine list`)."
 
-    text = sync_history_and_memory("alpha")
+    text = sync_history_and_memory("alpha, alpha")  # named twice, synced once
 
     assert text.startswith("Synced 1 of 1 machine(s).")
     assert "alpha (me@alpha): ok in" in text and "beta" not in text

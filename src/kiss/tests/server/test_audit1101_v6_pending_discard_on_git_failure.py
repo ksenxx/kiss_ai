@@ -198,6 +198,33 @@ def test_work_of_a_worktree_with_an_unknown_original_branch_is_kept(tmp_path: Pa
     assert [e["tabId"] for e in events if e["type"] == "worktree_done"] == ["unknown-base-tab"]
 
 
+def test_commit_left_by_the_checkout_survives_a_renamed_base_branch(tmp_path: Path) -> None:
+    """Renamed original branch + a checkout detached off the task branch: its commit is kept.
+
+    With no base to diff against, the listing falls back on the commits
+    unique to the worktree.  Those of its ``HEAD`` alone are none once
+    the checkout has left the task branch, and the discard that
+    followed deleted the branch with the only copy of the commit.
+    """
+    wt = _repo_with_worktree(tmp_path)
+    (wt.wt_dir / "only-task-copy.txt").write_text("COMMITTED TASK WORK\n")
+    _git(wt.wt_dir, "add", "only-task-copy.txt")
+    _git(wt.wt_dir, "commit", "-m", "task work")
+    _git(wt.wt_dir, "checkout", "--detach", "main")
+    _git(wt.repo_root, "branch", "-m", "main", "renamed-main")
+    assert _git(wt.wt_dir, "status", "--porcelain").stdout == ""
+    server, events = _server_with_pending(wt, "left-branch-tab")
+    agent = agent_state.find_by_tab("left-branch-tab").agent  # type: ignore[union-attr]
+    assert agent is not None
+
+    presented = server._present_pending_worktree("left-branch-tab")
+
+    assert _branch_exists(wt.repo_root, "task-work"), "the task branch was deleted"
+    assert agent.worktrees == [wt], "the worktree is no longer pending"
+    assert presented is True
+    assert worktree_changed_files(server, "left-branch-tab") == ["only-task-copy.txt"]
+
+
 def test_a_verified_clean_worktree_is_still_auto_discarded(tmp_path: Path) -> None:
     """Control: a readable worktree without changes is discarded as before."""
     wt = _repo_with_worktree(tmp_path)

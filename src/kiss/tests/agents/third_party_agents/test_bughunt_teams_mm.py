@@ -12,12 +12,13 @@ mocks or test doubles.
 from __future__ import annotations
 
 import json
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
 from kiss.agents.third_party_agents.mattermost.mattermost_sea import MattermostChannelBackend
 from kiss.agents.third_party_agents.mattermost.mattermost_sea import _config as _mm_config
-from kiss.agents.third_party_agents.msteams.msteams_sea import MSTeamsChannelBackend
+from kiss.agents.third_party_agents.msteams.msteams_sea import _POLL_PAGES, MSTeamsChannelBackend
 from kiss.tests.agents.third_party_agents.recording_http import (
     RecordingHandler,
     RecordingServer,
@@ -112,11 +113,181 @@ def test_msteams_system_event_does_not_drop_batch() -> None:
         assert [m["from"] for m in listed["messages"]] == ["Alice", ""]
 
 
-def test_msteams_poll_applies_filter_for_real_cursor(graph_server) -> None:
-    """A genuine datetime cursor still produces a $filter query."""
-    backend = _make_backend(graph_server)
-    backend.poll_messages("team1:chan1", "2024-01-01T00:00:00Z", limit=5)
-    assert "2024-01-01" in graph_server.requests[0]["query"]["$filter"][0]
+def _post(msg_id: str, created: str, modified: str = "", **fields: object) -> dict[str, object]:
+    """Return a channel post created (and last modified) at ``2024-05-01T<time>Z``."""
+    return {
+        "id": msg_id,
+        "createdDateTime": f"2024-05-01T{created}Z",
+        "lastModifiedDateTime": f"2024-05-01T{modified or created}Z",
+        "from": {"user": {"id": "U1", "displayName": "Alice"}},
+        "body": {"content": msg_id, "contentType": "html"},
+        **fields,
+    }
+
+
+class _GraphChannelHandler(RecordingHandler):
+    """Lists a channel as Graph does: by latest activity, a page at a time, with no filter."""
+
+    def do_GET(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
+        """Serve page ``?page=<n>`` of ``server.pages`` with a link to the next one.
+
+        The last page links nothing, or the first page again when the
+        server is ``cyclic``.  An ``endless`` server has no last page:
+        past its pages it serves the last of them again, under a new link.
+        """
+        server = self.server
+        assert isinstance(server, _GraphChannelServer)
+        self.record_request(None)
+        if server.refuse:
+            self._json(400, {"error": {"code": "BadRequest", "message": "unsupported query"}})
+            return
+        number = int(parse_qs(urlsplit(self.path).query).get("page", ["0"])[0])
+        page: dict[str, object] = {"value": server.pages[min(number, len(server.pages) - 1)]}
+        if number + 1 < len(server.pages) or server.cyclic or server.endless:
+            following = number + 1 if server.endless else (number + 1) % len(server.pages)
+            page["@odata.nextLink"] = (
+                f"{server.base_url}/teams/team1/channels/chan1/messages?page={following}"
+            )
+        self._json(200, page)
+
+
+class _GraphChannelServer(RecordingServer):
+    """Recording server holding the pages of one channel."""
+
+    def __init__(self, address: tuple[str, int], handler: type) -> None:
+        super().__init__(address, handler)
+        self.refuse = False
+        self.cyclic = False
+        self.endless = False
+        self.pages: list[list[dict[str, object]]] = [
+            [
+                # An old post edited since comes first and is not new.
+                _post("EDITED", "01:00:00", modified="05:00:00"),
+                _post("P4", "04:00:00"),
+                _post("B", "03:00:00"),
+                _post("SYS", "03:30:00", messageType="systemEventMessage") | {"from": None},
+            ],
+            [_post("A", "03:00:00"), _post("P2", "02:00:00"), _post("P1", "01:30:00")],
+        ]
+
+
+def test_msteams_poll_reads_a_channel_as_graph_lists_it() -> None:
+    """Polls deliver each post created after the cursor once, oldest first, over the pages.
+
+    The poll asked Graph to filter and order by modification time, which
+    a channel does not support: served the ordinary listing it returned
+    every row of the first page again on every tick and moved the cursor
+    back to the time of the page's last row.
+    """
+    with recording_server(_GraphChannelHandler, _GraphChannelServer) as server:
+        backend = _make_backend(server)
+        cursor = "2024-05-01T02:00:00Z"
+        delivered: list[list[str]] = []
+        cursors: list[str] = []
+        for _ in range(4):
+            msgs, cursor = backend.poll_messages("team1:chan1", cursor, limit=1)
+            delivered.append([m["id"] for m in msgs])
+            cursors.append(cursor[11:19])
+        # A and B were created at the same instant: one batch, or the
+        # cursor would pass the second.  The system event is consumed.
+        assert delivered == [["A", "B"], [], ["P4"], []]
+        assert cursors == ["03:00:00", "03:30:00", "04:00:00", "04:00:00"]
+        queries = [request["query"] for request in server.requests]
+        assert not any("$filter" in query or "$orderby" in query for query in queries)
+        assert queries[0]["$expand"] == ["replies"]
+        # The last two polls stop at the first page: its last thread is no newer than the cursor.
+        assert [query.get("page") for query in queries] == [None, ["1"], None, ["1"], None, None]
+
+        # A refused request is an error, not an empty channel.
+        server.refuse = True
+        with pytest.raises(RuntimeError, match="MS Teams GET"):
+            backend.poll_messages("team1:chan1", cursor, limit=1)
+
+
+def test_msteams_poll_reads_a_long_backlog_to_its_cursor() -> None:
+    """A poll reads every page down to its cursor, and fails when it cannot reach it.
+
+    The poll stopped after twenty pages, returned the oldest posts of
+    those and moved the cursor to them: the posts of the pages it had
+    not read were older than the new cursor and never delivered.
+    """
+    with recording_server(_GraphChannelHandler, _GraphChannelServer) as server:
+        backend = _make_backend(server)
+        # One post a page, the newest first: 22 pages.  The posts of pages 19 and 20
+        # were created at the same instant, and page 21 holds the oldest.
+        times = [f"02:00:{second:02d}" for second in range(22, 2, -1)] + ["02:00:03", "02:00:01"]
+        server.pages = [[_post(f"N{number}", time)] for number, time in enumerate(times)]
+        msgs, cursor = backend.poll_messages("team1:chan1", "2024-05-01T02:00:00Z", limit=2)
+        assert [m["id"] for m in msgs] == ["N21", "N19", "N20"]
+        assert cursor == "2024-05-01T02:00:03Z"
+        assert len(server.requests) == 22
+
+        # A link followed already ends the poll without a new cursor (the last page
+        # links the first, which links the second again), and so does a link to
+        # another host, which is not followed.
+        server.cyclic = True
+        with pytest.raises(RuntimeError, match="cannot read the next page"):
+            backend.poll_messages("team1:chan1", "2024-05-01T02:00:00Z", limit=2)
+        assert len(server.requests) == 45
+        elsewhere = MSTeamsChannelBackend(graph_base=f"http://localhost:{server.server_address[1]}")
+        elsewhere._access_token = "test-token"
+        with pytest.raises(RuntimeError, match="cannot read the next page http://127.0.0.1"):
+            elsewhere.poll_messages("team1:chan1", "2024-05-01T02:00:00Z", limit=2)
+        assert len(server.requests) == 46
+
+        # A listing without an end, every page of it under a link not seen before, ends
+        # the poll as well: it held the gateway's tick for good.
+        server.cyclic, server.endless = False, True
+        with pytest.raises(RuntimeError, match="cannot read the next page"):
+            backend.poll_messages("team1:chan1", "2024-05-01T02:00:00Z", limit=2)
+        assert len(server.requests) == 46 + _POLL_PAGES + 1
+
+
+class _GraphRefusingHandler(RecordingHandler):
+    """Refuses every POST with 429, as Graph does when it throttles."""
+
+    def do_POST(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
+        """Record the POST and answer 429."""
+        self.record_request(self._read_raw().decode())
+        self._json(429, {"error": {"code": "TooManyRequests", "message": "slow down"}})
+
+
+def test_msteams_send_message_reports_a_refused_post() -> None:
+    """A post Graph refuses, or that has no destination, is a delivery error.
+
+    ``send_message`` dropped Graph's answer and returned normally, so the
+    gateway counted a throttled reply as delivered and forgot it.
+    """
+    with recording_server(_GraphRefusingHandler) as server:
+        backend = _make_backend(server)
+        with pytest.raises(RuntimeError, match="slow down"):
+            backend.send_message("team1:chan1", "hi")
+        with pytest.raises(RuntimeError, match="/messages/MSG1/replies"):
+            backend.send_message("team1:chan1", "hi", thread_ts="MSG1")
+        assert len(server.requests) == 2
+        for destination in ("", "team1", "team1:", ":chan1"):
+            with pytest.raises(ValueError, match="<team id>:<channel id>"):
+                backend.send_message(destination, "hi")
+        assert len(server.requests) == 2  # nothing was posted for them
+
+
+class _GraphLongListHandler(RecordingHandler):
+    """Lists sixty messages whose bodies need escaping: more than a tool result holds."""
+
+    def do_GET(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
+        """Serve the long list."""
+        self.record_request(None)
+        body = {"content": '"quoted" \\ text ' * 20, "contentType": "html"}
+        self._json(200, {"value": [_post(f"M{n}", "01:00:00", body=body) for n in range(60)]})
+
+
+def test_msteams_long_listing_stays_valid_json() -> None:
+    """A listing larger than a tool result is shortened to whole messages, not cut mid-token."""
+    with recording_server(_GraphLongListHandler) as server:
+        text = _make_backend(server).list_channel_messages("team1", "chan1", top=60)
+    listed = json.loads(text)
+    assert len(text) <= 8000 and listed["ok"] is True and listed["truncated"] is True
+    assert 0 < len(listed["messages"]) < 60
 
 
 def test_msteams_send_message_reply_targets_message_id(graph_server) -> None:

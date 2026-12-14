@@ -86,25 +86,28 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import difflib
 import functools
+import hashlib
 import html
 import importlib
 import json
 import logging
 import math
 import os
+import queue
 import re
 import shutil
 import string
 import subprocess
 import tempfile
+import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, wait
 from dataclasses import asdict, dataclass, field
-from itertools import repeat
 from pathlib import Path
 from typing import Any
 
@@ -113,9 +116,12 @@ import yaml
 from kiss.agents.seas.base.base_sea import ALLOW, Verdict, WorkerSea
 from kiss.agents.sorcar.sea_settings import SeaError
 from kiss.agents.sorcar.useful_tools import _popen_kwargs
+from kiss.core import stop_signal, tool_interrupt
+from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.kiss_agent import KISSAgent
 from kiss.core.models.model import flatten_content_to_text
-from kiss.core.utils import substitute_prompt_args
+from kiss.core.processes import child_environ, kill_process_tree, popen_process_group
+from kiss.core.utils import atomic_write_text, substitute_prompt_args
 
 logger = logging.getLogger(__name__)
 
@@ -199,7 +205,7 @@ class Target(ABC):
     def write_proposal(self, text: str) -> Path:
         """Write the full file carrying *text* to :meth:`proposal_path` and return it."""
         path = self.proposal_path()
-        path.write_text(self.render(text), encoding="utf-8")
+        atomic_write_text(path, self.render(text), create_mode=0o666)
         return path
 
 
@@ -340,6 +346,8 @@ class SeaTarget(Target):
                 return "candidate changes code outside the system_prompt() constant"
         except (SyntaxError, ValueError) as exc:
             return f"candidate does not compile: {exc}"
+        from kiss.agents.sorcar.sea_commands import base_system_prompt
+
         try:
             with tempfile.TemporaryDirectory(prefix="skillopt-") as tmp:
                 path = Path(tmp) / self.candidate_name()
@@ -375,6 +383,7 @@ class SeaTarget(Target):
             base_llm_response_hook,
             base_prompt,
             base_settings,
+            base_system_prompt,
             base_tool_call_hook,
             base_tools,
         )
@@ -421,13 +430,6 @@ def _sea_layers(path: Path) -> list[Any]:
         return sea_layers(path)
     except SeaError as exc:
         raise ValueError(str(exc)) from exc
-
-
-def base_system_prompt(seas: list[Any], system_prompt: str) -> str:
-    """Return *system_prompt* through the SEAs' ``system_prompt`` methods (the launcher's fold)."""
-    from kiss.agents.sorcar.sea_commands import base_system_prompt as fold
-
-    return fold(seas, system_prompt)
 
 
 class ConstantTarget(Target):
@@ -577,9 +579,14 @@ def load_evals(path: Path) -> EvalSet:
         )
     if len({t.id for t in tasks}) != len(tasks):
         raise ValueError("eval task ids must be unique")
+    _check_work_dirs([t.id for t in tasks])
     for task in tasks:
         if task.split not in ("", "train", "select"):
             raise ValueError(f"task {task.id}: split must be train, select or absent")
+        try:
+            re.compile(task.expect_regex)
+        except re.error as exc:
+            raise ValueError(f"task {task.id}: expect_regex does not compile: {exc}") from exc
     env = data.get("env")
     if env is not None and not (isinstance(env, dict) and ":" in str(env.get("class", ""))):
         raise ValueError('env must be an object with a "class": "module:Class" entry')
@@ -596,6 +603,33 @@ def load_evals(path: Path) -> EvalSet:
                 f"train_rollouts must name tasks with split 'train'; not so: {unknown[:5]}"
             )
     return EvalSet(tasks, dict(data.get("rollout", {})), env, imported)
+
+
+def _check_work_dirs(ids: list[str]) -> None:
+    """Refuse task ids whose rollouts would not each work in a directory of their own.
+
+    A rollout works in ``<work root>/<task id>``, beside the batch's
+    ``rollouts.json``: the id must name a directory under that root which
+    is not another task's (whatever the letters' case), nor inside one,
+    nor that file.  It has neither a root nor a drive: on Windows ``/x``
+    and ``C:x`` are not absolute, yet the work root joined with them is
+    ``C:\\x`` and a directory of drive ``C:``.  It goes up nowhere
+    (``..``): ``mkdir`` makes every directory an id names on its way,
+    ``rollouts.json`` for ``rollouts.json/../one``.
+
+    Raises:
+        ValueError: Naming the id, or the two ids, at fault.
+    """
+    seen: dict[tuple[str, ...], str] = {}
+    for task_id in ids:
+        parts = Path(os.path.normpath(task_id.casefold())).parts
+        up = ".." in Path(task_id).parts
+        if Path(task_id).anchor or up or not parts or parts[0] == "rollouts.json":
+            raise ValueError(f"task id {task_id!r} does not name a work directory of its own")
+        for other, other_id in seen.items():
+            if parts[: len(other)] == other or other[: len(parts)] == parts:
+                raise ValueError(f"tasks {other_id!r} and {task_id!r} would share a work directory")
+        seen[parts] = task_id
 
 
 def load_rollouts(path: Path) -> list[Rollout]:
@@ -618,15 +652,8 @@ def verify(task: EvalTask, result: str, success: bool, work_dir: Path) -> tuple[
     if task.expect_regex and not re.search(task.expect_regex, text):
         return False, f"regex {task.expect_regex!r} did not match"
     if task.check:
-        env = {**os.environ, "RESULT": text, "SUCCESS": "1" if success else "0"}
-        proc = subprocess.run(
-            **_popen_kwargs(task.check),
-            cwd=work_dir,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
+        env = {**child_environ(), "RESULT": text, "SUCCESS": "1" if success else "0"}
+        proc = _shell(task.check, work_dir, env)
         if proc.returncode != 0:
             return (
                 False,
@@ -681,6 +708,68 @@ class OptimizeConfig:
     trajectory_chars: int = 3000
     trajectory_total_chars: int = 20000
     constant: str = ""
+
+
+STOPPED = "stopped"
+"""The error of a rollout that the Stop of its batch ended, or kept from starting."""
+
+STOP_POLL_SECONDS = 0.2
+"""Seconds between two looks of a wait at the Stop: a batch's, a ``setup``'s or a ``check``'s."""
+
+STOP_GRACE_SECONDS = 10.0
+"""Seconds a stopped batch waits for the rollouts still running to end with their agents."""
+
+SHELL_SECONDS = 120.0
+"""Seconds a task's ``setup`` or ``check`` command may run."""
+
+
+def _unrun(task: EvalTask, error: str) -> Rollout:
+    """Return the failed rollout of a *task* whose agent never ran: nothing was spent."""
+    trajectory = [{"role": "result", "text": error}]
+    return Rollout(task.id, False, error, "", False, trajectory, 0.0, 0, 0, error)
+
+
+def _failure(step: str, exc: Exception) -> str:
+    """Name what ended a rollout's *step*: the Stop of its thread when there is one, else *exc*."""
+    return STOPPED if stop_signal.stop_requested() else f"{step}: {type(exc).__name__}: {exc}"
+
+
+def _shell(
+    command: str, work_dir: Path, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    """Run a task's ``setup`` or ``check`` *command* in *work_dir*; return it with its output.
+
+    The command runs in a process group of its own, and the wait looks
+    at the calling thread's Stop every :data:`STOP_POLL_SECONDS`: at the
+    Stop, or after :data:`SHELL_SECONDS`, the command is killed together
+    with everything it started.  After a Stop it is not started at all.
+
+    Raises:
+        subprocess.TimeoutExpired: When the command was killed, or was
+            not started because of the Stop.
+        OSError: When the command could not be started.
+    """
+    if stop_signal.stop_requested():  # since the caller looked: its mkdir, its regex
+        raise subprocess.TimeoutExpired(command, SHELL_SECONDS)
+    with popen_process_group(
+        **_popen_kwargs(command),
+        cwd=work_dir,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+    ) as proc:
+        deadline = time.monotonic() + SHELL_SECONDS
+        while True:
+            try:
+                stdout, stderr = proc.communicate(timeout=STOP_POLL_SECONDS)
+                return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
+            except subprocess.TimeoutExpired as exc:
+                if stop_signal.stop_requested() or time.monotonic() >= deadline:
+                    kill_process_tree(proc)
+                    exc.timeout = SHELL_SECONDS  # the command's, not the last slice's
+                    raise
 
 
 def _parse_result(raw: str) -> tuple[bool, str]:
@@ -742,6 +831,7 @@ def run_rollout(
     cfg: OptimizeConfig,
     work_dir: Path,
     defaults: dict[str, Any] | None = None,
+    started: list[Any] | None = None,
 ) -> Rollout:
     """Run *task* against *target* in-process inside *work_dir* and grade it.
 
@@ -750,29 +840,42 @@ def run_rollout(
     it.  A target that defines ``prompt(task)`` shapes the task's prompt with
     it; a ``prompt_suffix`` the defaults name is appended after that and
     recorded on the run so the target's ``run_agent`` sub-tasks inherit it.
+
+    A task whose ``setup`` fails, whose agent crashes or whose check cannot
+    run is a failed rollout, not an exception: the batch's other rollouts,
+    and what they spent, are not lost with it.  So is one the calling
+    thread's Stop (:mod:`kiss.core.stop_signal`) ended, which keeps what
+    its agent spent, or kept from starting.  The agent is appended to
+    *started* before it runs: a caller that no longer waits for the
+    rollout reads there what it has spent.
     """
     from kiss.agents.sorcar.sorcar_agent import SorcarAgent, _live_agent_usage
 
+    if stop_signal.stop_requested():
+        return _unrun(task, STOPPED)
     work_dir.mkdir(parents=True, exist_ok=True)
     if task.setup:
-        subprocess.run(
-            **_popen_kwargs(task.setup),
-            cwd=work_dir,
-            check=True,
-            capture_output=True,
-            timeout=120,
-        )
+        try:
+            _shell(task.setup, work_dir).check_returncode()
+        except Exception as exc:  # noqa: BLE001 - a setup that fails is a failed rollout
+            return _unrun(task, _failure("setup failed", exc))
+        if stop_signal.stop_requested():  # while the setup ran: no agent starts after it
+            return _unrun(task, STOPPED)
     kwargs: dict[str, Any] = {"web_tools": False, "is_parallel": False, "use_memory": False}
     kwargs.update(defaults or {})
     kwargs.update(target.rollout_kwargs())
     prompt_suffix = str(kwargs.pop("prompt_suffix", ""))
     prompt_fn = kwargs.pop("prompt", None)
     prompt = (str(prompt_fn(task.prompt)) if callable(prompt_fn) else task.prompt) + prompt_suffix
+    if stop_signal.stop_requested():  # while the target's prompt() ran: no agent starts after it
+        return _unrun(task, STOPPED)
     record = _TrajectoryRecorder(
         cfg.trajectory_chars, kwargs.pop("llm_call_hook", None), kwargs.pop("tool_call_hook", None)
     )
     trajectory = record.trajectory
     agent = SorcarAgent(f"skillopt rollout {task.id}")
+    if started is not None:
+        started.append(agent)
     error = ""
     success, summary = False, ""
     try:
@@ -793,12 +896,20 @@ def run_rollout(
     except Exception as exc:  # noqa: BLE001 - a crashed rollout is a failed rollout
         error = f"{type(exc).__name__}: {exc}"
         logger.warning("rollout %s crashed: %s", task.id, error)
+    except KeyboardInterrupt:
+        if not stop_signal.stop_requested():
+            raise
+        error = STOPPED
     cost, tokens, steps = _live_agent_usage(agent)
+    if not error and stop_signal.stop_requested():
+        error = STOPPED  # as the agent ended: no check starts after it
     trajectory.append({"role": "result", "text": (error or summary)[: cfg.trajectory_chars]})
-    if error:
-        passed, verdict = False, error
-    else:
-        passed, verdict = verify(task, summary, success, work_dir)
+    passed, verdict = False, error
+    if not error:
+        try:
+            passed, verdict = verify(task, summary, success, work_dir)
+        except Exception as exc:  # noqa: BLE001 - a check that cannot run is a failed check
+            error = verdict = _failure("check could not run", exc)
     return Rollout(
         task.id, passed, verdict, summary, success, trajectory, cost, tokens, steps, error
     )
@@ -817,6 +928,86 @@ class Env(ABC):
         """
 
 
+class _BatchStop(threading.Event):
+    """The Stop of a batch's workers: set at the batch's end, and once a Stop of its caller is.
+
+    The workers, on threads of their own, see neither the Stop of the task
+    the batch was called in nor that of its tool call.  This one event
+    stands for both wherever a worker asks whether it was stopped: the
+    answer is the callers' as of that moment, not as of the last look
+    the waiting caller took at them.
+    """
+
+    def __init__(self, callers: list[threading.Event]) -> None:
+        """*callers* are the Stops of the thread the batch was called on."""
+        super().__init__()
+        self.callers = callers
+
+    def is_set(self) -> bool:
+        """Whether the batch was stopped; a Stop of a caller found now is passed on to waiters."""
+        if not super().is_set() and any(stop.is_set() for stop in self.callers):
+            self.set()
+        return super().is_set()
+
+
+def _work(
+    halt: _BatchStop, jobs: queue.SimpleQueue[tuple[Future[Rollout], tuple[Any, ...]]]
+) -> None:
+    """Run the rollouts waiting in *jobs*, one after another, on a thread whose Stop is *halt*.
+
+    The body of a batch's worker thread.  The thread is a daemon: a
+    rollout that does not end with the Stop (:meth:`InProcessEnv.rollouts`)
+    must not keep the process from exiting, as a pool's thread did,
+    which the interpreter joins at its exit.
+    """
+    stop_signal.set_thread_stop_event(halt)
+    while True:
+        try:
+            future, args = jobs.get_nowait()
+        except queue.Empty:
+            return
+        try:
+            future.set_result(run_rollout(*args))
+        except BaseException as exc:  # noqa: BLE001 - raised where the batch reads the result
+            future.set_exception(exc)
+
+
+def _left_running(task: EvalTask, started: list[Any]) -> Rollout:
+    """Return the stopped rollout of a *task* that a batch no longer waits for.
+
+    It carries what the task's agent (*started*; empty when none ran)
+    has spent by now, so that spend is charged with the batch's.
+    """
+    from kiss.agents.sorcar.sorcar_agent import _live_agent_usage
+
+    rollout = _unrun(task, STOPPED)
+    if started:
+        rollout.cost, rollout.tokens, rollout.steps = _live_agent_usage(started[0])
+    return rollout
+
+
+def _live_lease(work_root: Path) -> Path:
+    """Return the lock file a batch in *work_root* holds while a rollout it left behind runs."""
+    return work_root.with_name(work_root.name + ".live")
+
+
+def _release_when_done(futures: list[Future[Rollout]], lease: contextlib.ExitStack) -> None:
+    """Close *lease* once the last of *futures* is done; the body of a thread of its own."""
+    wait(futures)
+    lease.close()
+
+
+def _batch_over(halt: _BatchStop, futures: list[Future[Rollout]]) -> bool:
+    """Whether a batch is over: stopped (*halt*), or its *futures* all done after one more slice.
+
+    One step of the batch's wait, taken without an injected exception
+    (``tool_interrupt.call_without_injection``): raised inside the lock
+    of the event or of the wait, it left the lock held and a worker
+    blocked on it for good.
+    """
+    return halt.is_set() or not wait(futures, STOP_POLL_SECONDS).not_done
+
+
 class InProcessEnv(Env):
     """Rollouts with :class:`SorcarAgent` in this process, graded by the tasks' own rules."""
 
@@ -827,18 +1018,51 @@ class InProcessEnv(Env):
     def rollouts(
         self, target: Target, tasks: list[EvalTask], cfg: OptimizeConfig, work_root: Path
     ) -> list[Rollout]:
-        """Run :func:`run_rollout` for every task, ``cfg.max_workers`` at a time."""
-        with ThreadPoolExecutor(max_workers=max(1, cfg.max_workers)) as pool:
-            return list(
-                pool.map(
-                    run_rollout,
-                    repeat(target),
-                    tasks,
-                    repeat(cfg),
-                    [work_root / t.id for t in tasks],
-                    repeat(self.defaults),
-                )
-            )
+        """Run :func:`run_rollout` for every task, ``cfg.max_workers`` at a time.
+
+        The Stop of the calling thread's task, or of the tool call it is
+        in, ends the batch: the workers, which cannot see either, are
+        handed one Stop that stands for both (:class:`_BatchStop`).  It
+        ends the agents running and keeps every other setup, agent and
+        check from starting.  Those rollouts are returned as failed
+        (:data:`STOPPED`), with what they spent.  The batch waits
+        :data:`STOP_GRACE_SECONDS` for them: a rollout still running
+        then (a tool of the target that does not watch for a Stop) is
+        left behind in its work directory and returned as stopped too,
+        with what its agent had spent by then.  Until the last such
+        rollout ends, the batch keeps a lock on ``<work_root>.live``:
+        the directory is in use, which a run that clears what an
+        earlier one made asks before it removes it.
+        """
+        events = (
+            stop_signal.get_thread_stop_event(),
+            tool_interrupt.current_tool_interrupt_event(),
+        )
+        halt = _BatchStop([event for event in events if event is not None])
+        jobs: queue.SimpleQueue[tuple[Future[Rollout], tuple[Any, ...]]] = queue.SimpleQueue()
+        futures: list[Future[Rollout]] = [Future() for _ in tasks]
+        agents: list[list[Any]] = [[] for _ in tasks]
+        for future, task, started in zip(futures, tasks, agents, strict=True):
+            jobs.put((future, (target, task, cfg, work_root / task.id, self.defaults, started)))
+        try:
+            for _ in range(min(len(tasks), max(1, cfg.max_workers))):
+                worker = threading.Thread(target=_work, args=(halt, jobs), daemon=True)
+                tool_interrupt.call_without_injection(worker.start)
+            while not tool_interrupt.call_without_injection(_batch_over, halt, futures):
+                pass
+            # At once, unless the batch was stopped: then the agents running end with it.
+            tool_interrupt.call_without_injection(wait, futures, STOP_GRACE_SECONDS)
+            return [
+                future.result() if future.done() else _left_running(task, started)
+                for future, task, started in zip(futures, tasks, agents, strict=True)
+            ]
+        finally:
+            halt.set()  # whatever ended the wait, no rollout starts behind it
+            left = [future for future in futures if not future.done()]
+            if left:
+                lease = contextlib.ExitStack()
+                lease.enter_context(exclusive_file_lock(_live_lease(work_root)))
+                threading.Thread(target=_release_when_done, args=(left, lease), daemon=True).start()
 
 
 def make_env(spec: dict[str, Any] | None, defaults: dict[str, Any]) -> Env:
@@ -1050,27 +1274,65 @@ def _attribute(
     steps: int,
     model: str = "",
     binding: tuple[Any, str] | None = None,
+    parts: tuple[tuple[str, float, int], ...] = (),
 ) -> None:
     """Fold a rollout's or analyst's spend into *parent* (no-op without a parent).
 
     An analyst call names its *model*: it is charged as a side call of the
     task (bound by *binding*, filed under *model* in the Spend panel, no
-    step), as a ``decide`` call is.  A rollout's spend is folded whole.
+    step), as a ``decide`` call is: ONE charge of its whole spend, filed
+    by the models of *parts* (``(model, usd, tokens)``) when the call
+    paid two.  A rollout's spend is folded whole.
     """
     if parent is None or cost <= 0 and tokens <= 0:
         return
     if model:
         from kiss.agents.sorcar.sorcar_agent import _attribute_side_call_usage
 
-        _attribute_side_call_usage(parent, model, cost, tokens, binding)
+        _attribute_side_call_usage(parent, model, cost, tokens, binding, parts)
         return
     from kiss.agents.sorcar.sorcar_agent import _attribute_sub_usage
 
     _attribute_sub_usage(parent, cost, tokens, steps)
 
 
-_RESUME_KEYS = ("target", "evals", "task_ids", "original_text")
+_RESUME_KEYS = ("target", "evals", "task_ids", "original_text", "identity")
 """State fields that must match for ``state.json`` to be resumed."""
+
+_STATE_KEYS = ("target", "evals", "original_text", "best_text", "rounds_done", "history")
+"""Fields every ``state.json`` of a run has had: a file without them is not a run's state."""
+
+_ROUND_DIR = re.compile(r"round_(\d+)(?:_try\d+)?")
+"""The name of a round's artifact directory (:meth:`Optimizer._round_dir`); group 1 its round."""
+
+_LOG_FILE = re.compile(r"log(?:_\d+)?\.txt")
+"""The name of a run's log in ``out_dir``: ``log.txt``, or ``log_N.txt`` when that was taken."""
+
+
+def _in_use(round_dir: Path) -> bool:
+    """Whether a rollout that a stopped batch left running still works under *round_dir*.
+
+    In this process or another: its batch holds the lock of the work
+    root it is in until it ends (:meth:`InProcessEnv.rollouts`).
+    """
+    for lease in round_dir.glob("*.live"):
+        with exclusive_file_lock(lease, blocking=False) as free:
+            if not free:
+                return True
+    return False
+
+
+def _file_id(path: Path) -> list[int] | None:
+    """Return what tells the file now at *path* from any other written there, or ``None``.
+
+    Its inode and the time of its last change: a file put in its place
+    since, the same text included, has another.
+    """
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    return [info.st_ino, info.st_mtime_ns]
 
 
 class Optimizer:
@@ -1098,6 +1360,19 @@ class Optimizer:
             "kind": self.target.kind,
             "evals": str(cfg.evals.resolve()),
             "task_ids": [t.id for t in self.tasks],
+            # What a round measures besides the text: the eval set as loaded (its imported
+            # rollouts included), the target's kind, constant and the rest of its file.
+            "identity": hashlib.sha256(
+                json.dumps(
+                    [
+                        self.target.kind,
+                        cfg.constant,
+                        self.target.path.read_text(encoding="utf-8"),
+                        asdict(evals),
+                    ],
+                    sort_keys=True,
+                ).encode("utf-8")
+            ).hexdigest(),
             "original_text": original,
             "best_text": original,
             "best_score": None,
@@ -1105,36 +1380,128 @@ class Optimizer:
             "rejected": [],
             "history": [],
             "total_cost": 0.0,
+            # What the run made in ``out_dir``: its log and its round directories, by name.
+            "made": [],
         }
-        if cfg.fresh:
-            self._discard_earlier_run()
-        elif self.state_path.exists():
-            saved = json.loads(self.state_path.read_text(encoding="utf-8"))
-            same_run = all(saved.get(key) == self.state[key] for key in _RESUME_KEYS)
-            if same_run:
+        saved = self._earlier_state()
+        if saved is not None:
+            if not cfg.fresh and all(saved.get(key) == self.state[key] for key in _RESUME_KEYS):
                 self.state = saved
-            else:
-                self._log("state.json belongs to another target or eval set; starting over")
+                self.state.setdefault("made", [])  # a state of before the record was kept
+                self._open_log(self.state["made"])
+                return
+            # Another run's rounds are not this run's: its work directories would be graded again.
+            self._discard_earlier_run(saved)
+        # The earlier run's log goes on, unless this run starts fresh.
+        self._open_log([] if saved is None or cfg.fresh else saved.get("made", []))
+        if saved is not None and not cfg.fresh:
+            self._log("state.json belongs to another target or eval set; starting over")
 
-    def _discard_earlier_run(self) -> None:
-        """Remove an earlier run's state, log, round artifacts and proposal from disk."""
-        for path in self.cfg.out_dir.iterdir():
-            if path.name in ("state.json", "log.txt"):
-                path.unlink()
-            elif path.is_dir() and path.name.startswith("round_"):
-                shutil.rmtree(path)
-        self.target.proposal_path().unlink(missing_ok=True)
+    def _earlier_state(self) -> dict[str, Any] | None:
+        """Return the state an earlier run saved in ``out_dir``, or ``None`` when there is none.
+
+        Raises:
+            ValueError: When ``state.json`` is not a run's state: the directory is
+                someone else's, and is neither resumed nor cleared.
+        """
+        try:
+            saved = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        if not isinstance(saved, dict) or not saved.keys() >= set(_STATE_KEYS):
+            raise ValueError(
+                f"{self.state_path} is not the state of a SkillOpt run; "
+                "delete it or name another out_dir"
+            )
+        return saved
+
+    def _discard_earlier_run(self, saved: dict[str, Any]) -> None:
+        """Remove what the run that saved *saved* left on disk, by its own record.
+
+        The round directories it made (``made``; the one it was in
+        included); for a ``fresh`` run also its state, its log and the
+        proposal it published for this target.  Nothing is the run's by
+        its name alone: a ``round_01`` or a ``log.txt`` the record does
+        not list (someone else's, or of a version that kept no record)
+        stays, and so does a proposal that is not the very file that
+        run wrote (another run's for the same target, the same text
+        included).  A round directory in which a rollout of that run
+        still works (:func:`_in_use`) stays too, on this run's record:
+        a later run removes it.
+        """
+        for name in saved.get("made", []):
+            path = self.cfg.out_dir / str(name)
+            if _ROUND_DIR.fullmatch(str(name)):
+                if _in_use(path):
+                    self.state["made"].append(name)
+                else:
+                    shutil.rmtree(path, ignore_errors=True)
+            elif self.cfg.fresh and _LOG_FILE.fullmatch(str(name)):
+                path.unlink(missing_ok=True)
+        if not self.cfg.fresh:
+            return
+        self.state_path.unlink()
+        proposal = self.target.proposal_path()
+        if saved.get("published") and saved["published"] == _file_id(proposal):
+            if proposal.read_text(encoding="utf-8") == self.target.render(saved["best_text"]):
+                proposal.unlink()
+
+    def _open_log(self, earlier: list[Any]) -> None:
+        """Set ``log_path`` to the run's log: the one *earlier* lists, else a file made now.
+
+        *earlier* is the record (``made``) of the state the run goes on
+        from.  A log that record does not list is not the run's,
+        whatever its name: the run makes one of its own, ``log.txt`` or
+        ``log_N.txt`` when that name is taken, and records it once the
+        file is there (made exclusively: never a file someone else put
+        there meanwhile).
+        """
+        name = next((str(n) for n in earlier if _LOG_FILE.fullmatch(str(n))), "")
+        tries = 1
+        while not name:
+            name = "log.txt" if tries == 1 else f"log_{tries}.txt"
+            try:
+                (self.cfg.out_dir / name).open("x", encoding="utf-8").close()
+            except FileExistsError:
+                name, tries = "", tries + 1
+        self.log_path = self.cfg.out_dir / name
+        if name not in self.state["made"]:
+            self.state["made"].append(name)
+            self._save()
+
+    def _round_dir(self, k: int) -> Path:
+        """Make the directory for the artifacts of round *k* (0-based), and return it.
+
+        ``round_NN``, or ``round_NN_tryM`` when that name is taken: by
+        an attempt at the round that did not end, whose work directories
+        hold files a check of this attempt would pass on, or by someone
+        else.  The directory is this run's because the run made it; the
+        state says so (``made``) before anything is written into it.
+        """
+        name = f"round_{k + 1:02d}"
+        tries = 1
+        while True:
+            try:
+                (self.cfg.out_dir / name).mkdir()
+                break
+            except FileExistsError:
+                tries += 1
+                name = f"round_{k + 1:02d}_try{tries}"
+        self.state["made"].append(name)
+        self._save()
+        return self.cfg.out_dir / name
 
     # -- helpers ---------------------------------------------------------
 
     def _log(self, message: str) -> None:
         line = f"{time.strftime('%H:%M:%S')} {message}"
         logger.info("skillopt: %s", message)
-        with (self.cfg.out_dir / "log.txt").open("a", encoding="utf-8") as fh:
+        with self.log_path.open("a", encoding="utf-8") as fh:
             fh.write(line + "\n")
 
     def _save(self) -> None:
-        self.state_path.write_text(json.dumps(self.state, indent=1), encoding="utf-8")
+        # Whole or not at all: ``status`` reads the file while a run writes it.
+        atomic_write_text(self.state_path, json.dumps(self.state, indent=1), create_mode=0o666)
 
     def _spend(
         self,
@@ -1143,12 +1510,43 @@ class Optimizer:
         steps: int,
         model: str = "",
         binding: tuple[Any, str] | None = None,
+        parts: tuple[tuple[str, float, int], ...] = (),
     ) -> None:
         self.state["total_cost"] = float(self.state["total_cost"]) + cost
-        _attribute(self.parent, cost, tokens, steps, model, binding)
+        _attribute(self.parent, cost, tokens, steps, model, binding, parts)
 
     def _rollouts(self, target: Target, tasks: list[EvalTask], work_root: Path) -> list[Rollout]:
-        """Roll *target* out on *tasks* through the env; results in task order."""
+        """Roll *target* out on *tasks* through the env; results in task order.
+
+        No batch starts after a Stop.  The in-process env sees a Stop
+        itself and ends its batch within :data:`STOP_GRACE_SECONDS`, so
+        an exception that Stop injects into this thread waits for the
+        batch's end (``tool_interrupt.call_without_injection``): what
+        the batch spent is on the books before the Stop is raised here.
+        Another env, a subclass with ``rollouts`` of its own included,
+        is ended by the injected exception, as any code is.
+
+        Raises:
+            KeyboardInterrupt: When the task was stopped.
+            ToolCallInterrupted: When the tool call the run is in was stopped.
+        """
+        self._raise_if_stopped()
+        if type(self.env).rollouts is InProcessEnv.rollouts:
+            results = tool_interrupt.call_without_injection(self._batch, target, tasks, work_root)
+        else:
+            results = self._batch(target, tasks, work_root)
+        self._raise_if_stopped()
+        return results
+
+    @staticmethod
+    def _raise_if_stopped() -> None:
+        """Raise the Stop of the tool call the run is in, or of its task, once one was pressed."""
+        tool_interrupt.raise_if_interrupted()
+        if stop_signal.stop_requested():
+            raise KeyboardInterrupt
+
+    def _batch(self, target: Target, tasks: list[EvalTask], work_root: Path) -> list[Rollout]:
+        """Run one batch of rollouts, charge and log each, and write ``rollouts.json``."""
         work_root.mkdir(parents=True, exist_ok=True)
         results = self.env.rollouts(target, tasks, self.cfg, work_root)
         for r in results:
@@ -1184,7 +1582,14 @@ class Optimizer:
             self._log(f"  {name} call failed: {type(exc).__name__}: {exc}")
             return ""
         finally:
-            self._spend(agent.budget_used, agent.total_tokens_used, 1, model, binding)
+            # ONE charge of the call's whole spend, each model's part filed
+            # under its model: a refused call is made once more on the
+            # refusal fallback model of the settings.
+            parts = agent.spend_by_model(model)
+            self._spend(
+                sum(cost for _, cost, _ in parts), sum(used for _, _, used in parts), 1,
+                model, binding, parts,
+            )
 
     def _analyze(self, rollouts: list[Rollout], template: str, name: str) -> list[Patch]:
         """Run one analyst over minibatches of *rollouts* and collect its patches."""
@@ -1259,25 +1664,30 @@ class Optimizer:
             f"train={len(self.train)} select={len(self.select)} rounds={total} "
             f"model={self.cfg.model} optimizer={self.cfg.optimizer_model or self.cfg.model}"
         )
-        for k in range(first, first + total):
-            if float(self.state["total_cost"]) >= self.cfg.max_cost:
-                self._log(
-                    f"stopping: spent ${self.state['total_cost']:.2f} "
-                    f">= max_cost ${self.cfg.max_cost:.2f}"
-                )
-                break
-            offset = (k % rounds_per_epoch) * self.cfg.batch_size
-            batch = self.train[offset : offset + self.cfg.batch_size]
-            budget = edit_budget(k - first, total, self.cfg.edit_budget, self.cfg.edit_floor)
-            self._log(f"round {k + 1}/{first + total}: edit budget {budget}")
-            self._round(k, budget, batch)
-            self.state["rounds_done"] = k + 1
+        try:
+            for k in range(first, first + total):
+                if float(self.state["total_cost"]) >= self.cfg.max_cost:
+                    self._log(
+                        f"stopping: spent ${self.state['total_cost']:.2f} "
+                        f">= max_cost ${self.cfg.max_cost:.2f}"
+                    )
+                    break
+                offset = (k % rounds_per_epoch) * self.cfg.batch_size
+                batch = self.train[offset : offset + self.cfg.batch_size]
+                budget = edit_budget(k - first, total, self.cfg.edit_budget, self.cfg.edit_floor)
+                self._log(f"round {k + 1}/{first + total}: edit budget {budget}")
+                self._round(k, budget, batch)
+                self.state["rounds_done"] = k + 1
+                self._save()
+        finally:
+            # A round a Stop or a crash ended is not history, the next run plays it
+            # again; what it spent stays counted.
+            del self.state["history"][int(self.state["rounds_done"]) :]
             self._save()
-        self._save()
         return self.report()
 
     def _round(self, k: int, budget: int, batch: list[EvalTask]) -> None:
-        round_dir = self.cfg.out_dir / f"round_{k + 1:02d}"
+        round_dir = self._round_dir(k)
         summary: dict[str, Any] = {
             "round": k + 1,
             "edit_budget": budget,
@@ -1362,7 +1772,9 @@ class Optimizer:
             summary["reason"] = f"accepted: {cand_score:.3f} > {best_score:.3f}"
             self.state["best_text"] = candidate_text
             self.state["best_score"] = cand_score
-            self.state["proposal"] = str(self.target.write_proposal(candidate_text))
+            proposal = self.target.write_proposal(candidate_text)
+            self.state["proposal"] = str(proposal)
+            self.state["published"] = _file_id(proposal)
         else:
             summary["reason"] = f"rejected: {cand_score:.3f} <= {best_score:.3f}"
             self.state["rejected"].append(
@@ -1437,8 +1849,30 @@ def format_report(report: dict[str, Any]) -> str:
 
 
 def run_optimization(cfg: OptimizeConfig, parent: Any = None) -> dict[str, Any]:
-    """Run the optimizer for *cfg* and return its report dict."""
-    return Optimizer(cfg, parent).run()
+    """Run the optimizer for *cfg* and return its report dict.
+
+    One run at a time per ``cfg.out_dir``, in whatever process and under
+    whatever name the directory is reached: the run holds the lock file
+    ``<out_dir>.lock`` beside the resolved directory from before it reads
+    the earlier state to after its last save.  Two runs there read one
+    state and wrote the same round directories and checkpoints.  And one
+    run at a time per target, whatever their ``out_dir``: two wrote, and
+    a ``fresh`` one removed, the same ``<target>.proposed``.  That lock
+    file is ``.<target>.proposed.lock``, beside the target.
+
+    Raises:
+        ValueError: When another run holds ``cfg.out_dir`` or the target.
+    """
+    out_dir = cfg.out_dir.resolve()
+    proposal = load_target(cfg.target, cfg.constant).proposal_path()
+    with exclusive_file_lock(out_dir.with_name(out_dir.name + ".lock"), blocking=False) as free:
+        if not free:
+            raise ValueError(f"another optimization is running in {cfg.out_dir}")
+        lease = proposal.with_name(f".{proposal.name}.lock")
+        with exclusive_file_lock(lease, blocking=False) as alone:
+            if not alone:
+                raise ValueError(f"another optimization of {cfg.target} is running")
+            return Optimizer(cfg, parent).run()
 
 
 # --------------------------------------------------------------------------
@@ -1545,10 +1979,11 @@ def status(out_dir: str) -> str:
     Returns:
         The same textual report ``optimize`` returns, built from ``state.json``.
     """
-    state_path = Path(out_dir).expanduser() / "state.json"
-    if not state_path.exists():
+    try:
+        text = (Path(out_dir).expanduser() / "state.json").read_text(encoding="utf-8")
+    except FileNotFoundError:  # also one a ``fresh`` run removed a moment ago
         return f"no state.json under {out_dir}"
-    state = json.loads(state_path.read_text(encoding="utf-8"))
+    state = json.loads(text)
     diff = _diff(state["original_text"], state["best_text"])
     return format_report(
         {

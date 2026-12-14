@@ -94,17 +94,38 @@ async function main() {
     assert.strictEqual(status.getAttribute('role'), 'status');
     h.send(win, {
       type: 'notice',
-      text: 'Model catalog update complete (output: /x/update_models.log).',
+      command: 'updateModels',
+      text: 'Updating the model catalog /x/MODEL_INFO.json…',
     });
     assert.strictEqual(
       status.textContent,
-      'Model catalog update complete (output: /x/update_models.log).',
-      "the daemon's answer lands in the sheet",
+      'Updating the model catalog /x/MODEL_INFO.json…',
+      "the daemon's progress lands in the sheet",
     );
+
+    // A model Add awaits its answer when the updater fails: the failure
+    // is the update's last word, not the Add's refusal.
+    const name = h.byId(win, 'cfg-custom-model-name');
+    typeInto(win, name, 'new-model');
+    h.click(win, h.byId(win, 'custom-model-add-btn'));
+    const failure = 'Model catalog update failed (exit 1), see /x/update_models.log';
+    h.send(win, {type: 'error', command: 'updateModels', done: true, text: failure});
+    assert.strictEqual(status.textContent, failure);
+    assert.ok(status.classList.contains('config-field-note-error'));
+    assert.strictEqual(name.value, '', 'the Add was not refused');
+    // Nothing more is awaited: a later notice is about something else.
+    h.send(win, {type: 'notice', text: 'The default model was not changed.'});
+    assert.strictEqual(status.textContent, failure, 'the failure stays on show');
+
+    // The next update: another update's word is not this one's.
     h.click(win, h.byId(win, 'cfg-update-btn'));
+    assert.strictEqual(status.textContent, 'Updating…');
+    h.send(win, {type: 'notice', command: 'updateModels', done: true, text: 'late'});
     assert.strictEqual(status.textContent, 'Updating…');
     h.send(win, {
       type: 'error',
+      command: 'runUpdate',
+      done: true,
       text: 'Failed to start the update: no installer',
     });
     assert.strictEqual(
@@ -112,6 +133,23 @@ async function main() {
       'Failed to start the update: no installer',
     );
     assert.ok(status.classList.contains('config-field-note-error'));
+
+    // A word that names no command while an update runs is about
+    // something else (a refused working directory): the update's
+    // progress stays on show, and its own last word still arrives.
+    h.click(win, h.byId(win, 'cfg-update-models-btn'));
+    const refused = 'That folder cannot be used as the working directory.';
+    h.send(win, {type: 'notice', text: refused});
+    h.send(win, {type: 'error', text: refused});
+    assert.strictEqual(status.textContent, 'Updating the model catalog…');
+    assert.ok(!status.classList.contains('config-field-note-error'));
+    h.send(win, {
+      type: 'notice',
+      command: 'updateModels',
+      done: true,
+      text: 'Model catalog update complete.',
+    });
+    assert.strictEqual(status.textContent, 'Model catalog update complete.');
     h.click(win, h.byId(win, 'settings-panel-close'));
     assert.ok(status.hidden, 'closing the sheet clears the line');
     win.close();

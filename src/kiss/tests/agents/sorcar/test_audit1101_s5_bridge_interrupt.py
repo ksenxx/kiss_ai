@@ -18,7 +18,11 @@ subprocesses) and throws the interrupt into the real calling thread with
 The command touches ``late`` only after :data:`_LATE_AFTER_S` seconds: the
 kill (a ``/proc`` sweep run as one more subprocess) must land before that
 even on a loaded machine, and once the exec has ended the shell is dead, so
-``late`` either exists by then or never will.
+``late`` either exists by then or never will.  The sweep reads the
+environment of every process of the machine and takes its time on a loaded
+one (more than 10 s while a full test run was going), so the command and its
+own deadline last minutes: an exec that ends within :data:`_KILLED_WITHIN_S`
+was ended by the kill and by nothing else.
 """
 
 from __future__ import annotations
@@ -41,7 +45,9 @@ from kiss.tests.agents.seas.test_coding_sea_evidence_gate import (
 from kiss.tests.conftest import wait_for
 
 #: Seconds the command waits before touching ``late``: the kill's budget.
-_LATE_AFTER_S = 5
+_LATE_AFTER_S = 300
+#: Seconds the killed command's exec gets to end, as ``_close`` gives a reaper's sweep.
+_KILLED_WITHIN_S = 120
 
 #: The kill finds the command's tree through ``/proc/<pid>/environ`` (the bridge serves
 #: Linux sandboxes); macOS has no ``/proc``, so a bridged local command there cannot be killed.
@@ -59,7 +65,8 @@ def test_an_interrupt_in_the_wait_kills_the_remote_command(tmp_path: Path) -> No
     def caller() -> None:
         try:
             bridge_exec(
-                server.url, f"touch {started}; sleep {_LATE_AFTER_S}; touch {late}; sleep 30", 60,
+                server.url, f"touch {started}; sleep {_LATE_AFTER_S}; touch {late}; sleep 30",
+                2 * _LATE_AFTER_S,
             )
         except BaseException as exc:
             errors.append(type(exc).__name__)
@@ -78,7 +85,7 @@ def test_an_interrupt_in_the_wait_kills_the_remote_command(tmp_path: Path) -> No
         assert not thread.is_alive() and errors == ["KeyboardInterrupt"], errors
         # The command was killed on the environment: its exec ends (the shell
         # is dead) before it reached the ``touch`` of ``late``.
-        assert wait_for(lambda: not server.pending, timeout=10), server.pending
+        assert wait_for(lambda: not server.pending, timeout=_KILLED_WITHIN_S), server.pending
         assert not late.exists(), "the remote command outlived the call"
         # The bridge is still usable afterwards.
         assert bridge_exec(server.url, "echo still here", 10) == (0, "still here\n")

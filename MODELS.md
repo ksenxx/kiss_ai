@@ -1,30 +1,30 @@
 # Models in the bundled catalog
 
-KISS Sorcar ships a catalog of **1148 models** across **7 provider categories**, with built-in prices, context lengths, and capability flags (`fc` function calling, `gen` generation, `emb` embedding, `dec` typed decisions via OpenRouter's `/api/alpha/decisions`). The source of truth is [src/kiss/core/models/MODEL_INFO.json](src/kiss/core/models/MODEL_INFO.json); `uv run python -m kiss.scripts.update_models` refreshes that file and rewrites the counts and lists below, so do not edit them by hand. Models are grouped by the provider that routes them (whose API key or CLI serves the model). How costs are computed from these prices is described in [README.md](README.md#models-supported).
+KISS Sorcar ships a catalog of **1183 models** across **7 provider categories**, with built-in prices, context lengths, and capability flags (`fc` function calling, `gen` generation, `emb` embedding, `dec` typed decisions via OpenRouter's `/api/alpha/decisions`). The source of truth is [src/kiss/core/models/MODEL_INFO.json](src/kiss/core/models/MODEL_INFO.json); `uv run python -m kiss.scripts.update_models` refreshes that file and rewrites the counts and lists below, so do not edit them by hand. Models are grouped by the provider that routes them (whose API key or CLI serves the model). How costs are computed from these prices is described in [README.md](README.md#models-supported).
 
 The Amazon Bedrock entries (`bedrock/<Bedrock model or inference-profile id>`, such as `bedrock/us.anthropic.claude-opus-4-6-v1`, `bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0` or `bedrock/us.openai.gpt-6-astra`) are the Claude and OpenAI GPT ids the updater found in its AWS region (`AWS_REGION`, default `us-east-1`): the system-defined cross-region inference profiles and any Claude foundation model id that accepts on-demand calls there. Each one is a copy of its `claude-*` or `gpt-*` entry (same context length, capabilities and effort suffixes: `-low`/`-medium`/`-high`/`-max` for Claude, `-low`/`-medium`/`-high`/`-xhigh` for GPT) with the prices scaled by Bedrock's regional premium: a `global.` profile costs the same as the direct entry, a geographic (`us.`, `eu.`, `apac.`, `jp.`, `au.`) or in-region (`anthropic.`, `openai.`) id of a Claude 4.5-or-later model or of a GPT model 10% more. GPT-5.5 and GPT-5.4 have one Bedrock on-demand rate (the 10%-higher one) on every profile, `global.` included. In AWS GovCloud (US), Claude costs 20% more and OpenAI GPT 32% more than the direct entry. Configure `AWS_BEARER_TOKEN_BEDROCK` or an `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` pair, plus `AWS_REGION`, to use them; re-running the updater on a machine in another region relists the ids that region serves. An id the region serves that is not in the catalog can still be used by name or added under Settings → Custom Models.
 
 | Provider category | Catalog entries |
 |---|---:|
-| OpenAI | 117 |
+| OpenAI | 129 |
 | Anthropic | 80 |
 | Amazon Bedrock (`bedrock/*`) | 256 |
-| Gemini | 63 |
-| OpenRouter | 541 |
+| Gemini | 67 |
+| OpenRouter | 559 |
 | Claude Code CLI (`cc/*`) | 78 |
-| Codex CLI (`codex/*`) | 13 |
+| Codex CLI (`codex/*`) | 14 |
 
 Current catalog capability totals:
 
-- **1097** generation-capable models
-- **972** function-calling-capable models
+- **1134** generation-capable models
+- **1009** function-calling-capable models
 - **6** embedding models
-- **38** decision models
+- **37** decision models
 
 Full model list:
 
 <details>
-<summary><strong>OpenAI (117)</strong></summary>
+<summary><strong>OpenAI (129)</strong></summary>
 
 - `gpt-4.1`
 - `gpt-4.1-2025-04-14`
@@ -35,12 +35,6 @@ Full model list:
 - `gpt-4o-2024-11-20`
 - `gpt-4o-mini`
 - `gpt-4o-mini-2024-07-18`
-- `gpt-5`
-- `gpt-5-2025-08-07`
-- `gpt-5-mini`
-- `gpt-5-mini-2025-08-07`
-- `gpt-5-nano`
-- `gpt-5-nano-2025-08-07`
 - `gpt-5.1`
 - `gpt-5.1-2025-11-13`
 - `gpt-5.2`
@@ -64,73 +58,93 @@ Full model list:
 - `gpt-5.6-luna`
 - `gpt-5.6-luna-high`
 - `gpt-5.6-luna-low`
+- `gpt-5.6-luna-max`
 - `gpt-5.6-luna-medium`
 - `gpt-5.6-luna-xhigh`
 - `gpt-5.6-sol`
 - `gpt-5.6-sol-high`
 - `gpt-5.6-sol-low`
+- `gpt-5.6-sol-max`
 - `gpt-5.6-sol-medium`
 - `gpt-5.6-sol-xhigh`
 - `gpt-5.6-terra`
 - `gpt-5.6-terra-high`
 - `gpt-5.6-terra-low`
+- `gpt-5.6-terra-max`
 - `gpt-5.6-terra-medium`
 - `gpt-5.6-terra-xhigh`
 - `gpt-6-astra`
 - `gpt-6-astra-healthcare`
 - `gpt-6-astra-healthcare-high`
 - `gpt-6-astra-healthcare-low`
+- `gpt-6-astra-healthcare-max`
 - `gpt-6-astra-healthcare-medium`
 - `gpt-6-astra-healthcare-xhigh`
 - `gpt-6-astra-high`
 - `gpt-6-astra-low`
+- `gpt-6-astra-max`
 - `gpt-6-astra-medium`
 - `gpt-6-astra-xhigh`
 - `gpt-6-luna`
 - `gpt-6-luna-high`
 - `gpt-6-luna-low`
+- `gpt-6-luna-max`
 - `gpt-6-luna-medium`
 - `gpt-6-luna-xhigh`
 - `gpt-6-sol`
 - `gpt-6-sol-high`
 - `gpt-6-sol-low`
+- `gpt-6-sol-max`
 - `gpt-6-sol-medium`
 - `gpt-6-sol-xhigh`
 - `gpt-6.1-sol`
 - `gpt-6.1-sol-healthcare`
 - `gpt-6.1-sol-healthcare-high`
 - `gpt-6.1-sol-healthcare-low`
+- `gpt-6.1-sol-healthcare-max`
 - `gpt-6.1-sol-healthcare-medium`
 - `gpt-6.1-sol-healthcare-xhigh`
 - `gpt-6.1-sol-high`
 - `gpt-6.1-sol-low`
+- `gpt-6.1-sol-max`
 - `gpt-6.1-sol-medium`
 - `gpt-6.1-sol-xhigh`
 - `gpt-6.1-terra`
 - `gpt-6.1-terra-high`
 - `gpt-6.1-terra-low`
+- `gpt-6.1-terra-max`
 - `gpt-6.1-terra-medium`
 - `gpt-6.1-terra-xhigh`
 - `gpt-6.2-astra`
 - `gpt-6.2-astra-healthcare`
 - `gpt-6.2-astra-healthcare-high`
 - `gpt-6.2-astra-healthcare-low`
+- `gpt-6.2-astra-healthcare-max`
 - `gpt-6.2-astra-healthcare-medium`
 - `gpt-6.2-astra-healthcare-xhigh`
 - `gpt-6.2-astra-high`
 - `gpt-6.2-astra-low`
+- `gpt-6.2-astra-max`
 - `gpt-6.2-astra-medium`
 - `gpt-6.2-astra-xhigh`
 - `gpt-6.2-sol`
 - `gpt-6.2-sol-healthcare`
 - `gpt-6.2-sol-healthcare-high`
 - `gpt-6.2-sol-healthcare-low`
+- `gpt-6.2-sol-healthcare-max`
 - `gpt-6.2-sol-healthcare-medium`
 - `gpt-6.2-sol-healthcare-xhigh`
 - `gpt-6.2-sol-high`
 - `gpt-6.2-sol-low`
+- `gpt-6.2-sol-max`
 - `gpt-6.2-sol-medium`
 - `gpt-6.2-sol-xhigh`
+- `gpt-6.3-astra`
+- `gpt-6.3-astra-high`
+- `gpt-6.3-astra-low`
+- `gpt-6.3-astra-max`
+- `gpt-6.3-astra-medium`
+- `gpt-6.3-astra-xhigh`
 - `gpt-audio`
 - `gpt-audio-1.5`
 - `gpt-audio-2025-08-28`
@@ -138,8 +152,6 @@ Full model list:
 - `gpt-audio-mini-2025-12-15`
 - `gpt-image-2`
 - `gpt-image-2-2026-04-21`
-- `o3`
-- `o3-2025-04-16`
 - `text-embedding-3-large`
 - `text-embedding-3-small`
 - `text-embedding-ada-002`
@@ -495,7 +507,7 @@ Full model list:
 </details>
 
 <details>
-<summary><strong>Gemini (63)</strong></summary>
+<summary><strong>Gemini (67)</strong></summary>
 
 - `gemini-2.5-flash`
 - `gemini-2.5-flash-image`
@@ -560,11 +572,15 @@ Full model list:
 - `gemini-embedding-2`
 - `gemini-embedding-2-preview`
 - `gemini-nano-banana-2.1`
+- `gemini-nano-banana-3`
+- `gemini-nano-banana-3-high`
+- `gemini-nano-banana-3-low`
+- `gemini-nano-banana-3-medium`
 
 </details>
 
 <details>
-<summary><strong>OpenRouter (541)</strong></summary>
+<summary><strong>OpenRouter (559)</strong></summary>
 
 - `openrouter/aion-labs/aion-2.0`
 - `openrouter/aion-labs/aion-3.0`
@@ -576,7 +592,6 @@ Full model list:
 - `openrouter/amazon/nova-2-lite-v1`
 - `openrouter/amazon/nova-lite-v1`
 - `openrouter/amazon/nova-micro-v1`
-- `openrouter/amazon/nova-premier-v1`
 - `openrouter/amazon/nova-pro-v1`
 - `openrouter/anthropic/claude-3.7-sonnet:thinking`
 - `openrouter/anthropic/claude-fable-5`
@@ -656,6 +671,8 @@ Full model list:
 - `openrouter/anthropic/claude-sonnet-5.5-max`
 - `openrouter/anthropic/claude-sonnet-5.5-medium`
 - `openrouter/anthropic/claude-sonnet-5.5-xhigh`
+- `openrouter/baidu/ernie-5.5-flash-preview`
+- `openrouter/baidu/ernie-light-dt-1.0-intl`
 - `openrouter/baseten/bison-1`
 - `openrouter/baseten/elephant-1`
 - `openrouter/baseten/groundhog-1`
@@ -751,6 +768,10 @@ Full model list:
 - `openrouter/google/gemini-4-neon-medium`
 - `openrouter/google/gemini-4-neon-xhigh`
 - `openrouter/google/gemini-decision-1`
+- `openrouter/google/gemini-nano-banana-3`
+- `openrouter/google/gemini-nano-banana-3-high`
+- `openrouter/google/gemini-nano-banana-3-low`
+- `openrouter/google/gemini-nano-banana-3-medium`
 - `openrouter/google/gemini-omni-1.1-flash`
 - `openrouter/google/gemini-omni-1.2-flash`
 - `openrouter/google/gemma-2-27b-it`
@@ -769,6 +790,7 @@ Full model list:
 - `openrouter/inclusionai/ling-3.0-flash-vl`
 - `openrouter/inclusionai/ling-3.1-flash`
 - `openrouter/inclusionai/ling-3.2-air`
+- `openrouter/inclusionai/ling-3.2-flash`
 - `openrouter/inclusionai/lingsante-3.1-air-vl`
 - `openrouter/inference-net/schematron-v2-small`
 - `openrouter/inference-net/schematron-v2-turbo`
@@ -776,7 +798,6 @@ Full model list:
 - `openrouter/kt/midm-k-3.0-pro`
 - `openrouter/liquid/d1-ultra`
 - `openrouter/liquid/d1.2`
-- `openrouter/liquid/d1.2-ultra`
 - `openrouter/liquid/d1.3-ultra`
 - `openrouter/liquid/lfm-2.5-24b-a2b`
 - `openrouter/liquid/lfm-3-1.7b`
@@ -797,24 +818,23 @@ Full model list:
 - `openrouter/microsoft/microsoft-decision-1`
 - `openrouter/microsoft/microsoft-decision-1.1`
 - `openrouter/microsoft/phi-4`
+- `openrouter/minimax/minimax-m2.5`
+- `openrouter/minimax/minimax-m2.7`
+- `openrouter/minimax/minimax-m3`
+- `openrouter/minimax/minimax-m3.1-flash`
 - `openrouter/minimax/minimax-m4`
 - `openrouter/mistralai/codestral-2508`
-- `openrouter/mistralai/devstral-2512`
 - `openrouter/mistralai/ministral-14b-2512`
 - `openrouter/mistralai/ministral-3b-2512`
 - `openrouter/mistralai/ministral-8b-2512`
-- `openrouter/mistralai/mistral-large`
-- `openrouter/mistralai/mistral-large-2407`
 - `openrouter/mistralai/mistral-large-2512`
 - `openrouter/mistralai/mistral-large-4-0`
 - `openrouter/mistralai/mistral-medium-3-5`
 - `openrouter/mistralai/mistral-nemo`
-- `openrouter/mistralai/mistral-saba`
 - `openrouter/mistralai/mistral-small-24b-instruct-2501`
 - `openrouter/mistralai/mistral-small-2603`
 - `openrouter/mistralai/mistral-small-3.1-24b-instruct`
 - `openrouter/mistralai/mistral-small-3.2-24b-instruct`
-- `openrouter/mistralai/mixtral-8x22b-instruct`
 - `openrouter/mistralai/pixtral-large-2502`
 - `openrouter/mistralai/voxtral-small-24b-2507`
 - `openrouter/moonshotai/kimi-k2.5`
@@ -839,9 +859,6 @@ Full model list:
 - `openrouter/nvidia/nemotron-3-ultra-550b-a55b`
 - `openrouter/nvidia/nemotron-3.5-lightning`
 - `openrouter/nvidia/nemotron-3.5-super-vl`
-- `openrouter/openai/gpt-3.5-turbo-0613`
-- `openrouter/openai/gpt-3.5-turbo-16k`
-- `openrouter/openai/gpt-4`
 - `openrouter/openai/gpt-4.1`
 - `openrouter/openai/gpt-4.1-mini`
 - `openrouter/openai/gpt-4.1-nano`
@@ -853,7 +870,6 @@ Full model list:
 - `openrouter/openai/gpt-4o-mini-2024-07-18`
 - `openrouter/openai/gpt-4o:extended`
 - `openrouter/openai/gpt-5`
-- `openrouter/openai/gpt-5-image`
 - `openrouter/openai/gpt-5-mini`
 - `openrouter/openai/gpt-5-nano`
 - `openrouter/openai/gpt-5.1`
@@ -871,54 +887,70 @@ Full model list:
 - `openrouter/openai/gpt-5.6-luna`
 - `openrouter/openai/gpt-5.6-luna-high`
 - `openrouter/openai/gpt-5.6-luna-low`
+- `openrouter/openai/gpt-5.6-luna-max`
 - `openrouter/openai/gpt-5.6-luna-medium`
 - `openrouter/openai/gpt-5.6-luna-xhigh`
 - `openrouter/openai/gpt-5.6-sol`
 - `openrouter/openai/gpt-5.6-sol-high`
 - `openrouter/openai/gpt-5.6-sol-low`
+- `openrouter/openai/gpt-5.6-sol-max`
 - `openrouter/openai/gpt-5.6-sol-medium`
 - `openrouter/openai/gpt-5.6-sol-xhigh`
 - `openrouter/openai/gpt-5.6-terra`
 - `openrouter/openai/gpt-5.6-terra-high`
 - `openrouter/openai/gpt-5.6-terra-low`
+- `openrouter/openai/gpt-5.6-terra-max`
 - `openrouter/openai/gpt-5.6-terra-medium`
 - `openrouter/openai/gpt-5.6-terra-xhigh`
 - `openrouter/openai/gpt-6-astra`
 - `openrouter/openai/gpt-6-astra-high`
 - `openrouter/openai/gpt-6-astra-low`
+- `openrouter/openai/gpt-6-astra-max`
 - `openrouter/openai/gpt-6-astra-medium`
 - `openrouter/openai/gpt-6-astra-xhigh`
 - `openrouter/openai/gpt-6-luna`
 - `openrouter/openai/gpt-6-luna-decisions`
 - `openrouter/openai/gpt-6-luna-high`
 - `openrouter/openai/gpt-6-luna-low`
+- `openrouter/openai/gpt-6-luna-max`
 - `openrouter/openai/gpt-6-luna-medium`
 - `openrouter/openai/gpt-6-luna-xhigh`
 - `openrouter/openai/gpt-6-sol`
 - `openrouter/openai/gpt-6-sol-high`
 - `openrouter/openai/gpt-6-sol-low`
+- `openrouter/openai/gpt-6-sol-max`
 - `openrouter/openai/gpt-6-sol-medium`
 - `openrouter/openai/gpt-6-sol-xhigh`
 - `openrouter/openai/gpt-6.1-sol`
 - `openrouter/openai/gpt-6.1-sol-high`
 - `openrouter/openai/gpt-6.1-sol-low`
+- `openrouter/openai/gpt-6.1-sol-max`
 - `openrouter/openai/gpt-6.1-sol-medium`
 - `openrouter/openai/gpt-6.1-sol-xhigh`
 - `openrouter/openai/gpt-6.1-terra`
 - `openrouter/openai/gpt-6.1-terra-high`
 - `openrouter/openai/gpt-6.1-terra-low`
+- `openrouter/openai/gpt-6.1-terra-max`
 - `openrouter/openai/gpt-6.1-terra-medium`
 - `openrouter/openai/gpt-6.1-terra-xhigh`
 - `openrouter/openai/gpt-6.2-astra`
 - `openrouter/openai/gpt-6.2-astra-high`
 - `openrouter/openai/gpt-6.2-astra-low`
+- `openrouter/openai/gpt-6.2-astra-max`
 - `openrouter/openai/gpt-6.2-astra-medium`
 - `openrouter/openai/gpt-6.2-astra-xhigh`
 - `openrouter/openai/gpt-6.2-sol`
 - `openrouter/openai/gpt-6.2-sol-high`
 - `openrouter/openai/gpt-6.2-sol-low`
+- `openrouter/openai/gpt-6.2-sol-max`
 - `openrouter/openai/gpt-6.2-sol-medium`
 - `openrouter/openai/gpt-6.2-sol-xhigh`
+- `openrouter/openai/gpt-6.3-astra`
+- `openrouter/openai/gpt-6.3-astra-high`
+- `openrouter/openai/gpt-6.3-astra-low`
+- `openrouter/openai/gpt-6.3-astra-max`
+- `openrouter/openai/gpt-6.3-astra-medium`
+- `openrouter/openai/gpt-6.3-astra-xhigh`
 - `openrouter/openai/gpt-audio`
 - `openrouter/openai/gpt-audio-mini`
 - `openrouter/openai/gpt-chat-latest`
@@ -934,7 +966,6 @@ Full model list:
 - `openrouter/openai/gpt-oss-safeguard-20b-high`
 - `openrouter/openai/gpt-oss-safeguard-20b-low`
 - `openrouter/openai/gpt-oss-safeguard-20b-medium`
-- `openrouter/openai/o3`
 - `openrouter/particle-ai/particle-1`
 - `openrouter/perceptron/perceptron-mk1`
 - `openrouter/perceptron/perceptron-mk1.5`
@@ -987,6 +1018,7 @@ Full model list:
 - `openrouter/qwen/qwen3.8-max-prime`
 - `openrouter/qwen/qwen3.8-omni-flash`
 - `openrouter/qwen/qwen4-35b-a3b`
+- `openrouter/qwen/qwen4-max`
 - `openrouter/radixark/daisyrose-27b`
 - `openrouter/reflection/beam-1.0-501b-a23b`
 - `openrouter/rekaai/reka-edge`
@@ -1006,10 +1038,8 @@ Full model list:
 - `openrouter/tencent/hy-mt2-1.8b`
 - `openrouter/tencent/hy-mt2-30b-a3b`
 - `openrouter/tencent/hy-mt2-7b`
-- `openrouter/tencent/hy3`
 - `openrouter/tencent/hy4`
 - `openrouter/tencent/hy4-flash`
-- `openrouter/tencent/hy4-preview`
 - `openrouter/thedrummer/cydonia-24b-v4.1`
 - `openrouter/thedrummer/skyfall-36b-v2`
 - `openrouter/thedrummer/unslopnemo-12b`
@@ -1082,22 +1112,26 @@ Full model list:
 - `openrouter/~openai/gpt-astra-latest`
 - `openrouter/~openai/gpt-astra-latest-high`
 - `openrouter/~openai/gpt-astra-latest-low`
+- `openrouter/~openai/gpt-astra-latest-max`
 - `openrouter/~openai/gpt-astra-latest-medium`
 - `openrouter/~openai/gpt-astra-latest-xhigh`
 - `openrouter/~openai/gpt-luna-latest`
 - `openrouter/~openai/gpt-luna-latest-high`
 - `openrouter/~openai/gpt-luna-latest-low`
+- `openrouter/~openai/gpt-luna-latest-max`
 - `openrouter/~openai/gpt-luna-latest-medium`
 - `openrouter/~openai/gpt-luna-latest-xhigh`
 - `openrouter/~openai/gpt-mini-latest`
 - `openrouter/~openai/gpt-sol-latest`
 - `openrouter/~openai/gpt-sol-latest-high`
 - `openrouter/~openai/gpt-sol-latest-low`
+- `openrouter/~openai/gpt-sol-latest-max`
 - `openrouter/~openai/gpt-sol-latest-medium`
 - `openrouter/~openai/gpt-sol-latest-xhigh`
 - `openrouter/~openai/gpt-terra-latest`
 - `openrouter/~openai/gpt-terra-latest-high`
 - `openrouter/~openai/gpt-terra-latest-low`
+- `openrouter/~openai/gpt-terra-latest-max`
 - `openrouter/~openai/gpt-terra-latest-medium`
 - `openrouter/~openai/gpt-terra-latest-xhigh`
 - `openrouter/~perplexity/pplx-decider-flash-latest`
@@ -1195,7 +1229,7 @@ Full model list:
 </details>
 
 <details>
-<summary><strong>Codex CLI (codex/*) (13)</strong></summary>
+<summary><strong>Codex CLI (codex/*) (14)</strong></summary>
 
 - `codex/codex-auto-review`
 - `codex/default`
@@ -1210,5 +1244,6 @@ Full model list:
 - `codex/gpt-6.1-terra`
 - `codex/gpt-6.2-astra`
 - `codex/gpt-6.2-sol`
+- `codex/gpt-6.3-astra`
 
 </details>

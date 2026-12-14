@@ -20,8 +20,9 @@ Covered behavior:
   hidden, and both come back below the 900px (mobile) breakpoint.
 * The panel resizer may collapse the panel to a 10px sliver and is
   limited on the right only by the chat's minimum width.
-* The settings panel stays a narrow drawer instead of covering 90% of
-  a wide desktop window.
+* The settings panel is a row of the chat pane, between the two docked
+  panels, and its form stays a narrow column instead of stretching
+  across a wide desktop window.
 
 No mocks, patches or fakes: a real HTTP server serves the real assets
 to a real browser.
@@ -38,8 +39,8 @@ from pathlib import Path
 import pytest
 from playwright.sync_api import Browser, Page, sync_playwright
 
-from kiss.server.web_server import MEDIA_DIR, _build_html
-from kiss.tests.conftest import PageServer, goto_retrying_network_change
+from kiss.server.web_server import _build_html
+from kiss.tests.conftest import PageServer, goto_retrying_network_change, write_media
 
 # Widths at or above the 900px desktop breakpoint that the remote
 # webapp uses to dock the history panel.
@@ -112,7 +113,7 @@ def remote_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
     """Serve the real remote HTML page plus the real media assets."""
     root = tmp_path_factory.mktemp("remote-webapp")
     (root / "index.html").write_text(_build_html(), encoding="utf-8")
-    (root / "media").symlink_to(MEDIA_DIR, target_is_directory=True)
+    write_media(root)
     yield from _serve(root)
 
 
@@ -290,27 +291,44 @@ def test_panel_can_grow_beyond_the_old_default_cap(
         page.close()
 
 
+# The open settings panel, the chat pane it is a row of (#app is the
+# column between the two docked panels) and the row of its action
+# buttons, which is as wide as the column the form is laid out in.
+_SETTINGS_WIDTHS_JS = """
+() => {
+  const width = el => el.getBoundingClientRect().width;
+  return {
+    panel: width(document.getElementById('settings-panel')),
+    chat: width(document.getElementById('app')),
+    form: width(document.getElementById('cfg-update-btn').closest('.config-update-row')),
+  };
+}
+"""
+
+
 @pytest.mark.parametrize("width", DESKTOP_WIDTHS)
-def test_settings_panel_is_narrow_on_desktop(
+def test_settings_form_is_narrow_on_desktop(
     browser: Browser,
     remote_url: str,
     width: int,
 ) -> None:
-    """The settings drawer stays narrow on a wide window."""
+    """The settings panel spans the chat pane; its form stays narrow on a wide window."""
     page = _open_desktop_page(browser, remote_url, width)
     try:
-        panel_width = page.eval_on_selector(
-            "#settings-panel",
-            "el => el.getBoundingClientRect().width",
+        page.click("#settings-btn")
+        page.wait_for_selector("#settings-panel.open", state="visible")
+        widths = page.evaluate(_SETTINGS_WIDTHS_JS)
+        assert widths["panel"] == pytest.approx(widths["chat"], abs=1), (
+            f"the settings panel must be a row of the chat pane at viewport {width}px: {widths}"
         )
         # --settings-panel-w is 620px: wide enough for the "Tips",
-        # "Git Commit", "Update", "Reset Server" and "Update Models"
-        # buttons to sit on one line (see remote-codex.css), yet still
-        # a narrow drawer rather than the 90vw mobile sheet.
-        assert panel_width <= 620, (
-            f"settings panel is {panel_width}px wide at viewport {width}px; "
-            "it must stay a narrow drawer"
+        # "Update", "Reset Server" and "Update Models" buttons to sit
+        # on one line (see remote-codex.css), yet still a narrow column
+        # rather than a form stretched across the chat pane.
+        assert widths["form"] <= 620, (
+            f"the settings form is {widths['form']}px wide at viewport {width}px; "
+            "it must stay a narrow column"
         )
-        assert panel_width >= 300, panel_width
+        assert widths["form"] >= 300, widths
     finally:
         page.close()

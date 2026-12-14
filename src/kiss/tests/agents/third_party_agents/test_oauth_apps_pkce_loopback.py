@@ -22,19 +22,24 @@ needs root, so that fallback is not exercised here.
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import errno
 import hashlib
 import socket
+import subprocess
+import sys
 import threading
 import time
 import uuid
 from collections.abc import Iterator
+from functools import partial
 from typing import Any, cast
 from urllib.parse import parse_qs, parse_qsl, urlsplit
 
 import pytest
 import requests
 
+from kiss.agents.sorcar.channel_workspace import use_workspace
 from kiss.agents.third_party_agents import _oauth_apps
 from kiss.agents.third_party_agents._backend_utils import ThreadedHTTPServer
 from kiss.agents.third_party_agents._device_auth import (
@@ -47,7 +52,13 @@ from kiss.agents.third_party_agents._device_auth import (
     consent_instructions,
 )
 from kiss.tests.agents.third_party_agents.recording_http import RecordingHandler, serving
-from kiss.tests.conftest import find_free_port
+from kiss.tests.conftest import (
+    IS_WINDOWS,
+    find_free_port,
+    nproc_limit_lowered_to_one,
+    thread_start_can_be_starved,
+)
+from kiss.tests.server.pause import Pause, on_thread
 
 # ---------------------------------------------------------------------------
 # Local token endpoint
@@ -108,6 +119,7 @@ def _start(
     port: int | None = None,
     path: str = "/callback",
     lifetime: float = 30.0,
+    register: bool = True,
 ) -> LoopbackPkceSession:
     """Register a PKCE session bound to a loopback redirect server.
 
@@ -115,6 +127,7 @@ def _start(
     may grab it between the probe and the bind, ``EADDRINUSE`` is retried
     with a fresh port a bounded number of times.  An explicit ``port`` is
     bound exactly once so tests about port conflicts see the real error.
+    ``register=False`` leaves the registration to the test.
     """
     provider = PkceProvider(
         authorize_url=f"{server.base}/authorize", token_url=f"{server.base}/token"
@@ -134,7 +147,8 @@ def _start(
             if port is not None or exc.errno != errno.EADDRINUSE or attempt == 4:
                 raise
             continue
-        session.register()
+        if register:
+            session.register()
         return session
     raise AssertionError("unreachable")
 
@@ -414,6 +428,56 @@ def test_pkce_second_session_replaces_first(token_server: _TokenServer, service:
         ConsentSession.cancel_active(other)
 
 
+def test_pkce_accounts_of_one_service_share_the_listener(
+    token_server: _TokenServer, service: str
+) -> None:
+    first = _start(service, token_server)
+    port = _port(first)
+    serving_thread = first._server_thread
+    other = f"{service}_b"
+    try:
+        # The sign-ins of other accounts of the service wait on the first one's listener,
+        # which hands each the redirect that carries its state.
+        with use_workspace("work"):
+            second = _start(service, token_server, port)
+        with use_workspace("team"):
+            third = _start(service, token_server, port)
+        assert LoopbackPkceSession._port_owner is first and first._cancelled is False
+        requests.get(
+            f"http://127.0.0.1:{port}/callback",
+            params={"code": "second", "state": _query(second)["state"]},
+            timeout=10,
+        )
+        with use_workspace("work"):
+            assert ConsentSession.finish(service, wait_seconds=15) == (second, "ok")
+        # The listening account's sign-in started again ends the first one, whose listener
+        # goes to a waiting sign-in as it is: the same thread serves the same open socket.
+        again = _start(service, token_server, port)
+        assert first._cancelled is True and third._cancelled is False
+        assert LoopbackPkceSession._port_owner is third
+        assert third._server_thread is serving_thread and serving_thread.is_alive()
+        assert requests.get(f"http://127.0.0.1:{port}/nope", timeout=10).status_code == 404
+        # Another service takes the port, and every sign-in that waited on the listener ends.
+        fourth = _start(other, token_server, port)
+        assert LoopbackPkceSession._port_owner is fourth and not serving_thread.is_alive()
+        assert third._cancelled is True and again._cancelled is True
+        assert ConsentSession.finish(service, wait_seconds=15) == (None, "sign-in failed")
+        # So does another account's sign-in whose redirect address is not the listener's:
+        # that listener could not hand it its redirect.
+        with use_workspace("work"):
+            fifth = _start(other, token_server)
+        assert fourth._cancelled is True and LoopbackPkceSession._port_owner is fifth
+        assert _can_bind(port)
+        fifth.cancel()
+        assert LoopbackPkceSession._port_owner is None and _can_bind(_port(fifth))
+    finally:
+        ConsentSession.cancel_active(other)
+        for account in ("work", "team"):
+            with use_workspace(account):
+                ConsentSession.cancel_active(service)
+                ConsentSession.cancel_active(other)
+
+
 def test_pkce_port_in_use_raises_oserror(token_server: _TokenServer, service: str) -> None:
     with socket.socket() as holder:
         holder.bind(("127.0.0.1", 0))
@@ -523,6 +587,213 @@ def test_pkce_concurrent_constructors_leave_one_port_owner(
     assert LoopbackPkceSession._port_owner is None
     assert all(not s._server_thread.is_alive() for s in sessions)
     assert _can_bind(port)
+
+
+def _redirect(port: int, session: LoopbackPkceSession, code: str) -> None:
+    """Play the browser: land the redirect that carries *session*'s state on *port*."""
+    requests.get(
+        f"http://127.0.0.1:{port}/callback",
+        params={"code": code, "state": _query(session)["state"]},
+        timeout=10,
+    )
+
+
+def test_pkce_sign_in_replaced_before_it_registered_leaves_the_newer_one(
+    token_server: _TokenServer, service: str
+) -> None:
+    """Two sign-ins built in one order and registered in the other: the newer one stays."""
+    first = _start(service, token_server, register=False)
+    port = _port(first)
+    second = _start(service, token_server, port)  # takes the port from the first, and registers
+    with pytest.raises(RuntimeError, match="replaced by a newer sign-in"):
+        first.register()
+    assert first._thread.ident is None and ConsentSession._active[service] is second
+    assert second._cancelled is False and LoopbackPkceSession._port_owner is second
+    _redirect(port, second, "newer")
+    assert ConsentSession.finish(service, wait_seconds=15) == (second, "ok")
+
+    # Two accounts of the service, registered in the reverse of the order they were built
+    # in, replace nothing: the one built first holds the listener, the other waits on it.
+    holder = _start(service, token_server, register=False)
+    port = _port(holder)
+    try:
+        with use_workspace("work"):
+            waiting = _start(service, token_server, port)
+        holder.register()
+        assert LoopbackPkceSession._port_owner is holder
+        assert (holder._cancelled, waiting._cancelled) == (False, False)
+        _redirect(port, waiting, "waiting")
+        with use_workspace("work"):
+            assert ConsentSession.finish(service, wait_seconds=15) == (waiting, "ok")
+    finally:
+        with use_workspace("work"):
+            ConsentSession.cancel_active(service)
+
+
+def test_pkce_sign_in_replaced_as_it_waited_on_another_account_leaves_the_newer_one(
+    token_server: _TokenServer, service: str
+) -> None:
+    """Of two sign-ins of one account that wait on another's listener, the one built last stays."""
+    holder = _start(service, token_server)  # the default account's: it holds the port
+    port = _port(holder)
+    with use_workspace("work"):
+        try:
+            older = _start(service, token_server, port, register=False)
+            newer = _start(service, token_server, port)
+            with pytest.raises(RuntimeError, match="replaced by a newer sign-in"):
+                older.register()
+            assert older._thread.ident is None and newer._cancelled is False
+            _redirect(port, newer, "newer")
+            assert ConsentSession.finish(service, wait_seconds=15) == (newer, "ok")
+        finally:
+            ConsentSession.cancel_active(service)
+    # The default account's sign-in went on undisturbed.
+    assert LoopbackPkceSession._port_owner is holder and holder._pending()
+    _redirect(port, holder, "holder")
+    assert ConsentSession.finish(service, wait_seconds=15) == (holder, "ok")
+
+
+def test_pkce_finish_finds_a_sign_in_that_is_registering_with_its_thread_running(
+    token_server: _TokenServer, service: str
+) -> None:
+    """A finish that arrives while a sign-in starts its poll thread answers ``pending``."""
+    session = _start(service, token_server, register=False)
+    registering = threading.Thread(target=session.register, daemon=True)
+    with (
+        Pause(threading.Thread.start.__code__, partial(on_thread, registering)) as pause,
+        concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        registering.start()
+        assert pause.paused.wait(30.0)  # held as it starts the session's poll thread
+        finishing = pool.submit(ConsentSession.finish, service, 0.0)
+        # The finish does not get the session before that thread runs: it waits for the
+        # registry, which a session enters started.
+        concurrent.futures.wait([finishing], timeout=0.3)
+        pause.release()
+        assert finishing.result(timeout=30.0) == (None, "pending")
+    registering.join(30.0)
+    assert not registering.is_alive() and session._thread.is_alive()
+
+
+@pytest.mark.skipif(
+    not thread_start_can_be_starved(), reason="Thread.start cannot be starved on this host"
+)
+def test_pkce_sign_in_whose_threads_cannot_start_holds_nothing(
+    token_server: _TokenServer, service: str
+) -> None:
+    """With no thread to be had a sign-in is neither registered nor listening."""
+    session = _start(service, token_server, register=False)
+    port = _port(session)
+    with nproc_limit_lowered_to_one(), pytest.raises(RuntimeError, match="thread"):
+        session.register()  # its poll thread cannot start
+    assert ConsentSession.finish(service)[1].startswith("no sign-in in progress")
+    assert LoopbackPkceSession._port_owner is None and _can_bind(port)
+    with nproc_limit_lowered_to_one(), pytest.raises(RuntimeError, match="thread"):
+        _start(service, token_server, port)  # nor can the thread that serves its listener
+    assert service not in ConsentSession._active
+    assert LoopbackPkceSession._port_owner is None and _can_bind(port)
+    # Nothing is left half-started: the next sign-in works.
+    again = _start(service, token_server, port)
+    _redirect(port, again, "again")
+    assert ConsentSession.finish(service, wait_seconds=15) == (again, "ok")
+
+
+# What the test below runs in a process of its own: a cancel whose wait for the
+# serving thread a SIGINT interrupts, twice, and the sign-in started after each.
+_INTERRUPTED_CANCEL = r"""
+import signal, socket, sys, threading, time, urllib.error, urllib.request
+from http.server import BaseHTTPRequestHandler
+
+from kiss.agents.sorcar.channel_workspace import use_workspace
+from kiss.agents.third_party_agents._device_auth import LoopbackPkceSession, PkceProvider
+
+port = int(sys.argv[1])
+signal.signal(signal.SIGINT, signal.default_int_handler)  # also where the caller ignores it
+
+
+def session():
+    provider = PkceProvider("http://127.0.0.1:9/authorize", "http://127.0.0.1:9/token")
+    return LoopbackPkceSession("svc", provider, "cid", f"http://localhost:{port}/callback", {})
+
+
+def runs(code, thread):
+    # Whether *thread* got to run *code* within 30 seconds, and is still in it.
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        frame = sys._current_frames().get(thread.ident)
+        while frame is not None:
+            if frame.f_code is code:
+                return True
+            frame = frame.f_back
+        time.sleep(0.005)
+    return False
+
+
+def interrupt_main_in_its_join():
+    main = threading.main_thread()
+    if runs(threading.Thread.join.__code__, main):  # it waits for the serving thread
+        signal.pthread_kill(main.ident, signal.SIGINT)
+
+
+def interrupted_cancel(owner):
+    thread = owner._server_thread
+    # A request whose headers do not end keeps the serving thread in its handler.
+    browser = socket.create_connection(("127.0.0.1", port), timeout=30)
+    browser.sendall(b"GET /nope HTTP/1.1\r\n")
+    # Not before the handler has the request: a thread that has not accepted it
+    # yet ends at its first look at ``closing``, and the cancel waits for nothing.
+    if not runs(BaseHTTPRequestHandler.handle_one_request.__code__, thread):
+        raise SystemExit("the serving thread never took the request")
+    threading.Thread(target=interrupt_main_in_its_join).start()
+    try:
+        owner.cancel()
+    except KeyboardInterrupt:
+        browser.sendall(b"\r\n")
+        browser.makefile("rb").read()  # answered: the serving thread goes on to its end
+        browser.close()
+        thread.join(10)
+        return
+    raise SystemExit("the cancel was not interrupted")
+
+
+def listening():
+    try:
+        urllib.request.urlopen(f"http://127.0.0.1:{port}/nope", timeout=10)
+    except urllib.error.HTTPError as error:
+        return error.code == 404
+    return False
+
+
+first = session()
+interrupted_cancel(first)
+second = session()  # ends what the interrupt left of the first's cancel, then listens
+assert LoopbackPkceSession._port_owner is second and listening()
+interrupted_cancel(second)
+with use_workspace("work"):
+    other = session()  # another account's does not wait on a listener that is closing
+assert LoopbackPkceSession._port_owner is other and listening()
+other.cancel()
+assert LoopbackPkceSession._port_owner is None
+socket.create_server(("127.0.0.1", port)).close()
+print("the port was free in the end")
+"""
+
+
+@pytest.mark.skipif(IS_WINDOWS, reason="needs a SIGINT sent to the main thread")
+def test_pkce_cancel_interrupted_in_its_wait_leaves_the_port_to_the_next_sign_in() -> None:
+    """A cancel interrupted while its listener closes does not make the next sign-in spin.
+
+    In a process of its own, ended after two minutes: the interrupt is a
+    real SIGINT, and a sign-in that spins under the port lock would hold
+    every later test of this process.
+    """
+    result = subprocess.run(
+        [sys.executable, "-c", _INTERRUPTED_CANCEL, str(find_free_port())],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.stdout.strip() == "the port was free in the end", result.stderr
 
 
 # ---------------------------------------------------------------------------

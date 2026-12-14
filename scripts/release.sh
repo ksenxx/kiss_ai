@@ -678,7 +678,7 @@ verify_public_imports() {
     if [[ -n "$imports" ]]; then
         print_error "The public tree of $commit imports modules that $EXCLUDE_FILE keeps out of it:"
         printf '%s\n' "$imports" | head -20
-        print_info "Nothing was released. Load such a module only where it is there (kiss.core.utils.optional_module), or exclude the file that imports it"
+        print_info "Nothing was released. Load such a module only where it is there (kiss.core.singularity: module() or @takes_over), or exclude the file that imports it"
         return 1
     fi
     print_info "Verified: the public tree imports no excluded module"

@@ -171,8 +171,8 @@ class TestDirectoryFileLinks(IsolatedAsyncioTestCase):
     async def test_huge_directory_listing_is_truncated(self) -> None:
         """Listings stop at _DIR_LISTING_MAX_ENTRIES with a trailing note."""
         big = self.work_dir / "big"
-        big.mkdir()
-        for i in range(_DIR_LISTING_MAX_ENTRIES + 3):
+        (big / "zdir").mkdir(parents=True)
+        for i in range(_DIR_LISTING_MAX_ENTRIES + 2):
             (big / f"f{i:05d}.txt").write_text("")
         reply = await self._open("big")
         self.assertNotIn("error", reply)
@@ -180,6 +180,9 @@ class TestDirectoryFileLinks(IsolatedAsyncioTestCase):
         self.assertEqual(lines[-1], "... 3 more entries not shown")
         # header + blank + capped entries + note
         self.assertEqual(len(lines), 2 + _DIR_LISTING_MAX_ENTRIES + 1)
+        # What is shown is the start of the whole listing: the folder, then the first files.
+        self.assertEqual(lines[2], f"{big / 'zdir'}/")
+        self.assertEqual(lines[-2], str(big / f"f{_DIR_LISTING_MAX_ENTRIES - 2:05d}.txt"))
 
     @posix_only("245-character entry names exceed the Windows MAX_PATH limit")
     async def test_long_entry_names_hit_character_cap(self) -> None:

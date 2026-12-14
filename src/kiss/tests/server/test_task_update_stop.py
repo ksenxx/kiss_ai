@@ -27,8 +27,17 @@ import time
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
-from kiss.agents.sorcar.persistence import _add_task
+from kiss.agents.sorcar.persistence import (
+    _add_task,
+    _get_db,
+    _task_tree,
+    task_end_ms,
+)
+from kiss.agents.sorcar.sorcar_agent import _agent_usage
+from kiss.core.locked import locked_call
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
 from kiss.server.task_update import TaskUpdateRunner, _ChildStopEvent
@@ -113,6 +122,135 @@ def test_stop_on_the_parent_tab_ends_its_running_update(tmp_path: Path) -> None:
             assert upd.text == ""
     finally:
         agent_state.unregister(task_id, state)
+
+
+class _EntryGate:
+    """A profile hook that parks the thread entering *code* until released; it replaces no code."""
+
+    def __init__(self, code: Any) -> None:
+        self.code = code
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def __call__(self, frame: Any, event: str, arg: Any) -> None:
+        if event == "call" and frame.f_code is self.code:
+            self.entered.set()
+            assert self.release.wait(60), "gate timed out"
+            sys.setprofile(None)
+
+
+def _next_run(state: agent_state.AgentState, parent: ChatSorcarAgent, task_id: str) -> None:
+    """Under ``STATE_LOCK``: put *state* and *parent* on the tab's next run, of row *task_id*."""
+    agent_state.rekey(state, task_id)
+    state.agent = parent
+    state.stop_event = threading.Event()
+    state.is_task_active = True
+
+
+@pytest.mark.parametrize(
+    ("ending", "agent_reused"),
+    [
+        ("stop", False), ("stop", True), ("end", False), ("end", True), ("next block", True),
+        ("block over", True),
+    ],
+)
+def test_an_update_scheduled_before_the_stop_starts_nothing_after_it(
+    tmp_path: Path, ending: str, agent_reused: bool,
+) -> None:
+    """An update whose thread starts once its task's run is over runs nothing.
+
+    The update's thread looked its task up when it started: a task
+    stopped and released by then had no stop event left to observe (and
+    no state, once the tab's next run had re-keyed it), so the child ran
+    unbound and called the model for a stopped task, on the usage of
+    whatever its agent ran by then.  The thread is held at its entry
+    while the production ``_stop_task`` and ``_release_run_state`` end
+    the task; with *agent_reused* the tab's next run then takes the
+    state and the agent over.  A task that ends by itself (*ending*
+    ``end``) or goes on under its next block's row (``next block``)
+    sets no stop event: the thread tells from the registry that the
+    run it was started for is over, before it reads the agent.  A block
+    that is over while the prompt goes on (``block over``) keeps its
+    state, event and agent until the next block has its row: the
+    thread tells from the end on the block's row.
+    """
+    server = AgentServer()
+    tab_id = f"tab-update-late-{ending}-{agent_reused}"
+    parent = ChatSorcarAgent("task-update-late-parent")
+    parent.work_dir = str(tmp_path)
+    extra = {"model": MODEL, "work_dir": str(tmp_path), "startTs": int(time.time() * 1000)}
+    task_id, chat_id = _add_task("Parent task prompt", chat_id="", extra=dict(extra))
+    parent.resume_chat_by_id(chat_id)
+    with parent._task_id_lock:
+        parent._last_task_id = task_id
+    stop_event = threading.Event()
+    state = agent_state.AgentState(
+        task_id, agent=parent, tab_id=tab_id, server_owned=True,
+        stop_event=stop_event, is_task_active=True,
+    )
+    agent_state.register(state)
+    script = [
+        tool_call_body(
+            "task_context", {"task_id": task_id}, prompt_tokens=1, completion_tokens=1,
+        ),
+    ]
+    runner = TaskUpdateRunner()
+    gate = _EntryGate(TaskUpdateRunner._run.__code__)
+    try:
+        with serve(script) as (url, requests):
+            parent.model_name = MODEL
+            parent.model_config = {"base_url": url, "api_key": "local"}
+            threading.setprofile(gate)
+            try:
+                assert runner.poll(task_id, parent, force=True).running
+                assert gate.entered.wait(STOP_DEADLINE_S), "the update's thread never started"
+            finally:
+                threading.setprofile(None)
+
+            next_id, _ = _add_task("Next task prompt", chat_id=chat_id, extra=dict(extra))
+            if ending == "block over":
+                # The block's final save: its row has an end, its state is still the tab's.
+                db = _get_db()
+                db.execute(
+                    "UPDATE task_history SET end_ts = CAST(strftime('%s', 'now') AS INTEGER) * 1000"
+                    " WHERE id = ?",
+                    (task_id,),
+                )
+                db.commit()
+                assert task_end_ms(task_id) and state.running()
+                assert state.stop_event is stop_event
+            elif ending == "next block":
+                locked_call(agent_state.STATE_LOCK, agent_state.rekey, state, next_id)
+                assert state.stop_event is stop_event
+            else:
+                if ending == "stop":
+                    server._stop_task(tab_id)
+                locked_call(
+                    agent_state.STATE_LOCK, server._release_run_state, state, {}, tab_id, "", "",
+                )
+                assert state.stop_event is None
+                if agent_reused:
+                    locked_call(agent_state.STATE_LOCK, _next_run, state, parent, next_id)
+            assert stop_event.is_set() == (ending == "stop")
+            usage = _agent_usage(parent)
+            gate.release.set()
+
+            _wait_until(
+                lambda: bool(requests) or not runner.poll(task_id, parent).running,
+                timeout=STOP_DEADLINE_S,
+            )
+            # Nor does a poll that finds the task's run over start one.
+            late = runner.poll(task_id, parent, force=True)
+            assert not late.running
+            assert list(requests) == [], "the update of a task whose run is over called the model"
+            assert late.error == "The task was stopped before this update finished."
+            assert (late.text, late.cost) == ("", 0.0)
+            assert _task_tree(task_id) == [task_id], "the update made a child of the stopped task"
+            assert _agent_usage(parent) == usage
+            if agent_reused:
+                assert state.stop_event is not None and not state.stop_event.is_set()
+    finally:
+        agent_state.unregister(state.task_id, state)
 
 
 def _wait_under_profile(

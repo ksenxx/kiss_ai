@@ -85,8 +85,13 @@ def _run_gemini_agent(
 
 
 # Google's published image-output rates (USD per 1M image tokens) and
-# per-image equivalents, ai.google.dev/gemini-api/docs/pricing (2026-10-22).
+# per-image equivalents, ai.google.dev/gemini-api/docs/pricing (2026-10-22;
+# gemini-nano-banana-3 and its thinking-level aliases 2026-12-11).
 _GOOGLE_IMAGE_RATES = {
+    "gemini-nano-banana-3": (30.0, 1120, 0.0336),
+    "gemini-nano-banana-3-high": (30.0, 1120, 0.0336),
+    "gemini-nano-banana-3-medium": (30.0, 1120, 0.0336),
+    "gemini-nano-banana-3-low": (30.0, 1120, 0.0336),
     "gemini-nano-banana-2.1": (30.0, 1120, 0.0336),
     "gemini-3.1-flash-image": (60.0, 1120, 0.067),
     "gemini-3.1-flash-lite-image": (30.0, 1120, 0.0336),

@@ -63,14 +63,15 @@ def test_a_stop_between_planning_and_applying_a_rollback_changes_nothing(tmp_pat
     target = snapshot(str(repo), stop)
     (repo / "a.txt").write_text("v2\n")
     (repo / "new.txt").write_text("new\n")
-    rewrite, missing, delete = plan_restore(target, snapshot(str(repo), stop), repo, stop)
+    rewrite, missing, delete, expected = plan_restore(
+        target, snapshot(str(repo), stop), repo, stop)
     assert (rewrite, missing, delete) == (["a.txt"], [], ["new.txt"])
     stop.set()
     with pytest.raises(CheckpointError, match="^deleting new.txt was stopped$"):
-        apply_restore(target, rewrite, missing, delete, repo, stop)
+        apply_restore(target, rewrite, missing, delete, expected, repo, stop)
     # Nothing to delete: the rewrite is not started either.
     with pytest.raises(CheckpointError, match="^git read-tree was stopped$"):
-        apply_restore(target, rewrite, missing, [], repo, stop)
+        apply_restore(target, rewrite, missing, [], expected, repo, stop)
     assert (repo / "a.txt").read_text() == "v2\n"
     assert (repo / "new.txt").read_text() == "new\n"
 

@@ -39,13 +39,19 @@ instead of mocked):
 
 from __future__ import annotations
 
+import functools
+import gzip
+import inspect
 import json
 import os
+import queue
 import socket
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -56,8 +62,10 @@ from kiss.agents.third_party_agents.muse_auth import __main__ as muse_cli
 from kiss.agents.third_party_agents.muse_auth import client as muse_client
 from kiss.agents.third_party_agents.muse_auth._common import (
     action_class,
+    listener_alive,
     muse_auth_dir,
     muse_auth_enabled,
+    socket_path,
 )
 from kiss.agents.third_party_agents.muse_auth.client import (
     MuseAuthError,
@@ -68,18 +76,23 @@ from kiss.agents.third_party_agents.muse_auth.client import (
     store_credentials,
     vault_has_credentials,
 )
+from kiss.agents.third_party_agents.muse_auth.daemon import MuseAuthDaemon
+from kiss.core import user_context
 from kiss.tests.agents.third_party_agents.muse_test_utils import (
     MuseApiHandler,
     bearer_of,
     loopback_policy,
     set_policy,
     teardown_muse_env,
+    wait_until,
 )
 from kiss.tests.agents.third_party_agents.recording_http import (
     RecordingServer,
     recording_server,
     serve_recording,
 )
+from kiss.tests.conftest import posix_only
+from kiss.tests.server.pause import Pause
 
 _REAL_DRIVE_TOKEN = "real-secret-token-drive"
 _REAL_GITHUB_TOKEN = "ghp_real_secret_token"
@@ -352,9 +365,30 @@ def test_cli_status_grant_import_audit(muse_env: Path, capsys: pytest.CaptureFix
     assert muse_cli.main(["grant", "notion", "write", "--scope", "perpetual"]) == 0
     assert muse_cli.main(["revoke", "notion", "write"]) == 0
     assert muse_cli.main(["audit", "--tail", "5"]) == 0
+    # --tail counts records from the end: 1 is the last one, 0 none (it
+    # printed them all), and a negative count is refused.
+    with open(muse_auth_dir() / "audit.jsonl", "a", encoding="utf-8") as log:
+        log.write('{"n": 1}\n{"n": 2}\n')
+    capsys.readouterr()
+    assert muse_cli.main(["audit", "--tail", "1"]) == 0
+    assert capsys.readouterr().out == '{"n": 2}\n'
+    assert muse_cli.main(["audit", "--tail", "0"]) == 0
+    assert capsys.readouterr().out == ""
+    # A count larger than any log shows every record (it raised OverflowError).
+    assert muse_cli.main(["audit", "--tail", str(2**63)]) == 0
+    assert capsys.readouterr().out.endswith('{"n": 1}\n{"n": 2}\n')
+    with pytest.raises(SystemExit):
+        muse_cli.main(["audit", "--tail", "-1"])
     assert muse_cli.main(["clear", "notion"]) == 0
     assert not vault_has_credentials("notion")
+    # A guest has no daemon to stop: the owner's keeps running and the
+    # CLI says so.  The owner's stop returns once the socket is gone.
+    guest = user_context.UserContext("g@example.com", muse_env / "g", muse_env / "g")
+    with user_context.use(guest):
+        assert muse_cli.main(["stop"]) == 1
+    assert socket_path().exists()
     assert muse_cli.main(["stop"]) == 0
+    assert not socket_path().exists()
 
     # Import failures: Google services (no importer: they sign in through
     # their own tools), missing files / keys.
@@ -440,6 +474,45 @@ def test_bearer_connect_scrubs_plaintext_config(muse_env: Path) -> None:
     assert vault_has_credentials("brave_search")
     # A key-only config is deleted outright.
     assert not brave_config.path.exists()
+
+
+def _storing_notion(frame_locals: dict[str, Any]) -> bool:
+    """Match the ``store_credentials`` call that enrolls the ``notion`` credential."""
+    return frame_locals.get("service") == "notion"
+
+
+def test_notion_rotation_is_one_enrollment(muse_env: Path) -> None:
+    """A Notion token rotation never leaves the agent without a credential.
+
+    The rotation saved the token to the config, cleared the vault and
+    connected: a token the vault refused lost the working one, and a
+    backend connecting meanwhile scrubbed the config the rotation was
+    about to enroll from.
+    """
+    from kiss.agents.third_party_agents.notion.notion_sea import NotionAgent, NotionChannelBackend
+    from kiss.agents.third_party_agents.notion.notion_sea import _config as notion_config
+    from kiss.tests.agents.third_party_agents.muse_test_utils import auth_tools
+
+    agent = NotionAgent()
+    authenticate = auth_tools(agent)["authenticate_notion"]
+    assert json.loads(authenticate("ntn_first"))["ok"] is True
+    assert json.loads(authenticate("ntn\nrefused"))["ok"] is False
+    assert vault_has_credentials("notion") and not notion_config.path.exists()
+
+    other = NotionChannelBackend()
+    rotation = threading.Thread(target=authenticate, args=("ntn_second",), daemon=True)
+    connecting = threading.Thread(target=other.connect, daemon=True)
+    with Pause(store_credentials.__code__, _storing_notion) as pause:
+        rotation.start()
+        assert pause.paused.wait(10.0)
+        connecting.start()
+        connecting.join(0.5)
+        assert connecting.is_alive()  # it waits for the rotation's one write
+        pause.release()
+        rotation.join(10.0)
+        connecting.join(10.0)
+    assert not rotation.is_alive() and not connecting.is_alive()
+    assert vault_has_credentials("notion") and other._muse and agent._backend._muse
 
 
 def test_channel_main_loads_api_keys_env_first(
@@ -799,3 +872,273 @@ def test_boundary_strips_token_on_cross_host_redirect(muse_env: Path) -> None:
         # cross-host (localhost, not allowlisted) target did NOT.
         assert bearer_of(upstream.requests[0]) == f"Bearer {_REAL_DRIVE_TOKEN}"
         assert bearer_of(downstream.requests[-1]) == ""
+
+
+class _SlowRedirectHandler(MuseApiHandler):
+    """Emulated API whose every hop takes 0.4s and redirects to the next one."""
+
+    def do_GET(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
+        """Record the hop, wait, then redirect ``/hop/<n>`` to ``/hop/<n+1>`` (five times)."""
+        self.record_full_request()
+        time.sleep(0.4)
+        hop = int(self.path.rsplit("/", 1)[1])
+        if hop < 5:
+            self.redirect(307, f"/hop/{hop + 1}")
+            return
+        self._json(200, {"ok": True})
+
+
+def test_boundary_redirect_chain_shares_one_timeout(muse_env: Path) -> None:
+    """The request's timeout bounds the whole redirect chain, not each hop.
+
+    Each of the six 0.4s hops fits a 1s timeout on its own: followed with
+    a fresh timeout per hop the chain ran for 2.4s, and its last hops
+    started after the caller's deadline had passed.
+    """
+    with recording_server(_SlowRedirectHandler) as server:
+        store_credentials("google_drive", _google_info(_REAL_DRIVE_TOKEN), [])
+        handle = mint_surrogate("google_drive")
+        assert handle is not None
+        session = MuseBoundarySession("google_drive")
+        started = time.monotonic()
+        with pytest.raises(MuseAuthError, match="network boundary request failed"):
+            session.get(
+                f"http://127.0.0.1:{server.server_address[1]}/hop/0",
+                headers={"Authorization": f"Bearer {handle.token}"},
+                timeout=1.0,
+            )
+        assert time.monotonic() - started < 2.0
+        # Hops start at 0s, 0.4s and 0.8s; none starts after the deadline.
+        assert len(server.requests) <= 3
+
+        # A request whose caller's time was up before a worker took it is not sent:
+        # the daemon started the timeout anew when it took the request.
+        asked = len(server.requests)
+        reply = muse_client._op(
+            {
+                "op": "http_request",
+                "service": "google_drive",
+                "method": "GET",
+                "url": f"http://127.0.0.1:{server.server_address[1]}/hop/5",
+                "headers": {"Authorization": f"Bearer {handle.token}"},
+                "timeout": 30.0,
+                "deadline": time.monotonic() - 0.1,
+            }
+        )
+        assert reply["ok"] is False and "network boundary request failed" in reply["error"]
+        assert len(server.requests) == asked
+
+
+class _TrickleHandler(MuseApiHandler):
+    """Emulated API whose ten-byte answer comes a byte every 0.3s, or (``/stall``) stops coming.
+
+    Three more paths send for nine seconds or more what the daemon reads
+    without looking at its clock in between: ``/slow-head`` a header, ``/slow-redirect``
+    the body of a redirect, ``/slow-gzip`` an encoded body.
+    """
+
+    # Seconds from a ``/stall`` or ``/slow-...`` request to the daemon hanging up on it.
+    hung_up_after: queue.SimpleQueue[float] = queue.SimpleQueue()
+
+    def _trickle(self, data: bytes, started: float) -> None:
+        """Send *data* a byte every 0.3s until the daemon hangs up; time the hang-up."""
+        self.connection.settimeout(0.3)
+        for at in range(len(data)):
+            try:
+                if not self.connection.recv(1):  # the daemon closed its end
+                    break
+            except TimeoutError:  # it still waits
+                pass
+            except OSError:
+                break
+            try:
+                self.wfile.write(data[at : at + 1])
+                self.wfile.flush()
+            except OSError:
+                break
+        self.hung_up_after.put(time.monotonic() - started)
+
+    def _stall(self) -> None:
+        """Send the first byte after 2.5s and nothing more; time the daemon's hang-up."""
+        started = time.monotonic()
+        time.sleep(2.5)
+        self.wfile.write(b"x")
+        self.wfile.flush()
+        self.connection.settimeout(20.0)
+        try:
+            self.connection.recv(1)  # returns once the daemon closes its end
+        except OSError:
+            pass
+        self.hung_up_after.put(time.monotonic() - started)
+
+    def do_GET(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
+        """Record the request and send the body over three seconds, or stall."""
+        self.record_full_request()
+        started = time.monotonic()
+        if self.path == "/slow-head":
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nX-Slow: ")
+            self._trickle(b"x" * 30, started)
+            return
+        if self.path == "/slow-redirect":
+            self.send_response(302)
+            self.send_header("Location", "/slow")
+            self.send_header("Content-Length", "30")
+            self.end_headers()
+            self._trickle(b"x" * 30, started)
+            return
+        if self.path == "/slow-gzip":
+            # Stored, not deflated: the first byte of the body comes after the
+            # ten of the gzip header and the five of the block's.
+            packed = gzip.compress(b"x" * 15, compresslevel=0)
+            self.send_response(200)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(packed)))
+            self.end_headers()
+            self._trickle(packed, started)
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", "10")
+        self.end_headers()
+        if self.path == "/stall":
+            self._stall()
+            return
+        for _ in range(10):
+            time.sleep(0.3)
+            try:
+                self.wfile.write(b"x")
+                self.wfile.flush()
+            except OSError:  # the daemon has hung up
+                return
+
+
+def test_boundary_answer_is_read_within_the_timeout(muse_env: Path) -> None:
+    """An answer that arrives a little at a time does not outlast the request's timeout.
+
+    The timeout bounded each read of the answer, and every byte of this
+    one comes in time: the 1s request was served for the 3s the body
+    took, its worker kept all the while.  An answer that stops coming
+    after its first byte got a whole timeout more from that byte on.
+    """
+    with recording_server(_TrickleHandler) as server:
+        store_credentials("google_drive", _google_info(_REAL_DRIVE_TOKEN), [])
+        handle = mint_surrogate("google_drive")
+        assert handle is not None
+        session = MuseBoundarySession("google_drive")
+        url = f"http://127.0.0.1:{server.server_address[1]}/slow"
+        headers = {"Authorization": f"Bearer {handle.token}"}
+        with pytest.raises(MuseAuthError, match="network boundary request failed"):
+            session.get(url, headers=headers, timeout=1.0)
+        # With time for it the same answer is read whole.
+        assert session.get(url, headers=headers, timeout=30.0).content == b"x" * 10
+        # The first byte comes 2.5s into a 3s request and the rest never: the daemon hangs
+        # up when the 3s are over, not a whole timeout after that byte (5.5s).
+        with pytest.raises(MuseAuthError, match="network boundary request failed"):
+            session.get(url.replace("/slow", "/stall"), headers=headers, timeout=3.0)
+        assert _TrickleHandler.hung_up_after.get(timeout=10.0) < 4.5
+        # Nor does what the daemon reads without a look at its clock outlast the request:
+        # a head that trickles, the body of a redirect, the start of an encoded body.
+        # Each kept the worker of its 1s request until it had come, or had ended.
+        for slow in ("/slow-head", "/slow-redirect", "/slow-gzip"):
+            started = time.monotonic()
+            with pytest.raises(MuseAuthError, match="network boundary request failed"):
+                session.get(url.replace("/slow", slow), headers=headers, timeout=1.0)
+            assert time.monotonic() - started < 3.0, slow
+            assert _TrickleHandler.hung_up_after.get(timeout=15.0) < 2.5, slow
+
+
+def _any_call(_frame_locals: dict[str, Any]) -> bool:
+    """Match every call: a *matching* of :class:`Pause`."""
+    return True
+
+
+def test_boundary_request_out_of_time_at_the_gate_is_not_sent(muse_env: Path) -> None:
+    """A request whose time ran out before its head could be written is not sent.
+
+    The time was checked when the hop started, before the connection was
+    set up and the vault's lock taken: a head written after those reached
+    the API though the caller had given up, and may have tried again.
+    """
+    teardown_muse_env()  # the daemon of this test runs here, where its thread can be held
+    daemon = MuseAuthDaemon()
+    runner = threading.Thread(target=daemon.run, daemon=True)
+    runner.start()
+    try:
+        assert wait_until(functools.partial(listener_alive, socket_path()), timeout=10.0)
+        with recording_server(_SlowRedirectHandler) as server:
+            store_credentials("google_drive", _google_info(_REAL_DRIVE_TOKEN), [])
+            handle = mint_surrogate("google_drive")
+            assert handle is not None
+            session = MuseBoundarySession("google_drive")
+            gate = inspect.unwrap(MuseAuthDaemon._generation_gate).__code__
+            with Pause(gate, _any_call) as pause, ThreadPoolExecutor(1) as pool:
+                request = pool.submit(
+                    session.get,
+                    f"http://127.0.0.1:{server.server_address[1]}/hop/5",
+                    headers={"Authorization": f"Bearer {handle.token}"},
+                    timeout=0.5,
+                )
+                assert pause.paused.wait(10.0)
+                time.sleep(0.6)
+                pause.release()
+                with pytest.raises(MuseAuthError, match="network boundary request failed"):
+                    request.result(10.0)
+            assert server.requests == []
+    finally:
+        daemon._stop.set()
+        runner.join(10.0)
+
+
+_LEGACY_GITHUB_TOKEN = "ghp_legacy_token_from_config"
+
+
+def _storing_legacy_token(frame_locals: dict[str, Any]) -> bool:
+    """Match the ``store_credentials`` call that carries the legacy token."""
+    creds = frame_locals.get("creds")
+    return isinstance(creds, dict) and creds.get("token") == _LEGACY_GITHUB_TOKEN
+
+
+def test_legacy_token_migration_keeps_an_enrollment_made_meanwhile(
+    muse_env: Path, api_server: RecordingServer
+) -> None:
+    """A legacy token is enrolled only if the vault is still empty when it is stored.
+
+    ``bearer_surrogate`` looks for an enrollment and then stores the
+    legacy token: an enrollment that landed between the two was replaced
+    by the older legacy copy.
+    """
+    migrator = threading.Thread(
+        target=bearer_surrogate, args=("github", _LEGACY_GITHUB_TOKEN), daemon=True
+    )
+    with Pause(store_credentials.__code__, _storing_legacy_token) as pause:
+        migrator.start()
+        assert pause.paused.wait(10.0)
+        store_credentials("github", {"kind": "bearer", "token": _REAL_GITHUB_TOKEN}, [])
+        pause.release()
+        migrator.join(10.0)
+    assert not migrator.is_alive()
+    surrogate = bearer_surrogate("github", _LEGACY_GITHUB_TOKEN)
+    MuseBoundarySession("github").get(
+        api_server.base_url + "/user", headers={"Authorization": f"Bearer {surrogate}"}
+    )
+    assert bearer_of(api_server.requests[-1]) == f"Bearer {_REAL_GITHUB_TOKEN}"
+
+
+@posix_only("the daemon socket is an AF_UNIX socket")
+def test_socket_path_of_a_home_with_multibyte_names_can_be_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The socket path limit is in bytes: a home of few characters but many bytes moves to /tmp.
+
+    The length was counted in characters, so the path under such a home
+    passed the check and the daemon's ``bind`` failed with "AF_UNIX path
+    too long".
+    """
+    with tempfile.TemporaryDirectory(dir="/tmp") as root:
+        monkeypatch.setenv("KISS_HOME", os.path.join(root, "é" * 36))
+        natural = muse_auth_dir() / "authd.sock"
+        assert len(str(natural)) <= 90 < 108 <= len(os.fsencode(natural))
+        path = socket_path()
+        assert path.parent == Path("/tmp")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(str(path))
+        path.unlink()

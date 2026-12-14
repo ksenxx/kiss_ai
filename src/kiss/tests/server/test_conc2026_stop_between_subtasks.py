@@ -40,6 +40,7 @@ from __future__ import annotations
 import os
 import queue
 import sqlite3
+import sys
 import tempfile
 import threading
 import time
@@ -48,8 +49,11 @@ from unittest import TestCase
 
 from kiss.agents.sorcar import persistence as _persistence
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
+from kiss.agents.sorcar.sorcar_agent import _notify_subagent_done
+from kiss.core import tool_interrupt
 from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
+from kiss.server.task_runner import _TaskRunnerMixin
 
 _LOCK_RELEASED_AT = 2.5  # after the watchdog's 1 s injection, before its 5 s retry
 
@@ -77,6 +81,125 @@ def _persisted(task_id: str) -> tuple[dict[str, Any], list[str]]:
     loaded = _persistence._load_chat_events_by_task_id(task_id)
     events = cast(list[dict[str, Any]], loaded["events"]) if loaded else []
     return dict(row), [str(e.get("type")) for e in events]
+
+
+def _stop_held(worker: threading.Thread) -> bool:
+    """Whether the watchdog's Stop waits for the step *worker* is in (a call without injection)."""
+    held = tool_interrupt._HELD.get(cast(int, worker.ident))
+    return held is not None and held[0] is not None
+
+
+class _Park:
+    """A profile hook that parks the worker at *event* of *code* until released.
+
+    It replaces no code, and its wait polls, so the Stop watchdog's
+    asynchronous interrupt is raised right there.
+    """
+
+    def __init__(self, code: Any, event: str) -> None:
+        self.code = code
+        self.event = event
+        self.parked = threading.Event()
+        self.release = threading.Event()
+
+    def __call__(self, frame: Any, event: str, arg: Any) -> None:
+        if event == self.event and frame.f_code is self.code:
+            sys.setprofile(None)
+            self.parked.set()
+            deadline = time.monotonic() + 30
+            while not self.release.wait(0.05) and time.monotonic() < deadline:
+                pass
+
+
+class _Run:
+    """A ``_run_task`` worker whose LLM loop only allocates each block's row.
+
+    The first block ends when the test says so and then installs
+    *park* on the worker.
+    """
+
+    def __init__(self, tab_id: str, prompt: str, park: _Park, work_dir: str, **cmd: Any) -> None:
+        self.daemon = _make_remote_server()._agent_server
+        self.agent = ChatSorcarAgent("Sorcar")
+        self.state = AgentState(
+            f"pre-{tab_id}",
+            agent=self.agent,
+            tab_id=tab_id,
+            server_owned=True,
+            stop_event=threading.Event(),
+        )
+        self.state.user_answer_queue = queue.Queue()
+        agent_state.register(self.state)
+        self.park = park
+        self.rows: list[str] = []
+        self.events: list[dict[str, Any]] = []
+        self.first_block_running = threading.Event()
+        self.finish_first_block = threading.Event()
+        self.broadcast = self.daemon.printer.broadcast
+        self.daemon.printer.broadcast = self._capture  # type: ignore[method-assign]
+        self.agent.run = self._block  # type: ignore[method-assign, assignment]
+        self.worker = threading.Thread(
+            target=self.daemon._run_task,
+            args=(
+                {
+                    "type": "run",
+                    "prompt": prompt,
+                    "tabId": tab_id,
+                    "workDir": work_dir,
+                    "isParallel": False,
+                    "useWorktree": False,
+                    "autoCommit": False,
+                    "_state_key": self.state.task_id,
+                    **cmd,
+                },
+            ),
+            daemon=True,
+        )
+        self.state.task_thread = self.worker
+        self.worker.start()
+
+    def _capture(self, event: dict[str, Any]) -> None:
+        self.events.append(dict(event))
+        self.broadcast(event)
+
+    def _block(self, **kwargs: Any) -> str:
+        agent = self.agent
+        agent.total_tokens_used = 7
+        agent.budget_used = 0.001
+        agent.step_count = 1
+        agent._chat_id = agent._chat_id or f"between-chat-{self.state.tab_id}"
+        row, _ = _persistence._add_task(
+            kwargs.get("prompt_template", ""),
+            chat_id=agent._chat_id,
+            extra={
+                "model": kwargs.get("model_name", ""),
+                "work_dir": kwargs.get("work_dir", ""),
+                "version": "test",
+                "is_parallel": False,
+                "is_worktree": False,
+            },
+        )
+        agent._last_task_id = row
+        self.rows.append(row)
+        if len(self.rows) == 1:
+            self.first_block_running.set()
+            assert self.finish_first_block.wait(30), "test never released block one"
+            sys.setprofile(self.park)
+        return f"summary: block {len(self.rows)} done\nsuccess: true"
+
+    def terminal_events(self) -> list[tuple[Any, ...]]:
+        """The results and end events broadcast so far, as the launcher tab got them."""
+        return [
+            (e["type"], e.get("tabId"), e.get("taskId"), e.get("text"))
+            for e in list(self.events)
+            if e["type"] in ("result", "task_stopped", "task_done")
+        ]
+
+
+_BLOCK_ONE_DONE = (
+    {"result": "block 1 done", "tokens": 7, "cost": 0.001, "steps": 1},
+    ["task_done"],
+)
 
 
 class TestStopBetweenSubtasks(TestCase):
@@ -349,6 +472,112 @@ class TestStopBetweenSubtasks(TestCase):
         )
         self.assertFalse(state.stop_acknowledged, "flag is per run and reset")
         self.assertIsNone(state.task_thread)
+
+    def test_cooperative_stop_between_blocks_starts_no_next_block(self) -> None:
+        """A Stop the run sees once a block's row is saved ends the run there.
+
+        Audit V8-7: the worker is parked as ``_persist_subtask_row``
+        returns for the first block and released as soon as the real
+        ``stop`` command is accepted, long before the watchdog's first
+        injection.  The loop had no stop check at its boundary, so the
+        next block started: it allocated its row and announced itself
+        before its first model call noticed the stop.  The next block
+        is one of the prompt's, then a ``<task>`` follow-up queued
+        while the first one ran.
+        """
+        for queued in (False, True):
+            with self.subTest(queued=queued):
+                tab_id = f"between-subtasks-coop-{int(queued)}"
+                park = _Park(_TaskRunnerMixin._persist_subtask_row.__code__, "return")
+                second = "<task>second part</task>"
+                run = _Run(
+                    tab_id, "<task>first part</task>" + ("" if queued else second), park,
+                    self.work_dir,
+                )
+                self.assertTrue(run.first_block_running.wait(15), "block one never started")
+                if queued:
+                    run.daemon._cmd_append_user_message({"tabId": tab_id, "prompt": second})
+                    self.assertEqual(run.state.queued_followup_tasks, ["second part"])
+                run.finish_first_block.set()
+                self.assertTrue(park.parked.wait(15), "block one's row was never saved")
+                before = _persisted(run.rows[0])
+                run.daemon._cmd_stop({"type": "stop", "tabId": tab_id})
+                park.release.set()
+                run.worker.join(timeout=30)
+                self.assertFalse(run.worker.is_alive(), "worker never finished")
+
+                self.assertEqual(len(run.rows), 1, "the next block of a stopped run started")
+                self.assertEqual(before, _BLOCK_ONE_DONE)
+                self.assertEqual(_persisted(run.rows[0]), before)
+                self.assertEqual(
+                    run.terminal_events(),
+                    [
+                        ("result", tab_id, None, "Task stopped by user"),
+                        ("task_stopped", tab_id, None, None),
+                    ],
+                )
+                self.assertEqual(run.state.queued_followup_tasks, [])
+
+    def test_stop_in_a_subagents_intermediate_done_signal_keeps_its_row(self) -> None:
+        """A Stop injected into a sub-agent's intermediate ``subagentDone`` keeps that row.
+
+        Audit V8-6: the worker is parked in ``_notify_subagent_done``
+        for the first block's row, which is saved and re-keyed off by
+        then, and the real watchdog injects the Stop of the dispatch's
+        own tab there.  The loop kept the row in ``task_history_id``
+        until the signal had returned, so the run's stop was persisted
+        onto the finished row.  Parked as the signal returns it is out
+        already, and the end of the run sent it a second time.  The
+        signal and the note that it went out are one step the Stop
+        waits for, wherever in it the worker is: the row's tab under
+        the parent is told once, as for a block of a run nobody stops.
+        """
+        for gate in ("call", "return"):
+            with self.subTest(gate=gate):
+                parent_row, _ = _persistence._add_task("parent task")
+                tab_id = f"api-between-subtasks-sub-{gate}"
+                park = _Park(_notify_subagent_done.__code__, gate)
+                run = _Run(
+                    tab_id, "<task>first part</task><task>second part</task>", park,
+                    self.work_dir, parentTaskId=parent_row, parentTabId="parent-tab",
+                )
+                run.finish_first_block.set()
+                self.assertTrue(park.parked.wait(15), "block one's subagentDone was never sent")
+                before = _persisted(run.rows[0])
+                try:
+                    run.daemon._cmd_stop({"type": "stop", "tabId": tab_id})
+                    deadline = time.monotonic() + 30
+                    while (
+                        run.worker.is_alive()
+                        and not _stop_held(run.worker)
+                        and time.monotonic() < deadline
+                    ):
+                        time.sleep(0.02)
+                finally:
+                    park.release.set()
+                run.worker.join(timeout=30)
+                self.assertFalse(run.worker.is_alive(), "worker never finished")
+
+                self.assertEqual(len(run.rows), 1, "the next block of a stopped run started")
+                self.assertEqual(before, _BLOCK_ONE_DONE)
+                self.assertEqual(
+                    _persisted(run.rows[0]), before, "the stop rewrote the finished row",
+                )
+                self.assertEqual(
+                    [
+                        (e["tab_id"], e["task_id"])
+                        for e in run.events
+                        if e["type"] == "subagentDone"
+                    ],
+                    [(f"parent-tab__sub_{run.rows[0]}", run.rows[0])],
+                )
+                self.assertEqual(
+                    run.terminal_events(),
+                    [
+                        ("result", tab_id, None, "Task stopped by user"),
+                        ("task_stopped", tab_id, None, None),
+                    ],
+                )
 
 
 if __name__ == "__main__":

@@ -53,9 +53,11 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import datetime
+import functools
 import json
 import math
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -89,6 +91,7 @@ from kiss.tests.agents.sorcar.test_history_date_range import (
     _set_timestamp,
 )
 from kiss.tests.local_ws import open_local_connection
+from kiss.tests.server.pause import Pause, on_thread
 
 
 def _brave_config() -> Path:
@@ -103,6 +106,11 @@ def _expire_apps_cache() -> None:
     """
     sidebar_panels._apps_attempted_at = -math.inf
     sidebar_panels._apps_cache = []
+
+
+def _apply_into(replies: list[dict[str, Any]], *action: str) -> None:
+    """Apply the button *action* of an app as another page does; add its reply to *replies*."""
+    replies.append(sidebar_panels.app_action(*action))
 
 
 def _restore_when_removed(path: Path, text: str, stop: threading.Event) -> None:
@@ -157,6 +165,15 @@ class _StoreTestCase(unittest.TestCase):
         brave = _brave_config()
         brave.parent.mkdir(parents=True, exist_ok=True)
         brave.write_text(json.dumps({"api_key": "test-key"}))
+
+    def connect_telegram(self, *accounts: str) -> None:
+        """Sign Telegram's *accounts* in with a bot token file each, gone again after the test."""
+        telegram = kiss_home() / "third_party_agents" / "telegram"
+        self.addCleanup(shutil.rmtree, telegram, True)
+        for account in accounts:
+            folder = telegram if account == "default" else telegram / "accounts" / account
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "config.json").write_text(json.dumps({"bot_token": f"7000:AA{account}"}))
 
 
 class TestCronJobsReport(_StoreTestCase):
@@ -411,8 +428,11 @@ class TestAuthStatusProbe(_StoreTestCase):
         self.assertEqual(by_name["homeassistant"]["label"], "Home Assistant")
         for status in statuses:
             self.assertEqual(
-                set(status), {"name", "label", "authenticated", "error", "gateway"}
+                set(status), {"name", "label", "authenticated", "error", "gateway", "accounts"}
             )
+        # The connected accounts of each: Brave Search has its default one.
+        self.assertEqual(by_name["brave"]["accounts"], ["default"])
+        self.assertEqual(by_name["slack"]["accounts"], [])
         # A channel with a poll backend can take tasks from one of its chats.
         self.assertIs(by_name["slack"]["gateway"], True)
         self.assertIs(by_name["brave"]["gateway"], False)
@@ -567,6 +587,161 @@ class TestAppsStatus(_StoreTestCase):
         channel = {a["name"]: a for a in sidebar_panels.apps_status()}["slack"]["channel"]
         self.assertEqual(channel, {"chats": ["#eng", "C2"], "error": "the last check failed"})
 
+    def test_each_account_carries_its_task_channel(self) -> None:
+        self.write_brave_key()
+        self.connect_telegram("default", "work")
+        cron_agent.save_jobs([
+            {"id": "gw1", "name": "gw", "schedule": "every 1m",
+             "command": cron_agent.gateway_command("telegram", "-1")},
+            {"id": "gw2", "name": "gw work", "schedule": "every 1m",
+             "command": cron_agent.gateway_command("telegram", "-2", workspace="work")},
+            # The launcher looked up, the account a word of its own: the CLI takes the last one.
+            {"id": "gw3", "name": "gw work too", "schedule": "every 1m",
+             "command": '"$(command -v kiss-telegram)" --workspace gone --channel=-3'
+                        " --workspace work"},
+            {"id": "gw4", "name": "gw gone", "schedule": "every 1m",
+             "command": "kiss-telegram --channel=-4 --workspace=gone --quiet;"
+                        " echo --workspace=work"},
+            # The shell passes the launcher the words after a redirection too.
+            {"id": "gw5", "name": "gw work, logged", "schedule": "every 1m",
+             "command": "kiss-telegram --channel=-5 2>/dev/null --workspace=work --quiet"},
+            {"id": "gw6", "name": "gw work, appended", "schedule": "every 1m",
+             "command": 'kiss-telegram --channel=-6 >>"$HOME/gw.log" 2>&1 --workspace work'},
+            {"id": "gw7", "name": "gw default, named", "schedule": "every 1m",
+             "command": '"$HOME/bin/kiss-telegram" --channel=-7 --workspace default --quiet'
+                        " # the bot"},
+            # ... and after one that comes first: the chat too, and the launcher itself.
+            {"id": "gw13", "name": "gw work, quiet", "schedule": "every 1m",
+             "command": "kiss-telegram 2>/dev/null --channel=-13 --workspace=work --quiet"},
+            {"id": "gw14", "name": "gw default, quiet", "schedule": "every 1m",
+             "command": '2>>"$HOME/gw.log" "$(command -v kiss-telegram)" </dev/null'
+                        " --channel -14"},
+            # No account can be read off these: what follows the tick is not
+            # understood, or a word of it only under bash (``sh`` runs it apart),
+            # or the shell may put other words in a word's place.
+            {"id": "gw8", "name": "gw of a dated log", "schedule": "every 1m",
+             "command": 'kiss-telegram --channel=-8 --quiet > "$(date +%F).log"'},
+            {"id": "gw9", "name": "gw of bash", "schedule": "every 1m",
+             "command": "kiss-telegram --channel=-9 &>/dev/null --workspace=work"},
+            {"id": "gw10", "name": "gw without a name", "schedule": "every 1m",
+             "command": "kiss-telegram --channel=-10 --workspace"},
+            {"id": "gw11", "name": "gw of a variable", "schedule": "every 1m",
+             "command": "kiss-telegram --channel=-11 --quiet $EXTRA"},
+            {"id": "gw12", "name": "gw of braces", "schedule": "every 1m",
+             "command": "kiss-telegram --channel=-12 {--workspace=work,--quiet}"},
+        ])
+        by_name = {a["name"]: a for a in sidebar_panels.apps_status()}
+        # The connected accounts, default first, each with the gateways of its own.
+        self.assertEqual(by_name["telegram"]["accounts"], [
+            {"name": "default", "channel": {"chats": ["-1", "-7", "-14"], "error": ""}},
+            {"name": "work", "channel": {
+                "chats": ["-2", "-3", "-5", "-6", "-13"], "error": "",
+            }},
+        ])
+        self.assertEqual(by_name["brave"]["accounts"], [{"name": "default", "channel": None}])
+        self.assertEqual(by_name["slack"]["accounts"], [])
+        # The app's own channel, which a page from before accounts reads, is
+        # the one its buttons act on: the default account's.
+        self.assertEqual(
+            by_name["telegram"]["channel"], {"chats": ["-1", "-7", "-14"], "error": ""},
+        )
+        # A connector that holds one account on a machine says why; one that
+        # cannot be loaded, like every other, gives no reason.
+        self.assertEqual(by_name["telegram"]["oneAccount"], "")
+        self.assertIn("one account on this machine", by_name["imessage"]["oneAccount"])
+        self.assertIn("one account on this machine", by_name["whatsapp"]["oneAccount"])
+        self.assertEqual(sidebar_panels.one_account("no_such_channel"), "")
+
+    def test_an_app_action_is_on_one_account(self) -> None:
+        self.connect_telegram("default", "work")
+        gateways = [
+            {"id": "gw1", "name": "gw", "schedule": "every 1m",
+             "command": "kiss-telegram --channel=-1 --quiet"},
+            {"id": "gw2", "name": "gw work", "schedule": "every 1m",
+             "command": "kiss-telegram --channel=-2 --workspace=work --quiet"},
+            {"id": "gw2r", "name": "gw work, quiet", "schedule": "every 1m",
+             "command": "kiss-telegram 2>/dev/null --channel=-22 --workspace=work --quiet"},
+        ]
+        cron_agent.save_jobs(gateways)
+        default = {"name": "default", "channel": {"chats": ["-1"], "error": ""}}
+        # Stop: the gateways of that account go, the one behind a redirection
+        # too; the other account's stays.
+        reply = sidebar_panels.app_action("stopChannel", "telegram", "work")
+        self.assertEqual(
+            (reply["action"], reply["app"], reply["account"], reply["error"]),
+            ("stopChannel", "telegram", "work", ""),
+        )
+        telegram = {a["name"]: a for a in reply["apps"]}["telegram"]
+        self.assertEqual(telegram["accounts"], [default, {"name": "work", "channel": None}])
+        self.assertEqual([job["id"] for job in cron_agent.load_jobs()], ["gw1"])
+        # Disconnect: the account's sign-in goes with its gateway, and no other's.
+        cron_agent.save_jobs(gateways)
+        reply = sidebar_panels.app_action("disconnect", "telegram", "work")
+        self.assertEqual((reply["account"], reply["error"]), ("work", ""))
+        telegram = {a["name"]: a for a in reply["apps"]}["telegram"]
+        self.assertEqual(telegram["accounts"], [default])
+        self.assertEqual([job["id"] for job in cron_agent.load_jobs()], ["gw1"])
+        # What is no account name is refused before the schedule is touched,
+        # the name that is none ("") too: the gateways stay, also the one
+        # whose command names such an account.
+        cron_agent.save_jobs([
+            *gateways,
+            {"id": "gw3", "name": "gw of no account", "schedule": "every 1m",
+             "command": "kiss-telegram --channel=-3 --workspace='My Team' --quiet"},
+            # The default account's stop leaves a gateway of another account
+            # alone, wherever its command names the account, and one whose
+            # account cannot be read.
+            {"id": "gw4", "name": "gw work, logged", "schedule": "every 1m",
+             "command": "kiss-telegram --channel=-4 2>/dev/null --workspace=work --quiet"},
+            {"id": "gw5", "name": "gw of a dated log", "schedule": "every 1m",
+             "command": 'kiss-telegram --channel=-5 --quiet > "$(date +%F).log"'},
+        ])
+        for action, account in (
+            ("disconnect", "My Team"), ("stopChannel", "My Team"), ("stopChannel", ""),
+        ):
+            refused = sidebar_panels.app_action(action, "telegram", account)
+            self.assertEqual(
+                (refused["account"], refused["error"]),
+                (account, f'{account!r} is not an account name: use lowercase letters, digits'
+                          ' and "_", at most 32 characters'),
+            )
+        self.assertEqual(
+            [job["id"] for job in cron_agent.load_jobs()],
+            ["gw1", "gw2", "gw2r", "gw3", "gw4", "gw5"],
+        )
+        telegram = {a["name"]: a for a in refused["apps"]}["telegram"]
+        self.assertEqual([account["name"] for account in telegram["accounts"]], ["default"])
+        # An action that names no account is on ``default``.
+        reply = sidebar_panels.app_action("disconnect", "telegram")
+        self.assertEqual((reply["account"], reply["error"]), ("default", ""))
+        telegram = {a["name"]: a for a in reply["apps"]}["telegram"]
+        self.assertEqual((telegram["authenticated"], telegram["accounts"]), (False, []))
+        self.assertEqual(
+            [job["id"] for job in cron_agent.load_jobs()], ["gw2", "gw2r", "gw3", "gw4", "gw5"]
+        )
+
+    def test_an_app_action_takes_a_listed_account_whatever_its_name(self) -> None:
+        # A Slack workspace from before account names had a rule: its name is
+        # the folder's, and the probe lists it.  Windows takes no double quote
+        # in a folder's name: the name there breaks the rule without one.
+        name = "Team North" if sys.platform == "win32" else 'Team "North"'
+        workspace = kiss_home() / "third_party_agents" / "slack" / name
+        self.addCleanup(shutil.rmtree, workspace.parent, True)
+        workspace.mkdir(parents=True)
+        (workspace / "token.json").write_text(json.dumps({"access_token": "xoxp-test"}))
+        cron_agent.save_jobs([
+            {"id": "gw1", "name": "gw north", "schedule": "every 1m",
+             "command": f"kiss-slack --channel=C1 --workspace={shlex.quote(name)} --quiet"},
+        ])
+        north = {"name": name, "channel": {"chats": ["C1"], "error": ""}}
+        slack = {a["name"]: a for a in sidebar_panels.apps_status()}["slack"]
+        self.assertEqual((slack["accounts"], slack["channel"]), ([north], None))
+        reply = sidebar_panels.app_action("disconnect", "slack", name)
+        self.assertEqual((reply["account"], reply["error"]), (name, ""))
+        self.assertEqual({a["name"]: a for a in reply["apps"]}["slack"]["accounts"], [])
+        self.assertEqual(cron_agent.load_jobs(), [])
+        self.assertFalse(workspace.exists())
+
     def test_app_action_stops_the_channel_and_disconnects(self) -> None:
         self.write_brave_key()
         cron_agent.save_jobs([
@@ -617,6 +792,66 @@ class TestAppsStatus(_StoreTestCase):
             "unknown connector 'no_such_app'",
         )
 
+    def test_a_stop_takes_the_gateways_that_are_the_accounts_when_it_runs(self) -> None:
+        work = {"id": "g", "name": "gw work", "schedule": "every 1m",
+                "command": "kiss-telegram --channel=-1 --workspace=work --quiet"}
+        personal = {**work, "command": work["command"].replace("=work", "=personal")}
+        # Jobs saved under the id of the account's gateway (a store edited
+        # by hand; the store gives each an id of its own) stay.
+        cron_agent.save_jobs([
+            work, {"id": "g", "name": "Nightly", "schedule": "0 2 * * *", "prompt": "p"}, personal,
+        ])
+        self.assertEqual([job["id"] for job in cron_agent.load_jobs()], ["g", "g-2", "g-3"])
+        reply = sidebar_panels.app_action("stopChannel", "telegram", "work")
+        self.assertEqual(reply["error"], "")
+        self.assertEqual(
+            [job.get("command", "") for job in cron_agent.load_jobs()], ["", personal["command"]]
+        )
+        # The Schedule subpanel saves an edit of the job as a stop comes to
+        # the store: the gateway is another account's by the time the stop
+        # reads it, and stays; one that is still the account's goes.
+        other = {**work, "id": "h", "command": work["command"].replace("=-1", "=-2")}
+        cron_agent.save_jobs([work, other])
+        replies: list[dict[str, Any]] = []
+        stop = threading.Thread(
+            target=_apply_into, args=(replies, "stopChannel", "telegram", "work"), daemon=True,
+        )
+        at_the_store = Pause(
+            cron_agent._jobs_lock.__wrapped__.__code__,  # type: ignore[attr-defined]
+            functools.partial(on_thread, stop),
+        )
+        with at_the_store:
+            stop.start()
+            self.assertTrue(at_the_store.paused.wait(30))
+            with cron_agent._jobs_lock(blocking=True):
+                cron_agent.save_jobs([personal, other])
+            at_the_store.release()
+            stop.join(30)
+        self.assertFalse(stop.is_alive() or at_the_store.expired)
+        self.assertEqual([reply["error"] for reply in replies], [""])
+        self.assertEqual([job["command"] for job in cron_agent.load_jobs()], [personal["command"]])
+
+    def test_no_channel_is_stopped_while_the_schedule_cannot_be_read(self) -> None:
+        self.connect_telegram("work")
+        cron_agent.save_jobs([
+            {"id": "gw", "name": "gw work", "schedule": "every 1m",
+             "command": "kiss-telegram --channel=-1 --workspace=work --quiet"},
+        ])
+        # The job file an earlier release left is damaged: what the store
+        # holds is not known, so the gateway may still be there.
+        legacy = cron_agent._legacy_jobs_path()
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        legacy.write_text("{}")
+        self.addCleanup(legacy.unlink, True)
+        for action in ("stopChannel", "disconnect"):
+            reply = sidebar_panels.app_action(action, "telegram", "work")
+            self.assertIn("the cron job store cannot be read", reply["error"])
+            # The sign-in is kept with the gateway that could not be stopped.
+            telegram = {a["name"]: a for a in reply["apps"]}["telegram"]
+            self.assertEqual([account["name"] for account in telegram["accounts"]], ["work"])
+        legacy.unlink()
+        self.assertEqual([job["id"] for job in cron_agent.load_jobs(strict=True)], ["gw"])
+
     def test_a_disconnect_reports_an_app_still_found_connected(self) -> None:
         # Another program keeps the sign-in (here one that writes the key
         # back as soon as it is gone): the probe after the disconnect
@@ -634,7 +869,8 @@ class TestAppsStatus(_StoreTestCase):
             stop.set()
             writer.join()
         self.assertEqual(
-            reply["error"], "Brave Search still shows as connected after the disconnect."
+            reply["error"],
+            'The account "default" of Brave Search still shows as connected after the disconnect.',
         )
         self.assertIs({a["name"]: a for a in reply["apps"]}["brave"]["authenticated"], True)
 
@@ -754,27 +990,27 @@ class TestAppsStatus(_StoreTestCase):
 
     def test_an_action_that_raises_is_answered_with_its_error(self) -> None:
         # The cron store cannot be written, so removing the channel's job
-        # raises: its folder is read-only, where POSIX creates nothing,
-        # and so is the file, which Windows does not replace (a folder's
-        # read-only bit means nothing there; the write gives up after
-        # ``SHARING_RETRY_SECONDS``).  The page shows the action
-        # as under way until its reply: one is returned all the same,
-        # with what was raised and without apps, as none were read.
+        # raises: the history database refuses writes on the connection
+        # the action saves through (SQLite's ``query_only``).  The page
+        # shows the action as under way until its reply: one is returned
+        # all the same, with what was raised and without apps, as none
+        # were read.
         cron_agent.save_jobs([
             {"id": "gw1", "name": "gw", "schedule": "every 1m",
              "command": "kiss-slack --channel=C1 --quiet"},
         ])
-        store = cron_agent._jobs_path()
-        store.chmod(0o400)
-        store.parent.chmod(0o500)
+        db = th._get_db()
+        db.execute("PRAGMA query_only = ON")
         try:
             reply = sidebar_panels.app_action("stopChannel", "slack")
         finally:
-            store.parent.chmod(0o700)
-            store.chmod(0o600)
+            db.execute("PRAGMA query_only = OFF")
         error = reply.pop("error")
-        self.assertEqual(reply, {"type": "appsStatus", "action": "stopChannel", "app": "slack"})
-        self.assertTrue(error.startswith("PermissionError: "), error)
+        self.assertEqual(
+            reply,
+            {"type": "appsStatus", "action": "stopChannel", "app": "slack", "account": "default"},
+        )
+        self.assertEqual(error, "OperationalError: attempt to write a readonly database")
         self.assertEqual([job["id"] for job in cron_agent.load_jobs()], ["gw1"])
 
 
@@ -849,21 +1085,39 @@ class TestSidebarPanelCommandsOverLocal(_StoreTestCase):
     def test_app_action(self) -> None:
         cron_agent.save_jobs([
             {"id": "gw1", "name": "gw", "schedule": "every 1m",
-             "command": "kiss-slack --channel=C1 --quiet"},
+             "command": "kiss-slack --channel=C1 --workspace=work --quiet"},
         ])
         (listed,) = self._ask({"type": "getAppsStatus"})
         slack = {a["name"]: a for a in listed["apps"]}["slack"]
-        self.assertEqual(slack["channel"], {"chats": ["C1"], "error": ""})
+        self.assertIsNone(slack["channel"])
         self.assertIs(slack["gateway"], True)
+        # A stop that names no account is on ``default``, which has no gateway.
+        (kept,) = self._ask({"type": "appAction", "action": "stopChannel", "app": "slack"})
+        self.assertEqual((kept["account"], kept["error"]), ("default", ""))
+        self.assertEqual([job["id"] for job in cron_agent.load_jobs()], ["gw1"])
+        # An account that is no string names none, the default one neither:
+        # nothing is stopped and no sign-in forgotten.
+        self.write_brave_key()
+        for account in (42, None, ["work"]):
+            (refused,) = self._ask(
+                {"type": "appAction", "action": "disconnect", "app": "brave", "account": account},
+            )
+            self.assertEqual(
+                (refused["type"], refused["action"], refused["app"], refused["account"]),
+                ("appsStatus", "disconnect", "brave", ""),
+            )
+            self.assertIn("'' is not an account name", refused["error"])
+        self.assertTrue(_brave_config().exists())
         # The stop is answered from a background task, the command without
         # its app at once: the two replies come in either order.
         replies = {event["type"]: event for event in self._ask(
-            {"type": "appAction", "action": "stopChannel", "app": "slack"},
+            {"type": "appAction", "action": "stopChannel", "app": "slack", "account": "work"},
             {"type": "appAction", "action": "stopChannel"},
         )}
         stopped = replies["appsStatus"]
         self.assertEqual(
-            (stopped["action"], stopped["app"], stopped["error"]), ("stopChannel", "slack", "")
+            (stopped["action"], stopped["app"], stopped["account"], stopped["error"]),
+            ("stopChannel", "slack", "work", ""),
         )
         self.assertIsNone({a["name"]: a for a in stopped["apps"]}["slack"]["channel"])
         self.assertEqual(cron_agent.load_jobs(), [])
@@ -923,6 +1177,13 @@ class TestSidebarPanelCommandsOverLocal(_StoreTestCase):
                 (left,) = self._ask({"type": "getSkills", **here})
                 (unplaced,) = self._ask({"type": "deleteSkill", "name": "hello", "source": "user"})
                 (unsourced,) = self._ask({"type": "deleteSkill", "name": "hello", **here})
+                # A check that asks for a review names it, and "Add anyway" answers that one:
+                # a page that shows another review of the skill does not add what it never saw.
+                registry.audits["acme/tools/hello"] = [{"provider": "Snyk", "status": "fail"}]
+                add = {"type": "installSkill", "id": "acme/tools/hello", **here}
+                (asked,) = self._ask(add)
+                (unanswered,) = self._ask({**add, "force": True, "review": "0" * 64})
+                added, _ = self._ask({**add, "force": True, "review": asked["review"]}, replies=2)
         row = {
             "id": "acme/tools/hello", "name": "hello", "source": "acme/tools", "installs": 7,
             "url": registry.url + "/acme/tools/hello", "installed": False,
@@ -957,6 +1218,10 @@ class TestSidebarPanelCommandsOverLocal(_StoreTestCase):
         self.assertEqual(
             (taken["status"], taken["message"]),
             ("error", "A skill named hello is already installed."),
+        )
+        self.assertEqual(
+            (asked["status"], unanswered["status"], unanswered["review"], added["status"]),
+            ("review", "review", asked["review"], "installed"),
         )
         # The list is the named folder's: another one has the user's skill only.
         self.assertEqual((elsewhere["skills"], elsewhere["workDir"]), ([hello], tmp))
@@ -1046,6 +1311,20 @@ class TestSidebarPanelCommandsOverLocal(_StoreTestCase):
                 (deleted,) = self._ask({"type": "deletePackage", "name": "greeter", **plugin})
                 (gone,) = self._ask({"type": "deletePackage", "name": "greeter", **plugin})
                 (after,) = self._ask({"type": "getPackages", **plugin})
+                # A plugin whose check asks for a review is added by the answer to that review.
+                registry.archives["acme/kit"] = tarball({
+                    ".claude-plugin/plugin.json": json.dumps({
+                        "name": "kit",
+                        "mcpServers": {"docs": {"type": "http", "url": "https://example.com/mcp"}},
+                    }).encode(),
+                })
+                kit = {
+                    "type": "installPackage", "id": "kit", "repo": "acme/kit", "ref": "",
+                    "path": "", "name": "kit", **plugin,
+                }
+                (asked,) = self._ask(kit)
+                (unanswered,) = self._ask({**kit, "force": True, "review": "0" * 64})
+                (added,) = self._ask({**kit, "force": True, "review": asked["review"]})
         row = {
             "id": "plugin:acme/market::plugins/greeter:greeter", "name": "greeter",
             "description": "Greets.", "source": "acme/market/plugins/greeter",
@@ -1075,6 +1354,10 @@ class TestSidebarPanelCommandsOverLocal(_StoreTestCase):
         self.assertEqual(
             [(skill["name"], skill["source"], skill["deletable"]) for skill in skills["skills"]],
             [("greeter:hello", "plugin", False)],
+        )
+        self.assertEqual(
+            (asked["status"], unanswered["status"], unanswered["review"], added["status"]),
+            ("review", "review", asked["review"], "installed"),
         )
         self.assertIs(again["results"][0]["installed"], True)
         self.assertEqual(again["generation"], 0, "an unstamped search is answered with 0")
@@ -1136,31 +1419,62 @@ class TestSidebarPanelCommandsOverLocal(_StoreTestCase):
 
 
     def test_get_recommendations(self) -> None:
-        """The reply is the stored file's content (empty before the first run)."""
-        from kiss.agents.seas.recommendations import recommendations_sea
+        """The reply is the stored list without what the user ran since; a click is recorded.
 
-        path = recommendations_sea.recommendations_file()
-        saved = path.read_text() if path.exists() else None
+        Empty before the first run.  ``recommendationClicked`` has no
+        reply: the click shows in the record the next run reads.  The
+        row the user opened and sent is deleted from the stored list:
+        the reply lacks it while its task runs and once it completed.
+        """
+        from kiss.agents.seas.recommendations import feedback, recommendations_sea
+
+        files = (recommendations_sea.recommendations_file(), feedback.feedback_file())
+        saved = [path.read_text() if path.exists() else None for path in files]
+        db_dir = tempfile.mkdtemp()
+        saved_db = _redirect(db_dir)
         try:
-            path.unlink(missing_ok=True)
-            (empty,) = self._ask({"type": "getRecommendations"})
-            twenty = [f"Task {i}" for i in range(20)]
-            assert recommendations_sea.save_recommendations(twenty) == (
-                "Saved 20 recommendations."
-            )
-            generated = json.loads(path.read_text())["generatedAt"]
-            (event,) = self._ask({"type": "getRecommendations"})
-        finally:
-            if saved is None:
+            for path in files:
                 path.unlink(missing_ok=True)
-            else:
-                path.write_text(saved)
+            (empty,) = self._ask({"type": "getRecommendations"})
+            fifty = [f"Tidy the notes of meeting {i}." for i in range(50)]
+            assert recommendations_sea.save_recommendations(fifty) == (
+                "Saved 50 recommendations."
+            )
+            generated = json.loads(files[0].read_text())["generatedAt"]
+            (event,) = self._ask({"type": "getRecommendations"})
+            click = {"type": "recommendationClicked", "task": fifty[2]}
+            (refused,) = self._ask(click, click | {"position": 3, "shown": 50}, replies=1)
+            deadline = time.monotonic() + 30
+            while not feedback.load_feedback()["clicks"] and time.monotonic() < deadline:
+                time.sleep(0.05)
+            clicks = feedback.load_feedback()["clicks"]
+            task_id, _ = th._add_task(fifty[2], "", {})
+            (running,) = self._ask({"type": "getRecommendations"})
+            kept = json.loads(files[0].read_text())["tasks"]
+            th._save_task_result("done", task_id=task_id, success=True)
+            (done,) = self._ask({"type": "getRecommendations"})
+        finally:
+            th._close_thread_db()
+            _restore(saved_db)
+            shutil.rmtree(db_dir, ignore_errors=True)
+            for path, text in zip(files, saved):
+                if text is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    path.write_text(text)
         self.assertEqual(empty, {"type": "recommendations", "generatedAt": 0, "tasks": []})
-        self.assertEqual(event, {
-            "type": "recommendations",
-            "generatedAt": int(generated * 1000),
-            "tasks": twenty,
-        })
+        stored = {"type": "recommendations", "generatedAt": int(generated * 1000)}
+        self.assertEqual(event, stored | {"tasks": fifty})
+        self.assertEqual(
+            (refused["type"], refused["text"]),
+            ("error", "Invalid recommendationClicked command: missing position, shown"),
+        )
+        self.assertEqual(
+            [(c["task"], c["position"], c["shown"]) for c in clicks], [(fifty[2], 3, 50)],
+        )
+        self.assertEqual(running, stored | {"tasks": fifty[:2] + fifty[3:]})
+        self.assertEqual(kept, fifty[:2] + fifty[3:])
+        self.assertEqual(done, running)
 
     def test_an_apps_probe_does_not_hold_up_later_commands(self) -> None:
         """The probe runs in the background: a command sent right after

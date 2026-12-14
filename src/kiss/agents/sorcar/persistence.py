@@ -21,10 +21,9 @@ Thread safety is achieved with:
 - **Reads that take no lock**, for the rows another daemon's link
   waits a few seconds for: the CHATS page (``_load_history``,
   ``_chat_first_tasks``, ``_chat_summaries``, ``_history_date_range``),
-  whose its rows are and who they are shared with on a machine that
-  has guests (``_chat_owners``, ``_chat_projects``, ``_project_owners``,
-  ``_shares_of``, ``_shares_to``, ``_top_level_task``) and the spend
-  sync (``_task_usage``).  ``_rw_lock`` is
+  whose its rows are on a machine that has guests (``_chat_owners``,
+  ``_chat_projects``, ``_project_owners``, ``_top_level_task``) and
+  the spend sync (``_task_usage``).  ``_rw_lock`` is
   writer-preferring, so a reader under it queues behind a writer that
   waits for the database (another process's write transaction, up to
   the 30 s of ``_BUSY_TIMEOUT_MS``) and behind one that waits for a slow
@@ -58,7 +57,14 @@ import time
 import uuid
 import weakref
 from collections import deque
-from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Sequence
+from collections.abc import (
+    Callable,
+    Collection,
+    Generator,
+    Iterable,
+    Iterator,
+    Sequence,
+)
 from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
 from pathlib import Path
 from types import TracebackType
@@ -91,6 +97,7 @@ from kiss.agents.sorcar.task_metadata import (
     trajectory_has_secret,
     write_task_tags,
 )
+from kiss.core import singularity
 from kiss.core.config import adopt_legacy_file, is_pre_2026_04_db, machine_home
 from kiss.core.file_lock import lock_exclusive, unlock
 from kiss.core.locked import LockTimeoutError, _race_delay, locked, locked_call
@@ -778,14 +785,18 @@ def _owner_is_alive(token: str) -> bool:
 
     A missing marker file, or one whose ``flock`` can be taken, means
     the owning process is gone.  Stale markers are unlinked as they are
-    discovered so ``task-owners/`` cannot grow without bound.
+    discovered so ``task-owners/`` cannot grow without bound.  A marker
+    that cannot be probed (no permission, no free descriptor, an I/O
+    error) proves nothing: its process counts as running, so that no
+    caller finalizes the rows of a live task on a failed probe.
 
     Args:
         token: The value of a row's ``owner`` column.  ``""`` (legacy
             rows written before owner tracking) reports not alive.
 
     Returns:
-        True when the owning process still holds its marker.
+        True when the owning process still holds its marker, or the
+        marker could not be probed.
     """
     if not token:
         return False
@@ -798,8 +809,14 @@ def _owner_is_alive(token: str) -> bool:
             if not lock_exclusive(handle, blocking=False):
                 return True
             unlock(handle)
-    except OSError:
+    except FileNotFoundError:
         return False
+    except OSError:
+        logger.warning(
+            "cannot probe task-owner marker %s; its process counts as running",
+            marker, exc_info=True,
+        )
+        return True
     try:
         marker.unlink()
     except OSError:  # pragma: no cover — concurrent sweep won the unlink
@@ -1801,12 +1818,20 @@ def _init_tables(conn: sqlite3.Connection) -> None:
             updated_at REAL NOT NULL DEFAULT 0,
             user TEXT DEFAULT ''
         );
-        -- What its owner lets another user see or use: a task, a chat
-        -- or a project (kind, object_id) shared with grantee (a
-        -- lower-cased e-mail address) to read ('read') or to send
-        -- messages to as well ('full'); granted_by is the sharer (''
-        -- = the owner of a machine signed in nowhere).  The rules are
-        -- in kiss.server.access.  A row goes with the object it names.
+        -- The tables from here to chat_group_created are written only
+        -- where the installation shares things between users and has
+        -- the chat between them; elsewhere they stay empty.  They are
+        -- declared here, with the rest of the schema, so that one
+        -- history opens in every installation.
+        -- What its owner lets others see or use: a task, a chat or a
+        -- project (kind, object_id) shared with grantee (a lower-cased
+        -- e-mail address, '*' for everybody who may sign in to this
+        -- machine, or 'group:<group_id>' for the members of a group of
+        -- the user chat) to read ('read'), to write messages that run
+        -- once an owner allows them ('ask'), or to send messages to
+        -- as well ('full'); granted_by is the sharer ('' = the owner
+        -- of a machine signed in nowhere).  The rules are in
+        -- kiss.server.access.  A row goes with the object it names.
         -- (Whose a chat is, chat_owners, is created with its rows in
         -- _add_missing_columns.)
         CREATE TABLE IF NOT EXISTS shares (
@@ -1819,6 +1844,76 @@ def _init_tables(conn: sqlite3.Connection) -> None:
             PRIMARY KEY (kind, object_id, grantee)
         );
         CREATE INDEX IF NOT EXISTS idx_shares_grantee ON shares(grantee, kind);
+        -- The message somebody a chat is shared with in 'ask' mode
+        -- wrote into it (a server for several users records it), which
+        -- waits for an owner of the chat to allow or deny it: one per
+        -- chat and sender.  The sender is who the server stamped the
+        -- command with: user, an address ('' = the owner of a machine
+        -- signed in nowhere), and by_owner, whether that was the
+        -- owner of this machine (1) or a guest (0).  peer says how
+        -- a guest got in: through another daemon that has this
+        -- machine registered, which lets its own users in (1), or
+        -- by signing in to this machine (0).  The address alone does
+        -- not tell: this machine may have listed it once.  command
+        -- is the command as its sender sent it (JSON), which Allow
+        -- runs.  A row goes with its chat, and when it is allowed,
+        -- denied or withdrawn.
+        CREATE TABLE IF NOT EXISTS write_requests (
+            chat_id TEXT NOT NULL,
+            user TEXT NOT NULL,
+            by_owner INTEGER NOT NULL,
+            peer INTEGER NOT NULL,
+            id TEXT NOT NULL,
+            command TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            PRIMARY KEY (chat_id, user, by_owner)
+        );
+        -- The named groups of the user chat that the users of this
+        -- machine are in, with their members, as the tunnel server
+        -- last said (the chat between the users keeps them up): what is
+        -- shared with a group (shares.grantee = 'group:<group_id>')
+        -- is shared with the members listed here.
+        CREATE TABLE IF NOT EXISTS chat_groups (
+            group_id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS chat_group_members (
+            group_id INTEGER NOT NULL,
+            member TEXT NOT NULL,
+            PRIMARY KEY (group_id, member)
+        );
+        CREATE INDEX IF NOT EXISTS idx_chat_group_members_member
+            ON chat_group_members(member);
+        -- The identity of the tunnel server's chat store that the groups
+        -- above were last copied from (one row at most; none, or '',
+        -- for a store that tells none).  The ids of the groups are
+        -- counted per store: what is shared with a group ends when the
+        -- store is another one.
+        CREATE TABLE IF NOT EXISTS chat_store (
+            id TEXT NOT NULL
+        );
+        -- As of which number the groups above were last cleared (one row
+        -- at most).  They count for the access rules only in a process
+        -- that holds this number for the history: whoever keeps them
+        -- takes another one to have them count for nothing at once,
+        -- without a write.
+        -- claim counts the keepers that took the groups over, one after
+        -- the other: the one that cleared them last is the newest, and
+        -- one that it replaced clears nothing any more.
+        CREATE TABLE IF NOT EXISTS chat_groups_cleared (
+            gen INTEGER NOT NULL,
+            claim INTEGER NOT NULL
+        );
+        -- When each group of the user chat was created, by the tunnel
+        -- server's word.  Kept whatever is forgotten of the groups: a
+        -- group that is described under an id with another time is
+        -- another group (of another store, or of one restored from a
+        -- backup, which names itself as before), and what was shared
+        -- with the group of that id ends.
+        CREATE TABLE IF NOT EXISTS chat_group_created (
+            group_id INTEGER PRIMARY KEY,
+            created INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS events (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             task_id TEXT NOT NULL REFERENCES task_history(id),
@@ -1877,6 +1972,16 @@ def _init_tables(conn: sqlite3.Connection) -> None:
         CREATE TABLE IF NOT EXISTS replayed_journals (
             snapshot TEXT PRIMARY KEY,
             timestamp REAL NOT NULL DEFAULT 0
+        );
+        -- The seqs of the stub transcript of a task that recorded none
+        -- (_write_stub_transcript), written in the transaction of its
+        -- rows.  A journal replay that brings the prompt or the result
+        -- the task did record deletes the stub by them
+        -- (_drop_disproved_stubs).
+        CREATE TABLE IF NOT EXISTS stub_transcripts (
+            task_id TEXT PRIMARY KEY,
+            first_seq INTEGER NOT NULL,
+            last_seq INTEGER NOT NULL
         );
         -- The id of every task the user deleted (_delete_task_rows), with
         -- the moment of the deletion.  The task database is synced between
@@ -1967,6 +2072,19 @@ def _init_tables(conn: sqlite3.Connection) -> None:
             last_seq INTEGER NOT NULL,
             layout INTEGER NOT NULL,
             piece TEXT NOT NULL
+        );
+        -- The scheduled automations of this machine (cron_agent): the
+        -- job list, one row per job in list order (rowid), the whole
+        -- job record as a JSON object in job and its "id" beside it.
+        -- The id is not unique: the list never had to hold an id once
+        -- (the job file of earlier releases could be edited by hand),
+        -- and a removal takes every job of an id.  The machine's own:
+        -- no sync moves it, and a snapshot that leaves the machine is
+        -- emptied of it (scripts/sync-task-db.sh), because a job
+        -- copied to another machine would fire on both.
+        CREATE TABLE IF NOT EXISTS cron (
+            id TEXT NOT NULL,
+            job TEXT NOT NULL
         );
     """)
     # Columns first: an index over a column this version added to an
@@ -2522,7 +2640,7 @@ def _adopt_legacy_db_name(current_path: str) -> None:
         adopt_legacy_file(db_file.with_name(db_file.name + journal), _LEGACY_DB_NAME + journal)
 
 
-def _adopt_legacy_journal_snapshots(conn: sqlite3.Connection | None, current_path: str) -> None:
+def _adopt_legacy_journal_snapshots(conn: sqlite3.Connection | None, current_path: str) -> bool:
     """Rename claimed journal snapshots of the legacy database after *current_path*.
 
     A ``.consumed-*`` snapshot (:func:`_claim_journal_snapshots`) left
@@ -2564,6 +2682,13 @@ def _adopt_legacy_journal_snapshots(conn: sqlite3.Connection | None, current_pat
     propagate: an exception here makes :func:`_connect_thread_db`
     close *conn*, and every :func:`_get_db` call of the thread would
     fail the same way; out of a flush it would end the event writer.
+
+    Returns:
+        False while a snapshot waits under its legacy name for a later
+        attempt (its replayer holds the lock, the database or the
+        directory refused; a directory that cannot be listed may hold
+        one).  Its rows are older than every row journalled under the
+        new name, so the caller replays none of those before it.
     """
     legacy_base = _failed_events_path(_LEGACY_DB_NAME)
     legacy_prefix = legacy_base + _JOURNAL_CONSUMED_SUFFIX
@@ -2571,10 +2696,12 @@ def _adopt_legacy_journal_snapshots(conn: sqlite3.Connection | None, current_pat
     new_base = os.path.basename(_failed_events_path(current_path))
     try:
         names = [name for name in os.listdir(directory) if name.startswith(legacy_prefix)]
-    except OSError:  # pragma: no cover — unreadable journal directory
-        return
+    except FileNotFoundError:  # pragma: no cover — no journal directory, so no snapshot
+        return True
+    except OSError:
+        return False
     if not names or new_base == legacy_base:
-        return
+        return True
     if conn is None:
         try:
             # Before the lock: a connection opened here adopts on its own, under it.
@@ -2583,10 +2710,10 @@ def _adopt_legacy_journal_snapshots(conn: sqlite3.Connection | None, current_pat
             logger.warning(
                 "legacy journal snapshots not adopted; retrying on the next flush", exc_info=True
             )
-            return
+            return False
     with _journal_file_lock(os.path.join(directory, legacy_base), timeout=0) as locked:
         if not locked:
-            return
+            return False
         for name in names:
             new_name = new_base + name[len(legacy_base):]
             try:
@@ -2597,16 +2724,17 @@ def _adopt_legacy_journal_snapshots(conn: sqlite3.Connection | None, current_pat
                 )
                 try:
                     os.replace(os.path.join(directory, name), os.path.join(directory, new_name))
-                except OSError:  # pragma: no cover — another process adopted it first
+                except FileNotFoundError:  # pragma: no cover — another process adopted it first
                     continue
                 _race_delay()
                 conn.execute("DELETE FROM replayed_journals WHERE snapshot = ?", (name,))
-            except sqlite3.Error:
+            except (sqlite3.Error, OSError):  # an OSError: the rename was refused
                 logger.warning(
                     "legacy journal snapshot %s not adopted; retrying on the next flush",
                     name, exc_info=True,
                 )
-                return
+                return False
+    return True
 
 
 def _register_new_conn(conn: _LockedConnection, current_path: str) -> None:
@@ -2711,6 +2839,15 @@ def _open_db_connection(current_path: str, gen_snapshot: int) -> _LockedConnecti
         conn.execute(f"PRAGMA busy_timeout={_BUSY_SLICE_MS}")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.row_factory = sqlite3.Row
+        # Where the installation has the groups of the chat between users, the
+        # SQL of their store runs on this connection too; so does the SQL of
+        # the store of what its users share with each other.
+        groups = singularity.module("userchat.groups_store")
+        if groups is not None:
+            groups.on_connection(conn, current_path)
+        shares = singularity.module("multiuser.shares_store")
+        if shares is not None:
+            shares.on_connection(conn)
         locked_call(_init_tables_lock, _register_new_conn, conn, current_path)
         tl.gen = gen_snapshot
         tl.path = current_path
@@ -2843,11 +2980,11 @@ def _add_task(
     user's (``chat_owners``, :func:`record_chat_owners`); the later
     ones, whoever sends them, leave that as it is.
 
-    A task that follows one shared with its sender in full mode is
-    shared with them too, in the transaction that writes its row
-    (:func:`_share_follow_up`): the row and its share are there
-    together, so whatever the chat's owner says about that share comes
-    after it.
+    Where the machine has several users, a task that follows one
+    shared with its sender in full mode is shared with them too, in
+    the transaction that writes its row: the row and its share are
+    there together, so whatever the chat's owner says about that share
+    comes after it.  On a machine of one user nothing is shared.
 
     Thread-safe: all writes are protected by ``_rw_lock.write_lock()``.
     The row's ``timestamp`` is taken once ``BEGIN IMMEDIATE`` holds the
@@ -2935,7 +3072,9 @@ def _add_task(
         if not parent_task_id:
             record_chat_owners(db, [chat_id])
             if follows is not None:
-                _share_follow_up(db, task_id, chat_id, *follows)
+                shares = singularity.module("multiuser.shares_store")
+                if shares is not None:
+                    shares.share_follow_up(db, task_id, chat_id, *follows)
     _invalidate_chat_context_cache(chat_id)
     return task_id, chat_id
 
@@ -3305,7 +3444,9 @@ def _split_own_share(row: dict[str, Any], own: float, field: str) -> dict[str, f
     accounts for (a ``decide`` call, a late side-channel charge) stays
     with the row's model.  Should the calls add up to more than *own*,
     they are scaled down to fit.  A row with no record (a legacy row)
-    credits everything to its model.
+    credits everything to its model, and so does one whose amounts add
+    up to no finite number: the proportions of such a record are lost
+    (infinity times a fit of 0 is NaN, which no JSON reply can carry).
 
     Args:
         row: The ``task_history`` row (``m``, ``mc``).
@@ -3326,6 +3467,8 @@ def _split_own_share(row: dict[str, Any], own: float, field: str) -> dict[str, f
             if isinstance(sums, list) and len(sums) == 2:
                 calls[model] = max(_safe_float(sums[index]), 0.0)
     called = sum(calls.values())
+    if not math.isfinite(called):
+        calls, called = {}, 0.0
     fit = min(own / called, 1.0) if called > 0 else 0.0
     split = {model: amount * fit for model, amount in calls.items()}
     split[row["m"]] = split.get(row["m"], 0.0) + own - called * fit
@@ -3427,14 +3570,16 @@ def _spend_rows(cursor: Iterable[sqlite3.Row]) -> list[dict[str, Any]]:
     its llm_call events named) as "claude-sonnet-4-6": both are filed
     alike.  ``cost``, ``tokens`` and ``steps`` are numbers whatever the
     columns hold: SQLite's dynamic typing lets a foreign tool store
-    text there, which counts as 0.  One such row, a sub-agent's or a
-    ``remote_subtasks`` record, raised out of the whole Spend report
-    and of its parent's usage, which the daemon then never answered.
+    text there, which counts as 0, and the model is text: a BLOB is
+    decoded (an empty one is ``"unknown"``, as empty text is).  One
+    such row, a sub-agent's or a ``remote_subtasks`` record, raised out
+    of the whole Spend report and of its parent's usage, which the
+    daemon then never answered.
     """
     return [
         dict(
             row,
-            m=_strip_provider_prefix(row["m"]),
+            m=_strip_provider_prefix(_safe_str(row["m"]) or "unknown"),
             cost=_safe_float(row["cost"]),
             tokens=_safe_int(row["tokens"]),
             steps=_safe_int(row["steps"]),
@@ -3606,6 +3751,36 @@ def _remote_subtask_ids(machine: str, since: float) -> list[str]:
             (machine, since),
         ).fetchall()
     return [str(row[0]) for row in rows]
+
+
+def _rename_remote_subtasks_machine(name: str, new_name: str) -> None:
+    """File the sub-agents recorded for the registered machine *name* under *new_name*.
+
+    The machine was renamed.  The records are found by the name the
+    registry has for the machine (:func:`_remote_subtask_ids`): under
+    the old name, the spend they still owe their parents would never
+    be asked of the machine again.
+    """
+    db = _get_db()
+    with _rw_lock.write_lock():
+        db.execute("UPDATE remote_subtasks SET machine = ? WHERE machine = ?", (new_name, name))
+
+
+def _file_remote_subtasks(task_ids: Sequence[str], machine: str) -> None:
+    """File the records of the sub-agents *task_ids* under the registered machine name *machine*.
+
+    A dispatch wrote them under the name it was sent with, and its
+    machine was renamed while they ran.  They are found by their ids,
+    not by that name: it may be another machine's by now, whose own
+    rename has moved them along with its records.
+    """
+    marks = ",".join("?" * len(task_ids))
+    db = _get_db()
+    with _rw_lock.write_lock():
+        db.execute(
+            f"UPDATE remote_subtasks SET machine = ? WHERE task_id IN ({marks})",
+            (machine, *task_ids),
+        )
 
 
 def _charge_remote_subtask(
@@ -3831,7 +4006,9 @@ def _settle_remote_charges(db: sqlite3.Connection, task_id: str) -> None:
         db.execute("UPDATE remote_charges SET settled = 1 WHERE id = ?", (charge["id"],))
 
 
-def user_tasks_since(since: float, own: _RowFilter = _EVERY_ROW) -> list[dict[str, object]]:
+def user_tasks_since(
+    since: float, own: _RowFilter = _EVERY_ROW, *, results: bool = True,
+) -> list[dict[str, object]]:
     """List the tasks the user started on or after *since* (epoch seconds).
 
     Only top-level tasks the user asked for: sub-agent rows
@@ -3845,20 +4022,32 @@ def user_tasks_since(since: float, own: _RowFilter = _EVERY_ROW) -> list[dict[st
         since: Epoch seconds; rows with ``timestamp >= since`` qualify.
         own: Only the tasks this filter keeps: those the asker started
             (``access.own_rows_sql``, over ``task_history.user``).
+        results: Whether to read the result texts.  A caller that only
+            needs the tasks and their state (the sidebar's poll) passes
+            ``False`` and gets ``""`` for every ``result``.
 
     Returns:
         ``{"task", "workDir", "timestamp", "model", "sea", "success",
-        "result"}`` dicts, newest first; ``success`` is ``None`` for a
-        task that never finished (stopped, or still running).
+        "running", "result"}`` dicts, newest first.  ``success`` is
+        ``None`` for a task without a verdict: one the user stopped, one
+        that crashed, or one still ``running``.  A task is running, as
+        the orphan sweep judges it (:func:`_recover_orphaned_tasks`),
+        while its row holds the placeholder result of its creation and
+        the process that created it is alive.
     """
     db = _get_db()
+    result_sql = "result" if results else "''"
     with _rw_lock.read_lock():
         rows = db.execute(
-            "SELECT task, work_dir, timestamp, model, sea, success, result "
+            f"SELECT task, work_dir, timestamp, model, sea, success, {result_sql} AS result, "
+            "owner, result = ? AS pending "
             f"FROM task_history WHERE timestamp >= ? AND {NOT_SUBAGENT} "
             f"AND is_side_channel = 0 {own[0]}ORDER BY timestamp DESC",
-            (float(since), *own[1]),
+            ("Agent Failed Abruptly", float(since), *own[1]),
         ).fetchall()
+    # The liveness probe touches the filesystem: one per owner, with no lock held.
+    pending_owners = {_safe_str(row["owner"]) for row in rows if row["pending"]}
+    alive = {owner for owner in pending_owners if _owner_is_alive(owner)}
     return [
         {
             "task": _safe_str(row["task"]),
@@ -3867,6 +4056,7 @@ def user_tasks_since(since: float, own: _RowFilter = _EVERY_ROW) -> list[dict[st
             "model": _safe_str(row["model"]),
             "sea": _safe_str(row["sea"]),
             "success": None if row["success"] is None else bool(row["success"]),
+            "running": bool(row["pending"]) and _safe_str(row["owner"]) in alive,
             "result": _safe_str(row["result"]),
         }
         for row in rows
@@ -3944,7 +4134,7 @@ def tasks_matching(
 
     Args:
         id_prefix: The leading characters of the ``task_history`` id.
-        sea: The row's ``sea`` column, the stem of the SEA file (``discover_sea``).
+        sea: The row's ``sea`` column, the stem of the SEA file (``write_paper_sea``).
         limit: The most rows to return.
         own: Only the tasks this filter keeps: those the asker started
             (``access.caller_rows_sql``).
@@ -4993,10 +5183,14 @@ def _recover_orphaned_tasks(
     :func:`_journal_final_result`) actually FINISHED — its committed
     result was lost by the database afterwards (WAL discarded after a
     ``disk I/O error``) — so the journalled result is restored instead
-    of the "process killed" message.  The progress columns of each
-    rewritten row are then brought up to what the task's surviving
-    events show (see :func:`_backfill_orphan_progress`) so the
-    history sidebar shows the real last-known step/token/cost state
+    of the "process killed" message.  While the journal cannot be read
+    whole, the sentinel rows are left as they are: one of them may
+    have finished, its result in what could not be read, and the
+    "process killed" message would stand for good.  The progress
+    columns of each rewritten row are then brought up to what the
+    task's surviving events show (see
+    :func:`_backfill_orphan_progress`) so the history sidebar shows
+    the real last-known step/token/cost state
     instead of "0 steps, 0 tok".  A dead row that already carries a
     terminal result but no ``end_ts`` (the shutdown placeholder of
     :func:`_shutdown_persist_in_flight_results`, or a result
@@ -5055,7 +5249,16 @@ def _recover_orphaned_tasks(
         select_sql += "AND timestamp < ? "
         params.append(float(created_before))
     sidecar = _final_results_path(_current_db_path())
-    journalled = _load_final_results(sidecar)
+    try:
+        journalled = _load_final_results(sidecar)
+    except OSError:
+        logger.warning(
+            "final-results journal %s cannot be read; the tasks without a result "
+            "wait for a sweep that can read it", sidecar, exc_info=True,
+        )
+        journalled = {}
+        select_sql += "AND result IS NOT ? "
+        params.append("Agent Failed Abruptly")
     with _rw_lock.read_lock():
         candidates = db.execute(select_sql, params).fetchall()
     # The liveness probes touch the filesystem (flock per marker), so
@@ -5212,57 +5415,6 @@ def _shutdown_persist_in_flight_results(task_ids: set[str]) -> int:
     return rowcount
 
 
-_UPDATABLE_COLUMNS = frozenset({"result", "success"})
-
-
-def _update_task_columns(
-    values: dict[str, object],
-    task_id: str | None,
-) -> str | None:
-    """Write *values* into the resolved ``task_history`` row in one UPDATE.
-
-    Drains pending queued events first so the column update is ordered
-    after every event the task has emitted so far, then performs the
-    UPDATE under the process-wide write lock.
-
-    Args:
-        values: Column name to new value.  The names are interpolated
-            into the SQL, so each must be one of
-            :data:`_UPDATABLE_COLUMNS`; anything else raises
-            ``ValueError``.
-        task_id: Stable row id to update.
-
-    Returns:
-        The updated row's ``chat_id`` (possibly ``""``), or ``None``
-        when no row could be resolved.
-
-    Raises:
-        ValueError: When a column is not an allowed column name.
-    """
-    refused = set(values) - _UPDATABLE_COLUMNS
-    if refused:
-        raise ValueError(
-            f"_update_task_columns refuses columns {sorted(refused)}; "
-            f"allowed: {sorted(_UPDATABLE_COLUMNS)}"
-        )
-    _flush_chat_events(task_id if is_task_history_id(task_id) else None)
-    db = _get_db()
-    with _rw_lock.write_lock(), _immediate_txn(db):
-        resolved = _resolve_task_id(db, task_id)
-        if resolved is None:
-            return None
-        sets = ", ".join(f"{column} = ?" for column in values)
-        db.execute(
-            f"UPDATE task_history SET {sets} WHERE id = ?",
-            (*values.values(), resolved),
-        )
-        row = db.execute(
-            "SELECT chat_id FROM task_history WHERE id = ?", (resolved,),
-        ).fetchone()
-        # The row resolved above cannot vanish inside this transaction.
-        return row["chat_id"] or ""
-
-
 def _save_task_result(
     result: str,
     task_id: str | None = None,
@@ -5271,11 +5423,14 @@ def _save_task_result(
 ) -> None:
     """Save the result summary (and the agent's verdict) for a task.
 
-    No event table changes.  The result is additionally journalled to
-    a plain-file sidecar (see :func:`_journal_final_result`) so the
-    startup orphan sweep can restore it if the database write is later
-    lost to an I/O failure — the sweep would otherwise mislabel the
-    finished task as "process killed".
+    Drains the queued events first, so the save is ordered after every
+    event the task has emitted so far, and does nothing more for an id
+    that names no row.  No event table changes.  The result is
+    additionally journalled to a plain-file sidecar (see
+    :func:`_journal_final_result`) so the startup orphan sweep can
+    restore it if the database write is later lost to an I/O failure —
+    the sweep would otherwise mislabel the finished task as "process
+    killed".
 
     Args:
         result: The task result text to store in the history entry.
@@ -5286,15 +5441,22 @@ def _save_task_result(
             :func:`_is_failed_result`).  ``None`` (a crash, a stop, a
             caller without a verdict) leaves the column untouched.
     """
-    values: dict[str, object] = {"result": result}
-    if success is not None:
-        values["success"] = int(success)
-    affected_chat_id = _update_task_columns(values, task_id)
-    if affected_chat_id is None:
+    if not is_task_history_id(task_id):
+        _flush_chat_events()
         return
-    # A row resolved, so *task_id* is its id.
-    _journal_final_result(str(task_id), result, None if success is None else int(success))
-    _invalidate_chat_context_cache(affected_chat_id)
+    _flush_chat_events(task_id)
+    verdict = None if success is None else int(success)
+    db = _get_db()
+    with _rw_lock.write_lock(), _immediate_txn(db):
+        row = db.execute("SELECT chat_id FROM task_history WHERE id = ?", (task_id,)).fetchone()
+        if row is None:
+            return
+        db.execute(
+            "UPDATE task_history SET result = ?, success = COALESCE(?, success) WHERE id = ?",
+            (result, verdict, task_id),
+        )
+    _journal_final_result(task_id, result, verdict)
+    _invalidate_chat_context_cache(row["chat_id"] or "")
 
 
 def _set_task_flag(task_id: str, column: str, value: bool) -> bool:
@@ -5430,42 +5592,6 @@ def _load_task_tags(task_id: str, active_task_ids: set[str]) -> tuple[list[str],
     if row is None:
         return [], False
     return [tag for tag in _safe_str(row["tags"]).split(",") if tag], bool(row["editable"])
-
-
-def _load_task_result(task_id: str) -> tuple[str, str] | None:
-    """Return the result of task row *task_id* and the task it suggested next.  Thread-safe.
-
-    The result is the row's final summary as the agent wrote it (HTML,
-    or the plain text of a failure; ``"Agent Failed Abruptly"`` until
-    the task ends).  The suggestion is the text of the
-    row's last ``followup_suggestion`` event, the
-    ``finish(suggested_next_task=...)`` of its task.
-
-    Args:
-        task_id: Primary key of the ``task_history`` row.
-
-    Returns:
-        ``(result, suggested)``, each ``""`` when the row has none, or
-        ``None`` when no row has the id.
-    """
-    _flush_chat_events(task_id)
-    db = _get_db()
-    with _rw_lock.read_lock():
-        row = db.execute("SELECT result FROM task_history WHERE id = ?", (task_id,)).fetchone()
-        if row is None:
-            return None
-        event = db.execute(
-            "SELECT event_json FROM events WHERE task_id = ? AND "
-            "event_json LIKE '{\"type\": \"followup_suggestion\"%' ORDER BY seq DESC LIMIT 1",
-            (task_id,),
-        ).fetchone()
-    suggested = ""
-    if event is not None:
-        try:
-            suggested = _safe_str(json.loads(event[0]).get("text"))
-        except ValueError:  # a row cut short by a crash mid-write
-            logger.debug("Exception caught", exc_info=True)
-    return _safe_str(row["result"]), suggested
 
 
 def _set_task_tags(task_id: str, tags: list[str], active_task_ids: set[str]) -> bool:
@@ -6102,12 +6228,18 @@ def _charge_recorded(db: sqlite3.Connection, task_id: str, key: str) -> bool:
 
 
 def _charge_key(event_json: str) -> str | None:
-    """The key of a charge record of :func:`_record_model_charge`; ``None`` for any other event."""
+    """The key of a charge record of :func:`_record_model_charge`; ``None`` for any other event.
+
+    A text that cannot be decoded, whatever decoding it raises (a
+    number past the int conversion limit is a plain ``ValueError``,
+    one nested too deep a ``RecursionError``), is no charge record:
+    raising on it failed its batch at every write and replay.
+    """
     if '"gate_stage"' not in event_json:
         return None
     try:
         event = json.loads(event_json)
-    except (json.JSONDecodeError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return None
     if not isinstance(event, dict) or event.get("stage") != "charge":
         return None
@@ -6128,7 +6260,10 @@ def _own_model_costs(db: sqlite3.Connection, task_id: str) -> str:
     a ``decide`` call) emits no ``llm_call``; the
     ``gate_stage`` record each such charge leaves (``stage`` ``charge``,
     with ``model``, ``cost_usd`` and ``tokens``, see
-    :func:`_record_model_charge`) is counted under its model the same way.
+    :func:`_record_model_charge`) is counted under its model the same way:
+    one with a cost, and one that cost nothing but used tokens (a free
+    model), as a free ``llm_call`` is.  A record with neither moves
+    nothing, and a cost below zero counts as none.
     A row that is not JSON (a damaged block, a hand-edited database) is
     left out: ``json_extract`` raises on it, and that failed the task's
     final save.
@@ -6155,13 +6290,14 @@ def _own_model_costs(db: sqlite3.Connection, task_id: str) -> str:
     ).fetchall()
     rows += db.execute(
         "SELECT json_extract(event_json, '$.model') AS m, "
-        "SUM(json_extract(event_json, '$.cost_usd')) AS c, "
+        "SUM(MAX(COALESCE(json_extract(event_json, '$.cost_usd'), 0), 0)) AS c, "
         "SUM(COALESCE(json_extract(event_json, '$.tokens'), 0)) AS t "
         "FROM events WHERE task_id = ? AND event_json LIKE '%\"gate_stage\"%' "
         "AND json_valid(event_json) "
         "AND json_extract(event_json, '$.type') = 'gate_stage' "
         "AND json_extract(event_json, '$.stage') = 'charge' "
-        "AND json_extract(event_json, '$.cost_usd') > 0 GROUP BY m",
+        "AND (json_extract(event_json, '$.cost_usd') > 0"
+        " OR json_extract(event_json, '$.tokens') > 0) GROUP BY m",
         (task_id,),
     ).fetchall()
     if not rows:
@@ -6770,169 +6906,6 @@ def _top_level_task(task_id: str) -> dict[str, str] | None:
     return {key: _safe_str(top[key]) for key in ("id", "chat_id", "user")}
 
 
-def _share_follow_up(
-    db: sqlite3.Connection, task_id: str, chat_id: str, sender: str, readable: _RowFilter,
-) -> None:
-    """Share the task *sender* adds to chat *chat_id* with them in full mode, if it follows one.
-
-    Somebody who was shared one task of a chat, and not the chat,
-    continues that task there.  The task they add is the chat owner's
-    like every task of the chat, and is shared with its sender by the
-    chat's owner, so that the sender can keep the thread going and the
-    owner can end it.  Whoever has a mode on the chat needs no share:
-    that mode decides for every task of it.
-
-    Only while the task it follows is shared with them in full mode:
-    the latest task of the chat before it that they may read,
-    whichever task let them write there.  A share of any other task of
-    the chat gives it nothing.  The check and the share are in the
-    transaction of the task's row, so no share is written once that
-    share was lowered or ended, however long ago the task was
-    admitted, and none after the chat's owner spoke about it.
-
-    Only a task recorded for *sender* is shared: those are the shares
-    that end with a share of the chat that was in full mode
-    (:func:`_end_follow_up_shares`).  A task recorded for nobody (a
-    scheduler's, which acts for the machine's owner) is shared with
-    nobody.  A share of the task that is there already is left as it
-    is.
-
-    Args:
-        db: The calling thread's connection, in the write transaction
-            that inserted the task's row (:func:`_add_task`).
-        task_id: The task they sent: the id of its ``task_history`` row.
-        chat_id: The chat that row is in; its owner is on record.
-        sender: Who sent it: a lower-cased e-mail address.
-        readable: The rows *sender* may read (:data:`_RowFilter`, of
-            ``access.visible_tasks_sql``).
-    """
-    where, params = readable
-    owner = db.execute(
-        f"SELECT user FROM {OWNER_TABLE} WHERE chat_id = ?", (chat_id,),
-    ).fetchone()["user"]
-    # The filter is asked about a made-up task of the chat, its owner's
-    # and shared with nobody as a task: whoever may read that has a mode
-    # on the chat (owns it, or has a share of it or of its project).
-    if db.execute(
-        f"SELECT 1 FROM (SELECT '' AS id, ? AS chat_id, ? AS user) WHERE 1 {where}",
-        (chat_id, owner, *params),
-    ).fetchone() is not None:
-        return
-    db.execute(
-        "INSERT INTO shares (kind, object_id, grantee, mode, granted_by, created_at) "
-        "SELECT 'task', ?, ?, 'full', ?, ? WHERE 'full' = ("
-        "SELECT (SELECT mode FROM shares "
-        "WHERE kind = 'task' AND object_id = task_history.id AND grantee = ?) "
-        "FROM task_history WHERE chat_id = ? AND (timestamp, rowid) < "
-        "(SELECT timestamp, rowid FROM task_history WHERE id = ? AND user = ?) "
-        f"AND {NOT_SUBAGENT} {where}"
-        "ORDER BY timestamp DESC, rowid DESC LIMIT 1) "
-        "ON CONFLICT(kind, object_id, grantee) DO NOTHING",
-        (task_id, sender, owner, time.time(), sender, chat_id, task_id, sender, *params),
-    )
-
-
-_CHATS_OF = {
-    "task": "SELECT chat_id FROM task_history WHERE id = ?",
-    "chat": "SELECT ?",
-    "project": "SELECT chat_id FROM chat_summaries WHERE project_id = ?",
-}
-"""The chats a share of each kind covers, as SQL over the id of what is shared."""
-
-_END_FOLLOW_UP_SHARES = (
-    'DELETE FROM main."shares" WHERE "kind" = \'task\' AND "mode" = \'full\' AND "grantee" = ?'
-    ' AND "object_id" IN'
-    ' (SELECT "id" FROM main."task_history" WHERE "user" = ? AND "chat_id" = ?)'
-)
-"""What ends with a share in full mode: the shares in full mode that its grantee (the
-first two parameters) got on the tasks they added to a chat it covered (the third).
-
-The database sync and the deploy's carry-over run where this module is not (a script
-sent alone to another machine), so they state the same rule themselves:
-``carry_over_tables.END_FOLLOW_UP_SHARES``.
-"""
-
-
-def _end_follow_up_shares(db: sqlite3.Connection, kind: str, object_id: str, grantee: str) -> None:
-    """End what a share in full mode allowed, once that share is in full mode no longer.
-
-    Somebody who was shared a task in full mode, and not its chat, got
-    a share in full mode of every task they sent after it
-    (:func:`_share_follow_up`).  Those of the chats the share covered
-    end with it, so that they cannot write on; what they sent stays
-    theirs to read.
-
-    The one rule for a share that is lowered or removed
-    (``access.set_share``) and for one whose task is deleted
-    (:func:`_delete_task_rows`): :data:`_END_FOLLOW_UP_SHARES`, once
-    per chat the share covered.  The database sync and the deploy's
-    carry-over apply the same to a task another machine deleted.
-
-    Args:
-        db: The calling thread's connection, in the write transaction
-            that ends the share; what was shared still has its row.
-        kind: What was shared: ``"task"``, ``"chat"`` or ``"project"``.
-        object_id: The id of that task, chat or project.
-        grantee: Who it was shared with: a lower-cased e-mail address.
-    """
-    chats = db.execute(_CHATS_OF[kind], (object_id,)).fetchall()
-    db.executemany(_END_FOLLOW_UP_SHARES, [(grantee, grantee, chat[0]) for chat in chats])
-
-
-def _shares_of(kind: str, object_ids: Collection[str]) -> dict[str, dict[str, str]]:
-    """Return who each of *object_ids* is shared with, and how. Thread-safe.
-
-    Args:
-        kind: ``"task"``, ``"chat"`` or ``"project"``.
-        object_ids: The ids of the tasks, chats or projects.
-
-    Returns:
-        ``{object id: {grantee: mode}}``; an object shared with nobody
-        is absent.
-    """
-    ids = sorted({object_id for object_id in object_ids if object_id})
-    if not ids:
-        return {}
-    # One SELECT, no ``_rw_lock``: see the module docstring.
-    rows = _get_db().execute(
-        "SELECT object_id, grantee, mode FROM shares "
-        f"WHERE kind = ? AND object_id IN ({','.join('?' * len(ids))})",
-        (kind, *ids),
-    ).fetchall()
-    shared: dict[str, dict[str, str]] = {}
-    for row in rows:
-        grantees = shared.setdefault(_safe_str(row["object_id"]), {})
-        grantees[_safe_str(row["grantee"])] = _safe_str(row["mode"])
-    return shared
-
-
-def _shares_to(grantee: str, kind: str, object_ids: Collection[str]) -> dict[str, tuple[str, str]]:
-    """Return which of *object_ids* are shared with *grantee*, how and by whom. Thread-safe.
-
-    Args:
-        grantee: The user they may be shared with; ``""`` is nobody.
-        kind: ``"task"``, ``"chat"`` or ``"project"``.
-        object_ids: The ids of the tasks, chats or projects.
-
-    Returns:
-        ``{object id: (mode, granted_by)}``; an object not shared with
-        *grantee* is absent.
-    """
-    ids = sorted({object_id for object_id in object_ids if object_id})
-    if not ids or not grantee:
-        return {}
-    # One SELECT, no ``_rw_lock``: see the module docstring.
-    rows = _get_db().execute(
-        "SELECT object_id, mode, granted_by FROM shares "
-        f"WHERE grantee = ? AND kind = ? AND object_id IN ({','.join('?' * len(ids))})",
-        (grantee, kind, *ids),
-    ).fetchall()
-    return {
-        _safe_str(r["object_id"]): (_safe_str(r["mode"]), _safe_str(r["granted_by"]))
-        for r in rows
-    }
-
-
 def _set_chat_project(chat_id: str, project_id: str) -> bool:
     """Put chat *chat_id* in project *project_id*, or in none.
 
@@ -6998,7 +6971,53 @@ def _chat_tree_ids(db: sqlite3.Connection, chat_id: str) -> list[str]:
     return _task_tree_ids(db, [str(row["id"]) for row in rows])
 
 
-def _delete_task_rows(db: sqlite3.Connection, task_ids: list[str], chat_id: str = "") -> int:
+class TaskRunningError(Exception):
+    """A delete was refused: a task it would remove is still running."""
+
+
+def _unfinished_owners(db: sqlite3.Connection, task_ids: list[str]) -> set[str]:
+    """The ``owner`` of each row of *task_ids* whose task has not ended (``""``: none recorded)."""
+    marks = ",".join("?" * len(task_ids))
+    rows = db.execute(
+        f"SELECT owner, {_FINISHED_COLUMNS} FROM task_history WHERE id IN ({marks})", task_ids
+    ).fetchall()
+    return {_safe_str(row["owner"]) for row in rows if not _is_finished(row)}
+
+
+def _idle_owners(task_ids: list[str]) -> set[str]:
+    """The owners whose unfinished rows among *task_ids* a delete may remove.
+
+    This process is one: which of its tasks run is its caller's to
+    know (the daemon's agent states).  A row that names no owner is
+    nobody's to run.  Every other owner must be gone
+    (:func:`_owner_is_alive`): a ``kiss`` CLI run or a second daemon on
+    the same database is known here by its rows alone, and one that
+    lost its row to a delete had its events, its result and its end
+    saved nowhere.  The marker probes touch the filesystem, so they are
+    made with no lock and no transaction held, as the orphan sweep's
+    are; :func:`_delete_task_rows` then tests, in its transaction, that
+    the rows it finds unfinished are of these owners.
+
+    Raises:
+        TaskRunningError: When an unfinished row is owned by another
+            process that is still running.
+    """
+    db = _get_db()
+    with _rw_lock.read_lock():
+        owners = _unfinished_owners(db, task_ids)
+    state = _owner_state  # one read: another thread may reset the global
+    own = state[1] if state is not None else ""
+    if any(_owner_is_alive(owner) for owner in owners - {own}):
+        raise TaskRunningError
+    return owners | {own, ""}
+
+
+def _delete_task_rows(
+    db: sqlite3.Connection,
+    task_ids: list[str],
+    chat_id: str = "",
+    idle_owners: set[str] | None = None,
+) -> int:
     """Under the write lock: drop *task_ids*, their sub-tasks and their events in one transaction.
 
     When *chat_id* is set, the chat's tasks are dropped too and its
@@ -7011,14 +7030,19 @@ def _delete_task_rows(db: sqlite3.Connection, task_ids: list[str], chat_id: str 
     ``BEGIN IMMEDIATE`` holds the database's write lock: ``_rw_lock``
     orders this process only, and a sub-task another process committed
     while the deletion waited for that lock would otherwise stay behind
-    under a parent that is gone.  The ``remote_subtasks`` records of the
+    under a parent that is gone.  Given *idle_owners*
+    (:func:`_idle_owners`), nothing is dropped when a row found there
+    is unfinished and of another owner: its process was not probed, and
+    was running when it wrote the row.  The ``remote_subtasks`` records of the
     dropped tasks (their side of the account of sub-agents run on other
     machines) go with them, the ``remote_charges`` they owe, their
     ``swept_tasks`` marks, the
     ``first_pieces`` kept of their transcripts and what was shared of
-    them with whom (``shares``; a chat's ``chat_owners`` row too).  A
-    share in full mode that goes with its task ends what it allowed, as
-    one that is lowered does (:func:`_end_follow_up_shares`).  Each
+    them with whom (``shares``; a chat's ``chat_owners`` row too, and
+    the messages that wait for its owner, ``write_requests``).  Where
+    the machine has several users, a share that let its grantee
+    write, in full mode or with ask, and goes with its task ends what
+    it allowed, as one that is lowered does.  Each
     deleted id is recorded in
     ``deleted_tasks`` in that transaction too (and the chat in
     ``deleted_chats``), so that the deletion travels to the other
@@ -7027,6 +7051,10 @@ def _delete_task_rows(db: sqlite3.Connection, task_ids: list[str], chat_id: str 
 
     Returns:
         The number of ``task_history`` rows removed.
+
+    Raises:
+        TaskRunningError: When *idle_owners* is given and does not hold
+            the owner of every unfinished row.  Nothing was changed.
     """
     removed = 0
     with _immediate_txn(db):
@@ -7036,6 +7064,8 @@ def _delete_task_rows(db: sqlite3.Connection, task_ids: list[str], chat_id: str 
             ).fetchall()
             task_ids = [*task_ids, *(str(row[0]) for row in rows)]
         task_ids = _task_tree_ids(db, task_ids)
+        if idle_owners is not None and not _unfinished_owners(db, task_ids) <= idle_owners:
+            raise TaskRunningError
         marks = ",".join("?" * len(task_ids))
         chats: list[str] = []
         if task_ids:
@@ -7047,13 +7077,11 @@ def _delete_task_rows(db: sqlite3.Connection, task_ids: list[str], chat_id: str 
                         task_ids,
                     ).fetchall()
                 ]
-            for shared in db.execute(
-                "SELECT object_id, grantee FROM shares "
-                f"WHERE kind = 'task' AND mode = 'full' AND object_id IN ({marks})",
-                task_ids,
-            ).fetchall():
-                _end_follow_up_shares(db, "task", shared["object_id"], shared["grantee"])
+            shares = singularity.module("multiuser.shares_store")
+            if shares is not None:
+                shares.end_follow_up_shares_of(db, task_ids)
             db.execute(f"DELETE FROM events WHERE task_id IN ({marks})", task_ids)
+            db.execute(f"DELETE FROM stub_transcripts WHERE task_id IN ({marks})", task_ids)
             db.execute(f"DELETE FROM first_pieces WHERE task_id IN ({marks})", task_ids)
             cursor = db.execute(f"DELETE FROM task_history WHERE id IN ({marks})", task_ids)
             removed = cursor.rowcount or 0
@@ -7076,6 +7104,7 @@ def _delete_task_rows(db: sqlite3.Connection, task_ids: list[str], chat_id: str 
             db.execute("DELETE FROM chat_summaries WHERE chat_id = ?", (chat_id,))
             db.execute(f"DELETE FROM {OWNER_TABLE} WHERE chat_id = ?", (chat_id,))
             db.execute("DELETE FROM shares WHERE kind = 'chat' AND object_id = ?", (chat_id,))
+            db.execute("DELETE FROM write_requests WHERE chat_id = ?", (chat_id,))
             db.execute(
                 "INSERT OR REPLACE INTO deleted_chats (chat_id, deleted_ts) VALUES (?, ?)",
                 (chat_id, time.time()),
@@ -7131,13 +7160,18 @@ def _delete_task(task_id: str) -> int:
 
     Returns:
         The number of ``task_history`` rows removed (0 when no such task).
+
+    Raises:
+        TaskRunningError: When another process still runs one of the
+            tasks (:func:`_idle_owners`).  Nothing was deleted.
     """
     if not task_id:
         return 0
     _flush_chat_events(task_id)
+    idle_owners = _idle_owners(_task_tree(task_id))
     db = _get_db()
     with _rw_lock.write_lock():
-        removed = _delete_task_rows(db, [task_id])
+        removed = _delete_task_rows(db, [task_id], idle_owners=idle_owners)
     _invalidate_chat_context_cache("")
     return removed
 
@@ -7150,13 +7184,18 @@ def _delete_chat(chat_id: str) -> int:
 
     Returns:
         The number of ``task_history`` rows removed (0 for an unknown chat).
+
+    Raises:
+        TaskRunningError: When another process still runs one of the
+            tasks (:func:`_idle_owners`).  Nothing was deleted.
     """
     if not chat_id:
         return 0
     _flush_chat_events()
+    idle_owners = _idle_owners(_chat_task_tree(chat_id))
     db = _get_db()
     with _rw_lock.write_lock():
-        removed = _delete_task_rows(db, [], chat_id)
+        removed = _delete_task_rows(db, [], chat_id, idle_owners)
     _invalidate_chat_context_cache(chat_id)
     return removed
 
@@ -7338,14 +7377,18 @@ def _persist_batch_with_retry(batch: list[tuple[str, str, float, str]]) -> None:
     before it in the transcript for good.  The journal is replayed
     first (a database that accepts writes again just takes the batch
     after it); rows it still refuses hold the batch back in the
-    journal behind them.
+    journal behind them.  Rows the journal cannot take either (a
+    directory that can be neither listed nor written, a process out of
+    file descriptors) are written live after all: out of order rather
+    than lost.
     """
     path = _failed_events_path(_current_db_path())
     if _journal_has_pending_rows(path):
         _replay_failed_events()
         if _journal_has_pending_rows(path):
-            _journal_failed_events(batch, 0)
-            return
+            batch = _journal_failed_events(batch, 0)
+            if not batch:
+                return
     attempts = 4
     for attempt in range(attempts):
         try:
@@ -7459,7 +7502,7 @@ def _torn_tail_prefix(path: str) -> str:
 #: published as a claimed snapshot: a claim key taken now sorts BEFORE
 #: the key the live sidecar gets when it is claimed later, which would
 #: replay the spilled rows ahead of the rows already waiting there.
-#: So the record goes to its own ``<sidecar>.spill-<time ns>-<pid>-
+#: So the record goes to its own ``<sidecar>.spill-<stamp>-<pid>-
 #: <uuid>`` file — written under a private name and renamed into
 #: place, so no reader ever sees a partial record — which
 #: :func:`_load_final_results` reads alongside its sidecar and the next
@@ -7475,12 +7518,16 @@ def _journal_spills(sidecar: str) -> list[str]:
     Args:
         sidecar: Path returned by :func:`_final_results_path` or
             :func:`_failed_events_path`.
+
+    Raises:
+        OSError: When the journal directory exists and cannot be
+            listed: its spills are unknown then, not absent.
     """
     directory = os.path.dirname(sidecar) or "."
     prefix = os.path.basename(sidecar) + _SPILL_SUFFIX
     try:
         names = os.listdir(directory)
-    except OSError:  # pragma: no cover — unreadable journal directory
+    except FileNotFoundError:  # no journal directory, so no spills
         return []
     return sorted(os.path.join(directory, name) for name in names if name.startswith(prefix))
 
@@ -7489,9 +7536,14 @@ def _spill_journal_lines(sidecar: str, lines: list[str]) -> str:
     """Write *lines* to a fresh spill file of *sidecar*, bypassing its lock.
 
     The file is renamed into place complete, so a claim never moves a
-    half-written one, and its zero-padded ``time_ns`` orders this
-    process's successive spills.  A write that does not complete (a
-    full disk, a Stop) removes its staging file, which no reader names.
+    half-written one.  Its zero-padded stamp is the clock's ``time_ns``
+    pushed past the stamp of every spill already there
+    (:func:`_next_claim_key`), so the spills sort as they were written
+    whatever the clock did in between: a stub transcript
+    (:func:`_write_stub_transcript`) sorted ahead of the recording it
+    waits behind would be written beside it.  A write that does not
+    complete (a full disk, a Stop) removes its staging file, which no
+    reader names.
 
     Args:
         sidecar: The live sidecar the records belong to.
@@ -7508,7 +7560,10 @@ def _spill_journal_lines(sidecar: str, lines: list[str]) -> str:
     try:
         with open(writing, "w", encoding="utf-8") as stream:
             stream.writelines(lines)
-        spill = f"{sidecar}{_SPILL_SUFFIX}{time.time_ns():020d}-{unique}"
+        stamp = _next_claim_key(
+            os.path.dirname(sidecar) or ".", os.path.basename(sidecar) + _SPILL_SUFFIX,
+        )
+        spill = f"{sidecar}{_SPILL_SUFFIX}{stamp:0{_CLAIM_KEY_WIDTH}d}-{unique}"
         os.replace(writing, spill)
     except BaseException:
         try:
@@ -7520,16 +7575,20 @@ def _spill_journal_lines(sidecar: str, lines: list[str]) -> str:
 
 
 def _journal_lines(path: str) -> Iterator[str]:
-    """Yield the lines of the journal file at *path*; a missing or unreadable file has none.
+    """Yield the lines of the journal file at *path*; a missing file has none.
 
     Bytes that are not UTF-8 (a damaged block; the records themselves
     are ASCII) decode to U+FFFD, so their line fails to parse like any
     other corrupt one instead of raising out of the read.
+
+    Raises:
+        OSError: When the file exists and cannot be read to its end:
+            the records not read are unknown then, not absent.
     """
     try:
         with open(path, encoding="utf-8", errors="replace") as stream:
             yield from stream
-    except OSError:
+    except FileNotFoundError:
         return
 
 
@@ -7545,8 +7604,8 @@ def _load_final_results(sidecar: str) -> dict[str, dict[str, object]]:
         before the verdict was journalled loads with ``None``).  The
         record with the latest ``ts`` wins, whichever file holds it —
         the sidecar and a spill file do not order each other.  Missing
-        or unreadable files and corrupt lines (a torn write from a
-        killed process) yield/skip to an empty or partial map.
+        files and corrupt lines (a torn write from a killed process)
+        yield/skip to an empty or partial map.
 
         The files are read without the journal lock.  A peer's prune
         (:func:`_prune_final_results_journal`) folds the spill files
@@ -7555,6 +7614,12 @@ def _load_final_results(sidecar: str) -> dict[str, dict[str, object]]:
         empty while the sidecar read predates the fold: the read then
         starts over on the new sidecar (a few times at most; prunes
         are one per sweep).
+
+    Raises:
+        OSError: When the spills cannot be listed or a file that
+            exists cannot be read whole.  A task without a record may
+            then have one in what was not read: the caller must not
+            take it for a task that never saved a result.
     """
     results: dict[str, dict[str, object]] = {}
     for _attempt in range(3):
@@ -7596,7 +7661,10 @@ def _prune_final_results_journal(sidecar: str) -> None:
     time.  The rewrite happens under :func:`_journal_file_lock` and
     lands via an atomic rename, so a concurrent append in another
     process is either retained or ordered after the prune — never
-    torn.  All failures are logged and swallowed.
+    torn.  A file that cannot be read whole stops the prune before
+    anything is replaced or deleted: a sidecar rewritten from the
+    records that could be read would lose the others for good.  All
+    failures are logged and swallowed.
 
     Args:
         sidecar: Path returned by :func:`_final_results_path`.
@@ -7726,7 +7794,7 @@ def _journal_file_lock(
 
 def _journal_failed_events(
     batch: list[tuple[str, str, float, str]], attempts: int,
-) -> None:
+) -> list[tuple[str, str, float, str]]:
     """Preserve a permanently unwritable batch in a durable sidecar file.
 
     A batch that failed every write attempt must not be silently
@@ -7759,8 +7827,15 @@ def _journal_failed_events(
     replay claims as a snapshot behind the live sidecar
     (:func:`_claim_journal_rows`), so they stay durable and in order.
     An append that finds such spills claims them first, so its own
-    rows land in a fresh sidecar that sorts after them.
+    rows land in a fresh sidecar that sorts after them; while one of
+    them cannot be claimed, its rows go to a spill of their own,
+    behind those that wait.
+
+    Returns:
+        The rows no journal file took: lost when every write attempt
+        failed, and for the caller to write when it made none yet.
     """
+    unjournalled: list[tuple[str, str, float, str]] = []
     by_origin: dict[str, list[tuple[str, str, float, str]]] = {}
     for row in batch:
         by_origin.setdefault(row[3], []).append(row)
@@ -7778,12 +7853,8 @@ def _journal_failed_events(
             ]
             try:
                 with _journal_file_lock(sidecar, timeout=_JOURNAL_APPEND_TIMEOUT_S) as locked:
-                    if locked:
-                        if _journal_spills(sidecar):
-                            _claim_journal_rows(sidecar)
-                        prefix = _torn_tail_prefix(sidecar)
-                        with open(sidecar, "a", encoding="utf-8") as stream:
-                            stream.writelines([prefix, *lines])
+                    if locked and _claim_journal_rows(sidecar, only_spilled=True):
+                        _append_journal_lines(sidecar, lines)
                         target = sidecar
                     else:
                         target = _spill_journal_lines(sidecar, lines)
@@ -7793,11 +7864,43 @@ def _journal_failed_events(
                     len(rows), target, attempts, exc_info=attempts > 0,
                 )
             except OSError:
-                logger.error(
-                    "dropping %d chat events after %d failed write attempts "
-                    "(sidecar %s also unwritable)",
-                    len(rows), attempts, sidecar, exc_info=True,
-                )
+                unjournalled += rows
+                if attempts:
+                    logger.error(
+                        "dropping %d chat events after %d failed write attempts "
+                        "(sidecar %s also unwritable)",
+                        len(rows), attempts, sidecar, exc_info=True,
+                    )
+                else:
+                    logger.warning(
+                        "%d chat events not journalled in %s: written ahead of the "
+                        "rows that wait there", len(rows), sidecar, exc_info=True,
+                    )
+    return unjournalled
+
+
+def _append_journal_lines(sidecar: str, lines: list[str]) -> None:
+    """Append *lines* to the live *sidecar*, all of them or none.
+
+    A write that fails part-way (a full disk, a file size limit) may
+    have appended whole lines; the rows of a failed append are the
+    caller's to write, and lines left here would be replayed behind
+    them, twice in the transcript.  The file is cut back to its length
+    before the append once it is closed: the close writes what the
+    failed write left buffered.  Caller holds :func:`_journal_file_lock`.
+
+    Raises:
+        OSError: When the lines could not be appended.
+    """
+    prefix = _torn_tail_prefix(sidecar)
+    length = os.path.getsize(sidecar) if os.path.exists(sidecar) else 0
+    try:
+        with open(sidecar, "a", encoding="utf-8") as stream:
+            stream.writelines([prefix, *lines])
+    except OSError:
+        if os.path.exists(sidecar):
+            os.truncate(sidecar, length)
+        raise
 
 
 def _replay_failed_events() -> None:
@@ -7829,25 +7932,26 @@ def _replay_failed_events() -> None:
     replay such a mixture chronologically.  Claimed names are still
     discovered by :func:`_journal_has_pending_rows` and
     :func:`_claim_journal_snapshots`, so nothing is lost.  The loop
-    also stops at the first failure: replay fails only when the
-    database refuses the write, so every later (newer) snapshot would
-    fail too — and committing a newer snapshot before an older one
-    retries would hand newer rows the lower seqs.
+    also stops at the first failure (the database refuses the write,
+    or the snapshot cannot be read): committing a newer snapshot
+    before an older one retries would hand newer rows the lower seqs.
 
     A snapshot still under the database's legacy name is given its new
     one first (:func:`_adopt_legacy_journal_snapshots`): the adoption a
     new connection left to the legacy replayer holding the lock is
-    tried again here, on the connection the thread has.
+    tried again here, on the connection the thread has.  While it
+    cannot be adopted nothing is replayed: its rows are older than
+    every row journalled under the new name.
     """
     current_path = _current_db_path()
-    _adopt_legacy_journal_snapshots(None, current_path)
     path = _failed_events_path(current_path)
     if not _journal_has_pending_rows(path):
         # The overwhelmingly common case: nothing ever failed to write.
         # Checked before locking so a healthy database never pays for
         # the lock file or the lock itself.
         return
-    locked_call(_journal_lock, _replay_journal_files, path)
+    if _adopt_legacy_journal_snapshots(None, current_path):
+        locked_call(_journal_lock, _replay_journal_files, path)
 
 
 def _replay_journal_files(path: str) -> None:
@@ -7867,18 +7971,30 @@ def _replay_journal_files(path: str) -> None:
 def _journal_has_pending_rows(path: str) -> bool:
     """Return True when a journal, a spill or an unfinished snapshot exists.
 
+    A snapshot still under the database's legacy name is one
+    (:func:`_adopt_legacy_journal_snapshots`): a row written live while
+    its replayer of the previous version holds it would order before
+    its rows for good.  So is whatever a journal directory that cannot
+    be listed holds: its rows are unknown, not absent, and a row (or a
+    stub transcript, :func:`_write_stub_transcript`) written as if
+    there were none would land ahead of them.
+
     Args:
         path: The live sidecar path for the active database.
     """
-    if os.path.exists(path):
-        return True
-    directory = os.path.dirname(path) or "."
     base = os.path.basename(path)
-    prefixes = (base + _JOURNAL_CONSUMED_SUFFIX, base + _SPILL_SUFFIX)
+    prefixes = (
+        base + _JOURNAL_CONSUMED_SUFFIX,
+        base + _SPILL_SUFFIX,
+        _failed_events_path(_LEGACY_DB_NAME) + _JOURNAL_CONSUMED_SUFFIX,
+    )
     try:
-        return any(name.startswith(prefixes) for name in os.listdir(directory))
-    except OSError:  # pragma: no cover — unreadable journal directory
+        names = os.listdir(os.path.dirname(path) or ".")
+    except FileNotFoundError:  # no journal directory, so no journal
         return False
+    except OSError:
+        return True
+    return any(name == base or name.startswith(prefixes) for name in names)
 
 
 def _claim_journal_snapshots(path: str) -> list[str]:
@@ -7925,26 +8041,42 @@ def _claim_journal_snapshots(path: str) -> list[str]:
     )
 
 
-def _claim_journal_rows(path: str) -> None:
+def _claim_journal_rows(path: str, only_spilled: bool = False) -> bool:
     """Rename the live sidecar at *path*, then its spill files, into claimed snapshots.
 
     The spills (:func:`_spill_journal_lines`) were written while a peer
     held the lock, after every row then in the live sidecar, so they
     get the claim keys right behind it, oldest spill first; rows this
     process appends to the fresh sidecar afterwards sort after them
-    all.  Caller holds :func:`_journal_file_lock`.
+    all.  The claim stops at the first file it cannot rename, and
+    before the first when the spills cannot be listed: a younger file
+    claimed past an older one would get the lower key and be replayed
+    ahead of it for good.  Caller holds :func:`_journal_file_lock`.
 
     Args:
         path: The live sidecar path for the active database.
+        only_spilled: Claim nothing where there is no spill: the live
+            sidecar then keeps taking the appends.
+
+    Returns:
+        False when a file is left unclaimed.  Rows appended to the live
+        sidecar now would be replayed ahead of the spills that wait.
     """
     directory = os.path.dirname(path) or "."
     prefix = os.path.basename(path) + _JOURNAL_CONSUMED_SUFFIX
-    pending = [path] if os.path.exists(path) else []
-    for source in pending + _journal_spills(path):
-        try:
-            os.replace(source, _new_snapshot_path(directory, prefix))
-        except OSError:  # pragma: no cover — unrenamable journal
-            logger.warning("could not claim journal %s", source, exc_info=True)
+    try:
+        spills = _journal_spills(path)
+        if only_spilled and not spills:
+            return True
+        for source in (path, *spills):
+            try:
+                os.replace(source, _new_snapshot_path(directory, prefix))
+            except FileNotFoundError:  # no live sidecar
+                pass
+    except OSError:
+        logger.warning("could not claim the journal rows of %s", path, exc_info=True)
+        return False
+    return True
 
 
 def _parse_claim_key(name: str, prefix: str) -> int | None:
@@ -7979,16 +8111,19 @@ def _next_claim_key(directory: str, prefix: str) -> int:
 
     Starts from ``time.time_ns()`` and bumps past any existing key, so
     the sequence stays strictly increasing even across a wall-clock
-    step backwards.  Caller holds :func:`_journal_file_lock`.
+    step backwards.  Caller holds :func:`_journal_file_lock`, or stamps
+    a spill (:func:`_spill_journal_lines`), which is written without
+    the lock and only has to sort behind the spills already there.
 
     Args:
         directory: The journal directory.
-        prefix: The live sidecar basename plus the consumed suffix.
+        prefix: The live sidecar basename plus the consumed suffix, or
+            plus :data:`_SPILL_SUFFIX` for a spill's stamp.
     """
     key = time.time_ns()
     try:
         names = os.listdir(directory)
-    except OSError:  # pragma: no cover — unreadable journal directory
+    except OSError:  # unreadable journal directory: the clock alone orders the key
         return key
     for name in names:
         if not name.startswith(prefix):
@@ -8014,7 +8149,7 @@ def _snapshot_order_key(snapshot: str, prefix: str) -> tuple[int, int, str]:
         sidecar's first append.  The path tie-breaks (only reachable
         between legacy names on a coarse-timestamp filesystem, where
         no chronology survives at all).  A vanished file sorts first;
-        replay tolerates it (an unreadable snapshot is skipped).
+        replay tolerates it (a snapshot that is gone is skipped).
     """
     try:
         mtime = os.stat(snapshot).st_mtime_ns
@@ -8032,8 +8167,12 @@ def _replay_journal_snapshot(snapshot: str) -> bool:
 
     Returns:
         True when the snapshot was replayed (or held nothing usable)
-        and removed; False when the database still refuses the write,
-        in which case the snapshot is kept for the next attempt.
+        and removed, or is gone already; False when it cannot be read
+        or the database still refuses the write, in which case the
+        snapshot is kept for the next attempt and stops the replay: a
+        newer snapshot committed before it would take the lower seqs.
+        One that cannot be read holds nothing back once an earlier
+        replay has committed it (:func:`_replay_committed`).
 
     Exactly-once: the SQLite commit and the file unlink cannot be
     atomic, so the batch is committed together with a marker row in
@@ -8041,6 +8180,11 @@ def _replay_journal_snapshot(snapshot: str) -> bool:
     A crash (or unlink failure) between the two steps leaves the file
     behind, but the next replayer finds the marker and only removes
     the file — the events are never inserted twice.
+
+    A line that can never be written is skipped like one that cannot
+    be parsed: a string SQLite cannot bind (a lone surrogate) would
+    fail the batch at every replay and hold back every later event
+    behind it (:func:`_persist_batch_with_retry`).
     """
     try:
         # errors="replace": a damaged block is a malformed line, skipped
@@ -8050,24 +8194,32 @@ def _replay_journal_snapshot(snapshot: str) -> bool:
         # queued.
         with open(snapshot, encoding="utf-8", errors="replace") as stream:
             lines = stream.read().splitlines()
-    except OSError:  # pragma: no cover — unreadable snapshot
+    except FileNotFoundError:
         return True
+    except OSError:
+        logger.warning("journal snapshot %s cannot be read; keeping it", snapshot, exc_info=True)
+        return _replay_committed(os.path.basename(snapshot))
     batch: list[tuple[str, str, float, str]] = []
+    stub = True  # every row is a stub transcript's (:func:`_write_stub_transcript`)
     for line in lines:
         try:
             record = json.loads(line)
-            batch.append((
+            row = (
                 str(record["task_id"]),
                 str(record["event_json"]),
                 _safe_float(record["timestamp"], 0.0),
                 str(record["origin_db_path"]),
-            ))
+            )
+            for bound in (row[0], row[1], _charge_key(row[1]) or ""):
+                bound.encode()
+            batch.append(row)
+            stub = stub and record.get("stub") is True
         except Exception:
             logger.warning("skipping malformed journal line", exc_info=True)
     marker = os.path.basename(snapshot)
     if batch:
         try:
-            _write_event_batch(batch, replay_marker=marker)
+            _write_event_batch(batch, replay_marker=marker, stub=stub)
             _refresh_finished_rows({tid for tid, _ev, _ts, _op in batch})
         except Exception:
             logger.warning(
@@ -8135,6 +8287,26 @@ def _refresh_finished_row_locked(
     _refloor_killed_chain(db, task_id)
 
 
+def _replay_committed(marker: str) -> bool:
+    """Whether an earlier replay committed the snapshot *marker* names.
+
+    ``False`` when the database cannot tell: the snapshot then counts
+    as one still to replay.
+
+    Args:
+        marker: The snapshot's basename, as stored by
+            :func:`_write_event_batch_locked`.
+    """
+    try:
+        db = _get_db()
+        with _rw_lock.read_lock():
+            return db.execute(
+                "SELECT 1 FROM replayed_journals WHERE snapshot = ?", (marker,)
+            ).fetchone() is not None
+    except sqlite3.Error:
+        return False
+
+
 def _delete_replay_marker(marker: str) -> None:
     """Prune *marker* from ``replayed_journals`` (best-effort).
 
@@ -8169,11 +8341,18 @@ def _is_active_db(origin_db_path: str) -> bool:
     (Windows, or a user deleted it) the old name is accepted as long as
     no file exists under it -- an actual ``sorcar.db`` beside the active
     database is an unrelated database, not its former name.
+
+    A string that is no path at all (an embedded NUL or a lone
+    surrogate, in a damaged journal row) names no database: raising
+    for it failed the row's whole batch at every replay.
     """
     current_path = _current_db_path()
     if origin_db_path == current_path:
         return True
-    origin = os.path.realpath(origin_db_path)
+    try:
+        origin = os.path.realpath(origin_db_path)
+    except ValueError:
+        return False
     if origin == os.path.realpath(current_path):
         return True
     legacy_path = os.path.join(os.path.dirname(current_path), _LEGACY_DB_NAME)
@@ -8183,6 +8362,7 @@ def _is_active_db(origin_db_path: str) -> bool:
 def _write_event_batch(
     batch: list[tuple[str, str, float, str]],
     replay_marker: str | None = None,
+    stub: bool = False,
 ) -> None:
     """Persist a batch of (task_id, event_json, timestamp, origin_db_path) rows.
 
@@ -8198,6 +8378,9 @@ def _write_event_batch(
             basename; committed with the rows so a replay is
             exactly-once (see :func:`_replay_journal_snapshot`).
             ``None`` on the ordinary event-writer path.
+        stub: The rows are a stub transcript
+            (:func:`_write_stub_transcript`): those of a task that has
+            a transcript event by now are not inserted.
     """
     batch = [row for row in batch if _is_active_db(row[3])]
     if not batch:
@@ -8205,7 +8388,9 @@ def _write_event_batch(
     db = _get_db()
     task_ids = {tid for (tid, _ej, _ts, _op) in batch}
     with _rw_lock.write_lock():
-        locked_call(_caches_lock, _write_event_batch_retrying, db, batch, task_ids, replay_marker)
+        locked_call(
+            _caches_lock, _write_event_batch_retrying, db, batch, task_ids, replay_marker, stub,
+        )
 
 
 def _write_event_batch_retrying(
@@ -8213,6 +8398,7 @@ def _write_event_batch_retrying(
     batch: list[tuple[str, str, float, str]],
     task_ids: set[str],
     replay_marker: str | None,
+    stub: bool,
 ) -> None:
     """Write *batch*, retrying once after a cross-process seq collision.
 
@@ -8224,7 +8410,7 @@ def _write_event_batch_retrying(
     """
     try:
         try:
-            _write_event_batch_locked(db, batch, task_ids, replay_marker)
+            _write_event_batch_locked(db, batch, task_ids, replay_marker, stub)
         except sqlite3.IntegrityError:
             # ``idx_ev_task_seq`` refused a duplicate ``(task_id,
             # seq)``: another PROCESS (journal replay from a CLI run,
@@ -8233,7 +8419,7 @@ def _write_event_batch_retrying(
             # from the database and retry ONCE; a second refusal is a
             # real error and propagates like any other failure.
             _drop_event_caches(task_ids)
-            _write_event_batch_locked(db, batch, task_ids, replay_marker)
+            _write_event_batch_locked(db, batch, task_ids, replay_marker, stub)
     except BaseException:
         _drop_event_caches(task_ids)
         raise
@@ -8260,6 +8446,7 @@ def _write_event_batch_locked(
     batch: list[tuple[str, str, float, str]],
     task_ids: set[str],
     replay_marker: str | None = None,
+    stub: bool = False,
 ) -> None:
     """Insert *batch* inside one explicit transaction.
 
@@ -8281,6 +8468,17 @@ def _write_event_batch_locked(
     journal still holds (its replay deferred behind a peer's lock), so
     a retry of the same key queues it again; the two copies meet here,
     inside the database's write lock, whichever is replayed first.
+
+    With *stub*, the rows are a stub transcript
+    (:func:`_write_stub_transcript`): those of a task that has a
+    transcript event by now are dropped, in the transaction that
+    would insert them, so a transcript that landed meanwhile (the
+    journalled rows the stub waited behind) is never shown twice.
+    The seqs of the ones written are noted with them, and a replayed
+    batch that brings what the task did record deletes them
+    (:func:`_drop_disproved_stubs`): a stub can be written ahead of
+    the rows it should have waited behind
+    (:func:`_write_stub_transcript`).
     """
     with _immediate_txn(db):
         if replay_marker is not None:
@@ -8295,6 +8493,9 @@ def _write_event_batch_locked(
                 "VALUES (?, ?)",
                 (replay_marker, time.time()),
             )
+        if stub:
+            recorded = {tid for tid in task_ids if _has_transcript_events(db, tid)}
+            batch = [row for row in batch if row[0] not in recorded]
         for tid in task_ids:
             if tid not in _next_seq_cache:
                 exists = db.execute(
@@ -8308,6 +8509,10 @@ def _write_event_batch_locked(
                     (tid,),
                 ).fetchone()
                 _next_seq_cache[tid] = row["next_seq"] if row else 0
+        if replay_marker is not None and not stub:
+            # After the seqs above were read: the rows that replace a
+            # stub take higher seqs than it had, so no seq is reused.
+            _drop_disproved_stubs(db, batch)
         rows: list[tuple[str, int, str, float]] = []
         charged: set[tuple[str, str]] = set()
         for tid, ev_json, ts, _op in batch:
@@ -8326,6 +8531,15 @@ def _write_event_batch_locked(
             "VALUES (?, ?, ?, ?)",
             rows,
         )
+        if stub:
+            spans: dict[str, tuple[int, int]] = {}
+            for tid, seq, _ev_json, _ts in rows:
+                spans[tid] = (spans.get(tid, (seq, seq))[0], seq)
+            db.executemany(
+                "INSERT OR REPLACE INTO stub_transcripts (task_id, first_seq, last_seq) "
+                "VALUES (?, ?, ?)",
+                [(tid, first, last) for tid, (first, last) in spans.items()],
+            )
         to_mark = [
             tid for tid in task_ids
             if tid in _next_seq_cache and tid not in _marked_has_events
@@ -8338,6 +8552,53 @@ def _write_event_batch_locked(
                 to_mark,
             )
             _marked_has_events.update(to_mark)
+
+
+def _drop_disproved_stubs(
+    db: sqlite3.Connection, batch: list[tuple[str, str, float, str]],
+) -> None:
+    """Delete the stub transcript of each task a replayed *batch* has the recording of.
+
+    A stub is the prompt and the result of a task that recorded none.
+    It is written ahead of journalled rows where it cannot wait behind
+    them (:func:`_write_stub_transcript`), and a replayed ``prompt`` or
+    ``result`` event of its task then shows that the task did record
+    its own: the stub's rows go in the transaction that inserts them,
+    with the first piece kept of the transcript that held the stub.
+    Rows of another kind leave a stub alone: the totals of a late
+    charge (:func:`usage_totals_event`) follow a stub that is right.
+    Caller holds the write transaction.
+
+    Args:
+        db: The connection holding the write transaction.
+        batch: The replayed ``(task_id, event_json, timestamp,
+            origin_db_path)`` rows, none of them a stub's.
+    """
+    task_ids = sorted({row[0] for row in batch})
+    stubs = {
+        row[0]: (row[1], row[2])
+        for row in db.execute(
+            "SELECT task_id, first_seq, last_seq FROM stub_transcripts "
+            f"WHERE task_id IN ({','.join('?' * len(task_ids))})",
+            task_ids,
+        )
+    }
+    for task_id, event_json, _ts, _origin in batch:
+        if task_id not in stubs:
+            continue
+        try:
+            event = json.loads(event_json)
+        except (ValueError, TypeError, RecursionError):
+            continue
+        if not isinstance(event, dict) or event.get("type") not in ("prompt", "result"):
+            continue
+        first, last = stubs.pop(task_id)
+        db.execute(
+            "DELETE FROM events WHERE task_id = ? AND seq BETWEEN ? AND ?",
+            (task_id, first, last),
+        )
+        db.execute("DELETE FROM stub_transcripts WHERE task_id = ?", (task_id,))
+        db.execute("DELETE FROM first_pieces WHERE task_id = ?", (task_id,))
 
 
 def _queue_chat_event(
@@ -8549,48 +8810,107 @@ def _task_has_transcript_events(task_id: str) -> bool:
     Flushes the asynchronous event queue first so events enqueued by a
     recording printer (which land on the events table via the background
     writer) are visible before the check.  The run's single
-    ``task_settings`` metadata event, which is broadcast (and
-    persisted) BEFORE the agent produces any output, is ignored.  Used
+    ``task_settings`` metadata event and the ``attachments`` event of
+    the files it was sent with, which are broadcast (and persisted)
+    BEFORE the agent produces any output, are ignored.  Used
     by :meth:`ChatSorcarAgent._persist_replay_events_if_missing` to
     decide whether it must synthesize a minimal replayable event stream
     (prompt + result) for a run that happened outside a chat page —
     without a recording printer that would have persisted the live
     event stream; a run that failed right after allocation must still
-    get its synthesized events even though the metadata event already
-    exists.
+    get its synthesized events even though the metadata events already
+    exist.
 
     Args:
         task_id: Stable ``task_history`` row id.
 
     Returns:
-        ``True`` if at least one persisted event is not a
-        ``task_settings`` event.
+        ``True`` if at least one persisted event is neither a
+        ``task_settings`` or ``attachments`` event nor a charge record.
     """
     _flush_chat_events(task_id)
     db = _get_db()
     with _rw_lock.read_lock():
-        # Read lazily: a transcript's first rows settle it, and a run's
-        # metadata rows (its settings, the charges of its decide/talk and
-        # review calls) are not bounded, so no window of them is proof.
-        rows = db.execute(
-            "SELECT event_json FROM events WHERE task_id = ? ORDER BY seq ASC", (task_id,)
-        )
-        for row in rows:
-            try:
-                event = json.loads(row["event_json"])
-            except (json.JSONDecodeError, TypeError):
-                return True
-            if not isinstance(event, dict):
-                return True
-            # Metadata, not transcript: the run's settings, and the charge
-            # records of its model calls outside the agent loop
-            # (_record_model_charge: commit message, talk, decide).
-            if event.get("type") == "task_settings" or (
-                event.get("type") == "gate_stage" and event.get("stage") == "charge"
-            ):
-                continue
+        return _has_transcript_events(db, task_id)
+
+
+def _has_transcript_events(db: sqlite3.Connection, task_id: str) -> bool:
+    """The check of :func:`_task_has_transcript_events`; caller holds ``_rw_lock``.
+
+    A row that cannot be decoded counts as a transcript event: what
+    it is cannot be told, and a stub must not be written beside one.
+    """
+    # Read lazily: a transcript's first rows settle it, and a run's
+    # metadata rows (its settings, the charges of its decide/talk and
+    # review calls) are not bounded, so no window of them is proof.
+    rows = db.execute(
+        "SELECT event_json FROM events WHERE task_id = ? ORDER BY seq ASC", (task_id,)
+    )
+    for row in rows:
+        try:
+            event = json.loads(row["event_json"])
+        except (ValueError, TypeError, RecursionError):
             return True
+        if not isinstance(event, dict):
+            return True
+        # Metadata, not transcript: the run's settings, the files it
+        # was sent with, and the charge records of its model calls
+        # outside the agent loop (_record_model_charge: commit
+        # message, talk, decide).
+        if event.get("type") in ("task_settings", "attachments") or (
+            event.get("type") == "gate_stage" and event.get("stage") == "charge"
+        ):
+            continue
+        return True
     return False
+
+
+def _write_stub_transcript(batch: list[tuple[str, str, float, str]]) -> None:
+    """Persist *batch* as the transcript of a task that recorded none.
+
+    The rows of a task that has a transcript event by now are not
+    written (:func:`_write_event_batch_locked`), so a caller that found
+    none (:func:`_task_has_transcript_events`) never shows an exchange
+    twice.  It found none in the database, which is the whole answer
+    only once the journal is empty: while a replay is deferred (a peer
+    process holds the journal lock, or the database refuses the rows)
+    the transcript the task recorded may still wait there.  The stub is
+    then journalled behind those rows, in a spill file of its own that
+    the next replay claims after them (:func:`_claim_journal_rows`) and
+    writes under the same condition (:func:`_replay_journal_snapshot`).
+    A stub no spill can take (a directory that cannot be written, a
+    process out of file descriptors) is written now after all, rather
+    than failing the final save that makes it, and one spilled into a
+    directory that cannot be listed is stamped by the clock alone
+    (:func:`_next_claim_key`), which may order it ahead of the
+    recording.  Either way the stub is written first and stays only
+    until the replay brings the prompt or the result its task
+    recorded (:func:`_drop_disproved_stubs`).
+
+    Args:
+        batch: The stub's ``(task_id, event_json, timestamp,
+            origin_db_path)`` rows.
+    """
+    sidecar = _failed_events_path(_current_db_path())
+    if _journal_has_pending_rows(sidecar):
+        try:
+            _spill_journal_lines(sidecar, [
+                json.dumps({
+                    "task_id": task_id,
+                    "event_json": event_json,
+                    "timestamp": timestamp,
+                    "origin_db_path": origin,
+                    "stub": True,
+                }) + "\n"
+                for task_id, event_json, timestamp, origin in batch
+            ])
+            return
+        except OSError:
+            logger.warning(
+                "stub transcript not journalled in %s: written ahead of the rows "
+                "that wait there", sidecar, exc_info=True,
+            )
+    _write_event_batch(batch, stub=True)
 
 
 def _select_event_rows(
@@ -8657,17 +8977,21 @@ def _decode_event_row(r: sqlite3.Row) -> dict[str, object] | None:
 
     The event dict has its ``_timestamp`` field injected from the
     row's ``events.timestamp`` column.  A row whose ``event_json``
-    fails to decode yields ``None`` (logged at DEBUG level).
+    fails to decode yields ``None`` (logged at DEBUG level), whatever
+    decoding it raises: a BLOB that is not UTF-8 and a number past the
+    int conversion limit are plain ``ValueError``, a text nested too
+    deep a ``RecursionError``.  Raising on one row hid the task's
+    whole transcript.
     """
-    if r["event_json"] is None:
-        ev = _clipped_event_row(r["big_type"], r["big_text"], r["big_rest"], r["size"])
-        if ev is not None:
-            ev["_timestamp"] = r["timestamp"]
-        return ev
     try:
-        ev = json.loads(r["event_json"])
+        if r["event_json"] is None:
+            ev = _clipped_event_row(r["big_type"], r["big_text"], r["big_rest"], r["size"])
+            if ev is None:
+                return None
+        else:
+            ev = json.loads(r["event_json"])
         ev["_timestamp"] = r["timestamp"]
-    except (json.JSONDecodeError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         logger.debug("Exception caught", exc_info=True)
         return None
     return cast("dict[str, object]", ev)
@@ -8776,12 +9100,15 @@ def _scan_task_events(task_id: str, upto: int) -> list[sqlite3.Row]:
     what loading the transcript costs the database and sends nothing
     of it on.
 
+    Nothing is flushed here: the stamp *upto* comes from was read
+    behind the flush (:func:`_task_events_stamp`), and an event
+    queued since lies past *upto*, outside the scan.
+
     Args:
         task_id: Primary key of the ``task_history`` row.
         upto: The ``seq`` of the last event to scan: the last of the
             state the scan is of (:func:`_task_events_stamp`).
     """
-    _flush_chat_events(task_id)
     db = _get_db()
     with _rw_lock.read_lock():
         return db.execute(_EVENT_SCAN_SQL, (MAX_EVENT_ROW_CHARS, task_id, upto)).fetchall()
@@ -8954,7 +9281,7 @@ def _events_session_dict(
 def _load_events_session_row(
     where_sql: str,
     params: tuple[object, ...],
-    with_events: bool = True,
+    with_events: bool,
 ) -> dict[str, object] | None:
     """Load one ``task_history`` row and its events as a session dict.
 
@@ -8986,14 +9313,14 @@ def _load_events_session_row(
 
 def _load_latest_chat_events_by_chat_id(
     chat_id: str,
-    with_events: bool = True,
     visible: _RowFilter = _EVERY_ROW,
 ) -> dict[str, object] | None:
-    """Load the latest task and its events for a chat session.
+    """Load the latest task of a chat session, without its events.
 
     Finds the most recent NON-sub-agent task in the given chat session
-    that *visible* keeps and returns its task description string and
-    recorded events.
+    that *visible* keeps and returns its row as a session dict.  Its
+    events are read by its id (:func:`_load_chat_events_by_task_id`,
+    or in pieces: ``server/lazy_replay.py``).
     Sub-agent rows (``extra.subagent`` present, identified by a
     non-NULL ``parent_task_id`` column) share the parent's ``chat_id``
     and are persisted AFTER the parent row, so a chat-id-only lookup
@@ -9005,8 +9332,6 @@ def _load_latest_chat_events_by_chat_id(
 
     Args:
         chat_id: The string chat session identifier.
-        with_events: ``False`` skips the events table (``events`` is
-            then ``[]``).
         visible: The rows the asker may see
             (``kiss.server.access.visible_tasks_sql``): the chat is
             shown task by task, so its latest task is the latest of
@@ -9014,8 +9339,8 @@ def _load_latest_chat_events_by_chat_id(
 
     Returns:
         A dict with ``task`` (str), ``task_id`` (str), ``events``
-        (list of event dicts), ``chat_id`` (str), and ``extra`` (str,
-        JSON metadata), or ``None`` if chat_id is ``""`` or has no
+        (``[]``), ``chat_id`` (str), and ``extra`` (str, JSON
+        metadata), or ``None`` if chat_id is ``""`` or has no
         non-sub-agent task among the visible ones.
     """
     if not chat_id:
@@ -9025,7 +9350,7 @@ def _load_latest_chat_events_by_chat_id(
         f"WHERE chat_id = ? AND {NOT_SUBAGENT} {visible_sql}"
         "ORDER BY timestamp DESC, rowid DESC LIMIT 1",
         (chat_id, *visible_params),
-        with_events,
+        False,
     )
 
 
@@ -9122,11 +9447,8 @@ def _load_all_chat_events_by_chat_id(
     return out, truncated
 
 
-def _load_subagent_rows_by_parent_task_id(
-    parent_task_id: str,
-    with_events: bool = True,
-) -> list[dict[str, object]]:
-    """Return persisted sub-agent rows whose parent is *parent_task_id*.
+def _load_subagent_rows_by_parent_task_id(parent_task_id: str) -> list[dict[str, object]]:
+    """Return persisted sub-agent rows whose parent is *parent_task_id*, without their events.
 
     Used by :meth:`AgentServer._replay_session` when the user clicks
     a parent task in the history sidebar: every sub-agent fanned out
@@ -9140,25 +9462,19 @@ def _load_subagent_rows_by_parent_task_id(
     ``extra`` payload's ``subagent`` object is synthesized back from
     this column by :func:`_row_to_extra_json`).
 
-    Each sub-agent's events are fetched under their own read lock and
-    decoded outside it, as :func:`_load_all_chat_events_by_chat_id`
-    does: the lock is writer-preferring, and one hold across a parent's
-    147 sub-agents once kept the event writer, and every flush waiting
-    for it, out for the whole load.
+    The sub-agent tabs are being announced, their transcripts
+    deferred: each is read by its task id when its tab asks for it.
 
     Args:
         parent_task_id: Primary key (32-hex UUID TEXT id) of the
             parent ``task_history`` row.
-        with_events: ``False`` skips the events table (every row's
-            ``events`` is then ``[]``): the sub-agent tabs are being
-            announced, their transcripts deferred.
 
     Returns:
         List of dicts ordered by ``rowid`` ASC (the order in which
         the parent enqueued sub-agents).  Each dict has ``task_id``
         (str, the row's UUID TEXT id), ``task`` (str), ``chat_id``
-        (str), ``events`` (list of event dicts), and ``extra`` (str,
-        JSON metadata synthesized by :func:`_row_to_extra_json`).
+        (str), ``events`` (``[]``), and ``extra`` (str, JSON metadata
+        synthesized by :func:`_row_to_extra_json`).
         Empty list when no sub-agent rows exist.
     """
     if not isinstance(parent_task_id, str) or not parent_task_id:
@@ -9170,14 +9486,7 @@ def _load_subagent_rows_by_parent_task_id(
             + "WHERE parent_task_id = ? ORDER BY rowid ASC",
             (parent_task_id,),
         ).fetchall()
-    sessions: list[dict[str, object]] = []
-    for row in rows:
-        event_rows: list[sqlite3.Row] = []
-        if with_events:
-            with _rw_lock.read_lock():
-                event_rows = _select_event_rows(db, str(row["id"]))
-        sessions.append(_events_session_dict(row, event_rows))
-    return sessions
+    return [_events_session_dict(row, []) for row in rows]
 
 
 def _get_adjacent_task_by_chat_id(
@@ -9409,25 +9718,18 @@ def _store_chat_context(
         _chat_context_text_cache[chat_id] = (text, db, version)
 
 
-def _load_model_usage() -> dict[str, int]:
-    """Return model usage counts as ``{model_name: count}``."""
-    db = _get_db()
-    with _rw_lock.read_lock():
-        rows = db.execute("SELECT model, count FROM model_usage").fetchall()
-        return {r["model"]: r["count"] for r in rows}
+def _load_model_usage() -> dict[str, tuple[int, float]]:
+    """Return each picked model's ``(pick count, epoch seconds of its last pick)``.
 
-
-def _load_model_last_used() -> dict[str, float]:
-    """Return when each model was picked last as ``{model_name: epoch seconds}``.
-
-    A model picked only before picks were dated is absent.
+    Both come from one read of the model's row, so the pair is one the
+    table held: a pick another process commits meanwhile shows whole
+    or not at all, never dated but uncounted.  The date is ``0`` for a
+    model picked only before picks were dated.
     """
     db = _get_db()
     with _rw_lock.read_lock():
-        rows = db.execute(
-            "SELECT model, last_used FROM model_usage WHERE last_used > 0"
-        ).fetchall()
-        return {r["model"]: r["last_used"] for r in rows}
+        rows = db.execute("SELECT model, count, last_used FROM model_usage").fetchall()
+        return {r["model"]: (r["count"], r["last_used"] or 0) for r in rows}
 
 
 def _load_last_model() -> str:
@@ -9520,3 +9822,13 @@ def _record_file_usage(path: str) -> None:
         "ON CONFLICT(path) DO UPDATE SET count = count + 1, last_used = ?",
         (path,),
     )
+
+
+# The private stores whose SQL runs on every connection (_open_db_connection)
+# are loaded with this module, on the thread that imports it, so that no
+# thread loads them while it opens its connection: a Stop that lands inside
+# an import leaks the import system's lock, and every thread that connects
+# afterwards would wait for it for the life of the process.  At the end of
+# the file because both stores import names from it.
+singularity.module("userchat.groups_store")
+singularity.module("multiuser.shares_store")

@@ -10,6 +10,7 @@ The tests write the files fixers would write and run the command on them.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -18,6 +19,7 @@ from typing import Any
 import pytest
 
 from kiss.scripts import findings_report
+from kiss.tests.conftest import posix_only
 
 FIXED = {
     "file": "src/kiss/core/a.py", "line": 12, "kind": "bug", "status": "fixed",
@@ -71,11 +73,12 @@ def test_the_report_counts_and_lists_every_finding_open_ones_first(
     assert capsys.readouterr().out == report
     assert findings_report.main([str(empty)]) == 0
     assert "<p>0 findings: 0 open, 0 fixed, 0 rejected.</p>" in capsys.readouterr().out
-    # A report that cannot be written is one line of error, like a file that cannot be read.
-    unwritable = tmp_path / "absent" / "report.html"
+    # A report that cannot be written (its folder is a file) is one line of error, like a
+    # file that cannot be read.
+    unwritable = first / "report.html"
     assert findings_report.main([str(first), "-o", str(unwritable)]) == 1
     error = capsys.readouterr().err
-    assert error.startswith(f"findings-report: {unwritable}: ") and "No such file" in error
+    assert error.startswith(f"findings-report: {unwritable}: ") and "exists" in error
     assert len(error.splitlines()) == 1
 
 
@@ -123,6 +126,48 @@ def test_a_malformed_line_is_named_and_no_report_is_written(
         "15: summary is not one line of text",
     ]
     assert errors[-1].startswith(f"findings-report: {missing}: ") and "No such file" in errors[-1]
+
+
+def test_a_field_that_utf8_cannot_hold_is_a_malformed_line_and_the_old_report_stays(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Audit K1-13: an escaped unpaired surrogate got past the checks and emptied the report."""
+    out = tmp_path / "report.html"
+    assert findings_report.main([str(_write(tmp_path / "fixer.jsonl", FIXED)), "-o", str(out)]) == 0
+    report = out.read_bytes()
+    # ``json.dumps`` escapes the surrogates: the lines are JSON, and UTF-8 text.
+    bad = _write(
+        tmp_path / "bad.jsonl", FIXED, FIXED | {"summary": "half a pair \ud800"},
+        FIXED | {"test": "\udfff"},
+    )
+    for arguments in ([str(bad), "-o", str(out)], [str(bad)]):
+        assert findings_report.main(arguments) == 1
+        streams = capsys.readouterr()
+        assert streams.out == "" and streams.err.splitlines() == [
+            f"findings-report: {bad}:2: summary holds an unpaired surrogate",
+            f"findings-report: {bad}:3: test holds an unpaired surrogate",
+        ]
+    assert out.read_bytes() == report
+    if sys.platform != "linux":
+        return  # a file name of bytes that are no UTF-8 is Linux's to allow
+    odd = Path(os.fsdecode(os.fsencode(tmp_path) + b"/fixer-\xff.jsonl"))
+    odd.write_text(json.dumps(FIXED) + "\n", encoding="utf-8")
+    assert findings_report.main([str(odd), "-o", str(out)]) == 0
+    assert "<td>fixer-?</td></tr>" in out.read_text(encoding="utf-8")
+
+
+@posix_only("Windows refuses to replace a file that is open")
+def test_a_reader_of_the_report_gets_all_of_the_one_it_opened(tmp_path: Path) -> None:
+    """Audit K1-13: the report was emptied and refilled in place, under whoever was reading it."""
+    one = _write(tmp_path / "one.jsonl", FIXED)
+    two = _write(tmp_path / "two.jsonl", FIXED, OPEN, REJECTED)
+    out = tmp_path / "report.html"
+    assert findings_report.main([str(one), "-o", str(out)]) == 0
+    report = out.read_text(encoding="utf-8")
+    with open(out, encoding="utf-8") as reader:
+        assert findings_report.main([str(two), "-o", str(out)]) == 0
+        assert reader.read() == report
+    assert "<p>3 findings: " in out.read_text(encoding="utf-8")
 
 
 def test_a_line_ends_at_a_newline_only(

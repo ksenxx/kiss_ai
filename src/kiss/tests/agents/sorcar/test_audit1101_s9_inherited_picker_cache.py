@@ -33,16 +33,19 @@ import threading
 import time
 import types
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
+from typing import cast
 
 import pytest
 
 from kiss.agents.sorcar import sea_commands, sea_settings
 from kiss.core.config import kiss_home
+from kiss.core.tool_interrupt import ToolCallInterrupted, inject_async_exception
 from kiss.tests.agents.sorcar.conftest import isolated_sea_registry
-from kiss.tests.server.pause import Pause
+from kiss.tests.server.pause import Pause, on_thread
 
 
 @pytest.fixture(autouse=True)
@@ -281,6 +284,87 @@ def test_a_parent_imported_the_ordinary_way_is_re_read_once_edited(
     assert parent.read_text(encoding="utf-8").endswith("return 1 == 0\n")
     assert sea_commands.model_sea(name) is None, "the parent's old bytecode was re-run"
     assert sea_commands.model_sea(name) is None, "the stale verdict was cached"
+
+
+def test_an_imported_mixin_that_registers_is_re_read_once_edited(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``class Child(Mixin, BaseSea)``, the mixin an ordinary class of an imported module that
+    defines ``register_as_model``: only the SEA classes among the bases were stamped and
+    re-executed, so an edit of the mixin alone left the picker on the old verdict for good
+    (audit S10-8).  A mixin edited to lose the method was then watched no longer, and the
+    method put back was never read (review S10-R5); put back while a lookup of the mixin
+    without it was under way, that lookup's answer was kept under the new text (S10-RR9)."""
+    folder = tmp_path / "seas"
+    module = f"mixin_{uuid.uuid4().hex[:8]}"
+    name = "mixedpicker"
+    child = folder / name / f"{name}_sea.py"
+    child.parent.mkdir(parents=True)
+    child.write_text(
+        "from kiss.agents.seas.base.base_sea import BaseSea\n"
+        f"from {module} import Mixin\n\n\n"
+        "class Child(Mixin, BaseSea):\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+    mixin = tmp_path / f"{module}.py"
+    source = "class Mixin:\n    def register_as_model(self):\n        return {}\n"
+    mixin.write_text(source.format(True), encoding="utf-8")
+    monkeypatch.delitem(sys.modules, module, raising=False)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    kiss_home().mkdir(parents=True, exist_ok=True)
+    (kiss_home() / "SEAS.md").write_text(f"{folder}\n", encoding="utf-8")
+    sea_commands.refresh_registry()
+    assert sea_commands.model_sea(name) == child
+    plain = "class Mixin:\n    pass\n"  # the method gone: ``BaseSea``'s answers
+    # Only the mixin changes: its answer in both directions, then the method goes and returns.
+    for text in (source.format(False), source.format(True), plain, source.format(True)):
+        mixin.write_text(text, encoding="utf-8")
+        expected = child if "True" in text else None
+        assert sea_commands.model_sea(name) == expected, "the mixin's old verdict was kept"
+        assert sea_commands.model_seas().get(name) == expected
+    # The method goes, and returns while a lookup has loaded the class without it.
+    mixin.write_text(plain, encoding="utf-8")
+    older = threading.Thread(target=sea_commands.model_sea, args=(name,), daemon=True)
+    with Pause(sea_commands._base_stamps.__code__, partial(on_thread, older)) as pause:
+        older.start()
+        assert pause.paused.wait(30)
+        mixin.write_text(source.format(True), encoding="utf-8")
+        assert sea_commands.model_sea(name) == child
+    older.join(30)
+    assert sea_commands.model_sea(name) == child, "the answer of the class without it was kept"
+    assert sea_commands.model_seas().get(name) == child
+
+
+def _saves(path: Path, text: str, _locals: dict[str, object]) -> bool:
+    """Save *text* to *path* on the entering thread; never hold it."""
+    path.write_text(text, encoding="utf-8")
+    return False
+
+
+def test_a_script_with_a_mixin_of_its_own_saved_during_its_load_is_read_again(
+    tmp_path: Path,
+) -> None:
+    """A mixin the script defines itself made the script one of the files its class derives
+    from, stamped as the file was after the load (the S10-8 fix): the verdict of the text
+    that ran was kept under the stamp of a save made meanwhile, for good.  The script keeps
+    the stamp read before it ran."""
+    name = "ownmixin"
+    script = tmp_path / "seas" / name / f"{name}_sea.py"
+    script.parent.mkdir(parents=True)
+    source = (
+        "from kiss.agents.seas.base.base_sea import BaseSea\n\n\n"
+        "class Mixin:\n    def register_as_model(self):\n        return {}\n\n\n"
+        "class Child(Mixin, BaseSea):\n    pass\n"
+    )
+    script.write_text(source.format(True), encoding="utf-8")
+    kiss_home().mkdir(parents=True, exist_ok=True)
+    (kiss_home() / "SEAS.md").write_text(f"{script.parent.parent}\n", encoding="utf-8")
+    sea_commands.refresh_registry()
+    saved = source.format(False)
+    with Pause(sea_commands._base_stamps.__code__, partial(_saves, script, saved)):
+        assert sea_commands.model_sea(name) == script  # the text that ran registers
+    assert sea_commands.model_sea(name) is None, "the save made during the load was never read"
 
 
 @pytest.mark.parametrize(
@@ -703,6 +787,508 @@ def test_an_imported_parent_re_executed_is_registered_under_its_name_while_it_ru
         refreshed = sys.modules[module].FIELDS
         monkeypatch.delitem(sys.modules, module)
         assert importlib.import_module(module).FIELDS == refreshed == ["required"]
+
+
+class _ReturnPause:
+    """Trace function of one thread: holds it where it first returns from *code* (enters it,
+    with *event* ``call``) in a frame *matching* accepts, until ``release`` is set."""
+
+    def __init__(
+        self, code: types.CodeType, matching: Callable[[types.FrameType], bool],
+        event: str = "return",
+    ) -> None:
+        self.code, self.matching, self.event = code, matching, event
+        self.paused, self.release = threading.Event(), threading.Event()
+
+    def __call__(self, frame: types.FrameType, event: str, arg: object) -> _ReturnPause:
+        if (event == self.event and frame.f_code is self.code and not self.paused.is_set()
+                and self.matching(frame)):
+            self.paused.set()
+            assert self.release.wait(10), "the held thread was never released"
+        return self
+
+
+class _DrainPause:
+    """Trace function of one thread: holds it as it enters the first call its refresh makes
+    once its modules ran through (the release of its import locks), until ``release`` is set."""
+
+    def __init__(self) -> None:
+        self.ran = False
+        self.paused, self.release = threading.Event(), threading.Event()
+
+    def __call__(self, frame: types.FrameType, event: str, arg: object) -> _DrainPause:
+        refresh = sea_settings.refresh_imported_module.__code__
+        if event == "return" and frame.f_code is sea_settings._replace_imported.__code__:
+            self.ran = True
+        elif (event == "call" and self.ran and not self.paused.is_set()
+                and frame.f_back is not None and frame.f_back.f_code is refresh):
+            self.paused.set()
+            assert self.release.wait(10), "the held thread was never released"
+        return self
+
+
+def _refresh_into(
+    parent: Path, outcomes: list[object], trace: _ReturnPause | _DrainPause | None = None
+) -> None:
+    """Thread body: re-execute the module of *parent*, traced by *trace*; record what the call
+    returned, or the error the parent's source raised."""
+    sys.settrace(trace)
+    try:
+        outcomes.append(sea_settings.refresh_imported_module(parent))
+    except (sea_settings.SeaError, ToolCallInterrupted) as exc:
+        outcomes.append(exc)
+    finally:
+        sys.settrace(None)
+
+
+def _refresh_holding(parent: Path, outcomes: list[object], trace: _ReturnPause) -> None:
+    """Thread body: :func:`_refresh_into` on a thread that holds the import lock of the module
+    of *parent*, as the thread importing it does; then record how often the lock is held, and
+    the error of a release it refuses."""
+    lock = sea_settings._IMPORT_LOCK(parent.stem)
+    lock.acquire()
+    try:
+        _refresh_into(parent, outcomes, trace)
+    finally:
+        outcomes.append(len(lock.count))
+        try:
+            lock.release()
+        except RuntimeError as exc:
+            outcomes.append(exc)
+
+
+def _wait_for_import_lock(thread: threading.Thread, name: str) -> None:
+    """Wait until *thread* is in the wait for the import lock of module *name*.
+
+    Raises:
+        AssertionError: The thread ended instead, or is not there in 10 seconds.
+    """
+    acquire = type(sea_settings._IMPORT_LOCK(name)).acquire.__code__
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        frame = sys._current_frames().get(cast(int, thread.ident))
+        while frame is not None:
+            if frame.f_code is acquire and frame.f_locals["self"].name == name:
+                return
+            frame = frame.f_back
+        assert thread.is_alive(), f"the import of {name} ended without waiting for its lock"
+        time.sleep(0.01)
+    raise AssertionError(f"no import waited for the lock of {name}")
+
+
+@pytest.mark.parametrize("held_at", ["_IMPORT_LOCK", "_run_imported"])
+def test_an_older_refresh_of_an_imported_parent_cannot_undo_a_newer_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, held_at: str
+) -> None:
+    """Refreshes of two revisions of one parent ran beside each other, each behind the gate of
+    its own revision.  The older one, of a text that raises, read the module to put back
+    before the newer one replaced it, and put it back afterwards under the newer one's stamp:
+    the picker read the old class from then on (audit 2026-12-13, S11-2).  The older one is
+    held before it takes the module's import lock (the newer one runs through, and the older
+    text is not run any more) and with that lock held (the newer one is refused, and the
+    next call runs its text)."""
+    name = "olderpicker"
+    module, parent, child = _imported_child(tmp_path, name)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, module, raising=False)
+    _write_parent(parent, False)
+    sea_commands.refresh_registry()
+    assert sea_commands.model_sea(name) is None
+    parent.write_text("raise RuntimeError('mid-edit')\n", encoding="utf-8")
+    outcomes: list[object] = []
+    older = threading.Thread(target=_refresh_into, args=(parent, outcomes), daemon=True)
+
+    def older_reaches_the_module(held: dict[str, object]) -> bool:
+        return threading.current_thread() is older and held.get("name", module) == module
+
+    with Pause(getattr(sea_settings, held_at).__code__, older_reaches_the_module) as held:
+        older.start()
+        assert held.paused.wait(10), "the older refresh never reached the module"
+        _write_parent(parent, True)
+        sea_settings.refresh_imported_module(parent)
+    older.join(10)
+    assert len(outcomes) == 1, "the older refresh did not end"
+    sea_settings.refresh_imported_module(parent)  # as the next picker query does
+    assert sys.modules[module].Parent().register_as_model() is True
+    assert sea_settings.imported_revision(parent) == sea_settings.file_stamp(parent)
+    assert sea_commands.model_sea(name) == child
+
+
+def test_refreshes_of_two_revisions_leave_the_package_naming_the_published_submodule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The older refresh bound its module on the package after the newer one had replaced
+    that module in ``sys.modules``: the newer one found the package naming a module that
+    was not the one it replaced and left it, so ``from package import parent`` read the
+    older module whatever was re-executed later (audit 2026-12-13, S11-2).  The older
+    refresh is held where its source has run and the package is not bound yet."""
+    name, tag = "packagedpicker", uuid.uuid4().hex[:8]  # sys.modules is process-wide
+    leaf, package, qualified = f"parent_{tag}", f"package_{tag}", f"package_{tag}.parent_{tag}"
+    child = tmp_path / "seas" / name / f"{name}_sea.py"
+    child.parent.mkdir(parents=True)
+    child.write_text(
+        f"from {package} import {leaf}\n\n\nclass Child({leaf}.Parent):\n    pass\n",
+        encoding="utf-8",
+    )
+    (tmp_path / package).mkdir()
+    (tmp_path / package / "__init__.py").touch()
+    parent = tmp_path / package / f"{leaf}.py"
+    monkeypatch.syspath_prepend(str(tmp_path))
+    kiss_home().mkdir(parents=True, exist_ok=True)
+    (kiss_home() / "SEAS.md").write_text(f"{tmp_path / 'seas'}\n", encoding="utf-8")
+    _write_parent(parent, False)
+    sea_commands.refresh_registry()
+    assert sea_commands.model_sea(name) is None
+    _write_parent(parent, "False  # the older revision")
+    ran = _ReturnPause(sea_settings._run_imported.__code__, lambda frame: True)
+    outcomes: list[object] = []
+    older = threading.Thread(target=_refresh_into, args=(parent, outcomes, ran), daemon=True)
+    older.start()
+    try:
+        assert ran.paused.wait(10), "the older refresh never ran the parent"
+        _write_parent(parent, True)
+        sea_settings.refresh_imported_module(parent)
+    finally:
+        ran.release.set()
+        older.join(10)
+    assert outcomes == [True]
+    sea_settings.refresh_imported_module(parent)  # as the next picker query does
+    assert getattr(sys.modules[package], leaf) is sys.modules[qualified]
+    assert sys.modules[qualified].Parent().register_as_model() is True
+    assert sea_settings.imported_revision(parent) == sea_settings.file_stamp(parent)
+    assert sea_commands.model_sea(name) == child
+
+
+@pytest.mark.parametrize("stopped_at", ["call", "return"])
+def test_a_stop_as_the_package_is_bound_puts_the_submodule_back_under_both_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stopped_at: str
+) -> None:
+    """A refresh publishes a submodule in ``sys.modules`` while it runs and on its package
+    once it ran through.  A Stop between the two left ``sys.modules`` on the new module and
+    the package on the old one; the next refresh replaced a module the package did not name,
+    left the package alone and recorded the revision: ``from package import parent`` read
+    the old class for good (review R2 of S11-2).  The real Stop is injected right before the
+    package is bound and right after: both names are on the old module again, and the next
+    refresh publishes the new one under both."""
+    name, tag = "stoppedpackagepicker", uuid.uuid4().hex[:8]  # sys.modules is process-wide
+    leaf, package, qualified = f"parent_{tag}", f"package_{tag}", f"package_{tag}.parent_{tag}"
+    child = tmp_path / "seas" / name / f"{name}_sea.py"
+    child.parent.mkdir(parents=True)
+    child.write_text(
+        f"from {package} import {leaf}\n\n\nclass Child({leaf}.Parent):\n    pass\n",
+        encoding="utf-8",
+    )
+    (tmp_path / package).mkdir()
+    (tmp_path / package / "__init__.py").touch()
+    parent = tmp_path / package / f"{leaf}.py"
+    monkeypatch.syspath_prepend(str(tmp_path))
+    kiss_home().mkdir(parents=True, exist_ok=True)
+    (kiss_home() / "SEAS.md").write_text(f"{tmp_path / 'seas'}\n", encoding="utf-8")
+    _write_parent(parent, False)
+    sea_commands.refresh_registry()
+    assert sea_commands.model_sea(name) is None
+    old = sys.modules[qualified]
+    _write_parent(parent, True)
+    bound = _ReturnPause(sea_settings._rebind_in_package.__code__, lambda frame: True, stopped_at)
+    outcomes: list[object] = []
+    refresher = threading.Thread(target=_refresh_into, args=(parent, outcomes, bound), daemon=True)
+    refresher.start()
+    try:
+        assert bound.paused.wait(10), "the refresh never bound the package"
+        assert inject_async_exception(cast(int, refresher.ident), ToolCallInterrupted) == 1
+    finally:
+        bound.release.set()
+        refresher.join(10)
+    assert [type(outcome) for outcome in outcomes] == [ToolCallInterrupted]
+    assert sys.modules[qualified] is old and getattr(sys.modules[package], leaf) is old
+    assert sea_settings.refresh_imported_module(parent) is True
+    assert getattr(sys.modules[package], leaf) is sys.modules[qualified] is not old
+    assert sys.modules[qualified].Parent().register_as_model() is True
+    assert sea_commands.model_sea(name) == child
+
+
+def _import_parent_into(module: str, imported: list[object]) -> None:
+    """Thread body: record ``Parent`` as an ordinary ``from module import Parent`` reads it,
+    or the error of a module that does not bind it."""
+    try:
+        imported.append(__import__(module, fromlist=["Parent"]).Parent)
+    except AttributeError as exc:
+        imported.append(exc)
+
+
+def test_a_refresh_that_ended_leaves_the_initializing_mark_of_the_next_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A refresh released the module's import lock before it took back the initializing mark
+    of the spec, which every re-execution of the module shares.  A refresh of the next
+    revision that took the lock in between lost its mark, and an ``import`` on another thread
+    read its half-run module instead of waiting for it (audit 2026-12-13, S11-3).  The first
+    refresh is held where it has released the lock; the next one stops before ``Parent``."""
+    name = "markedpicker"
+    module, parent, _ = _imported_child(tmp_path, name)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, module, raising=False)
+    _write_parent(parent, False)
+    sea_commands.refresh_registry()
+    assert sea_commands.model_sea(name) is None
+    _write_parent(parent, "False  # the revision of the first refresh")
+    released = _ReturnPause(
+        type(sea_settings._IMPORT_LOCK(module)).release.__code__,
+        lambda frame: frame.f_locals["self"].name == module,
+    )
+    ready, resume = threading.Event(), threading.Event()
+    handshake = types.ModuleType(f"handshake_{module}")  # what the next revision imports
+    vars(handshake).update(ready=ready, resume=resume)
+    monkeypatch.setitem(sys.modules, handshake.__name__, handshake)
+    outcomes: list[object] = []
+    imported: list[object] = []
+    first = threading.Thread(target=_refresh_into, args=(parent, outcomes, released), daemon=True)
+    second = threading.Thread(target=_refresh_into, args=(parent, outcomes), daemon=True)
+    importer = threading.Thread(target=_import_parent_into, args=(module, imported), daemon=True)
+    first.start()
+    try:
+        assert released.paused.wait(10), "the first refresh never released the import lock"
+        _write_parent(parent, True)
+        parent.write_text(  # the next revision stops above ``Parent``
+            f"import {handshake.__name__} as test\ntest.ready.set()\ntest.resume.wait(10)\n"
+            + parent.read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        second.start()
+        assert ready.wait(10), f"the next refresh never ran the parent: {outcomes}"
+        released.release.set()
+        first.join(10)
+        importer.start()
+        # In the lock's wait, not merely alive: an importer that had not
+        # reached its import yet passed for one that waited (review R3).
+        _wait_for_import_lock(importer, module)
+        assert imported == [], f"an import read the half-run module: {imported}"
+    finally:
+        released.release.set()
+        resume.set()
+        for thread in (first, second, importer):
+            if thread.ident is not None:
+                thread.join(10)
+    assert outcomes == [True, True]
+    assert imported == [sys.modules[module].Parent]
+    assert sys.modules[module].Parent().register_as_model() is True
+
+
+def test_a_module_dropped_before_its_refresh_reads_it_is_not_run_or_put_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The refresh reads the modules to replace once it holds their import locks (audit
+    2026-12-13, S11-2).  One that left ``sys.modules`` since it was listed is not re-executed
+    and not put back: nothing ran, no revision is recorded, and the next ``import`` loads the
+    file."""
+    name = "droppedpicker"
+    module, parent, _ = _imported_child(tmp_path, name)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, module, raising=False)
+    _write_parent(parent, False)
+    sea_commands.refresh_registry()
+    assert sea_commands.model_sea(name) is None
+    _write_parent(parent, True)
+    outcomes: list[object] = []
+    refresher = threading.Thread(target=_refresh_into, args=(parent, outcomes), daemon=True)
+    reads = sea_settings._replace_imported.__code__
+    with Pause(reads, lambda held: held["path"] == parent) as listed:
+        refresher.start()
+        assert listed.paused.wait(10), "the refresh never reached the module"
+        del sys.modules[module]
+    refresher.join(10)
+    assert outcomes == [False] and module not in sys.modules
+    assert sea_settings.imported_revision(parent) != sea_settings.file_stamp(parent)
+    assert importlib.import_module(module).Parent().register_as_model() is True
+
+
+def test_a_stop_in_a_refresh_puts_every_module_of_the_file_back_and_frees_their_import_locks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file imported under two names is re-executed under each.  A per-tool Stop that lands
+    in the second run is no failure of the file: it is raised unchanged, the module that had
+    run through is put back as well, no revision is recorded, and the import locks, held for
+    the whole refresh (audit 2026-12-13, S11-2), are released: a refresh on another thread
+    runs the next text."""
+    name = "stoppedpicker"
+    module, parent, child = _imported_child(tmp_path, name)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, module, raising=False)
+    _write_parent(parent, False)
+    sea_commands.refresh_registry()
+    assert sea_commands.model_sea(name) is None
+    twin = f"{module}_twin"
+    spec = importlib.util.spec_from_file_location(twin, parent)
+    assert spec is not None and spec.loader is not None
+    monkeypatch.setitem(sys.modules, twin, importlib.util.module_from_spec(spec))
+    spec.loader.exec_module(sys.modules[twin])
+    old = [sys.modules[module], sys.modules[twin]]
+    _write_parent(parent, True)
+    parent.write_text(  # the Stop lands under the second name, after the first ran through
+        "from kiss.core.tool_interrupt import ToolCallInterrupted\n\n"
+        "if __name__.endswith('_twin'):\n    raise ToolCallInterrupted('a per-tool Stop')\n"
+        + parent.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    with pytest.raises(ToolCallInterrupted):
+        sea_settings.refresh_imported_module(parent)
+    assert [sys.modules[module], sys.modules[twin]] == old
+    assert sea_settings.imported_revision(parent) != sea_settings.file_stamp(parent)
+    _write_parent(parent, True)
+    outcomes: list[object] = []
+    other = threading.Thread(target=_refresh_into, args=(parent, outcomes), daemon=True)
+    other.start()
+    other.join(10)
+    assert outcomes == [True]
+    assert all(sys.modules[each].Parent().register_as_model() is True for each in (module, twin))
+    assert sea_commands.model_sea(name) == child
+
+
+def test_a_stop_as_a_failed_refresh_is_undone_puts_every_name_of_the_file_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A refresh whose source raises under the last name of a file puts back the modules that
+    had run through.  A Stop injected into that undo ended it between two names: the second
+    stayed on the new module in ``sys.modules`` and on the old one on its package, and the
+    next refresh, replacing a module the package did not name, left the package alone and
+    recorded the revision (review RR3 of S11).  The real Stop is injected as the undo of the
+    first name reaches the package: every name is on its old module again, and the refresh
+    of the repaired file publishes the new modules under both."""
+    tag = uuid.uuid4().hex[:8]  # sys.modules is process-wide
+    package = f"package_{tag}"
+    leaves = [f"parent_{tag}{suffix}" for suffix in ("", "_twin", "_trio")]
+    (tmp_path / package).mkdir()
+    (tmp_path / package / "__init__.py").touch()
+    parent = tmp_path / package / f"{leaves[0]}.py"
+    monkeypatch.syspath_prepend(str(tmp_path))
+    _write_parent(parent, False)
+    for leaf in leaves:  # one file under three names of the package
+        spec = importlib.util.spec_from_file_location(f"{package}.{leaf}", parent)
+        assert spec is not None and spec.loader is not None
+        monkeypatch.setitem(sys.modules, spec.name, importlib.util.module_from_spec(spec))
+        spec.loader.exec_module(sys.modules[spec.name])
+        setattr(importlib.import_module(package), leaf, sys.modules[spec.name])
+    old = [sys.modules[f"{package}.{leaf}"] for leaf in leaves]
+    _write_parent(parent, True)
+    parent.write_text(
+        "if __name__.endswith('_trio'):\n    raise ValueError('mid-edit')\n"
+        + parent.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    undone = _ReturnPause(sea_settings._rebind_in_package.__code__, lambda frame: True, "call")
+    outcomes: list[object] = []
+    refresher = threading.Thread(target=_refresh_into, args=(parent, outcomes, undone), daemon=True)
+    refresher.start()
+    try:
+        assert undone.paused.wait(10), "the refresh never undid the first name"
+        assert inject_async_exception(cast(int, refresher.ident), ToolCallInterrupted) == 1
+    finally:
+        undone.release.set()
+        refresher.join(10)
+    assert [type(outcome) for outcome in outcomes] == [ToolCallInterrupted]
+    named = [
+        (sys.modules[f"{package}.{leaf}"], getattr(sys.modules[package], leaf)) for leaf in leaves
+    ]
+    assert named == [(module, module) for module in old]
+    _write_parent(parent, True)
+    assert sea_settings.refresh_imported_module(parent) is True
+    for leaf, module in zip(leaves, old, strict=True):
+        assert getattr(sys.modules[package], leaf) is sys.modules[f"{package}.{leaf}"]
+        assert sys.modules[f"{package}.{leaf}"] is not module
+        assert sys.modules[f"{package}.{leaf}"].Parent().register_as_model() is True
+
+
+def test_a_stop_as_a_refresh_takes_an_import_lock_keeps_the_hold_its_thread_had(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A refresh on the thread that is importing the module takes its import lock a second
+    time.  A Stop raised before that take was released as if it had been taken: the import
+    lost its exclusion and its own release was refused (review RR2 of S11).  The real Stop is
+    injected as the take begins: the refresh releases what it took, and the import still holds
+    the lock once and releases it."""
+    module, parent, _ = _imported_child(tmp_path, "reentrantpicker")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, module, raising=False)
+    _write_parent(parent, False)
+    sea_commands.refresh_registry()
+    assert sea_commands.model_sea("reentrantpicker") is None  # the load imports the parent
+    _write_parent(parent, True)
+    taking = _ReturnPause(sea_settings._lock_import.__code__, lambda frame: True, "call")
+    outcomes: list[object] = []
+    worker = threading.Thread(target=_refresh_holding, args=(parent, outcomes, taking), daemon=True)
+    worker.start()
+    try:
+        assert taking.paused.wait(10), "the refresh never took the import lock"
+        assert inject_async_exception(cast(int, worker.ident), ToolCallInterrupted) == 1
+    finally:
+        taking.release.set()
+        worker.join(10)
+    assert [type(outcomes[0]), *outcomes[1:]] == [ToolCallInterrupted, 1]
+
+
+@pytest.mark.parametrize("stopped_at", ["first-release", "entry"])
+def test_a_stop_between_the_releases_of_a_refresh_frees_every_import_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stopped_at: str
+) -> None:
+    """A refresh of a file imported under two names holds both import locks and releases them
+    as it ends.  A per-tool Stop injected as the first release returned unwound the loop of
+    releases: the lock of the other name stayed with a thread that had ended, and an ordinary
+    ``import`` waiting for it waited for good (review R1 of S11-2).  The import is in that wait
+    before the second name's source ends; the Stop is the real injection, at the first release.
+    It is raised once every lock is free, and the import ends unaided.  One injected as the
+    releases were entered released none (review RR1 of S11): it frees every lock as well."""
+    name = "releasedpicker"
+    module, parent, _ = _imported_child(tmp_path, name)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, module, raising=False)
+    _write_parent(parent, False)
+    sea_commands.refresh_registry()
+    assert sea_commands.model_sea(name) is None
+    twin = f"{module}_twin"
+    spec = importlib.util.spec_from_file_location(twin, parent)
+    assert spec is not None and spec.loader is not None
+    monkeypatch.setitem(sys.modules, twin, importlib.util.module_from_spec(spec))
+    spec.loader.exec_module(sys.modules[twin])
+    ready, resume = threading.Event(), threading.Event()
+    handshake = types.ModuleType(f"handshake_{module}")  # what the twin's run waits on
+    vars(handshake).update(ready=ready, resume=resume)
+    monkeypatch.setitem(sys.modules, handshake.__name__, handshake)
+    _write_parent(parent, True)
+    parent.write_text(
+        f"import {handshake.__name__} as test\n\n"
+        "if __name__.endswith('_twin'):\n    test.ready.set()\n    test.resume.wait(10)\n"
+        + parent.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    released = _DrainPause() if stopped_at == "entry" else _ReturnPause(
+        type(sea_settings._IMPORT_LOCK(module)).release.__code__,
+        lambda frame: frame.f_locals["self"].name == module,
+    )
+    outcomes: list[object] = []
+    imported: list[object] = []
+    refresher = threading.Thread(
+        target=_refresh_into, args=(parent, outcomes, released), daemon=True,
+    )
+    importer = threading.Thread(
+        target=lambda: imported.append(importlib.import_module(twin)), daemon=True,
+    )
+    refresher.start()
+    try:
+        assert ready.wait(10), f"the refresh never ran the twin: {outcomes}"
+        importer.start()
+        _wait_for_import_lock(importer, twin)
+        resume.set()
+        assert released.paused.wait(10), "the refresh never released the first import lock"
+        assert inject_async_exception(cast(int, refresher.ident), ToolCallInterrupted) == 1
+    finally:
+        resume.set()
+        released.release.set()
+        refresher.join(15)
+    importer.join(10)
+    assert not importer.is_alive(), "the Stop left an import lock with the stopped refresh"
+    assert imported == [sys.modules[twin]]
+    assert [type(outcome) for outcome in outcomes] == [ToolCallInterrupted]
+    assert all(sys.modules[each].Parent().register_as_model() is True for each in (module, twin))
 
 
 @pytest.mark.parametrize(

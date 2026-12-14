@@ -64,10 +64,14 @@ def isolated_db(tmp_path: Path):
 
 
 class _Harness:
-    """Production-mirroring parent + sub-agent wiring on one server."""
+    """Production-mirroring parent + sub-agent wiring on one server.
 
-    def __init__(self) -> None:
-        self.printer = WebPrinter()
+    Args:
+        printer: The server's printer; a ``WebPrinter`` of its own by default.
+    """
+
+    def __init__(self, printer: WebPrinter | None = None) -> None:
+        self.printer = printer or WebPrinter()
         self.server = AgentServer(self.printer)
 
         self.parent = ChatSorcarAgent("Parent")

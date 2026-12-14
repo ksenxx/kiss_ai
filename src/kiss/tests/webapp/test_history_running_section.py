@@ -21,6 +21,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import re
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
@@ -84,6 +85,41 @@ def _respond(release: Path, _request: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def _start_live_task(
+    pool: ThreadPoolExecutor,
+    harness: _ServerHarness,
+    model: StandInModelServer,
+    prompt: str,
+    chat_id: str,
+    started: threading.Event,
+    cancel: threading.Event,
+) -> Future[Any]:
+    """Start a real daemon task of *chat_id* that waits for the release file (``_respond``)."""
+    return pool.submit(
+        run,
+        prompt,
+        chat_id=chat_id,
+        model=STANDIN_MODEL,
+        model_config=model.model_config,
+        work_dir=str(harness.work_dir),
+        auto_classify=False,
+        use_memory=False,
+        use_web_tools=False,
+        is_parallel=False,
+        tool_profile="bash",
+        max_budget=2,
+        endpoint_file=Path(harness.tmpdir) / "sorcar-local.json",
+        running=started,
+        cancel=cancel,
+        # The task must outlive every UI step of its test: a parallel
+        # full-suite run stretches them well past 180 s, and a task
+        # stopped early drops out of the Running section before the
+        # test releases it.
+        timeout=600,
+        stop_on_timeout=True,
+    )
+
+
 def _assert_live(task: Future[Any]) -> None:
     """Fail with the live task's own result when it ended before the test released it."""
     assert not task.done(), f"the live task ended early: {task.result().text}"
@@ -135,27 +171,8 @@ def test_running_history_section_lifecycle(flat: bool) -> None:
     prompt = "section-live: wait for the release file"
     model = StandInModelServer(partial(_respond, release))
     pool = ThreadPoolExecutor(max_workers=1)
-    task = pool.submit(
-        run,
-        prompt,
-        chat_id="running-section-chat",
-        model=STANDIN_MODEL,
-        model_config=model.model_config,
-        work_dir=str(harness.work_dir),
-        auto_classify=False,
-        use_memory=False,
-        use_web_tools=False,
-        is_parallel=False,
-        tool_profile="bash",
-        max_budget=2,
-        endpoint_file=Path(harness.tmpdir) / "sorcar-local.json",
-        running=started,
-        cancel=cancel,
-        # The task must outlive every UI step below: a parallel full-suite
-        # run stretches them well past 180 s, and a task stopped early
-        # drops out of the Running section before the test releases it.
-        timeout=600,
-        stop_on_timeout=True,
+    task = _start_live_task(
+        pool, harness, model, prompt, "running-section-chat", started, cancel,
     )
     try:
         assert started.wait(60), "the real daemon task must start"
@@ -326,6 +343,115 @@ def test_running_history_section_lifecycle(flat: bool) -> None:
                     (output / ("flat.json" if flat else "grouped.json")).write_text(
                         json.dumps(profiler.send("Profiler.takePreciseCoverage")),
                     )
+                context.close()
+                browser.close()
+    finally:
+        release.touch()
+        cancel.set()
+        pool.shutdown(wait=True, cancel_futures=True)
+        harness.stop()
+        model.stop()
+
+
+def test_running_task_on_screen_is_marked_and_found_in_the_list() -> None:
+    """The project, the chat and the row of the task the chat on screen runs carry the running mark.
+
+    The task's project and chat are unfolded for it, so its row is on
+    screen, and the keyboard stays where it was: in the composer.  A
+    panel the user folds stays folded, through a refresh of
+    the list too, and its header keeps the mark.  When another chat
+    comes on screen the marks go and the chat's panel, which the task
+    had unfolded, folds again; back on screen, the running chat is
+    marked and unfolded anew.  Nothing is marked once the task is over.
+    """
+    harness = _ServerHarness()
+    release = harness.work_dir / "release-history-task"
+    started = threading.Event()
+    cancel = threading.Event()
+    now = dt.datetime.now().timestamp()
+    chat = "marked-live-chat"
+    prompt = "marked-live: wait for the release file"
+    paper = persistence._save_project("", "Paper", "", None)
+    _seed(harness, "marked-live earlier", chat, now - 500)
+    _seed(harness, "marked idle", "marked-idle-chat", now - 400)
+    persistence._set_chat_project(chat, paper)
+    model = StandInModelServer(partial(_respond, release))
+    pool = ThreadPoolExecutor(max_workers=1)
+    task = _start_live_task(pool, harness, model, prompt, chat, started, cancel)
+    try:
+        assert started.wait(60), "the real daemon task must start"
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(
+                headless=True, args=["--ignore-certificate-errors"]
+            )
+            context, page, _ = _open_page(browser, harness)
+            errors: list[str] = []
+            page.on("pageerror", partial(_record_error, errors))
+            try:
+                running = re.compile(r"\bhistory-active-running\b")
+                folded = re.compile(r"\bcollapsed\b")
+                project = page.locator(
+                    f'#history-list .history-project[data-project-id="{paper}"]'
+                )
+                project_header = project.locator(":scope > .history-project-header")
+                group = page.locator(f'#history-list .history-chat-group[data-chat-id="{chat}"]')
+                header = group.locator(":scope > .history-chat-header")
+                idle = page.locator(
+                    '#history-list .history-chat-group[data-chat-id="marked-idle-chat"]'
+                )
+                live = page.locator("#history-list .sidebar-item").filter(has_text=prompt)
+
+                # The page opens on the chat of the running task, which
+                # is in a project: both panels are unfolded for it.
+                expect(live).to_be_visible(timeout=60000)
+                _assert_live(task)
+                for marked in (project, group, live):
+                    expect(marked).to_have_class(running)
+                expect(live).to_be_in_viewport()
+                # The list unfolded and scrolled on its own: the keyboard
+                # stays in the composer.
+                expect(page.locator("#task-input")).to_be_focused()
+                # The mark: a bar at the left edge of each of the three.
+                for bar in (project_header, header, live):
+                    expect(bar).to_have_css("box-shadow", re.compile(r"inset"))
+                expect(group.locator(".sidebar-item.history-active-running")).to_have_count(1)
+
+                # The user folds the project: the fold is theirs, through
+                # a refresh that brings a new chat, and keeps the mark.
+                project_header.locator(".history-project-collapse").click()
+                expect(project).to_have_class(folded)
+                _seed(harness, "marked newcomer", "marked-new-chat", now)
+                harness.server._printer.broadcast({"type": "tasks_updated"})
+                expect(
+                    page.locator("#history-list .sidebar-item").filter(has_text="marked newcomer")
+                ).to_have_count(1)
+                expect(project).to_have_class(folded)
+                expect(project).to_have_class(running)
+                project_header.locator(".history-project-collapse").click()
+                expect(live).to_be_visible()
+
+                # Another chat comes on screen: nothing carries the mark,
+                # and the panel the task unfolded is folded again.
+                idle.locator(".history-chat-title").click()
+                expect(idle).to_have_class(re.compile(r"\bhistory-active-chat\b"))
+                expect(page.locator("#history-list .history-active-running")).to_have_count(0)
+                expect(group).to_have_class(folded)
+                expect(project).not_to_have_class(folded)
+
+                # The running chat is opened from the list again.
+                header.locator(".history-chat-title").click()
+                for marked in (project, group, live):
+                    expect(marked).to_have_class(running)
+                expect(group).not_to_have_class(folded)
+                expect(live).to_be_in_viewport()
+                _assert_live(task)
+
+                release.touch()
+                result = task.result(timeout=120)
+                assert result.success, result.text
+                expect(page.locator("#history-list .history-active-running")).to_have_count(0)
+                assert not errors, json.dumps(errors)
+            finally:
                 context.close()
                 browser.close()
     finally:

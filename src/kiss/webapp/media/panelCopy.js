@@ -32,6 +32,8 @@
     'panel-copy-btn',
     'panel-stop-btn',
     'steer-actions',
+    'steer-edit-box',
+    'steer-edit-note',
     'collapse-preview',
     'panel-ts',
     'panel-time',
@@ -39,7 +41,8 @@
 
   /**
    * Whether *el* is panel chrome every text walker leaves out: the copy
-   * and stop buttons, a waiting message's Force and Delete buttons, the
+   * and stop buttons, a waiting message's Edit, Force and Delete
+   * buttons, its editor and the note of an edit that was not saved, the
    * collapsed preview, the timestamp and elapsed labels (SKIP_CLASSES).
    * Shared with main.js's collapsed-preview text.
    *
@@ -186,7 +189,7 @@
       // An item's first block (a paragraph-wrapped "loose" item) goes
       // on the marker's line, as the browser shows it.
       if (!st.out || st.out.length === st.markerEnd) return;
-      st.out = st.out.replace(/[ \t]+$/, '');
+      st.out = withoutTrailingBlanks(st.out);
       let have = 0;
       for (
         let i = st.out.length - 1;
@@ -283,8 +286,7 @@
         (tag === 'TD' || tag === 'TH') &&
         node.previousElementSibling
       ) {
-        st.out = st.out.replace(/[ \t]+$/, '');
-        st.out += ' | ';
+        st.out = withoutTrailingBlanks(st.out) + ' | ';
       }
       for (let i = 0; i < node.childNodes.length; i++) {
         walk(node.childNodes[i], childCtx);
@@ -298,9 +300,32 @@
     return st.out;
   }
 
+  /**
+   * *text* without the spaces and tabs it ends with, looked for from
+   * its end.  A pattern (`/[ \t]+$/`) looks for them from every blank
+   * of the text: through a long run that ends none (an indented
+   * sample, a column of fixed-width output) from each blank of that
+   * run to its end, the square of its length in steps.
+   */
+  function withoutTrailingBlanks(text) {
+    let end = text.length;
+    while (text.charAt(end - 1) === ' ' || text.charAt(end - 1) === '\t') end--;
+    return text.slice(0, end);
+  }
+
+  /**
+   * What takes the place of *run*, a whole run of spaces and tabs at
+   * *at* in *text* (the callback of String.replace): nothing when a
+   * line ends with it.  Each run is looked at once, which a pattern
+   * for "blanks, then a line break" does not do (withoutTrailingBlanks).
+   */
+  function unlessLineEnd(run, at, text) {
+    return text.charAt(at + run.length) === '\n' ? '' : run;
+  }
+
   function normalise(text) {
     return String(text == null ? '' : text)
-      .replace(/[ \t]+\n/g, '\n')
+      .replace(/[ \t]+/g, unlessLineEnd)
       .replace(/\n{3,}/g, '\n\n')
       .replace(/^\n+|\n+$/g, '');
   }
@@ -665,9 +690,9 @@
     return span;
   }
 
-  // getRawText, fallbackCopyText, formatEventTs, formatCallCost and the
-  // two SVG strings are exported for the tests only; the app reaches
-  // them through the other entries.
+  // getRawText, fallbackCopyText, formatEventTs and formatCallCost are
+  // exported for the tests only; the app reaches them through the
+  // other entries.
   const api = {
     shouldSkip: shouldSkip,
     isInline: isInline,
@@ -683,8 +708,6 @@
     addPanelTimestamp: addPanelTimestamp,
     formatCallCost: formatCallCost,
     setPanelCost: setPanelCost,
-    PANEL_COPY_SVG: PANEL_COPY_SVG,
-    PANEL_CHECK_SVG: PANEL_CHECK_SVG,
   };
 
   if (root && typeof root === 'object') {

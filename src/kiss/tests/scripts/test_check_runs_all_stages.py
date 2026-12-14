@@ -343,7 +343,55 @@ def test_tree_fingerprint_follows_source_edits_and_skips_caches(tmp_path: Path) 
     # into ``projects/``, the other source tree, which the fingerprint left out.
     (tmp_path / "projects" / "pkg").mkdir(parents=True)
     (tmp_path / "projects" / "pkg" / "b.py").write_text("y = 1\n")
-    assert tree_fingerprint(tmp_path) != edited
+    released = tree_fingerprint(tmp_path)
+    assert released != edited
+    # The private features of a checkout are its third source tree, which a release has
+    # not; another folder at the root is no source tree.
+    for folder, changes in (("lectures", False), ("singularity", True)):
+        (tmp_path / folder / "pkg").mkdir(parents=True)
+        (tmp_path / folder / "pkg" / "c.py").write_text("z = 1\n")
+        added = tree_fingerprint(tmp_path)
+        (tmp_path / folder / "pkg" / "c.py").write_text("z = 22\n")
+        assert (added != released, tree_fingerprint(tmp_path) != added) == (changes, changes)
+
+
+def _write_and_remove(path: Path, stop: threading.Event) -> None:
+    """Until *stop*: a sibling's checkout of another branch, which has no file *path*."""
+    while not stop.is_set():
+        path.write_text("[project]\n")
+        path.unlink()
+
+
+def test_tree_fingerprint_takes_a_file_removed_meanwhile_and_a_name_that_is_not_utf8(
+    tmp_path: Path,
+) -> None:
+    """Audit K1-10: a root file removed between two looks at it, or a name of other bytes than
+    UTF-8, raised out of the fingerprint (FileNotFoundError, UnicodeEncodeError), so out of
+    ``check --fix`` before any stage ran."""
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.py").write_text("x = 1\n")
+    without = tree_fingerprint(tmp_path)
+    (tmp_path / "pyproject.toml").write_text("[project]\n")
+    stop = threading.Event()
+    sibling = threading.Thread(target=_write_and_remove, args=(tmp_path / "pyproject.toml", stop))
+    sibling.start()
+    seen: list[str] = []
+    deadline = time.monotonic() + 60
+    try:
+        # As many looks as it takes to find the file there, and gone.
+        while len(seen) < 3000 or len(set(seen)) < 2 or without not in seen:
+            assert time.monotonic() < deadline, "the sibling never wrote or removed the file"
+            seen.append(tree_fingerprint(tmp_path))
+    finally:
+        stop.set()
+        sibling.join()
+    if sys.platform != "linux":
+        return  # a file name of bytes that are no UTF-8 is Linux's to allow
+    odd = Path(os.fsdecode(os.fsencode(tmp_path) + b"/src/odd\xff.py"))
+    odd.write_text("y = 1\n")
+    named = tree_fingerprint(tmp_path)
+    odd.write_text("y = 22\n")
+    assert len({without, named, tree_fingerprint(tmp_path)}) == 3
 
 
 def test_tree_fingerprint_follows_the_tool_configuration(tmp_path: Path) -> None:
@@ -460,10 +508,10 @@ def _scratch_project(root: Path) -> Path:
     return script
 
 
-def _fix_run(script: Path, temp: Path) -> subprocess.CompletedProcess[str]:
+def _fix_run(script: Path, temp: Path, *options: str) -> subprocess.CompletedProcess[str]:
     """Run ``check --fix`` as the program *script*, with *temp* as its temp directory."""
     return subprocess.run(
-        [sys.executable, str(script), "--fix", "--no-clean"],
+        [sys.executable, str(script), "--fix", "--no-clean", *options],
         env={**os.environ, "TMPDIR": str(temp), "TEMP": str(temp), "TMP": str(temp)},
         capture_output=True, text=True, timeout=300, check=False,
     )
@@ -503,6 +551,27 @@ def test_the_verdict_is_kept_in_the_temp_directory_one_file_per_checkout(tmp_pat
     # The script spells the agents' temp directory itself (it imports nothing of the
     # tree it checks): for this checkout it names the one the agents use.
     assert check.CACHE_FILE.parent == kiss_tmp_dir()
+
+
+@pytest.mark.skipif(shutil.which("uv") is None or shutil.which("npm") is None, reason="needs npm")
+def test_a_stage_that_can_run_now_is_not_answered_by_the_verdict_from_before(
+    tmp_path: Path,
+) -> None:
+    """Audit K1-8: the verdict was kept under the sources alone, and ``check --full --fix``
+    replayed it once the web app's ``node_modules`` were there: a pass that the webapp lint,
+    which only then ran, had no part in."""
+    temp, root = tmp_path / "temp", tmp_path / "checkout"
+    temp.mkdir()
+    script = _scratch_project(root)
+    assert REPLAYED not in _fix_run(script, temp, "--full").stdout
+    assert REPLAYED in _fix_run(script, temp, "--full").stdout
+    modules = root / "src" / "kiss" / "webapp" / "node_modules"
+    modules.mkdir(parents=True)
+    linting = _fix_run(script, temp, "--full")
+    assert linting.returncode == 1 and REPLAYED not in linting.stdout, linting.stdout
+    # What is inside node_modules is no source: the same stages have the same verdict.
+    (modules / "eslint.js").write_text("1\n")
+    assert REPLAYED in _fix_run(script, temp, "--full").stdout
 
 
 @pytest.mark.skipif(shutil.which("uv") is None, reason="needs uv")
@@ -585,6 +654,67 @@ def test_the_sync_inside_a_worktree_leaves_the_shared_editable_install_alone(
     assert (check.stage_env(worktree) or {})["UV_PROJECT_ENVIRONMENT"] == "/elsewhere/.venv"
     assert all(uv_run[:2] == ["uv", "run"] for uv_run, _ in check.FIXERS)
     assert ("--no-sync" in check.FIXERS[0][0]) == check.in_worktree()
+
+
+def test_the_private_features_of_a_checkout_are_checked_with_the_released_code(
+    tmp_path: Path,
+) -> None:
+    """A checkout may hold the package ``singularity/`` next to ``src/``; a release has none.
+
+    The syntax check, ruff, mypy and pyright are then given both trees.  The generated
+    docs and the SEA lint stay those of the released code.
+    """
+    from kiss.core import singularity
+
+    assert check.PRIVATE_TREE == singularity.PACKAGE  # spelled in the script: it imports nothing
+    judging = ("Syntax check (compileall)", "Lint code (ruff)", "Type check (mypy)",
+               "Type check (pyright)")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "singularity").mkdir()  # a folder of that name is no package yet
+    for trees in (["src/"], ["src/", "singularity/"]):
+        assert check.checked_trees(tmp_path) == trees
+        stages = check.check_stages(True, False, tmp_path)
+        assert len(stages) == 8
+        for command, description in stages:
+            named = [tree for tree in ("src/", "singularity/") if tree in command]
+            assert named == (trees if description in judging else []), description
+        (tmp_path / "singularity" / "__init__.py").write_text("")
+    # ``--fix`` fixes the lint of the same trees, those of the checkout the script is in.
+    fixer = check.FIXERS[0][0]
+    assert [tree for tree in ("src/", "singularity/") if tree in fixer] == check.checked_trees()
+
+
+@pytest.mark.skipif(shutil.which("npm") is None or shutil.which("node") is None, reason="needs npm")
+def test_the_web_app_is_linted_once_more_with_its_private_parts(tmp_path: Path) -> None:
+    """Where the private package has ``webapp/run-tests.js``, ``check --full`` runs its lint too.
+
+    The program here stands in for the real one and keeps its contract: with ``--lint`` it
+    lints a copy of the web app that has the private parts filled in, and exits 0 when clean.
+    """
+    webapp = tmp_path / "src" / "kiss" / "webapp"
+    program = tmp_path / "singularity" / "webapp" / "run-tests.js"
+    program.parent.mkdir(parents=True)
+    program.write_text(
+        "const fs = require('fs');\n"
+        "fs.writeFileSync(__dirname + '/ran', process.argv.slice(2).join(' '));\n"
+        "process.exit(fs.existsSync(__dirname + '/dirty') ? 1 : 0);\n"
+    )
+    # Without the web app's node_modules there is nothing to lint with; nor without --full.
+    assert len(check.check_stages(True, True, tmp_path)) == 5
+    (webapp / "node_modules").mkdir(parents=True)
+    assert len(check.check_stages(False, True, tmp_path)) == 4
+    released, private = check.check_stages(True, True, tmp_path)[5:]
+    assert released == (["npm", "--prefix", str(webapp), "run", "lint"], "Webapp lint")
+    assert private == (["node", str(program), "--lint"], "Webapp lint (private parts)")
+    assert run_checks([private], quiet=True) == []
+    assert (program.parent / "ran").read_text() == "--lint"
+    (program.parent / "dirty").write_text("")
+    assert [description for description, _lines in run_checks([private], quiet=True)] == [
+        "Webapp lint (private parts)",
+    ]
+    # A checkout without the program lints the web app where it is, and no more.
+    program.unlink()
+    assert check.check_stages(True, True, tmp_path)[5:] == [released]
 
 
 def test_clean_only_removes_the_build_directories_and_nothing_else(tmp_path: Path) -> None:

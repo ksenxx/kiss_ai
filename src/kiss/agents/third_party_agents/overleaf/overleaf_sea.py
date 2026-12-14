@@ -33,10 +33,12 @@ Usage::
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import os
 import posixpath
-import subprocess
+import time
+from collections.abc import Iterator
 from functools import partial
 from html.parser import HTMLParser
 from pathlib import Path
@@ -51,11 +53,15 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     ChannelConfig,
     ToolMethodBackend,
     channel_main,
+    dump_bounded,
 )
 from kiss.agents.third_party_agents._overleaf_realtime import fetch_file_tree, flatten_tree
 from kiss.core import guest, user_context
 from kiss.core.browser_handoff import portal_handoff
 from kiss.core.config import kiss_home
+from kiss.core.file_lock import lock_exclusive, unlock
+from kiss.core.processes import child_environ, run_process_group
+from kiss.core.stop_signal import stop_requested
 
 _TIMEOUT = 60
 _MAX_OUTPUT = 8000
@@ -126,7 +132,7 @@ def _error(message: str) -> str:
 
 def _ok(data: Any) -> str:
     """Return an ``{"ok": true, "result": data}`` JSON string capped at 8000 chars."""
-    return json.dumps({"ok": True, "result": data})[:_MAX_OUTPUT]
+    return dump_bounded({"ok": True, "result": data}, _MAX_OUTPUT, indent=None)
 
 
 def _local_file(path: str) -> Path:
@@ -158,14 +164,78 @@ def _read_file(path: str) -> bytes:
 
 
 def _write_file(path: str, content: bytes) -> None:
-    """Write *content* to the local file *path*.
+    """Write *content* to the local file *path* as one whole version of it.
+
+    Two downloads to one path, in this process or another, wrote into
+    each other, because each emptied the file when it opened it.  The
+    file is opened without emptying it, locked, and only then emptied
+    and written, so a later writer replaces an earlier one's bytes and
+    never lands inside them.  The opener is the checked one, as before.
 
     Raises:
         OSError: The file cannot be written.
         kiss.core.guest.Refused: A guest of the machine may not write it.
     """
-    with open(_local_file(path), "wb", opener=_open_for_user) as file:
-        file.write(content)
+    with open(_local_file(path), "ab", opener=_open_for_user) as file:
+        lock_exclusive(file)
+        try:
+            file.truncate(0)
+            file.write(content)
+            file.flush()  # before the lock goes: the next writer empties the file
+        finally:
+            unlock(file)
+
+
+# How long a sync waits for another sync of the same work tree.
+_SYNC_LOCK_SECONDS = 600.0
+
+
+@contextlib.contextmanager
+def _sync_lock(git_dir: str) -> Iterator[None]:
+    """Hold the sync lock of the work tree whose git directory is *git_dir*.
+
+    A sync is several git commands (add, commit, pull, push) and git's
+    index lock covers one command only: two syncs of one work tree, in
+    this process or another, staged and committed each other's changes.
+    The lock is a file in the work tree's git directory (where its index
+    is: ``.git`` of a clone, a directory of its own for a linked
+    worktree), which ``git add -A`` does not stage and which every path
+    into the work tree leads to.
+
+    Args:
+        git_dir: What ``git rev-parse --absolute-git-dir`` prints in the
+            work tree.
+
+    Yields:
+        None while the lock is held.
+
+    Raises:
+        TimeoutError: Another sync held the work tree for
+            ``_SYNC_LOCK_SECONDS``, or the task was stopped while
+            waiting for it.
+        OSError: The lock file cannot be opened.
+        kiss.core.guest.Refused: A guest of the machine may not write the clone.
+    """
+    with open(os.path.join(git_dir, "kiss-sync.lock"), "ab", opener=_open_for_user) as lock_file:
+        deadline = time.monotonic() + _SYNC_LOCK_SECONDS
+        while not lock_exclusive(lock_file, blocking=False):
+            if stop_requested() or time.monotonic() > deadline:
+                raise TimeoutError(f"another sync is still running in {git_dir}")
+            time.sleep(0.2)
+        try:
+            yield
+        finally:
+            unlock(lock_file)
+
+
+def _raise_if_stopped() -> None:
+    """End the wait for a git command whose task was stopped.
+
+    Raises:
+        RuntimeError: The task was stopped.
+    """
+    if stop_requested():
+        raise RuntimeError("git was ended: the task was stopped")
 
 
 def _text_result(path: str, text: str) -> str:
@@ -691,7 +761,7 @@ class OverleafChannelBackend(ToolMethodBackend):
             ):
                 result.append(item)
         out = {"ok": True, "totalSize": json.loads(blob).get("totalSize"), "projects": result}
-        return json.dumps(out)[:_MAX_OUTPUT]
+        return dump_bounded(out, _MAX_OUTPUT, indent=None)
 
     def overleaf_create_project(self, name: str, template: str = "none") -> str:
         """Create a new Overleaf project.
@@ -1043,7 +1113,7 @@ class OverleafChannelBackend(ToolMethodBackend):
             if output["path"] == "output.log":
                 resp, log_err = self._request("GET", output["url"], accept="*/*")
                 result["log_tail"] = log_err if resp is None else resp.text[-_LOG_TAIL:]
-        return json.dumps(result)[:_MAX_OUTPUT]
+        return dump_bounded(result, _MAX_OUTPUT, indent=None)
 
     def overleaf_download_pdf(self, project_id: str, output_path: str) -> str:
         """Compile a project and save the resulting PDF.
@@ -1114,7 +1184,7 @@ class OverleafChannelBackend(ToolMethodBackend):
             "members": members.get("members", []),
             "invites": f"unavailable: {inv_err}" if inv_err else invites.get("invites", []),
         }
-        return json.dumps(out)[:_MAX_OUTPUT]
+        return dump_bounded(out, _MAX_OUTPUT, indent=None)
 
     def overleaf_invite_collaborator(
         self, project_id: str, email: str, privileges: str = "readAndWrite"
@@ -1481,17 +1551,24 @@ class OverleafChannelBackend(ToolMethodBackend):
         its work folder, and gets the token variables from the sandbox
         launcher instead of the daemon's environment.
 
+        Git runs in a process group of its own
+        (:func:`kiss.core.processes.run_process_group`): after 300
+        seconds, or once the task was stopped, it is killed together
+        with the hook or transport it started, before this returns.
+
         Args:
             args: git arguments, e.g. ``["push"]``.
             cwd: Working directory.
 
         Returns:
-            ``(returncode, combined stdout+stderr)``.
+            ``(returncode, stdout followed by stderr)``.
 
         Raises:
             kiss.core.guest.Refused: For a guest of the machine, when
                 *cwd* is not a folder the guest may write or the machine
                 cannot run a program in the sandbox.
+            subprocess.TimeoutExpired: Git ran for 300 seconds.
+            RuntimeError: The task was stopped while git ran.
         """
         auth = base64.b64encode(f"git:{self._git_token}".encode()).decode()
         token_env = {
@@ -1506,13 +1583,15 @@ class OverleafChannelBackend(ToolMethodBackend):
             if refusal:
                 raise guest.Refused(refusal)
         argv, env = guest.command(["git", *args], cwd, extra_env=token_env)
-        proc = subprocess.run(
+        # A git that ends within one slice is never asked between slices:
+        # the next step of a task that was stopped is not started.
+        _raise_if_stopped()
+        proc = run_process_group(
             argv,
+            300,
+            env={**child_environ(), **token_env} if env is None else env,
+            between_slices=_raise_if_stopped,
             cwd=cwd,
-            env={**os.environ, **token_env} if env is None else env,
-            capture_output=True,
-            text=True,
-            timeout=300,
         )
         return proc.returncode, (proc.stdout + proc.stderr).strip()
 
@@ -1532,9 +1611,13 @@ class OverleafChannelBackend(ToolMethodBackend):
             return _NO_GIT_TOKEN
         try:
             dest = str(_local_file(dest_dir))
-            # A guest's git works in the folder the clone is made in.
-            cwd = os.path.dirname(os.path.abspath(dest)) if guest.active() else "."
-            rc, out = self._git(["clone", self._git_remote_url(project_id), dest], cwd)
+            target, cwd = dest, "."
+            if guest.active():
+                # A guest's git works in the folder the clone is made in, so the
+                # target is named whole: a relative one would be looked up there again.
+                target = os.path.abspath(dest)
+                cwd = os.path.dirname(target)
+            rc, out = self._git(["clone", self._git_remote_url(project_id), target], cwd)
             return json.dumps({"ok": rc == 0, "path": dest, "output": out[-_MAX_OUTPUT:]})
         except Exception as e:
             return _error(str(e))
@@ -1553,18 +1636,32 @@ class OverleafChannelBackend(ToolMethodBackend):
             return _NO_GIT_TOKEN
         try:
             cwd = str(_local_file(repo_dir))
-            rc, out = self._git(["add", "-A"], cwd)
-            steps = [{"step": "add", "rc": rc, "output": out}]
-            if rc == 0 and self._git(["diff", "--cached", "--quiet"], cwd)[0] != 0:
-                message = commit_message or "Update from KISS Sorcar"
-                rc, out = self._git(["commit", "-m", message], cwd)
-                steps.append({"step": "commit", "rc": rc, "output": out})
-            for args in (["pull", "--rebase"], ["push"]):
-                if rc != 0:
-                    break
-                rc, out = self._git(args, cwd)
-                steps.append({"step": args[0], "rc": rc, "output": out})
-            return json.dumps({"ok": rc == 0, "steps": steps})[:_MAX_OUTPUT]
+            # The git directory of the work tree *cwd* is in: a folder inside a clone
+            # and a linked worktree have no ``.git`` directory of their own.
+            rc, out = self._git(["rev-parse", "--absolute-git-dir"], cwd)
+            if rc != 0:
+                steps = [{"step": "rev-parse", "rc": rc, "output": out}]
+                return dump_bounded({"ok": False, "steps": steps}, _MAX_OUTPUT, indent=None)
+            # One sync of a work tree at a time: its commands are one transaction.
+            # (The directory is the first line of *out*: stdout comes first.)
+            with _sync_lock(out.split("\n", 1)[0]):
+                rc, out = self._git(["add", "-A"], cwd)
+                steps = [{"step": "add", "rc": rc, "output": out}]
+                if rc == 0:
+                    # 0: nothing staged; 1: changes to commit; else git failed.
+                    rc, out = self._git(["diff", "--cached", "--quiet"], cwd)
+                    if rc == 1:
+                        message = commit_message or "Update from KISS Sorcar"
+                        rc, out = self._git(["commit", "-m", message], cwd)
+                        steps.append({"step": "commit", "rc": rc, "output": out})
+                    elif rc != 0:
+                        steps.append({"step": "diff", "rc": rc, "output": out})
+                for args in (["pull", "--rebase"], ["push"]):
+                    if rc != 0:
+                        break
+                    rc, out = self._git(args, cwd)
+                    steps.append({"step": args[0], "rc": rc, "output": out})
+            return dump_bounded({"ok": rc == 0, "steps": steps}, _MAX_OUTPUT, indent=None)
         except Exception as e:
             return _error(str(e))
 

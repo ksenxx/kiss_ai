@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import functools
+import hashlib
 import json
 import logging
 import secrets
@@ -35,7 +36,10 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from collections.abc import Coroutine
+import weakref
+from collections.abc import Callable, Coroutine
+from operator import itemgetter, methodcaller
+from pathlib import Path
 from typing import Any
 
 import requests
@@ -46,8 +50,8 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     ChannelConfig,
     ToolMethodBackend,
     channel_main,
-    config_file_lock,
-    write_private_file,
+    dump_bounded,
+    save_refreshed_tokens,
 )
 from kiss.agents.third_party_agents._device_auth import (
     DEVICE_CODE_GRANT,
@@ -63,6 +67,7 @@ from kiss.agents.third_party_agents._device_auth import (
 from kiss.core import guard_proxy
 from kiss.core.brand import PRODUCT_NAME
 from kiss.core.config import kiss_home
+from kiss.core.file_lock import exclusive_file_lock
 
 logger = logging.getLogger(__name__)
 
@@ -430,6 +435,121 @@ def _refuses_since_token(resp: Any) -> bool:
     return status == 400 and getattr(resp, "status_code", None) != "M_LIMIT_EXCEEDED"
 
 
+# Most rooms whose history is read in one run (one request each), and the fewest of a room's
+# newest events that request asks for: messages share the page with reactions and state events.
+_MAX_RECENT_ROOMS = 40
+_RECENT_ROOM_EVENTS = 100
+
+
+async def _room_state(
+    client: Any,
+    room_id: str,
+    event_type: str,
+    state_key: str,
+    cache: dict[tuple[str, str, str], dict[str, Any]],
+) -> dict[str, Any]:
+    """Return the content of a state event of a room, read once per event.
+
+    Args:
+        client: The backend's ``AsyncClient``.
+        room_id: The room whose state is read.
+        event_type: The event type, e.g. ``"m.room.name"``.
+        state_key: The state key: a user id for ``m.room.member``, else ``""``.
+        cache: Contents already read, by these three keys; the answer is added to it.
+
+    Returns:
+        The event's content; ``{}`` when the room has no such event, and
+        the homeserver's error body when it refuses the lookup.
+    """
+    key = (room_id, event_type, state_key)
+    if key not in cache:
+        resp = await client.room_get_state_event(room_id, event_type, state_key)
+        cache[key] = getattr(resp, "content", {})
+    return cache[key]
+
+
+async def _room_label(
+    client: Any, room_id: str, cache: dict[tuple[str, str, str], dict[str, Any]]
+) -> str:
+    """Name a room: its name, else its canonical alias, else ``direct message``.
+
+    Clients name group rooms, not direct chats, so a room with neither
+    a name nor an alias is taken for a direct chat.
+
+    Args:
+        client: The backend's ``AsyncClient``.
+        room_id: The room to name.
+        cache: The state already read (see :func:`_room_state`).
+    """
+    name = await _room_state(client, room_id, "m.room.name", "", cache)
+    if name.get("name"):
+        return str(name["name"])
+    alias = await _room_state(client, room_id, "m.room.canonical_alias", "", cache)
+    return str(alias.get("alias") or "direct message")
+
+
+async def _recent_room_messages(client: Any, since: float, limit: int) -> list[dict[str, Any]]:
+    """Read the newest text messages of the rooms the signed-in user has joined.
+
+    ``/joined_rooms`` names the rooms (the first :data:`_MAX_RECENT_ROOMS`
+    are read) and one ``/rooms/{roomId}/messages`` request per room
+    returns its newest events (as many as *limit*, and
+    :data:`_RECENT_ROOM_EVENTS` at least); the API takes no time window,
+    so older events are dropped here.  Text, notice and emote messages
+    count; membership and other state events, reactions, media,
+    redacted and undecryptable events are left out.  The room state
+    then names the rooms (:func:`_room_label`) and the senders of the
+    newest *limit* messages.  Every request is a ``GET`` and none is a
+    ``/sync``, so no sync token moves and no read receipt is sent.
+
+    Args:
+        client: The backend's ``AsyncClient``.
+        since: Epoch seconds from which messages are wanted.
+        limit: Most messages to return.
+
+    Returns:
+        ``{"time", "sender", "where", "text", "mine"}`` dicts, newest first.
+
+    Raises:
+        RuntimeError: The homeserver refused the room list, a room's
+            history or, for a config that stores no user id, the lookup
+            of the account the token belongs to (see :func:`_raise_on_error`).
+    """
+    from nio import RoomMessageFormatted
+
+    rooms = _raise_on_error(await client.joined_rooms(), "room list").rooms
+    if not client.user_id:
+        _raise_on_error(await client.whoami(), "account lookup")
+    found: list[tuple[int, str, Any]] = []
+    for room_id in rooms[:_MAX_RECENT_ROOMS]:
+        history = _raise_on_error(
+            await client.room_messages(room_id, limit=max(limit, _RECENT_ROOM_EVENTS)),
+            f"history of {room_id}",
+        )
+        for event in history.chunk:
+            if (
+                isinstance(event, RoomMessageFormatted)
+                and event.server_timestamp >= since * 1000
+                and event.body.strip()
+            ):
+                found.append((event.server_timestamp, room_id, event))
+    found.sort(key=itemgetter(0), reverse=True)
+    state: dict[tuple[str, str, str], dict[str, Any]] = {}
+    messages: list[dict[str, Any]] = []
+    for timestamp, room_id, event in found[:limit]:
+        member = await _room_state(client, room_id, "m.room.member", event.sender, state)
+        messages.append(
+            {
+                "time": timestamp / 1000,
+                "sender": str(member.get("displayname") or event.sender),
+                "where": await _room_label(client, room_id, state),
+                "text": event.body,
+                "mine": event.sender == client.user_id,
+            }
+        )
+    return messages
+
+
 async def _unless_cancelled(
     coro: Coroutine[Any, Any, Any], future: concurrent.futures.Future[Any]
 ) -> Any:
@@ -476,12 +596,23 @@ def _start_on_loop(coro: Coroutine[Any, Any, Any], future: concurrent.futures.Fu
     """
     with guard_proxy.guarded_for_guest():
         task = asyncio.ensure_future(_unless_cancelled(coro, future))
-    task.add_done_callback(functools.partial(_copy_task_outcome, future))
+    _callers[task] = future
+    task.add_done_callback(functools.partial(_copy_task_outcome, coro, future))
     future.add_done_callback(functools.partial(_cancel_task, task))
 
 
-def _copy_task_outcome(future: concurrent.futures.Future[Any], task: asyncio.Future[Any]) -> None:
-    """Copy the finished *task*'s result, exception or cancellation into *future*."""
+def _copy_task_outcome(
+    coro: Coroutine[Any, Any, Any],
+    future: concurrent.futures.Future[Any],
+    task: asyncio.Future[Any],
+) -> None:
+    """Copy the finished *task*'s result, exception or cancellation into *future*.
+
+    *coro* is closed: a task cancelled before its first step (its loop
+    was stopping) never started it.
+    """
+    coro.close()
+    _callers.pop(task, None)
     if task.cancelled():
         future.cancel()
         return
@@ -500,6 +631,148 @@ def _cancel_task(task: asyncio.Future[Any], future: concurrent.futures.Future[An
         task.get_loop().call_soon_threadsafe(task.cancel)
 
 
+# The longest a stopping loop waits for its client to close, and then for
+# the requests it cancelled to end: together less than the wait of
+# :func:`_retire` for the loop's thread.
+_DRAIN_SECONDS = 4.0
+
+# The caller's handle of every request task that has not ended, for the
+# loop that stops (:func:`_run_loop`) to settle.
+_callers: dict[asyncio.Future[Any], concurrent.futures.Future[Any]] = {}
+
+
+def _run_loop(loop: asyncio.AbstractEventLoop) -> None:
+    """Run *loop* until it is stopped, then end what still runs on it and close it.
+
+    The body of a backend's loop thread.  A request still in flight when
+    the loop stops is cancelled, and its caller hears of it at once: not
+    after its timeout, and not after the request has cleaned up, which
+    may take as long as it likes.  What was scheduled while the loop
+    made its last round is run first: the outcome of a request that
+    ended in that round goes to its caller, and a request handed over in
+    it is started, to be cancelled with the others.  The cancelled
+    requests get ``_DRAIN_SECONDS`` to end; the loop is closed then,
+    whatever is left on it.
+    """
+    loop.run_forever()
+    deadline = loop.time() + _DRAIN_SECONDS
+    while True:
+        loop.run_until_complete(asyncio.sleep(0))
+        tasks = asyncio.all_tasks(loop)
+        for task in tasks:
+            caller = _callers.pop(task, None)
+            if caller is None:
+                task.cancel()
+            else:
+                caller.cancel()  # which cancels the task (_cancel_task)
+        if not tasks or loop.time() >= deadline:
+            break
+        loop.run_until_complete(asyncio.wait(tasks, timeout=deadline - loop.time()))
+    loop.close()
+
+
+async def _close_and_stop(client: Any) -> None:
+    """Close the HTTP session of *client* (``None``: no client) and stop the loop this runs on.
+
+    A close that has not ended after ``_DRAIN_SECONDS`` is left to the
+    stopped loop, which cancels it.
+    """
+    try:
+        if client is not None:
+            await asyncio.wait([asyncio.ensure_future(client.close())], timeout=_DRAIN_SECONDS)
+    finally:
+        asyncio.get_running_loop().stop()
+
+
+def _stop_loop(loop: asyncio.AbstractEventLoop, client: Any) -> None:
+    """Have *loop* close *client* and stop; returns at once, on any thread.
+
+    Also the finalizer of the backend the loop belongs to (see
+    :meth:`MatrixChannelBackend._ensure_loop`): the tools of a ``/matrix``
+    run are dropped without :meth:`MatrixChannelBackend.disconnect`, and
+    their loop thread would otherwise run for the rest of the process.
+    """
+    loop.call_soon_threadsafe(loop.create_task, _close_and_stop(client))
+
+
+def _retire(taken: tuple[asyncio.AbstractEventLoop, threading.Thread, Any] | None) -> None:
+    """Stop a loop taken from its backend, with the client it served, and wait for its thread."""
+    if taken is not None:
+        loop, thread, client = taken
+        _stop_loop(loop, client)
+        thread.join(timeout=10)
+
+
+def _renew(cfg: dict[str, str]) -> dict[str, str] | None:
+    """Renew the tokens of the session stored as *cfg*.
+
+    The tokens go only into a config that still holds the refresh token
+    the grant was made with (:func:`save_refreshed_tokens`): a clear, a
+    new sign-in or the deletion of the account that landed while the
+    grant was in flight wins, and the tokens minted for the abandoned
+    session are revoked instead of bringing it back.
+
+    Returns:
+        The config that is stored now: the session's with its renewed
+        tokens, or what a sign-in or another renewal stored meanwhile;
+        ``None`` when the renewal must be retried later or no sign-in is
+        stored any more.
+
+    Raises:
+        RuntimeError: The authorization server logged the session out.
+    """
+    try:
+        updates = _refresh_grant(cfg)
+    except RuntimeError:
+        # Two backends of the account redeemed the refresh token at once
+        # and the server granted the other one: the session lives on
+        # under the tokens that one stored.
+        stored = _config.load() or {}
+        if stored.get("refresh_token") in (None, cfg["refresh_token"]):
+            raise
+        return stored
+    if not updates:
+        return None
+    saved = save_refreshed_tokens(_config.path, cfg["refresh_token"], updates)
+    if saved is not None and saved.get("access_token") == updates["access_token"]:
+        return saved
+    if cfg.get("revocation_url"):
+        _revoke({**cfg, "access_token": updates["access_token"]})
+    return saved
+
+
+def _names_another_session(cfg: dict[str, str], client: Any) -> bool:
+    """Return True unless *cfg* names the homeserver, user and device that *client* does.
+
+    A user or device that only one of the two names is another one: a
+    client made from a hand-written config that named none is not the
+    client of the sign-in that replaced that config.
+    """
+    return cfg.get("homeserver_url") != client.homeserver or any(
+        cfg.get(key, "") != (getattr(client, key) or "") for key in ("user_id", "device_id")
+    )
+
+
+def _renewal_gate() -> Path:
+    """Return the lock file on which the renewals of the bound account take turns.
+
+    A file, so that the backends of the account take turns in whichever
+    process they run (a gateway beside an agent's tools), and one outside
+    the folder of the account, which the deletion of the account removes.
+    """
+    account = hashlib.sha256(str(_config.path).encode()).hexdigest()[:16]
+    return kiss_home() / "locks" / f"matrix-renewal-{account}.lock"
+
+
+# The gap a limited sync leaves is read from the room's history in pages
+# of _GAP_PAGE_EVENTS events: at most _GAP_PAGES of them, in at most
+# _GAP_SECONDS, so that a homeserver whose history never ends cannot
+# hold a poll (and the tick lock of its gateway) for good.
+_GAP_PAGE_EVENTS = 100
+_GAP_PAGES = 500
+_GAP_SECONDS = 300.0
+
+
 class MatrixChannelBackend(ToolMethodBackend):
     """Channel backend for Matrix via matrix-nio."""
 
@@ -509,87 +782,114 @@ class MatrixChannelBackend(ToolMethodBackend):
         self._connection_info: str = ""
         self._loop: asyncio.AbstractEventLoop | None = None
         self._loop_thread: threading.Thread | None = None
-        self._refresh_lock = threading.Lock()
+        self._loop_finalizer: weakref.finalize[..., Any] | None = None
+        # Held to make the loop, to hand it a request and to take it
+        # away: a request goes to the loop of the backend, never to one
+        # that is being stopped, and two first requests make one loop.
+        self._loop_lock = threading.Lock()
 
     def refresh_if_needed(self) -> None:
         """Renew an OAuth-issued access token shortly before it expires.
 
         No-op for hand-supplied (legacy) tokens, which carry no refresh
         token.  The rotated refresh token is persisted at once so a
-        lost answer cannot strand the session.
+        lost answer cannot strand the session.  A token that another
+        backend of the account renewed (a gateway beside an agent's
+        tools) replaces the one the client holds, which that renewal
+        made invalid; a client is never moved to the homeserver, user or
+        device of a later sign-in.  The backends of an account, in every
+        process that has one, renew one at a time (:func:`_renewal_gate`)
+        and look at the stored token after their wait: redeemed by two
+        at once, the refresh token was refused to one of them, which
+        took that for a logout while the other had not stored its answer
+        yet.
 
         Raises:
             RuntimeError: When the authorization server logged the
                 session out (a 4xx refusal).
         """
-        with self._refresh_lock:
+        with exclusive_file_lock(_renewal_gate()):
             cfg = _config.load() or {}
-            if not cfg.get("refresh_token") or self._client is None:
+            # Read once: a sign-out on another thread sets it to None meanwhile.
+            client = self._client
+            if not cfg.get("refresh_token") or client is None:
                 return
             try:
                 expires_at = float(cfg.get("expires_at") or 0.0)
             except ValueError:
                 expires_at = 0.0
-            if time.time() < expires_at - _REFRESH_SKEW:
-                return
-            updates = _refresh_grant(cfg)
-            if not updates:
-                return
-            # Compare-and-swap under the cross-process config lock: a
-            # clear or a direct re-authentication that landed while the
-            # grant was in flight wins, and the tokens minted for the
-            # abandoned session are revoked instead of resurrecting it.
-            with config_file_lock(_config.path):
-                current = _config.load() or {}
-                same_session = current.get("refresh_token") == cfg["refresh_token"]
-                if same_session:
-                    current.update(updates)
-                    write_private_file(_config.path, json.dumps(current, indent=2))
-            if not same_session:
-                if cfg.get("revocation_url"):
-                    _revoke({**cfg, "access_token": updates["access_token"]})
-                return
-            if self._client is not None:
-                self._client.access_token = updates["access_token"]
+            stored: dict[str, str] | None = cfg
+            if time.time() >= expires_at - _REFRESH_SKEW:
+                stored = _renew(cfg)
+            if stored and not _names_another_session(stored, client):
+                client.access_token = stored["access_token"]
 
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
         """Lazily start (and reuse) the persistent background event loop.
 
         nio's ``AsyncClient`` caches its aiohttp session on the event loop
         of the first request, so every coroutine must run on ONE loop that
-        stays alive for the backend's lifetime.
+        stays alive as long as the client is the backend's: until
+        :meth:`disconnect`, or until the backend is dropped without one
+        (the finalizer registered here).  The caller holds
+        ``_loop_lock``.
         """
         if self._loop is None:
             loop = asyncio.new_event_loop()
-            thread = threading.Thread(target=loop.run_forever, name="matrix-loop", daemon=True)
+            thread = threading.Thread(
+                target=_run_loop, args=(loop,), name="matrix-loop", daemon=True
+            )
             thread.start()
             self._loop = loop
             self._loop_thread = thread
+            self._loop_finalizer = weakref.finalize(self, _stop_loop, loop, self._client)
         return self._loop
 
-    def _run(self, coro: Coroutine[Any, Any, Any], timeout: float = 120.0) -> Any:
-        """Run ``coro`` on the persistent background loop and return its result.
+    def _run(
+        self,
+        request: Coroutine[Any, Any, Any] | Callable[[Any], Coroutine[Any, Any, Any]],
+        timeout: float = 120.0,
+    ) -> Any:
+        """Run *request* on the persistent background loop and return its result.
 
-        A call that times out (or is stopped) cancels ``coro``, so a send
-        the caller reports as failed cannot still deliver later.  The
-        future exists before ``coro`` is handed to the loop, so a Stop
-        landing while it is being scheduled cancels it as well (see
-        :func:`_start_on_loop`).
+        *request* makes the coroutine to run from the backend's client
+        (``methodcaller("whoami")``), or is a coroutine that uses no
+        client.  The client is read and the coroutine made under
+        ``_loop_lock``, with the loop of that client at hand: a coroutine
+        made from ``self._client`` before the call was that of a client
+        another thread had signed out or replaced meanwhile, and it was
+        sent all the same, on the loop of the new client.
+
+        A call that times out (or is stopped) cancels the coroutine, so a
+        send the caller reports as failed cannot still deliver later.
+        The future exists before the coroutine is handed to the loop, so
+        a Stop landing while it is being scheduled cancels it as well
+        (see :func:`_start_on_loop`).
 
         Raises:
             PermissionError: A guest's connection to a local or private
                 address was refused; the message says why.
+            RuntimeError: The backend has no client, or the loop was
+                stopped under the request: another thread signed out,
+                signed in anew or disconnected.
         """
         try:
             self.refresh_if_needed()
         except RuntimeError:
-            coro.close()
+            if not callable(request):
+                request.close()
             raise
-        loop = self._ensure_loop()
         future: concurrent.futures.Future[Any] = concurrent.futures.Future()
         try:
-            loop.call_soon_threadsafe(_start_on_loop, coro, future)
+            with self._loop_lock:
+                if callable(request):
+                    if self._client is None:
+                        raise RuntimeError("Matrix client not connected")
+                    request = request(self._client)
+                self._ensure_loop().call_soon_threadsafe(_start_on_loop, request, future)
             return future.result(timeout=timeout)
+        except concurrent.futures.CancelledError:
+            raise RuntimeError("the Matrix client was closed during the request") from None
         except BaseException as e:
             future.cancel()
             # aiohttp reports a connection the guard refused as "Cannot
@@ -606,36 +906,61 @@ class MatrixChannelBackend(ToolMethodBackend):
             self._connection_info = "No Matrix config found."
             return False
         try:
-            self._client = _client_from_config(cfg)
-            resp = self._run(self._client.whoami())
+            self._use_client(_client_from_config(cfg))
+            resp = self._run(methodcaller("whoami"))
             user_id = getattr(resp, "user_id", "")
-            if not user_id:
-                self._connection_info = f"Matrix auth failed: {resp}"
-                return False
-            if not self._client.user_id:  # pragma: no branch
-                self._client.user_id = user_id
-            self._connection_info = f"Connected to {cfg['homeserver_url']} as {user_id}"
-            return True
+            if user_id:
+                if not self._client.user_id:  # pragma: no branch
+                    self._client.user_id = user_id
+                self._connection_info = f"Connected to {cfg['homeserver_url']} as {user_id}"
+                return True
+            self._connection_info = f"Matrix auth failed: {resp}"
         except Exception as e:
             self._connection_info = f"Matrix connection failed: {e}"
-            return False
+        # The caller disconnects only a backend that connected.
+        self.disconnect()
+        return False
 
     def disconnect(self) -> None:
-        """Close the Matrix client session and stop the background loop."""
-        if self._client is not None and self._loop is not None:
-            try:
-                self._run(self._client.close())
-            except Exception:
-                pass
-        loop = self._loop
-        thread = self._loop_thread
-        self._loop = None
-        self._loop_thread = None
-        if loop is not None:
-            loop.call_soon_threadsafe(loop.stop)
-            if thread is not None:  # pragma: no branch
-                thread.join(timeout=10)
-            loop.close()
+        """Close the Matrix client session and stop the background loop.
+
+        The loop closes the session itself, without the token renewal a
+        request starts with: a renewal the authorization server refuses
+        must not leave the session open.  The client stays the backend's,
+        so ``_loop_lock`` is held until its loop has stopped: a request
+        of another thread would otherwise start a second loop for the
+        client whose session the first one is still closing.
+        """
+        with self._loop_lock:
+            _retire(self._take_loop())
+
+    def _use_client(self, client: Any) -> None:
+        """Make *client* the backend's client (``None``: signed out).
+
+        The client it replaces is closed and its loop stopped; *client*
+        gets a loop of its own with its first request.  The loop is
+        taken from the backend and the client replaced in one step for
+        the requests of other threads, and the loop is stopped after it:
+        a request started meanwhile is for *client*, on a new loop.
+        """
+        with self._loop_lock:
+            taken = self._take_loop()
+            self._client = client
+        _retire(taken)
+
+    def _take_loop(self) -> tuple[asyncio.AbstractEventLoop, threading.Thread, Any] | None:
+        """Take the loop from the backend, for :func:`_retire`; the caller holds ``_loop_lock``.
+
+        Returns:
+            The loop, its thread and the client it served; ``None`` when
+            the backend has no loop.
+        """
+        loop, thread, finalizer = self._loop, self._loop_thread, self._loop_finalizer
+        if loop is None or thread is None or finalizer is None:
+            return None
+        self._loop = self._loop_thread = self._loop_finalizer = None
+        finalizer.detach()
+        return loop, thread, self._client
 
     def find_channel(self, name: str) -> str | None:
         """Resolve a room alias (#room:server) to its room ID.
@@ -651,7 +976,7 @@ class MatrixChannelBackend(ToolMethodBackend):
         if not name.startswith("#") or not self._client:
             return name
         try:
-            resp = self._run(self._client.room_resolve_alias(name))
+            resp = self._run(methodcaller("room_resolve_alias", name))
             room_id = getattr(resp, "room_id", "")
             return str(room_id) if room_id else None
         except Exception:
@@ -660,7 +985,7 @@ class MatrixChannelBackend(ToolMethodBackend):
     def join_channel(self, channel_id: str) -> None:
         """Join a Matrix room."""
         if self._client:  # pragma: no branch
-            self._run(self._client.join(channel_id))
+            self._run(methodcaller("join", channel_id))
 
     def poll_messages(
         self, channel_id: str, oldest: str, limit: int = 10
@@ -689,7 +1014,7 @@ class MatrixChannelBackend(ToolMethodBackend):
             from nio import RoomMessageText
 
             since = oldest if oldest not in ("", "0") else (self._next_batch or None)
-            resp = self._run(self._client.sync(since=since, timeout=0))
+            resp = self._run(methodcaller("sync", since=since, timeout=0))
             if not hasattr(resp, "next_batch"):
                 if since is None or not _refuses_since_token(resp):
                     return [], oldest
@@ -697,27 +1022,76 @@ class MatrixChannelBackend(ToolMethodBackend):
                     "Matrix sync rejected since-token %r; retrying with a full sync",
                     since,
                 )
-                resp = self._run(self._client.sync(since=None, timeout=0))
+                since = None
+                resp = self._run(methodcaller("sync", since=None, timeout=0))
                 if not hasattr(resp, "next_batch"):
                     return [], oldest
-            self._next_batch = resp.next_batch
-            messages: list[dict[str, Any]] = []
+            events: list[Any] = []
             if channel_id and hasattr(resp, "rooms"):  # pragma: no branch
                 room = resp.rooms.join.get(channel_id)
                 if room:  # pragma: no branch
-                    for event in room.timeline.events:  # pragma: no branch
-                        if isinstance(event, RoomMessageText):  # pragma: no branch
-                            messages.append(
-                                {
-                                    "ts": str(event.server_timestamp),
-                                    "user": event.sender,
-                                    "text": event.body,
-                                    "event_id": event.event_id,
-                                }
-                            )
-            return messages, self._next_batch
+                    events = list(room.timeline.events)
+                    if since and room.timeline.limited and room.timeline.prev_batch:
+                        gap = self._gap_events(channel_id, room.timeline.prev_batch, since)
+                        events = gap + events
+            self._next_batch = resp.next_batch
+            messages: dict[str, dict[str, Any]] = {}  # by event id: a page boundary repeats
+            for event in events:
+                if isinstance(event, RoomMessageText):  # pragma: no branch
+                    messages[event.event_id] = {
+                        "ts": str(event.server_timestamp),
+                        "user": event.sender,
+                        "text": event.body,
+                        "event_id": event.event_id,
+                    }
+            return list(messages.values()), self._next_batch
         except Exception:
             return [], oldest
+
+    def _gap_events(self, room_id: str, start: str, end: str) -> list[Any]:
+        """Read the events of *room_id* between the sync tokens *end* and *start*, oldest first.
+
+        A sync that has more new events of a room than it sends marks the
+        room's timeline ``limited``.  The events between the previous
+        sync position (*end*) and the first event it did send (*start*,
+        the timeline's ``prev_batch``) are read here from the room's
+        history, newest page first, to the last page: the cursor moves
+        past the whole gap, so the part of it left unread would never be
+        delivered.  The last page is the one that names no further page
+        (an empty page may name one) or, on an older homeserver, names
+        itself.  A first sync is limited on purpose and reads no
+        history.
+
+        Raises:
+            RuntimeError: The homeserver refused a page, named a page it
+                had served before (a history that turns back is not at
+                its end), or the gap has more pages than ``_GAP_PAGES``
+                or takes longer than ``_GAP_SECONDS``; the caller keeps
+                its cursor, so the next poll reads the gap again.
+        """
+        events: list[Any] = []
+        asked: set[str] = set()
+        deadline = time.monotonic() + _GAP_SECONDS
+        while start:
+            if start in asked or len(asked) == _GAP_PAGES or time.monotonic() > deadline:
+                raise RuntimeError(
+                    f"history of {room_id}: no end of the gap after {len(asked)} pages"
+                )
+            asked.add(start)
+            page = _raise_on_error(
+                self._run(
+                    methodcaller(
+                        "room_messages", room_id, start=start, end=end, limit=_GAP_PAGE_EVENTS
+                    )
+                ),
+                f"history of {room_id}",
+            )
+            events.extend(page.chunk)
+            if page.end == start:
+                break
+            start = page.end
+        events.reverse()
+        return events
 
     def send_message(self, channel_id: str, text: str, thread_ts: str = "") -> None:
         """Send a Matrix text message.
@@ -745,7 +1119,8 @@ class MatrixChannelBackend(ToolMethodBackend):
                 :func:`_raise_on_error`).
         """
         resp = self._run(
-            self._client.room_send(
+            methodcaller(
+                "room_send",
                 room_id,
                 message_type="m.room.message",
                 content={"msgtype": msgtype, "body": text},
@@ -803,6 +1178,42 @@ class MatrixChannelBackend(ToolMethodBackend):
             return bool(msg.get("user", "") == self._client.user_id)
         return False
 
+    def recent_messages(self, since: float, limit: int) -> list[dict[str, Any]]:
+        """List the newest text messages of the rooms the signed-in user has joined.
+
+        Reads only, through the room history rather than ``/sync``: the
+        poller's sync token (``next_batch``) stays where it is and
+        nothing is marked as read (see :func:`_recent_room_messages`).
+
+        Args:
+            since: Epoch seconds from which messages are wanted.
+            limit: Most messages to return.
+
+        Returns:
+            ``{"time", "sender", "where", "text", "mine"}`` dicts (see
+            :mod:`kiss.agents.third_party_agents.recent_messages`).
+
+        Raises:
+            RuntimeError: No client is connected (no sign-in is stored,
+                or matrix-nio is not installed), or the homeserver
+                refused a request.
+        """
+        if not self._client:
+            raise RuntimeError("Matrix client not connected")
+        messages: list[dict[str, Any]] = self._run(
+            functools.partial(_recent_room_messages, since=since, limit=limit)
+        )
+        return messages
+
+    def _joined_rooms(self) -> list[str]:
+        """Return the ids of the joined rooms.
+
+        Raises:
+            RuntimeError: The homeserver refused the request.
+        """
+        resp = _raise_on_error(self._run(methodcaller("joined_rooms")), "room list")
+        return list(getattr(resp, "rooms", []))
+
     def list_rooms(self) -> str:
         """List joined Matrix rooms.
 
@@ -812,9 +1223,7 @@ class MatrixChannelBackend(ToolMethodBackend):
         if not self._client:  # pragma: no branch
             return json.dumps({"ok": False, "error": "Not connected"})
         try:
-            resp = _raise_on_error(self._run(self._client.joined_rooms()), "room list")
-            rooms = [{"id": r} for r in getattr(resp, "rooms", [])]
-            return json.dumps({"ok": True, "rooms": rooms}, indent=2)[:8000]
+            return dump_bounded({"ok": True, "rooms": [{"id": r} for r in self._joined_rooms()]})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -831,7 +1240,7 @@ class MatrixChannelBackend(ToolMethodBackend):
             return json.dumps({"ok": False, "error": "Not connected"})
         try:
             resp = _raise_on_error(
-                self._run(self._client.join(room_id_or_alias)), f"join of {room_id_or_alias}"
+                self._run(methodcaller("join", room_id_or_alias)), f"join of {room_id_or_alias}"
             )
             return json.dumps({"ok": True, "room_id": getattr(resp, "room_id", room_id_or_alias)})
         except Exception as e:
@@ -849,7 +1258,7 @@ class MatrixChannelBackend(ToolMethodBackend):
         if not self._client:  # pragma: no branch
             return json.dumps({"ok": False, "error": "Not connected"})
         try:
-            _raise_on_error(self._run(self._client.room_leave(room_id)), f"leave of {room_id}")
+            _raise_on_error(self._run(methodcaller("room_leave", room_id)), f"leave of {room_id}")
             return json.dumps({"ok": True})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
@@ -903,13 +1312,13 @@ class MatrixChannelBackend(ToolMethodBackend):
             return json.dumps({"ok": False, "error": "Not connected"})
         try:
             resp = _raise_on_error(
-                self._run(self._client.joined_members(room_id)), f"member list of {room_id}"
+                self._run(methodcaller("joined_members", room_id)), f"member list of {room_id}"
             )
             members = [
                 {"user_id": m.user_id, "display_name": m.display_name or ""}
                 for m in getattr(resp, "members", [])
             ]
-            return json.dumps({"ok": True, "members": members}, indent=2)[:8000]
+            return dump_bounded({"ok": True, "members": members})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -927,7 +1336,7 @@ class MatrixChannelBackend(ToolMethodBackend):
             return json.dumps({"ok": False, "error": "Not connected"})
         try:
             _raise_on_error(
-                self._run(self._client.room_invite(room_id, user_id)),
+                self._run(methodcaller("room_invite", room_id, user_id)),
                 f"invite of {user_id} to {room_id}",
             )
             return json.dumps({"ok": True})
@@ -949,7 +1358,7 @@ class MatrixChannelBackend(ToolMethodBackend):
             return json.dumps({"ok": False, "error": "Not connected"})
         try:
             _raise_on_error(
-                self._run(self._client.room_kick(room_id, user_id, reason=reason)),
+                self._run(methodcaller("room_kick", room_id, user_id, reason=reason)),
                 f"kick of {user_id} from {room_id}",
             )
             return json.dumps({"ok": True})
@@ -979,7 +1388,8 @@ class MatrixChannelBackend(ToolMethodBackend):
         try:
             from nio import RoomVisibility
 
-            created = self._client.room_create(
+            created = methodcaller(
+                "room_create",
                 name=name,
                 topic=topic,
                 is_direct=False,
@@ -1004,7 +1414,7 @@ class MatrixChannelBackend(ToolMethodBackend):
             return json.dumps({"ok": False, "error": "Not connected"})
         try:
             resp = _raise_on_error(
-                self._run(self._client.get_profile(user_id)), f"profile lookup of {user_id}"
+                self._run(methodcaller("get_profile", user_id)), f"profile lookup of {user_id}"
             )
             return json.dumps(
                 {
@@ -1067,11 +1477,9 @@ class MatrixAgent(BaseChannelAgent):
                     "authenticate_matrix(homeserver_url=..., access_token=...)."
                 )
             try:
-                resp = agent._backend.list_rooms()
-                data = json.loads(resp)
-                if data.get("ok"):  # pragma: no branch
-                    return json.dumps({"ok": True, "room_count": len(data.get("rooms", []))})
-                return str(resp)
+                # Counted on the room list itself: the text ``list_rooms``
+                # returns is shortened to what a tool result holds.
+                return json.dumps({"ok": True, "room_count": len(agent._backend._joined_rooms())})
             except Exception as e:
                 return json.dumps({"ok": False, "error": str(e)})
 
@@ -1124,7 +1532,7 @@ class MatrixAgent(BaseChannelAgent):
                         "device_id": device_id.strip(),
                         "user_id": user_id.strip(),
                     }
-                    agent._backend._client = _client_from_config(cfg)
+                    agent._backend._use_client(_client_from_config(cfg))
                     _config.save(cfg)
                     return json.dumps(
                         {
@@ -1228,7 +1636,7 @@ class MatrixAgent(BaseChannelAgent):
                 "device_id": cfg["device_id"],
             }
             try:
-                agent._backend._client = _client_from_config(cfg)
+                agent._backend._use_client(_client_from_config(cfg))
             except ImportError:
                 # matrix-nio is an optional dependency; the session is
                 # stored and picked up once it is installed.
@@ -1252,7 +1660,7 @@ class MatrixAgent(BaseChannelAgent):
             cfg = _config.load() or {}
             revoked = bool(cfg.get("revocation_url") and cfg.get("refresh_token")) and _revoke(cfg)
             _config.clear()
-            agent._backend._client = None
+            agent._backend._use_client(None)
             if revoked:
                 return "Matrix authentication cleared; the session was revoked."
             return "Matrix authentication cleared."
@@ -1261,14 +1669,11 @@ class MatrixAgent(BaseChannelAgent):
 
 
 def _make_backend() -> MatrixChannelBackend:
-    """Create a configured backend for channel poll mode."""
-    backend = MatrixChannelBackend()
-    cfg = _config.load()
-    if not cfg:  # pragma: no branch
+    """Create a backend for channel poll mode; the caller's ``connect()`` builds its client."""
+    if not _config.load():
         print("Not authenticated. Run: kiss-matrix -t 'authenticate'")
         sys.exit(1)
-    backend._client = _client_from_config(cfg)
-    return backend
+    return MatrixChannelBackend()
 
 
 def main() -> None:

@@ -44,6 +44,7 @@ import json
 import shutil
 import tempfile
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -60,14 +61,14 @@ _MEDIA_DIR = (
     / "webapp"
     / "media"
 )
-_CSS = _MEDIA_DIR / "main.css"
-_PANEL_COPY_JS = _MEDIA_DIR / "panelCopy.js"
-_API_JS = _MEDIA_DIR / "api.js"
-_JS = _MEDIA_DIR / "main.js"
-_HTML = _MEDIA_DIR / "chat.html"
 
 
-def _build_test_page() -> str:
+def _released_text(name: str) -> str:
+    """Return the text of the released media file *name*."""
+    return (_MEDIA_DIR / name).read_text(encoding="utf-8")
+
+
+def _build_test_page(read: Callable[[str], str] = _released_text) -> str:
     """Return a self-contained HTML page that loads the real CSS+JS.
 
     The page mirrors the production ``media/chat.html`` body so the
@@ -78,12 +79,17 @@ def _build_test_page() -> str:
     here.  Once the IIFE finishes, ``window.__post(ev)`` dispatches a
     ``message`` event identical to what the page receives from the
     daemon.
+
+    Args:
+        read: Returns the text of a media file by its name: the released
+            file, or the file as a daemon serves it
+            (``kiss.server.helpers.media_text``).
     """
-    css = _CSS.read_text(encoding="utf-8")
-    panel_copy_js = _PANEL_COPY_JS.read_text(encoding="utf-8")
-    api_js = _API_JS.read_text(encoding="utf-8")
-    js = _JS.read_text(encoding="utf-8")
-    html = _HTML.read_text(encoding="utf-8")
+    css = read("main.css")
+    panel_copy_js = read("panelCopy.js")
+    api_js = read("api.js")
+    js = read("main.js")
+    html = read("chat.html")
     body_start = html.find("<body")
     body_open_end = html.find(">", body_start) + 1
     body_end = html.find("</body>")

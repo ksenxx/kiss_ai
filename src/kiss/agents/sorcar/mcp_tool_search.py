@@ -37,7 +37,7 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Any, cast
 
-from kiss.core.tool_interrupt import current_tool_call
+from kiss.core.tool_interrupt import ToolCallToken, current_tool_call
 from kiss.core.tool_schema import declared_schema, tool_schema, unlisted
 from kiss.core.user_config import load_config
 
@@ -126,14 +126,21 @@ def split_by_budget(
     Returns:
         The upfront tools and the deferred servers, both in the order given.
     """
-    deferred = [server for server in servers if server.always_load is False]
-    spent = 0
-    for server in sorted((s for s in servers if s.always_load is None), key=_server_chars):
-        spent += _server_chars(server)
-        if budget is not None and spent > budget:
-            deferred.append(server)
-    upfront = [tool for server in servers if server not in deferred for tool in server.tools]
-    return upfront, [server for server in servers if server in deferred]
+    deferred = {at for at, server in enumerate(servers) if server.always_load is False}
+    if budget is not None:
+        spent = 0
+        for chars, at in sorted(
+            (_server_chars(server), at)
+            for at, server in enumerate(servers)
+            if server.always_load is None
+        ):
+            spent += chars
+            if spent > budget:
+                deferred.add(at)
+    upfront = [
+        tool for at, server in enumerate(servers) if at not in deferred for tool in server.tools
+    ]
+    return upfront, [server for at, server in enumerate(servers) if at in deferred]
 
 
 def _stem(word: str) -> str:
@@ -169,14 +176,13 @@ def _word_weights(tool: Any) -> dict[str, int]:
     return weights
 
 
-def _response() -> tuple[int | None, int | None]:
-    """The ``(agent, step)`` of the model response the running tool call came in.
+def _response(call: ToolCallToken | None) -> tuple[int | None, int | None]:
+    """The ``(agent, step)`` of the model response the tool call *call* came in.
 
     See :attr:`~kiss.core.tool_interrupt.ToolCallToken.response`;
-    ``(None, None)`` outside an agent's tool call.
+    ``(None, None)`` for ``None``: outside an agent's tool call.
     """
-    token = current_tool_call()
-    return token.response if token is not None else (None, None)
+    return call.response if call is not None else (None, None)
 
 
 class DeferredTools:
@@ -188,16 +194,19 @@ class DeferredTools:
     have been given to the agent that makes the call (each session of a
     task is an agent of its own, with a conversation of its own), in a
     model response before the call's: the calls of one response were
-    all written before any of their results.  Not seen from here: a
+    all written before any of their results.  A tool call the user
+    interrupted is answered with the interruption, whatever it had
+    returned: its definitions were not given.  Not seen from here: a
     definition the agent compacted out of a long conversation since,
     and the responses of a model that runs the tools inside its own
     turn (Codex), where only the first of the two conditions is checked.
 
     Attributes:
         tools: The deferred tool wrappers by name.
-        loaded: For each tool whose definition the model received, the
-            ``(agent, step)`` of the response whose results first
-            carried it (:func:`_response`).
+        loaded: For each tool whose definition was returned, the tool
+            call whose result first carried it, for the agent it is
+            given to now (:meth:`_given_to`); ``None`` for one returned
+            outside an agent's tool call.
     """
 
     def __init__(self, servers: list[ServerTools], search_name: str, call_name: str) -> None:
@@ -211,7 +220,7 @@ class DeferredTools:
         self.search_name = search_name
         self.call_name = call_name
         self.tools = {tool.__name__: tool for server in servers for tool in server.tools}
-        self.loaded: dict[str, tuple[int | None, int | None]] = {}
+        self.loaded: dict[str, ToolCallToken | None] = {}
         self._weights = {name: _word_weights(tool) for name, tool in self.tools.items()}
         counts = Counter(word for weights in self._weights.values() for word in weights)
         self._rarity = {
@@ -234,15 +243,23 @@ class DeferredTools:
         return [name for _, name in scored]
 
     def _given_to(self, agent: int | None, name: str) -> bool:
-        """Whether *agent*'s conversation carries the definition of the tool *name*."""
-        return name in self.loaded and self.loaded[name][0] == agent
+        """Whether *agent*'s conversation carries the definition of the tool *name*.
+
+        Not when the user's Stop was forced on the tool call that
+        returned it (``injected``, final once that call has ended):
+        its result was replaced by the interruption.
+        """
+        if name not in self.loaded:
+            return False
+        call = self.loaded[name]
+        return _response(call)[0] == agent and not (call and call.injected)
 
     def _definition(self, name: str) -> str:
         """Return the definition of the tool *name* for the model, and record it as loaded."""
         declared = _declared(self.tools[name])
-        agent, step = _response()
-        if not self._given_to(agent, name):
-            self.loaded[name] = (agent, step)
+        call = current_tool_call()
+        if not self._given_to(_response(call)[0], name):
+            self.loaded[name] = call
         return f"{name}: {declared['description']}\narguments: {json.dumps(declared['parameters'])}"
 
     def search(self, query: str, limit: int = DEFAULT_LIMIT) -> str:
@@ -305,13 +322,13 @@ class DeferredTools:
                 f"does not go through {self.call_name}: call it directly, under its own name. "
                 f"The deferred tools are the ones listed in the description of {self.search_name}."
             )
-        agent, step = _response()
+        agent, step = _response(current_tool_call())
         if not self._given_to(agent, name):
             return (
                 f"Not run: the definition of {name} was not loaded. Here it is; call "
                 f"{self.call_name} again with arguments that match it.\n\n{self._definition(name)}"
             )
-        if step is not None and self.loaded[name][1] == step:
+        if step is not None and _response(self.loaded[name])[1] == step:
             return (
                 f"Not run: the definition of {name} is in another result of this response, "
                 f"so this call was written without it. Call {self.call_name} again with "

@@ -271,6 +271,7 @@ class TestHeadlessPath:
             outcome = run_sea(sea_path, "Review the patch.", work_dir=str(tmp_path))
         assert outcome.error == ""
         assert outcome.success is False
+        assert outcome.model == MODEL == requests[0]["model"]
         assert "Token cap: 200 output tokens." in outcome.result
         assert "is_continue: false" in outcome.result
         assert len([r for r in requests if r.get("tools")]) == 2

@@ -28,10 +28,11 @@ import asyncio
 import json
 import os
 import shutil
+import signal
 import tempfile
 import threading
 from functools import partial
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
@@ -39,6 +40,7 @@ from unittest import IsolatedAsyncioTestCase
 import kiss.agents.sorcar.persistence as th
 from kiss.core.brand import PRODUCT_NAME
 from kiss.core.config import kiss_home
+from kiss.server import web_server
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.local_ws import (
     LocalReader,
@@ -47,6 +49,37 @@ from kiss.tests.local_ws import (
     open_local_connection,
 )
 from kiss.tests.server.conftest import redirect_persistence, restore_persistence
+
+
+class _BadBootstrap(BaseHTTPRequestHandler):
+    """Serves the start of a bootstrap script and then stalls or hangs up.
+
+    ``/stall`` is not answered at all, ``/drip`` goes on with a byte
+    every fifth of a second, anything else ends half way.
+    """
+
+    def __init__(self, script: bytes, done: threading.Event, *args: Any) -> None:
+        self.script = script
+        self.done = done
+        super().__init__(*args)
+
+    def do_GET(self) -> None:  # noqa: N802 - the name http.server calls
+        """Answer as the path says, until the test is over or the downloader gave up."""
+        if self.path == "/stall":
+            self.done.wait()
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", "4096")
+        self.end_headers()
+        try:
+            self.wfile.write(self.script)
+            while self.path == "/drip" and not self.done.wait(0.2):
+                self.wfile.write(b"#")
+        except OSError:
+            pass
+
+    def log_message(self, format: str, *args: Any) -> None:
+        """Keep the requests out of the test's output."""
 
 
 def _join_task_threads() -> None:
@@ -264,6 +297,96 @@ class TestDispatchPath(IsolatedAsyncioTestCase):
                 pass
         self.assertTrue(marker.is_file(), "the bootstrap did not run")
         self.assertEqual(marker.read_text(), "ran\n")
+
+    async def test_run_update_bootstrap_download_by_curl_is_bounded_and_whole(self) -> None:
+        """A bootstrap curl gets too slowly, or half of, fails the update, and none of it runs."""
+        await self._update_fails_on_bad_bootstraps(
+            "curl", (("drip", 30, 2, 28), ("half", 30, 30, 18)),
+        )
+
+    async def test_run_update_bootstrap_download_by_wget_is_bounded_and_whole(self) -> None:
+        """The same where there is no curl, and nothing but bash and wget.
+
+        wget bounds each of its waits and not their sum: the body that
+        keeps trickling in (``drip``) is ended by the daemon's
+        interpreter, which runs wget and kills it at the deadline
+        (status 1), the server that says nothing (``stall``) by wget
+        itself.  The test's process ignores ``SIGTERM`` meanwhile, as an
+        embedder of the server may, and wget inherits that: ended with
+        a ``SIGTERM``, it went on downloading past the deadline and what
+        it got was run.
+        """
+        previous = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        self.addCleanup(signal.signal, signal.SIGTERM, previous)
+        await self._update_fails_on_bad_bootstraps(
+            "wget", (("drip", 30, 2, 1), ("stall", 1, 30, 4), ("half", 30, 30, 4)),
+        )
+
+    async def _update_fails_on_bad_bootstraps(
+        self, downloader: str, cases: tuple[tuple[str, int, int, int], ...],
+    ) -> None:
+        """Ask for the update against each bad bootstrap of *cases*, fetched by *downloader*.
+
+        The download had no deadline and went into bash as it came: a
+        server that stalled held the installer, and with it the barrier
+        that refuses every new task, for good, and what a server sent
+        before it hung up was run.  The server's real command runs with
+        the real *downloader*, alone with bash on its PATH (no
+        ``sleep``, no ``timeout``), against a real web server, and what
+        the failed downloads leave in the update log is a few lines.
+        Skipped where *downloader* is not installed.
+
+        Args:
+            downloader: ``curl`` or ``wget``.
+            cases: For each, the page of :class:`_BadBootstrap`, the
+                seconds the download may wait for its server and take in
+                all (the server's two deadlines, shortened to these),
+                and the exit status the update fails with.
+        """
+        tools = Path(self.tmpdir) / "tools"
+        tools.mkdir()
+        for tool in ("bash", downloader):
+            real = shutil.which(tool)
+            if real is None:
+                self.skipTest(f"{tool} is not installed")
+            (tools / tool).symlink_to(real)
+        marker = Path(self.tmpdir) / "half-bootstrap-ran.marker"
+        done = threading.Event()
+        web = ThreadingHTTPServer(
+            ("127.0.0.1", 0), partial(_BadBootstrap, f"echo ran > '{marker}'\n".encode(), done),
+        )
+        threading.Thread(target=web.serve_forever, daemon=True).start()
+        self.addCleanup(web.server_close)
+        self.addCleanup(web.shutdown)
+        self.addCleanup(done.set)
+        saved = {name: os.environ.get(name) for name in ("PATH", "KISS_UPDATE_BOOTSTRAP_URL")}
+        seconds = web_server._BOOTSTRAP_CONNECT_SECONDS, web_server._BOOTSTRAP_FETCH_SECONDS
+        os.environ["PATH"] = str(tools)
+        reader, writer = await self._connect()
+        try:
+            for page, connect, fetch, code in cases:
+                web_server._BOOTSTRAP_CONNECT_SECONDS = connect
+                web_server._BOOTSTRAP_FETCH_SECONDS = fetch
+                os.environ["KISS_UPDATE_BOOTSTRAP_URL"] = f"http://127.0.0.1:{web.server_port}/{page}"
+                await self._send(writer, {"type": "runUpdate"})
+                error, _ = await self._drain_until(reader, "error", timeout=15)
+                self.assertIn(f"update failed (exit {code})", error["text"], page)
+                # The installer is gone: tasks are admitted again.
+                self.assertFalse(self.server._agent_server._update_installing, page)
+        finally:
+            web_server._BOOTSTRAP_CONNECT_SECONDS, web_server._BOOTSTRAP_FETCH_SECONDS = seconds
+            for name, value in saved.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+        self.assertFalse(marker.exists(), "the start of a bootstrap was run")
+        self.assertLess(self.server._update_log_path.stat().st_size, 4096)
 
     async def test_run_update_executes_install_script(self) -> None:
         """``runUpdate`` runs install.sh and broadcasts a notice.

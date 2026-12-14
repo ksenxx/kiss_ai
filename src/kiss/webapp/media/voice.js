@@ -15,9 +15,8 @@
   if (!btn || !dictateBtn || !inp) return;
   // The microphone, the speaker and the mute the user chose in the
   // Settings sheet (media/audioPrefs.js).  Undefined on a page without
-  // that sheet (the simple app's wake.js), which listens on the
-  // browser's default microphone and plays the ack on its default
-  // speaker, unmuted.
+  // that sheet, which listens on the browser's default microphone
+  // and plays the ack on its default speaker, unmuted.
   const audioPrefs = window.KissAudio;
 
   // The wake phrase "Hey Sorcar" (mirrors WAKE_PHRASE in
@@ -96,6 +95,10 @@
   // off (`enabled`) until dictation ends and turns it on again (see
   // "Dictation" below).
   let wakePaused = false;
+  // Another recorder of the page has the microphone ('kiss-voice-hold'):
+  // the trigger is off until it is given back, and `wakePaused` says
+  // whether it is turned on then.
+  let micHeld = false;
 
   // Generation stamp for the async voice lifecycle. Every mic toggle
   // bumps it; pipeline-start continuations compare the value they
@@ -1067,10 +1070,11 @@
    * Open the microphone *deviceId*, the one the user chose in Settings
    * ('' for the browser's default one).  A chosen microphone that is
    * not there any more (unplugged: OverconstrainedError, NotFoundError
-   * in Safari) gives way to the default one; any other failure (a
-   * refusal, a microphone in use) is the request's.
+   * in Safari) gives way to the default one, which is asked for only
+   * while `wanted()` says the attempt that asks still stands; any other
+   * failure (a refusal, a microphone in use) is the request's.
    */
-  function openMicrophone(deviceId) {
+  function openMicrophone(deviceId, wanted) {
     const audio = {
       echoCancellation: true,
       noiseSuppression: true,
@@ -1082,6 +1086,7 @@
       .catch(err => {
         if (err.name !== 'OverconstrainedError' && err.name !== 'NotFoundError')
           throw err;
+        if (!wanted()) throw err;
         return openMicrophone('');
       });
   }
@@ -1094,12 +1099,18 @@
    * ordinary failure path instead of wedging `busy`, and with it every
    * re-enable, for the page lifetime.  The request itself goes on: a
    * stream granted after the deadline belongs to an attempt that is
-   * over and is released at once.
+   * over and is released at once.  Such an attempt, like one that
+   * `current()` says was given up since (the mic turned off), asks for
+   * nothing more: not for the default microphone when the chosen one
+   * turns out to be gone, which could prompt the user again.
    */
-  function requestMicrophone() {
-    const request = openMicrophone(audioPrefs ? audioPrefs.micId() : '');
+  function requestMicrophone(current) {
+    let expired = false;
+    const request = openMicrophone(
+      audioPrefs ? audioPrefs.micId() : '',
+      () => !expired && current(),
+    );
     return new Promise((resolve, reject) => {
-      let expired = false;
       const timer = setTimeout(() => {
         expired = true;
         reject(new Error('microphone request timed out'));
@@ -1248,7 +1259,7 @@
           // the microphone.
           return null;
         }
-        return requestMicrophone();
+        return requestMicrophone(() => gen === voiceGen && enabled);
       })
       .then(stream => {
         if (!stream) return;
@@ -1477,11 +1488,12 @@
   }
 
   // Remote-web clients can have the same chat open in several same-origin
-  // tabs; keep them in step with the tab that changed the setting.
+  // tabs; keep them in step with the tab that changed the setting.  The
+  // event says only that a tab changed it: the store holds the latest
+  // choice, which may be one made here since (no event reports that).
   window.addEventListener('storage', event => {
-    if (!event) return;
     if (event.key === AUTO_SUBMIT_KEY) {
-      autoSubmit = event.newValue !== 'off';
+      autoSubmit = storedAutoSubmit();
       renderAutoSubmit();
     } else if (event.key === SENSITIVITY_KEY) {
       sensitivity = storedSensitivity();
@@ -1819,7 +1831,7 @@
     // The microphone is asked for within the click.  A browser that has
     // no microphone to ask for throws here, which fails this start the
     // way a refusal does.
-    new Promise(resolve => resolve(requestMicrophone()))
+    new Promise(resolve => resolve(requestMicrophone(() => dictation === held)))
       .then(stream => {
         if (dictation !== held) {
           // Turned off while the browser asked: the microphone it has
@@ -1868,8 +1880,30 @@
       // turns on the trigger it had paused, or this one.
       wakePaused = true;
       stopDictation();
+    } else if (micHeld) {
+      // Another recorder has the microphone (see 'kiss-voice-hold'):
+      // the trigger does not ask for it too.  The user's word is shown
+      // (as starting, or off again) and kept for when that one is done.
+      wakePaused = !btn.classList.contains('voice-loading');
+      persist();
+      setUi(wakePaused ? 'loading' : 'off');
     } else {
       setEnabled(!enabled);
+    }
+  });
+
+  // Another recorder of the page takes the microphone (the event's
+  // `detail` is true) or gives it back (false): the red button of Baby
+  // TV, a page without dictation.  The trigger gives the microphone up
+  // meanwhile as it does for dictation: it stays on for the user.
+  window.addEventListener('kiss-voice-hold', event => {
+    micHeld = event.detail;
+    if (micHeld && enabled) {
+      wakePaused = true;
+      setEnabled(false);
+    } else if (!micHeld && wakePaused) {
+      wakePaused = false;
+      setEnabled(true);
     }
   });
 

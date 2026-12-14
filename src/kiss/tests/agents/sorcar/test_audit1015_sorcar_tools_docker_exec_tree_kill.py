@@ -41,6 +41,12 @@ engines into one ``_exec`` lost two behaviours and exposed a third:
    did not.  A daemon that answers nothing at all fails both; the reaper
    must outlast that and sweep once the daemon is back.  The proxy takes
    the daemon away for two seconds as the task is stopped.
+6. (audit S3-3) The reaper read the stream of its own first sweep to the
+   end before it watched for the start of its exec.  A transport that
+   withholds that end kept it there for good, and a command whose start
+   reached the daemon after the sweep ran on.  A sweep is an exec nobody
+   attaches to now.  The proxy delivers the command's start late and
+   withholds the end of the exec started next, the sweep.
 
 Not reached here: an exec stream that is no plain socket (a Windows named
 pipe, ssh), which no cancellation can shut; the daemon used is local.
@@ -77,12 +83,16 @@ class _DockerSocketProxy:
     :attr:`stall_next_exec` is set, the next exec start is stalled the
     way a half-open path stalls it: the daemon's answer is held back
     for :attr:`stalled_answer_delay` seconds, and the end of the stream
-    is not passed on until that event is set.  :meth:`outage` takes the
-    daemon away altogether for a while.
+    is not passed on until that event is set.  When
+    :attr:`delay_next_exec` is set, the next exec start reaches the
+    daemon only once that event is set, and the one after it is the
+    one stalled.  :meth:`outage` takes the daemon away altogether for
+    a while.
     """
 
     def __init__(self) -> None:
         self.cut_exec_stream_after: float | None = None
+        self.delay_next_exec: threading.Event | None = None
         self.stall_next_exec: threading.Event | None = None
         self.stalled_answer_delay = 0.0
         self._claim = threading.Lock()
@@ -136,7 +146,12 @@ class _DockerSocketProxy:
                 starts_exec = _EXEC_START.match(data) is not None
                 if starts_exec:
                     with self._claim:  # taken before the daemon can answer the start
-                        release, self.stall_next_exec = self.stall_next_exec, None
+                        delayed, self.delay_next_exec = self.delay_next_exec, None
+                        release = None
+                        if delayed is None:
+                            release, self.stall_next_exec = self.stall_next_exec, None
+                    if delayed is not None:
+                        delayed.wait()
                     if release is not None:
                         stalled.append(release)
                 upstream.sendall(data)
@@ -220,7 +235,7 @@ class TestExecTreeKill(unittest.TestCase):
         """The background child must not reach ``touch`` after the timeout.
 
         The child sleeps 4 s (not 2 as in the reviewer's reproduction):
-        the sweep is one ``exec_run``, which a daemon busy with other
+        the sweep is one exec, which a daemon busy with other
         test containers can take over a second to run, and the point
         is whether the child dies, not how fast the daemon answers.
         For the same reason ``started`` is not required in the output:
@@ -310,6 +325,7 @@ class TestDroppedExecStream(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.proxy.cut_exec_stream_after = None
+        self.proxy.delay_next_exec = None
         self.proxy.stall_next_exec = None
         self.proxy.stalled_answer_delay = 0.0
         self.env.stream_callback = None
@@ -375,6 +391,32 @@ class TestDroppedExecStream(unittest.TestCase):
         """
         self.proxy.stalled_answer_delay = 3.0
         self._assert_timeout_ends_the_threads_of_a_stalled_exec("sleep 54")
+
+    def test_a_start_that_comes_after_a_stalled_first_sweep_is_killed(self) -> None:
+        """(6) The end of its own sweep's stream is nothing the reaper waits for.
+
+        The command's start reaches the daemon after the deadline and
+        the reaper's first sweep, which therefore finds nothing to kill;
+        the end of that sweep's stream is withheld until the test is
+        over.  The reaper must see the late start, kill the command and
+        retire all the same.
+        """
+        delayed, released = threading.Event(), threading.Event()
+        self.addCleanup(released.set)
+        self.addCleanup(delayed.set)
+        self.proxy.delay_next_exec = delayed
+        self.proxy.stall_next_exec = released
+        before = set(threading.enumerate())
+        result = self.env.Bash("sleep 59", "late start", timeout_seconds=1)
+        self.assertIn("timed out", result)
+        self.assertIsNone(self.proxy.stall_next_exec)  # the first sweep was started
+        delayed.set()
+        deadline = time.monotonic() + 30
+        while _exec_threads_since(before) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertEqual(_exec_threads_since(before), [])
+        count = self.env.Bash(_count_processes_script("sle", "ep 59"), "count leftover processes")
+        self.assertEqual(count.strip().splitlines()[-1], "0")
 
     def test_dropped_stream_waits_for_exit_code(self) -> None:
         """Output before the drop plus the real exit code, no crash, no early return."""

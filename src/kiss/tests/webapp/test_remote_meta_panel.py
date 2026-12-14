@@ -52,8 +52,8 @@ from pathlib import Path
 import pytest
 from playwright.sync_api import Browser, Page, sync_playwright
 
-from kiss.server.web_server import MEDIA_DIR, _build_html
-from kiss.tests.conftest import PageServer, goto_retrying_network_change
+from kiss.server.web_server import _build_html
+from kiss.tests.conftest import PageServer, goto_retrying_network_change, write_media
 
 # Widths at or above the 900px desktop breakpoint.
 DESKTOP_WIDTHS = (900, 1280, 1920)
@@ -164,7 +164,7 @@ def remote_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
     """Serve the real remote HTML page plus the real media assets."""
     root = tmp_path_factory.mktemp("remote-webapp")
     (root / "index.html").write_text(_build_html(), encoding="utf-8")
-    (root / "media").symlink_to(MEDIA_DIR, target_is_directory=True)
+    write_media(root)
     yield from _serve(root)
 
 

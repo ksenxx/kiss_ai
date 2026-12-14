@@ -354,6 +354,9 @@ def test_keys_walk_the_menu_and_escape_closes_it_alone(_browser) -> None:
         labels = header.locator(f"{_MENU} > button").evaluate_all(
             "buttons => buttons.map(button => button.getAttribute('aria-label'))"
         )
+        # There is no project to move the chat to: "Move to project" is
+        # not on show, and the keys pass it over.
+        labels.remove("Move to project")
         assert len(labels) == 4, labels
         on_first_line = "() => document.activeElement.matches('.history-chat-favorite')"
         on_more_button = (
@@ -367,6 +370,7 @@ def test_keys_walk_the_menu_and_escape_closes_it_alone(_browser) -> None:
             ("End", labels[3]),
             ("ArrowDown", labels[0]),
             ("ArrowUp", labels[3]),
+            ("ArrowUp", labels[2]),
             ("Home", labels[0]),
         ]:
             page.keyboard.press(key)

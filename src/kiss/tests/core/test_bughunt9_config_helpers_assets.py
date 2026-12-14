@@ -110,12 +110,13 @@ class TestSaveApiKeyNameValidation:
         self, fake_home: Path,
     ) -> None:
         """The legitimate save path keeps working after the fix."""
+        from kiss.core import key_store
         from kiss.core.user_config import api_keys_env_path
 
         save_api_key("OPENAI_API_KEY", "sk-valid")
         store = api_keys_env_path()
         assert store.exists()
-        assert "export OPENAI_API_KEY=sk-valid" in store.read_text()
+        assert "export OPENAI_API_KEY=sk-valid" in key_store.read(store.parent)
         rc = fake_home / ".bashrc"
         if rc.exists():
             assert "sk-valid" not in rc.read_text()

@@ -7,7 +7,8 @@
 // One Escape closes one popup, the topmost: with the Chats drawer and
 // the "..." menu both open, the first press closes only the menu (and
 // hands focus back to its button) and the second closes the drawer;
-// the server-reset confirm sits above the menu.  Before, every popup
+// the server-reset question (asked in place in Settings) closes before
+// the menu.  Before, every popup
 // had its own document-level Escape handler and all of them closed on
 // the same press.
 
@@ -51,18 +52,19 @@ function testServerResetConfirmClosesBeforeTheMenu() {
   const {win} = makePage();
   const doc = win.document;
   const modal = doc.getElementById('server-reset-confirm-modal');
+  assert.ok(modal.hidden, 'setup: the question starts folded');
   const moreBtn = doc.getElementById('more-btn');
   const moreMenu = doc.getElementById('more-menu');
   moreBtn.click();
-  modal.classList.add('open');
+  modal.hidden = false;
 
   escape(win);
-  assert.ok(!modal.classList.contains('open'), 'the confirm closed');
+  assert.ok(modal.hidden, 'the question closed');
   assert.ok(moreMenu.classList.contains('open'), 'the menu stayed open');
   escape(win);
   assert.ok(!moreMenu.classList.contains('open'), 'then the menu closed');
   win.close();
-  console.log('  ok - the server-reset confirm closes before the menu');
+  console.log('  ok - the server-reset question closes before the menu');
 }
 
 testMenuClosesBeforeTheDrawer();

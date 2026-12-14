@@ -21,6 +21,7 @@ for as long.
 
 from __future__ import annotations
 
+import functools
 import logging
 import threading
 from collections import deque
@@ -87,8 +88,8 @@ class _Feed:
         """Whether the feed takes no more messages: it was closed, or its events ended."""
         return self._closed or bool(self._end)
 
-    def start(self) -> None:
-        """Attach the extension's debugger to the tab and start telling the viewer.
+    def attach(self) -> None:
+        """Attach the extension's debugger to the tab; what it says waits for :meth:`start`.
 
         Raises:
             ChromeTabGoneError: Chrome has no such tab.
@@ -96,6 +97,9 @@ class _Feed:
                 refused the attach.
         """
         self.watch = self._bridge.attach_debugger(self._tab_id, self.put, _COMMAND_SECS)
+
+    def start(self) -> None:
+        """Start telling the viewer, on a thread of the feed's own."""
         self._thread.start()
 
     def put(self, msg: dict[str, Any], size: int) -> None:
@@ -119,7 +123,7 @@ class _Feed:
                 )
                 # Now, not behind a viewer that may never return, and not on this thread,
                 # which reads the extension's answer.  By the number the event carries:
-                # a tab taken from another viewer has events before start() has its number.
+                # a tab taken from another viewer has events before attach() has its number.
                 threading.Thread(target=self._let_go, args=(msg["watch"],), daemon=True).start()
             else:
                 self._backlog.append((msg, size))
@@ -235,12 +239,20 @@ class ChromeTabSession:
                 raise tab_mirror.MirrorError(f"tab {self._tab_id} is attached already")
             feed = _Feed(self._bridge, self._tab_id, on_event, on_detached)
             try:
-                feed.start()
+                feed.attach()
             except ChromeTabGoneError as e:
                 raise tab_mirror.TabGoneError(str(e)) from e
             except ChromeBridgeError as e:
                 raise tab_mirror.MirrorError(str(e)) from e
+            # The session's before the viewer is told anything: an event can
+            # outrun the attach, and a viewer may send from what it is told.
             self._feed = feed
+            try:
+                feed.start()
+            except BaseException:  # no thread to be had: nobody would let go of the tab
+                self._feed = old
+                feed.close()
+                raise
 
     def send(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         """Run one DevTools command on the tab.
@@ -283,45 +295,69 @@ class ChromeTabSession:
             feed.join()
 
 
+REMOVAL_THREAD = "chrome-tab-removed"
+"""The name of every thread that closes the Browser tab of a tab Chrome closed."""
+
+
 def _key(tab_id: Any) -> str:
     """What names a Chrome tab among the tabs that are shown."""
     return f"chrome:{tab_id}"
 
 
-def _unmirror_closed(tab_id: int) -> None:
-    """Close the Browser tab of a tab Chrome closed (the bridge's ``on_tab_removed``).
+def _unmirror_closed(bridge: ChromeBridge, origin: int, tab_id: int) -> None:
+    """Close the Browser tab of a tab Chrome closed (*bridge*'s ``on_tab_removed``).
 
     On a thread of its own: the bridge's thread, which calls this, reads
     every reply and must not wait for what closes the Browser tab.
     """
-    threading.Thread(target=tab_mirror.unmirror, args=(_key(tab_id),), daemon=True).start()
+    threading.Thread(
+        target=_unmirror_removed, args=(bridge, origin, tab_id), name=REMOVAL_THREAD, daemon=True
+    ).start()
 
 
-def show(bridge: ChromeBridge, action: str, args: dict[str, Any], result: Any) -> None:
+def _unmirror_removed(bridge: ChromeBridge, origin: int, tab_id: int) -> None:
+    """Close the Browser tab of *tab_id*, a tab the Chrome of the connection *origin* closed.
+
+    Unless a later connection showed a tab of that id, in one step with
+    that (:meth:`ChromeBridge.tab_gone`): the Chrome that said so may
+    have been replaced by another profile's, whose tab of that id is
+    another tab.
+    """
+    bridge.tab_gone(origin, tab_id, functools.partial(tab_mirror.unmirror, _key(tab_id)))
+
+
+def show(bridge: ChromeBridge, origin: int, action: str, args: dict[str, Any], result: Any) -> None:
     """Hand the tab a ``use_my_chrome`` action worked in to what shows tabs.
 
     ``close_tab`` closes the tab's Browser tab, ``list_tabs`` shows
     nothing, and every other action shows its tab (the new one of
     ``open_tab``), with the URL and the title the extension answered
     with when it answered with the tab.  A tab Chrome closes later is
-    closed there too.  Showing is :mod:`~kiss.agents.sorcar.tab_mirror`'s:
-    it does nothing in a process without a daemon and never raises.
+    closed there too.  An answer shown once another Chrome connected
+    shows nothing, and closes no tab that Chrome's actions showed
+    (:meth:`ChromeBridge.tab_shown`, :meth:`ChromeBridge.tab_gone`).
+    Showing is :mod:`~kiss.agents.sorcar.tab_mirror`'s: it does nothing
+    in a process without a daemon and never raises.
 
     Args:
         bridge: The bridge *action* went through.
+        origin: The number of the connection that answered
+            (:meth:`ChromeBridge.call_from`).
         action: The action that succeeded.
         args: Its arguments, under the extension's names.
         result: The extension's answer.
     """
     if action == "list_tabs":
         return
-    if action == "close_tab":
-        tab_mirror.unmirror(_key(args.get("tabId")))
-        return
     tab = result if action in _TAB_ACTIONS and isinstance(result, dict) else {}
     tab_id = tab.get("id", args.get("tabId"))
     if not isinstance(tab_id, int):
         return  # nothing names the tab: Chrome's ids are integers
-    bridge.on_tab_removed = _unmirror_closed
+    if action == "close_tab":
+        _unmirror_removed(bridge, origin, tab_id)
+        return
+    bridge.on_tab_removed = functools.partial(_unmirror_closed, bridge)
     session = ChromeTabSession(bridge, tab_id)
-    tab_mirror.mirror(_key(tab_id), session, str(tab.get("url") or ""), str(tab.get("title") or ""))
+    url, title = str(tab.get("url") or ""), str(tab.get("title") or "")
+    mirror = functools.partial(tab_mirror.mirror, _key(tab_id), session, url, title)
+    bridge.tab_shown(origin, tab_id, mirror)

@@ -31,15 +31,17 @@ from pathlib import Path
 
 import pytest
 
+from kiss.agents.sorcar import machine_channel
 from kiss.agents.sorcar import machines as mach
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.tests.local_ws import make_test_tls
-from kiss.tests.remote_daemon import RemoteDaemon, start_remote_daemon
+from kiss.tests.remote_daemon import RemoteDaemon, require_test_home, start_remote_daemon
 
 
 @pytest.fixture(autouse=True)
 def _empty_registry() -> Iterator[None]:
     """Every test starts and ends with no registered machine and no cached link."""
+    require_test_home()
     mach.save_machines([])
     yield
     mach.save_machines([])
@@ -47,7 +49,12 @@ def _empty_registry() -> Iterator[None]:
 
 @pytest.fixture
 def black_hole(tmp_path: Path) -> Iterator[mach.Machine]:
-    """A registered machine whose port accepts connections and never answers."""
+    """A registered machine whose port accepts connections and never answers.
+
+    Its entry holds a key, as that of every machine that was added does
+    (no daemon answers with this one): an entry without a key is an
+    older version's, which a link enrols before it dials.
+    """
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen(8)
@@ -65,7 +72,8 @@ def black_hole(tmp_path: Path) -> Iterator[mach.Machine]:
     thread = threading.Thread(target=accept_forever, daemon=True)
     thread.start()
     machine = mach.Machine(
-        name="hole", url=f"https://127.0.0.1:{listener.getsockname()[1]}", password="pw",
+        name="hole", url=f"https://127.0.0.1:{listener.getsockname()[1]}",
+        key=machine_channel.encoded(b"the key of no daemon"),
     )
     cert = machine.cert_file()
     cert.parent.mkdir(parents=True, exist_ok=True)
@@ -142,7 +150,7 @@ def test_lanes_share_the_back_off(black_hole: mach.Machine) -> None:
 
 def test_retire_does_not_wait_for_a_request_in_flight(remote: RemoteDaemon) -> None:
     """Retiring a link with a request in flight returns at once; the request fails at once."""
-    machine = mach.add_machine("box", remote.url, "secret-1")
+    machine = mach.add_and_introduce("box", remote.url, "secret-1").machine
     link = mach.link_for(machine)
     assert link.request({"type": "ping"}, "pong")["type"] == "pong"
     outcome: dict[str, object] = {}

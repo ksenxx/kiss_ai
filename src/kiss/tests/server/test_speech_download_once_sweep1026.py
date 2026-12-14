@@ -26,6 +26,7 @@ import subprocess
 import sys
 import threading
 import time
+import zipfile
 from pathlib import Path
 from typing import Any, cast
 
@@ -132,6 +133,28 @@ def test_two_daemons_download_the_archive_once(
     assert cache.read_bytes() == served.payload
 
 
+@pytest.mark.parametrize("root", ["other-root", "model"])
+def test_a_model_holds_the_files_of_its_own_archive_only(tmp_path: Path, root: str) -> None:
+    """What a killed process had unpacked is not published with a later archive.
+
+    The staging directory was named after the process id, which a later
+    process gets again: an archive whose folder had another name was
+    unpacked beside the leftover and the leftover published, and one of
+    the same name was unpacked over it.
+    """
+    models = tmp_path / "models"
+    killed = models / f".model.{os.getpid()}.extract"
+    (killed / "model").mkdir(parents=True)
+    (killed / "model" / "vocab").write_text("old, incomplete")
+    (killed / "model" / "leftover").write_text("")
+    archive = tmp_path / "archive.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr(f"{root}/vocab", "new")
+    model_dir = speech._ensure_downloaded_model(models, "model", archive.as_uri())
+    assert {p.name: p.read_text() for p in model_dir.iterdir()} == {"vocab": "new"}
+    assert _leftovers(models) == [killed.name, ".model.lock", "model"]
+
+
 def test_existing_archive_is_served_without_a_request(
     served: Any,
     tmp_path: Path,
@@ -229,6 +252,7 @@ def test_waiting_for_a_wedged_holder_is_bounded(
 _STALLED_RESOLVER = """\
 import fcntl, os, socket, struct, subprocess, sys, threading, time
 from pathlib import Path
+from kiss.agents.sorcar import http_deadline
 from kiss.core.file_lock import lock_exclusive
 from kiss.server import speech
 dest = Path(sys.argv[1])
@@ -250,7 +274,7 @@ probe.start()
 probe.join(2)
 if not probe.is_alive():
     sys.exit("the resolver does not stall here")
-speech._LOOKUPS = threading.BoundedSemaphore(2)
+http_deadline._LOOKUPS = threading.BoundedSemaphore(2)
 os.environ["no_proxy"] = "*"  # the first lookup is of the URL's host, the second of the proxy
 for host in ("direct", "proxied", "third"):
     started = time.monotonic()

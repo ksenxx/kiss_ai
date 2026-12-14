@@ -135,15 +135,17 @@ def test_squash_merge_checks_the_index_once(repo: Path, git_log: Path) -> None:
     _run(repo, "add", ".")
     _run(repo, "commit", "-qm", "agent: add new.txt")
     _run(repo, "checkout", "-q", "main")
+    head = _run(repo, "rev-parse", "HEAD").strip()
     git_log.unlink(missing_ok=True)
 
     assert GitWorktreeOps.squash_merge_branch(repo, "task") == MergeResult.SUCCESS
 
     assert (repo / "new.txt").read_text() == "new\n"
     assert GitWorktreeOps.status_porcelain(repo) == ""
-    # One comparison of the merged tree with the tree of HEAD, and no look at
-    # the index: it also holds what the user stages meanwhile.
-    assert _spawns(git_log, "rev-parse", "HEAD", "HEAD^{tree}") == 1
+    # One comparison of the merged tree with the tree of the commit HEAD named
+    # as the merge began, and no look at the index: it also holds what the user
+    # stages meanwhile.
+    assert _spawns(git_log, "rev-parse", f"{head}^{{tree}}") == 1
     assert _spawns(git_log, "diff", "--cached", "--quiet") == 0
 
 
@@ -157,7 +159,7 @@ def test_empty_squash_merge_is_success_without_a_commit(repo: Path, git_log: Pat
     assert GitWorktreeOps.squash_merge_branch(repo, "same") == MergeResult.SUCCESS
 
     assert _run(repo, "rev-parse", "HEAD").strip() == head
-    assert _spawns(git_log, "rev-parse", "HEAD", "HEAD^{tree}") == 1
+    assert _spawns(git_log, "rev-parse", f"{head}^{{tree}}") == 1
     assert _spawns(git_log, "diff", "--cached", "--quiet") == 0
     assert _spawns(git_log, "commit", "-F", "-") == 0
     assert not (repo / ".git" / "SQUASH_MSG").exists()

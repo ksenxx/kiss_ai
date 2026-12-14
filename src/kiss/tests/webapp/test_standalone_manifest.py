@@ -89,6 +89,13 @@ def test_page_links_brand_icons_and_the_manifest() -> None:
         in head
     )
     assert f'<link rel="apple-touch-icon" href="{_media_url("kiss-icon.png")}">' in head
+    # An iPhone's Home Screen names the app by its short name.
+    assert '<meta name="apple-mobile-web-app-title" content="Sorcar">' in head
+    # The page's title row starts with the app's icon.
+    header = html[html.index('<div id="chat-header">') :]
+    assert header.split("\n")[2].strip() == (
+        f'<img id="chat-header-icon" src="{_media_url("kiss-icon.png")}" alt="" aria-hidden="true">'
+    )
     assert '<link rel="manifest" href="/manifest.webmanifest">' in head
     # The icons are part of the offline app shell the service worker precaches.
     shell = web_server._app_shell_urls(web_server._brand_css_asset_names())
@@ -103,7 +110,7 @@ def test_manifest_names_the_brand_and_asks_for_a_standalone_window() -> None:
     assert headers["Cache-Control"] == "no-cache, no-store, must-revalidate"
     manifest = json.loads(body)
     assert manifest["name"] == PRODUCT_NAME == "KISS Sorcar"
-    assert manifest["short_name"] == BRAND["short_name"] == "KISS"
+    assert manifest["short_name"] == BRAND["short_name"] == "Sorcar"
     assert manifest["description"] == BRAND["tagline"]
     assert manifest["display"] == "standalone"
     assert manifest["start_url"] == "/" and manifest["scope"] == "/" and manifest["id"] == "/"

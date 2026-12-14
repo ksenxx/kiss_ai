@@ -7,10 +7,12 @@
 :func:`start_sshd` runs the system's ``sshd`` unprivileged on a free
 loopback port with its own host key, a fresh client key as the only
 authorised key, and ``KISS_HOME`` set (``SetEnv``) to the home of the
-daemon that plays the remote machine, so ``ssh <user>@127.0.0.1:<port>
-cat "$KISS_HOME/sorcar-local.json"`` reads that daemon's endpoint file.
+daemon that plays the remote machine, so the command an add over ssh
+runs in a login to ``<user>@127.0.0.1:<port>``
+(:data:`kiss.agents.sorcar.machine_inbox.REQUEST_COMMAND`) finds that
+daemon's endpoint file and leaves its request in the inbox of that home.
 Sessions also get a private ``HOME`` (that directory unless *home* says
-otherwise), so the endpoint lookup's ``~/.*`` fallback never meets the
+otherwise), so the command's search of ``~/.*`` never meets the
 developer's own ``~/.kiss`` daemon.  The client side is a config file
 (key, known-hosts file) meant for ``$KISS_SSH_CONFIG``; nothing under
 ``~/.ssh`` is read or written.
@@ -32,8 +34,8 @@ SSHD = shutil.which("sshd") or ("/usr/sbin/sshd" if Path("/usr/sbin/sshd").exist
 """The ``sshd`` binary, empty when the host has none (the SSH tests skip).
 
 Empty on Windows too: its OpenSSH logs in to ``cmd`` or PowerShell, and
-an SSH machine's endpoint is read with a POSIX shell command (see
-:data:`kiss.agents.sorcar.machines.REMOTE_ENDPOINT_COMMAND`).
+an SSH machine's daemon is asked with a POSIX shell command (see
+:data:`kiss.agents.sorcar.machine_inbox.REQUEST_COMMAND`).
 """
 if sys.platform == "win32":
     SSHD = ""

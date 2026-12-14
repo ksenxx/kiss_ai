@@ -17,6 +17,14 @@
 # The line lives inside a delimited block, so a second deploy replaces the
 # block instead of appending another copy.
 #
+# The file holds the keys only until that daemon has started: it seals them
+# in ~/.kiss/api_keys.env.kpq and leaves in api_keys.env a loader without a
+# key in it, which gets them from ``~/.kiss/bin/kiss-keys export``
+# (src/kiss/core/key_store.py).  The line added to ~/.bashrc is the same for
+# both: a shell that sources the loader ends up with the same variables as
+# one that sourced the keys.  A re-deploy to a remote that keeps its own keys
+# finds that loader here; it is left as it is, like the sealed file.
+#
 # ~/.bashrc belongs to whoever uses the machine, so it is edited the careful
 # way:
 #

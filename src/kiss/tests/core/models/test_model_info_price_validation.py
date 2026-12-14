@@ -65,6 +65,17 @@ def test_builder_rejects_non_finite_or_negative_price(label: str, price: Any) ->
         _build_model_info_entry(_entry("1.5"))
 
 
+@pytest.mark.parametrize("key", ["context_length", "input_price_per_1M", "output_price_per_1M"])
+def test_builder_requires_the_context_length_and_both_token_prices(key: str) -> None:
+    """A required key that is ``null`` is a TypeError, one that is absent a KeyError."""
+    entry = _entry(1)
+    with pytest.raises(TypeError, match=f"{key} must be a number"):
+        _build_model_info_entry({**entry, key: None})
+    del entry[key]
+    with pytest.raises(KeyError, match=key):
+        _build_model_info_entry(entry)
+
+
 def test_builder_accepts_valid_prices() -> None:
     """Zero, integer and float prices (and an absent optional price) still build."""
     info = _build_model_info_entry({**_entry(0), "cache_read_price_per_1M": None})

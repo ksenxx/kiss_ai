@@ -55,6 +55,7 @@ from kiss.agents.sorcar import cron_agent
 from kiss.core.processes import pid_alive, start_process_group
 from kiss.core.tool_interrupt import inject_async_exception
 from kiss.tests.conftest import IS_WINDOWS, posix_only
+from kiss.tests.persistence_helpers import use_home
 from kiss.tests.server.pause import Pause
 
 # The pid the tests record and probe must be an OS pid.  Under Git bash on
@@ -264,8 +265,10 @@ def test_setsid_descendant_is_killed_on_timeout(tmp_path: Path, launch: str) -> 
     """A ``setsid``-daemonizing descendant must not survive the timeout.
 
     ``killpg`` alone cannot reach a child that created its own session:
-    the escapee here would prove survival by touching a marker file 2s
-    after the 0.5s timeout.  The tree kill must find it through the
+    the escapee here would prove survival by touching a marker file as
+    soon as the test, once the run has returned, lets it go on (not at a
+    fixed time after the timeout: a kill that reads every process of a
+    crowded table takes seconds).  The tree kill must find it through the
     ``/proc`` parent chain and kill its new group too.  The chain ends
     with the shell: one that starts the child and exits at once leaves
     it to init, and only the output pipes the child inherited keep the
@@ -275,10 +278,12 @@ def test_setsid_descendant_is_killed_on_timeout(tmp_path: Path, launch: str) -> 
     if os.name == "nt" or not Path("/usr/bin/setsid").exists() or not Path("/proc").exists():
         pytest.skip("POSIX setsid and /proc required")
     pid_file = tmp_path / "escaped.pid"
+    go_on = tmp_path / "go-on"
     marker = tmp_path / "escaped-wrote"
     inner = (
         f"echo $$ > {shlex.quote(str(pid_file))}; "
-        f"sleep 2; touch {shlex.quote(str(marker))}; sleep 300"
+        f"until [ -e {shlex.quote(str(go_on))} ]; do sleep 0.05; done; "
+        f"touch {shlex.quote(str(marker))}; sleep 300"
     )
     command = launch.format(inner=shlex.quote(inner))
     status, text = cron_agent._run_command_job(
@@ -296,7 +301,8 @@ def test_setsid_descendant_is_killed_on_timeout(tmp_path: Path, launch: str) -> 
             f"setsid descendant {escaped_pid} of the timed-out cron "
             f"command survived the process-tree kill"
         )
-        time.sleep(2.2)
+        go_on.touch()
+        time.sleep(1.0)
         assert not marker.exists(), (
             "the setsid descendant kept running and wrote after the timeout"
         )
@@ -320,7 +326,7 @@ def test_timed_out_command_reports_error_via_execute_job(
     an isolated ``KISS_HOME`` job store, with the constant shortened so
     the command genuinely times out and its background child dies.
     """
-    monkeypatch.setenv("KISS_HOME", str(tmp_path))
+    use_home(monkeypatch, tmp_path)
     monkeypatch.setattr(cron_agent, "COMMAND_TIMEOUT_SECONDS", _JOB_TIMEOUT)
     pid_file = tmp_path / "child.pid"
     job = {
@@ -708,7 +714,7 @@ def test_a_stopped_scheduler_ends_the_command_jobs_it_runs(
     the daemon the cron agent's task, which the daemon stops with its tasks: it
     is still running after the scheduler's stop, and ends on its caller's.
     """
-    monkeypatch.setenv("KISS_HOME", str(tmp_path))
+    use_home(monkeypatch, tmp_path)
     group, called, session = tmp_path / "group", tmp_path / "called", tmp_path / "session"
     inner = shlex.quote(f"echo $$ > {session.as_posix()}; exec sleep 300")
     job = {"deliver": "local", "enabled": True, "schedule": "every 1h"}
@@ -899,7 +905,7 @@ def test_interrupted_cli_scheduler_kills_its_running_commands(
     2026-11-10, S3 F3).  The job's timeout here is far away, so only the
     interrupt can end the command, and the CLI still dies of its SIGINT.
     """
-    monkeypatch.setenv("KISS_HOME", str(tmp_path))
+    use_home(monkeypatch, tmp_path)
     pid_pipe = tmp_path / "pids"
     os.mkfifo(pid_pipe)
     # Read-write, so the pipe has a writer from the start: readable once the command wrote.

@@ -17,6 +17,12 @@ preserve-for-review marker (so a future process's orphan reclaim never
 silently publishes the parked work), and answer with a successful
 ``worktree_result`` carrying ``kept: True`` (so the chat page keeps
 its file-link fallback into the still-existing worktree).
+
+A bar button names the worktrees its bar was shown for (the
+``worktrees`` of the ``worktree_done``), and the daemon acts only
+while nothing else is pending on the tab: a press delivered late,
+after another surface settled those and a later task left its own,
+touches nothing.
 """
 
 from __future__ import annotations
@@ -37,6 +43,7 @@ from kiss.server import agent_state
 from kiss.server.server import AgentServer
 from kiss.tests.conftest import posix_only
 from kiss.tests.server.conftest import init_repo, kiss_wt_branches, run_git
+from kiss.tests.server.two_client_harness import Client, TwoClientHarness
 
 
 def _head_sha(repo: str) -> str:
@@ -315,6 +322,93 @@ class TestWorktreeDoNothing(_Base):
         assert len(branches) == 2, (
             f"the new task must get its own fresh branch: {branches}"
         )
+
+
+TAB = "tab-late"
+
+
+def _leave_a_worktree(_agent: object, **kwargs: object) -> str:
+    """A task's run, in the model's place: a file changed in a worktree of its own."""
+    agent = cast(ChatSorcarAgent, _agent)
+    agent._enter_work_dir(str(kwargs.get("work_dir") or ""))
+    message = agent.create_worktree()
+    assert agent._wt_pending, message
+    (Path(agent.work_dir) / "agent_out.txt").write_text("agent output\n")
+    return "success: true\nsummary: stub\n"
+
+
+class TestBarButtonNamesItsWorktrees(TwoClientHarness):
+    """A bar button acts on the worktrees its bar was shown for, or on none.
+
+    Two pages, each on its own connection to the daemon.  Only the
+    model is played (``_leave_a_worktree``): a real run needs a paid one.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._parent_class.run = _leave_a_worktree
+
+    def _run_task(self, client: Client) -> list[dict[str, str]]:
+        """Run a task on the tab from *client*, to its end; return what its bar is shown for."""
+        ended = len(client.of_type("status", running=False, tabId=TAB))
+        client.send({
+            "type": "submit", "prompt": "make a change", "model": "", "attachments": [],
+            "workDir": self.repo, "tabId": TAB,
+        })
+        self.wait_for(
+            lambda: len(client.of_type("status", running=False, tabId=TAB)) > ended,
+            what="the end of the task",
+        )
+        shown: list[dict[str, str]] = client.of_type("worktree_done", tabId=TAB)[-1]["worktrees"]
+        return shown
+
+    def _press(self, client: Client, action: str, shown: Any) -> None:
+        """Press *action* on *client*, on the bar shown there for the worktrees *shown*."""
+        client.send({"type": "worktreeAction", "action": action, "tabId": TAB, "worktrees": shown})
+
+    def _results(self, client: Client, count: int) -> list[bool]:
+        """Whether each press *client* was told the result of succeeded, once it has *count*."""
+        self.wait_for(
+            lambda: len(client.of_type("worktree_result", tabId=TAB)) >= count,
+            what=f"{client.name}: {count} worktree results",
+        )
+        return [bool(r["success"]) for r in client.of_type("worktree_result", tabId=TAB)]
+
+    def test_press_shown_for_an_earlier_task_leaves_the_pending_worktree(self) -> None:
+        """A press delivered late must not merge or delete another task's work.
+
+        The bar of task A is pressed on ``page`` as its socket closes,
+        and the transport delivers the press on the next connection.
+        By then ``other`` has settled A, and task B has left its own
+        worktree pending on the same tab.  The press is refused on the
+        connection that sent it, retryable, so every page keeps the
+        bar of B; a press from that bar acts.
+        """
+        page, other = self.open_client("page"), self.open_client("other")
+        shown_for_a = self._run_task(page)
+        page.close()
+        # A malformed ``worktrees`` names none: served like an older
+        # page's press, which acts on what is pending.
+        self._press(other, "nothing", "not a list")
+        assert self._results(other, 1) == [True]
+        shown_for_b = self._run_task(other)
+        assert shown_for_b != shown_for_a
+        b_file = Path(shown_for_b[0]["worktreeDir"]) / "agent_out.txt"
+
+        page = self.open_client("page")
+        for count, action in enumerate(("discard", "merge", "nothing"), start=1):
+            self._press(page, action, shown_for_a)
+            assert self._results(page, count)[-1] is False
+            assert page.of_type("worktree_result", tabId=TAB)[-1]["retryable"] is True
+            assert b_file.exists(), f"{action} touched task B's work"
+        assert len(kiss_wt_branches(self.repo)) == 2, "A's parked branch and B's"
+
+        # A bar shown for more than is pending (a merge that left one of
+        # its worktrees pending keeps its bar) still acts on what is left.
+        self._press(other, "discard", [*shown_for_a, *shown_for_b])
+        assert self._results(page, 4) == [False, False, False, True]
+        assert self._results(other, 2) == [True, True], "only the page that pressed is told"
+        assert not b_file.parent.exists()
 
 
 if __name__ == "__main__":

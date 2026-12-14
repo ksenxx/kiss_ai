@@ -1,16 +1,23 @@
 """End-to-end tests for the SQLite vector index (offline embedder + live model)."""
 
+import errno
 import hashlib
 import logging
 import math
 import os
 import sqlite3
+import sys
+import threading
+import time
 from array import array
-from contextlib import closing
+from collections.abc import Callable
+from contextlib import closing, suppress
 from pathlib import Path
+from types import FrameType
 
 import pytest
 
+from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.memoryfield.index import (
     DEFAULT_EMBEDDING_MODEL,
     HASHED_EMBEDDING_MODEL_CODE,
@@ -396,6 +403,52 @@ def test_index_skips_page_modified_during_embedding(tmp_path: Path) -> None:
     assert index.search("second version")[0].name == "volatile"
 
 
+class _PipesPageWhileEmbedding:
+    """The hashed embedder; its request puts a named pipe nobody writes to in place of *page*."""
+
+    def __init__(self, page: Path) -> None:
+        self.page = page
+
+    def __call__(self, text: str) -> list[float]:
+        self.page.unlink(missing_ok=True)
+        os.mkfifo(self.page)
+        return hashed_embedding(text)
+
+
+def _sync_into(index: VectorIndex, seen: list[object]) -> None:
+    """Record the report of a sync of *index*, or the ``errno`` of what it raised."""
+    try:
+        seen.append(index.sync())
+    except OSError as e:
+        seen.append(e.errno)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="a named pipe is made with os.mkfifo")
+def test_sync_refuses_a_page_made_a_pipe_while_it_was_embedded(tmp_path: Path) -> None:
+    """Read again under the memory's lock, a pipe nobody writes to held the sync in
+    ``open`` for good, and behind it every write and delete of that memory.  (The
+    sync's first read of a page follows its scan, which lists regular files only:
+    no test can put a pipe between the two.)"""
+    memory = MemoryDir(tmp_path)
+    memory.write("volatile", "first version")
+    pipe = memory.page_path("volatile")
+    index = VectorIndex(memory, embed=_PipesPageWhileEmbedding(pipe), model_code="pipe-test")
+    seen: list[object] = []
+    caller = threading.Thread(target=_sync_into, args=(index, seen), daemon=True)
+    caller.start()
+    caller.join(30)
+    waited = caller.is_alive()
+    cleanup_ends = time.monotonic() + 10
+    # An end of file ends the wait on the pipe, and the hold of the lock.
+    while caller.is_alive() and time.monotonic() < cleanup_ends:
+        with suppress(OSError):  # ENXIO: nobody waits on the pipe right now
+            os.close(os.open(pipe, os.O_WRONLY | os.O_NONBLOCK))
+        caller.join(0.05)
+    assert not waited, f"waited on the pipe; still stuck after the cleanup: {caller.is_alive()}"
+    assert seen == [errno.EINVAL]
+    assert memory.write("other", "body").body == "body"  # the lock was let go
+
+
 def test_index_handles_undecodable_bytes(tmp_path: Path) -> None:
     (tmp_path / "bin.md").write_bytes(b"---\ntitle: B\n---\n\xff\xfe raw bytes")
     index = VectorIndex(MemoryDir(tmp_path), embed=hashed_embedding)
@@ -550,7 +603,10 @@ def test_concurrent_sync_cas_survives_byte_identical_rewrite(tmp_path: Path) -> 
     assert VectorIndex(memory, embed=hashed_embedding, model_code="cas").sync().unchanged == 3
 
 
-def test_concurrent_sync_cas_survives_byte_identical_recreation(tmp_path: Path) -> None:
+@pytest.mark.parametrize("dropped_meanwhile", [True, False])
+def test_concurrent_sync_cas_survives_byte_identical_recreation(
+    tmp_path: Path, dropped_meanwhile: bool
+) -> None:
     """A planned stale delete must not fire on a byte-identical re-inserted row.
 
     Sync A snapshots ``a`` and finds it gone from disk, so it plans to drop
@@ -558,6 +614,9 @@ def test_concurrent_sync_cas_survives_byte_identical_recreation(tmp_path: Path) 
     bytes of ``a`` are restored, and sync C inserts a fresh row for it whose
     ``(sha256, input_format)`` equals A's snapshot.  A's conditional delete
     must miss because C's row carries a new ``revision``.
+
+    When no sync runs while the page is gone, C finds the row A snapshotted
+    unchanged, ``revision`` included: A must find the page back on disk.
     """
     memory = MemoryDir(tmp_path)
     memory.write("a", "alpha v0")
@@ -572,9 +631,11 @@ def test_concurrent_sync_cas_survives_byte_identical_recreation(tmp_path: Path) 
     def embed_and_recreate(text: str) -> list[float]:
         if "beta v1" in text and not recreated:
             recreated.append(text)
-            assert VectorIndex(memory, embed=hashed_embedding, model_code="cas").sync().removed == 1
+            fast = VectorIndex(memory, embed=hashed_embedding, model_code="cas")
+            if dropped_meanwhile:
+                assert fast.sync().removed == 1
             path_a.write_bytes(v0_bytes)
-            assert VectorIndex(memory, embed=hashed_embedding, model_code="cas").sync().added == 1
+            assert fast.sync().added == dropped_meanwhile
         return hashed_embedding(text)
 
     slow = VectorIndex(memory, embed=embed_and_recreate, model_code="cas")
@@ -583,3 +644,63 @@ def test_concurrent_sync_cas_survives_byte_identical_recreation(tmp_path: Path) 
     assert slow.count() == 2
     assert _row_state(slow, "a.md")[0] == hashlib.sha256(v0_bytes).digest()  # type: ignore[index]
     assert VectorIndex(memory, embed=hashed_embedding, model_code="cas").sync().unchanged == 2
+
+
+class _OtherTaskAtWrite:
+    """Profile hook: another task acts as a sync is about to write the rows of the pages it checked.
+
+    The other task runs on a thread of its own and is given half a second before the write
+    goes on: what it does under the memory's lock waits for the write instead.
+    """
+
+    def __init__(self, act: Callable[[], None]) -> None:
+        self.task = threading.Thread(target=act, daemon=True)
+
+    def __call__(self, frame: FrameType, event: str, arg: object) -> None:
+        if (
+            event == "call"
+            and frame.f_code is VectorIndex._write.__code__
+            and frame.f_locals["rows"]
+        ):
+            self.task.start()
+            self.task.join(0.5)
+
+
+@pytest.mark.parametrize("change", ["deleted", "restored"])
+def test_sync_writes_no_row_for_a_page_changed_after_its_check(tmp_path: Path, change: str) -> None:
+    """A page's check and the write of its row are one step for whoever takes the memory's lock.
+
+    Sync A has embedded page ``a`` and found it still holds the bytes it embedded.  Before
+    A's row is written another task deletes the page, or puts back the bytes the index
+    holds, and syncs: it finds nothing to do.  Written all the same, A's row would be one
+    for a page that is gone, or for bytes the page no longer holds.
+    """
+    memory = MemoryDir(tmp_path)
+    fast = VectorIndex(memory, embed=hashed_embedding, model_code="cas")
+    path_a = memory.page_path("a")
+    memory.write("a", "alpha v0")
+    v0_bytes = path_a.read_bytes()
+    if change == "restored":
+        fast.sync()
+        memory.write("a", "alpha v1")
+
+    def other_task() -> None:
+        if change == "deleted":
+            memory.delete("a")
+        else:
+            with exclusive_file_lock(Path(f"{memory.root}.lock")):  # as the sync script's merge
+                path_a.write_bytes(v0_bytes)
+        fast.sync(names={"a"})
+
+    hook = _OtherTaskAtWrite(other_task)
+    previous = sys.getprofile()
+    sys.setprofile(hook)
+    try:
+        VectorIndex(memory, embed=hashed_embedding, model_code="cas").sync()
+    finally:
+        sys.setprofile(previous)
+    hook.task.join(30)
+    assert not hook.task.is_alive()
+    row = _row_state(fast, "a.md")
+    on_disk = hashlib.sha256(path_a.read_bytes()).digest() if path_a.exists() else None
+    assert (row and row[0]) == on_disk

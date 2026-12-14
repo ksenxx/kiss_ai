@@ -26,6 +26,7 @@ import http.client
 import json
 import os
 import re
+import select
 import signal
 import subprocess
 import sys
@@ -37,7 +38,7 @@ from typing import Any
 
 import pytest
 
-from kiss.server.helpers import MEDIA_DIR
+from kiss.server.helpers import MEDIA_DIR, media_bytes
 from kiss.server.http_speed import IMMUTABLE
 from kiss.server.services import Services
 from kiss.tests.conftest import posix_only
@@ -79,6 +80,11 @@ while not os.path.exists(os.environ["KISS_HOME"] + "/flaky-runs"):
 services.stop()
 print(subprocess.run(["ps", "-A", "-o", "stat="], capture_output=True, text=True).stdout)
 """  # prints the state of every process left in its PID namespace
+PIPED = f"""#!/bin/sh
+exec "{sys.executable}" -c 'import os, time
+print("blocking", os.get_blocking(1), flush=True)
+time.sleep(600)'
+"""  # logs whether a write to its log waits for a slow reader
 
 
 def wait_until(check: Callable[[], Any], seconds: float = 30.0) -> Any:
@@ -157,6 +163,56 @@ def test_a_service_thread_that_cannot_start_leaves_the_supervisor_usable(
     finally:
         supervisor.stop()  # must not raise for a thread that never started
     assert not any(thread.is_alive() for thread in supervisor.threads)
+
+
+@pytest.fixture
+def log_fifo(home: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The log of the service ``piped`` of *home*, made a FIFO before the service first runs."""
+    services = home / "services.d"
+    services.mkdir(parents=True)
+    executable(services / "piped", PIPED)
+    fifo = home / "logs" / "services" / "piped.log"
+    fifo.parent.mkdir(parents=True)
+    os.mkfifo(fifo)
+    monkeypatch.setenv("KISS_HOME", str(home))
+    return fifo
+
+
+@posix_only("a FIFO")
+def test_a_log_fifo_nobody_reads_does_not_block_stop(
+    log_fifo: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Opening such a log waits for a reader without limit: ``stop`` must not wait behind it."""
+    supervisor = Services()
+    supervisor.start()
+    stopper = threading.Thread(target=supervisor.stop, daemon=True)
+    try:
+        with contextlib.suppress(AssertionError):  # an open that waits logs nothing
+            wait_until(lambda: "Service piped could not start" in caplog.text, seconds=5)
+        stopper.start()
+        stopper.join(timeout=10)
+        assert not stopper.is_alive(), "stop() waits for a reader of the service's log"
+        assert not any(thread.is_alive() for thread in supervisor.threads)
+    finally:
+        # A reader lets an open that waits for one return, so that a
+        # regression fails above without leaving its thread and lock behind.
+        reader = os.open(log_fifo, os.O_RDONLY | os.O_NONBLOCK)
+        supervisor.stop()
+        os.close(reader)
+
+
+@posix_only("a FIFO, sh scripts and process groups")
+def test_a_service_writes_to_a_log_fifo_that_has_a_reader(log_fifo: Path) -> None:
+    """The service starts at once, and its writes wait for the reader as on any pipe."""
+    reader = os.open(log_fifo, os.O_RDONLY | os.O_NONBLOCK)
+    supervisor = Services()
+    try:
+        supervisor.start()
+        assert select.select([reader], [], [], 30)[0], "the service wrote nothing to its log"
+        assert os.read(reader, 100) == b"blocking True\n"
+    finally:
+        supervisor.stop()
+        os.close(reader)
 
 
 @posix_only("sh scripts, process groups and ps")
@@ -264,7 +320,7 @@ def test_text_answers_are_compressed_and_hashed_media_kept(daemon: RemoteDaemon)
     page = gzip.decompress(body).decode()
     main_js = re.search(r'src="(/media/main\.js\?v=[0-9a-f]+)"', page)
     assert main_js is not None
-    original = (MEDIA_DIR / "main.js").read_bytes()
+    original = media_bytes("main.js")
     # A hashed media URL: compressed, and the browser may keep it for a year.
     status, headers, body = get(daemon.port, main_js.group(1), "gzip")
     assert (status, headers["content-encoding"]) == (200, "gzip")

@@ -76,7 +76,8 @@ def sync_history_and_memory(machines: str = "", dry_run: bool = False) -> str:
     """
     registered = load_machines()
     if machines.strip():
-        wanted = [name.strip() for name in machines.split(",") if name.strip()]
+        # Each name once: a machine named twice would be synced twice at once.
+        wanted = list(dict.fromkeys(name.strip() for name in machines.split(",") if name.strip()))
         known = {machine.name: machine for machine in registered}
         unknown = [name for name in wanted if name not in known]
         if unknown:

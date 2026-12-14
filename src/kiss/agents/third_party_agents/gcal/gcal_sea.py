@@ -23,7 +23,6 @@ Usage::
 from __future__ import annotations
 
 import json
-import logging
 from typing import Any
 from urllib.parse import quote
 
@@ -32,17 +31,18 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     BaseChannelAgent,
     ToolMethodBackend,
     channel_main,
+    dump_bounded,
+    fitting,
 )
 from kiss.agents.third_party_agents._google_oauth import GoogleSession, is_connected
 from kiss.agents.third_party_agents._google_oauth import (
     connection_status as google_connection_status,
 )
 from kiss.agents.third_party_agents._google_workspace_utils import (
+    bad_segment,
     google_auth_prompt,
     make_google_auth_tools,
 )
-
-logger = logging.getLogger(__name__)
 
 _TIMEOUT = 30
 _SERVICE = "google_calendar"
@@ -55,6 +55,7 @@ def connection_status() -> str:
     refused the stored refresh token, or ``"UNKNOWN"`` when the check failed.
     """
     return google_connection_status(_SERVICE)
+
 
 _EVENT_FIELDS = (
     "id",
@@ -93,28 +94,6 @@ class GcalSea(ChannelSea):
     def system_prompt(self, system_prompt: str) -> str:
         """Return the channel guidance appended to the run's system prompt."""
         return system_prompt + "\n\n" + GoogleCalendarAgent.channel_system_prompt
-
-
-def _bad_segment(value: str, name: str) -> str | None:
-    """Reject *value* if it cannot safely form a single URL path segment.
-
-    Values containing a path separator or a ``..`` sequence could
-    traverse out of the intended API endpoint, so they are refused up
-    front (defense in depth on top of ``quote(value, safe="")``).
-
-    Args:
-        value: Caller-supplied identifier destined for a URL path segment.
-        name: Parameter name used in the error message.
-
-    Returns:
-        An ``{"ok": false, "error": ...}`` JSON string if *value* is
-        unsafe, otherwise None.
-    """
-    if "/" in value or "\\" in value or ".." in value:
-        return json.dumps(
-            {"ok": False, "error": f"invalid {name}: must not contain path separators or '..'"}
-        )
-    return None
 
 
 def _event_time(value: str, timezone: str) -> dict[str, str]:
@@ -244,7 +223,7 @@ class GoogleCalendarChannelBackend(ToolMethodBackend):
                 }
                 for cal in (parsed["result"] or {}).get("items", [])
             ]
-            return json.dumps({"ok": True, "calendars": calendars}, indent=2)[:8000]
+            return dump_bounded({"ok": True, "calendars": calendars})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -276,7 +255,7 @@ class GoogleCalendarChannelBackend(ToolMethodBackend):
             htmlLink), and ``next_page_token`` when more results exist.
         """
         try:
-            err = _bad_segment(calendar_id, "calendar_id")
+            err = bad_segment(calendar_id, "calendar_id")
             if err:
                 return err
             params = {
@@ -293,17 +272,30 @@ class GoogleCalendarChannelBackend(ToolMethodBackend):
             if page_token:
                 params["pageToken"] = page_token
             path = f"/calendars/{quote(calendar_id, safe='')}/events"
-            parsed = json.loads(self._request("GET", path, params=params))
-            if not parsed.get("ok"):
-                return json.dumps(parsed)
-            result = parsed["result"] or {}
-            events = [_condense_event(e) for e in result.get("items", [])]
-            out: dict[str, Any] = {"ok": True, "events": events}
-            if result.get("nextPageToken"):
-                out["next_page_token"] = result["nextPageToken"]
-            return json.dumps(out, indent=2)[:8000]
+            out = self._events_page(path, params)
+            # A page over the size limit is asked for again, shorter: it comes with the token
+            # of what follows it, and the token of the long page would skip the events cut.
+            # Each one is asked for shorter than the one before: a server that answers
+            # with the long page all the same is not asked again.
+            asked = len(out.get("events", ()))
+            while (kept := fitting(out, "events")) < min(asked, len(out.get("events", ()))):
+                asked = kept
+                out = self._events_page(path, {**params, "maxResults": str(kept)})
+            return dump_bounded(out) if out.get("ok") else json.dumps(out)
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
+
+    def _events_page(self, path: str, params: dict[str, str]) -> dict[str, Any]:
+        """Return the result of :meth:`gcal_list_events` for one page of the events at *path*."""
+        parsed: dict[str, Any] = json.loads(self._request("GET", path, params=params))
+        if not parsed.get("ok"):
+            return parsed
+        result = parsed["result"] or {}
+        events = [_condense_event(e) for e in result.get("items", [])]
+        out: dict[str, Any] = {"ok": True, "events": events}
+        if result.get("nextPageToken"):
+            out["next_page_token"] = result["nextPageToken"]
+        return out
 
     def gcal_get_event(self, event_id: str, calendar_id: str = "primary") -> str:
         """Get a single event by ID.
@@ -316,12 +308,10 @@ class GoogleCalendarChannelBackend(ToolMethodBackend):
             JSON string with ok status and the condensed event.
         """
         try:
-            err = _bad_segment(event_id, "event_id") or _bad_segment(calendar_id, "calendar_id")
+            err = bad_segment(event_id, "event_id") or bad_segment(calendar_id, "calendar_id")
             if err:
                 return err
-            path = (
-                f"/calendars/{quote(calendar_id, safe='')}/events/{quote(event_id, safe='')}"
-            )
+            path = f"/calendars/{quote(calendar_id, safe='')}/events/{quote(event_id, safe='')}"
             return self._event_result(self._request("GET", path))
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
@@ -356,7 +346,7 @@ class GoogleCalendarChannelBackend(ToolMethodBackend):
             JSON string with ok status and the condensed created event.
         """
         try:
-            err = _bad_segment(calendar_id, "calendar_id")
+            err = bad_segment(calendar_id, "calendar_id")
             if err:
                 return err
             body: dict[str, Any] = {
@@ -406,7 +396,7 @@ class GoogleCalendarChannelBackend(ToolMethodBackend):
             JSON string with ok status and the condensed updated event.
         """
         try:
-            err = _bad_segment(event_id, "event_id") or _bad_segment(calendar_id, "calendar_id")
+            err = bad_segment(event_id, "event_id") or bad_segment(calendar_id, "calendar_id")
             if err:
                 return err
             body: dict[str, Any] = {}
@@ -420,9 +410,7 @@ class GoogleCalendarChannelBackend(ToolMethodBackend):
                 body["start"] = _event_time(start, timezone)
             if end:
                 body["end"] = _event_time(end, timezone)
-            path = (
-                f"/calendars/{quote(calendar_id, safe='')}/events/{quote(event_id, safe='')}"
-            )
+            path = f"/calendars/{quote(calendar_id, safe='')}/events/{quote(event_id, safe='')}"
             return self._event_result(self._request("PATCH", path, payload=body))
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
@@ -438,12 +426,10 @@ class GoogleCalendarChannelBackend(ToolMethodBackend):
             JSON string with ok status.
         """
         try:
-            err = _bad_segment(event_id, "event_id") or _bad_segment(calendar_id, "calendar_id")
+            err = bad_segment(event_id, "event_id") or bad_segment(calendar_id, "calendar_id")
             if err:
                 return err
-            path = (
-                f"/calendars/{quote(calendar_id, safe='')}/events/{quote(event_id, safe='')}"
-            )
+            path = f"/calendars/{quote(calendar_id, safe='')}/events/{quote(event_id, safe='')}"
             parsed = json.loads(self._request("DELETE", path))
             if not parsed.get("ok"):
                 return json.dumps(parsed)
@@ -462,7 +448,7 @@ class GoogleCalendarChannelBackend(ToolMethodBackend):
             JSON string with ok status and the condensed created event.
         """
         try:
-            err = _bad_segment(calendar_id, "calendar_id")
+            err = bad_segment(calendar_id, "calendar_id")
             if err:
                 return err
             path = f"/calendars/{quote(calendar_id, safe='')}/events/quickAdd"

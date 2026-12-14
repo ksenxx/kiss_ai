@@ -12,14 +12,20 @@ These tests render the REAL page returned by
 * The Machine row of the Filter and group menu ships ``hidden``
   (chat.html) and stays hidden until a remote machine is registered;
   the row's own ``display`` must not undo the attribute.
-* The sign-in window's box wears the same frame as the password dialog
-  and the server-reset dialog.
+* The sign-in panel's box wears the frame of the password view's box
+  without its shadow (it lies in a row of the chat pane), and the
+  restart question the frame of the settings' other inline box.
+* What used to be a dialog lies in the flow of the page: the sign-in
+  panel in a window too short for it stays inside the window and
+  scrolls to its controls, the restart question scrolls with the
+  settings it is part of, and the settings' Close button takes the
+  press wherever the settings are scrolled.
 * The icons of a history row's menu read in the theme's secondary text
   step at rest and in its foreground under the pointer, a favourite in
   the theme's favourite colour and a copied button in the theme's ok
   colour.
-* The settings dialog carries the theme's widget-border hairline and
-  the large elevation.
+* The settings panel has the theme's widget-border hairline under it
+  and no elevation.
 * The Schedule row editor's Save button is the form's
   primary button, not the red button of the delete confirmation it
   shares a class with.
@@ -49,25 +55,37 @@ from typing import Any
 import pytest
 from playwright.sync_api import Browser, Page, sync_playwright
 
-from kiss.server.web_server import MEDIA_DIR, _build_html
-from kiss.tests.conftest import PageServer, goto_retrying_network_change
+from kiss.server.web_server import _build_html
+from kiss.tests.conftest import PageServer, goto_retrying_network_change, write_media
 
 # main.js reveals #app only after the websocket handshake, which never
-# happens against a static server; an !important rule beats the veil's
-# inline styles while every real CSS rule still applies.
+# happens against a static server: every attempt fails, the shim says
+# so in a message on the window, and main.js veils #app again with an
+# inline `display: none`.  The listener, added after main.js's own,
+# takes that style off before the dispatch of that message returns, so
+# #app is laid out by its own stylesheets (a column on a phone, the
+# grid of the desktop page: remote-codex.css) and what opens in its
+# flow is measured where the page puts it.  No MutationObserver is told
+# of a change before then, so none of the page's finds #app veiled: the
+# guard of a panel that fills the window (media/panelExpand.js) would
+# give the window back.  The veil itself and the password view stay
+# away under !important rules.
 _PREPARE_JS = """
 () => {
   const style = document.createElement('style');
   style.textContent = `
-    #app { display: flex !important; }
     #kiss-server-loading { display: none !important; }
     #auth-modal { display: none !important; }
   `;
   document.head.appendChild(style);
+  const app = document.getElementById('app');
+  const unveil = () => { if (app.style.display) app.style.display = ''; };
+  window.addEventListener('message', unveil);
+  unveil();
 }
 """
 
-# The frame of a dialog box, as computed.
+# The frame of a box, as computed.
 _FRAME_JS = """
 (sel) => {
   const cs = getComputedStyle(document.querySelector(sel));
@@ -142,25 +160,17 @@ _ROW_COLOURS_JS = """
 }
 """
 
-# The settings dialog's border and shadow next to the palette values
-# they must resolve to.
+# The settings panel's frame as computed: the border under it, the
+# widths of its other three, its shadow and how it is positioned.
 _SETTINGS_FRAME_JS = """
 () => {
-  const panel = document.getElementById('settings-panel');
-  const probe = document.createElement('div');
-  probe.style.color = 'var(--border-widget)';
-  probe.style.boxShadow = 'var(--shadow-lg)';
-  panel.parentElement.appendChild(probe);
-  const cs = getComputedStyle(panel);
-  const ps = getComputedStyle(probe);
-  const out = {
-    border: [cs.borderTopWidth, cs.borderTopStyle, cs.borderTopColor].join(' '),
+  const cs = getComputedStyle(document.getElementById('settings-panel'));
+  return {
+    under: [cs.borderBottomWidth, cs.borderBottomStyle, cs.borderBottomColor].join(' '),
+    otherSides: [cs.borderTopWidth, cs.borderRightWidth, cs.borderLeftWidth],
     shadow: cs.boxShadow,
-    widgetBorder: ps.color,
-    shadowLg: ps.boxShadow,
+    position: cs.position,
   };
-  probe.remove();
-  return out;
 }
 """
 
@@ -187,7 +197,7 @@ def remote_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
     """Serve the real remote HTML page plus the real media assets."""
     root = tmp_path_factory.mktemp("remote-stylesheets")
     (root / "index.html").write_text(_build_html(), encoding="utf-8")
-    (root / "media").symlink_to(MEDIA_DIR, target_is_directory=True)
+    write_media(root)
     yield from _serve(root)
 
 
@@ -257,18 +267,30 @@ def test_machine_filter_stays_hidden_until_a_machine_is_registered(page: Page) -
 
 
 @pytest.mark.parametrize("theme", ["light", "dark"])
-def test_sign_in_box_matches_the_other_dialogs(page: Page, theme: str) -> None:
-    """The sign-in window reuses the auth modal's box, so on the remote
-    page it gets the same frame (background, hairline, radius, shadow)
-    as the password dialog and the server-reset confirmation."""
-    if theme == "dark":
-        page.evaluate("() => document.body.classList.remove('light-theme')")
+def test_sign_in_box_wears_the_password_box_frame_without_its_shadow(
+    page: Page, theme: str
+) -> None:
+    """The sign-in panel reuses the password view's box, so on the
+    remote page it gets the same frame: its background, the widget
+    hairline and its corner.  One thing differs on purpose: the
+    password view's box, alone on the page, is a raised card, and the
+    sign-in box lies in a row of the chat pane, where nothing is raised.
+    The restart question is a box of the settings' form: it wears the
+    frame of the form's other inline box (the help of "Drive my
+    Chrome"), a field's hairline on the field surface, no shadow."""
+    _themed(page, theme)
     signin = page.evaluate(_FRAME_JS, "#signin-modal .auth-modal-content")
     password = page.evaluate(_FRAME_JS, "#auth-modal .auth-modal-content")
-    reset = page.evaluate(_FRAME_JS, ".server-reset-confirm-content")
-    assert password == reset, (password, reset)
+    shadows = signin.pop("shadow"), password.pop("shadow")
     assert signin == password, (signin, password)
-    assert password["shadow"] != "none", password
+    assert shadows[0] == "none" != shadows[1], shadows
+    assert password["border"] == f"1px solid {_colour(page, 'var(--border-widget)')}", password
+    assert password["radius"] != "0px", password
+    question = page.evaluate(_FRAME_JS, "#server-reset-confirm-modal")
+    assert question == page.evaluate(_FRAME_JS, "#cfg-chrome-bridge-help"), question
+    assert question["background"] == _colour(page, "var(--surface2)"), question
+    assert question["border"] == f"1px solid {_colour(page, 'var(--border-input)')}", question
+    assert question["shadow"] == "none" and question["radius"] != "0px", question
 
 
 # A frame of the daemon, handed to main.js the way transport.js does.
@@ -287,14 +309,37 @@ _UNREACHABLE_JS = """
 """
 
 
-def test_sign_in_window_taller_than_the_screen_scrolls_to_its_buttons(
+# Where the sign-in panel lies in the window: the chat header, the
+# panel's row, its box, the transcript and the composer, each as
+# [top, bottom], and how much of the panel's content its row scrolls.
+_SIGNIN_PANEL_JS = """
+() => {
+  const span = (sel) => {
+    const r = document.querySelector(sel).getBoundingClientRect();
+    return [r.top, r.bottom].map(Math.round);
+  };
+  const panel = document.getElementById('signin-modal');
+  return {
+    window: innerHeight, header: span('#chat-header'), panel: span('#signin-modal'),
+    box: span('#signin-modal .auth-modal-content'),
+    transcript: span('#output'), composer: span('#input-area'),
+    scrolls: panel.scrollHeight - panel.clientHeight,
+  };
+}
+"""
+
+
+def test_sign_in_panel_in_a_short_window_stays_inside_it_and_scrolls_to_its_buttons(
     page: Page, remote_url: str
 ) -> None:
-    """With its paste row open the sign-in window is taller than a phone
-    held sideways (568x320, the text three steps up at 16px).  Its box
-    stays on screen and scrolls: the provider button at its top and
-    "Not now" at its bottom can both be brought under the pointer, and
-    "Not now" closes the window."""
+    """With its paste row open the sign-in panel's box is taller than a
+    phone held sideways (568x320, the text three steps up at 16px).
+    The panel is a row under the chat header, in the flow of the page:
+    it stays inside the window, over the transcript and the composer,
+    which stay there too, and scrolls its box: the provider button at
+    its top and "Not now" at its bottom can both be brought under the
+    pointer.  "Not now" closes it, and the transcript has its room
+    back."""
     for _ in range(3):
         page.click('[data-font-step="1"]')
     page.set_viewport_size({"width": 568, "height": 320})
@@ -310,14 +355,23 @@ def test_sign_in_window_taller_than_the_screen_scrolls_to_its_buttons(
         "url": remote_url.replace("index.html", "media/brand.css"),
     })
     page.wait_for_selector("#signin-modal-paste", state="visible")
-    box = page.locator("#signin-modal .auth-modal-content").bounding_box()
-    assert box and box["y"] >= 0 and box["y"] + box["height"] <= 320, box
+    got = page.evaluate(_SIGNIN_PANEL_JS)
+    header, panel, transcript, composer = (
+        got[key] for key in ("header", "panel", "transcript", "composer")
+    )
+    assert got["box"][1] - got["box"][0] > got["window"] == 320, got
+    assert got["scrolls"] > 0, got
+    assert 0 <= header[0] < header[1] <= panel[0] < panel[1] <= transcript[0], got
+    assert transcript[0] < transcript[1] <= composer[0] < composer[1] <= 320, got
     assert page.evaluate(_UNREACHABLE_JS, [
         "#signin-modal-buttons button", "#signin-modal-paste-input",
         "#signin-modal-paste-btn", "#signin-modal-later",
     ]) == []
     page.click("#signin-modal-later")
     page.wait_for_selector("#signin-modal", state="hidden")
+    # The transcript moved back up by the row's height.
+    back = page.evaluate(_SIGNIN_PANEL_JS)["transcript"]
+    assert abs(transcript[0] - (panel[1] - panel[0]) - back[0]) <= 1, (got, back)
 
 
 @pytest.mark.parametrize("theme", ["light", "dark"])
@@ -343,14 +397,17 @@ def test_history_row_buttons_use_the_theme_colours(page: Page, theme: str) -> No
 
 
 @pytest.mark.parametrize("theme", ["light", "dark"])
-def test_settings_dialog_has_the_widget_hairline_and_elevation(page: Page, theme: str) -> None:
-    """The settings dialog is outlined by the theme's widget border and
-    lifted by the large shadow on the remote page."""
-    if theme == "dark":
-        page.evaluate("() => document.body.classList.remove('light-theme')")
+def test_settings_panel_has_the_widget_hairline_and_no_elevation(page: Page, theme: str) -> None:
+    """The settings panel is a row of the chat pane: on the remote page
+    the hairline under it is the theme's widget border, its other sides
+    have no border, and nothing lifts it off the page (no shadow, not
+    laid over the page)."""
+    _themed(page, theme)
     got = page.evaluate(_SETTINGS_FRAME_JS)
-    assert got["border"] == f"1px solid {got['widgetBorder']}", got
-    assert got["shadow"] == got["shadowLg"] != "none", got
+    assert got["under"] == f"1px solid {_colour(page, 'var(--border-widget)')}", got
+    assert got["otherSides"] == ["0px", "0px", "0px"], got
+    assert got["shadow"] == "none", got
+    assert got["position"] not in ("fixed", "absolute"), got
 
 
 # A colour of the palette, resolved where the sidebar rows live.
@@ -512,43 +569,44 @@ def test_met_classes_render_as_the_winning_rules_say(page: Page) -> None:
     assert got["copyCursor"] == "pointer", got
 
 
-# The settings dialog, open, with its restart confirmation open or not.
-_RESTART_CONFIRM_JS = """
-(open) => {
-  document.getElementById('settings-panel').classList.add('open');
-  document.getElementById('server-reset-confirm-modal').classList.toggle('open', open);
-}
+# The daemon's word that the task of the chat on screen runs.
+_TASK_RUNS_JS = """
+() => window.dispatchEvent(new MessageEvent('message', {data: {
+  type: 'status', tabId: window._testApi.getActiveTabId(), running: true, startTs: Date.now(),
+}}))
 """
 
-# Where the dialog, its confirmation (scrim and box) and its Restart
-# button are, and whether the confirmation covers the dialog's centre.
-_RESTART_RECTS_JS = """
-() => {
-  const rect = (sel) => {
-    const r = document.querySelector(sel).getBoundingClientRect();
+# The scrolling section of the settings panel.
+_SETTINGS_SCROLLER = "#settings-panel > .sidebar-section"
+
+# Where the settings are scrolled to and how far they still scroll;
+# what they show (the scroller's box), the restart question, the row of
+# its button over it and what follows it in the settings' form, each as
+# [left, top, right, bottom]; and whether a press at the middle of the
+# question and of its button lands on them.
+_RESTART_QUESTION_JS = """
+(scroller) => {
+  const rect = (el) => {
+    const r = el.getBoundingClientRect();
     return [r.left, r.top, r.right, r.bottom].map(Math.round);
   };
-  const panel = rect('#settings-panel');
-  const modal = document.getElementById('server-reset-confirm-modal');
-  const hit = document.elementFromPoint((panel[0] + panel[2]) / 2, (panel[1] + panel[3]) / 2);
+  const takesPress = (el) => {
+    const r = el.getBoundingClientRect();
+    return el.contains(document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2));
+  };
+  const section = document.querySelector(scroller);
+  const question = document.getElementById('server-reset-confirm-modal');
   return {
-    panel, scrim: rect('#server-reset-confirm-modal'),
-    box: rect('.server-reset-confirm-content'), reset: rect('#cfg-server-reset-btn'),
-    covered: modal.contains(hit),
+    scrollTop: section.scrollTop,
+    room: section.scrollHeight - section.clientHeight - section.scrollTop,
+    view: rect(section),
+    question: rect(question), row: rect(question.previousElementSibling),
+    next: rect(question.nextElementSibling),
+    questionTakesPress: takesPress(question),
+    resetTakesPress: takesPress(document.getElementById('cfg-server-reset-btn')),
   };
 }
 """
-
-# Two frames: a wheel's scroll is applied by the next frame.
-_TWO_FRAMES_JS = "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))"
-
-
-def _within(inner: list[int], outer: list[int]) -> bool:
-    return (
-        inner[0] >= outer[0] - 1 and inner[1] >= outer[1] - 1
-        and inner[2] <= outer[2] + 1 and inner[3] <= outer[3] + 1
-    )
-
 
 # The "Voice and Speech" section of the settings unfolded, as a press on
 # its header leaves it: the settings are then long enough to scroll by
@@ -558,87 +616,137 @@ _UNFOLD_VOICE_AND_SPEECH_JS = """
 """
 
 
-def test_restart_confirmation_stays_over_the_settings_while_they_scroll(page: Page) -> None:
-    """In a short window the settings overflow their dialog.  The
-    restart confirmation (a scrim and a box inside the dialog) covers
-    the dialog's visible area, and a wheel over it does not carry it
-    away: the settings under it do not scroll while it is open.  Once
-    it is dismissed they scroll again."""
+def test_restart_question_scrolls_with_the_settings_and_covers_nothing(page: Page) -> None:
+    """In a short window the settings overflow their panel and scroll.
+    The question "Reset Server" asks while a task runs opens in their
+    flow, right under the row of its button, and all of it is scrolled
+    into view: what follows it moves down by its height, and its button
+    still takes a press.  A wheel over the question scrolls the
+    settings, and the question goes with them.  Cancel folds it, and
+    what followed it is back under the row."""
     page.set_viewport_size({"width": 1280, "height": 480})
     page.evaluate(_UNFOLD_VOICE_AND_SPEECH_JS)
-    page.evaluate(_RESTART_CONFIRM_JS, True)
-    before = page.evaluate(_RESTART_RECTS_JS)
-    assert before["covered"], before
-    assert _within(before["box"], before["panel"]), before
-    assert _within(before["scrim"], before["panel"]), before
-    page.mouse.move((before["panel"][0] + before["panel"][2]) / 2,
-                    (before["panel"][1] + before["panel"][3]) / 2)
-    page.mouse.wheel(0, 1500)
-    page.evaluate(_TWO_FRAMES_JS)
-    after = page.evaluate(_RESTART_RECTS_JS)
-    assert after == before, (before, after)
-    # Dismissed, the settings scroll under the wheel: Restart moves up.
-    page.evaluate(_RESTART_CONFIRM_JS, False)
-    page.mouse.wheel(0, 300)
+    page.click("#settings-btn")
+    page.wait_for_selector("#settings-panel.open")
+    page.evaluate(_TASK_RUNS_JS)
+    folded = page.evaluate(_RESTART_QUESTION_JS, _SETTINGS_SCROLLER)
+    gap = folded["next"][1] - folded["row"][3]
+    page.click("#cfg-server-reset-btn")
+    page.wait_for_selector("#server-reset-confirm-modal", state="visible")
+    asked = page.evaluate(_RESTART_QUESTION_JS, _SETTINGS_SCROLLER)
+    row, question = asked["row"], asked["question"]
+    assert row[3] <= question[1] <= row[3] + 16, asked
+    assert row[0] == question[0] and row[2] == question[2], asked
+    # Not only the button that takes the focus: the text and both buttons show.
+    assert asked["view"][1] <= question[1] and question[3] <= asked["view"][3], asked
+    assert asked["next"][1] - row[3] >= gap + question[3] - question[1], (folded, asked)
+    assert asked["resetTakesPress"] and asked["questionTakesPress"], asked
+    assert asked["room"] >= 100, asked
+    page.mouse.move((question[0] + question[2]) / 2, (question[1] + question[3]) / 2)
+    page.mouse.wheel(0, 100)
     page.wait_for_function(
-        "top => document.getElementById('cfg-server-reset-btn')"
-        ".getBoundingClientRect().top < top - 100",
-        arg=before["reset"][1],
+        "([scroller, top]) => document.querySelector(scroller).scrollTop >= top + 100",
+        arg=[_SETTINGS_SCROLLER, asked["scrollTop"]],
     )
+    scrolled = page.evaluate(_RESTART_QUESTION_JS, _SETTINGS_SCROLLER)
+    assert scrolled["question"][1] == pytest.approx(question[1] - 100, abs=1), (asked, scrolled)
+    assert scrolled["row"][1] == pytest.approx(row[1] - 100, abs=1), (asked, scrolled)
+    page.click("#server-reset-confirm-cancel")
+    page.wait_for_selector("#server-reset-confirm-modal", state="hidden")
+    back = page.evaluate(_RESTART_QUESTION_JS, _SETTINGS_SCROLLER)
+    assert back["next"][1] - back["row"][3] == gap, (folded, back)
 
 
-# The settings dialog open with the subpanel of the remote password
+# The settings panel open with the subpanel of the remote password
 # unfolded, the password's eye toggle (setupSecretInput, a positioned
-# button in the scrolling section) scrolled up under the Close button;
-# the point where the two overlap and what the browser hits there.
-_CLOSE_OVER_PASSWORD_TOGGLE_JS = """
-() => {
+# button in the scrolling section) scrolled up level with the two
+# buttons of the panel's corner: the one that makes the settings fill
+# the window (media/panelExpand.js) and, beside it, Close.  For each of
+# the two: whether the toggle is level with it and reaches under it
+# there, the point of a press meant for the button (the middle of what
+# the two share, else the middle of the button) and whether the button
+# is what the browser hits there.
+_CORNER_AND_PASSWORD_TOGGLE_JS = """
+(scroller) => {
   document.getElementById('settings-panel').classList.add('open');
   document.getElementById('internet-access-toggle').click();
   const close = document.getElementById('settings-panel-close');
   const eye = document.getElementById('cfg-remote-password-toggle');
-  const section = document.querySelector('#settings-panel > .sidebar-section');
+  const section = document.querySelector(scroller);
   const c = close.getBoundingClientRect();
   const before = eye.getBoundingClientRect();
   section.scrollTop += (before.top + before.bottom - c.top - c.bottom) / 2;
   const e = eye.getBoundingClientRect();
-  const left = Math.max(c.left, e.left), right = Math.min(c.right, e.right);
-  const top = Math.max(c.top, e.top), bottom = Math.min(c.bottom, e.bottom);
-  const x = (left + right) / 2, y = (top + bottom) / 2;
-  const hit = document.elementFromPoint(x, y);
+  const press = button => {
+    const b = button.getBoundingClientRect();
+    const left = Math.max(b.left, e.left), right = Math.min(b.right, e.right);
+    const top = Math.max(b.top, e.top), bottom = Math.min(b.bottom, e.bottom);
+    const overlap = right - left > 2 && bottom - top > 2;
+    const x = overlap ? (left + right) / 2 : (b.left + b.right) / 2;
+    const y = overlap ? (top + bottom) / 2 : (b.top + b.bottom) / 2;
+    return {
+      x, y, overlap, level: Math.abs(e.top + e.bottom - b.top - b.bottom) <= 2,
+      hit: button.contains(document.elementFromPoint(x, y)),
+    };
+  };
   return {
-    x, y, overlap: right - left > 2 && bottom - top > 2,
-    hitClose: close.contains(hit), hitEye: eye.contains(hit),
-    hit: hit && (hit.id || hit.tagName),
+    close: press(close),
+    expand: press(document.querySelector('#settings-panel > .kiss-expand-btn')),
   };
 }
+"""
+
+# Whether the left panel is out of the way as the window's width has
+# it: docked beside the chat pane in a wide window; in a narrow one,
+# where it is a drawer, slid out of the page.  main.js follows the
+# width a moment after the window changed (the listener of its media
+# query), and the drawer then slides across the place of Close: the
+# class of the wide layout alone says nothing of a window that has
+# just narrowed.
+_LEFT_PANEL_AWAY_JS = """
+() => matchMedia('(min-width: 900px)').matches
+  ? document.body.classList.contains('remote-desktop')
+  : !document.body.classList.contains('remote-desktop')
+    && document.getElementById('sidebar').getBoundingClientRect().right <= 0
 """
 
 _SETTINGS_STATE_JS = """
 () => ({
   open: document.getElementById('settings-panel').classList.contains('open'),
+  fills: document.getElementById('settings-panel').classList.contains('kiss-expanded'),
   type: document.getElementById('cfg-remote-password').type,
 })
 """
 
 
-@pytest.mark.parametrize("size", [(1280, 600), (375, 667)])
-def test_settings_close_button_stays_over_the_scrolled_password_toggle(
-    page: Page, size: tuple[int, int]
+@pytest.mark.parametrize(("size", "under_corner"), [((1280, 600), False), ((375, 667), True)])
+def test_settings_close_button_stays_reachable_over_the_scrolled_settings(
+    page: Page, size: tuple[int, int], under_corner: bool
 ) -> None:
-    """The settings scroll under the dialog's Close button.  The
-    remote-password eye toggle is a positioned button, so without a
-    stacking level on Close it would paint over Close once scrolled
-    under it, and the click meant to close the dialog would unmask the
-    password instead.  Close wins the hit, and clicking it closes the
-    dialog with the password still masked."""
+    """The settings scroll under the two buttons of their panel's
+    corner: the button that makes them fill the window and, beside it,
+    Close.  On a phone the remote-password eye toggle, a positioned
+    button, comes under the button of the corner: without a stacking
+    level on that button the toggle would paint over it, and the press
+    meant for it would unmask the password instead.  The toggle passes
+    beside Close, and in a wide pane the settings' column stops short
+    of both.  Either way each button takes its press: the one makes
+    the settings fill the window and brings them back, Close closes
+    them, with the password still masked."""
     page.set_viewport_size({"width": size[0], "height": size[1]})
+    page.wait_for_function(_LEFT_PANEL_AWAY_JS)
     page.evaluate(_UNFOLD_VOICE_AND_SPEECH_JS)
-    got = page.evaluate(_CLOSE_OVER_PASSWORD_TOGGLE_JS)
-    assert got["overlap"], got
-    assert got["hitClose"] and not got["hitEye"], got
-    page.mouse.click(got["x"], got["y"])
-    assert page.evaluate(_SETTINGS_STATE_JS) == {"open": False, "type": "password"}
+    got = page.evaluate(_CORNER_AND_PASSWORD_TOGGLE_JS, _SETTINGS_SCROLLER)
+    close, expand = got["close"], got["expand"]
+    assert close["level"] and expand["level"], got
+    assert expand["overlap"] is under_corner and not close["overlap"], got
+    assert close["hit"] and expand["hit"], got
+    page.mouse.click(expand["x"], expand["y"])
+    assert page.evaluate(_SETTINGS_STATE_JS) == {"open": True, "fills": True, "type": "password"}
+    page.click("#settings-panel > .kiss-expand-btn")
+    assert page.evaluate(_SETTINGS_STATE_JS) == {"open": True, "fills": False, "type": "password"}
+    page.mouse.click(close["x"], close["y"])
+    assert page.evaluate(_SETTINGS_STATE_JS) == {"open": False, "fills": False, "type": "password"}
 
 
 # The composer box's border colour, ring and background as computed.

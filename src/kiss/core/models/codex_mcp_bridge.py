@@ -527,8 +527,11 @@ class ToolBridge:
             ):
                 self._stop_deadline = time.monotonic() + STOP_WAIT_SECONDS
             if self._stop_deadline is not None:
-                for ident, _thread in running:  # idempotent on an interrupted call
-                    tool_interrupt.interrupt_tool_call(ident)
+                # Idempotent on an interrupted call.  The thread is named too:
+                # the ident of a handler that ended since the listing is the
+                # next thread's, which may run another task's tool.
+                for ident, thread in running:
+                    tool_interrupt.interrupt_tool_call(ident, thread=thread)
                 if time.monotonic() >= self._stop_deadline:
                     logger.warning(
                         "KISS MCP bridge: %d tool call(s) still running after the Stop; abandoned",

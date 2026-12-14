@@ -60,6 +60,11 @@ CONTROL_IDS = [
     "app",
     "tab-bar",
     "tab-list",
+    # The Settings and Inject panels open in the flow of the chat pane,
+    # in or beside these two hosts, and cover nothing: their scrims
+    # (#settings-overlay, #tricks-overlay) are gone on purpose.
+    "chat-panels",
+    "composer-panels",
     "tab-status-bar",
     "status-text",
     "status-tokens",
@@ -115,7 +120,6 @@ CONTROL_IDS = [
     "tricks-panel",
     "tricks-panel-close",
     "tricks-list",
-    "tricks-overlay",
     "settings-panel",
     "settings-panel-close",
     "remote-url",
@@ -138,7 +142,6 @@ CONTROL_IDS = [
     "server-reset-confirm-modal",
     "server-reset-confirm-cancel",
     "server-reset-confirm-ok",
-    "settings-overlay",
     "auth-modal",
     "auth-modal-input",
     "auth-modal-cancel",
@@ -351,9 +354,10 @@ def test_codex_circular_composer_controls() -> None:
     assert "background: var(--send-bg)" in send, (
         "send button must be themed via var(--send-bg)"
     )
-    # The circle is main.css's #send-btn radius, which the remote rule keeps.
+    # The circle is main.css's #send-btn radius, which the remote rule
+    # keeps (the rule is shared with Send's twin, the fold button).
     main_css = inline_design_tokens((MEDIA_DIR / "main.css").read_text(encoding="utf-8"))
-    main_send = re.search(r"(?m)^#send-btn \{([^}]*)\}", main_css)
+    main_send = re.search(r"(?m)^#send-btn,\n#input-drawer-btn \{([^}]*)\}", main_css)
     assert main_send and "border-radius: 50%" in main_send.group(1)
     assert "width: 36px" in send and "height: 36px" in send, (
         "36px circular send button size missing"

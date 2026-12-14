@@ -23,7 +23,7 @@ from pathlib import Path
 import pytest
 
 from kiss.core import browser_handoff, default_browser
-from kiss.tests.conftest import install_cli_script
+from kiss.tests.conftest import install_cli_script, wait_for
 
 URL = "https://example.test/signin?a=1&b=2"
 
@@ -62,6 +62,22 @@ def _resolved(executable: str | None) -> str:
 
 def _set_browser(monkeypatch: pytest.MonkeyPatch, *entries: str) -> None:
     monkeypatch.setenv("BROWSER", os.pathsep.join(entries))
+
+
+def _recorded(log: Path) -> list[list[str]]:
+    """The launches *log* holds so far (whole lines only; none without the file)."""
+    text = log.read_text() if log.exists() else ""
+    return [json.loads(line) for line in text.split("\n")[:-1]]
+
+
+def _launches(log: Path) -> list[list[str]]:
+    """Return the recorded launches once there is one (bounded wait; the log as is after it).
+
+    The launcher returns when its grace period runs out, while a stand-in that a
+    busy machine started slowly has yet to write its line.
+    """
+    wait_for(lambda: bool(_recorded(log)), timeout=10.0)
+    return _recorded(log)
 
 
 def test_list_form_is_one_command_per_entry(
@@ -125,7 +141,7 @@ def test_public_open_path_launches_the_first_entry_that_starts(
     _set_browser(monkeypatch, "no-such-browser-fix1021", f'"{shutil.which("chromium")}" %s')
     url = f"{URL}&attempt={uuid.uuid4()}"
     assert browser_handoff.open_in_default_browser(url) is True
-    assert [json.loads(line) for line in log.read_text().splitlines()] == [[url]]
+    assert _launches(log) == [[url]]
     # The same page is not opened again while it counts as recent.
     assert browser_handoff.open_in_default_browser(url) is True
     assert len(log.read_text().splitlines()) == 1
@@ -173,6 +189,27 @@ def test_a_bare_browser_name_is_the_one_popen_runs_not_a_file_of_the_cwd(
     monkeypatch.setenv("USERPROFILE", str(home))
     assert _resolved(default_browser._which("~/ff")) == _resolved(str(ff))
     assert default_browser._which(str(home / "missing")) is None
+    # The file found is also the file launched: ``Popen`` expands no ``~`` and adds no
+    # ``.cmd``, so the commands of ``$BROWSER`` name a path as the probe found it (on
+    # Windows the shim, which the hand-off then runs as a batch file with the URL as one
+    # argument), behind an ``env`` wrapper as well; a missing one keeps its expanded name.
+    # No other word is a path of this parser's to expand.
+    launched = default_browser._which("~/ff")
+    if sys.platform != "win32":
+        assert launched == os.path.expanduser("~/ff")
+    _set_browser(monkeypatch, "~/ff %s", "env MOZ_X=1 ~/ff ~/kept", "~/missing")
+    assert browser_handoff._launch_commands(URL) == [
+        [launched, URL],
+        ["env", "MOZ_X=1", launched, "~/kept", URL],
+        [os.path.expanduser("~/missing"), URL],
+    ]
+    log = tmp_path / "launch-log"
+    monkeypatch.setenv("FIX1021_LAUNCH_LOG", str(log))
+    monkeypatch.setenv("KISS_HEADLESS", "0")
+    url = f"{URL}&attempt={uuid.uuid4()}"
+    assert _resolved(default_browser.default_browser_executable()) == _resolved(str(ff))
+    assert browser_handoff.open_in_default_browser(url) is True
+    assert _launches(log) == [[url]]
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="an executable reached through symlinks")

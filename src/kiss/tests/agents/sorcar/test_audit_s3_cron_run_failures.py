@@ -21,8 +21,8 @@ set, ``next_run_at`` advanced) without the job running:
   records the failure the same way and gives the job's run lock back,
   so the next start fails as the first did, not as "already running".
 
-Everything runs against the real JSON job store under an isolated
-``KISS_HOME``; no mocks or test doubles.
+Everything runs against the real job store (the ``cron`` table of
+``history.db``) of an isolated ``KISS_HOME``; no mocks or test doubles.
 """
 
 from __future__ import annotations
@@ -40,12 +40,13 @@ import yaml
 from kiss.agents.sorcar import cron_agent
 from kiss.agents.sorcar.cron_agent import cron_job, load_jobs, tick
 from kiss.tests.conftest import thread_start_can_be_starved
+from kiss.tests.persistence_helpers import use_home
 
 
 @pytest.fixture(autouse=True)
 def _isolated_kiss_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Point KISS_HOME at a per-test temp dir so the job store is isolated."""
-    monkeypatch.setenv("KISS_HOME", str(tmp_path))
+    use_home(monkeypatch, tmp_path)
     monkeypatch.setattr(cron_agent, "_daemon_endpoint_file", None)
     return tmp_path
 

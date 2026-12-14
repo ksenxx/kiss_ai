@@ -37,9 +37,9 @@ from kiss.core.memoryfield.pages import (
     MemoryDir,
     evidence_time,
     is_valid_page_name,
+    read_page_bytes,
 )
 from kiss.core.memoryfield.statements import statement_text
-from kiss.core.utils import read_bytes_waiting_for_writer
 
 MEMORY_PROTOCOL = """\
 ## Memory
@@ -376,6 +376,22 @@ class MemoryTools:
                 lines.append(f"       > {statement}")
         return "\n".join(lines)
 
+    def _hit_text(self, hit: SearchHit) -> str | None:
+        """The text of *hit*'s page, or ``None`` when it is no longer the text that was indexed.
+
+        The hit's score and statement position are those of the indexed
+        text: they say nothing of a page another process has rewritten,
+        or deleted, since.
+        """
+        _, memory_dir, page = self._locate(hit.name)
+        try:
+            data = read_page_bytes(memory_dir.page_path(page))
+        except FileNotFoundError:
+            return None  # deleted since the search
+        if hashlib.sha256(data).digest() != hit.digest:
+            return None  # rewritten since it was indexed
+        return data.decode("utf-8", errors="replace")
+
     def _statement(self, hit: SearchHit) -> str:
         """The statement of *hit*'s page that matched the query, on one line, or ``""``.
 
@@ -385,14 +401,9 @@ class MemoryTools:
         """
         if hit.statement is None:
             return ""
-        _, memory_dir, page = self._locate(hit.name)
-        try:
-            data = read_bytes_waiting_for_writer(memory_dir.page_path(page))
-        except FileNotFoundError:
-            return ""  # deleted by another process since the search
-        if hashlib.sha256(data).digest() != hit.digest:
-            return ""  # rewritten by another process since it was indexed
-        raw = data.decode("utf-8", errors="replace")
+        raw = self._hit_text(hit)
+        if raw is None:
+            return ""
         text = " ".join(statement_text(raw, hit.statement).split())
         return text if len(text) <= STATEMENT_CHARS else text[: STATEMENT_CHARS - 3] + "..."
 
@@ -478,11 +489,10 @@ class MemoryTools:
         used = 0
         vanished = 0
         for hit in hits:
-            _, memory_dir, page = self._locate(hit.name)
-            try:
-                raw = memory_dir.read(page).raw
-            except FileNotFoundError:
-                # Another process deleted the page after sync() indexed it.
+            raw = self._hit_text(hit)
+            if raw is None:
+                # Another process deleted or rewrote the page after sync()
+                # indexed it: the score is not the present text's.
                 vanished += 1
                 continue
             chunk = f"### {hit.name}.md  (score {hit.score:.3f})\n{raw}"
@@ -691,7 +701,8 @@ class MemoryTools:
                 f"{label} refreshed: {report.added} added, {report.updated} updated, "
                 f"{report.removed} removed, {report.unchanged} unchanged."
             )
-            due = self._review_due(index)
+            frontmatters = index.frontmatters()  # decoded once, for both listings
+            due = self._review_due(frontmatters)
             if due:
                 lines.append(
                     "Pages past their review_after date (re-verify and rewrite, or delete):"
@@ -710,7 +721,7 @@ class MemoryTools:
                     f"(similarity {score:.3f})"
                     for a, b, score in duplicates[:20]
                 )
-            stale = self._stale_pages(index, stale_days)
+            stale = self._stale_pages(frontmatters, stale_days)
             if stale:
                 lines.append(
                     f"Pages not verified or updated in {stale_days} days (re-verify or delete):"
@@ -724,7 +735,7 @@ class MemoryTools:
         return "\n".join(lines)
 
     @staticmethod
-    def _review_due(index: VectorIndex) -> list[tuple[str, str]]:
+    def _review_due(frontmatters: dict[str, dict[str, Any]]) -> list[tuple[str, str]]:
         """Return ``(name, review_after)`` of the pages due for review, earliest date first.
 
         A page is due once its ``review_after`` date has passed, unless an
@@ -734,7 +745,7 @@ class MemoryTools:
         """
         today = datetime.now(UTC).date()
         due: list[tuple[str, str]] = []
-        for name, frontmatter in index.frontmatters().items():
+        for name, frontmatter in frontmatters.items():
             review_after = _utc_date(frontmatter.get("review_after"))
             if review_after is None or review_after >= today:
                 continue
@@ -745,7 +756,9 @@ class MemoryTools:
         return due
 
     @staticmethod
-    def _stale_pages(index: VectorIndex, stale_days: int) -> list[tuple[str, str, str]]:
+    def _stale_pages(
+        frontmatters: dict[str, dict[str, Any]], stale_days: int
+    ) -> list[tuple[str, str, str]]:
         """Return ``(name, key, time)`` for pages older than *stale_days* days, oldest first.
 
         A page's age runs from its evidence time
@@ -756,8 +769,8 @@ class MemoryTools:
         and keeps the evidence time as ``verified``, so it does not make a
         page look verified.
 
-        Reads the frontmatter the just-finished sync stored in *index*
-        rather than every page file again.  The time is the spec's
+        Reads *frontmatters*, what the just-finished sync stored in the
+        index, rather than every page file again.  The time is the spec's
         quoted ``YYYY-MM-DDTHH:MM:SSZ`` or, on a hand-written page, an
         unquoted YAML timestamp (stored by the index as ``str(datetime)``,
         ``2000-01-01 00:00:00+00:00``); both are ISO 8601, a value without
@@ -768,7 +781,7 @@ class MemoryTools:
         """
         cutoff = datetime.now(UTC) - timedelta(days=stale_days)
         stale: list[tuple[datetime, str, str, str]] = []
-        for name, frontmatter in index.frontmatters().items():
+        for name, frontmatter in frontmatters.items():
             key, raw_time = evidence_time(frontmatter)
             try:
                 moment = datetime.fromisoformat(raw_time)

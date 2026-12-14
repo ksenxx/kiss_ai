@@ -4,8 +4,9 @@
 // add your name here
 
 // Coverage gate: requires 100% line coverage of the code in media/main.js
-// that gives a message waiting in a running task's queue its Force and
-// Delete buttons and takes them away again (the region fenced by
+// that gives a message waiting in a running task's queue its Edit, Force
+// and Delete buttons, edits it in place and takes the buttons away
+// again (the region fenced by
 // `// steer-coverage:start` / `// steer-coverage:end`) when running the
 // functional jsdom suite in test/steerDeleteForce.test.js.
 //

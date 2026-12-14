@@ -34,7 +34,6 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
-import ssl
 import tempfile
 import threading
 import time
@@ -49,8 +48,10 @@ from websockets.asyncio.client import connect
 from websockets.asyncio.server import ServerConnection
 
 import kiss.server.web_server as ws
-from kiss.core import tls_certs
+from kiss.agents.sorcar import machine_channel, machines
+from kiss.core import pqc
 from kiss.core.user_config import CONFIG_PATH, load_config, save_config
+from kiss.server import sorcar
 from kiss.server.server import AgentServer
 from kiss.server.web_server import _SNIFF_TIMEOUT_SECONDS, RemoteAccessServer
 from kiss.tests.server.conftest import find_free_port, no_verify_ssl
@@ -353,44 +354,52 @@ class TestStoredPasswordCache(_LoopbackServerCase):
         self.assertEqual((await self._recv(client))["code"], "auth_failed")
 
 
-class TestPeerCertificateCheckOffTheLoop(_LoopbackServerCase):
-    """V1-4: an enrolled peer's certificate check holds up no other connection.
+class TestLinkHandshakeOffTheLoop(_LoopbackServerCase):
+    """V1-4: the handshake of a machine's link holds up no other connection.
 
-    ``_peer_client_ca`` reads the enrolled CA files and verifies the
-    peer's certificate against them; done on the event loop, every
+    The daemon answers a link's hello with a signature of its own key,
+    which reads the key files and signs; done on the event loop, every
     machine-link handshake froze every connection's frames for that
-    long.  A CA is enrolled in the test home before the daemon starts,
-    a peer connects with a certificate that CA issued, and its check is
+    long.  A machine is registered in the test home before the daemon
+    starts, its link dials the daemon, and the daemon's answer is
     held: a browser's ping must still be answered meanwhile.
     """
 
     async def asyncSetUp(self) -> None:
-        peer_tls = Path(tempfile.mkdtemp()) / "tls"
-        self.peer_cert, self.peer_key = tls_certs.ensure_local_client_pair(peer_tls)
-        trusted = ws._trusted_clients_dir()
-        trusted.mkdir(parents=True, exist_ok=True)
-        enrolled = trusted / "peer-under-test.pem"
-        enrolled.write_bytes((peer_tls / tls_certs.CA_CERT_FILE).read_bytes())
-        self.addCleanup(enrolled.unlink)
+        self.peer_key = pqc.new_sign_key()
+        registered = machines.load_machines()
+        peer = machines.Machine(
+            "peer-under-test", key=machine_channel.encoded(self.peer_key.public),
+        )
+        machines.save_machines([*registered, peer])
+        self.addCleanup(machines.save_machines, registered)
         await super().asyncSetUp()
 
-    async def test_a_browser_is_answered_while_a_peer_s_certificate_is_checked(self) -> None:
+    async def test_a_browser_is_answered_while_a_link_s_hello_is_answered(self) -> None:
         browser, _endpoint = await self._connect()
-        peer_ssl = ssl.create_default_context()
-        peer_ssl.check_hostname, peer_ssl.verify_mode = False, ssl.CERT_NONE
-        peer_ssl.load_cert_chain(str(self.peer_cert), str(self.peer_key))
-        with Pause(tls_certs.enrolled_client_ca.__code__, lambda local: True) as held:
-            peer = await connect(f"wss://127.0.0.1:{self.port}/ws", ssl=peer_ssl, max_size=None)
+        hello, kem = machine_channel.new_hello("peer-under-test", self.peer_key.public)
+        with Pause(sorcar._answered_hello.__code__, lambda local: True) as held:
+            peer = await connect(
+                f"wss://127.0.0.1:{self.port}/ws", ssl=no_verify_ssl(), max_size=None,
+            )
             self.addCleanup(peer.transport.abort)
-            await peer.send(json.dumps({"type": "auth"}))
+            await peer.send(json.dumps({"type": "auth", "machine": hello.fields()}))
             self.assertTrue(
-                await asyncio.to_thread(held.paused.wait, 10), "the peer's certificate check",
+                await asyncio.to_thread(held.paused.wait, 10), "the answer to the link's hello",
             )
             started = time.monotonic()
             await browser.send(json.dumps({"type": "ping"}))
             self.assertEqual((await self._recv(browser))["type"], "pong")
-            self.assertLess(time.monotonic() - started, 2.0, "the browser waited for the check")
-        reply = json.loads(await asyncio.wait_for(peer.recv(), 10))
+            self.assertLess(time.monotonic() - started, 2.0, "the browser waited for the answer")
+        # The held handshake goes on: the peer takes the answer of the
+        # daemon's key, signs, and is admitted as a registered machine is.
+        session, _key = machine_channel.accept(
+            hello, kem, await self._recv(peer), machines.own_key().public,
+        )
+        channel = session.channel(client=True)
+        finish = machine_channel.finish(session, self.peer_key, role={"link": True})
+        await peer.send(channel.seal(json.dumps(finish)))
+        reply = json.loads(channel.open(await asyncio.wait_for(peer.recv(), 10)))
         self.assertEqual(reply, AUTH_OK_LOCAL)
 
 

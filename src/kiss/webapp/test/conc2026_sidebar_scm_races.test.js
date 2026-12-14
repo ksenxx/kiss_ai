@@ -33,6 +33,7 @@ const {
   makeRunner,
   byId,
   showSection,
+  showPane,
   rightClick,
   all,
   menuItem,
@@ -363,7 +364,7 @@ async function main() {
     // The workspace changes to another repository.
     pinWorkspace(win, WD2);
     showSection(win, 'meta-explorer');
-    showSection(win, 'meta-scm');
+    showPane(win, 'meta-scm-tab');
     const st = ofType(posted, 'gitStatus');
     assert.strictEqual(
       st[st.length - 1].workDir,

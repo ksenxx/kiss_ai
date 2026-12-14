@@ -27,8 +27,10 @@ talks to a real fake daemon over ``wss://``
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
+import shlex
 import shutil
 import socket
 import subprocess
@@ -56,6 +58,9 @@ _BEGIN = "# BEGIN: kiss-runtime-setup"
 _END = "# END: kiss-runtime-setup"
 _PROBLEMS_BEGIN = "# BEGIN: kiss-install-problems"
 _PROBLEMS_END = "# END: kiss-install-problems"
+# ``stop_running_app``, which follows the runtime block and calls its functions.
+_STOP_BEGIN = "# BEGIN: kiss-stop-running-app"
+_STOP_END = "# END: kiss-stop-running-app"
 # What ``uname -s`` prints in Git Bash on Windows.
 _GIT_BASH = "MINGW64_NT-10.0-26100"
 # ``cygpath -u -f -``: the Windows paths on stdin, as Git Bash spells them.
@@ -327,6 +332,119 @@ def test_ensure_uv_finds_the_local_bin_copy(sandbox: Sandbox) -> None:
     local.chmod(0o755)
     res = sandbox.run("ensure_uv")
     assert res.stdout.strip() == str(local)
+
+
+@pytest.mark.parametrize(
+    "downloads", ["", "cpython-3.15.2-linux-x86_64-gnu    <download available>"],
+)
+def test_ensure_uv_takes_only_a_uv_that_has_a_python_of_the_range(
+    sandbox: Sandbox, downloads: str
+) -> None:
+    """A uv released before the first CPython of ``APP_PYTHON_RANGE`` cannot build the venv.
+
+    The stand-in uv finds no installed Python of the range.  One that
+    lists a download of it is asked to read the checkout's lock file and
+    taken; one that lists none (as uv 0.12.19 does for CPython 3.15) is
+    passed over, and the installer puts the current uv into
+    ``~/.local/bin``.
+    """
+    old = sandbox.stub(
+        "uv",
+        f"""
+        case "$*" in
+            "python find "*) exit 2 ;;
+            "python list "*) printf '%s' {downloads!r} ;;
+        esac
+        """,
+    )
+    installer = sandbox.root / "installer.sh"
+    installer.write_text(
+        'mkdir -p "$HOME/.local/bin"\n'
+        'printf "#!/bin/bash\\n" > "$HOME/.local/bin/uv"\n'
+        'chmod 755 "$HOME/.local/bin/uv"\n',
+        encoding="utf-8",
+    )
+    sandbox.stub("curl", f"cat {str(installer)!r}\n", log=False)
+    lines = sandbox.run('echo "$APP_PYTHON_RANGE"').stdout.strip()
+    assert lines
+    res = sandbox.run("ensure_uv")
+    taken = old if downloads else sandbox.home / ".local/bin/uv"
+    assert res.stdout.strip() == str(taken), res.stdout + res.stderr
+    assert ("Installing uv" in res.stderr) == (not downloads)
+    assert sandbox.logged_calls() == [
+        f"uv python find --no-project {lines}",
+        f"uv python list --only-downloads {lines}",
+        *([f"uv export --frozen --directory {REPO}"] if downloads else []),
+    ]
+
+
+@pytest.fixture(scope="module")
+def old_uv(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The real uv 0.5.0 (November 2024), from astral's installer of that release.
+
+    uv 0.5.18 and older do not read a lock file whose project has a
+    dynamic version, as this repository's.  uv does not downgrade itself,
+    so the release is downloaded: once for this module, into a directory
+    of the run's own (``UV_UNMANAGED_INSTALL``: no receipt, no PATH edit).
+    A test that asks for it is skipped where that fails (no network, no
+    curl) or takes more than ten minutes.
+    """
+    directory = tmp_path_factory.mktemp("old-uv")
+    download = "set -o pipefail; curl -LsSf https://astral.sh/uv/0.5.0/install.sh | sh"
+    env = {**os.environ, "UV_UNMANAGED_INSTALL": str(directory)}
+    try:
+        done = subprocess.run(
+            ["bash", "-c", download], capture_output=True, text=True, env=env, timeout=600,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        pytest.skip("uv 0.5.0 could not be downloaded in ten minutes")
+    if done.returncode != 0:
+        pytest.skip(f"uv 0.5.0 could not be downloaded: {done.stderr.strip()}")
+    return directory / "uv"
+
+
+@pytest.mark.skipif(shutil.which("uv") is None, reason="uv is not installed")
+def test_ensure_uv_passes_over_a_uv_that_cannot_read_the_lock_file(
+    sandbox: Sandbox, old_uv: Path
+) -> None:
+    """A uv that has a Python of the range but cannot read ``uv.lock`` builds no environment.
+
+    Both uvs are real.  uv 0.5.0 is the first on PATH.  It finds the
+    CPython of the range that the PATH holds, as it finds one that a newer
+    uv has installed (all uvs keep theirs in one directory), and fails on
+    the lock file of this checkout, whose project has a dynamic version.
+    This machine's uv, in ``~/.cargo/bin``, reads the lock file and is
+    taken: nothing is installed.  The caller's shell names a project of
+    its own (``UV_PROJECT``, which uv takes over ``--directory``) and asks
+    for ``--locked`` runs of it without its sources (``UV_LOCKED`` and
+    ``UV_NO_SOURCES``, either of which uv refuses beside ``--frozen``):
+    the lock file read is this checkout's, without any of them.
+    A checkout without a lock file has none to read: there the first uv
+    that has a Python is taken.
+    """
+    machines_uv = shutil.which("uv")
+    assert machines_uv is not None
+    newer = sandbox.home / ".cargo" / "bin" / "uv"
+    newer.parent.mkdir(parents=True)
+    newer.symlink_to(machines_uv)
+    old = sandbox.stubs / "uv"
+    old.symlink_to(old_uv)
+    (sandbox.tools / "python3").symlink_to(Path(sys.executable).resolve())
+    res = sandbox.run(
+        f"""
+        cd "$HOME"
+        uv_has_app_python {str(old)!r} && echo "the old uv has a Python of the range"
+        ensure_uv
+        PROJECT_DIR="$HOME"
+        ensure_uv
+        """,
+        env={"UV_LOCKED": "1", "UV_NO_SOURCES": "1", "UV_PROJECT": "/nowhere"},
+    )
+    assert res.stdout.splitlines() == [
+        "the old uv has a Python of the range", str(newer), str(old),
+    ], res.stdout + res.stderr
+    assert "Installing uv" not in res.stderr
 
 
 def test_ensure_uv_installs_with_the_official_installer(sandbox: Sandbox) -> None:
@@ -718,6 +836,71 @@ async def _busy_handler_naming(record: Path, ws: ServerConnection) -> None:
     }))
 
 
+async def _idle_handler_naming(record: Path, ws: ServerConnection) -> None:
+    """Answer like an idle daemon that finishes a deferred restart recorded in *record*."""
+    await ws.recv()
+    await ws.send(json.dumps({
+        "type": "activeTasksResponse", "count": 0, "tabs": [],
+        "restartPendingFile": str(record),
+    }))
+
+
+async def _idle_handler(ws: ServerConnection) -> None:
+    """Answer like an idle daemon from before deferred restarts: it names no file."""
+    await ws.recv()
+    await ws.send(json.dumps({"type": "activeTasksResponse", "count": 0, "tabs": []}))
+
+
+def as_process(endpoint: Path, pid: int | None) -> None:
+    """Make the endpoint file *endpoint* name *pid* as its daemon's process, or none."""
+    data = json.loads(endpoint.read_text(encoding="utf-8"))
+    del data["pid"]
+    if pid is not None:
+        data["pid"] = pid
+    endpoint.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+async def _ask_who_takes_an_update(
+    sandbox: Sandbox, python: Path, record: Path,
+) -> subprocess.CompletedProcess[str]:
+    """Run ``kiss_web_for_update`` on stand-in daemons and print its answer or its status.
+
+    One line per question: no daemon; an idle one naming *record*, asked
+    through two endpoint files; a busy one; then the idle one beside
+    another process: an idle daemon that names no file, a busy one that
+    names none, one that names another file, one that names the same
+    file; last a daemon whose endpoint file names no process.
+    """
+    daemons: tuple[tuple[str, Callable[[ServerConnection], Awaitable[None]]], ...] = (
+        ("idle", partial(_idle_handler_naming, record)),
+        ("busy", partial(_busy_handler_naming, record)),
+        ("old", _idle_handler),
+        ("old-busy", _busy_handler),
+        ("second", partial(_idle_handler_naming, record.with_name("second"))),
+        ("twin", partial(_idle_handler_naming, record)),
+        ("nameless", partial(_idle_handler_naming, record)),
+    )
+    async with contextlib.AsyncExitStack() as stack:
+        endpoints = {"absent": sandbox.root / "absent.json"}
+        for pid, (name, handler) in enumerate(daemons, start=11):
+            (sandbox.root / name).mkdir()
+            endpoints[name] = await stack.enter_async_context(
+                fake_daemon(sandbox.root / name, handler),
+            )
+            as_process(endpoints[name], None if name == "nameless" else pid)
+        questions = (
+            ("absent",), ("absent", "idle", "idle"), ("busy",), ("idle", "old"),
+            ("idle", "old-busy"), ("idle", "second"), ("idle", "twin"), ("nameless",),
+        )
+        return await asyncio.to_thread(sandbox.run, "".join(
+            f'if kiss_web_for_update "{python}" '
+            + " ".join(f'"{endpoints[name]}"' for name in question)
+            + '; then echo "pid=$KISS_WEB_UPDATE_PID file=$KISS_WEB_UPDATE_RECORD";'
+            ' else echo "rc=$?"; fi\n'
+            for question in questions
+        ))
+
+
 async def _run_with_busy_daemon(
     sandbox: Sandbox,
     endpoint: Path,
@@ -859,6 +1042,122 @@ def test_a_record_that_cannot_be_written_falls_back_to_a_re_run(sandbox: Sandbox
     assert res.stdout.endswith("rc=0\n")
     assert not record.parent.exists()
     assert sandbox.logged_calls() == []
+
+
+def test_only_a_line_of_the_range_is_in_the_range(sandbox: Sandbox) -> None:
+    """A CPython line is in the range; a patch version, the range itself and junk are not."""
+    res = sandbox.run(
+        'APP_PYTHON_RANGE=">=3.15,<3.17"\n'
+        'for line in 3.14 3.15 3.16 3.17 3.15.2 2.7 3.x "" "$APP_PYTHON_RANGE"; do\n'
+        '    if python_line_in_range "$line"; then echo "in:$line"; fi\n'
+        "done\n"
+    )
+    assert res.stdout == "in:3.15\nin:3.16\n", res.stdout + res.stderr
+
+
+def python_of_line(python: Path, line: str) -> None:
+    """Make the app's *python* report CPython *line*; it runs everything else as before."""
+    python.write_text(
+        "#!/bin/bash\n"
+        f'case "$2" in *version_info*) echo {line}; exit 0 ;; esac\n'
+        f'exec {sys.executable!r} "$@"\n',
+        encoding="utf-8",
+    )
+    python.chmod(0o755)
+
+
+@pytest.mark.parametrize(
+    ("line", "answer"),
+    [("3.14", "leaves"), ("3.16", "leaves"), ("3.15", "stays"), ("", "stays")],
+)
+def test_an_app_on_a_line_the_range_does_not_have_leaves_its_python_line(
+    sandbox: Sandbox, line: str, answer: str,
+) -> None:
+    """Only an environment on a line outside the range moves; an app without one stays."""
+    project = sandbox.project(venv=bool(line))
+    if line:
+        python_of_line(project / ".venv/bin/python", line)
+    res = sandbox.run(
+        'APP_PYTHON_RANGE=">=3.15,<3.16"\n'
+        f'if app_leaves_python_line "{project}"; then echo leaves; else echo stays; fi\n'
+    )
+    assert res.stdout == answer + "\n", res.stdout + res.stderr
+
+
+def test_an_update_is_left_to_the_one_daemon_that_can_make_it(sandbox: Sandbox) -> None:
+    """One daemon that names its record file, busy or idle, gets the update; none makes it free.
+
+    The daemon is known by the process its endpoint file names.  One that
+    names no file, idle or busy, cannot take the update, and with two
+    daemons the barrier of one does not hold back the other's tasks,
+    whatever file each names.
+    """
+    python = sandbox.project() / ".venv/bin/python"
+    record = sandbox.home / ".kiss" / ".kiss-web.restart-pending"
+    res = asyncio.run(_ask_who_takes_an_update(sandbox, python, record))
+    assert res.stdout == (
+        f"pid= file=\npid=11 file={record}\npid=12 file={record}\n"
+        "rc=1\nrc=1\nrc=1\nrc=1\nrc=1\n"
+    ), res.stdout + res.stderr
+
+
+def test_an_update_left_to_kiss_web_is_on_record_for_one_home_at_a_time(sandbox: Sandbox) -> None:
+    """The record names the script that makes the update and is not replaced while it does.
+
+    A daemon reads one record.  While it leaves the whole update of a
+    home to the daemon, a restart or an update of another home is not
+    recorded over it; a restart of the same home, however the home is
+    spelled, is, and so is anything once the script is gone: the update
+    is made.  A directory where the script or the record belongs fails
+    the hand-over: neither is put inside it.
+    """
+    python = sandbox.project() / ".venv/bin/python"
+    kiss_home = sandbox.home / ".kiss"
+    record = kiss_home / ".kiss-web.restart-pending"
+    script = kiss_home / ".kiss-web.update-pending"
+    brand = sandbox.home / ".brand"
+    (brand / "record-dir").mkdir(parents=True)
+    (brand / "third" / script.name).mkdir(parents=True)
+    place = f'"{python}" "{brand}" "{sandbox.workdir}"'
+    res = sandbox.run(
+        f'leave_update_to_kiss_web "{record}" "{python}" "{kiss_home}/" "{sandbox.workdir}"\n'
+        'echo "rc=$? of $(deferred_update_home '
+        f'"{record}" "{python}")"\n'
+        f'cat "{record}" > "{record}.first"\n'
+        f'record_deferred_restart "{record}" {place} || echo rc=$?\n'
+        f'leave_update_to_kiss_web "{record}" {place} || echo rc=$?\n'
+        f'leave_update_to_kiss_web "{sandbox.root}/no-such-dir/record" {place} 2>/dev/null \\\n'
+        '    || echo rc=$?\n'
+        f'[ "$(cat "{record}")" = "$(cat "{record}.first")" ] && echo kept\n'
+        f'record_deferred_restart "{record}" "{python}" "{kiss_home}/" "{sandbox.workdir}"\n'
+        f'echo "restart of $(deferred_update_home "{record}" "{python}")"\n'
+        f'cat "{record}.first" > "{record}"\n'
+        f'rm "{script}"\n'
+        f'echo "made of $(deferred_update_home "{record}" "{python}")"\n'
+        f'record_deferred_restart "{record}" {place}\n'
+        f'record_deferred_restart "{brand}/record-dir" {place} || echo rc=$?\n'
+        f'leave_update_to_kiss_web "{brand}/third-record" "{python}" "{brand}/third" '
+        f'"{sandbox.workdir}" || echo rc=$?\n'
+    )
+    assert res.stdout == (
+        f"rc=0 of {kiss_home}\nrc=1\nrc=1\nrc=1\nkept\nrestart of \nmade of \nrc=1\nrc=1\n"
+    ), res.stdout + res.stderr
+    assert list((brand / "record-dir").iterdir()) == []
+    assert list((brand / "third" / script.name).iterdir()) == []
+    assert not (brand / "third-record").exists()
+    first = json.loads((kiss_home / f"{record.name}.first").read_text(encoding="utf-8"))
+    assert first == {
+        "installer": str(script), "home": str(kiss_home), "workdir": str(sandbox.workdir),
+    }
+    assert json.loads(record.read_text(encoding="utf-8")) == {
+        "installer": str(REPO / "install.sh"), "home": str(brand),
+        "workdir": str(sandbox.workdir),
+    }
+    # The script of the home that was refused is there, and inert: no record names it.
+    assert shlex.split((brand / script.name).read_text(encoding="utf-8").splitlines()[-1]) == [
+        "exec", "$BASH", str(REPO / "install.sh"), "--non-interactive",
+        "--deferred-update=$PPID",
+    ]
 
 
 def test_start_defers_for_a_busy_daemon_of_the_stock_home_after_a_brand_switch(
@@ -1050,24 +1349,41 @@ def test_detached_daemon_starts_where_perl_has_no_posix_module(sandbox: Sandbox)
     assert "kiss-web is up" in res.stdout, res.stdout + res.stderr
 
 
-def test_start_on_windows_hands_the_restart_to_the_app(sandbox: Sandbox) -> None:
-    """Windows has no service manager: the app's ``windows_install`` module restarts kiss-web.
+def _app_on_windows(sandbox: Sandbox, daemon_home: str = "") -> tuple[Path, Path]:
+    """Make the sandbox Git Bash on Windows; return its app and the log of its Python's modules.
 
     The block looks for the venv's programs in ``Scripts`` (here a link
     to ``bin``, where this host's Python looks for the launcher it
-    fingerprints).  The module run is the real one, which refuses off
-    Windows, so the restart ends in a warning.
+    fingerprints).  The app's Python is the test's own and logs the
+    modules it is asked to run (``-m``).  The installer's module is the
+    real one, which refuses off Windows with status 2; the bash
+    commands *daemon_home* answer its ``daemon-home`` in its place,
+    which only the registry of Windows knows.
     """
     project = sandbox.project()
     scripts = project / ".venv" / "Scripts"
     scripts.symlink_to("bin")
     log = sandbox.root / "python.log"
+    answer = f'[ "$3" != daemon-home ] || {{ {daemon_home}; }}\n' if daemon_home else ""
     (scripts / "python").write_text(
-        f'#!/bin/bash\n[ "$1" = -m ] && echo "$*" >> {str(log)!r}\nexec {sys.executable!r} "$@"\n',
+        f'#!/bin/bash\n[ "$1" = -m ] && echo "$*" >> {str(log)!r}\n{answer}'
+        f'exec {sys.executable!r} "$@"\n',
         encoding="utf-8",
     )
     sandbox.uname(_GIT_BASH)
     sandbox.stub("cygpath", _CYGPATH_STUB, log=False)
+    return project, log
+
+
+def test_start_on_windows_hands_the_restart_to_the_app(sandbox: Sandbox) -> None:
+    """Windows has no service manager: the app's ``windows_install`` module restarts kiss-web.
+
+    Before the restart the module is asked for the state directory of
+    the kiss-web that starts at logon, and answers that none does.  The
+    module run for the restart is the real one, which refuses off
+    Windows, so the restart ends in a warning.
+    """
+    project, log = _app_on_windows(sandbox, "exit 0")
     res = sandbox.run(
         f'start_kiss_web_daemon "{project}" "{sandbox.workdir}"',
         env={"KISS_WEB_START_TIMEOUT": "1"},
@@ -1075,12 +1391,100 @@ def test_start_on_windows_hands_the_restart_to_the_app(sandbox: Sandbox) -> None
     assert res.returncode == 0, res.stderr
     assert "Restarting kiss-web (it also starts at every logon)" in res.stdout
     assert log.read_text(encoding="utf-8").splitlines() == [
+        "-m kiss.server.windows_install daemon-home",
         "-m kiss.server.windows_install restart-daemon "
-        f"--workdir {sandbox.workdir} --port {sandbox.port}"
+        f"--workdir {sandbox.workdir} --port {sandbox.port}",
     ]
     assert "kiss.server.windows_install runs on Windows only." in res.stderr
     assert "WARNING: kiss-web could not be started" in res.stdout
     assert "kiss-web did not come up within 1s" in res.stdout
+
+
+def test_start_on_windows_asks_the_daemon_that_starts_at_logon(sandbox: Sandbox) -> None:
+    """A busy daemon of the state directory registered for the logon defers the restart.
+
+    Windows names that directory in its own spelling, with CR LF.  The
+    app is installed for another one, and nothing is restarted.
+    """
+    old_home = sandbox.root / "old home"
+    old_home.mkdir()
+    windows = shlex.quote(str(old_home).replace("/", "\\"))
+    project, log = _app_on_windows(sandbox, f"printf '%s\\r\\n' {windows}; exit 0")
+    res = asyncio.run(
+        _run_with_busy_daemon(
+            sandbox,
+            old_home / "sorcar-local.json",
+            f'start_kiss_web_daemon "{project}" "{sandbox.workdir}"',
+        )
+    )
+    assert "kiss-web has tasks in flight; restart deferred" in res.stdout
+    assert log.read_text(encoding="utf-8").splitlines() == [
+        "-m kiss.server.windows_install daemon-home"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("daemon_home", "reason"),
+    [
+        (
+            'echo "daemon-home failed: [WinError 5] Access is denied" >&2; exit 1',
+            "daemon-home failed: [WinError 5] Access is denied",
+        ),
+        # Nothing answers in the module's place: the real one ends with status 2 here,
+        # as the command line of an older app's module does, which has no daemon-home.
+        ("", "kiss.server.windows_install runs on Windows only."),
+    ],
+    ids=["registry", "older-app"],
+)
+def test_start_on_windows_restarts_nothing_when_the_logon_start_cannot_be_read(
+    sandbox: Sandbox, daemon_home: str, reason: str
+) -> None:
+    """A lookup that fails leaves the daemon alone: the one it does not find may run tasks.
+
+    Whether the registry does not answer or the app's module does not
+    know the question: only an answer tells that no kiss-web starts at
+    logon.
+    """
+    project, log = _app_on_windows(sandbox, daemon_home)
+    res = sandbox.run(f'start_kiss_web_daemon "{project}" "{sandbox.workdir}"; echo rc=$?')
+    assert res.stdout.endswith("rc=0\n")
+    assert "WARNING: kiss-web was not restarted: Windows did not tell which kiss-web" in res.stdout
+    assert reason in res.stderr
+    assert log.read_text(encoding="utf-8").splitlines() == [
+        "-m kiss.server.windows_install daemon-home"
+    ]
+
+
+def test_an_update_on_windows_ends_when_the_running_app_does_not_stop(sandbox: Sandbox) -> None:
+    """``stop_running_app`` ends the install before the copy for a kiss-web that stays.
+
+    One with tasks in flight is not told to stop.  An idle one is, by
+    the app's module: the real one, which refuses off Windows, a stop
+    that failed.  With nothing on the port there is nothing to stop.
+    """
+    project, log = _app_on_windows(sandbox)
+    kiss_home = sandbox.home / ".kiss"
+    commands = (
+        _block(INSTALL.read_text(encoding="utf-8"), _STOP_BEGIN, _STOP_END)
+        + f'APP_DIR="{project}" KISS_HOME_DIR="{kiss_home}"\nstop_running_app\necho copying\n'
+    )
+    assert sandbox.run(commands).stdout == "copying\n"
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", sandbox.port))
+        listener.listen()
+        busy = asyncio.run(
+            _run_with_busy_daemon(sandbox, kiss_home / "sorcar-local.json", commands)
+        )
+        assert not log.exists()
+        stuck = sandbox.run(commands)
+    assert busy.returncode == 1 and "copying" not in busy.stdout
+    assert "is running tasks, and Windows cannot update a running app" in busy.stdout
+    assert stuck.returncode == 1 and "copying" not in stuck.stdout
+    assert "ERROR: kiss-web could not be stopped (the reason is above)" in stuck.stdout
+    assert "kiss.server.windows_install runs on Windows only." in stuck.stderr
+    assert log.read_text(encoding="utf-8").splitlines() == [
+        f"-m kiss.server.windows_install stop-daemon --port {sandbox.port} --app {project}"
+    ]
 
 
 def _launchctl_stub(

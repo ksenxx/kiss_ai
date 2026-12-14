@@ -69,13 +69,14 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from kiss.agents.sorcar import web_stealth
+from kiss.agents.sorcar import http_deadline, web_stealth
 from kiss.agents.sorcar.web_use_tool import WebUseTool
 from kiss.core.config import kiss_home
 from kiss.core.processes import exited_unreaped
 from kiss.core.tool_interrupt import ToolCallInterrupted, inject_async_exception
 from kiss.tests.agents.sorcar.test_webuse_unresponsive_page_timeout import _stop_in
 from kiss.tests.server.pause import Pause
+from kiss.tests.test_standalone_app_hangs import _trickle
 
 _REPO_ROOT = Path(__file__).resolve().parents[5]
 
@@ -1508,20 +1509,33 @@ def test_scroll_wheels_in_uneven_notches(tool, server):
 def test_click_falls_back_when_the_glided_point_is_covered(tool, server):
     """A point that receives no events within 5 s yields to the plain click.
 
-    An overlay covers the button for 6 s: the positioned click times out
-    (5 s), the plain click's own actionability wait then sees the overlay
-    go away and lands.
+    An overlay covers the button for 6 s from the click's start (not from
+    the page's load: a busy machine takes a while from there to the
+    click): the hover onto the glided point times out (5 s), the plain
+    click's own actionability wait then sees the overlay go away and lands.
+
+    The point was tried with a ``trial`` click, which the driver carries
+    out as a real press that its listener keeps from the page.  Where the
+    overlay went as the trial's 5 s ended, the timeout withdrew that
+    listener in the middle of the press and the rest of it reached the
+    page: the button was clicked, took its new name, and the plain click
+    then looked 30 s for the old one.  A hover ended in its middle is a
+    move of the pointer.  (The race is the browser's own, between the
+    press on its way to the page and the withdrawal: seen once in a full
+    parallel run and once in 40 runs of this page at a time, it cannot
+    be staged, so the button counts its clicks.)
     """
     tool.go_to_url(
         "data:text/html,<button id=b style='width:300px;height:60px'"
-        " onclick=\"this.textContent='done'\">covered</button>"
+        " onclick=\"this.textContent = 'done ' + (this.clicks = (this.clicks || 0) + 1)\">"
+        "covered</button>"
         "<div id=o style='position:absolute;left:0;top:0;width:400px;height:100px'></div>"
-        "<script>setTimeout(() => document.getElementById('o').remove(), 6000)</script>"
     )
     locator = tool._page.get_by_role("button", name="covered")
     start = time.monotonic()
+    tool._page.evaluate("setTimeout(() => document.getElementById('o').remove(), 6000)")
     tool._human_click(locator)
-    assert tool._page.evaluate("document.getElementById('b').textContent") == "done"
+    assert tool._page.evaluate("document.getElementById('b').textContent") == "done 1"
     assert 5 <= time.monotonic() - start < 30
     # Same for a hover: cover the button again, the positioned hover
     # times out and the plain hover lands once the overlay is gone.
@@ -2313,6 +2327,32 @@ def test_utc_machine_nobody_can_place_keeps_utc(tool, server, utc_machine, monke
     assert web_stealth.browser_timezone(utc_machine) == "America/Argentina/Buenos_Aires"
     assert web_stealth.browser_timezone() == "America/Argentina/Buenos_Aires"
     assert _hits(told) == 1
+
+
+def test_a_source_that_trickles_its_answer_holds_no_launch(utc_machine, monkeypatch):
+    """A zone lookup ends at its deadline however slowly a source answers.
+
+    The timeout bounded each read, not the answer: a source that sent
+    a byte every 10 ms, of its headers or of its body, held the launch
+    of the browser, and of every other browser of the process behind
+    it, for as long as it went on.
+    """
+    monkeypatch.setattr(web_stealth, "_TIMEZONE_LOOKUP_TIMEOUT_SECS", 0.5)
+    for head in (b"HTTP/1.1 200 OK\r\nX-Trickle: ", b"HTTP/1.1 200 OK\r\n\r\nEurope/Paris"):
+        source = socket.create_server(("127.0.0.1", 0))
+        source.settimeout(30)  # the accept, should the lookup never connect
+        hung_up = threading.Event()
+        peer = threading.Thread(target=_trickle, args=(source, head, b" ", hung_up), daemon=True)
+        peer.start()
+        url = f"http://127.0.0.1:{source.getsockname()[1]}/tz"
+        monkeypatch.setattr(web_stealth, "TIMEZONE_SOURCES", (url,))
+        monkeypatch.setattr(web_stealth, "_TIMEZONE", None)
+        started = time.monotonic()
+        assert web_stealth.browser_timezone() is None
+        elapsed = time.monotonic() - started
+        peer.join(60)
+        assert elapsed < 3.0, f"waited {elapsed:.2f}s for a 0.5s lookup"
+        assert hung_up.is_set() and not peer.is_alive(), "the lookup left its connection open"
 
 
 def test_zone_is_known_where_it_cannot_be_remembered_in_a_file(
@@ -3400,3 +3440,61 @@ def test_concurrent_first_callers_get_one_guarded_api():
     )
     result = json.loads(proc.stdout.strip().splitlines()[-1])
     assert result == {"layers": 1, "unguarded": 0}
+
+
+def _serve_parts(listener: socket.socket, parts: list[tuple[float, bytes]]) -> None:
+    """Answer the one request *listener* gets with *parts*, each sent after its delay."""
+    with listener, listener.accept()[0] as connection:
+        connection.recv(65536)
+        for delay, data in parts:
+            time.sleep(delay)
+            connection.sendall(data)
+
+
+def _answering(parts: list[tuple[float, bytes]]) -> str:
+    """The URL of a loopback server that answers one request with *parts* (:func:`_serve_parts`)."""
+    listener = socket.create_server(("127.0.0.1", 0))
+    threading.Thread(target=_serve_parts, args=(listener, parts), daemon=True).start()
+    return f"http://127.0.0.1:{listener.getsockname()[1]}/"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux lets a full accept queue wait")
+def test_read_url_gives_a_redirect_what_is_left_of_its_time_to_connect() -> None:
+    """A redirect to a server that takes no connection ends with the request's time.
+
+    The connection of each redirect followed was given the request's
+    whole time again, and no timer ends a connection still being made:
+    2 s were 3.2 s here.
+    """
+    full = socket.socket()
+    full.bind(("127.0.0.1", 0))
+    full.listen(0)
+    filler = socket.create_connection(full.getsockname())  # the queue is full: the next one waits
+    redirect = (
+        f"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{full.getsockname()[1]}/\r\n"
+        "Content-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+    url = _answering([(1.2, redirect.encode())])
+    started = time.monotonic()
+    try:
+        with pytest.raises(OSError, match="timed out|in time"):
+            web_stealth.read_url(url, 2.0, 100, direct=True)
+        elapsed = time.monotonic() - started
+    finally:
+        filler.close()
+        full.close()
+    assert elapsed < 2.8, f"the request took {elapsed:.1f}s"
+
+
+def test_read_url_refuses_an_answer_that_ends_after_its_time_though_its_timer_is_late() -> None:
+    """An answer complete after the request's time is refused before the timer's thread has run.
+
+    The timer's flag alone told a late answer: with its thread not yet
+    run (held here at its entry), an answer whose every step came in
+    time was returned as in time, 0.7 s into a request that had 0.5 s.
+    """
+    head = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n"
+    url = _answering([(0.0, head), (0.35, b"{"), (0.35, b"}")])
+    with Pause(http_deadline.Deadline.expire.__code__, lambda _locals: True):
+        with pytest.raises(TimeoutError):
+            web_stealth.read_url(url, 0.5, 100, direct=True)

@@ -331,6 +331,74 @@ function testPlusSkipsAChatWithAPendingPrompt() {
   console.log('  ok - + never reuses a chat whose prompt is in flight');
 }
 
+// W3 audit 2026-12-13: "+" on a sub-agent's tab moved that tab's draft
+// and then retired the whole group, the parent's own unsent draft with
+// it.  A draft in any tab of the group keeps the group.
+function testPlusFromASubagentKeepsTheParentsDraft() {
+  for (const spare of [[], [{tabId: 'spare', title: 'new chat'}]]) {
+    const {win, posted} = makePage();
+    const parent = activeId(win);
+    useActiveChat(win, 'parent task');
+    snapshot(win, spare);
+    send(win, {
+      type: 'openSubagentTab',
+      tab_id: 'sub-1',
+      parent_tab_id: parent,
+      description: 'sub work',
+      task_id: 'task-9',
+      isSubagentTab: true,
+    });
+    composer(win).value = 'the parent keeps this';
+    win._testApi.switchToTab('sub-1');
+    send(win, {type: 'status', tabId: 'sub-1', running: false});
+    composer(win).value = 'carry me';
+    posted.length = 0;
+
+    clickPlus(win);
+
+    assert.strictEqual(composer(win).value, 'carry me', 'its draft moved');
+    assert.ok(
+      !posted.some(m => m.type === 'closeTab'),
+      'BUG - the group was retired with the draft of its parent',
+    );
+    win._testApi.switchToTab(parent);
+    assert.strictEqual(composer(win).value, 'the parent keeps this');
+    win.close();
+  }
+  console.log("  ok - + on a sub-agent's tab keeps the parent's own draft");
+}
+
+// W3 audit 2026-12-13: while a chat asks a question its composer is the
+// answer box, and the prompt typed before waits beside it with its
+// files.  "+" took the answer along as the new chat's prompt, and the
+// files with it.  All three stay with the chat that asks.
+async function testPlusLeavesAnAnswerWithItsQuestion() {
+  for (const spare of [[], [{tabId: 'spare', title: 'new chat'}]]) {
+    const {win} = makePage();
+    const asking = activeId(win);
+    useActiveChat(win, 'asking task');
+    snapshot(win, spare);
+    composer(win).value = 'parked prompt';
+    await attachPng(win, 'parked.png');
+    send(win, {type: 'askUser', tabId: asking, question: 'Which one?'});
+    composer(win).value = 'my answer';
+
+    clickPlus(win);
+
+    assert.notStrictEqual(activeId(win), asking, 'a new chat is on screen');
+    assert.strictEqual(composer(win).value, '', 'BUG - the answer is a prompt');
+    assert.deepStrictEqual(chipNames(win), [], 'BUG - the files left');
+    win._testApi.switchToTab(asking);
+    assert.strictEqual(composer(win).value, 'my answer');
+    // Answered elsewhere: the prompt is back under it, with its file.
+    send(win, {type: 'askUserDone', tabId: asking});
+    assert.strictEqual(composer(win).value, 'my answer\nparked prompt');
+    assert.deepStrictEqual(chipNames(win), ['parked.png']);
+    win.close();
+  }
+  console.log('  ok - + leaves an answer, its parked prompt and files behind');
+}
+
 async function main() {
   testPlusOnNewChatKeepsIt();
   testPlusOnNewChatKeepsItsDraft();
@@ -341,7 +409,9 @@ async function main() {
   testPlusKeepsTheNewChatsOwnDraftAndTheChatLeftBehind();
   testPlusSkipsAChatWhoseStatusIsUnknown();
   testPlusSkipsAChatWithAPendingPrompt();
-  console.log('\n9 passed, 0 failed');
+  testPlusFromASubagentKeepsTheParentsDraft();
+  await testPlusLeavesAnAnswerWithItsQuestion();
+  console.log('\n11 passed, 0 failed');
 }
 
 main().catch(err => {

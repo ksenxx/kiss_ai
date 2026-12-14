@@ -25,6 +25,8 @@ from kiss.agents.third_party_agents.wecom.wecom_sea import (
 from kiss.tests.agents.third_party_agents.muse_test_utils import tools_by_name
 from kiss.tests.agents.third_party_agents.recording_http import (
     JsonWebhookServer,
+    RecordingHandler,
+    recording_server,
     serve_json_webhook,
 )
 
@@ -142,6 +144,31 @@ def test_errcode_nonzero_raises_and_tools_report(receiver: JsonWebhookServer) ->
         agent._backend.send_message("", "boom")
     assert json.loads(agent._backend.post_message("boom"))["ok"] is False
     assert json.loads(agent._backend.post_markdown("boom"))["ok"] is False
+
+
+class _RawReplyHandler(RecordingHandler):
+    """Answers every POST with 200 and the body the test put in ``reply``."""
+
+    reply = ""
+
+    def do_POST(self) -> None:  # noqa: N802
+        self._read_raw()
+        self._reply(200, self.reply)
+
+
+def test_unreadable_acknowledgement_is_a_failed_send() -> None:
+    """A 200 whose body is not WeCom's ``{"errcode": 0}`` acknowledgement is a failed send."""
+    agent = WeComAgent()
+    with recording_server(_RawReplyHandler) as server:
+        tools_by_name(agent)["authenticate_wecom"](server.base_url + "/cgi-bin/webhook/send?key=k")
+        for reply in ("<html>sign in</html>", "[]", '{"errmsg": "ok"}', '{"errcode": false}'):
+            _RawReplyHandler.reply = reply
+            with pytest.raises(RuntimeError, match="not a WeCom acknowledgement"):
+                agent._backend.send_message("", "hello")
+            assert json.loads(agent._backend.post_message("hello"))["ok"] is False
+        _RawReplyHandler.reply = '{"errcode": 0, "errmsg": "ok"}'
+        agent._backend.send_message("", "hello")
+        assert json.loads(agent._backend.post_markdown("hello"))["ok"] is True
 
 
 def test_poll_messages_returns_empty() -> None:

@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from kiss.agents.sorcar.git_worktree import GitWorktree, GitWorktreeOps, MergeResult
+from kiss.core.tool_interrupt import call_without_injection
 
 logger = logging.getLogger(__name__)
 
@@ -184,6 +185,44 @@ def run_merge_sea(parent_agent: Any, prompt: str, repo: Path) -> None:
                 )
 
 
+def _abort_into(taken_back: list[bool], repo: Path, before: str, head_before: str) -> None:
+    """Take the conflicted merge back; add to *taken_back* whether it is (:func:`_take_back`)."""
+    taken_back.append(GitWorktreeOps.abort_conflicted_merge(repo, before, head_before))
+
+
+def _take_back(taken_back: list[bool], repo: Path, before: str, head_before: str) -> bool:
+    """Take the conflicted merge back, once and to the end, before a Stop goes on.
+
+    :meth:`~kiss.agents.sorcar.git_worktree.GitWorktreeOps.abort_conflicted_merge`
+    forgets the merge before it restores its files: cut short it leaves
+    the conflict in the user's checkout.  The runner's Stop is
+    therefore held while it runs
+    (:func:`~kiss.core.tool_interrupt.call_without_injection`), one
+    raised before it has run starts it again, and the Stop is raised
+    once it has returned.  It is not run a second time: by then it
+    knows of no merge, nor of the branch the merge began on, and would
+    end a git operation the user began on another branch.
+
+    Args:
+        taken_back: What ``abort_conflicted_merge`` returned, once it
+            has; empty before.  One list for the whole of a
+            :func:`resolve_merge_conflict`, whose two exits both come
+            here.
+
+    Returns:
+        Whether the merge is taken back (what ``abort_conflicted_merge`` returned).
+    """
+    stop: KeyboardInterrupt | None = None
+    while not taken_back:
+        try:
+            call_without_injection(_abort_into, taken_back, repo, before, head_before)
+        except KeyboardInterrupt as raised:
+            stop = raised
+    if stop is not None:
+        raise stop
+    return taken_back[0]
+
+
 def resolve_merge_conflict(
     parent_agent: Any,
     wt: GitWorktree,
@@ -198,7 +237,8 @@ def resolve_merge_conflict(
     (the first four parameters are its contract).  Must be called with
     the repository checked out on ``wt.original_branch`` and clean (the
     state ``_do_merge`` is in after a CONFLICT), under the same locks.
-    A checkout that holds a git operation of the user's (a cherry-pick
+    A checkout that has left ``wt.original_branch`` since, or that holds
+    a git operation of the user's (a cherry-pick
     sequence, say), conflicts or changes to tracked files (theirs, or a
     merge left in place around a file they saved meanwhile or that
     could not be reset) is not touched.
@@ -234,11 +274,15 @@ def resolve_merge_conflict(
         # what a merge that could not be taken back left.
         return MergeResult.CONFLICT
     head_before = GitWorktreeOps.head_sha(repo) or ""
+    taken_back: list[bool] = []  # what the rollback returned, once it has run
     try:
         # Inside the ``try``: a Stop can land after git applied the
-        # conflicting change but before this call returns, and only
-        # the handler below restores the tree.
-        conflicted = GitWorktreeOps.begin_conflicted_merge(repo, wt.branch, wt.baseline_commit)
+        # conflicting change but before this call returns, or as an
+        # unresolved merge is about to be taken back, and only the
+        # handler below restores the tree.
+        conflicted = GitWorktreeOps.begin_conflicted_merge(
+            repo, wt.branch, wt.baseline_commit, onto=wt.original_branch,
+        )
         if conflicted is None:
             return MergeResult.CONFLICT
         if conflicted:
@@ -255,13 +299,13 @@ def resolve_merge_conflict(
             repo, wt.branch, conflicted, head_before,
             user_prompt=user_prompt, task_result=task_result,
         )
+        if result != MergeResult.SUCCESS:
+            logger.warning(
+                "the merge of branch %s ended as %s; taking it back", wt.branch, result.value,
+            )
+            if not _take_back(taken_back, repo, before, head_before):
+                result = MergeResult.CONFLICT
     except BaseException:
-        GitWorktreeOps.abort_conflicted_merge(repo, before, head_before)
+        _take_back(taken_back, repo, before, head_before)
         raise
-    if result != MergeResult.SUCCESS:
-        logger.warning(
-            "the merge of branch %s ended as %s; taking it back", wt.branch, result.value,
-        )
-        if not GitWorktreeOps.abort_conflicted_merge(repo, before, head_before):
-            return MergeResult.CONFLICT
     return result

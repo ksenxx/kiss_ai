@@ -28,8 +28,10 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from email.parser import BytesParser
 from email.policy import HTTP
+from functools import partial
 from io import BufferedIOBase
 from pathlib import Path
 from typing import Any
@@ -37,7 +39,7 @@ from typing import Any
 import pytest
 
 import kiss.agents.third_party_agents.overleaf.overleaf_sea as overleaf_mod
-from kiss.agents.third_party_agents._overleaf_realtime import flatten_tree
+from kiss.agents.third_party_agents._overleaf_realtime import fetch_file_tree, flatten_tree
 from kiss.agents.third_party_agents.overleaf.overleaf_sea import (
     OverleafAgent,
     OverleafChannelBackend,
@@ -45,7 +47,10 @@ from kiss.agents.third_party_agents.overleaf.overleaf_sea import (
     _meta_content,
     _normalize_cookie,
 )
-from kiss.tests.agents.third_party_agents.muse_test_utils import auth_tools
+from kiss.core.file_lock import lock_exclusive, unlock
+from kiss.core.processes import pid_alive
+from kiss.core.stop_signal import set_thread_stop_event
+from kiss.tests.agents.third_party_agents.muse_test_utils import auth_tools, wait_until
 from kiss.tests.agents.third_party_agents.recording_http import (
     RecordingHandler,
     RecordingServer,
@@ -55,6 +60,8 @@ from kiss.tests.agents.third_party_agents.recording_http import (
 _COOKIE = "s%3Aabc123.sig"
 _GIT_TOKEN = "olp_gittoken"
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+# How long project "pbeat" keeps answering every heartbeat echo with another heartbeat.
+_HEARTBEAT_SECONDS = 5.0
 
 _PROFILE = {"id": "u1", "email": "ada@example.com", "first_name": "Ada", "last_name": "Lovelace"}
 
@@ -313,7 +320,7 @@ class _OverleafHandler(RecordingHandler):
                 return self._send(401, b"Unauthorized", "text/plain")
             if srv.handshake_rejected:
                 return self._send(302, b"Found", "text/plain", location="/login")
-            if query.get("projectId") in ("p1", "pbad"):
+            if query.get("projectId") in ("p1", "pbad", "pbeat"):
                 return self._send(
                     200, f"sid-{query['projectId']}:60:60:websocket".encode(), "text/plain"
                 )
@@ -397,16 +404,23 @@ class _OverleafHandler(RecordingHandler):
                 '5:::{"name":"connectionAccepted","args":[]}',
                 "5:::" + json.dumps(join),
             ]
+        elif project_id == "pbeat":
+            # Alive, but the join never comes: heartbeats only (see the reader loop).
+            frames = ["1::", "2::"]
         else:
             frames = ["1::", "7:::1+0"]
         for frame in frames:
             _ws_send(self.wfile, 1, frame.encode())
+        beat_until = time.monotonic() + (_HEARTBEAT_SECONDS if project_id == "pbeat" else 0.0)
         while (received := _ws_recv(self.rfile)) is not None:
             opcode, data = received
             if opcode == 8:
                 _ws_send(self.wfile, 8, data)
                 break
             self.server.ws_received.append(data.decode())
+            if time.monotonic() < beat_until:
+                time.sleep(0.01)
+                _ws_send(self.wfile, 1, b"2::")
         self.close_connection = True
 
     def _git(self, path: str) -> None:
@@ -749,6 +763,27 @@ def test_list_files_realtime_and_fallback(backend) -> None:
     assert "entity ids unavailable" in fallback["note"] and "7:::1+0" in fallback["note"]
     assert fallback["entities"] == [{"path": "/x.tex", "type": "doc"}]
     assert "HTTP 404" in b.overleaf_list_files("pnone")
+
+
+def test_realtime_join_times_out_while_heartbeats_keep_arriving(backend) -> None:
+    """The timeout bounds the wait for the project, not the gap between two frames.
+
+    "pbeat" answers every heartbeat echo with another heartbeat for
+    ``_HEARTBEAT_SECONDS`` and never sends ``joinProjectResponse``: the
+    listing must give up after its own timeout, while frames still arrive.
+    Which of the two ways out the run takes (the budget is spent when a
+    frame has just been handled, or the last short receive times out)
+    depends on where the last heartbeat falls; both raise the same error.
+    """
+    b, server = backend
+    started = time.monotonic()
+    with pytest.raises(TimeoutError, match="0.5 seconds"):
+        fetch_file_tree(b._session, b._host, "pbeat", 0.5)
+    assert time.monotonic() - started < _HEARTBEAT_SECONDS
+    assert server.ws_received.count("2::") >= 2  # heartbeats were answered meanwhile
+    (handler_thread,) = server.ws_threads
+    handler_thread.join(timeout=10.0)
+    assert not handler_thread.is_alive()  # the connection was closed on the way out
 
 
 def test_realtime_emulator_survives_client_dropping_connection(
@@ -1136,6 +1171,43 @@ def test_chat_tags_history_notifications(backend, tmp_path: Path) -> None:
 # --------------------------------------------------------------------- git
 
 
+def _call_into(out: list[Any], target: Any, *args: Any) -> None:
+    """Append what *target* returns to *out* (the body of a worker thread)."""
+    out.append(target(*args))
+
+
+def test_download_waits_for_another_writer_of_its_output(backend, tmp_path: Path) -> None:
+    """A download neither empties nor writes an output that another writer is producing.
+
+    Two downloads to one path wrote into each other: each emptied the
+    file when it opened it, so a short late write landed inside a long one.
+    """
+    b, _ = backend
+    output = tmp_path / "logo.png"
+    output.write_bytes(b"the previous complete version")
+    done: list[Any] = []
+    download = threading.Thread(
+        target=_call_into,
+        args=(done, b.overleaf_download_file, "p1", "logo.png", str(output)),
+        daemon=True,
+    )
+    with open(output, "a+b") as other:  # another download, about to write
+        lock_exclusive(other)
+        download.start()
+        download.join(1.0)
+        assert download.is_alive()
+        # Read through the open file that holds the lock: Windows lets no other one read it.
+        other.seek(0)
+        assert other.read() == b"the previous complete version"
+        other.truncate(0)
+        other.write(b"a longer version than the logo")
+        other.flush()
+        unlock(other)
+    download.join(10.0)
+    assert json.loads(done[0])["ok"] is True
+    assert len(output.read_bytes()) == 7  # the logo alone, not the logo inside the other file
+
+
 def _run_git(*args: str, cwd: Path | None = None) -> str:
     return subprocess.run(
         ["git", *args], cwd=cwd, check=True, capture_output=True, text=True, timeout=60
@@ -1188,11 +1260,114 @@ def test_git_clone_and_sync(backend, git_env, tmp_path: Path) -> None:
     unchanged = json.loads(b.overleaf_git_sync(str(clone)))
     assert [s["step"] for s in unchanged["steps"]] == ["add", "pull", "push"]
 
+    # A sync waits for the one that holds the clone, and stages nothing meanwhile.
+    (clone / "new.tex").write_text("n")
+    held: list[Any] = []
+    waiter = threading.Thread(
+        target=_call_into, args=(held, b.overleaf_git_sync, str(clone), "Second"), daemon=True
+    )
+    with overleaf_mod._sync_lock(str(clone / ".git")):
+        waiter.start()
+        waiter.join(1.0)
+        assert waiter.is_alive()
+        assert _run_git("status", "--porcelain", cwd=clone).strip() == "?? new.tex"
+    waiter.join(60.0)
+    assert json.loads(held[0])["ok"] is True
+    assert _run_git("log", "-1", "--format=%s", cwd=bare).strip() == "Second"
+
+    # A diff that fails is an error to stop at, not a change to commit.
+    head = _run_git("rev-parse", "HEAD", cwd=clone).strip()
+    commit_object = clone / ".git" / "objects" / head[:2] / head[2:]
+    commit_object.chmod(0o644)
+    commit_object.write_bytes(b"not a git object")
+    broken = json.loads(b.overleaf_git_sync(str(clone)))
+    assert broken["ok"] is False and [s["step"] for s in broken["steps"]] == ["add", "diff"]
+
     plain = tmp_path / "plain"
     plain.mkdir()
     not_repo = json.loads(b.overleaf_git_sync(str(plain)))
-    assert not_repo["ok"] is False and [s["step"] for s in not_repo["steps"]] == ["add"]
+    assert not_repo["ok"] is False and [s["step"] for s in not_repo["steps"]] == ["rev-parse"]
     assert json.loads(b.overleaf_git_sync(str(tmp_path / "missing")))["ok"] is False
+
+
+def _sync_as_task(out: list[Any], stop: threading.Event, b: Any, repo_dir: Path) -> None:
+    """Sync *repo_dir* on this thread as a task bound to *stop* would; append the answer."""
+    set_thread_stop_event(stop)
+    out.append(json.loads(b.overleaf_git_sync(str(repo_dir))))
+
+
+def _exited(pid: int) -> bool:
+    """True once process *pid* is gone."""
+    return not pid_alive(pid)
+
+
+def test_git_sync_of_a_task_stopped_already_starts_no_git(backend, git_env, tmp_path: Path) -> None:
+    """The sync of a task that was stopped already stages and commits nothing."""
+    b, _ = backend
+    work = tmp_path / "work"
+    work.mkdir()
+    _run_git("init", "-b", "main", cwd=work)
+    (work / "a.tex").write_text("a")
+    _run_git("add", "-A", cwd=work)
+    _run_git("commit", "-m", "init", cwd=work)
+    head = _run_git("rev-parse", "HEAD", cwd=work)
+    (work / "new.tex").write_text("n")
+    stop = threading.Event()
+    stop.set()
+    out: list[Any] = []
+    stopped = threading.Thread(target=_sync_as_task, args=(out, stop, b, work), daemon=True)
+    stopped.start()
+    stopped.join(60.0)
+    assert out[0]["ok"] is False and "the task was stopped" in json.dumps(out[0])
+    assert _run_git("status", "--porcelain", cwd=work).strip() == "?? new.tex"
+    assert _run_git("rev-parse", "HEAD", cwd=work) == head
+
+
+def test_git_sync_holds_its_work_tree_and_ends_with_the_task(
+    backend, git_env, tmp_path: Path
+) -> None:
+    """One sync per work tree, from any folder of it; a Stop ends git and what git started."""
+    b, _ = backend
+    work = tmp_path / "work"
+    (work / "sub").mkdir(parents=True)
+    _run_git("init", "-b", "main", cwd=work)
+    (work / "sub" / "a.tex").write_text("a")
+    _run_git("add", "-A", cwd=work)
+    _run_git("commit", "-m", "init", cwd=work)
+    linked = tmp_path / "linked"
+    _run_git("worktree", "add", "-b", "side", str(linked), cwd=work)
+    # A commit hook that never ends by itself: the sync that reaches it holds its work tree.
+    pid_file = tmp_path / "hook.pid"
+    hook = work / ".git" / "hooks" / "pre-commit"
+    new = f"'{pid_file}.new'"  # the pid file appears whole
+    hook.write_text(f"#!/bin/sh\nsleep 300 &\necho $! > {new}\nmv {new} '{pid_file}'\nwait\n")
+    hook.chmod(0o755)
+    # A folder inside a clone and a linked worktree have no ``.git`` directory of their own.
+    for held, again in ((work, work / "sub"), (linked, linked)):
+        (held / "new.tex").write_text("n")
+        first: list[Any] = []
+        second: list[Any] = []
+        stops = threading.Event(), threading.Event()
+        holder = threading.Thread(
+            target=_sync_as_task, args=(first, stops[0], b, held), daemon=True
+        )
+        holder.start()
+        assert wait_until(pid_file.exists, 30.0)  # the first sync is in its commit
+        waiter = threading.Thread(
+            target=_sync_as_task, args=(second, stops[1], b, again), daemon=True
+        )
+        waiter.start()
+        waiter.join(1.0)
+        assert waiter.is_alive()  # the second waits for it
+        stops[1].set()
+        waiter.join(15.0)
+        assert "another sync is still running" in second[0]["error"]
+        sleeper = int(pid_file.read_text())
+        stops[0].set()
+        holder.join(15.0)
+        assert first[0]["ok"] is False and "task was stopped" in first[0]["error"]
+        assert wait_until(partial(_exited, sleeper))  # the hook's child went with git
+        pid_file.unlink()
 
 
 def test_git_failures_and_missing_token(backend, git_env, tmp_path: Path) -> None:

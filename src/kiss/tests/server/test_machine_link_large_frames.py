@@ -79,7 +79,7 @@ class TestMachineLinkLargeFrames(TestCase):
         )
         self.addCleanup(self.remote.stop)
         self.addCleanup(mach.close_links)
-        self.machine = mach.add_machine("box", self.remote.url, "pw-remote")
+        self.machine = mach.add_and_introduce("box", self.remote.url, "pw-remote").machine
 
     def test_transcript_replay_on_the_machine_keeps_the_link_alive(self) -> None:
         """A UI on the machine replays a 1.5 MB transcript; the link still answers."""
@@ -93,11 +93,8 @@ class TestMachineLinkLargeFrames(TestCase):
         ui = link.open_connection()
         self.addCleanup(ui.close)
         task_id = self.remote.task_ids[f"{CHAT_ID}/{BIG_TASK}"]
-        # A raw frame on a password-authenticated socket carries the
-        # machine's password, as RemoteTabStream.send does.
         ui.send(json.dumps({
-            "type": "resumeSession", "chatId": CHAT_ID, "taskId": task_id,
-            "tabId": "tab-ui", "password": "pw-remote",
+            "type": "resumeSession", "chatId": CHAT_ID, "taskId": task_id, "tabId": "tab-ui",
         }))
 
         # The history click is broadcast: the stream receives the whole

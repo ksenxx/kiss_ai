@@ -71,6 +71,8 @@ from kiss.agents.sorcar.skills import (
     parse_frontmatter,
 )
 from kiss.core.config import machine_home
+from kiss.core.file_lock import exclusive_file_lock
+from kiss.core.processes import child_environ
 
 logger = logging.getLogger(__name__)
 
@@ -96,10 +98,13 @@ _MAX_DESCRIPTION = 1024  #: the characters of a description, as the Agent Skills
 #: characters of frontmatter), every other less than 7,000.
 _MAX_STEPS = 100_000
 _TEXT_CHARS_PER_STEP = 512  #: the characters of a Markdown text that one step pays for
+#: How long a task waits for a delete that is looking for its package, and an install to
+#: put its package in place (:func:`packages_lock`).
+LOCK_SECONDS = 5.0
 
 _FOLDERS = {"extension": "extensions", "plugin": "plugins"}
 #: Where a package's manifest is, relative to its folder; the first found is read.
-_MANIFESTS = {
+MANIFESTS = {
     "extension": ("gemini-extension.json",),
     "plugin": (".claude-plugin/plugin.json", "plugin.json"),
 }
@@ -248,6 +253,29 @@ def packages_dir(kind: str) -> Path:
     return machine_home() / _FOLDERS[kind]
 
 
+def packages_lock(kind: str) -> Path:
+    """Return the lock file of the folder the packages of *kind* are installed in.
+
+    Whoever takes a package out of that folder holds it from looking
+    the package up to moving it (a delete), and so does whoever makes
+    in a package what its definitions call for (a plugin's data
+    folder), from reading them again to making it: what is made is in
+    the package that was read, not in one installed under its name
+    since.  An install holds it for the one rename that puts its
+    package in place: a folder that is not there reads as a plugin
+    without a manifest, so who reads a plugin again under the lock
+    finds no package of the name, or the new one whole.
+
+    Args:
+        kind: ``"extension"`` or ``"plugin"``.
+
+    Returns:
+        ``$KISS_HOME/extensions.lock`` or ``$KISS_HOME/plugins.lock``,
+        for :func:`~kiss.core.file_lock.exclusive_file_lock`.
+    """
+    return Path(f"{packages_dir(kind)}.lock")
+
+
 def _is_part_file(path: Path) -> bool:
     """Whether *path* is a regular file of at most :data:`_MAX_FILE_BYTES`."""
     try:
@@ -337,7 +365,7 @@ def _read_manifest(kind: str, root: Path, name: str = "") -> _Manifest:
             gives an extension no name, or the name cannot name a
             folder (:data:`NAME_RE`).
     """
-    path = next(filter(os.path.lexists, (root / file for file in _MANIFESTS[kind])), None)
+    path = next(filter(os.path.lexists, (root / file for file in MANIFESTS[kind])), None)
     if path is None and kind == "extension":
         raise PackageError(
             "The folder has no gemini-extension.json, so it is not a Gemini CLI extension."
@@ -356,7 +384,7 @@ def _read_manifest(kind: str, root: Path, name: str = "") -> _Manifest:
             f"The {kind}'s name {name[:80]!r} cannot name its folder: a name is at most 64 "
             "letters, digits, '.', '_' and '-', the first a letter or a digit."
         )
-    return _Manifest(kind, name, root, path or root / _MANIFESTS[kind][0], data)
+    return _Manifest(kind, name, root, path or root / MANIFESTS[kind][0], data)
 
 
 def _part_name(*segments: str) -> str:
@@ -851,9 +879,10 @@ def _values(kind: str, data: dict[str, Any], settings: dict[str, str]) -> ChainM
     (*data*) gives its options for when nothing sets them
     (``userConfig.<KEY>.default``): a string, a number or a flag as
     JSON writes it, a list of strings joined by commas.  The
-    environment is copied: ``os.environ`` decodes a value each time it
-    is asked for it, and a definition may name one variable a hundred
-    thousand times.
+    environment is copied (:func:`~kiss.core.processes.child_environ`,
+    which a task that leaves its workspace meanwhile does not make
+    fail): ``os.environ`` decodes a value each time it is asked for it,
+    and a definition may name one variable a hundred thousand times.
     """
     options = data.get("userConfig") if kind == "plugin" else None
     defaults: dict[str, str] = {}
@@ -865,7 +894,7 @@ def _values(kind: str, data: dict[str, Any], settings: dict[str, str]) -> ChainM
             default = json.dumps(default)
         if isinstance(default, str):
             defaults[key] = default
-    return ChainMap(settings, dict(os.environ), defaults)
+    return ChainMap(settings, child_environ(), defaults)
 
 
 def _written_out(
@@ -930,15 +959,17 @@ def _configs(manifest: _Manifest, work_dir: str) -> Iterator[MCPServerConfig]:
     *work_dir* when relative), else in *work_dir*.  A plugin's also
     gets the plugin's variables, which Claude Code exports to it
     (``CLAUDE_PLUGIN_ROOT``, ``CLAUDE_PLUGIN_DATA``,
-    ``CLAUDE_PROJECT_DIR``), and its data folder is created, as Claude
-    Code creates it when it is first named.
+    ``CLAUDE_PROJECT_DIR``).
     """
     kind, name, root, _, data = manifest
+    servers = _servers(manifest)
+    if not servers:  # nothing to read the settings and the environment for
+        return
     settings = _settings(root)
     budget = ReadBudget(_MAX_STEPS)
     expand = _expander(kind, root, work_dir, _values(kind, data, settings), {}, budget)
     exported = _variables(kind, root, work_dir) if kind == "plugin" else {}
-    for server in _servers(manifest):
+    for server in servers:
         entry = _expand_entry(server.entry, expand)
         if budget.steps < 0:
             logger.debug(
@@ -955,10 +986,43 @@ def _configs(manifest: _Manifest, work_dir: str) -> Iterator[MCPServerConfig]:
                 cwd=os.path.abspath(os.path.join(work_dir, entry.get("cwd", ""))),
                 env=tuple({**exported, **settings, **dict(config.env)}.items()),
             )
-            if exported:
-                with contextlib.suppress(OSError):  # the server then finds no folder
-                    os.makedirs(exported["CLAUDE_PLUGIN_DATA"], exist_ok=True)
         yield config
+
+
+def _installed_configs(manifest: _Manifest, work_dir: str) -> list[MCPServerConfig]:
+    """Return the MCP servers of *manifest*'s installed package; a plugin's get their data folder.
+
+    Claude Code creates the folder (``CLAUDE_PLUGIN_DATA``) when it is
+    first named.  A plugin is read again, servers and settings together,
+    under the lock a delete takes its package out under
+    (:func:`packages_lock`): the plugin *manifest* was read from may
+    have been deleted since, and another installed under its name, so
+    the servers returned are those of the plugin installed then, and
+    the folder is made in it.  That folder alone is made, so a plugin
+    that is gone is not made again (a folder that is no plugin, in the
+    way of the next install of the name).  A plugin that is gone, or a
+    lock that stays held for :data:`LOCK_SECONDS`, gives no server;
+    a folder that cannot be made leaves the servers without one.
+    """
+    kind, name, root, _, _ = manifest
+    if kind != "plugin":
+        return list(_configs(manifest, work_dir))
+    try:
+        with exclusive_file_lock(packages_lock(kind), timeout=LOCK_SECONDS):
+            manifest = _read_manifest(kind, root, name)
+            # As _installed has it: a package is in the folder of its name.
+            if manifest.name != name:
+                return []
+            configs = list(_configs(manifest, work_dir))
+            folder = root / ".data"
+            if not os.path.lexists(folder) and any(
+                config.transport == "stdio" for config in configs
+            ):
+                with contextlib.suppress(OSError):
+                    os.mkdir(folder)
+    except (PackageError, OSError):  # no plugin is there any more, or the lock stayed held
+        return []
+    return configs
 
 
 def package_servers(work_dir: str) -> dict[str, MCPServerConfig]:
@@ -986,7 +1050,7 @@ def package_servers(work_dir: str) -> dict[str, MCPServerConfig]:
     servers: dict[str, MCPServerConfig] = {}
     for kind in KINDS:
         for manifest in _installed(kind):
-            for config in _configs(manifest, work_dir):
+            for config in _installed_configs(manifest, work_dir):
                 servers.setdefault(config.name, config)
     return servers
 
@@ -1025,6 +1089,8 @@ def missing_variables(package: Package) -> list[str]:
     Returns:
         The names, sorted.
     """
+    if not package.servers:
+        return []
     kind, root = package.kind, package.root
     settings = _settings(root)
     data = _manifest_data(package)
@@ -1263,6 +1329,8 @@ def _named(package: Package) -> Iterator[tuple[str, Path, bool]]:
     both folders has two meanings (:class:`_Folder`), so none is
     followed.
     """
+    if not any(server.transport == "stdio" for server in package.servers):
+        return
     kind = package.kind
     folder = _folder(package)
     values = _values(kind, _manifest_data(package), _settings(folder.root))
@@ -1297,7 +1365,7 @@ def _named(package: Package) -> Iterator[tuple[str, Path, bool]]:
             return
 
 
-def server_paths(package: Package) -> list[tuple[str, Path]]:
+def server_files(package: Package) -> tuple[list[tuple[str, Path]], list[tuple[str, str]]]:
     """Return the files and folders of *package* that its stdio servers' definitions name.
 
     What a server's command, each of its arguments, its ``cwd`` and
@@ -1311,23 +1379,32 @@ def server_paths(package: Package) -> list[tuple[str, Path]]:
     folder too.  Symbolic links in the package are followed: what
     counts is where a path leads, and one that leaves the package is
     left out.  Nothing that a definition names outside the package's
-    folder is looked at.
+    folder is looked at.  The definitions are read and written out
+    once for the two lists, within one budget of steps.
 
     Args:
         package: An installed or a staged package.
 
     Returns:
-        ``(server name, path)`` for each such file or folder that
-        exists, in the servers' order, each once.  The paths are
-        absolute and inside the package's folder.  Of a package whose
-        definitions take more steps to read than a package has
-        (:data:`_MAX_STEPS`: a step a path and for every 8 characters
-        of one or of what a variable stands for), every file and
-        folder at its top: each could be one they name.  The same of
-        a package in a folder that holds the one it is installed in or
-        is held by it, where a path into both has two meanings.
+        Two lists.  The first: ``(server name, path)`` for each such
+        file or folder that exists, in the servers' order, each once.
+        The paths are absolute and inside the package's folder.  Of a
+        package whose definitions take more steps to read than a
+        package has (:data:`_MAX_STEPS`: a step a path and for every 8
+        characters of one or of what a variable stands for), every
+        file and folder at its top: each could be one they name.  The
+        same of a package in a folder that holds the one it is
+        installed in or is held by it, where a path into both has two
+        meanings.  The second: what :func:`missing_files` returns.
     """
-    return list(dict.fromkeys((name, path) for name, path, found in _named(package) if found))
+    found: dict[tuple[str, Path], None] = {}
+    missing: dict[tuple[str, str], None] = {}
+    for name, path, there in _named(package):
+        if there:
+            found[name, path] = None
+        else:
+            missing[name, PurePath(os.path.relpath(path, package.root)).as_posix()] = None
+    return list(found), list(missing)
 
 
 def missing_files(package: Package) -> list[tuple[str, str]]:
@@ -1336,7 +1413,7 @@ def missing_files(package: Package) -> list[tuple[str, str]]:
     A command, an argument or a ``cwd`` names a file of the package
     where the package's folder stands in it
     (``${extensionPath}/dist/server.js``,
-    ``${CLAUDE_PLUGIN_ROOT}/server.py``), as :func:`server_paths` reads
+    ``${CLAUDE_PLUGIN_ROOT}/server.py``), as :func:`server_files` reads
     it; a package often ships without one that it builds.  What a
     plugin names in its data folder is made when the server runs, and
     is not missing.
@@ -1348,12 +1425,9 @@ def missing_files(package: Package) -> list[tuple[str, str]]:
         ``(server name, path relative to the package's folder)`` for
         each such file that does not exist, in the servers' order.
         None of a package whose paths are not followed because one of
-        its two folders holds the other (:func:`server_paths`).
+        its two folders holds the other (:func:`server_files`).
     """
-    return list(dict.fromkeys(
-        (name, PurePath(os.path.relpath(path, package.root)).as_posix())
-        for name, path, found in _named(package) if not found
-    ))
+    return server_files(package)[1]
 
 
 def _manifest_of(skill: Skill) -> _Manifest | None:

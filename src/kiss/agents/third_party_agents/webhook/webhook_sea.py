@@ -23,12 +23,20 @@ Additional per-route protections: 1 MB body cap (413, with missing /
 malformed ``Content-Length`` rejected as 411/400 before reading),
 duplicate delivery-id suppression via ``X-GitHub-Delivery`` /
 ``X-Kiss-Delivery`` scoped per route and recorded only after the event
-is queued or delivered (LRU of 256), rate limit of 60 accepted events
-per route per minute (429), and optional payload filters (dot-path ->
-expected string) that silently drop non-matching events.  Routes with
-``deliver_module`` set are deliver-only: the rendered text is pushed
-through that channel module's backend instead of being queued for the
-agent, and delivery failure returns 502 so the sender can retry.
+is kept or delivered (LRU of 256; a retry that arrives while the first
+attempt is still being handled waits for its outcome), rate limit of 60
+accepted events per route per minute (429), and optional payload
+filters (dot-path -> expected string) that silently drop non-matching
+events.  Routes with ``deliver_module`` set are deliver-only: the
+rendered text is pushed through that channel module's backend instead
+of being kept for the agent, and delivery failure returns 502 so the
+sender can retry.
+
+An accepted event is answered 200 only once it is in the account's
+inbox file (:func:`.account_inbox`), where it stays until a poll takes
+it: a gateway tick polls once and exits, and the next tick's backend
+finds what the listener accepted after that poll.  An event that cannot
+be kept (inbox full, configuration cleared meanwhile) is answered 503.
 
 Usage::
 
@@ -38,35 +46,45 @@ Usage::
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import importlib
 import json
 import logging
 import math
-import queue
 import re
 import sys
 import threading
 import time
 from collections import OrderedDict, deque
+from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler
 from typing import Any
 from urllib.parse import urlsplit
 
 from kiss.agents.seas.base.base_sea import ChannelSea
+from kiss.agents.third_party_agents._account_inbox import (
+    InboxBackend,
+    drop_account_inbox,
+    keep_message,
+    sign_in_change,
+    sign_in_id,
+)
 from kiss.agents.third_party_agents._backend_utils import (
     ThreadedHTTPServer,
-    drain_queue_messages,
+    announced_length,
     drain_request_body,
+    read_body,
     start_http_server,
     stop_http_server,
 )
 from kiss.agents.third_party_agents._channel_agent_utils import (
     BaseChannelAgent,
     ChannelConfig,
-    ToolMethodBackend,
     channel_main,
+    config_file_lock,
+    write_private_file,
 )
 from kiss.core.config import kiss_home
 
@@ -75,6 +93,8 @@ logger = logging.getLogger(__name__)
 _DEFAULT_PORT = "18090"
 _MAX_BODY_BYTES = 1024 * 1024
 _MAX_DEDUP_IDS = 256
+_MAX_INBOX_EVENTS = 1000
+_DUPLICATE_WAIT_SECONDS = 30.0
 _RATE_LIMIT_EVENTS = 60
 _RATE_LIMIT_WINDOW_SECONDS = 60.0
 _MAX_TIMESTAMP_SKEW_SECONDS = 300.0
@@ -134,20 +154,54 @@ def _parse_routes(cfg: dict[str, str] | None) -> dict[str, dict[str, Any]]:
     return {str(k): v for k, v in routes.items() if isinstance(v, dict)}
 
 
-def _save_routes(routes: dict[str, dict[str, Any]]) -> None:
-    """Persist *routes* into the JSON-encoded ``routes`` config value.
+@contextlib.contextmanager
+def _stored_config() -> Iterator[dict[str, Any]]:
+    """Yield the stored webhook config to change in place, under its file lock.
 
-    Args:
-        routes: Route-name -> route-definition map to persist.
+    The file is read and written back inside one :func:`config_file_lock`,
+    so agents that each change one route or the port keep each other's
+    changes, and the keys this module does not own (the channel defaults)
+    survive.  Nothing is written when the block raises.
+
+    Yields:
+        The stored JSON object; empty when there is no readable config.
+    """
+    with config_file_lock(_config.path):
+        try:
+            cfg = json.loads(_config.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            cfg = {}
+        if not isinstance(cfg, dict):
+            cfg = {}
+        yield cfg
+        write_private_file(_config.path, json.dumps(cfg, indent=2))
+
+
+def _stored_routes(cfg: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Return the routes of the stored config *cfg*.
 
     Raises:
-        RuntimeError: If the webhook config does not exist yet.
+        RuntimeError: If the webhook listener is not configured yet.
     """
-    cfg = _config.load()
-    if not cfg:
+    if not cfg.get("port"):
         raise RuntimeError("Not configured. Use authenticate_webhook() first.")
-    cfg["routes"] = json.dumps(routes)
-    _config.save(cfg)
+    return _parse_routes(cfg)
+
+
+def _keep_event(message: dict[str, Any], sign_in: str | None) -> bool:
+    """Append an accepted event to the account's inbox file, for a poll to take.
+
+    Args:
+        message: The normalized channel message of the event.
+        sign_in: The :func:`sign_in_id` of the configuration whose route
+            accepted the event.
+
+    Returns:
+        False when the event was not kept and so must not be acknowledged:
+        the inbox is full, the configuration was cleared or replaced
+        meanwhile, or the file cannot be written (the account was deleted).
+    """
+    return keep_message(_config, message, _MAX_INBOX_EVENTS, sign_in)
 
 
 def _lookup(payload: Any, dot_path: str) -> Any:
@@ -198,37 +252,49 @@ def _render_template(template: str, payload: Any) -> str:
     return _PLACEHOLDER_RE.sub(_replace, template)
 
 
-class WebhookChannelBackend(ToolMethodBackend):
+class WebhookChannelBackend(InboxBackend):
     """Channel backend embedding an HTTP server for inbound webhooks.
 
     Each configured route (``POST /hook/<name>``) verifies an HMAC
     signature, applies payload filters, renders a prompt template, and
-    queues the result as a channel message (or delivers it through
-    another channel module for deliver-only routes).
+    keeps the result as a channel message in the account's inbox file
+    (or delivers it through another channel module for deliver-only
+    routes).  A poll takes the events of a route out of the inbox
+    (:meth:`.InboxBackend.poll_messages`; the message's user is its route).
     """
+
+    _inbox_config = _config
 
     def __init__(self) -> None:
         self._port: str = ""
         self._bound_port: int = 0
         self._routes: dict[str, dict[str, Any]] = {}
-        self._message_queue: queue.Queue[dict[str, Any]] = queue.Queue()
         self._server: ThreadedHTTPServer | None = None
         self._server_thread: threading.Thread | None = None
         self._state_lock = threading.Lock()
         self._seen_delivery_ids: OrderedDict[str, None] = OrderedDict()
-        self._inflight_delivery_ids: set[str] = set()
+        self._inflight_deliveries: dict[str, threading.Event] = {}
         self._accept_times: dict[str, deque[float]] = {}
         self._connection_info: str = ""
 
+    def _load_config(self) -> bool:
+        """Take over the stored port and routes with the id of their sign-in; False without any.
+
+        An event is accepted by a route of this configuration and kept
+        under its id, so not for a configuration that replaced it.
+        """
+        sign_in = sign_in_id(_config)  # read first: a later replacement makes it stale
+        cfg = _config.load()
+        if cfg:
+            with self._state_lock:
+                self._port, self._routes, self._sign_in = cfg["port"], _parse_routes(cfg), sign_in
+        return bool(cfg)
+
     def connect(self) -> bool:
         """Load the webhook config and start the embedded HTTP server."""
-        cfg = _config.load()
-        if not cfg:
+        if not self._load_config():
             self._connection_info = "No webhook config found."
             return False
-        self._port = cfg["port"]
-        with self._state_lock:
-            self._routes = _parse_routes(cfg)
         return self._start_server()
 
     def _start_server(self) -> bool:
@@ -277,34 +343,34 @@ class WebhookChannelBackend(ToolMethodBackend):
         recorded on ``handler.unread_body_length`` so ``do_POST`` can
         drain it after sending the response (see
         :func:`drain_request_body`) and the client reads the status code
-        instead of a connection reset.
+        instead of a connection reset.  A body the sender did not send
+        whole is refused with 400.
         """
         path = urlsplit(handler.path).path
-        raw_length = handler.headers.get("Content-Length")
-        length: int | None = None
-        if raw_length is not None:
-            raw_length = raw_length.strip()
-            if raw_length.isascii() and raw_length.isdecimal() and len(raw_length) <= 10:
-                length = int(raw_length)
+        length = announced_length(handler)
         handler.unread_body_length = length  # type: ignore[attr-defined]
         if not path.startswith("/hook/"):
             return 404
         name = path[len("/hook/") :]
         with self._state_lock:
-            route = self._routes.get(name)
+            route, sign_in = self._routes.get(name), self._sign_in
         if route is None:
             return 404
-        if raw_length is None:
+        if handler.headers.get("Content-Length") is None:
             return 411
         if length is None:
             return 400
         if length > _MAX_BODY_BYTES:
             return 413
-        body = handler.rfile.read(length)
+        body = read_body(handler, length)
         handler.unread_body_length = None  # type: ignore[attr-defined]
-        return self._handle_event(name, route, handler.headers, body)
+        if body is None:
+            return 400
+        return self._handle_event(name, route, handler.headers, body, sign_in)
 
-    def _handle_event(self, name: str, route: dict[str, Any], headers: Any, body: bytes) -> int:
+    def _handle_event(
+        self, name: str, route: dict[str, Any], headers: Any, body: bytes, sign_in: str | None
+    ) -> int:
         """Verify, dedup, rate-limit, filter, render, and dispatch one event."""
         if not self._verify_signature(route, headers, body):
             logger.warning("Webhook route %r: rejected bad/missing signature", name)
@@ -313,67 +379,82 @@ class WebhookChannelBackend(ToolMethodBackend):
         dedup_key = f"{name}:{delivery_id}" if delivery_id else ""
         now = time.time()
         with self._state_lock:
-            if dedup_key and (
-                dedup_key in self._seen_delivery_ids or dedup_key in self._inflight_delivery_ids
-            ):
+            if dedup_key in self._seen_delivery_ids:
                 logger.info("Webhook route %r: dropped duplicate delivery %s", name, delivery_id)
                 return 200
-            window = self._accept_times.setdefault(name, deque())
-            while window and now - window[0] > _RATE_LIMIT_WINDOW_SECONDS:
-                window.popleft()
-            if len(window) >= _RATE_LIMIT_EVENTS:
-                logger.warning("Webhook route %r: rate limit exceeded", name)
-                return 429
-            window.append(now)
-            if dedup_key:
-                # Reserve the id while this event is in flight so a
-                # concurrent retry cannot trigger a duplicate delivery.
-                self._inflight_delivery_ids.add(dedup_key)
+            original = self._inflight_deliveries.get(dedup_key)
+            if original is None:
+                window = self._accept_times.setdefault(name, deque())
+                while window and now - window[0] > _RATE_LIMIT_WINDOW_SECONDS:
+                    window.popleft()
+                if len(window) >= _RATE_LIMIT_EVENTS:
+                    logger.warning("Webhook route %r: rate limit exceeded", name)
+                    return 429
+                window.append(now)
+                if dedup_key:
+                    # Reserve the id while this event is in flight so a
+                    # concurrent retry cannot trigger a duplicate delivery.
+                    self._inflight_deliveries[dedup_key] = threading.Event()
+        if original is not None:
+            # A retry of a delivery that is still being handled gets that
+            # attempt's outcome: success only once it has succeeded.
+            logger.info("Webhook route %r: duplicate of in-flight delivery %s", name, delivery_id)
+            original.wait(_DUPLICATE_WAIT_SECONDS)
+            with self._state_lock:
+                handled = dedup_key in self._seen_delivery_ids
+            return 200 if handled else 503
+        handled = False
+        try:
+            status = self._dispatch_event(name, route, body, now, sign_in)
+            handled = status < 300
+            return status
+        finally:
+            self._finish_delivery(dedup_key, handled)
+
+    def _dispatch_event(
+        self, name: str, route: dict[str, Any], body: bytes, now: float, sign_in: str | None
+    ) -> int:
+        """Filter, render and keep or deliver one verified event; return its HTTP status."""
         try:
             payload = json.loads(body.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
-            self._release_delivery(dedup_key)
             return 400
         filters = route.get("filters") or {}
         for dot_path, expected in filters.items():
             value = _lookup(payload, dot_path)
             if value is _MISSING or str(value) != str(expected):
                 logger.info("Webhook route %r: dropped event (filter %r)", name, dot_path)
-                self._record_delivery(dedup_key)
                 return 200
         text = _render_template(str(route.get("prompt_template") or "{payload}"), payload)
         if route.get("deliver_module"):
             delivered = self._deliver(
                 str(route["deliver_module"]), str(route.get("deliver_channel", "")), text
             )
-            if not delivered:
-                self._release_delivery(dedup_key)
-                return 502
-            self._record_delivery(dedup_key)
-            return 202
-        self._message_queue.put(
-            {"ts": f"{now:.6f}", "user": name, "text": text, "channel_id": name}
-        )
-        self._record_delivery(dedup_key)
+            return 202 if delivered else 502
+        message = {"ts": f"{now:.6f}", "user": name, "text": text, "channel_id": name}
+        if not _keep_event(message, sign_in):
+            logger.warning("Webhook route %r: event could not be kept", name)
+            return 503
         logger.info("Webhook route %r: accepted event", name)
         return 200
 
-    def _record_delivery(self, dedup_key: str) -> None:
-        """Mark a terminally handled delivery id as processed (LRU-bounded)."""
-        if not dedup_key:
-            return
-        with self._state_lock:
-            self._inflight_delivery_ids.discard(dedup_key)
-            self._seen_delivery_ids[dedup_key] = None
-            if len(self._seen_delivery_ids) > _MAX_DEDUP_IDS:
-                self._seen_delivery_ids.popitem(last=False)
+    def _finish_delivery(self, dedup_key: str, handled: bool) -> None:
+        """End an in-flight delivery and wake the retries that wait for its outcome.
 
-    def _release_delivery(self, dedup_key: str) -> None:
-        """Release an in-flight delivery id after a retryable failure."""
+        Args:
+            dedup_key: The reserved delivery id (``""`` when the event has none).
+            handled: True when the event was terminally handled; its id is
+                then remembered (LRU-bounded).  False after a retryable
+                failure, which leaves the id free for the sender's retry.
+        """
         if not dedup_key:
             return
         with self._state_lock:
-            self._inflight_delivery_ids.discard(dedup_key)
+            if handled:
+                self._seen_delivery_ids[dedup_key] = None
+                if len(self._seen_delivery_ids) > _MAX_DEDUP_IDS:
+                    self._seen_delivery_ids.popitem(last=False)
+            self._inflight_deliveries.pop(dedup_key).set()
 
     def _verify_signature(self, route: dict[str, Any], headers: Any, body: bytes) -> bool:
         """Check the route's HMAC signature scheme against the request."""
@@ -410,7 +491,10 @@ class WebhookChannelBackend(ToolMethodBackend):
         try:
             module = importlib.import_module(module_name)
             delivery_backend = module._make_backend()
-            if delivery_backend.connect() is not True:
+            # A backend whose connect() also starts receiving (LINE's webhook
+            # listener) has a way to get ready for sending alone.
+            connect = getattr(delivery_backend, "_prepare_delivery", delivery_backend.connect)
+            if connect() is not True:
                 logger.error(
                     "Webhook delivery via %s to %r failed: connect() failed", module_name, channel
                 )
@@ -432,32 +516,24 @@ class WebhookChannelBackend(ToolMethodBackend):
                         "Webhook delivery backend %s disconnect failed", module_name, exc_info=True
                     )
 
-    def poll_messages(
-        self, channel_id: str, oldest: str, limit: int = 10
-    ) -> tuple[list[dict[str, Any]], str]:
-        """Drain queued webhook events.
-
-        Drained messages not matching ``channel_id`` (a route name) are
-        discarded.
-        """
-        messages = drain_queue_messages(
-            self._message_queue,
-            limit=limit,
-            keep=lambda msg: not channel_id or msg.get("channel_id") == channel_id,
-        )
-        return messages, oldest
-
     def send_message(self, channel_id: str, text: str, thread_ts: str = "") -> None:
         """Send a reply for a webhook route.
 
         Webhooks are inbound-only, so replies are pushed through the
         route's ``deliver_module``/``deliver_channel`` when configured,
         and otherwise logged and dropped.
+
+        Raises:
+            RuntimeError: If the route's delivery target did not take the reply.
         """
         with self._state_lock:
             route = self._routes.get(channel_id)
         if route and route.get("deliver_module"):
-            self._deliver(str(route["deliver_module"]), str(route.get("deliver_channel", "")), text)
+            module = str(route["deliver_module"])
+            if not self._deliver(module, str(route.get("deliver_channel", "")), text):
+                raise RuntimeError(
+                    f"Webhook reply for route {channel_id!r} was not delivered via {module}"
+                )
             return
         logger.info(
             "Webhook route %r has no delivery target; reply dropped: %.200s", channel_id, text
@@ -522,10 +598,12 @@ class WebhookChannelBackend(ToolMethodBackend):
                 "deliver_channel": deliver_channel,
             }
             with self._state_lock:
-                routes = dict(self._routes)
-                routes[name] = route
-                _save_routes(routes)
-                self._routes = routes
+                sign_in = sign_in_id(_config)  # read first, as in _load_config()
+                with _stored_config() as cfg:
+                    routes = _stored_routes(cfg)
+                    routes[name] = route
+                    cfg["routes"] = json.dumps(routes)
+                self._routes, self._sign_in = routes, sign_in
             return json.dumps(
                 {"ok": True, "message": f"Route {name!r} saved.", "path": f"/hook/{name}"}
             )
@@ -543,36 +621,40 @@ class WebhookChannelBackend(ToolMethodBackend):
         """
         try:
             with self._state_lock:
-                if name not in self._routes:
-                    return json.dumps({"ok": False, "error": f"No route named {name!r}."})
-                routes = dict(self._routes)
-                del routes[name]
-                _save_routes(routes)
-                self._routes = routes
+                sign_in = sign_in_id(_config)  # read first, as in _load_config()
+                with _stored_config() as cfg:
+                    routes = _stored_routes(cfg)
+                    if name not in routes:
+                        raise ValueError(f"No route named {name!r}.")
+                    del routes[name]
+                    cfg["routes"] = json.dumps(routes)
+                self._routes, self._sign_in = routes, sign_in
             return json.dumps({"ok": True, "message": f"Route {name!r} removed."})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
     def list_webhook_routes(self) -> str:
-        """List the configured inbound webhook routes (secrets redacted).
+        """List the stored inbound webhook routes (secrets redacted).
+
+        The stored config is read, so routes another agent added or
+        removed since this one was built are listed as they are now.
 
         Returns:
             JSON string with ok status and a ``routes`` list.
         """
         try:
-            with self._state_lock:
-                routes = [
-                    {
-                        "name": name,
-                        "path": f"/hook/{name}",
-                        "kind": route.get("kind", "generic"),
-                        "prompt_template": route.get("prompt_template", "{payload}"),
-                        "filters": route.get("filters") or {},
-                        "deliver_module": route.get("deliver_module", ""),
-                        "deliver_channel": route.get("deliver_channel", ""),
-                    }
-                    for name, route in sorted(self._routes.items())
-                ]
+            routes = [
+                {
+                    "name": name,
+                    "path": f"/hook/{name}",
+                    "kind": route.get("kind", "generic"),
+                    "prompt_template": route.get("prompt_template", "{payload}"),
+                    "filters": route.get("filters") or {},
+                    "deliver_module": route.get("deliver_module", ""),
+                    "deliver_channel": route.get("deliver_channel", ""),
+                }
+                for name, route in sorted(_parse_routes(_config.load()).items())
+            ]
             return json.dumps({"ok": True, "routes": routes})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
@@ -594,10 +676,7 @@ class WebhookAgent(BaseChannelAgent):
     def __init__(self) -> None:
         super().__init__("Webhook Agent")
         self._backend = WebhookChannelBackend()
-        cfg = _config.load()
-        if cfg:
-            self._backend._port = cfg["port"]
-            self._backend._routes = _parse_routes(cfg)
+        self._backend._load_config()
 
     def _is_authenticated(self) -> bool:
         """Return True if the backend is configured."""
@@ -613,21 +692,18 @@ class WebhookAgent(BaseChannelAgent):
             Returns:
                 Configuration status or instructions.
             """
-            if not agent._backend._port:
+            cfg = _config.load()  # as stored now: other agents change it too
+            if not cfg:
                 return (
                     "Not configured for webhooks. Use authenticate_webhook() to "
-                    "configure the listener port (default 18090), then add "
+                    f"configure the listener port (default {_DEFAULT_PORT}), then add "
                     "routes with add_webhook_route()."
                 )
             return json.dumps(
-                {
-                    "ok": True,
-                    "port": agent._backend._port,
-                    "routes": sorted(agent._backend._routes),
-                }
+                {"ok": True, "port": cfg["port"], "routes": sorted(_parse_routes(cfg))}
             )
 
-        def authenticate_webhook(port: str = "18090") -> str:
+        def authenticate_webhook(port: str = _DEFAULT_PORT) -> str:
             """Configure the inbound webhook listener.
 
             Args:
@@ -639,11 +715,13 @@ class WebhookAgent(BaseChannelAgent):
             port = port.strip()
             if not port.isdigit() or int(port) > 65535:
                 return "port must be a number between 0 and 65535."
-            cfg = _config.load()
-            routes = cfg.get("routes", "{}") if cfg else "{}"
-            _config.save({"port": port, "routes": routes})
-            agent._backend._port = port
-            agent._backend._routes = _parse_routes({"port": port, "routes": routes})
+            backend = agent._backend
+            with backend._state_lock, sign_in_change(_config):
+                with _stored_config() as cfg:
+                    cfg["port"] = port
+                    cfg.setdefault("routes", "{}")
+                backend._port = port
+                backend._routes, backend._sign_in = _parse_routes(cfg), sign_in_id(_config)
             return json.dumps(
                 {"ok": True, "message": f"Webhook listener configured on port {port}."}
             )
@@ -654,9 +732,12 @@ class WebhookAgent(BaseChannelAgent):
             Returns:
                 Status message.
             """
-            _config.clear()
-            agent._backend._port = ""
-            agent._backend._routes = {}
+            backend = agent._backend
+            with backend._state_lock, sign_in_change(_config):
+                _config.clear()
+                drop_account_inbox(_config)
+                backend._port = ""
+                backend._routes = {}
             return "Webhook configuration cleared."
 
         return [check_webhook_auth, authenticate_webhook, clear_webhook_auth]
@@ -665,12 +746,9 @@ class WebhookAgent(BaseChannelAgent):
 def _make_backend() -> WebhookChannelBackend:
     """Create a configured backend for channel poll mode."""
     backend = WebhookChannelBackend()
-    cfg = _config.load()
-    if not cfg:
+    if not backend._load_config():
         print("Not configured. Run: kiss-webhook -t 'authenticate'")
         sys.exit(1)
-    backend._port = cfg["port"]
-    backend._routes = _parse_routes(cfg)
     return backend
 
 

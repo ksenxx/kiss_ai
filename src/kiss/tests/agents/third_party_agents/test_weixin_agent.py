@@ -15,26 +15,40 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
+import threading
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor, wait
+from pathlib import Path
 from typing import Any, cast
 from urllib.parse import parse_qs, urlparse
 
 import pytest
 import requests
 
+from kiss.agents.third_party_agents._account_inbox import account_inbox
+from kiss.agents.third_party_agents._channel_agent_utils import (
+    ChannelRunner,
+    config_file_lock,
+    load_channel_state,
+    write_private_file,
+)
 from kiss.agents.third_party_agents.weixin.weixin_sea import (
     WeixinAgent,
     WeixinChannelBackend,
     _config,
+    _keep_xml_message,
+    _make_backend,
 )
 from kiss.tests.agents.third_party_agents.conftest import connect_on_ephemeral_port
-from kiss.tests.agents.third_party_agents.muse_test_utils import tools_by_name
+from kiss.tests.agents.third_party_agents.muse_test_utils import tools_by_name, wait_until
 from kiss.tests.agents.third_party_agents.recording_http import (
     RecordingHandler,
     RecordingServer,
+    half_closed_post_status,
     raw_post_status,
     serve_recording,
 )
+from kiss.tests.server.pause import Pause, any_call
 
 pytestmark = pytest.mark.usefixtures("isolated_kiss_home")
 
@@ -57,6 +71,7 @@ class _WeixinApi(RecordingServer):
         self.sent_payloads: list[dict[str, Any]] = []
         self.queries: list[dict[str, list[str]]] = []
         self.token_hits = 0
+        self.token_gate: threading.Event | None = None  # a token request waits for it
         self.send_errcode = 0
         self.send_http_status = 200
 
@@ -83,6 +98,8 @@ class _WeixinApiHandler(RecordingHandler):
         self.api.queries.append(params)
         if parsed.path == "/cgi-bin/token":
             self.api.token_hits += 1
+            if self.api.token_gate is not None:
+                self.api.token_gate.wait(10.0)
             self._json(200, {"access_token": "WXTOKEN", "expires_in": 7200})
         elif parsed.path == "/cgi-bin/user/info":
             if self._token_ok(params):
@@ -193,6 +210,33 @@ def test_send_reuses_cached_token(api: _WeixinApi) -> None:
         "msgtype": "text",
         "text": {"content": "hi"},
     }
+
+
+def test_token_cache_belongs_to_the_configured_account(api: _WeixinApi) -> None:
+    """Another account fetches its own token; one fetched for a cleared account is not kept."""
+    agent = _authenticated_agent(api_base=api.base_url)
+    backend = agent._backend
+    tools = tools_by_name(agent)
+    assert json.loads(backend.send_text_message("openid1", "hi"))["ok"] is True
+    other = tools["authenticate_weixin"](appid="wx_other", appsecret="s2", api_base=api.base_url)
+    assert json.loads(other)["ok"] is True
+    assert json.loads(backend.send_text_message("openid1", "hi"))["ok"] is True
+    assert [q["appid"] for q in api.queries if "appid" in q] == [["wx_app"], ["wx_other"]]
+
+    # The configuration is cleared while a refresh is under way: the clear does not
+    # wait for it, and the token that then arrives is not the next account's.
+    again = tools["authenticate_weixin"]("wx_app", "wx_secret", api_base=api.base_url)
+    assert json.loads(again)["ok"] is True
+    api.token_gate = threading.Event()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        sending = pool.submit(backend.send_text_message, "openid1", "hi")
+        assert wait_until(lambda: api.token_hits == 3)
+        assert "cleared" in tools["clear_weixin_auth"]().lower()
+        api.token_gate.set()
+        assert json.loads(sending.result())["ok"] is True  # the send that had begun completes
+    assert json.loads(tools["authenticate_weixin"]("wx_new", "s3", api_base=api.base_url))["ok"]
+    assert json.loads(backend.send_text_message("openid1", "hi"))["ok"] is True
+    assert api.token_hits == 4
 
 
 def test_send_message_raises_on_errcode(api: _WeixinApi) -> None:
@@ -309,6 +353,43 @@ def test_callback_post_without_token_allows_unsigned() -> None:
         backend.disconnect()
 
 
+def _post_message(port: int, n: int) -> int:
+    """POST message ``m<n>`` of openid7 to the callback listener; return the HTTP status."""
+    xml = f"<xml><FromUserName>openid7</FromUserName><Content>m{n}</Content></xml>"
+    return requests.post(f"http://127.0.0.1:{port}/", data=xml.encode(), timeout=10).status_code
+
+
+def test_message_acknowledged_after_the_last_poll_reaches_the_next_backend() -> None:
+    """A 200 means the message is in the account's inbox file: the next tick's backend polls it.
+
+    A gateway tick polls once and then works for minutes with the
+    listener still up; what the listener acknowledged meanwhile sat in a
+    queue of the backend object and went with it.
+    """
+    backend, port = _connected_backend(callback_token="")
+    inbox = _config.account_path("inbox.json")
+    try:
+        assert backend.poll_messages("", "0")[0] == []  # the tick's only poll
+        assert [_post_message(port, n) for n in range(3)] == [200] * 3
+        fresh = WeixinChannelBackend()
+        polled = fresh.poll_messages("openid7", "0", limit=2)[0]
+        polled += fresh.poll_messages("openid7", "0", limit=2)[0]  # beyond the limit: next poll
+        assert [m["text"] for m in polled] == ["m0", "m1", "m2"]
+        assert fresh.poll_messages("", "0")[0] == [] and not inbox.exists()
+
+        # A full inbox keeps nothing more, so nothing more is acknowledged: WeChat sends it again.
+        with account_inbox(_config) as kept:
+            kept.extend({"channel_id": "openid7"} for _ in range(1000))
+        assert _post_message(port, 3) == 503
+        # Signing out drops what no poll took, and nothing is kept for a cleared configuration.
+        tools_by_name(WeixinAgent())["clear_weixin_auth"]()
+        assert not inbox.exists()
+        assert _post_message(port, 4) == 503
+        assert not inbox.exists()
+    finally:
+        backend.disconnect()
+
+
 def test_callback_post_bad_content_length() -> None:
     """Missing/negative/non-decimal Content-Length gets 400; oversized gets 413."""
     backend, port = _connected_backend(callback_token="")
@@ -351,8 +432,9 @@ def test_authenticate_rejects_invalid_port() -> None:
 def test_poll_messages_filters_by_channel() -> None:
     """poll_messages keeps only messages for the requested channel_id."""
     backend = WeixinChannelBackend()
-    backend._message_queue.put({"ts": "1", "user": "a", "text": "t1", "channel_id": "a"})
-    backend._message_queue.put({"ts": "2", "user": "b", "text": "t2", "channel_id": "b"})
+    with account_inbox(_config) as kept:
+        kept.append({"ts": "1", "user": "a", "text": "t1", "channel_id": "a"})
+        kept.append({"ts": "2", "user": "b", "text": "t2", "channel_id": "b"})
     messages, _ = backend.poll_messages("b", "0")
     assert [m["user"] for m in messages] == ["b"]
 
@@ -362,3 +444,168 @@ def test_connect_unconfigured_fails() -> None:
     backend = WeixinChannelBackend()
     assert backend.connect() is False
     assert "no weixin config" in backend.connection_info.lower()
+
+
+def test_body_cut_short_by_the_sender_is_not_a_message() -> None:
+    """A sender that ends its upload before the announced length gets 400; nothing is kept."""
+    backend, port = _connected_backend(callback_token="")
+    try:
+        xml = b"<xml><FromUserName>openid7</FromUserName><Content>cut</Content></xml>"
+        assert half_closed_post_status(port, "", xml) == 400
+        assert backend.poll_messages("", "0")[0] == []
+    finally:
+        backend.disconnect()
+
+
+class _StoppedAt(WeixinChannelBackend):
+    """The production backend in a tick that is stopped (Ctrl-C) at one of its steps."""
+
+    step = ""
+
+    def poll_messages(
+        self, channel_id: str, oldest: str, limit: int = 10
+    ) -> tuple[list[dict[str, Any]], str]:
+        """Stop the tick as its poll is over: the runner has saved nothing of the batch yet."""
+        polled = super().poll_messages(channel_id, oldest, limit)
+        if self.step == "polled":
+            raise KeyboardInterrupt
+        return polled
+
+    def poll_saved(self) -> bool:
+        """Stop the tick once the runner saved the batch: before or after it leaves the inbox."""
+        if self.step == "saved":
+            raise KeyboardInterrupt
+        released = super().poll_saved()
+        if self.step == "released":
+            raise KeyboardInterrupt
+        return released
+
+    def send_typing(self, channel_id: str, thread_ts: str = "") -> None:
+        """Stop the tick where the runner announces the task it is about to launch."""
+        raise KeyboardInterrupt
+
+
+@pytest.mark.parametrize("step", ["polled", "saved", "released", "first task"])
+def test_batch_of_a_stopped_tick_is_returned_once_by_the_next_poll(
+    tmp_path: Path, step: str
+) -> None:
+    """A polled batch is in the inbox or in the gateway's state wherever its tick ends.
+
+    It leaves the inbox only once the runner has saved it in the state.
+    A tick that ended between its poll and that save used to have it in
+    neither: the poll had written the inbox without it, and messages a
+    listener had answered 200 for were gone.  The next poll returns each
+    message once: a batch that is still in the inbox of a tick that
+    ended after the save is taken out there first.
+    """
+    backend, port = _connected_backend(callback_token="")
+    state_path = tmp_path / "state.json"
+    stopped = _StoppedAt()
+    stopped.step = step
+    runner = ChannelRunner(
+        backend=stopped,
+        channel_name="openid7",
+        agent_name="Weixin Test",
+        state_path=state_path,
+    )
+    try:
+        assert [_post_message(port, n) for n in range(3)] == [200] * 3
+        with pytest.raises(KeyboardInterrupt):
+            runner.run_once()
+        state = load_channel_state(state_path)
+        parked = [] if step == "polled" else ["m0", "m1", "m2"]
+        assert [m["text"] for m in state["pending_envelopes"]] == parked
+        assert _post_message(port, 3) == 200  # received since
+    finally:
+        backend.disconnect()
+    fresh = WeixinChannelBackend()
+    fresh.bind_channel_state(state)
+    polled = [fresh.poll_messages("openid7", "0", limit=2)[0] for _ in range(2)]
+    assert [[m["text"] for m in batch] for batch in polled] == [["m0", "m1"], ["m2", "m3"]]
+    assert fresh.poll_saved() and not fresh.poll_saved()  # the runner's step after its save
+    assert state["pending_envelopes"] == [] and not _config.account_path("inbox.json").exists()
+
+
+def test_clear_removes_config_and_inbox_as_one_step() -> None:
+    """An older clear does not remove what was kept for a sign-in that came after it.
+
+    The clear is held where it removes the inbox (the test has that
+    file's lock, as a listener that keeps a message has): the sign-in
+    of another agent is not saved meanwhile, so nothing is kept for it
+    that the clear would then remove.
+    """
+    first, second = _authenticated_agent(), WeixinAgent()
+    inbox = _config.account_path("inbox.json")
+    kept_early = False
+    with ThreadPoolExecutor(2) as pool:
+        with config_file_lock(inbox):
+            clear = pool.submit(tools_by_name(first)["clear_weixin_auth"])
+            assert wait_until(lambda: not _config.path.exists())
+            sign_in = pool.submit(
+                tools_by_name(second)["authenticate_weixin"], appid="wx_b", appsecret="s"
+            )
+            wait([sign_in], timeout=1)
+            if _config.path.exists():  # what the listener does with a message under this lock
+                kept_early = True
+                write_private_file(inbox, json.dumps([{"user": "openid7", "text": "early"}]))
+        clear.result(10)
+        assert json.loads(sign_in.result(10))["ok"] is True
+    polled = WeixinChannelBackend().poll_messages("", "0")[0]
+    assert [m["text"] for m in polled] == (["early"] if kept_early else [])
+
+
+def test_what_was_received_for_a_cleared_sign_in_is_not_handed_on_as_the_next_ones(
+    tmp_path: Path,
+) -> None:
+    """A callback, and a parked batch, belong to the sign-in they were received for.
+
+    A request that was already checked when the account was cleared and
+    another one configured was acknowledged and polled as the new
+    account's; so was the batch a stopped tick had parked in its state.
+    """
+    backend, port = _connected_backend(callback_token="")
+    state_path = tmp_path / "state.json"
+    runner = ChannelRunner(
+        backend=_StoppedAt(),  # at its first task
+        channel_name="openid7",
+        agent_name="Weixin Test",
+        state_path=state_path,
+    )
+    tools = tools_by_name(WeixinAgent())
+    try:
+        assert _post_message(port, 0) == 200
+        with pytest.raises(KeyboardInterrupt):
+            runner.run_once()
+        assert [m["text"] for m in load_channel_state(state_path)["pending_envelopes"]] == ["m0"]
+        with ThreadPoolExecutor(1) as pool, Pause(_keep_xml_message.__code__, any_call) as pause:
+            post = pool.submit(_post_message, port, 1)
+            assert pause.paused.wait(10.0)  # checked against the first account, not kept yet
+            tools["clear_weixin_auth"]()
+            assert json.loads(tools["authenticate_weixin"](appid="wx_b", appsecret="s"))["ok"]
+            pause.release()
+            assert post.result(10) == 503
+        fresh = _make_backend()
+        fresh.bind_channel_state(load_channel_state(state_path))
+        assert fresh.poll_messages("", "0")[0] == []
+    finally:
+        backend.disconnect()
+
+
+def test_clear_waits_for_a_sign_in_that_is_being_published() -> None:
+    """A sign-in is saved and published to its backend as one step for a clear of the agent.
+
+    The sign-in is held where it publishes (the test has the backend's
+    account lock): the clear starts only once it is published, so the
+    backend does not keep a sign-in whose config the clear removed.
+    """
+    agent = WeixinAgent()
+    tools = tools_by_name(agent)
+    with ThreadPoolExecutor(2) as pool:
+        with agent._backend._account_lock:
+            sign_in = pool.submit(tools["authenticate_weixin"], appid="wx_c", appsecret="s")
+            assert wait_until(_config.path.exists)
+            clear = pool.submit(tools["clear_weixin_auth"])
+            assert not wait_until(lambda: not _config.path.exists(), timeout=1)
+        sign_in.result(10)
+        clear.result(10)
+    assert not _config.path.exists() and agent._is_authenticated() is False

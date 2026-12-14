@@ -147,7 +147,7 @@ function testRemoteSheetStartsBlankAndErrorKeepsItBlank() {
   // The form was never populated: a close must not flush its blanks
   // over gpu-box's password and endpoint.
   const saves = ofType(posted, 'saveConfig').length;
-  click(win, byId(win, 'settings-overlay'));
+  click(win, byId(win, 'settings-panel-close'));
   assert.strictEqual(
     ofType(posted, 'saveConfig').length,
     saves,
@@ -174,7 +174,7 @@ function testTypedValueIsTheOnlySave() {
   );
   assert.strictEqual(byId(win, 'cfg-key-OPENAI_API_KEY').value, '');
 
-  click(win, byId(win, 'settings-overlay'));
+  click(win, byId(win, 'settings-panel-close'));
   const saves = ofType(posted, 'saveConfig');
   assert.strictEqual(saves.length, 1, 'the edit is saved on close');
   assert.strictEqual(saves[0].machine, 'gpu-box');
@@ -197,7 +197,7 @@ function testReopenForThisDaemonDoesNotShowTheRemoteValues() {
   openSettings(win);
   send(win, GPU_CONFIG);
   assert.deepStrictEqual(formValues(win), GPU);
-  click(win, byId(win, 'settings-overlay'));
+  click(win, byId(win, 'settings-panel-close'));
 
   // Reopened for laptop (this daemon: the drop-down's '' option)
   // before laptop's configData came back.
@@ -216,7 +216,7 @@ function testReopenForThisDaemonDoesNotShowTheRemoteValues() {
     LAPTOP,
     "laptop's reply fills the form",
   );
-  click(win, byId(win, 'settings-overlay'));
+  click(win, byId(win, 'settings-panel-close'));
 
   // Reopened for the same machine: its values stay on show.
   openSettings(win);
@@ -225,7 +225,7 @@ function testReopenForThisDaemonDoesNotShowTheRemoteValues() {
     LAPTOP,
     'a same-machine reopen keeps the values',
   );
-  click(win, byId(win, 'settings-overlay'));
+  click(win, byId(win, 'settings-panel-close'));
   win.close();
 }
 
@@ -258,7 +258,7 @@ function testCancelledModelEditRestoresBlankBoxes() {
     "cancel restores blank boxes, not laptop's endpoint",
   );
   assert.strictEqual(byId(win, 'cfg-custom-api-key').value, '');
-  click(win, byId(win, 'settings-overlay'));
+  click(win, byId(win, 'settings-panel-close'));
   win.close();
 }
 

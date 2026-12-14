@@ -162,6 +162,34 @@ class TestParseTranscriptionReply(unittest.TestCase):
         self.assertEqual(text, "Good morning.")
         self.assertEqual(language, "es")
 
+    def test_fence_shapes(self) -> None:
+        """A closed fence goes with its label; one that is not closed stays as dictated."""
+        for reply, text in (
+            ("``````", ""),
+            ("```json\n```", ""),
+            ("```json x```", "x"),
+            ("```a\n\n b \n\n```", "b"),
+            ("```a```b```", "```b"),
+            ("```abc```def", "```abc```def"),
+            ("`````", "`````"),
+            ("```json\n\nx", "```json\n\nx"),
+        ):
+            self.assertEqual(parse_transcription_reply(reply), (text, None), reply)
+
+    def test_unclosed_fence_after_a_run_of_spaces_is_parsed_at_once(self) -> None:
+        """An opening fence, thousands of spaces and no closing fence fall back promptly.
+
+        A child interpreter bounds the time: the regular expression
+        that matched a whole fenced reply took time cubic in the run
+        (2.5 s for 1,920 spaces, minutes for this one), GIL held.
+        """
+        script = (
+            "from kiss.server.speech import parse_transcription_reply\n"
+            "reply = '```' + ' ' * 8000 + 'x'\n"
+            "assert parse_transcription_reply(reply) == (reply, None)\n"
+        )
+        subprocess.run([sys.executable, "-c", script], check=True, timeout=60)
+
     def test_strict_json(self) -> None:
         text, language = parse_transcription_reply(
             '{"text": "Hello there.", "language": "en"}'

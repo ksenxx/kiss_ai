@@ -335,6 +335,11 @@ def test_check_review_passes_a_clean_review_and_reports_structure_faults(tmp_pat
     assert gate(report, "words") == f"words: {words} (under 700) PASS"
     report = review_paper_sea.check_review(str(path), word_limit=words)
     assert gate(report, "words") == f"words: {words} (under {words}) FAIL"
+    # A line the report quotes may itself say FAIL: it is no failed gate.
+    path.write_text(_CLEAN_REVIEW + "A na\u00efve rerun printed FAIL; twice.\n", encoding="utf-8")
+    report = review_paper_sea.check_review(str(path))
+    assert "    L32: A na\u00efve rerun printed FAIL; twice." in report
+    assert report.endswith("summary: 0 gate(s) failed"), report
 
     # Markdown headings are still recognized as headings (and flagged); a numbered
     # bullet counts; out-of-order and missing headings are reported.

@@ -36,8 +36,9 @@ from kiss.tests.webapp.test_history_panel_tints import (
 _GUTTER = 6
 _THUMB = 4
 
-# Elements that scroll their own content.  The bottom-sheet list is
-# hidden until its sheet opens, so each is shown and overfilled.
+# Elements that scroll their own content.  The promptlets list is
+# hidden until its panel opens, so each is shown (with whatever of the
+# page around it is not laid out) and overfilled.
 _SCROLLERS = ["#history-list", "#tricks-list"]
 
 # The scrollers whose bars the user meets most: the sidebar's list and
@@ -64,7 +65,9 @@ def _page():
                   };
                   for (const s of sels.slice(1)) {
                     const el = document.querySelector(s);
-                    el.parentElement.style.display = 'block';
+                    for (let up = el.parentElement; up; up = up.parentElement) {
+                      if (getComputedStyle(up).display === 'none') up.style.display = 'block';
+                    }
                     el.style.cssText = 'display:block;height:100px;width:200px';
                     el.appendChild(tall());
                   }

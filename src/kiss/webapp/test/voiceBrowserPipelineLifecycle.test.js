@@ -313,6 +313,43 @@ async function main() {
     );
   });
 
+  // The scripted microphone (voice_page_helpers.js) stands for what no
+  // real browser does on demand: an answer that comes after the 30 s
+  // deadline (it refuses a missing microphone at once).  What a real
+  // Chromium is asked for when the chosen microphone is gone, with the
+  // dictation mic turned off meanwhile and left on, is in
+  // src/kiss/tests/webapp/test_dictation.py.
+  await test('a start that is over (turned off, or timed out) asks for no default microphone when the chosen one turns out to be gone', async () => {
+    const page = makePage({
+      extraScripts: ['audioPrefs.js'],
+      beforeScripts: win =>
+        win.localStorage.setItem('kissAudioMic', 'mic-gone'),
+    });
+    const {win, mic} = page;
+    const gone = call => call.refuse('no such device', 'OverconstrainedError');
+    micBtn(win).click();
+    await settle();
+    micBtn(win).click(); // off while the browser looks for the microphone
+    gone(mic.calls[0]);
+    await settle();
+    assert.strictEqual(mic.calls.length, 1, 'nothing is asked after off');
+    assert.ok(micBtn(win).classList.contains('voice-off'));
+    micBtn(win).click();
+    await settle();
+    // The next start's request times out, and the browser answers it
+    // before the start has failed for that.
+    fireTimer(page, 30000);
+    gone(mic.calls[1]);
+    await settle();
+    assert.strictEqual(mic.calls.length, 2, 'nor after the deadline');
+    assert.match(
+      micBtn(win).getAttribute('data-tooltip'),
+      /microphone request timed out/,
+    );
+    // (A start that still stands gets the default microphone:
+    // audioPrefs.test.js.)
+  });
+
   await test('B/W11-F4: a suspended audio context that never resumes times out into the error state; a refused resume fails at once', async () => {
     const page = makePage();
     const {win, mic, log} = page;

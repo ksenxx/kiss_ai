@@ -875,31 +875,40 @@ def test_sweep_kills_the_marked_processes_and_no_other(tmp_path: Path) -> None:
     listing's two readings is not listed."""
     folder = f"{tmp_path}/kiss-sub-a"
 
-    def start(value: str, command: str = f"exec {HOST_FOREVER}") -> subprocess.Popen:
-        return subprocess.Popen(["bash", "-c", command], start_new_session=True,
+    def start(value: str, command: str = f"exec {HOST_FOREVER}",
+              stdin: int | None = None) -> subprocess.Popen:
+        return subprocess.Popen(["bash", "-c", command], start_new_session=True, stdin=stdin,
                                 env={**os.environ, "KISS_SUBAGENT_DIR": value})
 
     exact, nested, victim = start(folder), start(f"{folder}/kiss-sub-b"), start(folder)
+    # The loop forks until its standard input ends, and what it forks waits for that end.
+    # Nobody writes to that pipe and this process alone holds it open, so it ends with the
+    # test, however the test ends.  A loop that forked until it was killed outlived a run
+    # that was killed before its ``finally``: 45,000 sleepers of ten minutes each and a
+    # load of 200, under which the ``ps`` listings of this test took more than 300 s.
     forking_script = """import os
-import time
-while True:
+import select
+while not select.select([0], [], [], 0.01)[0]:
     if os.fork() == 0:
-        time.sleep(600)
+        os.read(0, 1)
         os._exit(0)
-    time.sleep(0.01)
 """
     forking = start(
         folder,
         f"exec {shlex.quote(sys.executable)} -c {shlex.quote(forking_script)}",
+        stdin=subprocess.PIPE,
     )
     lookalike = start(f"{folder}b")
     mark = f"KISS_SUBAGENT_DIR={folder}"
     naming = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)", mark],
                               start_new_session=True)
     restless = tmp_path / "restless.sh"
-    restless.write_text('#!/bin/bash\nsleep 0.005\nexec "$0" "$1" "$(( ($2 + 1) % 1000 ))"\n')
+    # It replaces itself for as long as this process is its parent: not after a killed run.
+    restless.write_text('#!/bin/bash\n[ "$PPID" = "$3" ] || exit\nsleep 0.005\n'
+                        'exec "$0" "$1" "$(( ($2 + 1) % 1000 ))" "$3"\n')
     restless.chmod(0o755)
-    renaming = subprocess.Popen([str(restless), mark, "0"], start_new_session=True)
+    renaming = subprocess.Popen([str(restless), mark, "0", str(os.getpid())],
+                                start_new_session=True)
     try:
         time.sleep(0.5)  # the loop has forked a few dozen processes
         # the listing read where there is no /proc names the same processes
@@ -932,8 +941,8 @@ while True:
 
         # A SIGKILLed process stays listed, not yet a zombie, until the kernel has torn it
         # down: a few milliseconds on an idle machine, and in a loaded full run 78 of the
-        # forked sleepers were still there in state ``D``.  One that was missed sleeps on
-        # for ten minutes, so the wait hides no survivor.
+        # forked sleepers were still there in state ``D``.  One that was missed waits on
+        # until this test ends, so the wait hides no survivor.
         deadline = time.monotonic() + 30
         while left() and time.monotonic() < deadline:
             time.sleep(0.1)
@@ -947,6 +956,8 @@ while True:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(process.pid, signal.SIGKILL)
             process.wait(timeout=10)
+        assert forking.stdin is not None
+        forking.stdin.close()
 
 
 class _OutlastsTheBudget:

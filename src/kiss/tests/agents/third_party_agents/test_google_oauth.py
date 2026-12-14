@@ -14,7 +14,8 @@ from __future__ import annotations
 
 import json
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
+from functools import partial
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -35,6 +36,7 @@ from kiss.agents.third_party_agents.muse_auth.client import (
     vault_has_credentials,
 )
 from kiss.core.browser_handoff import my_chrome_tab
+from kiss.core.utils import replace_waiting_for_readers
 from kiss.tests.agents.third_party_agents.google_test_utils import (
     ACCOUNT,
     CLIENT_ID,
@@ -56,7 +58,7 @@ from kiss.tests.agents.third_party_agents.test_muse_connect_flows import (  # no
     users_chrome,
 )
 from kiss.tests.conftest import IS_WINDOWS, occupy_loopback_port
-from kiss.tests.server.pause import Pause
+from kiss.tests.server.pause import Pause, Pauses
 
 MUSE_POLICY = loopback_policy(*go.SCOPES)
 
@@ -82,6 +84,35 @@ def _age(service: str) -> None:
 
 def _any_call(frame_locals: dict[str, Any]) -> bool:
     return True
+
+
+def _saves(client_id: str, frame_locals: dict[str, Any]) -> bool:
+    """Match the save of the OAuth client *client_id*."""
+    return bool(frame_locals["client_id"] == client_id)
+
+
+def _replaces(name: str, frame_locals: dict[str, Any]) -> bool:
+    """Match the atomic write that is about to rename its staged file to *name*."""
+    return Path(frame_locals["target"]).name == name
+
+
+def _client_id(started: dict[str, Any]) -> str:
+    """Return the OAuth client the consent page of a started sign-in is for."""
+    return parse_qs(urlsplit(str(started["verification_uri"])).query)["client_id"][0]
+
+
+class _StartsMeanwhile:
+    """A *matching* of :class:`Pause` that holds nothing: it starts another sign-in, once."""
+
+    def __init__(self, *start: str) -> None:
+        self._start = start
+        self.started: dict[str, Any] = {}
+
+    def __call__(self, frame_locals: dict[str, Any]) -> bool:
+        if self._start:
+            start, self._start = self._start, ()
+            self.started = go.start_connect(*start)
+        return False
 
 
 @pytest.fixture
@@ -201,8 +232,8 @@ def test_oauth_client_is_asked_for_and_saved_once_for_all_services(
     monkeypatch.setenv("KISS_GOOGLE_CLIENT_SECRET", "env-secret")
     assert go.google_client() == (CLIENT_ID, CLIENT_SECRET)
     sign_in(google, "google_drive")
-    # A file that is not a client record is ignored.
-    for unusable in ("[1]", "{broken"):
+    # A file that is not a client record is ignored (the last one nests too deep to parse).
+    for unusable in ("[1]", "{broken", "[" * 100_000):
         client_file.write_text(unusable)
         assert go.google_client() == ("env-client", "env-secret")
 
@@ -259,6 +290,43 @@ def test_the_desktop_client_of_an_earlier_version_is_adopted(
     monkeypatch.setenv("KISS_GOOGLE_CLIENT_SECRET", "env-secret")
     assert go.start_connect("gmail", "Gmail")["status"] == "consent_required"
     assert go.google_client() == ("env-client", "env-secret") and not client_file.exists()
+
+
+def test_a_start_signs_in_with_the_client_it_was_passed(google: GoogleServer) -> None:
+    """A client another start saved before this one made its consent page is not used for it."""
+    meanwhile = _StartsMeanwhile("google_drive", "Google Drive", "id-2", "secret-2")
+    # Entered between the save of a passed client and the making of the page: ``_provider``
+    # by every start, ``_adopt_earlier_client`` by one that looks its client up after it.
+    with Pauses(
+        Pause(go._adopt_earlier_client.__code__, meanwhile),
+        Pause(go._provider.__code__, meanwhile),
+    ):
+        started = go.start_connect("gmail", "Gmail", "id-1", "secret-1")
+    assert (_client_id(started), _client_id(meanwhile.started)) == ("id-1", "id-2")
+    assert go.google_client() == ("id-2", "secret-2")
+
+
+def test_an_adopted_client_does_not_replace_one_passed_meanwhile(
+    google: GoogleServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The adoption finds no client and saves the earlier one in one step, under a lock."""
+    monkeypatch.delenv("KISS_GOOGLE_CLIENT_ID")
+    monkeypatch.delenv("KISS_GOOGLE_CLIENT_SECRET")
+    earlier = go.service_dir("google") / "credentials.json"
+    earlier.parent.mkdir(parents=True, exist_ok=True)
+    earlier.write_text(json.dumps({"installed": {"client_id": "old", "client_secret": "old-s"}}))
+    with (
+        ThreadPoolExecutor(max_workers=2) as pool,
+        Pause(go._save_client.__code__, partial(_saves, "old")) as pause,
+    ):
+        adopting = pool.submit(go.start_connect, "gmail", "Gmail")
+        assert pause.paused.wait(10), "the earlier client was never adopted"
+        passing = pool.submit(go.start_connect, "google_drive", "Google Drive", "id-2", "secret-2")
+        wait([passing], timeout=1.0)  # it waits for the adoption to end
+        pause.release()
+        assert _client_id(passing.result(timeout=30)) == "id-2"
+        assert adopting.result(timeout=30)["status"] == "consent_required"
+    assert go.google_client() == ("id-2", "secret-2")
 
 
 def test_start_reports_a_redirect_port_it_cannot_bind(
@@ -390,10 +458,44 @@ def test_clear_forgets_one_service_and_what_older_versions_left(google: GoogleSe
     go.clear_connection("gmail")
     assert "gmail" not in ConsentSession._active
     assert sorted(entry.name for entry in gmail.iterdir()) == ["attachments", "oauth.json.lock"]
-    assert [entry.name for entry in shared.iterdir()] == ["oauth_client.json"]
+    assert sorted(entry.name for entry in shared.iterdir()) == [
+        "oauth_client.json",
+        "oauth_client.json.lock",
+    ]
     assert not go.is_connected("gmail") and go.connection_status("gmail") == ""
     assert go.is_connected("google_drive")
     assert len(google.requests) == sent
+
+
+def test_clear_leaves_what_is_being_written_to_a_file_it_keeps(google: GoogleServer) -> None:
+    """A gateway state and a client that are being saved while a clear deletes are saved."""
+    account = go.service_dir("googlechat")
+    account.mkdir(parents=True, exist_ok=True)
+    (account / "broker.json").write_text("{}")
+    state = account / "channel_state_space.json"
+    replace = replace_waiting_for_readers.__code__
+    deleting = Pause(go._delete_files.__code__, _any_call)
+    saving_state = Pause(replace, partial(_replaces, state.name))
+    saving_client = Pause(replace, partial(_replaces, "oauth_client.json"))
+    with (
+        ThreadPoolExecutor(max_workers=3) as pool,
+        Pauses(deleting, saving_state, saving_client),
+    ):
+        clearing = pool.submit(go.clear_connection, "googlechat")
+        assert deleting.paused.wait(10), "the clear never got to its deletions"
+        saved = pool.submit(_channel_agent_utils.save_channel_state, state, {"cursor": "7"})
+        started = pool.submit(go.start_connect, "gmail", "Gmail", "id-2", "secret-2")
+        # Both writes are staged beside their files and wait to be renamed.
+        assert saving_state.paused.wait(10) and saving_client.paused.wait(10)
+        deleting.release()
+        clearing.result(timeout=30)
+        saving_state.release()
+        saving_client.release()
+        saved.result(timeout=30)
+        assert started.result(timeout=30)["status"] == "consent_required"
+    assert read_json(state) == {"cursor": "7"}
+    assert go.google_client() == ("id-2", "secret-2")
+    assert sorted(entry.name for entry in account.iterdir()) == [state.name, "oauth.json.lock"]
 
 
 # ---------------------------------------------------------------------------

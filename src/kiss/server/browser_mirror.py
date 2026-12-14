@@ -106,7 +106,7 @@ class MirroredTab:
         self._worker = ThreadPoolExecutor(1, thread_name_prefix=f"kiss-mirror-{tab_id}")
         # Per viewer (its connection id), the pixels its picture has at most.
         self._viewers: dict[str, tuple[int, int]] = {}
-        self._flow: FrameFlow[dict[str, Any]] = FrameFlow(self._send_frame, self._later)
+        self._flow: FrameFlow[dict[str, Any]] = FrameFlow(self._send_frame, self._loop.call_later)
         self._syncing = asyncio.Lock()
         self._attached = False
         self._ended = False
@@ -188,11 +188,15 @@ class MirroredTab:
     def post(self, method: str, params: dict[str, Any]) -> None:
         """Run one DevTools command on the tab without waiting for it; a failure is logged.
 
+        The command is handed to the tab's thread before this returns:
+        whatever is asked of the tab next (an address to load, the
+        session let go) comes after it.
+
         Args:
             method: The command, e.g. ``"Input.dispatchKeyEvent"``.
             params: Its parameters.
         """
-        asyncio.ensure_future(self._call_quietly(method, params))
+        asyncio.Task(self._call_quietly(method, params), loop=self._loop, eager_start=True)
 
     async def navigate(self, action: str, url: str) -> None:
         """Do what a viewer asked of the tab's address bar; a failure is shown in the tab.
@@ -372,6 +376,10 @@ class MirroredTab:
     async def _report_state(self) -> None:
         """Tell every surface the address, the title and the history the tab's page has now."""
         history = await self.call("Page.getNavigationHistory", {})
+        if not self._attached:
+            # Let go while the page answered: the tab shows what its tool
+            # says (describe), which may be newer than this answer.
+            return
         at = history["currentIndex"]
         entry = history["entries"][at]
         self.url, self.title = entry["url"], entry["title"]
@@ -451,9 +459,6 @@ class MirroredTab:
 
     def _send_frame(self, conn_id: str, frame: dict[str, Any]) -> None:
         self._tell(dict(frame), conn_id)
-
-    def _later(self, delay: float, callback: Callable[[], None]) -> None:
-        self._loop.call_later(delay, callback)
 
     def _draw(self) -> None:
         """Have the browser draw the tab its window does not show, once (see the module's text)."""

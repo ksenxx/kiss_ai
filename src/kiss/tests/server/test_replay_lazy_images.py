@@ -217,6 +217,8 @@ class TestFetchOverTheDaemonAndTheLink(TestCase):
         self._saved_cfg = (vc.CONFIG_DIR, vc.CONFIG_PATH)
         vc.CONFIG_DIR = self.tmpdir / "config"
         vc.CONFIG_PATH = vc.CONFIG_DIR / "config.json"
+        # A daemon takes a machine that proves its remote password.
+        vc.save_config({"remote_password": "pw-box"})
         certfile, keyfile = self.tmpdir / "cert.pem", self.tmpdir / "key.pem"
         _generate_self_signed_cert(certfile, keyfile)
         self.port = find_free_port()
@@ -231,7 +233,9 @@ class TestFetchOverTheDaemonAndTheLink(TestCase):
         self._thread.start()
         asyncio.run_coroutine_threadsafe(self.server.start_async(), self.loop).result(60)
         mach.save_machines([])
-        self.machine = mach.add_machine("box", f"https://127.0.0.1:{self.port}", "")
+        self.machine = mach.add_and_introduce(
+            "box", f"https://127.0.0.1:{self.port}", "pw-box",
+        ).machine
         self.task_id, _ = th._add_task("screens")
         for ev in _transcript():
             th._queue_chat_event(dict(ev), task_id=self.task_id)

@@ -35,10 +35,12 @@ HTTP server; nothing is mocked.
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from types import FrameType
 from typing import Any
 
 import pytest
@@ -98,6 +100,13 @@ def _load(path: Path) -> dict[str, Any]:
     return loaded
 
 
+def _stops_at_reset_usage(frame: FrameType, event: str, arg: object) -> None:
+    """Profile hook: a Stop (``KeyboardInterrupt``) that lands as a run zeroes its counters,
+    with the previous run's messages cleared and its trajectory path still the agent's."""
+    if event == "call" and frame.f_code is KISSAgent.reset_usage.__code__:
+        raise KeyboardInterrupt
+
+
 class TestFailedRunKeepsPreviousTrajectory:
     """A ``run()`` that dies while building its model saves its own record only."""
 
@@ -108,7 +117,8 @@ class TestFailedRunKeepsPreviousTrajectory:
             agent = KISSAgent("audit-trajectory-reset")
             result = agent.run(
                 model_name="gpt-4o-mini",
-                prompt_template="Say hi.",
+                prompt_template="Say hi to {who}.",
+                arguments={"who": "the first run"},
                 max_steps=5,
                 max_budget=1.0,
                 verbose=False,
@@ -144,6 +154,21 @@ class TestFailedRunKeepsPreviousTrajectory:
             assert second_saved["messages"] == []
             assert second_saved["step_count"] == 0
             assert second_saved["budget_used"] == 0.0
+            # It never had a prompt, and does not pass the previous run's off as its own.
+            assert first_saved["arguments"] == {"who": "the first run"}
+            assert (second_saved["arguments"], second_saved["prompt_template"]) == ({}, "")
+
+            # A run stopped before it has a record of its own saves nothing.
+            second_bytes = second_path.read_bytes()
+            previous = sys.getprofile()
+            sys.setprofile(_stops_at_reset_usage)
+            try:
+                with pytest.raises(KeyboardInterrupt):
+                    agent.run(model_name="gpt-4o-mini", prompt_template="Hi.", verbose=False)
+            finally:
+                sys.setprofile(previous)
+            assert agent.get_trajectory_path() == second_path
+            assert second_path.read_bytes() == second_bytes
         finally:
             server.shutdown()
 

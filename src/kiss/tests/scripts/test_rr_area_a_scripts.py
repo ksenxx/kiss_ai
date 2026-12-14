@@ -142,7 +142,7 @@ class RemoteConfigConcurrentWritersTest(unittest.TestCase):
             winners = [p for p in passwords if p == saved["remote_password"]]
             self.assertEqual(len(winners), 1, winners)
             # No staging file survived any of the six runs.
-            self.assertEqual(list(self.tmp.glob("config.json.sorcar-new*")), [])
+            self.assertEqual(list(self.tmp.glob(".config.json-*")), [])
             # And nothing was "kept as unreadable": no writer ever saw
             # a half-written file through the lock.
             self.assertEqual(list(self.tmp.glob("config.json.unreadable-*")), [])
@@ -355,7 +355,7 @@ class RemoteConfigSymlinkLockTest(unittest.TestCase):
         self.assertTrue((self.dotfiles / ".config.lock").exists())
         # No staging litter and no "unreadable" backups on either side.
         for directory in (self.kiss_dir, self.dotfiles):
-            self.assertEqual(list(directory.glob("config.json.sorcar-new*")), [])
+            self.assertEqual(list(directory.glob(".config.json-*")), [])
             self.assertEqual(list(directory.glob("config.json.unreadable-*")), [])
 
 

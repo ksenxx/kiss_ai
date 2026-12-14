@@ -4,10 +4,9 @@
 # add your name here
 """``locked_call(..., acquire_timeout=...)``: a bounded take of a lock another thread holds.
 
-``MachineLink.request`` (a link's turn), ``SshTunnel.close_unless_opening``
-(a non-blocking take) and the SQLite side-car recovery (an idle handle)
-used to hand-inline this acquire.  Real threads and real locks; nothing
-is mocked.
+``MachineLink.request`` (a link's turn) and the SQLite side-car recovery
+(an idle handle) used to hand-inline this acquire.  Real threads and real
+locks; nothing is mocked.
 """
 
 from __future__ import annotations

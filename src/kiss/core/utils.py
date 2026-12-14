@@ -6,9 +6,10 @@
 """Utility functions for the KISS core module."""
 
 import contextlib
+import errno
 import functools
+import hashlib
 import html as html_module
-import importlib
 import logging
 import ntpath
 import os
@@ -19,7 +20,7 @@ import socket
 import stat
 import string
 import time
-import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -145,6 +146,7 @@ def atomic_write_text(
     create_mode: int = 0o600,
     errors: str = "strict",
     follow_symlink: bool = True,
+    guard: Callable[[], object] | None = None,
 ) -> None:
     """Write *content* to *target* so readers never see a partial file.
 
@@ -158,7 +160,11 @@ def atomic_write_text(
     A *target* that is a symlink to a regular file is written where it
     really lives: renamed over the link, the new content would replace
     the link and leave the file it names (a ``config.json`` kept in a
-    dotfiles checkout) with its old content.  Any other link (dangling,
+    dotfiles checkout) with its old content.  So is one whose file
+    another writer is publishing (its staged file stands there): the
+    name is absent before a first publish and, on Windows, for an
+    instant inside every replace, and the link replaced then would be
+    cut from the file about to appear.  Any other link (dangling,
     looping, to a directory) is replaced, and so is every link when
     *follow_symlink* is false.
 
@@ -196,12 +202,52 @@ def atomic_write_text(
         follow_symlink: ``False`` replaces a symlinked *target* instead
             of writing the file it names: for a caller whose writes must
             stay inside one directory (memory pages and tombstones).
+        guard: Called with the content staged, right before each attempt
+            to swap it in (:func:`replace_waiting_for_readers`).  A
+            caller that must not undo a save made since it read *target*
+            reads the file again here and raises: the staged file is
+            removed, *target* is left as it is and the exception is
+            passed on.  A save landing between that read and the swap
+            is still replaced.
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_bytes(
+        target, content.encode("utf-8", errors), mode, create_mode, follow_symlink, guard
+    )
+
+
+def atomic_write_bytes(
+    target: Path,
+    data: bytes,
+    mode: int | None = None,
+    create_mode: int = 0o600,
+    follow_symlink: bool = True,
+    guard: Callable[[], object] | None = None,
+) -> None:
+    """Write *data* to *target* as :func:`atomic_write_text` does text, in a directory that exists.
+
+    For the output file of a command (a profile, a report), which a
+    plain ``write_bytes`` truncated in place: a second run writing the
+    same file could leave the two outputs interleaved there.  A missing
+    directory stays the error it was for that write.
+
+    Args:
+        target: Destination path.
+        data: The full content to write.
+        mode: As for :func:`atomic_write_text`.
+        create_mode: As for :func:`atomic_write_text`.
+        follow_symlink: As for :func:`atomic_write_text`.
+        guard: As for :func:`atomic_write_text`.
+
+    Raises:
+        FileNotFoundError: The directory of *target* does not exist.
     """
     if follow_symlink and os.path.islink(target):
-        real = os.path.realpath(target)
-        if os.path.isfile(real):
-            target = Path(real)
-    target.parent.mkdir(parents=True, exist_ok=True)
+        real = Path(os.path.realpath(target))
+        # The file is looked for again after its staged sibling: a publish
+        # that ends between the two looks has made it appear by the second.
+        if real.is_file() or _staged_beside(real) or real.is_file():
+            target = real
     preserved: int | None = mode
     if preserved is None:
         with contextlib.suppress(OSError):  # new file: created with create_mode below
@@ -213,14 +259,12 @@ def atomic_write_text(
     # content is complete, just before publication.
     tmp = _staging_path(target)
     try:
-        _write_staged(
-            tmp, content.encode("utf-8", errors), create_mode if preserved is None else 0o600
-        )
+        _write_staged(tmp, data, create_mode if preserved is None else 0o600)
         # Applied to the staged file only: os.replace moves the inode,
         # mode included, so a second chmod on the target would be a no-op.
         if preserved is not None:
             _try_chmod(tmp, preserved)
-        replace_waiting_for_readers(tmp, target)
+        replace_waiting_for_readers(tmp, target, guard)
     except BaseException:
         # The handler's first call, a C function on a ``str``: see
         # :func:`_staging_path`.
@@ -272,7 +316,9 @@ def _sharing_violation_may_clear(path: Path, deadline: float) -> bool:
     return os.name == "nt" and time.monotonic() < deadline and not path.is_dir()
 
 
-def replace_waiting_for_readers(tmp: str | Path, target: Path) -> None:
+def replace_waiting_for_readers(
+    tmp: str | Path, target: Path, guard: Callable[[], object] | None = None
+) -> None:
     """``os.replace`` that, on Windows, waits out a reader holding *target*.
 
     Windows refuses to replace a file while another handle opened without
@@ -282,10 +328,14 @@ def replace_waiting_for_readers(tmp: str | Path, target: Path) -> None:
     the file makes ``os.replace`` raise ``PermissionError`` for the
     duration.  Retrying for :data:`SHARING_RETRY_SECONDS` gives callers
     the POSIX semantics they rely on; a holder that never lets go still
-    raises, and a directory at *target* raises immediately.
+    raises, and a directory at *target* raises immediately.  *guard* is
+    called before every attempt, the retried ones included: what it
+    raises ends the wait, *tmp* and *target* as they are.
     """
     deadline = time.monotonic() + SHARING_RETRY_SECONDS
     while True:
+        if guard is not None:
+            guard()
         try:
             os.replace(tmp, target)
             return
@@ -318,8 +368,29 @@ def unlink_waiting_for_holders(path: Path) -> None:
             time.sleep(_SHARING_RETRY_INTERVAL)
 
 
-def read_bytes_waiting_for_writer(path: Path) -> bytes:
-    """``Path.read_bytes`` that, on Windows, waits out an in-flight replace.
+def _open_without_waiting(path: str, flags: int) -> int:
+    """Opener for ``open``: a named pipe nobody writes to opens at once instead of never."""
+    return os.open(path, flags | getattr(os, "O_NONBLOCK", 0))
+
+
+def _read_regular_file(path: Path) -> bytes:
+    """Return the bytes of the regular file *path*; anything else is refused unread.
+
+    What was opened is what is examined: a check of the path before a
+    plain ``open`` would leave a pipe put there in between to wait on.
+
+    Raises:
+        OSError: *path* cannot be opened, or (``EINVAL``) names a pipe,
+            a device or a socket.
+    """
+    with open(path, "rb", opener=_open_without_waiting) as file:
+        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", str(path))
+        return file.read()
+
+
+def read_waiting_for_writer[T](path: Path, read: Callable[[Path], T]) -> T:
+    """``read(path)`` that, on Windows, waits out an in-flight replace.
 
     The mirror image of :func:`atomic_write_text`'s publish step: while
     ``os.replace`` is swapping *path* to its new content, Windows denies
@@ -335,7 +406,7 @@ def read_bytes_waiting_for_writer(path: Path) -> bytes:
     ``FileNotFoundError`` (seen on a loaded 80-vCPU Windows Server 2022
     VM, where a hot reader of a file four threads kept rewriting got
     "no such file" on most of its reads).  A missing *path* is retried
-    only while a staged ``.<name>-*`` sibling (the file
+    only while a staged sibling (:func:`_publish_in_flight`: the file
     :func:`atomic_write_text` is about to publish) exists or *path* has
     reappeared since the failed open, so a file that is genuinely absent
     still raises at once.  The sibling is looked for first: a publish
@@ -344,9 +415,11 @@ def read_bytes_waiting_for_writer(path: Path) -> bytes:
 
     Args:
         path: The file to read.
+        read: Opens *path* and returns what it reads of it; called
+            again after a wait when its open failed as described.
 
     Returns:
-        The file's bytes.
+        What *read* returned.
 
     Raises:
         PermissionError: If *path* is a directory, or stays unopenable
@@ -354,12 +427,12 @@ def read_bytes_waiting_for_writer(path: Path) -> bytes:
             problem, not a replace in progress).
         FileNotFoundError: If *path* does not exist and no write is in
             flight (or one stays in flight for the whole budget).
-        OSError: Any other read failure, unchanged.
+        OSError: Any other failure of *read*, unchanged.
     """
     deadline = time.monotonic() + SHARING_RETRY_SECONDS
     while True:
         try:
-            return path.read_bytes()
+            return read(path)
         except PermissionError:
             if not _sharing_violation_may_clear(path, deadline):
                 raise
@@ -371,26 +444,72 @@ def read_bytes_waiting_for_writer(path: Path) -> bytes:
         time.sleep(_SHARING_RETRY_INTERVAL)
 
 
+def read_bytes_waiting_for_writer(path: Path, regular_only: bool = False) -> bytes:
+    """``Path.read_bytes`` that, on Windows, waits out an in-flight replace.
+
+    Args:
+        path: The file to read.
+        regular_only: Refuse, without reading it, a *path* that is no
+            regular file.  For a file the user keeps (``config.json``,
+            a shell RC): a named pipe there has no writer, and a plain
+            ``open`` of it never returns.
+
+    Returns:
+        The file's bytes.
+
+    Raises:
+        OSError: As :func:`read_waiting_for_writer`; with *regular_only*
+            also (``EINVAL``) a pipe, a device or a socket at *path*.
+    """
+    return read_waiting_for_writer(path, _read_regular_file if regular_only else Path.read_bytes)
+
+
 def _publish_in_flight(path: Path) -> bool:
-    """Whether a staged file of *path* (:func:`_staging_prefix`) sits next to it.
+    """Whether a write of *path* stands staged (:func:`_staging_path`), about to be published.
 
     :func:`atomic_write_text` stages under that name and publishes with
     ``os.replace``; the sibling exists exactly while a write is between
-    the two.  A literal prefix comparison, not a glob: ``[`` and ``*``
-    are legal in file names.
+    the two.  A *path* that is a link is published in place by a writer
+    that replaces the link, and by one that follows it beside the file
+    it names, under that file's name: both places are looked at.
 
     Args:
         path: The file a write may be about to publish.
 
     Returns:
-        ``True`` when such a sibling exists (``False`` when the directory
-        itself cannot be listed).
+        ``True`` when such a staged file exists (a directory that cannot
+        be listed holds none).
+    """
+    if _staged_beside(path):
+        return True
+    return os.path.islink(path) and _staged_beside(Path(os.path.realpath(path)))
+
+
+# What :func:`_staging_path` appends to the prefix: ``os.urandom(8).hex()``.
+_STAGED_SUFFIX_RE = re.compile(r"[0-9a-f]{16}")
+
+
+def _staged_beside(path: Path) -> bool:
+    """Whether the directory of *path* holds a staging file of that name.
+
+    The whole name is compared: :func:`_staging_prefix`, literally (no
+    glob: ``[`` and ``*`` are legal in file names) and in the case the
+    file system tells names apart by, then the 16 random hex digits.
+    Its beginning alone, ``.<name>-``, also matched a file that only
+    begins like a staged one (``.jobs.json-backup``, the staged file of
+    ``jobs.json-old``), and a missing ``jobs.json`` was then read again
+    for the whole budget.
     """
     prefix = _staging_prefix(path)
+    folded, cut = os.path.normcase(prefix), len(prefix)
     try:
-        return any(name.startswith(prefix) for name in os.listdir(path.parent))
+        names = os.listdir(path.parent)
     except OSError:
         return False
+    return any(
+        os.path.normcase(name[:cut]) == folded and _STAGED_SUFFIX_RE.fullmatch(name, cut)
+        for name in names
+    )
 
 
 def read_text_waiting_for_writer(path: Path, errors: str = "strict") -> str:
@@ -409,6 +528,30 @@ def read_text_waiting_for_writer(path: Path, errors: str = "strict") -> str:
     """
     text = read_bytes_waiting_for_writer(path).decode("utf-8", errors=errors)
     return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def read_bytes_if_file(path: Path) -> bytes | None:
+    """Return the bytes of the regular file at *path*, ``None`` when there is none.
+
+    The read itself finds out whether the file is there
+    (:func:`read_bytes_waiting_for_writer`): a look at the path first
+    would miss the file while Windows publishes an update of it (the
+    name is absent for a moment, which the read waits out) and would
+    leave a file deleted after the look to raise.  Anything else at the
+    path (a directory, a pipe, which is not opened to wait on) is no
+    file either.
+
+    Raises:
+        OSError: The file is there and cannot be read.
+    """
+    try:
+        return read_bytes_waiting_for_writer(path, regular_only=True)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        if path.is_file():
+            raise
+        return None
 
 
 def _make_writable_and_retry(
@@ -464,9 +607,16 @@ def rmtree_force(path: str | Path) -> None:
 
 
 def _staging_prefix(target: Path) -> str:
-    """Return ``.<name>-``, the start of the name of every staging file of *target*.
+    """Return ``.<name>-<16 hex digits>``, the start of the name of every staging file of *target*.
 
-    The name is cut, at a character, so that the prefix and the 32 hex
+    The digits are a digest of the name, in the case the file system
+    tells names apart by: they tell the staging files of *target* from
+    those of every other file where the name before them, which is cut,
+    does not.  The staged file of a neighbour whose long name is cut to
+    the same was taken for one of *target*, and a dangling link to
+    *target* was then written through instead of replaced.
+
+    The name is cut, at a character, so that the prefix and the 16 hex
     digits :func:`_staging_path` appends fit the 255 bytes a file name
     may have: the whole name plus 34 characters refused a target whose
     own name is legal but longer than 221 bytes.
@@ -484,16 +634,18 @@ def _staging_prefix(target: Path) -> str:
         folder = os.path.abspath(target.parent).encode("utf-16-le", "surrogatepass")
         room = max(259 - len(folder) // 2 - 35, 0)
         name = name.encode("utf-16-le")[: 2 * room].decode("utf-16-le", "ignore")
-    return f".{name}-"
+    digest = hashlib.sha256(os.fsencode(os.path.normcase(target.name))).hexdigest()[:16]
+    return f".{name}-{digest}"
 
 
 def _staging_path(target: Path) -> str:
     """Return a unique sibling name under which *target*'s new content is staged.
 
-    :func:`_staging_prefix` and 128 random bits.  Only the name is
-    chosen here.  The caller creates the file with :func:`_write_staged`
-    inside the ``try`` that removes it, so an exception raised as the
-    file is created still finds its name.
+    :func:`_staging_prefix` and 64 random bits: ``.<name>-<32 hex
+    digits>`` in all.  Only the name is chosen here.  The caller creates
+    the file with :func:`_write_staged` inside the ``try`` that removes
+    it, so an exception raised as the file is created still finds its
+    name.
 
     The name is a ``str`` and the caller's cleanup begins with
     ``os.unlink`` of it.  A task's Stop is raised only at a check point
@@ -523,7 +675,7 @@ def _staging_path(target: Path) -> str:
     ``FileNotFoundError``.  The name is spelled in the extended-length
     form there, which the limit of a path does not apply to.
     """
-    staged = str(target.parent / (_staging_prefix(target) + uuid.uuid4().hex))
+    staged = str(target.parent / (_staging_prefix(target) + os.urandom(8).hex()))
     if os.name == "nt":
         staged = _past_max_path(staged)
     return staged
@@ -663,13 +815,10 @@ def substitute_prompt_args(template: str, arguments: dict[str, str] | None) -> s
 def _is_secret_config_field(name: str) -> bool:
     """Return True for config field names holding credentials.
 
-    ``WORKSPACE_ID`` covers ``ANTHROPIC_WORKSPACE_ID``: not a key itself,
-    but account-identifying and managed alongside the API keys, so it must
-    not be serialized into trajectories either.  The ``AWS_`` fields are
-    the Bedrock credentials (bearer token, access key pair, session
-    token); ``AWS_REGION`` is not a secret but travels with them.
-    ``CLAUDE_CODE_OAUTH_TOKEN`` and ``CODEX_ACCESS_TOKEN`` are the
-    subscription credentials of the ``cc/`` and ``codex/`` models.
+    The ``AWS_`` fields are the Bedrock credentials (bearer token, access
+    key pair, session token); ``AWS_REGION`` is not a secret but travels
+    with them.  ``CLAUDE_CODE_OAUTH_TOKEN`` and ``CODEX_ACCESS_TOKEN`` are
+    the subscription credentials of the ``cc/`` and ``codex/`` models.
 
     Args:
         name: The config field name to classify.
@@ -679,7 +828,6 @@ def _is_secret_config_field(name: str) -> bool:
     """
     return (
         "API_KEY" in name
-        or "WORKSPACE_ID" in name
         or name.startswith("AWS_")
         or name in ("CLAUDE_CODE_OAUTH_TOKEN", "CODEX_ACCESS_TOKEN")
     )
@@ -712,32 +860,6 @@ def coerce_bool(value: bool | str) -> bool:
     if isinstance(value, str):
         return value.lower() in ("true", "1", "yes")
     return bool(value)
-
-
-def optional_module(name: str) -> Any:
-    """Import module *name*, or return None when this installation ships without it.
-
-    A release may leave modules of the repository out.  The code that is
-    released imports such a module through this function and runs without
-    it: an ``import`` statement would fail there, at run time and in the
-    type check.
-
-    Only the absence of *name* itself, or of a package it is in, reads as
-    "not shipped".  A module that is there and cannot import something it
-    needs raises, as an ``import`` statement would.
-
-    Args:
-        name: The dotted name of the module.
-
-    Returns:
-        The module, or None when it is not part of this installation.
-    """
-    try:
-        return importlib.import_module(name)
-    except ModuleNotFoundError as error:
-        if error.name and (name == error.name or name.startswith(error.name + ".")):
-            return None
-        raise
 
 
 _HTML_TAG_RE = re.compile(

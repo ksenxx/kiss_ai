@@ -224,11 +224,45 @@ function testARefusedFetchIsAskedAgain() {
   console.log('  ok - a refused fetch is asked again once the machine answers');
 }
 
+function testAFetchLostWithItsConnectionIsAskedAgain() {
+  // W3 audit 2026-12-13: the answer to a fetch that went out on a
+  // connection that died never comes.  The pictures stayed "on their
+  // way" for ever, and the welcome screen of the machine without any.
+  const {win, posted} = makePage();
+  // The daemon goes away and comes back, the transport still owing it
+  // *unconfirmed*; its `ready` fan-out reports the machines again.
+  const reconnect = unconfirmed => {
+    send(win, {type: 'daemonStatus', connected: false, reconnecting: true});
+    send(win, {type: 'daemonStatus', connected: true, unconfirmed});
+    machines(win, {brand: LOOP});
+  };
+  machines(win, {brand: LOOP});
+  pickMachine(win, 'box');
+  assert.strictEqual(asked(posted).length, 1);
+  // A fetch the transport has yet to send (posted as the socket was
+  // closing) is answered on the new connection: not asked twice.
+  reconnect([{type: 'getBrandLogos', machine: 'box'}]);
+  assert.strictEqual(asked(posted).length, 1);
+  // One that went out before the drop is not: asked again, and shown
+  // (an entry that is no command is passed over, as everywhere).
+  reconnect([null, {type: 'ready'}, {type: 'getBrandLogos', machine: 'other'}]);
+  assert.strictEqual(asked(posted).length, 2, 'BUG - awaited for ever');
+  send(win, {type: 'brandLogos', machine: 'box', ...LOOP_LOGOS});
+  assert.deepStrictEqual(greeting(win), {...LOOP_GREETING, ...LOOP_LOGOS});
+  // The pictures that came are kept through the next outage.
+  reconnect();
+  assert.strictEqual(asked(posted).length, 2);
+  assert.deepStrictEqual(greeting(win), {...LOOP_GREETING, ...LOOP_LOGOS});
+  win.close();
+  console.log('  ok - a fetch lost with its connection is asked again; one still owed or answered is not');
+}
+
 function main() {
   testAChatOnAMachineGreetsWithItsBrand();
   testAMachineWithTheSamePicturesOrNoBrand();
   testPicturesAreFetchedForAWelcomeScreenOnScreen();
   testARefusedFetchIsAskedAgain();
+  testAFetchLostWithItsConnectionIsAskedAgain();
   console.log('welcomeBrand: all tests passed');
 }
 

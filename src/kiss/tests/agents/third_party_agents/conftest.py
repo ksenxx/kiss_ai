@@ -48,6 +48,8 @@ FAKE_SIGNAL_LINK_CLI = """#!/usr/bin/env python3
 # Scripted stand-in for signal-cli: ``link`` prints the provisioning URI,
 # waits for the phone (a marker file), then announces the linked account.
 import os
+import signal
+import subprocess
 import sys
 import time
 
@@ -59,16 +61,44 @@ def marker(name):
     return os.path.exists(os.path.join(state_dir, name))
 
 
+def mark(name):
+    open(os.path.join(state_dir, name), "w").close()
+
+
+def ended(*_):
+    mark("orphan-ended")
+    os._exit(0)
+
+
+if args[:1] == ["left-behind"]:
+    # What a launcher can leave behind (the marker "orphan"): a process of
+    # its group that holds its output open, outlives it, and records its
+    # pid and the SIGTERM that ends it (Windows ends it without a signal).
+    signal.signal(signal.SIGTERM, ended)
+    with open(os.path.join(state_dir, "orphan-pid"), "w") as fh:
+        fh.write(str(os.getpid()))
+    mark("orphan-ready")
+    time.sleep(60)
+    sys.exit(0)
 if args[:1] == ["link"]:
     if args[1:2] != ["-n"]:
         print("expected -n", file=sys.stderr)
         sys.exit(2)
     with open(os.path.join(state_dir, "device-name"), "w") as fh:
         fh.write(args[2] + "\\n")
+    with open(os.path.join(state_dir, "pid"), "w") as fh:
+        fh.write(str(os.getpid()))
     if marker("no-uri"):
         print("Failed to link", file=sys.stderr)
         sys.exit(3)
-    print("sgnl://linkdevice?uuid=abc-123&pub_key=BQ%2Fkey", flush=True)
+    if marker("orphan"):
+        subprocess.Popen([sys.executable, os.path.abspath(sys.argv[0]), "left-behind"])
+        while not marker("orphan-ready"):
+            time.sleep(0.05)
+    uri = "sgnl://linkdevice?uuid=abc-123&pub_key=BQ%2Fkey"
+    if marker("long-uri"):
+        uri += "A" * 4000  # more than a QR code holds
+    print(uri, flush=True)
     if marker("noisy"):
         sys.stderr.write("x" * 2097152)
         sys.stderr.flush()

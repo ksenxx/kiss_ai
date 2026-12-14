@@ -270,6 +270,19 @@ class TestSaveConfigRemotePassword(_ServerCase):
         save_config({"remote_password": self.new_password})
         await self._assert_shut_out(silent)
 
+    async def test_a_session_whose_password_changed_counts_as_gone_at_once(self) -> None:
+        """It is written nothing from then on, a poll before the watch closes it.
+
+        So what must reach whoever asked before the daemon acts on it
+        (a machine says that it restarts, and then does) did not reach
+        this session: the printer says that it is not connected.
+        """
+        await self._authed()
+        endpoint = next(iter(self._server._password_sessions))
+        self.assertTrue(self._server._printer.is_connected(endpoint))
+        save_config({"remote_password": self.new_password})
+        self.assertFalse(self._server._printer.is_connected(endpoint))
+
     # A later part is held back by the bytes the reader's kernel has
     # not taken, which the daemon can count on Linux and macOS only;
     # elsewhere the whole frame may be written before the password changes.

@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
+import socket
 import sys
 import tempfile
 import threading
@@ -29,10 +30,14 @@ import time
 from pathlib import Path
 from unittest import IsolatedAsyncioTestCase
 
+from kiss.agents.sorcar import local_endpoint, sea_commands
 from kiss.agents.sorcar.mcp_servers import MCPManager, MCPServerConfig
+from kiss.core import browser_handoff
 from kiss.core.processes import pid_alive
+from kiss.server import user_browser
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.server.conftest import redirect_persistence, restore_persistence
+from kiss.tests.server.pause import Pause
 
 URL_CONTENT = '{"local": "http://localhost:1", "remote": "https://canonical.example"}\n'
 
@@ -100,6 +105,114 @@ class PrivateStopKeepsUrlFileTest(IsolatedAsyncioTestCase):
         self.assertNotEqual(self.url_file.read_text(encoding="utf-8"), URL_CONTENT)
         await server.stop_async()
         self.assertFalse(self.url_file.exists())
+
+    async def test_a_second_start_binds_no_second_listener(self) -> None:
+        """A server that serves is started once: a stop leaves no listener of it.
+
+        Every start bound a listener of its own and kept the handle of
+        the last one alone, so the stop closed that one and the others
+        served on, on ports nothing knew any more.
+        """
+        for start, other in (
+            ("start_private_async", "start_async"), ("start_async", "start_private_async"),
+        ):
+            server = self._server()
+            await getattr(server, start)()
+            listener, port, private = server._ws_server, server.port, server._local_only
+            # Again, and as the other kind of server: it stays the one it is.
+            await asyncio.gather(getattr(server, start)(), getattr(server, other)())
+            self.assertIs(server._ws_server, listener, start)
+            self.assertEqual((server.port, server._local_only), (port, private), start)
+            await server.stop_async()
+            with self.assertRaises(OSError, msg=start):
+                socket.create_connection(("127.0.0.1", port), timeout=2).close()
+
+    async def test_stop_keeps_what_another_daemon_installed_for_the_process(self) -> None:
+        """A server that installed nothing for the process takes nothing of it down.
+
+        The browser hand-offs and the SEA-registry watcher are the
+        process's, installed by the start of the public daemon.  The
+        stop of a private daemon, and of a server never started, took
+        them down with the public daemon still serving: its sign-in
+        pages went to the default browser and it noticed no new SEA
+        command any more.  So did a public start on the serving
+        daemon's port, which registered its own before it bound nothing.
+        """
+        public = self._server()
+        await public.start_async()
+        try:
+            for started in (True, False):
+                other = RemoteAccessServer(
+                    host="127.0.0.1",
+                    port=0,
+                    url_file=self.tmp / "other-url.json",
+                    local_endpoint_file=self.tmp / "other-local.json",
+                    work_dir=str(self.tmp),
+                )
+                if started:
+                    await other.start_private_async()
+                await other.stop_async()
+                self.assertIs(user_browser._daemon, public.user_browser, started)
+                self.assertIsNotNone(browser_handoff._browser_tab_opener, started)
+                watcher = sea_commands._watcher_thread
+                self.assertTrue(watcher is not None and watcher.is_alive(), started)
+            late = RemoteAccessServer(
+                host="127.0.0.1",
+                port=public.port,
+                url_file=self.tmp / "other-url.json",
+                local_endpoint_file=self.tmp / "other-local.json",
+                work_dir=str(self.tmp),
+            )
+            with self.assertRaises(SystemExit):  # "cannot bind": the port is the public daemon's
+                await late.start_async()
+            self.assertIs(user_browser._daemon, public.user_browser)
+            self.assertEqual(
+                browser_handoff._browser_tab_opener,
+                public._agent_server.browser_tabs.open_for_user,
+            )
+            watcher = sea_commands._watcher_thread
+            self.assertTrue(watcher is not None and watcher.is_alive())
+        finally:
+            await public.stop_async()
+        # The daemon that installed them takes them down.
+        self.assertIsNone(user_browser._daemon)
+        self.assertIsNone(browser_handoff._browser_tab_opener)
+        self.assertIsNone(sea_commands._watcher_thread)
+
+    async def test_stop_overtaken_by_the_next_daemon_keeps_that_daemons_handoffs(self) -> None:
+        """A daemon whose stop the next daemon on its port overtook unregisters nothing of it.
+
+        The stopping daemon has closed its listener and is about to
+        remove its endpoint file (held there by a :class:`Pause` hook)
+        when the process's next daemon binds the port and registers
+        its own browser hand-offs.  The first one, which had registered
+        some once, then took them down.
+        """
+        first = self._server()
+        await first.start_async()
+        with Pause(local_endpoint.remove_endpoint_if_owned.__code__, lambda local: True) as held:
+            stopping = asyncio.ensure_future(first.stop_async())
+            self.assertTrue(await asyncio.to_thread(held.paused.wait, 30))
+            successor = RemoteAccessServer(
+                host="127.0.0.1",
+                port=first.port,
+                url_file=self.tmp / "other-url.json",
+                local_endpoint_file=self.tmp / "other-local.json",
+                work_dir=str(self.tmp),
+            )
+            await successor.start_async()
+            try:
+                held.release()
+                await stopping
+                self.assertIs(user_browser._daemon, successor.user_browser)
+                self.assertEqual(
+                    browser_handoff._browser_tab_opener,
+                    successor._agent_server.browser_tabs.open_for_user,
+                )
+            finally:
+                await successor.stop_async()
+        self.assertIsNone(user_browser._daemon)
+        self.assertIsNone(browser_handoff._browser_tab_opener)
 
     async def test_stop_without_mcp_use_builds_no_mcp_manager(self) -> None:
         """D1-F2: the shutdown path disconnects only an EXISTING MCP manager.

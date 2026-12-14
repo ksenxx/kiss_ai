@@ -82,6 +82,7 @@ class _Runner(_TaskRunnerMixin):
         self._tab_chat_views: dict[str, str] = {}
         self._tab_opened_task_ids: dict[str, str] = {}
         self._default_model = "m0"
+        self._admission = object()  # the label a server gives the runs it admits
 
 
 class _CancelVerdict:

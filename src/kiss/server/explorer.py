@@ -25,6 +25,7 @@ from __future__ import annotations
 import ctypes
 import functools
 import heapq
+import operator
 import os
 import re
 import stat
@@ -94,9 +95,9 @@ GIT_LOG_DEFAULT_LIMIT = 50
 GIT_LOG_MAX_LIMIT = 500
 """Hard cap on the commits one ``gitLog`` reply may carry."""
 
-_CONFLICT_CODES: frozenset[str] = frozenset(
-    {"DD", "AU", "UD", "UA", "DU", "AA", "UU"}
-)
+_STATUS_FIELDS_BEFORE_PATH = {"1": 7, "2": 8, "u": 9}
+"""Fields between the kind and the path of a ``git status --porcelain=v2``
+entry: a changed path, a renamed or copied one, a conflict."""
 
 _SHA_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 """A full object name (SHA-1, or SHA-256 for such repositories)."""
@@ -487,7 +488,14 @@ def git_status(work_dir: str) -> dict[str, Any]:
         ``{"path", "name", "head", "branch", "detached", "current",
         "changes"}`` with the same change rows; a worktree whose
         status cannot be read carries ``"error"`` instead of
-        ``changes``.  On failure ``{"error": <message>}``.
+        ``changes``.  A worktree's ``head``, ``branch``, ``detached``
+        and ``changes`` (and the reply's ``branch`` and ``changes``,
+        the current worktree's) are what ONE ``git status`` read, so a
+        checkout or a commit landing during the poll never puts the
+        changes of one commit under another.  (The one thing ``git
+        status`` cannot tell, a branch named ``(detached)`` from a
+        detached HEAD, ``git worktree list`` tells for the same
+        commit.)  On failure ``{"error": <message>}``.
     """
     repo = repo_root(work_dir)
     if not repo:
@@ -495,103 +503,135 @@ def git_status(work_dir: str) -> dict[str, Any]:
     status = _porcelain_status(repo)
     if status.returncode != 0:
         return {"error": status.stderr.strip() or "git status failed"}
-    # symbolic-ref names the branch even before its first commit (an
-    # unborn branch has no commit for rev-parse to resolve); a detached
-    # HEAD has no symbolic ref, and rev-parse then reports "HEAD".
-    branch = _git("symbolic-ref", "--short", "-q", "HEAD", cwd=repo)
-    if branch.returncode != 0:
-        branch = _git("rev-parse", "--abbrev-ref", "HEAD", cwd=repo)
-    branch_name = _chomp(branch.stdout) if branch.returncode == 0 else ""
-    changes = parse_porcelain_status(status.stdout, repo)
+    current = parse_porcelain_status(status.stdout, repo)
     worktrees = git_worktrees(repo)
     for wt in worktrees:
         if wt["current"]:
-            wt["changes"] = changes
+            current = _on_its_branch(wt, current)
+            wt.update(current)
             continue
         other = _porcelain_status(wt["path"])
         if other.returncode != 0:
             wt["error"] = other.stderr.strip() or "git status failed"
             continue
-        wt["changes"] = parse_porcelain_status(other.stdout, wt["path"])
+        wt.update(_on_its_branch(wt, parse_porcelain_status(other.stdout, wt["path"])))
     return {
         "repo": repo,
-        "branch": branch_name,
-        "changes": changes,
+        "branch": "HEAD" if current["detached"] else current["branch"],
+        "changes": current["changes"],
         "worktrees": worktrees,
     }
 
 
+# What ``git status`` prints as the branch of a detached HEAD.
+_DETACHED = "(detached)"
+
+
+def _on_its_branch(wt: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+    """Tell a branch named ``(detached)`` from a detached HEAD in *state*.
+
+    *state* is what ``git status`` read in worktree *wt*.  ``(detached)``
+    is a legal branch name, and ``git status`` prints the same line for
+    a HEAD on that branch as for a detached one; ``git worktree list``
+    (the row *wt*) tells the two apart.  Its word counts only for the
+    commit the status read, so a checkout landing between the two
+    reads puts no branch on another commit.
+    """
+    if state["detached"] and wt["branch"] == _DETACHED and wt["head"] == state["head"]:
+        return {**state, "branch": _DETACHED, "detached": False}
+    return state
+
+
 def _porcelain_status(worktree: str) -> subprocess.CompletedProcess[str]:
-    """Run ``git status --porcelain=v1 -z`` in *worktree* without taking ``index.lock``.
+    """Run ``git status --porcelain=v2 --branch -z`` in *worktree* without taking ``index.lock``.
 
     A plain ``git status`` refreshes stale index entries and writes the
     index back under ``index.lock``; from this background poll that
     lock would make a task's concurrent ``git add`` or ``git commit``
     in the same worktree fail with "index.lock: File exists".
     ``--no-optional-locks`` skips the write (the output is the same).
+    ``--branch`` has the one git name HEAD's commit and branch beside
+    the changes; ``--no-ahead-behind`` spares it the walk that counts
+    the commits between the branch and its upstream.
     """
     return _git(
-        "--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all",
+        "--no-optional-locks", "status", "--porcelain=v2", "--branch", "--no-ahead-behind",
+        "-z", "--untracked-files=all",
         cwd=worktree,
     )
 
 
-def parse_porcelain_status(text: str, repo: str) -> list[dict[str, Any]]:
-    """Parse ``git status --porcelain=v1 -z`` output into change rows.
+def parse_porcelain_status(text: str, repo: str) -> dict[str, Any]:
+    """Parse ``git status --porcelain=v2 --branch -z`` output: one worktree's state.
 
     Args:
         text: The NUL-separated porcelain output.
-        repo: Absolute repository root used to build ``absPath``.
+        repo: Absolute worktree root used to build ``absPath``.
 
     Returns:
-        Change rows as described by :func:`git_status`, in git's order,
-        merge conflicts first within the same entry.
+        ``{"head", "branch", "detached", "changes"}``: the commit HEAD
+        names (``""`` before the first commit), the short branch name
+        (``""`` when detached, which git prints as ``(detached)``; a
+        branch of that name reads the same, and :func:`git_status`
+        tells the two apart) and
+        the change rows described by :func:`git_status`: the tracked
+        paths in path order, then the untracked ones.
     """
+    state: dict[str, Any] = {"head": "", "branch": "", "detached": False}
+    tracked: list[dict[str, Any]] = []
+    untracked: list[dict[str, Any]] = []
     tokens = text.split("\0")
-    changes: list[dict[str, Any]] = []
     i = 0
     while i < len(tokens):
-        token = tokens[i]
+        kind, _, rest = tokens[i].partition(" ")
         i += 1
-        if len(token) < 4:
+        if kind == "#":
+            label, _, value = rest.partition(" ")
+            if label == "branch.oid":
+                state["head"] = "" if value == "(initial)" else value
+            elif label == "branch.head":
+                state["detached"] = value == _DETACHED
+                state["branch"] = "" if state["detached"] else value
             continue
-        code = token[:2]
-        path = token[3:]
+        if kind == "?":
+            untracked.append(_change_row(rest, str(Path(repo) / rest), "U", "changes", ""))
+            continue
+        if kind not in _STATUS_FIELDS_BEFORE_PATH:
+            continue  # the empty token after the last NUL
+        fields = rest.split(" ", _STATUS_FIELDS_BEFORE_PATH[kind])
+        path = fields[-1]
+        abs_path = str(Path(repo) / path)
+        if kind == "u":
+            tracked.append(_change_row(path, abs_path, "!", "merge", ""))
+            continue
         orig_path = ""
-        if code[0] in "RC" or code[1] in "RC":
+        if kind == "2" and i < len(tokens):
             # A rename/copy entry is followed by the original path as
             # its own NUL-terminated token.
-            if i < len(tokens):
-                orig_path = tokens[i]
-                i += 1
-        abs_path = str(Path(repo) / path)
-        if code in _CONFLICT_CODES:
-            changes.append(
-                _change_row(path, abs_path, "!", "merge", orig_path)
-            )
-            continue
-        if code == "??":
-            changes.append(_change_row(path, abs_path, "U", "changes", ""))
-            continue
-        index_code, tree_code = code[0], code[1]
+            orig_path = tokens[i]
+            i += 1
+        index_code, tree_code = fields[0][:1], fields[0][1:2]
         # Only the side that IS the rename/copy carries the original
         # path: for ``RM`` the staged row is the rename, the unstaged
         # row is a plain modification of the new name.
-        if index_code != " ":
-            changes.append(
+        if index_code != ".":
+            tracked.append(
                 _change_row(
                     path, abs_path, index_code, "staged",
                     orig_path if index_code in "RC" else "",
                 )
             )
-        if tree_code != " ":
-            changes.append(
+        if tree_code != ".":
+            tracked.append(
                 _change_row(
                     path, abs_path, tree_code, "changes",
                     orig_path if tree_code in "RC" else "",
                 )
             )
-    return changes
+    # Git lists the conflicts after the other tracked paths.
+    tracked.sort(key=operator.itemgetter("path"))
+    state["changes"] = tracked + untracked
+    return state
 
 
 def _change_row(
@@ -641,13 +681,17 @@ def git_log(
     if not repo:
         return {"error": f"Not a git repository: {work_dir}"}
     limit = max(1, min(int(limit), GIT_LOG_MAX_LIMIT))
-    head = _git("rev-parse", "--verify", "--quiet", "HEAD", cwd=repo)
-    if head.returncode != 0 and (head.returncode != 1 or head.stderr.strip()):
-        # --verify --quiet exits 1 silently when HEAD names nothing (an
-        # unborn branch, handled below).  Any other failure is real.
-        return {"error": head.stderr.strip() or "git rev-parse HEAD failed"}
-    head_sha = _chomp(head.stdout) if head.returncode == 0 else ""
     worktrees = git_worktrees(repo)
+    # The reply's head is the current worktree's row's: read on its own
+    # it named another commit than the row whenever one landed between
+    # the two reads.
+    head_sha = next((wt["head"] for wt in worktrees if wt["current"]), "")
+    if not head_sha:
+        head = _git("rev-parse", "--verify", "--quiet", "HEAD", cwd=repo)
+        if head.returncode != 0 and (head.returncode != 1 or head.stderr.strip()):
+            # --verify --quiet exits 1 silently when HEAD names nothing (an
+            # unborn branch, handled below).  Any other failure is real.
+            return {"error": head.stderr.strip() or "git rev-parse HEAD failed"}
     # Every worktree head is a start of the walk -- the current one
     # first.  An unborn worktree (head "") contributes nothing; when
     # all of them are unborn the graph is empty.
@@ -1040,10 +1084,13 @@ def _blob_text(repo: str, spec: str) -> tuple[str | None, bool, str]:
     Returns ``(text, truncated, "")`` for a text blob (at most
     :data:`GIT_SHOW_MAX_BYTES` of it, ``truncated`` when there was
     more), ``(None, False, "")`` when the path does not exist at that
-    revision, and ``(None, False, <message>)`` for a binary blob or any
-    other git failure.  Streamed: a 1 GiB blob costs the daemon the
-    cap, not the blob.
+    revision or is a folder there, and ``(None, False, <message>)``
+    for a binary blob or any other git failure.  Streamed: a 1 GiB
+    blob costs the daemon the cap, not the blob.
     """
+    if _git("cat-file", "-t", spec, cwd=repo).stdout == "tree\n":
+        # ``git show`` would print the folder's listing as the file's text.
+        return None, False, ""
     # A missing path is told from a failure by git's message, which only
     # the C locale keeps untranslated.
     text, truncated, err = _git_head("show", spec, cwd=repo, env={"LC_ALL": "C"})
@@ -1121,7 +1168,9 @@ def _worktree_file_text(repo: str, path: str) -> tuple[str | None, bool, str]:
             raise
         with fh:
             data = fh.read(GIT_SHOW_MAX_BYTES + 1)
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
+        # Not a directory: a parent of *path* is a file (or a link) now,
+        # so git reports the file under it deleted.
         return None, False, ""
     except OSError as exc:
         return None, False, f"Cannot read {path}: {exc}"

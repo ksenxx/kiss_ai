@@ -35,7 +35,6 @@ from kiss.agents.seas.base.base_sea import (
 from kiss.agents.seas.bestrouter import bestrouter_sea
 from kiss.agents.seas.git_extract_knowledge import git_extract_knowledge_sea
 from kiss.agents.seas.merge import merge_sea
-from kiss.agents.seas.rsi7d import rsi7d_sea
 from kiss.agents.sorcar import persistence
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.sea_commands import evaluate_sea
@@ -134,10 +133,10 @@ class _RestatingSea(BaseSea):
     """Adds the prompts of the bundled SEAs that restate the cadence, as each of them does."""
 
     def system_prompt(self, system_prompt: str) -> str:
-        """Append the four prompts to *system_prompt*."""
+        """Append the three prompts to *system_prompt*."""
         return super().system_prompt(system_prompt) + "".join(
             module.SYSTEM_PROMPT
-            for module in (bestrouter_sea, merge_sea, rsi7d_sea, git_extract_knowledge_sea)
+            for module in (bestrouter_sea, merge_sea, git_extract_knowledge_sea)
         )
 
 
@@ -146,12 +145,12 @@ def test_summaries_off_leaves_no_tool_no_reminder_and_no_debt(
 ) -> None:
     """Off, a twelve-step run under a SEA that restates the rule is never asked for a summary.
 
-    On, the same SEA's prompt names the tool in each of the five
-    reminders its four prompts hold; off, none names it, the reminders'
-    neighbours are still there, no request offers the tool and no tool
-    result carries the note of the root layer.  The run's settings event
-    records that it was made without summaries (what rsi7d reads before
-    it reports one as missing, see ``test_rsi7d_sea.py``).
+    On, the same SEA's prompt names the tool in each of the four
+    reminders its three prompts hold (five times in all); off, none names
+    it, the reminders' neighbours are still there, no request offers the
+    tool and no tool result carries the note of the root layer.  The run's
+    settings event records that it was made without summaries (what a
+    reader of the history checks before it reports one as missing).
     """
     named = re.compile(r"`summary(?:\(\.\.\.\))?`")
     run = evaluate_sea([_RestatingSea()], "count to twelve with Bash")
@@ -173,7 +172,8 @@ def test_summaries_off_leaves_no_tool_no_reminder_and_no_debt(
     system = system_message(requests[0])
     assert not named.search(system)
     assert "`<scratch dir>/` files before composing." in system  # bestrouter's rule before its own
-    assert "- In a worktree, never put a main-checkout path" in system  # rsi7d's rule after its own
+    # git_extract_knowledge's rule after its own
+    assert "- The final `finish` summary is HTML" in system
     results = tool_results(requests[-1])
     assert len(results) == 12 and "step-12" in results[11], results
     assert not [r for r in results if "A summary is due" in r], results

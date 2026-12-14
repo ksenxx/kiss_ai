@@ -2,7 +2,7 @@
 
 ``KISSAgent._execute_step`` emits one ``llm_call`` event per model call
 with the call's own tokens, USD cost and duration; ``JsonPrinter``
-broadcasts and records it; and the autorouter SEA's
+broadcasts and records it; and the autorouter SEAs'
 ``observed_call_costs`` tool aggregates the persisted events per model.
 The model here is a scripted stand-in (the repository's pattern for
 driving ``_execute_step`` without a network call); everything else —
@@ -22,7 +22,7 @@ from typing import Any
 import pytest
 
 import kiss.agents.sorcar.persistence as th
-from kiss.agents.seas.autorouter.autorouter_sea import observed_call_costs
+from kiss.agents.seas.tier_routing import observed_call_costs
 from kiss.core.kiss_agent import KISSAgent
 from kiss.core.models.model import (
     WHISPER_USD_PER_SECOND,

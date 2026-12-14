@@ -20,6 +20,11 @@ The whole chain, with nothing stubbed between its parts:
 In the second case the installer that deferred is still finishing when the
 task ends: it holds the update lock, and the restart waits for it.
 
+The last test is about an update a run leaves to kiss-web whole
+(``leave_update_to_kiss_web``): the script that makes it is started by the
+daemon its endpoint file names, which is how the run knows it for
+kiss-web's own.
+
 The sandbox has no ``systemctl``, ``launchctl``, ``lsof`` or ``fuser``, so
 the installer takes its detached-process branch and stops nothing; the
 daemon subprocess is killed at the end.
@@ -113,17 +118,14 @@ def sandbox(tmp_path: Path):
         box.kill_daemons()
 
 
-@pytest.mark.parametrize("installer_still_running", [False, True])
-def test_a_deferred_restart_finishes_once_the_task_is_done(
-    sandbox: Sandbox, installer_still_running: bool,
-) -> None:
-    project = sandbox.project()
+def _start_daemon(sandbox: Sandbox, release: Path) -> subprocess.Popen[bytes]:
+    """Start a real kiss-web of the sandbox's home, busy until *release* exists.
+
+    It is ready once ``daemon-ready`` is in its state directory.
+    """
     sandbox.uname("Linux")
     # install.sh refuses to run without curl; a restart never calls it.
     sandbox.stub("curl", "exit 22\n")
-    kiss_home = sandbox.home / ".kiss"
-    record = kiss_home / ".kiss-web.restart-pending"
-    release = sandbox.root / "release"
     # What the real install.sh needs on PATH beyond the block's tools.
     tools = sandbox.root / "installer-tools"
     tools.mkdir()
@@ -139,11 +141,23 @@ def test_a_deferred_restart_finishes_once_the_task_is_done(
         "KISS_WEB_PORT": str(sandbox.port),
         "LANG": "C",
     }
-    daemon = subprocess.Popen(
-        [sys.executable, "-c", DAEMON, str(kiss_home), str(release), str(cert), str(key)],
+    return subprocess.Popen(
+        [sys.executable, "-c", DAEMON, str(sandbox.home / ".kiss"), str(release), str(cert),
+         str(key)],
         env=env, cwd=sandbox.workdir, stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL, stderr=(sandbox.root / "daemon.log").open("wb"),
     )
+
+
+@pytest.mark.parametrize("installer_still_running", [False, True])
+def test_a_deferred_restart_finishes_once_the_task_is_done(
+    sandbox: Sandbox, installer_still_running: bool,
+) -> None:
+    project = sandbox.project()
+    kiss_home = sandbox.home / ".kiss"
+    record = kiss_home / ".kiss-web.restart-pending"
+    release = sandbox.root / "release"
+    daemon = _start_daemon(sandbox, release)
     holder: subprocess.Popen[bytes] | None = None
     fingerprint = kiss_home / ".kiss-web.fingerprint"
     locked, unlock = sandbox.root / "locked", sandbox.root / "unlock"
@@ -197,5 +211,42 @@ def test_a_deferred_restart_finishes_once_the_task_is_done(
         if holder is not None:
             holder.kill()
             holder.wait()
+        daemon.kill()
+        daemon.wait()
+
+
+def test_kiss_web_starts_the_update_left_to_it_as_the_process_its_endpoint_names(
+    sandbox: Sandbox,
+) -> None:
+    """The script that makes an update left to kiss-web is told the pid of the daemon it finds.
+
+    ``install.sh`` takes a run for kiss-web's own when the daemon that
+    answers it is the process that started the run.  The real probe, the
+    endpoint file of a real kiss-web and its deferred-restart loop agree
+    on that process here; the installer the script runs is a stand-in
+    that writes its arguments down.
+    """
+    python = sandbox.project() / ".venv/bin/python"
+    kiss_home = sandbox.home / ".kiss"
+    release = sandbox.root / "release"
+    checkout = sandbox.root / "checkout"
+    checkout.mkdir()
+    (checkout / "install.sh").write_text('echo "$*" > "$0.args"\n')
+    daemon = _start_daemon(sandbox, release)
+    try:
+        _wait(lambda: (kiss_home / "daemon-ready").exists(), "the daemon to start")
+        res = sandbox.run(
+            f'kiss_web_for_update "{python}" "{kiss_home}/sorcar-local.json"\n'
+            'echo "$KISS_WEB_UPDATE_PID $KISS_WEB_UPDATE_RECORD"\n'
+            f'PROJECT_DIR="{checkout}"\n'
+            f'leave_update_to_kiss_web "$KISS_WEB_UPDATE_RECORD" "{python}" "{kiss_home}" '
+            f'"{sandbox.workdir}"\n'
+        )
+        assert res.stdout == f"{daemon.pid} {kiss_home}/.kiss-web.restart-pending\n", res
+        release.touch()
+        args = checkout / "install.sh.args"
+        _wait(lambda: _read(args).endswith("\n"), "the daemon to run the update")
+        assert _read(args) == f"--non-interactive --deferred-update={daemon.pid}\n"
+    finally:
         daemon.kill()
         daemon.wait()

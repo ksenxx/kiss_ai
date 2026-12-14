@@ -51,6 +51,7 @@ _STALLED_RESOLVER = """\
 import fcntl, os, socket, struct, subprocess, sys, threading, time
 from functools import partial
 from pathlib import Path
+from kiss.agents.sorcar import machine_channel
 from kiss.agents.sorcar import machines as mach
 from kiss.tests.local_ws import make_test_tls
 scratch = Path(sys.argv[1])
@@ -79,8 +80,11 @@ for lookup in (socket.getfqdn, partial(socket.getaddrinfo, "stalled.invalid", 80
         sys.exit("the resolver does not stall here")
 mach.DNS_TIMEOUT = mach.PIN_TIMEOUT = 1.0
 mach.DIAL_GRACE = 0.5
+# A registered machine has a key; this one's is never compared, the dial ends in the lookup.
+key = machine_channel.encoded(b"the key of a daemon nobody reaches")
 link = mach.MachineLink(
-    mach.Machine("box", "https://stalled.invalid:9787"), cert_file=make_test_tls(scratch)[2],
+    mach.Machine("box", "https://stalled.invalid:9787", key=key),
+    cert_file=make_test_tls(scratch)[2],
 )
 for call in (
     partial(link.request, {"type": "ping"}, "pong", 1.0),

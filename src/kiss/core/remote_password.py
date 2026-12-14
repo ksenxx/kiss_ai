@@ -23,7 +23,6 @@ later frame — with the stored one in constant time
 keep-unless-empty rule; keep the two in step.
 """
 
-import hmac
 import os
 import secrets
 import string
@@ -50,9 +49,10 @@ def password_accepted(password: str, stored: str) -> bool:
     than raised as a ``UnicodeEncodeError`` past the caller's count of
     failed attempts.
     """
-    return hmac.compare_digest(
-        password.encode("utf-8", "surrogatepass"), stored.encode("utf-8", "surrogatepass")
-    )
+    # Imported here: drawing or showing a password needs no ``cryptography``.
+    from kiss.core.pqc import tokens_equal
+
+    return tokens_equal(password, stored)
 
 
 def stored_password() -> str:

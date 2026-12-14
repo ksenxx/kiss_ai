@@ -28,13 +28,16 @@ import socket
 import subprocess
 import sys
 import threading
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager, suppress
+import time
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from kiss.tests.conftest import posix_only
 from kiss.tests.core.models import openai_sse_harness as sse
 
 ALL_LEVELS = ("low", "medium", "high", "xhigh")
@@ -607,56 +610,98 @@ def test_main_test_existing_applies_generation_and_embedding_verdicts(
     assert "use_responses_api" not in written
 
 
-def _probe_everything_as_supported(
-    monkeypatch: pytest.MonkeyPatch, catalog: Path, during_probe: Callable[[], None]
-) -> None:
-    """Route the batch's live probe to a stub that runs ``during_probe`` and passes.
-
-    ``probe_responses_support`` is the module's single network entry point;
-    the scan loads the catalog before the pool starts, so ``during_probe``
-    runs between the scan's read and its publish.  The scan skips a model
-    whose vendor key is not configured, so an OpenAI key is: the batch is
-    probed on a host that has none, too.
-    """
-    import kiss.scripts.update_responses_api_support as scan
-    from kiss.core import config as config_module
-
-    def probe(name: str, fc: bool = True, thinking: str | None = None) -> scan.ProbeResult:
-        during_probe()
-        return scan.ProbeResult(name=name, supported=True, detail="ok")
-
-    monkeypatch.setattr(config_module.DEFAULT_CONFIG, "OPENAI_API_KEY", "sk-test")
-    monkeypatch.setattr(scan, "probe_responses_support", probe)
-    monkeypatch.setattr(sys, "argv", ["responses", "--model-info", str(catalog), "--workers", "1"])
-
-
+@pytest.mark.parametrize(
+    ("effort", "theirs", "flagged"),
+    [
+        ("low", {"input_price_per_1M": 9.0}, True),  # a price is no capability: the verdict stands
+        ("low", {"fc": True, "thinking": "high"}, False),  # probed without tools, at ``low``
+        ("low", {"gen": False}, False),
+        ("low", {"alias_of": "gpt-8"}, False),
+        ("low", None, False),  # the model was retired
+        # A level above ``high`` is recorded by its alias alone: the base row is as it was probed.
+        ("high", {"thinking": "xhigh"}, False),
+    ],
+)
 def test_responses_scan_keeps_an_update_committed_during_its_probes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    effort: str,
+    theirs: dict | None,
+    flagged: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A price change and a new model committed mid-scan survive the scan's publish."""
+    """A change and a new model committed mid-scan survive the scan's publish.
+
+    The update is committed while the endpoint answers the scan's one probe.  A verdict
+    probed on the row's earlier capabilities is dropped: it flagged the row that calls tools
+    at ``high`` now, and its new aliases, which no probe had passed.
+    """
     import kiss.scripts.update_models as mod
     import kiss.scripts.update_responses_api_support as scan
 
+    seed = {"gpt-7": {**_entry(thinking=effort), "fc": False}}
     catalog = tmp_path / "MODEL_INFO.json"
-    catalog.write_text(json.dumps({"gpt-7": _entry()}, indent=2) + "\n")
+    catalog.write_text(json.dumps(seed, indent=2) + "\n")
     monkeypatch.setattr(mod, "MODEL_INFO_PATH", catalog)
     monkeypatch.setattr(mod, "README_PATH", tmp_path / "README.md")
 
-    def ordinary_update() -> None:
-        mod.apply_updates_to_file(
-            [{"name": "gpt-7", "changes": {"input_price_per_1M": 9.0}, "source": "openai"}],
-            [_new_model("gpt-8", use_responses_api=False)],
-            [],
-            {"gpt-7": _entry()},
-        )
+    committed: list[dict] = []
 
-    _probe_everything_as_supported(monkeypatch, catalog, ordinary_update)
-    scan.main()
+    def answer(request: sse.Request) -> sse.Reply:
+        updates = [{"name": "gpt-7", "changes": theirs, "source": "openai"}] if theirs else []
+        retired = [] if theirs else [{"name": "gpt-7", "reason": "removed upstream"}]
+        mod.apply_updates_to_file(updates, [_new_model("gpt-8", False)], retired, seed)
+        committed.append(_read(catalog))
+        return _answer_probe(request)
+
+    monkeypatch.setattr(sys, "argv", ["responses", "--model-info", str(catalog)])
+    with sse.ScriptedOpenAIServer(answer) as server:
+        _use_local_openai(monkeypatch, server.base_url.removesuffix("/v1"))
+        scan.main()
 
     written = _read(catalog)
-    assert written["gpt-7"]["input_price_per_1M"] == 9.0
-    assert written["gpt-7"]["use_responses_api"] is True
-    assert "gpt-8" in written and "use_responses_api" not in written["gpt-8"]
+    with_flag = {name for name, row in written.items() if row.pop("use_responses_api", False)}
+    assert [written] == committed and "gpt-8" in written
+    family = {name for name in written if name.startswith("gpt-7")}
+    assert with_flag == (family if flagged else set())
+    stale = "\nProbes inconclusive (flags unchanged):\n  - gpt-7\n"
+    assert (stale in capsys.readouterr().out) is not flagged
+
+
+def test_responses_scan_drops_a_refusal_at_an_effort_the_base_row_lost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A refusal at ``max`` leaves the flag of a base row an update moved to ``high`` (K3-RR1).
+
+    The price edit committed during the probe splits the flagged row stored at ``max`` into
+    ``high`` and a ``-max`` alias.  The family's highest level is as it was probed, the base
+    row's is not: the refusal unflagged the whole family and deleted the alias.
+    """
+    import kiss.scripts.update_models as mod
+    import kiss.scripts.update_responses_api_support as scan
+
+    seed = {"gpt-7": {**_entry(True, thinking="max"), "fc": False}}
+    catalog = tmp_path / "MODEL_INFO.json"
+    catalog.write_text(json.dumps(seed, indent=2) + "\n")
+    monkeypatch.setattr(mod, "MODEL_INFO_PATH", catalog)
+    monkeypatch.setattr(mod, "README_PATH", tmp_path / "README.md")
+    committed: list[dict] = []
+
+    def refuse(request: sse.Request) -> sse.Reply:
+        if not committed:
+            price = {"name": "gpt-7", "changes": {"input_price_per_1M": 9.0}, "source": "openai"}
+            mod.apply_updates_to_file([price], [], [], seed)
+            committed.append(_read(catalog))
+        return sse.Reply(status=404, json_body={"error": {"message": "refused"}})
+
+    monkeypatch.setattr(sys, "argv", ["responses", "--model-info", str(catalog)])
+    with sse.ScriptedOpenAIServer(refuse) as server:
+        _use_local_openai(monkeypatch, server.base_url.removesuffix("/v1"))
+        scan.main()
+    assert [_read(catalog)] == committed
+    levels = {name: row["thinking"] for name, row in committed[0].items() if "-" not in name[4:]}
+    assert levels == {"gpt-7": "high"} and committed[0]["gpt-7-max"]["use_responses_api"]
+    assert "\nProbes inconclusive (flags unchanged):\n  - gpt-7\n" in capsys.readouterr().out
 
 
 _OWN_EFFORT = {"gpt-7": "low", "gpt-8": None}  # the only reasoning effort each model takes
@@ -780,6 +825,122 @@ def test_capability_probe_verifies_responses_at_the_effort_it_publishes(
     ]
 
 
+def test_capability_probe_asks_for_max_on_the_route_the_entry_is_written_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A new OpenAI model is asked for ``max`` over Responses, once it is known to work there.
+
+    The endpoint takes efforts as OpenAI does: Chat Completions up to ``xhigh``, Responses
+    ``max`` too for ``gpt-9`` and not for ``gpt-8``.  A new model is probed on Chat
+    Completions, which is never asked for ``max``; an entry that loses its Responses flag
+    loses the ``-max`` alias with it, whichever pass withdrew the flag.
+    """
+    import kiss.scripts.update_models as mod
+
+    asked: set[tuple[str, str | None]] = set()
+
+    def answer(request: sse.Request) -> sse.Reply:
+        body = request.body
+        v2 = request.path.endswith("/responses")
+        effort = body.get("reasoning", {}).get("effort") if v2 else body.get("reasoning_effort")
+        asked.add(("responses" if v2 else "chat", effort))
+        if effort == "max" and not (v2 and body["model"] == "gpt-9"):
+            return sse.Reply(status=400, json_body=_UNSUPPORTED_EFFORT)
+        return _answer_probe(request)
+
+    catalog = tmp_path / "MODEL_INFO.json"
+    monkeypatch.setattr(mod, "MODEL_INFO_PATH", catalog)
+    with sse.ScriptedOpenAIServer(answer) as server:
+        _use_local_openai(monkeypatch, server.base_url.removesuffix("/v1"))
+        new = mod._probe_new_models([_new_model("gpt-9", True), _new_model("gpt-8", True)])
+    tops = [(nm["thinking"], nm["use_responses_api"]) for nm in new]
+    assert tops == [("max", True), ("xhigh", True)]
+    assert ("responses", "max") in asked and ("chat", "max") not in asked
+    mod.apply_updates_to_file([], new, [], {})
+    written = _read(catalog)
+    assert "gpt-9-max" in written and "gpt-8-xhigh" in written and "gpt-8-max" not in written
+    withdrawn = {"name": "gpt-9", "changes": {"use_responses_api": False}, "source": "retest"}
+    mod.apply_updates_to_file([withdrawn], [], [], mod.get_current_model_info())
+    written = _read(catalog)
+    assert "gpt-9-xhigh" in written and "gpt-9-max" not in written
+    assert not written["gpt-9"].get("use_responses_api")
+
+
+_TOOLS_ONLY_OVER_RESPONSES = {
+    "error": {
+        "message": (
+            "Function tools with reasoning_effort are not supported for gpt-8 in "
+            "/v1/chat/completions. To use function tools, use /v1/responses or set "
+            "reasoning_effort to 'none'."
+        ),
+        "type": "invalid_request_error",
+        "param": "reasoning_effort",
+    }
+}
+
+
+def test_tools_refused_on_chat_completions_are_settled_on_the_responses_route(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A new model whose tools only ``/v1/responses`` serves is written as a function caller.
+
+    OpenAI answers the tool probe of a reasoning model on Chat Completions with the 400 above
+    (2026-12-11, ``gpt-6.3-astra``).  A model without a catalog entry is probed there, so it was
+    written ``fc: false`` beside ``use_responses_api: true`` and the picker did not offer it
+    (``gpt-6.2-astra`` from 2026-11-18 until it was corrected by hand on 2026-12-01).  ``gpt-9``
+    calls no tool on either route.  ``gpt-7`` is catalogued on the Responses route, which has
+    then already answered its tool probe and is not asked again.  An OpenRouter Claude slug
+    gets its default effort from its direct twin after this probe, and Responses may refuse it
+    there (``_set_mirror_thinking`` then withdraws the flag): its tools stay the verdict of
+    Chat Completions, the route it would be left on, though Responses would serve them here.
+    """
+    import kiss.scripts.update_models as mod
+    from kiss.core.models import model_info
+
+    mirror = "openrouter/anthropic/claude-opus-9"
+    tool_requests: list[tuple[str, str]] = []
+
+    def answer(request: sse.Request) -> sse.Reply:
+        body = request.body
+        if "tools" not in body:
+            return _answer_probe(request)
+        v2 = request.path.endswith("/responses")
+        tool_requests.append((body["model"], "responses" if v2 else "chat"))
+        if not v2:
+            return sse.Reply(status=400, json_body=_TOOLS_ONLY_OVER_RESPONSES)
+        if body["model"] in ("gpt-8", mirror.removeprefix("openrouter/")):
+            return _answer_probe(request)
+        done = sse.responses_event("response.completed", {"response": {"output": [_TEXT_ITEM]}})
+        return sse.Reply(sse_chunks=[done])
+
+    catalog = tmp_path / "MODEL_INFO.json"
+    monkeypatch.setattr(mod, "MODEL_INFO_PATH", catalog)
+    row = model_info._build_model_info_entry(_entry(use_responses_api=True))
+    monkeypatch.setitem(model_info.MODEL_INFO, "gpt-7", row)
+    names = ("gpt-8", "gpt-9", mirror)
+    candidates = [_new_model(name, use_responses_api=False) for name in names]
+    with sse.ScriptedOpenAIServer(answer) as server:
+        for vendor in ("openai", "openrouter"):
+            _use_local_openai(monkeypatch, server.base_url.removesuffix("/v1"), vendor)
+        new = mod._probe_new_models(candidates)
+        known = mod.test_model_capabilities("gpt-7")
+    mod.apply_updates_to_file([], new, [], {})
+    written = _read(catalog)
+    assert (written["gpt-8"]["fc"], written["gpt-8"].get("use_responses_api")) == (True, True)
+    assert (written["gpt-9"]["fc"], written["gpt-9"].get("use_responses_api")) == (False, True)
+    assert (written[mirror]["fc"], written[mirror].get("use_responses_api")) == (False, True)
+    assert (known["fc"], known["use_responses_api"]) == (False, True)
+    assert tool_requests == [
+        ("gpt-8", "chat"),
+        ("gpt-8", "responses"),  # the call
+        ("gpt-8", "responses"),  # the answer to its result
+        ("gpt-9", "chat"),
+        ("gpt-9", "responses"),
+        ("anthropic/claude-opus-9", "chat"),
+        ("gpt-7", "responses"),
+    ]
+
+
 def test_new_claude_slug_is_flagged_only_where_responses_passes_at_its_twins_level(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -855,13 +1016,13 @@ def test_main_test_existing_withdraws_a_flag_it_could_not_verify_at_the_new_effo
     ``gpt-7``, stored at ``low``, takes ``high`` now, Responses gives no verdict on its tools
     there, and the flag verified at ``low`` was published beside the new default.  ``gpt-8``
     rises from ``high`` to ``xhigh`` with its tool probe unanswered: its default effort is
-    still ``high``, where its flag was verified, so the flag stays.
+    still ``high``, where its flag was verified, so the flag stays.  Neither takes ``max``.
     """
 
     def answer(request: sse.Request) -> sse.Reply:
         body = request.body
         effort = body.get("reasoning", {}).get("effort")
-        if (body.get("model"), effort) == ("gpt-7", "xhigh"):
+        if effort == "max" or (body.get("model"), effort) == ("gpt-7", "xhigh"):
             return sse.Reply(status=400, json_body=_UNSUPPORTED_EFFORT)
         if effort == "high" and "tools" in body:
             return sse.Reply(status=503, json_body={"error": {"message": "overloaded"}})
@@ -903,6 +1064,92 @@ def test_main_test_existing_withdraws_a_flag_it_could_not_verify_at_the_new_effo
     assert flagged == ["gpt-8", *(f"gpt-8-{level}" for level in sorted(ALL_LEVELS))]
 
 
+def test_main_test_existing_reads_an_openrouter_openai_ladder_off_the_listing(
+    tmp_path: Path,
+) -> None:
+    """The retest probes no ladder on an OpenRouter OpenAI slug: the listing names it.
+
+    The endpoint answers every effort on every route, as OpenRouter does for every OpenAI
+    model.  ``gpt-9``, stored up to ``xhigh`` and listed with ``max``, gains that alias and
+    keeps its flag; ``gpt-4.2``, listed without reasoning, stays without a ladder.
+    ``gpt-oss-9``, stored at ``low`` without the flag and listed up to ``high``, rises to
+    ``high``: the first run verified Responses at ``low`` and writes no flag beside the new
+    default, the second verifies it at ``high`` and sets it.  On each route a run asks only
+    for the effort an entry is stored with, and a third run changes nothing.
+    """
+    asked: list[set[tuple[str, str | None, str | None]]] = []  # per run: (route, model, effort)
+
+    def answer(request: sse.Request) -> sse.Reply:
+        body = request.body
+        effort = (body.get("reasoning") or {}).get("effort") or body.get("reasoning_effort")
+        asked[-1].add((request.path.removeprefix("/v1/"), body.get("model"), effort))
+        return _answer_probe(request)
+
+    slug, plain, oss = (f"openrouter/openai/{model}" for model in ("gpt-9", "gpt-4.2", "gpt-oss-9"))
+    stored = {
+        slug: _entry(True, "high"),
+        f"{slug}-xhigh": {**_entry(True, "xhigh"), "alias_of": slug},
+        plain: _entry(True),
+        oss: _entry(thinking="low"),
+    }
+    target = tmp_path / "MODEL_INFO.json"
+    target.write_text(json.dumps(stored))
+    listed = {"context_length": 400_000, "pricing": {"prompt": "0.000005", "completion": "0.00003"}}
+    efforts = ["max", "xhigh", "high", "medium", "low"]
+    models = [
+        {"id": "openai/gpt-9", **listed, "reasoning": {"supported_efforts": efforts}},
+        {"id": "openai/gpt-4.2", **listed, "reasoning": None},
+        {"id": "openai/gpt-oss-9", **listed, "reasoning": {"supported_efforts": efforts[2:]}},
+    ]
+    replies = {"/models": (200, json.dumps({"data": models}).encode()), "/listing": (200, b"{}")}
+    child = _RETEST_CHILD.replace(
+        "mod.main()",
+        "listing = sys.argv.pop()\n"
+        "mod.OPENROUTER_MODELS_URL = listing + '/models'\n"
+        "mod.OPENROUTER_DECISIONS_MODELS_URL = mod._CODEX_MODELS_JSON_URL = listing + '/listing'\n"
+        "model_info.OPENAI_COMPATIBLE_PROVIDERS = tuple(\n"
+        "    dataclasses.replace(p, base_url=endpoint + '/v1') if p.name == 'openrouter' else p\n"
+        "    for p in model_info.OPENAI_COMPATIBLE_PROVIDERS\n"
+        ")\n"
+        "config.DEFAULT_CONFIG.OPENROUTER_API_KEY = 'sk-test'\n"
+        "mod.main()",
+    )
+    retest = [sys.executable, "-c", child, "--model-info", str(target), "--test-existing"]
+    runs = []
+    with (
+        _http_status_server(404, replies) as listing,
+        sse.ScriptedOpenAIServer(answer) as server,
+    ):
+        for _ in range(3):
+            asked.append(set())
+            subprocess.run(
+                [*retest, listing, server.base_url.removesuffix("/v1")],
+                env=_keyless_env(tmp_path / "home", target),
+                check=True,
+                timeout=300,
+            )
+            runs.append(_read(target))
+    first, second, third = runs
+    assert first[slug] == _entry(True, "high")
+    assert first[f"{slug}-max"] == {**_entry(True, "max"), "alias_of": slug}
+    assert [name for name in first if name.startswith(plain)] == [plain]
+    assert first[oss] == _entry(thinking="high")
+    assert first[f"{oss}-high"] == {**_entry(thinking="high"), "alias_of": oss}
+    assert f"{oss}-xhigh" not in first
+    # The second run adds the flag it verified at ``high``, and nothing else.
+    assert second == {name: {**row, "use_responses_api": True} for name, row in first.items()}
+    assert third == second
+    chat, v2 = "chat/completions", "responses"
+    always = {(v2, "openai/gpt-9", "high"), (v2, "openai/gpt-4.2", None)} | {
+        ("embeddings", f"openai/{model}", None) for model in ("gpt-9", "gpt-4.2", "gpt-oss-9")
+    }
+    oss_probes = [{(chat, "low"), (v2, "low")}, {(chat, "high"), (v2, "high")}, {(v2, "high")}]
+    assert asked == [
+        always | {(route, "openai/gpt-oss-9", effort) for route, effort in probes}
+        for probes in oss_probes
+    ]
+
+
 def test_new_model_the_user_registry_defines_is_not_probed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -937,7 +1184,7 @@ _STREAM_ENDINGS = ("response.failed", "error", "error-object")
 bare ``error`` event itself, or in a gateway's ``error`` object, which the SDK raises."""
 
 
-def _stream_ending(shape: str, error: dict[str, str]) -> bytes:
+def _stream_ending(shape: str, error: dict[str, Any]) -> bytes:
     """Render the last event of a Responses stream that reports *error* as *shape* does."""
     if shape == "response.failed":
         failed = {"status": "failed", "error": error, "output": []}
@@ -982,6 +1229,82 @@ def test_scan_keeps_the_flag_of_a_model_whose_stream_failed_on_the_server(
     assert "\nProbes inconclusive (flags unchanged):\n  - gpt-7\n  - gpt-8\n" in out
 
 
+def _gateway_error(shape: str, code: int) -> sse.Reply:
+    """A stream that ends in a gateway's numeric *code*, reported where *shape* puts it."""
+    return sse.Reply(sse_chunks=[_stream_ending(shape, {"code": code, "message": "upstream"})])
+
+
+_DELTA = sse.responses_event("response.output_text.delta", {"delta": "o"})
+_ENDPOINT_TROUBLE = {  # the answer every probe of a model gets, and the requests the scan makes
+    # The connection drops after one delta, short of the announced Content-Length.
+    "gpt-dropped": (sse.Reply(sse_chunks=[_DELTA, _DELTA], truncate_after=1), 3),
+    # The body ends cleanly after one delta, without ``response.completed``.
+    "gpt-cut": (sse.Reply(sse_chunks=[_DELTA]), 3),
+    "gpt-429": (_gateway_error("error-object", 429), 3),
+    "gpt-502": (_gateway_error("response.failed", 502), 3),
+    "gpt-503": (_gateway_error("error", 503), 3),
+    # Out of credits, told inside the stream: no retry can help.
+    "gpt-402": (_gateway_error("response.failed", 402), 1),
+    # The SDK sends a request answered 408 a second time.
+    "gpt-408": (sse.Reply(status=408, json_body={"error": {"message": "request timeout"}}), 6),
+    # OpenRouter's own 400 around a failure of the provider it asked: retried as it always was.
+    "gpt-upstream": (
+        sse.Reply(
+            status=400, json_body={"error": {"message": "Provider returned error", "code": 400}}
+        ),
+        3,
+    ),
+}
+
+
+def test_scan_keeps_the_flag_through_endpoint_trouble_of_every_shape(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A dropped or cut-short stream, a 408 and a numeric gateway code are no verdict on a model.
+
+    Each cleared the verified flag of the model and of its alias after a single request.  A
+    model that answers on a later attempt is flagged, and a 404 still removes the flag.
+    """
+    import kiss.scripts.update_responses_api_support as scan
+
+    recovering: list[str] = []
+
+    def answer(request: sse.Request) -> sse.Reply:
+        name = request.body["model"]
+        if name == "gpt-recovers" and not recovering:
+            recovering.append(name)
+            name = "gpt-dropped"
+        if name == "gpt-404":
+            return sse.Reply(status=404, json_body={"error": {"message": "no such model"}})
+        return _ENDPOINT_TROUBLE[name][0] if name in _ENDPOINT_TROUBLE else _answer_probe(request)
+
+    rows = {name: _entry(use_responses_api=True) for name in (*_ENDPOINT_TROUBLE, "gpt-404")}
+    rows["gpt-dropped-low"] = {**_entry(use_responses_api=True), "alias_of": "gpt-dropped"}
+    rows["gpt-recovers"] = _entry()
+    catalog = tmp_path / "MODEL_INFO.json"
+    catalog.write_text(json.dumps(rows))
+    dump = tmp_path / "results.json"
+    monkeypatch.setattr(scan, "_RETRY_DELAYS_SECONDS", (0.0, 0.0))
+    monkeypatch.setattr(
+        sys, "argv", ["responses", "--model-info", str(catalog), "--results-json", str(dump)]
+    )
+    with sse.ScriptedOpenAIServer(answer) as server:
+        _use_local_openai(monkeypatch, server.base_url.removesuffix("/v1"))
+        scan.main()
+        asked = [request.body["model"] for request in server.requests]
+    assert {name: asked.count(name) for name in _ENDPOINT_TROUBLE} == {
+        name: requests for name, (_reply, requests) in _ENDPOINT_TROUBLE.items()
+    }
+    verdicts = {name: (r["supported"], r["conclusive"]) for name, r in _read(dump).items()}
+    assert verdicts == {
+        **dict.fromkeys(_ENDPOINT_TROUBLE, (False, False)),
+        "gpt-404": (False, True),
+        "gpt-recovers": (True, True),
+    }
+    flagged = {name for name, row in _read(catalog).items() if row.get("use_responses_api")}
+    assert flagged == set(rows) - {"gpt-404"}
+
+
 @pytest.mark.parametrize("shape", _STREAM_ENDINGS)
 def test_main_test_existing_keeps_the_flags_of_a_model_whose_stream_failed_on_the_server(
     shape: str, tmp_path: Path
@@ -1015,6 +1338,8 @@ def test_scan_writes_no_catalog_it_did_not_change(
     with pytest.raises(SystemExit, match="does not exist"):
         scan.main()
     assert not missing.parent.exists()
+    # A catalog an updater is replacing is waited for instead: its name is absent for an
+    # instant on Windows only, so no test on POSIX can open that gap.
 
     catalog = tmp_path / "MODEL_INFO.json"
     catalog.write_text(compact := json.dumps({"claude-7": _entry()}))  # a rewrite would indent it
@@ -1022,6 +1347,137 @@ def test_scan_writes_no_catalog_it_did_not_change(
     scan.main()
     assert catalog.read_text() == compact
     assert "Written to" not in capsys.readouterr().out
+
+
+def test_results_dump_is_never_the_catalog_and_is_published_whole(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``--results-json`` naming the catalog is refused; a dump is replaced, not rewritten.
+
+    The dump was written over the catalog, in a dry run too, and it truncated its file in
+    place: two scans dumping to one file could leave their documents interleaved there.
+    """
+    import kiss.scripts.update_responses_api_support as scan
+
+    catalog = tmp_path / "MODEL_INFO.json"
+    catalog.write_text(compact := json.dumps({"claude-7": _entry()}))
+    os.link(catalog, tmp_path / "twin.json")
+    spellings = [str(catalog), "MODEL_INFO.json", "twin.json"]
+    if os.name != "nt":  # creating a symlink needs no privilege
+        (tmp_path / "link.json").symlink_to(catalog)
+        spellings.append("link.json")
+    monkeypatch.chdir(tmp_path)
+    argv = ["responses", "--model-info", str(catalog), "--results-json"]
+    for dump in spellings:
+        for dry_run in (["--dry-run"], []):
+            monkeypatch.setattr(sys, "argv", [*argv, dump, *dry_run])
+            with pytest.raises(SystemExit, match="is the catalog"):
+                scan.main()
+            assert catalog.read_text() == compact
+
+    results = tmp_path / "results.json"
+    results.write_text("stale")
+    os.link(results, held := tmp_path / "held.json")  # the file a reader of the dump has open
+    monkeypatch.setattr(sys, "argv", [*argv, "results.json", "--dry-run"])
+    scan.main()
+    assert (_read(results), held.read_text(), catalog.read_text()) == ({}, "stale", compact)
+    assert "(dry-run, catalog not modified)" in capsys.readouterr().out
+    results.unlink()
+    scan.main()
+    (plain := tmp_path / "plain.json").write_text("{}")  # a new dump has an ordinary file's mode
+    assert (_read(results), results.stat().st_mode) == ({}, plain.stat().st_mode)
+
+
+def test_results_dump_stays_off_a_catalog_that_changes_during_the_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The dump is refused under the catalog's name, and written where its name pointed at first.
+
+    ``samefile`` reads the two inodes one after the other: an updater that replaced the catalog
+    in between hid that the dump was the catalog, which a dry run that probed nothing then
+    emptied.  A link turned towards the catalog while the probes ran was followed by the write.
+    """
+    import kiss.scripts.update_responses_api_support as scan
+
+    catalog = tmp_path / "MODEL_INFO.json"
+    catalog.write_text(seed := json.dumps({"gpt-7": {**_entry(thinking="low"), "fc": False}}))
+    argv = ["responses", "--model-info", str(catalog), "--results-json"]
+
+    def replace_between_the_stats(frame: Any, event: str, _arg: object) -> None:
+        caller = frame.f_back.f_code.co_name if frame.f_back else ""
+        if (event, frame.f_code.co_name, caller) == ("return", "stat", "samefile"):
+            sys.setprofile(None)
+            (tmp_path / "newer.json").write_text(seed)
+            os.replace(tmp_path / "newer.json", catalog)
+
+    monkeypatch.setattr(sys, "argv", [*argv, str(catalog), "--dry-run", "--only", "no-such"])
+    sys.setprofile(replace_between_the_stats)
+    try:
+        with pytest.raises(SystemExit, match="is the catalog"):
+            scan.main()
+    finally:
+        sys.setprofile(None)
+    assert catalog.read_text() == seed
+    if os.name == "nt":  # creating a symlink needs a privilege there
+        return
+
+    link, dump = tmp_path / "link.json", tmp_path / "results.json"
+    link.symlink_to(dump)
+
+    def answer(request: sse.Request) -> sse.Reply:
+        link.unlink()
+        link.symlink_to(catalog)
+        return _answer_probe(request)
+
+    monkeypatch.setattr(sys, "argv", [*argv, str(link)])
+    with sse.ScriptedOpenAIServer(answer) as server:
+        _use_local_openai(monkeypatch, server.base_url.removesuffix("/v1"))
+        scan.main()
+    assert _read(dump) == {"gpt-7": {"supported": True, "conclusive": True, "detail": "ok"}}
+    assert _read(catalog)["gpt-7"]["use_responses_api"] is True
+
+
+def test_scan_takes_the_max_alias_off_a_family_it_moves_to_chat_completions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A model the Responses API refuses loses the flag and the ``-max`` alias that needs it.
+
+    Chat Completions has no ``max`` effort for OpenAI's own models; the alias stayed, without
+    the flag.  A probe that reaches no verdict (``gpt-8``'s) removes neither.  Aliases, rows
+    that do not generate, have no such endpoint or no key are skipped, and counted as such.
+    """
+    import kiss.scripts.update_models as mod
+    import kiss.scripts.update_responses_api_support as scan
+    from kiss.core import config as config_module
+
+    def answer(request: sse.Request) -> sse.Reply:
+        status = 404 if request.body["model"] == "gpt-7" else 401
+        return sse.Reply(status=status, json_body={"error": {"message": "refused"}})
+
+    rows: dict[str, dict] = {
+        "gpt-emb": {**_entry(), "gen": False},
+        "claude-7": _entry(),
+        "openrouter/z-ai/glm-7": _entry(),
+        "o3-pro": _entry(),  # not asked for
+    }
+    for name in ("gpt-7", "gpt-8"):
+        mod._write_entry_with_thinking_split(rows, name, _entry(True, thinking="max"))
+    catalog = tmp_path / "MODEL_INFO.json"
+    catalog.write_text(json.dumps(rows))
+    monkeypatch.setattr(config_module.DEFAULT_CONFIG, "OPENROUTER_API_KEY", "")
+    only = "gpt-,claude-,openrouter/"
+    monkeypatch.setattr(sys, "argv", ["responses", "--model-info", str(catalog), "--only", only])
+    with sse.ScriptedOpenAIServer(answer) as server:
+        _use_local_openai(monkeypatch, server.base_url.removesuffix("/v1"))
+        scan.main()
+        assert {request.body["model"] for request in server.requests} == {"gpt-7", "gpt-8"}
+    assert "gpt-7-max" in rows
+    mod._write_entry_with_thinking_split(rows, "gpt-7", _entry(thinking="max"))  # as an update
+    assert "gpt-7-max" not in rows and "gpt-7-xhigh" in rows
+    assert _read(catalog) == rows
+    out = capsys.readouterr().out
+    assert "Probing 2 models (13 skipped) ..." in out
+    assert "Entries flagged: 0, flags removed: 6 (aliases included)." in out
 
 
 def test_stale_new_candidate_keeps_the_entry_another_updater_published(
@@ -1057,6 +1513,44 @@ def test_stale_update_does_not_resurrect_a_model_another_updater_retired(
     stale = {"name": "gpt-7", "changes": {"input_price_per_1M": 7.0, "thinking": "high"}}
     mod.apply_updates_to_file([stale], [], [], snapshot)
     assert _read(catalog) == retired
+
+
+@pytest.mark.parametrize(
+    ("theirs", "late", "applied"),
+    [
+        # A flag verified without tools at ``high`` reached the row that now calls them at ``low``,
+        ({"fc": True, "thinking": "low"}, {"use_responses_api": True}, False),
+        # and a new effort kept the flag the other updater had verified at the old one.
+        ({"use_responses_api": True}, {"thinking": "low"}, False),
+        # A level above ``high`` is recorded by its alias alone: the base row is as it was probed.
+        ({"thinking": "xhigh"}, {"thinking": "low"}, False),
+        # Their price is no capability: it neither blocks the verdicts nor is undone by them.
+        ({"output_price_per_1M": 31.0}, {"thinking": "low", "use_responses_api": True}, True),
+    ],
+)
+def test_stale_capability_verdicts_skip_the_row_another_updater_republished(
+    theirs: dict, late: dict, applied: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verdicts probed on the snapshot's capabilities are dropped once the row has others.
+
+    The price of the same update is the vendor's and is still written, to the aliases too.
+    """
+    import kiss.scripts.update_models as mod
+
+    catalog = tmp_path / "MODEL_INFO.json"
+    monkeypatch.setattr(mod, "MODEL_INFO_PATH", catalog)
+    seed = {**_new_model("gpt-7", False, thinking="high"), "fc": False}
+    mod.apply_updates_to_file([], [seed], [], {})
+    snapshot = mod.get_current_model_info()  # the row the slower updater probed
+    mod.apply_updates_to_file([{"name": "gpt-7", "changes": theirs}], [], [], snapshot)
+    republished = _read(catalog)
+    changes = {**late, "input_price_per_1M": 7.0}
+    mod.apply_updates_to_file([{"name": "gpt-7", "changes": changes}], [], [], snapshot)
+    family = {name: {**row, "input_price_per_1M": 7.0} for name, row in republished.items()}
+    if applied:  # the late verdicts: one effort, the flag on the base and on its one alias
+        base = {**family["gpt-7"], **late}
+        family = {"gpt-7": base, "gpt-7-low": {**base, "alias_of": "gpt-7"}}
+    assert _read(catalog) == family
 
 
 # One writer of the catalog ``target``.  "hold" is a read-modify-write cycle under the catalog
@@ -1272,7 +1766,7 @@ class Candidates(list):
 
 candidates = Candidates(["gpt-7"]) if mode == "interrupt-submit" else ["gpt-7"]
 scan.probe_responses_support = stuck
-scan._candidate_names = lambda data, only: (candidates, [])
+scan._candidate_names = lambda data, only: (candidates, 0)
 scan._BATCH_WALL_CLOCK_SECONDS = 3600.0 if mode.startswith(("interrupt", "dump")) else 0.05
 sys.argv = ["responses", "--model-info", target, "--workers", "1"]
 if mode in ("write-error", "dump-error"):
@@ -1417,6 +1911,107 @@ class TestStuckBatchTerminates:
         if sys.platform == "win32":
             dead_pipe = "OSError: [Errno 22] Invalid argument"
         assert dead_pipe in err, err
+
+
+# The real scan against the test's endpoint, in a fresh interpreter: a scan cut off by its
+# deadline may end the process.  It sets values only: the probes' URL, dummy key and deadline.
+_DEADLINE_CHILD = """
+import dataclasses, sys
+import kiss.scripts.update_responses_api_support as scan
+from kiss.core import config
+from kiss.core.models import model_info
+
+endpoint = sys.argv.pop()
+model_info.OPENAI_COMPATIBLE_PROVIDERS = tuple(
+    dataclasses.replace(p, base_url=endpoint + "/v1") if p.name == "openai" else p
+    for p in model_info.OPENAI_COMPATIBLE_PROVIDERS
+)
+config.DEFAULT_CONFIG.OPENAI_API_KEY = "sk-test"
+scan._BATCH_WALL_CLOCK_SECONDS = float(sys.argv.pop())
+scan.main()
+"""
+_DEADLINE_TEST_SECONDS = 120.0  # past it the scan under test is killed: no wait below is unbounded
+
+
+@posix_only("a FIFO that is full stands for the reader that holds the scan's report")
+@pytest.mark.parametrize("held", ["catalog", "report"])
+def test_deadline_keeps_the_probes_still_queued_unsent(held: str, tmp_path: Path) -> None:
+    """A probe still queued at the deadline is never sent, nor reported twice.
+
+    The one worker is inside a probe at the deadline.  When that probe ended, the worker went on
+    to the queued ones: they were sent to the vendor, and paid for, below the lines that timed
+    them out.  Cancelling them at the deadline was the reporting loop's to do, so they were
+    still sent while that loop was held printing a verdict (``report``: nobody reads the full
+    FIFO that is the scan's output); in ``catalog`` the loop is free and another updater holds
+    the catalog instead.
+    """
+    import kiss.scripts.update_models as mod
+
+    catalog, fifo = tmp_path / "MODEL_INFO.json", tmp_path / "out"
+    names = ["gpt-7", "gpt-8", "gpt-9"]
+    catalog.write_text(json.dumps({name: {**_entry(), "fc": False} for name in names}))
+    in_time = 1 if held == "report" else 0  # the probes answered before the deadline
+    seconds = 5.0 if in_time else 0.5
+    sent = [threading.Event() for _ in names]
+    may_end = [threading.Event() for _ in names]
+    asked: list[str] = []
+
+    def answer(request: sse.Request) -> sse.Reply:
+        asked.append(request.body["model"])
+        sent[len(asked) - 1].set()
+        may_end[len(asked) - 1].wait(_DEADLINE_TEST_SECONDS)
+        return _answer_probe(request)
+
+    os.mkfifo(fifo)
+    output = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    argv = ["--model-info", str(catalog), "--workers", "1", str(seconds)]
+    with (
+        sse.ScriptedOpenAIServer(answer) as server,
+        open(fifo, "wb") as report,
+        open(tmp_path / "err", "w+") as err,
+        ExitStack() as catalog_held,
+    ):
+        catalog_held.enter_context(mod.catalog_lock(catalog))
+        endpoint = server.base_url.removesuffix("/v1")
+        child = subprocess.Popen(
+            [sys.executable, "-u", "-c", _DEADLINE_CHILD, *argv, endpoint],
+            stdout=report,
+            stderr=err,
+            env=_keyless_env(tmp_path / "home", catalog),
+        )
+        report.close()  # the scan's end is then the end of its output
+        watchdog = threading.Timer(_DEADLINE_TEST_SECONDS, child.kill)
+        watchdog.start()
+        try:
+            assert sent[0].wait(_DEADLINE_TEST_SECONDS), "the first probe was not sent"
+            in_flight = time.monotonic()  # the deadline is less than `seconds` away
+            if in_time:
+                filler = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                for chunk in (b"\n" * 65536, b"\n"):  # until not one more byte fits
+                    with suppress(BlockingIOError):
+                        while True:
+                            os.write(filler, chunk)
+                os.close(filler)
+                may_end[0].set()  # its verdict is the print that is held
+                assert sent[1].wait(_DEADLINE_TEST_SECONDS), "the second probe was not sent"
+            time.sleep(max(0.0, in_flight + seconds - time.monotonic()))
+            may_end[in_time].set()  # the probe in flight at the deadline ends: the worker is free
+            sent[in_time + 1].wait(1.0)  # the head start a queued probe has to be sent in
+            catalog_held.close()
+            os.set_blocking(output, True)
+            with open(output, "rb", closefd=False) as reader:
+                out = reader.read().replace(b"\n\n", b"").decode()  # without the filler
+            assert child.wait(timeout=_DEADLINE_TEST_SECONDS) == 2, out + err.read()
+        finally:
+            watchdog.cancel()
+            for gate in may_end:
+                gate.set()
+            child.kill()
+            child.wait(timeout=10)
+            os.close(output)
+    assert asked == names[: in_time + 1], out
+    assert out.count("[PASS]") == in_time, out
+    assert out.count("probe timed out (inconclusive)") == 3 - in_time, out
 
 
 class TestResponsesApiProbe:

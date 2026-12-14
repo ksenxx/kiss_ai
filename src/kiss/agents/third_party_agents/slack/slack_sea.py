@@ -33,7 +33,9 @@ import shutil
 import sys
 import threading
 import time
+from collections.abc import Callable, Iterator
 from functools import partial
+from operator import itemgetter
 from pathlib import Path
 from typing import Any
 
@@ -42,14 +44,19 @@ from slack_sdk import WebClient
 from slack_sdk.errors import SlackApiError
 
 from kiss.agents.seas.base.base_sea import ChannelSea
-from kiss.agents.sorcar.channel_workspace import active_workspace
+from kiss.agents.sorcar.channel_workspace import active_workspace, use_workspace
 from kiss.agents.third_party_agents._channel_agent_utils import (
     BaseChannelAgent,
     ToolMethodBackend,
     channel_main,
     clear_json_config,
+    config_file_lock,
+    dump_bounded,
+    forgetting_channel_state,
     load_json_config,
     save_json_config,
+    save_refreshed_tokens,
+    state_changes,
 )
 from kiss.agents.third_party_agents._device_auth import (
     FOLLOW_ITS_INSTRUCTIONS,
@@ -71,6 +78,9 @@ from kiss.core import guest
 from kiss.core.config import kiss_home
 
 logger = logging.getLogger(__name__)
+
+# The channel's name: the gateway's state files are in a folder named for it.
+_CHANNEL_NAME = "Slack"
 
 
 class SlackSea(ChannelSea):
@@ -152,14 +162,222 @@ def _advance_cursor(messages: list[dict[str, Any]], oldest: str) -> str:
 
     Returns:
         One microsecond past the newest message timestamp at or after
-        *oldest*, or *oldest* unchanged when no message is newer.
+        *oldest*, or *oldest* unchanged when no message is newer.  It is
+        the earliest timestamp a later message can have, so the next
+        poll asks for it inclusively.
     """
     new_oldest = oldest
     for msg in messages:  # pragma: no branch
-        ts = float(msg.get("ts", "0"))
+        ts = _slack_ts(msg)
         if ts >= float(new_oldest):  # pragma: no branch
             new_oldest = f"{ts + 0.000001:.6f}"
     return new_oldest
+
+
+def _slack_ts(message: dict[str, Any]) -> float:
+    """Return the timestamp of a Slack *message* as a number (0 when it has none)."""
+    return float(message.get("ts", "0"))
+
+
+def _history_page(client: WebClient, **kwargs: Any) -> Any:
+    """Fetch one ``conversations.history`` page, retrying transient network errors."""
+    return _call_with_retry(partial(client.conversations_history, **kwargs), "messages")
+
+
+def _replies_page(client: WebClient, **kwargs: Any) -> Any:
+    """Fetch one ``conversations.replies`` page, retrying transient network errors."""
+    return _call_with_retry(partial(client.conversations_replies, **kwargs), "thread replies")
+
+
+def _pages(call: Callable[..., Any], **kwargs: Any) -> Iterator[Any]:
+    """Yield every page of a cursor-paginated Slack listing.
+
+    Args:
+        call: The Web API method, called once per page.
+        **kwargs: Its arguments; ``cursor`` is added from the second page on.
+
+    Yields:
+        Each response, until one names no next cursor.
+
+    Raises:
+        RuntimeError: When Slack names a cursor it has named before: the
+            listing makes no progress and would never end.
+    """
+    seen: set[str] = set()
+    while True:
+        resp = call(**kwargs)
+        yield resp
+        cursor = (resp.get("response_metadata") or {}).get("next_cursor", "")
+        if not cursor:
+            return
+        if cursor in seen:
+            raise RuntimeError(f"Slack pagination repeats the cursor {cursor!r}")
+        seen.add(cursor)
+        kwargs["cursor"] = cursor
+
+
+def _goes_on(page: Any) -> bool:
+    """Whether a Slack *page* says another follows it: by ``has_more`` or by naming a cursor."""
+    return bool(page.get("has_more") or (page.get("response_metadata") or {}).get("next_cursor"))
+
+
+def _conversation_label(channel: dict[str, Any]) -> str:
+    """Name the conversation of a search match: ``#name``, a direct message or a group chat.
+
+    Args:
+        channel: The ``channel`` object of a ``search.messages`` match.
+    """
+    if channel.get("is_im"):
+        return "direct message"
+    if channel.get("is_mpim"):
+        return "group chat"
+    return f"#{channel.get('name', '')}"
+
+
+def _searched_messages(
+    client: WebClient, me: str, since: float, limit: int
+) -> list[dict[str, Any]]:
+    """Search the newest messages of every conversation a user token can see.
+
+    One ``search.messages`` call covers the user's public and private
+    channels, group chats and direct messages.  Slack's ``after:`` takes
+    a day in the user's time zone, so the search starts two days before
+    *since*; the caller drops what is older
+    (:func:`kiss.agents.third_party_agents.recent_messages.channel_messages`).
+
+    Args:
+        client: The Web API client of a user token.
+        me: The user's Slack id.
+        since: Epoch seconds from which messages are wanted.
+        limit: Most messages to return (Slack serves 100 per call).
+
+    Returns:
+        ``{"time", "sender", "where", "text", "mine"}`` dicts, newest first.
+    """
+    day = time.strftime("%Y-%m-%d", time.gmtime(since - 2 * 86400))
+    resp = _call_with_retry(
+        partial(
+            client.search_messages,
+            query=f"after:{day}",
+            count=min(limit, 100),
+            sort="timestamp",
+            sort_dir="desc",
+        ),
+        "recent messages",
+    )
+    matches: list[dict[str, Any]] = (resp.get("messages") or {}).get("matches") or []
+    return [
+        {
+            "time": float(match.get("ts") or 0.0),
+            "sender": match.get("username") or match.get("user") or "",
+            "where": _conversation_label(match.get("channel") or {}),
+            "text": match.get("text") or "",
+            "mine": match.get("user") == me,
+        }
+        for match in matches
+    ]
+
+
+# Most conversations a bot token's history is read from in one run (one request each).
+_MAX_HISTORY_CONVERSATIONS = 40
+
+# Most pages a gateway poll reads to reach its cursor: the next polls read on in a larger backlog.
+_MAX_HISTORY_PAGES = 100
+
+# Fewest messages asked of each conversation: a gateway bot answers one request with
+# several messages of its own, which must not push the request off the page.
+_MIN_HISTORY_PAGE = 200
+
+# Slack's errors for a history it refuses for that conversation alone: since the conversation
+# was listed, the bot left it or it was deleted.
+_CONVERSATION_GONE = ("not_in_channel", "channel_not_found")
+
+
+def _history_messages(
+    client: WebClient, me: str, since: float, limit: int
+) -> list[dict[str, Any]]:
+    """Read the newest messages of the conversations a bot token is in.
+
+    ``users.conversations`` names them (channels the bot was invited to,
+    group chats, direct messages with the bot; the first
+    :data:`_MAX_HISTORY_CONVERSATIONS`), ``conversations.history`` reads
+    each since *since* (one page: the newest :data:`_MIN_HISTORY_PAGE`
+    messages at least), and ``users.info`` names the senders of the
+    messages returned.  A conversation whose history Slack refuses for
+    that conversation alone (:data:`_CONVERSATION_GONE`) is skipped; any
+    other refusal raises.  Joins, leaves and renames are left out.  Other
+    people's newest messages take *limit* first; the bot's own, of
+    which a gateway chat holds several per request, fill what is left.
+
+    Args:
+        client: The Web API client of a bot token.
+        me: The bot's Slack user id.
+        since: Epoch seconds from which messages are wanted.
+        limit: Most messages to return (Slack serves 999 of a
+            conversation per call).
+
+    Returns:
+        ``{"time", "sender", "where", "text", "mine"}`` dicts, newest first.
+    """
+    conversations: list[dict[str, Any]] = client.users_conversations(
+        types="public_channel,private_channel,mpim,im",
+        exclude_archived=True,
+        limit=_MAX_HISTORY_CONVERSATIONS,
+    ).get("channels", [])
+    found: list[tuple[float, dict[str, Any], dict[str, Any]]] = []
+    for conversation in conversations:
+        try:
+            history = _call_with_retry(
+                partial(
+                    client.conversations_history,
+                    channel=conversation["id"],
+                    oldest=f"{since:.6f}",
+                    limit=min(max(limit, _MIN_HISTORY_PAGE), 999),
+                ),
+                "recent messages",
+            )
+        except SlackApiError as e:
+            if e.response.get("error") not in _CONVERSATION_GONE:
+                raise
+            continue
+        for msg in history.get("messages", []):
+            if not str(msg.get("subtype", "")).startswith(("channel_", "group_")):
+                found.append((float(msg.get("ts") or 0.0), conversation, msg))
+    found.sort(key=itemgetter(0), reverse=True)
+    others = [entry for entry in found if entry[2].get("user", "") != me][:limit]
+    own = [entry for entry in found if entry[2].get("user", "") == me][: limit - len(others)]
+    names: dict[str, str] = {}
+    return [
+        {
+            "time": ts,
+            "sender": _user_name(client, msg.get("user", ""), names) or msg.get("username", ""),
+            "where": _conversation_label(conversation),
+            "text": msg.get("text") or "",
+            "mine": msg.get("user", "") == me,
+        }
+        for ts, conversation, msg in sorted(others + own, key=itemgetter(0), reverse=True)
+    ]
+
+
+def _user_name(client: WebClient, user: str, names: dict[str, str]) -> str:
+    """Return the name of the Slack user with id *user*.
+
+    Args:
+        client: The Web API client.
+        user: A user id; ``""`` for a message no user wrote (an integration's).
+        names: Names already looked up, by id; the answer is added to it.
+
+    Returns:
+        The user's real name, else the handle, else the id when Slack
+        does not tell; ``""`` for no user.
+    """
+    if user and user not in names:
+        try:
+            info = client.users_info(user=user).get("user") or {}
+            names[user] = info.get("real_name") or info.get("name") or user
+        except SlackApiError:
+            names[user] = user
+    return names.get(user, "")
 
 
 def _slack_dir() -> Path:
@@ -240,13 +458,18 @@ def _migrate_legacy_token() -> None:
 
     Moves ``$KISS_HOME/third_party_agents/slack/token.json`` to
     ``$KISS_HOME/third_party_agents/slack/default/token.json`` if the legacy file
-    exists and the new location does not.
+    exists and the new location does not.  The move is made under the
+    lock of the new file, which its writers take: of two readers one
+    moves the file and the other finds it moved, and a token saved
+    meanwhile is not replaced by the legacy one.
     """
     legacy = _slack_dir() / "token.json"
+    if not legacy.is_file():
+        return
     dest = _token_path("default")
-    if legacy.is_file() and not dest.exists():
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        legacy.rename(dest)
+    with config_file_lock(dest):  # makes the folder of ``dest``
+        if legacy.is_file() and not dest.exists():
+            legacy.rename(dest)
 
 
 def _load_config(workspace: str = "default") -> dict[str, str] | None:
@@ -263,19 +486,6 @@ def _load_config(workspace: str = "default") -> dict[str, str] | None:
     if workspace == "default":
         _migrate_legacy_token()
     return load_json_config(_token_path(workspace), ("access_token",))
-
-
-def _load_token(workspace: str = "default") -> str | None:
-    """Load a stored Slack access token from disk.
-
-    Args:
-        workspace: Workspace identifier. Defaults to ``"default"``.
-
-    Returns:
-        The access token string, or None if not found or invalid.
-    """
-    cfg = _load_config(workspace)
-    return cfg["access_token"] if cfg else None
 
 
 def _save_token(
@@ -306,15 +516,23 @@ def _refresh_legacy_token(workspace: str, cfg: dict[str, str]) -> dict[str, str]
     A guest's request reads nothing of the daemon's environment: the
     proxy named there is the owner's, with the owner's login for it.
 
+    Slack may answer after the workspace was removed
+    (:func:`_remove_workspace`) or signed in anew.  The new token is
+    saved only over the one it was rotated from
+    (:func:`~kiss.agents.third_party_agents._channel_agent_utils.save_refreshed_tokens`),
+    so it does not bring a removed workspace back.
+
     Args:
         workspace: Workspace identifier.
         cfg: The stored token dict (must carry ``refresh_token``).
 
     Returns:
-        The updated token dict.
+        The token dict as it is stored now: the updated one, or the
+        one another refresh or sign-in stored meanwhile.
 
     Raises:
-        SlackApiError: When Slack refuses the refresh or is unreachable.
+        SlackApiError: When Slack refuses the refresh or is unreachable,
+            or the workspace was signed out meanwhile.
     """
     form = {
         "grant_type": "refresh_token",
@@ -331,14 +549,17 @@ def _refresh_legacy_token(workspace: str, cfg: dict[str, str]) -> dict[str, str]
         error = data.get("error", "") if isinstance(data, dict) else ""
         raise SlackApiError(f"Slack token refresh failed: {error or 'no token'}", None)
     grant = TokenGrant.from_response(data)
-    new_cfg = {
-        **cfg,
+    tokens = {
         "access_token": grant.access_token,
         "refresh_token": grant.refresh_token or cfg["refresh_token"],
         "expires_at": str(grant.acquired_at + (grant.expires_in or 3600.0)),
     }
-    save_json_config(_token_path(workspace), new_cfg)
-    return new_cfg
+    stored = save_refreshed_tokens(_token_path(workspace), cfg["refresh_token"], tokens)
+    if stored is None:
+        raise SlackApiError(
+            f"Slack token refresh failed: workspace {workspace!r} was signed out meanwhile", None
+        )
+    return stored
 
 
 class _RefreshingWebClient(WebClient):
@@ -470,15 +691,19 @@ def _muse_web_client(workspace: str, base_url: str = "") -> WebClient | None:
     handle = mint_surrogate(service)
     if handle is None:
         # One-time migration: the token file is only read when the
-        # vault has no enrollment yet, and deleted once enrolled.
-        cfg = _load_config(workspace)
-        if cfg is None or vault_has_credentials(service):
-            return None
-        store_credentials(service, _legacy_vault_credential(cfg), [])
-        handle = mint_surrogate(service)
-        if handle is None:
-            return None
-        _clear_token(workspace)
+        # vault has no enrollment yet, and deleted once enrolled.  The
+        # removal of the workspace comes before the read or after the
+        # enrollment (``state_changes``): a token read before it is
+        # never enrolled after it.
+        with state_changes():
+            cfg = _load_config(workspace)
+            if cfg is None or vault_has_credentials(service):
+                return None
+            store_credentials(service, _legacy_vault_credential(cfg), [])
+            handle = mint_surrogate(service)
+            if handle is None:
+                return None
+            _clear_token(workspace)
     return MuseWebClient(service, handle.token, base_url=base_url or _api_base())
 
 
@@ -607,22 +832,13 @@ class SlackChannelBackend(ToolMethodBackend):
                 return name
             except SlackApiError:
                 pass
-        cursor = ""
-        while True:
-            kwargs: dict[str, Any] = {
-                "types": "public_channel,private_channel",
-                "limit": 200,
-            }
-            if cursor:  # pragma: no branch
-                kwargs["cursor"] = cursor
-            resp = self._client.conversations_list(**kwargs)
-            channels: list[dict[str, Any]] = resp.get("channels", [])
-            for ch in channels:  # pragma: no branch
-                if ch.get("name") == name:  # pragma: no branch
+        for resp in _pages(
+            self._client.conversations_list, types="public_channel,private_channel", limit=200
+        ):
+            for ch in resp.get("channels", []):
+                if ch.get("name") == name:
                     return str(ch["id"])
-            cursor = (resp.get("response_metadata") or {}).get("next_cursor", "")
-            if not cursor:  # pragma: no branch
-                return None
+        return None
 
     def find_user(self, username: str) -> str | None:
         """Find a Slack user ID by display name or username.
@@ -640,21 +856,13 @@ class SlackChannelBackend(ToolMethodBackend):
         assert self._client is not None
         if re.fullmatch(r"[UW][A-Z0-9]{7,}", username):
             return username
-        cursor = ""
-        while True:
-            kwargs: dict[str, Any] = {"limit": 200}
-            if cursor:  # pragma: no branch
-                kwargs["cursor"] = cursor
-            resp = self._client.users_list(**kwargs)
-            members: list[dict[str, Any]] = resp.get("members", [])
-            for u in members:  # pragma: no branch
+        for resp in _pages(self._client.users_list, limit=200):
+            for u in resp.get("members", []):
                 name_match = u.get("name") == username
                 real_match = str(u.get("real_name", "")).lower() == username.lower()
-                if name_match or real_match:  # pragma: no branch
+                if name_match or real_match:
                     return str(u["id"])
-            cursor = (resp.get("response_metadata") or {}).get("next_cursor", "")
-            if not cursor:  # pragma: no branch
-                return None
+        return None
 
     def join_channel(self, channel_id: str) -> None:
         """Join a Slack channel (bot needs to be a member to read/post).
@@ -673,26 +881,70 @@ class SlackChannelBackend(ToolMethodBackend):
     ) -> tuple[list[dict[str, Any]], str]:
         """Poll a Slack channel for new messages.
 
-        Retries up to 3 times on transient network errors (e.g. SSL
-        handshake timeouts, connection resets) with exponential backoff.
+        Slack serves the history newest first, a page at a time.  From
+        the initial cursor ``"0"`` the first page is the answer: the
+        recent messages of the channel.  From a later cursor the pages
+        down to it are read, each one below the oldest message of the
+        page before, and the *oldest* ``limit`` messages are returned
+        with a cursor just past them, so a backlog of more than one
+        batch is handed on in order by the next polls instead of being
+        skipped.
+
+        A backlog of more than ``_MAX_HISTORY_PAGES`` pages is not read
+        to its end by one poll.  That poll returns no message and the
+        cursor ``"<cursor>/<timestamp>"``: the timestamp below which it
+        has not read yet.  The next polls read on from there down to the
+        cursor, hand on what is below the timestamp, oldest first, and
+        then start again from above it: nothing is skipped and nothing
+        is handed on before an older message.
+
+        Each page is retried up to 3 times on transient network errors
+        (e.g. SSL handshake timeouts, connection resets) with
+        exponential backoff.
 
         Args:
             channel_id: Channel ID to poll.
-            oldest: Only return messages newer than this timestamp.
+            oldest: A cursor this method returned, or ``"0"``: only
+                messages at or after its timestamp are returned.
             limit: Maximum number of messages to return.
 
         Returns:
-            Tuple of (messages sorted oldest-first, updated oldest timestamp).
+            Tuple of (messages sorted oldest-first, updated cursor).
         """
         client = self._client
         assert client is not None
-        resp = _call_with_retry(
-            partial(client.conversations_history, channel=channel_id, oldest=oldest, limit=limit),
-            "messages",
-        )
-        messages: list[dict[str, Any]] = resp.get("messages", [])
-        messages.sort(key=lambda m: float(m.get("ts", "0")))
-        return messages, _advance_cursor(messages, oldest)
+        since, _, below = oldest.partition("/")
+        asked: dict[str, Any] = {
+            "channel": channel_id,
+            "oldest": since,
+            "inclusive": True,
+            "limit": limit,
+        }
+        if below:
+            asked["latest"] = below
+        messages: list[dict[str, Any]] = []
+        for _ in range(_MAX_HISTORY_PAGES):
+            page = _history_page(client, **asked)
+            rows = page.get("messages", [])
+            messages += rows
+            if float(since) <= 0 or not rows or not _goes_on(page):
+                break
+            asked["latest"] = f"{min(map(_slack_ts, rows)) - 0.000001:.6f}"
+        else:
+            logger.warning(
+                "More than %d pages of unread Slack messages in %s: the next poll reads on",
+                _MAX_HISTORY_PAGES,
+                channel_id,
+            )
+            return [], f"{since}/{asked['latest']}"
+        messages.sort(key=_slack_ts)
+        batch = messages[:limit]
+        if not below:
+            return batch, _advance_cursor(batch, since)
+        if len(messages) > limit:
+            return batch, f"{_advance_cursor(batch, since)}/{below}"
+        # Nothing is left below the timestamp: the next poll starts just above it.
+        return batch, f"{float(below) + 0.000001:.6f}"
 
     def poll_thread_messages(
         self, channel_id: str, thread_ts: str, oldest: str, limit: int = 10
@@ -700,37 +952,60 @@ class SlackChannelBackend(ToolMethodBackend):
         """Poll a Slack thread for new replies since *oldest*.
 
         Used by the poller to detect user replies within active threads.
-        The parent message itself is excluded from the results.
+        The parent message itself is excluded from the results.  Slack
+        serves a thread oldest first, a page at a time, and a page may
+        hold fewer messages than were asked for: the pages are followed
+        until ``limit`` replies are read or Slack says none follows, so
+        only the end of the thread makes the result shorter than
+        ``limit``.  A page that says more follow (``has_more``) without
+        naming the next one is continued just after its last reply.
 
-        Retries up to 3 times on transient network errors with
-        exponential backoff (same strategy as ``poll_messages``).
+        Each page is retried up to 3 times on transient network errors
+        with exponential backoff (same strategy as ``poll_messages``).
 
         Args:
             channel_id: Channel ID containing the thread.
             thread_ts: Timestamp of the parent message (thread root).
-            oldest: Only return messages newer than this timestamp.
+            oldest: Only return messages at or after this timestamp (a
+                cursor this method returned, or ``"0"``).
             limit: Maximum number of messages to return.
 
         Returns:
             Tuple of (reply messages sorted oldest-first, updated oldest
             timestamp).
+
+        Raises:
+            RuntimeError: When Slack names a page it has named before,
+                or says more replies follow a page that holds none.
         """
         client = self._client
         assert client is not None
-        resp = _call_with_retry(
-            partial(
-                client.conversations_replies,
+        replies: list[dict[str, Any]] = []
+        since = oldest
+        while True:
+            pages = _pages(
+                partial(_replies_page, client),
                 channel=channel_id,
                 ts=thread_ts,
-                oldest=oldest,
+                oldest=since,
+                inclusive=True,
                 limit=limit,
-            ),
-            "thread replies",
-        )
-        messages: list[dict[str, Any]] = resp.get("messages", [])
-        messages = [m for m in messages if m.get("ts") != thread_ts]
-        messages.sort(key=lambda m: float(m.get("ts", "0")))
-        return messages, _advance_cursor(messages, oldest)
+            )
+            page: dict[str, Any] = {}
+            rows: list[dict[str, Any]] = []
+            for page in pages:
+                rows = [m for m in page.get("messages", []) if m.get("ts") != thread_ts]
+                replies += rows
+                if len(replies) >= limit:
+                    break
+            if len(replies) >= limit or not page.get("has_more"):
+                break
+            if not rows:
+                raise RuntimeError("Slack says a thread goes on after a page without a reply")
+            since = f"{max(map(_slack_ts, rows)) + 0.000001:.6f}"
+        replies.sort(key=_slack_ts)
+        del replies[limit:]
+        return replies, _advance_cursor(replies, oldest)
 
     def send_message(self, channel_id: str, text: str, thread_ts: str = "") -> None:
         """Send a message to a Slack channel, optionally in a thread.
@@ -775,6 +1050,37 @@ class SlackChannelBackend(ToolMethodBackend):
             return text.replace(f"<@{self._bot_user_id}>", "").strip()
         return text
 
+    def recent_messages(self, since: float, limit: int) -> list[dict[str, Any]]:
+        """List the newest messages of the conversations the signed-in identity is in.
+
+        Reads only: nothing is marked as read.  A user token searches
+        all of the user's conversations in one call
+        (:func:`_searched_messages`); a bot token, which Slack does not
+        let search, reads the history of each conversation the bot is
+        in (:func:`_history_messages`).
+
+        Args:
+            since: Epoch seconds from which messages are wanted.
+            limit: Most messages to return.
+
+        Returns:
+            ``{"time", "sender", "where", "text", "mine"}`` dicts (see
+            :mod:`kiss.agents.third_party_agents.recent_messages`).
+
+        Raises:
+            RuntimeError: No Slack credential is stored.
+            SlackApiError: Slack refused a request (a conversation that
+                a bot may no longer read is skipped instead).
+        """
+        client = self._client
+        if client is None:
+            raise RuntimeError("no Slack credential is stored")
+        auth = client.auth_test()
+        me = auth.get("user_id", "")
+        if auth.get("bot_id"):
+            return _history_messages(client, me, since, limit)
+        return _searched_messages(client, me, since, limit)
+
     def list_channels(
         self, types: str = "public_channel", limit: int = 200, cursor: str = ""
     ) -> str:
@@ -815,7 +1121,7 @@ class SlackChannelBackend(ToolMethodBackend):
             next_cursor = (resp.get("response_metadata") or {}).get("next_cursor", "")
             if next_cursor:  # pragma: no branch
                 result["next_cursor"] = next_cursor
-            return json.dumps(result, indent=2)[:8000]
+            return dump_bounded(result)
         except SlackApiError as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -848,7 +1154,7 @@ class SlackChannelBackend(ToolMethodBackend):
             if oldest:  # pragma: no branch
                 kwargs["oldest"] = oldest
             if newest:  # pragma: no branch
-                kwargs["newest"] = newest
+                kwargs["latest"] = newest
             resp = self._client.conversations_history(**kwargs)
             raw_msgs: list[dict[str, Any]] = resp.get("messages", [])
             messages = [
@@ -865,7 +1171,7 @@ class SlackChannelBackend(ToolMethodBackend):
             next_cursor = (resp.get("response_metadata") or {}).get("next_cursor", "")
             if next_cursor:  # pragma: no branch
                 result["next_cursor"] = next_cursor
-            return json.dumps(result, indent=2)[:8000]
+            return dump_bounded(result)
         except SlackApiError as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -904,7 +1210,7 @@ class SlackChannelBackend(ToolMethodBackend):
             next_cursor = (resp.get("response_metadata") or {}).get("next_cursor", "")
             if next_cursor:  # pragma: no branch
                 result["next_cursor"] = next_cursor
-            return json.dumps(result, indent=2)[:8000]
+            return dump_bounded(result)
         except SlackApiError as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -1006,7 +1312,7 @@ class SlackChannelBackend(ToolMethodBackend):
             next_cursor = (resp.get("response_metadata") or {}).get("next_cursor", "")
             if next_cursor:  # pragma: no branch
                 result["next_cursor"] = next_cursor
-            return json.dumps(result, indent=2)[:8000]
+            return dump_bounded(result)
         except SlackApiError as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -1133,7 +1439,7 @@ class SlackChannelBackend(ToolMethodBackend):
                 }
                 for m in matches
             ]
-            return json.dumps({"ok": True, "messages": results}, indent=2)[:8000]
+            return dump_bounded({"ok": True, "messages": results})
         except SlackApiError as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -1475,41 +1781,81 @@ def _workspace_vault_file(workspace: str) -> Path:
     return muse_auth_dir() / "vault" / f"{_muse_service(workspace)}.json"
 
 
-def _delete_workspace(workspace: str) -> None:
-    """Delete a workspace's token directory and Muse vault credential.
+def _remove_workspace(workspace: str) -> bool:
+    """Remove a workspace's token directory, Muse vault credential and gateway state.
 
     Removes the entire ``$KISS_HOME/third_party_agents/slack/{workspace}/``
     directory (token file plus any other workspace-specific files) and,
     when the workspace is enrolled in the Muse vault, clears that
-    credential too so deletion leaves nothing mintable behind.
+    credential too so deletion leaves nothing mintable behind.  The
+    state of the workspace's gateways (their pending replies, approved
+    senders and cursors) goes as well, also what an earlier deletion
+    left of it, so a workspace added again under the same name starts
+    from nothing; the state files of the other workspaces, which are in
+    the same folder, stay
+    (:func:`~kiss.agents.third_party_agents._channel_agent_utils.forgetting_channel_state`).
+    Where a lock file of that state cannot be removed (on Windows the
+    one that a tick under way holds open), nothing is removed.  The
+    token directory and the vault credential go first, so a gateway
+    that is started meanwhile finds no sign-in; the state goes after
+    them.  The three go as one step for the workspace's gateways
+    (:func:`~kiss.agents.third_party_agents._channel_agent_utils.state_changes`):
+    a tick starts before the deletion or after it.  A sign-in of the
+    workspace that is under way in this process is cancelled at the
+    end: finished later, it would bring the workspace back.
+    The Connectors panel's disconnect of a workspace, ``default`` too,
+    is this deletion
+    (:func:`~kiss.agents.third_party_agents.auth_status.forget_account`).
 
     Args:
         workspace: Workspace identifier to delete.
+
+    Returns:
+        ``False`` when the workspace has neither a directory nor a
+        vault credential.
     """
     ws_dir = _slack_dir() / workspace
     vault_file = _workspace_vault_file(workspace)
-    if not ws_dir.is_dir() and not vault_file.exists():
+    found = ws_dir.is_dir() or vault_file.exists()
+    others = {entry.name for entry in _slack_dir().glob("*/")} | {"default"}
+    with state_changes(), forgetting_channel_state(_CHANNEL_NAME, workspace, others - {workspace}):
+        if ws_dir.is_dir():
+            shutil.rmtree(ws_dir)
+        if vault_file.exists():
+            from kiss.agents.third_party_agents.muse_auth.client import clear_credentials
+
+            clear_credentials(_muse_service(workspace))
+    with use_workspace(workspace):  # the sign-in is the one of the account it was started for
+        ConsentSession.cancel_active("slack")
+    return found
+
+
+def _delete_workspace(workspace: str) -> None:
+    """Handle ``--delete-workspace WS``: remove the workspace and say so.
+
+    Args:
+        workspace: Workspace identifier to delete (:func:`_remove_workspace`).
+    """
+    if not _remove_workspace(workspace):
         print(f"Workspace {workspace!r} not found.")
         sys.exit(1)
-    if ws_dir.is_dir():
-        shutil.rmtree(ws_dir)
-    if vault_file.exists():
-        from kiss.agents.third_party_agents.muse_auth.client import clear_credentials
-
-        clear_credentials(_muse_service(workspace))
     print(f"Workspace {workspace!r} deleted.")
 
 
-def _list_workspaces() -> None:
-    """Display all authenticated Slack workspaces and their token status.
+def accounts() -> list[str]:
+    """Return the names of the Slack workspaces that hold a credential.
 
     Scans ``$KISS_HOME/third_party_agents/slack/`` for workspace
-    subdirectories containing ``token.json`` files and includes
-    workspaces whose credential lives only in the Muse vault.
-    Vault-backed workspaces print a ``✓ vault`` status (the plaintext
-    is gone, so no direct validation happens here); plaintext tokens
-    are validated against the Slack API with the workspace name,
-    status, team name, and signed-in user.
+    subdirectories containing a ``token.json`` file or enrolled in the
+    Muse vault, in name order.  The ``default`` workspace may exist
+    only as a Muse vault enrollment (its plaintext token file is
+    deleted after migration); it then comes first.  The token files
+    are not read and the tokens not validated.  The recent-messages
+    collector (:mod:`kiss.agents.third_party_agents.recent_messages`)
+    reads each of these workspaces.
+
+    Returns:
+        The workspace names, e.g. ``["default", "learningsystems"]``.
     """
     workspaces: list[str] = []
     slack_dir = _slack_dir()
@@ -1518,10 +1864,22 @@ def _list_workspaces() -> None:
             has_token = (entry / "token.json").is_file()
             if entry.is_dir() and (has_token or _workspace_vault_file(entry.name).exists()):
                 workspaces.append(entry.name)
-    # The default workspace may exist only as a Muse vault enrollment
-    # (its plaintext token file is deleted after migration).
     if "default" not in workspaces and _workspace_vault_file("default").exists():
         workspaces.insert(0, "default")
+    return workspaces
+
+
+def _list_workspaces() -> None:
+    """Display all authenticated Slack workspaces and their token status.
+
+    Lists the workspaces :func:`accounts` finds: those with a
+    ``token.json`` file and those whose credential lives only in the
+    Muse vault.  Vault-backed workspaces print a ``✓ vault`` status (the
+    plaintext is gone, so no direct validation happens here); plaintext
+    tokens are validated against the Slack API with the workspace name,
+    status, team name, and signed-in user.
+    """
+    workspaces = accounts()
     if not workspaces:
         print("No workspaces found.")
         return
@@ -1577,9 +1935,8 @@ def main() -> None:
     channel_main(
         SlackAgent,
         "kiss-slack",
-        channel_name="Slack",
+        channel_name=_CHANNEL_NAME,
         make_backend=_make_backend,
-        extra_usage="[--list-workspaces] [--delete-workspace WS]",
     )
 
 

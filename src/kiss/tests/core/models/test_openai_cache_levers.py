@@ -503,6 +503,30 @@ def test_an_extra_body_of_any_mapping_type_is_the_callers(
     _assert_on_no_route(adapter, {**_request_of_before(GPT), "instructions": _OWN})
 
 
+@pytest.mark.parametrize("use_responses_api", [True, False], ids=["Responses", "Chat Completions"])
+@pytest.mark.parametrize("as_mapping", [dict, UserDict, MappingProxyType])
+def test_a_claude_models_cache_marker_joins_an_extra_body_of_any_mapping_type(
+    as_mapping: Any, use_responses_api: bool
+) -> None:
+    """The top-level marker of a Claude model on OpenRouter keeps the caller's extra body.
+
+    Only a ``dict`` was copied: any other mapping was replaced by the
+    marker alone, which dropped the provider routing the caller asked for.
+    """
+    routing = {"provider": {"only": ["example"]}}
+    with _serve([OK_REPLY if use_responses_api else text_body("ok")]) as requests:
+        adapter = _build(
+            OPENROUTER,
+            CLAUDE,
+            use_responses_api=use_responses_api,
+            extra_body=as_mapping(routing),
+        )
+        adapter.initialize("hi")
+        adapter.generate()
+    assert requests[0]["provider"] == routing["provider"]
+    assert requests[0]["cache_control"] == _CACHE_CONTROL["cache_control"]
+
+
 def test_a_callers_instructions_stay_beside_a_handed_over_prompt() -> None:
     """Where the conversation held the system prompt, the request of before sent his beside it."""
     system = {"role": "system", "content": A + B + TAIL}
@@ -711,9 +735,9 @@ def test_a_conversation_without_user_text_gets_no_breakpoint() -> None:
 # --------------------------------------------------------------------------
 
 
-def _slow_step() -> bytes:
+def _slow_step(call_id: str = "call_1") -> bytes:
     return responses_body(
-        [responses_call_item("slow_tool", {"timeout_seconds": 600})],
+        [responses_call_item("slow_tool", {"timeout_seconds": 600}, call_id)],
         input_tokens=20_000,
         output_tokens=50,
     )
@@ -1004,7 +1028,11 @@ def test_a_ping_leaves_as_the_steps_of_its_client_do(monkeypatch: pytest.MonkeyP
 
 
 class _StepsAndPings:
-    """Responder: the scripted steps in order, *ping_reply* for every ping; notes when each came."""
+    """Responder: the scripted steps in order, *ping_reply* for every ping; notes when each came.
+
+    The steps are sent as scripted: unlike ``ScriptedHandler`` it does not
+    renumber their call ids, and a repeated one is refused by the adapter.
+    """
 
     def __init__(self, script: list[bytes | Reply], ping_reply: Reply) -> None:
         self.script = script
@@ -1029,7 +1057,7 @@ def test_a_ping_that_hangs_is_given_up_before_the_next_step_is_sent(
     monkeypatch.setattr(responses_adapter, "_PING_TIMEOUT_SECONDS", 1.5)
     gate = threading.Event()
     hanging = Reply(json_body=json.loads(WARM_PING), headers_gate=gate)
-    responder = _StepsAndPings([_slow_step(), FINISH_STEP], hanging)
+    responder = _StepsAndPings([_slow_step("call_0"), FINISH_STEP], hanging)
     with ScriptedOpenAIServer(responder) as server, _routed_to(server.base_url):
         try:
             agent = _run_agent(2)
@@ -1114,7 +1142,7 @@ def test_a_ping_the_gateway_rejects_ends_the_pings_and_not_the_task(
 ) -> None:
     monkeypatch.setattr(keepalive, "KEEP_ALIVE_INTERVAL_SECONDS", 0.2)
     overloaded = Reply(status=500, json_body={"error": {"message": "overloaded"}})
-    responder = _StepsAndPings([_slow_step(), FINISH_STEP], overloaded)
+    responder = _StepsAndPings([_slow_step("call_0"), FINISH_STEP], overloaded)
     with ScriptedOpenAIServer(responder) as server, _routed_to(server.base_url):
         agent = _run_agent(2)
     assert len(responder.pings) == 1 and len(responder.steps) == 2

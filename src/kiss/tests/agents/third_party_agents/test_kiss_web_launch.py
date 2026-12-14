@@ -882,7 +882,6 @@ class TestKissWebChatCarrierAgents(_ApiLaunchBase):
 
     def test_chat_agent_gets_daemon_chat_id(self) -> None:
         agent = KissWebChatAgent("Test Carrier")
-        agent.new_chat()
         result = run_agent_via_kiss_web(
             agent,
             "carrier task",
@@ -898,7 +897,6 @@ class TestKissWebChatCarrierAgents(_ApiLaunchBase):
 
     def test_chat_agent_resume_chat_by_id(self) -> None:
         agent = KissWebChatAgent("Test Carrier")
-        agent.new_chat()
         run_agent_via_kiss_web(
             agent,
             "first task",

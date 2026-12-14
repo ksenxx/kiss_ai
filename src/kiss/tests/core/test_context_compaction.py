@@ -38,6 +38,7 @@ from kiss.core.context_compaction import (
     payback_floor,
     plan_compaction,
     plan_turn_removal,
+    reasoning_tokens,
     should_compact,
 )
 from kiss.core.kiss_agent import KISSAgent
@@ -522,6 +523,75 @@ def test_old_write_and_edit_arguments_are_stubbed_and_point_at_the_file(shape: s
     assert plan_compaction(conversation, keep_recent=1) == []
 
 
+@pytest.mark.parametrize("shape", ["generic", "anthropic", "responses"])
+def test_a_result_answers_the_newest_call_of_its_id_made_before_it(shape: str) -> None:
+    """A provider may give a call an id that an earlier turn used (a Chat-Completions id is
+    kept as it came).  Told by id alone, the old ``Write`` result here was the newest
+    call's, an ``Echo``, and lost its protection; and the newest call, whose result the
+    model has not seen, had its argument stubbed with the old call's.  A result answers
+    the newest call of its id made before it: the old ``Write`` keeps its result and loses
+    its argument, the newest call keeps both, and a call with an id of its own is compacted
+    as ever."""
+    conversation: list[dict[str, Any]] = [{"role": "user", "content": "task"}]
+    calls = [
+        ("again", "Write"),
+        ("old", "Bash"),
+        *[(f"kept{i}", "Bash") for i in range(6)],
+        ("again", "Echo"),
+    ]
+    for call_id, name in calls:
+        conversation.append(_write_call(shape, call_id, name, {"text": BIG}))
+        conversation.append(_result(shape, call_id, BIG))
+    plan = plan_compaction(conversation)
+    assert [r.kind for r in plan] == ["result", "argument", "argument"]
+    assert apply_compaction(plan) == 3
+    results = [text.startswith(STUB_PREFIX) for text in _texts(conversation)]
+    assert results == [False, True] + [False] * 7
+    arguments = [
+        _arguments(turn)["text"].startswith(ARGUMENT_STUB_PREFIX) for turn in conversation[1::2]
+    ]
+    assert arguments == [True, True] + [False] * 7
+
+
+@pytest.mark.parametrize("pair_is_recent", [False, True])
+@pytest.mark.parametrize("shape", ["generic", "anthropic"])
+def test_an_id_one_message_gives_to_two_calls_is_left_alone(
+    shape: str, pair_is_recent: bool
+) -> None:
+    """One assistant message may give two of its calls the same id; nothing then tells which
+    of them a result of that id answers.  Both results were taken for the last call of the
+    id: the ``Write`` result here lost its protection, and the older result had the
+    arguments of both calls stubbed, the ``Echo``'s too, whose result may be in the kept
+    window.  Such results and the arguments of their calls are left alone; a call with an
+    id of its own is compacted as ever.  Each of the two results counts as one of the
+    newest that are kept (*pair_is_recent*: they are the kept window; left out of the
+    count, they kept the old call before them out of the compaction too)."""
+    calls = "content" if shape == "anthropic" else "tool_calls"
+    write, echo = (_write_call(shape, "twice", name, {"text": BIG}) for name in ("Write", "Echo"))
+    twice = {**write, calls: write[calls] + echo[calls]}
+    kept = [_write_call(shape, "kept", "Bash", {"text": BIG}), _result(shape, "kept", BIG)]
+    if pair_is_recent:
+        kept = []
+    conversation: list[dict[str, Any]] = [
+        {"role": "user", "content": "task"},
+        _write_call(shape, "old", "Bash", {"text": BIG}),
+        _result(shape, "old", BIG),
+        twice,
+        _result(shape, "twice", BIG),
+        _result(shape, "twice", BIG),
+        *kept,
+        _write_call(shape, "last", "Bash", {"command": "ls"}),
+    ]
+    plan = plan_compaction(conversation, keep_recent=2 if pair_is_recent else 1)
+    assert [r.kind for r in plan] == ["result", "argument"]
+    assert apply_compaction(plan) == 2
+    stubbed = [text.startswith(STUB_PREFIX) for text in _texts(conversation)]
+    assert stubbed == [True] + [False] * (2 + len(kept) // 2)
+    assert _arguments(conversation[1])["text"].startswith(ARGUMENT_STUB_PREFIX)
+    assert json.dumps(twice).count(BIG) == 2
+    assert [_arguments(turn)["text"] for turn in kept[:1]] == [BIG] * (len(kept) // 2)
+
+
 def test_json_arguments_keep_non_ascii_text_as_the_model_wrote_it() -> None:
     """A compacted call's JSON arguments are not rewritten with ASCII escapes.
 
@@ -751,6 +821,12 @@ def test_arguments_nested_too_deep_to_follow_are_left_alone() -> None:
     assert removal is not None and (removal.start, removal.stop, removal.turns) == (1, 5, 2)
     # The two results are measured; the two calls, too deep to measure, count nothing.
     assert removal.dropped == 2 * len(json.dumps(turns[2])) - len(removal.note)
+    # Nor does such a call count towards the visible part of a reply, whose size the agent
+    # takes right after the reply, before its calls are answered: it raised there.
+    call = {"id": "c1", "name": "Bash", "arguments": {"command": "ls"}}
+    visible = len("text") + len(json.dumps(call))
+    deep = {"id": "c2", "name": "Bash", "arguments": nested}
+    assert reasoning_tokens(1000, [deep, call], "text", 4) == 1000 - int(visible / 4)
 
 
 def test_target_and_the_lower_floor_above_it() -> None:

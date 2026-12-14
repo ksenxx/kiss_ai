@@ -22,13 +22,22 @@ reports its open picker through the ``:open`` pseudo-class, so the test
 sees the list open on the tap and still open after the reply; Chromium
 patches an open picker when the options change, iOS does not, so the
 iOS-relevant check is that the option nodes themselves are untouched.
+
+The drop-down also follows the registry while the page is open, with
+nobody touching it: a machine registered behind the daemon is listed, and
+one removed is dropped, as soon as the daemon has seen the change.
 """
 
 from __future__ import annotations
 
 import json
 
-from kiss.tests.conftest import goto_retrying_network_change, mark_version_seen
+from kiss.agents.sorcar import machines as mach
+from kiss.tests.conftest import (
+    find_free_port,
+    goto_retrying_network_change,
+    mark_version_seen,
+)
 from kiss.tests.server.test_explorer_scm_commands import (
     harness,  # noqa: F401  (module fixture used by param name)
 )
@@ -148,4 +157,42 @@ def test_a_tap_after_a_refresh_keeps_the_picker_s_options(browser, harness):
             timeout=5000,
         )
     finally:
+        context.close()
+
+
+_LISTS_JS = """text => Array.from(
+  document.getElementById('chat-machine').options).some(o => o.textContent === text)"""
+_HAS_JS = """name => Array.from(
+  document.getElementById('chat-machine').options).some(o => o.value === name)"""
+
+
+def test_the_drop_down_follows_the_registry_at_once(browser, harness):
+    """A machine added and removed while the page is open is listed and dropped untouched.
+
+    The registry is written behind the daemon, as a ``/machine add``
+    task or the CLI writes it.  The machine does not answer: it is
+    listed all the same, and marked so once its ping has failed.
+    Nothing focuses the drop-down and nothing reloads the page: the
+    list follows what the daemon pushes, well inside the 30 seconds of
+    the page's own poll.
+    """
+    mach.save_machines([])
+    context = browser.new_context(ignore_https_errors=True)
+    mark_version_seen(context)
+    page = context.new_page()
+    try:
+        goto_retrying_network_change(page, harness.base_url + "/")
+        page.wait_for_selector("#task-input", state="visible", timeout=30000)
+        page.wait_for_function(
+            "document.getElementById('chat-machine').options.length > 0", timeout=15000,
+        )
+        assert not page.evaluate(_HAS_JS, "silent")
+        silent = mach.Machine("silent", url=f"https://127.0.0.1:{find_free_port()}")
+        mach.save_machines([silent])
+        page.wait_for_function(_HAS_JS, arg="silent", timeout=5000)
+        page.wait_for_function(_LISTS_JS, arg="silent (not reachable)", timeout=20000)
+        mach.save_machines([])
+        page.wait_for_function(f"name => !({_HAS_JS})(name)", arg="silent", timeout=5000)
+    finally:
+        mach.save_machines([])
         context.close()

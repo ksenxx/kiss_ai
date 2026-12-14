@@ -17,32 +17,30 @@ from __future__ import annotations
 
 import json
 import os
-import tempfile
+import sqlite3
+import sys
 import threading
-from collections.abc import Iterator
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
-import yaml
 
+from kiss.agents.seas import tier_routing
 from kiss.agents.seas.autorouter import autorouter_sea
 from kiss.agents.seas.autorouter.autorouter_sea import AutorouterSea
 from kiss.agents.seas.base.base_sea import BaseSea, WorkerSea
-from kiss.agents.seas.rsi7d.rsi7d_sea import parse_scope
 from kiss.agents.sorcar import sea_commands
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
-from kiss.agents.sorcar.cron_agent import cron_job, load_jobs
+from kiss.agents.sorcar.cron_agent import load_jobs
 from kiss.agents.sorcar.sea_apply import apply_sea
 from kiss.agents.sorcar.sea_settings import resolve_settings
 from kiss.core.models.model_info import MODEL_INFO, get_available_models
 from kiss.scripts.sync_kiss_notes import lock_note
 from kiss.tests.agents.seas.conftest import (
-    git,
     registered,
     run_sea,
     runnable_candidates,
-    seed_repo,
 )
 from kiss.tests.agents.seas.sea_contract import (
     assert_no_removed_getters,
@@ -56,6 +54,7 @@ from kiss.tests.agents.sorcar.local_model_server import (
     tool_call_body,
 )
 from kiss.tests.conftest import nproc_limit_lowered_to_one, thread_start_can_be_starved
+from kiss.tests.persistence_helpers import use_home
 
 _SEA_PATH = Path(autorouter_sea.__file__).resolve()
 _TOOL_NAMES = {
@@ -74,6 +73,7 @@ def test_sea_methods_follow_the_contract() -> None:
     prompt = autorouter_sea.SYSTEM_PROMPT
     assert prompt.startswith("## Model routing protocol (autorouter)")
     assert sea.register_as_model() is True
+    assert "/autorouter <task>" in sea.description()
     flat = " ".join(prompt.split())
     for phrase in (
         "cost per accepted task",
@@ -89,10 +89,10 @@ def test_sea_methods_follow_the_contract() -> None:
         assert phrase in flat, phrase
     # The protocol goes into every request of every routed task: about 1,000
     # tokens of protocol text plus at most EVIDENCE_MAX_CHARS of evidence.
-    protocol = prompt.replace(autorouter_sea.observed_evidence(), "")
+    protocol = prompt.replace(tier_routing.observed_evidence(), "")
     assert len(protocol) <= 5_000, len(protocol)
-    assert len(prompt) <= 5_000 + autorouter_sea.EVIDENCE_MAX_CHARS + len(
-        autorouter_sea.EVIDENCE_CUT
+    assert len(prompt) <= 5_000 + tier_routing.EVIDENCE_MAX_CHARS + len(
+        tier_routing.EVIDENCE_CUT
     )
     assert [tool.__name__ for tool in sea.tools([print])][0] == "print"
     assert {tool.__name__ for tool in sea.tools([])} == _TOOL_NAMES
@@ -157,7 +157,7 @@ def test_agent_file_loader_stages_the_sea_tools() -> None:
 
 def test_candidates_are_one_list_tiered_by_catalog_cost() -> None:
     """One list of distinct catalog models; each model's tier is its reference-unit cost band."""
-    assert autorouter_sea.TIER_NAMES == ("small", "medium", "frontier")
+    assert tier_routing.TIER_NAMES == ("small", "medium", "frontier")
     models = [model for model, _ in autorouter_sea.MODELS]
     assert len(models) == len(set(models))
     for model, note in autorouter_sea.MODELS:
@@ -165,34 +165,34 @@ def test_candidates_are_one_list_tiered_by_catalog_cost() -> None:
         assert note
         info = MODEL_INFO[model]
         usd = round(info.input_price_per_1M * 0.2 + info.output_price_per_1M * 0.02, 4)
-        tier = autorouter_sea.model_tier(model)
-        assert usd <= autorouter_sea.TIER_MAX_USD[tier], (model, tier)
-        cheaper = autorouter_sea.TIER_NAMES[: autorouter_sea.TIER_NAMES.index(tier)]
-        assert all(usd > autorouter_sea.TIER_MAX_USD[t] for t in cheaper), (model, tier)
-    assert autorouter_sea.model_tier("no-such-model") == ""
-    tiers = autorouter_sea.tiers_by_cost(autorouter_sea.MODELS + (("no-such-model", "x"),))
-    assert tuple(tiers) == autorouter_sea.TIER_NAMES
+        tier = tier_routing.model_tier(model)
+        assert usd <= tier_routing.TIER_MAX_USD[tier], (model, tier)
+        cheaper = tier_routing.TIER_NAMES[: tier_routing.TIER_NAMES.index(tier)]
+        assert all(usd > tier_routing.TIER_MAX_USD[t] for t in cheaper), (model, tier)
+    assert tier_routing.model_tier("no-such-model") == ""
+    tiers = tier_routing.tiers_by_cost(autorouter_sea.MODELS + (("no-such-model", "x"),))
+    assert tuple(tiers) == tier_routing.TIER_NAMES
     assert all(tiers.values())
     # Every priced candidate lands in exactly one tier, in list order; the unpriced in none.
     assert sorted(m for c in tiers.values() for m, _ in c) == sorted(models)
     for candidates in tiers.values():
         assert list(candidates) == [c for c in autorouter_sea.MODELS if c in candidates]
     # Cost, not a hand-made table, decides: the cheapest flash model is small, Opus frontier.
-    assert autorouter_sea.model_tier("openrouter/deepseek/deepseek-v4.1-flash") == "small"
-    assert autorouter_sea.model_tier("openrouter/anthropic/claude-opus-5.5-max") == "frontier"
+    assert tier_routing.model_tier("openrouter/deepseek/deepseek-v4.1-flash") == "small"
+    assert tier_routing.model_tier("openrouter/anthropic/claude-opus-5.5-max") == "frontier"
     # Every model the autorouter names is an OpenRouter one, so one OpenRouter key runs it.
     named = [m for m, _ in autorouter_sea.MODELS]
-    named += [autorouter_sea.ROUTER_MODEL, autorouter_sea.RSI7D_JOB_MODEL]
+    named += [autorouter_sea.ROUTER_MODEL]
     assert all(m.startswith("openrouter/") and m in MODEL_INFO for m in named), named
 
 
 def test_model_menu_prices_every_candidate_from_the_catalog() -> None:
     """The menu lists each tier in order with catalog prices, cost estimate and availability."""
     tokens_in, tokens_out = 1_000_000, 100_000
-    menu = json.loads(autorouter_sea.model_menu(tokens_in, tokens_out))
+    menu = json.loads(autorouter_sea.ROUTER.model_menu(tokens_in, tokens_out))
     available = set(get_available_models())
-    assert list(menu) == list(autorouter_sea.TIER_NAMES)
-    tiers = autorouter_sea.tiers_by_cost(autorouter_sea.MODELS)
+    assert list(menu) == list(tier_routing.TIER_NAMES)
+    tiers = tier_routing.tiers_by_cost(autorouter_sea.MODELS)
     for tier, records in menu.items():
         assert [r["model"] for r in records] == [m for m, _ in tiers[tier]]
         for record, (model, note) in zip(records, tiers[tier], strict=True):
@@ -205,7 +205,7 @@ def test_model_menu_prices_every_candidate_from_the_catalog() -> None:
             assert record["runnable"] is (model in available)
             assert record["note"] == note
     # Defaults: 200k prompt + 20k completion tokens per unit.
-    default = json.loads(autorouter_sea.model_menu())["small"][0]
+    default = json.loads(autorouter_sea.ROUTER.model_menu())["small"][0]
     info = MODEL_INFO[default["model"]]
     assert default["estimated_usd"] == round(
         info.input_price_per_1M * 0.2 + info.output_price_per_1M * 0.02, 4
@@ -218,12 +218,12 @@ def test_pick_model_returns_the_first_runnable_candidate_and_honours_exclude() -
     A tier with no configured provider credential yields the "no runnable
     model" error instead; the unknown-tier error never depends on credentials.
     """
-    assert autorouter_sea.pick_model("huge") == (
+    assert autorouter_sea.ROUTER.pick_model("huge") == (
         "Error: unknown tier 'huge'; use one of small, medium, frontier."
     )
-    for tier in autorouter_sea.TIER_NAMES:
+    for tier in tier_routing.TIER_NAMES:
         runnable = runnable_candidates(autorouter_sea.MODELS, tier)
-        picked = autorouter_sea.pick_model(tier, 1_000_000, 100_000)
+        picked = autorouter_sea.ROUTER.pick_model(tier, 1_000_000, 100_000)
         if not runnable:
             assert picked.startswith(f"Error: no runnable model in tier {tier!r}"), picked
             continue
@@ -237,11 +237,11 @@ def test_pick_model_returns_the_first_runnable_candidate_and_honours_exclude() -
         )
         if len(runnable) > 1:
             second = json.loads(
-                autorouter_sea.pick_model(tier, exclude=f"{runnable[0]}, other-model")
+                autorouter_sea.ROUTER.pick_model(tier, exclude=f"{runnable[0]}, other-model")
             )
             assert second["model"] == runnable[1]
         everyone = " ".join(runnable)
-        message = autorouter_sea.pick_model(tier, exclude=everyone)
+        message = autorouter_sea.ROUTER.pick_model(tier, exclude=everyone)
         assert message.startswith(f"Error: no runnable model in tier {tier!r}")
         assert everyone in message
 
@@ -250,16 +250,43 @@ def test_estimate_cost_uses_catalog_prices_and_rejects_unknown_models() -> None:
     """The estimate is (input price * tokens_in + output price * tokens_out) / 1M."""
     model = autorouter_sea.MODELS[0][0]
     info = MODEL_INFO[model]
-    estimate = json.loads(autorouter_sea.estimate_cost(model, 2_000_000, 500_000))
+    estimate = json.loads(tier_routing.estimate_cost(model, 2_000_000, 500_000))
     assert estimate == {
         "model": model,
         "input_per_1M": info.input_price_per_1M,
         "output_per_1M": info.output_price_per_1M,
         "estimated_usd": round(info.input_price_per_1M * 2 + info.output_price_per_1M * 0.5, 4),
     }
-    assert autorouter_sea.estimate_cost("no-such-model") == (
+    assert tier_routing.estimate_cost("no-such-model") == (
         "Error: unknown model 'no-such-model'; it is not in the local model catalog."
     )
+
+
+def test_observed_call_costs_reads_a_history_whose_path_has_uri_syntax(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``#``, ``?`` and ``%41`` in the KISS home are path characters, not URI syntax.
+
+    Both routers read the one database read-only: a ``#`` in its path must
+    not cut the path (and the ``mode=ro``) off, which opened, and created,
+    the file named by the part before it.  No file name of Windows holds
+    a ``?``: the directory is named without one there.
+    """
+    home = tmp_path / "history#one" / ("ab%41" if sys.platform == "win32" else "a?b%41")
+    home.mkdir(parents=True)
+    monkeypatch.setenv("KISS_HOME", str(home))
+    db = sqlite3.connect(home / "history.db")
+    db.execute("CREATE TABLE task_history (id TEXT, timestamp REAL)")
+    db.execute("CREATE TABLE events (task_id TEXT, event_json TEXT)")
+    db.execute("INSERT INTO task_history VALUES ('t1', ?)", (time.time(),))
+    event = {"type": "llm_call", "model": "m1", "cost": 0.5, "input_tokens": 10}
+    db.execute("INSERT INTO events VALUES ('t1', ?)", (json.dumps(event),))
+    db.commit()
+    db.close()
+    report = json.loads(tier_routing.observed_call_costs())
+    assert [(r["model"], r["calls"], r["total_usd"]) for r in report] == [("m1", 1, 0.5)]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["history#one"]
+    assert sorted(p.name for p in home.iterdir()) == ["history.db"]
 
 
 def test_observed_evidence_cuts_an_over_long_file_at_a_line_break(
@@ -272,26 +299,26 @@ def test_observed_evidence_cuts_an_over_long_file_at_a_line_break(
     the only case with no break to cut at; a file at the cap is kept whole.
     """
     monkeypatch.setenv("KISS_HOME", str(tmp_path))
-    cap, cut = autorouter_sea.EVIDENCE_MAX_CHARS, autorouter_sea.EVIDENCE_CUT
+    cap, cut = tier_routing.EVIDENCE_MAX_CHARS, tier_routing.EVIDENCE_CUT
     evidence = tmp_path / "AUTOROUTER.md"
     lines = ["x" * 49] * 49 + ["Y" * 50]  # 49 * 50 + 50 = 2,500 chars, break at index 2,500
     evidence.write_text("\n".join(lines) + "\nTAIL\n", encoding="utf-8")
-    assert autorouter_sea.observed_evidence() == "\n".join(lines) + f"\n\n{cut}"
+    assert tier_routing.observed_evidence() == "\n".join(lines) + f"\n\n{cut}"
     evidence.write_text("\n".join(lines) + "Z\nTAIL\n", encoding="utf-8")  # last line 51 wide
-    assert autorouter_sea.observed_evidence() == "\n".join(lines[:-1]) + f"\n\n{cut}"
+    assert tier_routing.observed_evidence() == "\n".join(lines[:-1]) + f"\n\n{cut}"
     evidence.write_text("X" * (cap + 1) + "\nTAIL\n", encoding="utf-8")
-    assert autorouter_sea.observed_evidence() == "X" * cap + f"\n\n{cut}"
+    assert tier_routing.observed_evidence() == "X" * cap + f"\n\n{cut}"
     evidence.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    assert autorouter_sea.observed_evidence() == "\n".join(lines)
+    assert tier_routing.observed_evidence() == "\n".join(lines)
     evidence.write_text(" \n", encoding="utf-8")
-    assert autorouter_sea.observed_evidence() == autorouter_sea.NO_EVIDENCE
+    assert tier_routing.observed_evidence() == tier_routing.NO_EVIDENCE
     evidence.unlink()
-    assert autorouter_sea.observed_evidence() == autorouter_sea.NO_EVIDENCE
+    assert tier_routing.observed_evidence() == tier_routing.NO_EVIDENCE
 
 
 def _read_evidence(reads: list[str]) -> None:
     """Thread body: record what ``observed_evidence`` returns."""
-    reads.append(autorouter_sea.observed_evidence())
+    reads.append(tier_routing.observed_evidence())
 
 
 def test_observed_evidence_of_a_note_that_cannot_be_read_is_no_evidence(
@@ -302,10 +329,10 @@ def test_observed_evidence_of_a_note_that_cannot_be_read_is_no_evidence(
     monkeypatch.setenv("KISS_HOME", str(tmp_path))
     evidence = tmp_path / "AUTOROUTER.md"
     evidence.write_bytes("- caf\xe9\n".encode("latin-1"))
-    assert autorouter_sea.observed_evidence() == autorouter_sea.NO_EVIDENCE
+    assert tier_routing.observed_evidence() == tier_routing.NO_EVIDENCE
     evidence.unlink()
     evidence.mkdir()
-    assert autorouter_sea.observed_evidence() == autorouter_sea.NO_EVIDENCE
+    assert tier_routing.observed_evidence() == tier_routing.NO_EVIDENCE
     if hasattr(os, "mkfifo"):
         evidence.rmdir()
         os.mkfifo(evidence)
@@ -313,7 +340,7 @@ def test_observed_evidence_of_a_note_that_cannot_be_read_is_no_evidence(
         reader = threading.Thread(target=_read_evidence, args=(reads,), daemon=True)
         reader.start()
         reader.join(5)
-        assert reads == [autorouter_sea.NO_EVIDENCE], "the read waits for a writer of the pipe"
+        assert reads == [tier_routing.NO_EVIDENCE], "the read waits for a writer of the pipe"
 
 
 def test_observed_evidence_waits_for_a_writer_of_the_note(
@@ -352,13 +379,13 @@ def test_log_decision_writes_a_table_in_the_kiss_home_with_a_dash_task_id_outsid
     monkeypatch.setenv("KISS_HOME", str(home))
     monkeypatch.chdir(tmp_path)
     ledger = home / "MODEL_DECISIONS.md"
-    assert autorouter_sea.ledger_path() == ledger
+    assert tier_routing.ledger_path() == ledger
     assert (
-        autorouter_sea.log_decision("read logs", "small", "gpt-6-luna", "tier=small 0.9")
+        tier_routing.log_decision("read logs", "small", "gpt-6-luna", "tier=small 0.9")
         == f"logged to {ledger}"
     )
     assert (
-        autorouter_sea.log_decision(
+        tier_routing.log_decision(
             "fix | bug\nin parser",
             "medium",
             "gemini-3.8-flash",
@@ -378,19 +405,19 @@ def test_log_decision_writes_a_table_in_the_kiss_home_with_a_dash_task_id_outsid
     )
     assert len(lines) == 6
     assert not (tmp_path / "tmp").exists()
-    assert autorouter_sea.log_decision("x", "huge", "m", "r") == (
+    assert tier_routing.log_decision("x", "huge", "m", "r") == (
         "Error: unknown tier 'huge'; use one of small, medium, frontier."
     )
     assert len(ledger.read_text(encoding="utf-8").splitlines()) == 6
     # A paragraph in a cell is cut at the cell cap so the row stays terse.
     words = " ".join(f"w{i}" for i in range(60))  # 229 chars
-    assert autorouter_sea.log_decision(words, "frontier", "m", words, words).startswith("logged")
+    assert tier_routing.log_decision(words, "frontier", "m", words, words).startswith("logged")
     row = ledger.read_text(encoding="utf-8").splitlines()[-1]
     cells = row.strip("| ").split(" | ")
     cut = words[:117].rstrip() + "..."
     assert cells[2:] == [cut, "frontier", "m", cut, cut] and len(cut) <= 120
-    exact = "x" * autorouter_sea.CELL_MAX_CHARS
-    autorouter_sea.log_decision(exact, "small", "m", "r")
+    exact = "x" * tier_routing.CELL_MAX_CHARS
+    tier_routing.log_decision(exact, "small", "m", "r")
     assert f"| {exact} | small |" in ledger.read_text(encoding="utf-8").splitlines()[-1]
 
 
@@ -411,7 +438,7 @@ def test_agent_run_offers_routing_and_dispatch_tools_and_logs_with_the_task_id(
     """
     home = tmp_path / "home"
     monkeypatch.setenv("KISS_HOME", str(home))
-    medium = autorouter_sea.tiers_by_cost(autorouter_sea.MODELS)["medium"]
+    medium = tier_routing.tiers_by_cost(autorouter_sea.MODELS)["medium"]
     runnable = runnable_candidates(autorouter_sea.MODELS, "medium")
     model = runnable[0] if runnable else medium[0][0]
     run = sea_commands.evaluate_sea([AutorouterSea()], "add a --json flag to the export command")
@@ -471,193 +498,6 @@ def test_agent_run_offers_routing_and_dispatch_tools_and_logs_with_the_task_id(
     assert not (tmp_path / "tmp" / "MODEL_DECISIONS.md").exists()
 
 
-_CHECKOUT = _SEA_PATH.parents[5]
-"""The KISS checkout the SEA under test lives in (``src/kiss/agents/seas/autorouter``)."""
-
-_OWNER = autorouter_sea.kiss_checkout(str(_CHECKOUT))
-"""The durable checkout a weekly job scheduled from here points at: ``_CHECKOUT`` itself, or
-the main checkout when the tests run inside a linked task worktree."""
-
-
-def _in_a_git_tree(path: Path) -> bool:
-    """Whether *path* or a directory above it holds a ``.git`` entry."""
-    return any((base / ".git").exists() for base in (path, *path.parents))
-
-
-@pytest.fixture
-def foreign_dir() -> Iterator[Path]:
-    """An empty directory outside every checkout, removed afterwards.
-
-    In the session's temp dir, not under ``tmp_path``: with an in-repo
-    ``--basetemp`` every ``tmp_path`` is inside the checkout, which
-    :func:`autorouter_sea.kiss_checkout` walks up to.  With ``TMPDIR``
-    in the checkout the session's temp dir is inside it as well, so the
-    directory is made in ``/tmp`` then; the test is skipped when that is
-    no way out of every git tree either.
-    """
-    roots = [Path(root).resolve() for root in (tempfile.gettempdir(), "/tmp")]
-    outside = [root for root in roots if root.is_dir() and not _in_a_git_tree(root)]
-    if not outside:
-        pytest.skip("every temp dir is inside a git tree")
-    with tempfile.TemporaryDirectory(prefix="kiss-foreign-", dir=outside[0]) as path:
-        yield Path(path).resolve()
-
-
-def test_kiss_checkout_walks_up_to_the_checkout_and_rejects_other_dirs(foreign_dir: Path) -> None:
-    """Any directory inside the checkout maps to its root; foreign dirs and '' map to ''."""
-    owner = Path(_OWNER)
-    assert (owner / ".git").is_dir() and (owner / autorouter_sea.RSI7D_SEA_RELATIVE).is_file()
-    assert _OWNER in (str(_CHECKOUT), str(autorouter_sea._owning_checkout(_CHECKOUT)))
-    assert autorouter_sea.kiss_checkout(str(_SEA_PATH.parent)) == _OWNER
-    assert autorouter_sea.kiss_checkout(str(foreign_dir)) == ""
-    assert autorouter_sea.kiss_checkout("") == ""
-    # The SEA tree without a ``.git`` marker is not a checkout either.
-    copy = foreign_dir / "copy"
-    (copy / autorouter_sea.RSI7D_SEA_RELATIVE).parent.mkdir(parents=True)
-    (copy / autorouter_sea.RSI7D_SEA_RELATIVE).write_text("", encoding="utf-8")
-    assert autorouter_sea.kiss_checkout(str(copy)) == ""
-    (copy / ".git").write_text("gitdir: elsewhere\n", encoding="utf-8")
-    assert autorouter_sea.kiss_checkout(str(copy / "src")) == str(copy)
-
-
-def test_picking_autorouter_schedules_one_enabled_weekly_rsi7d_job_and_resumes_a_paused_one(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The hook creates the job once, keeps an enabled one, and re-enables a paused one.
-
-    The cron store is the real one under a temporary ``$KISS_HOME``; the
-    job is the relay pattern of the hand-scheduled weekly sweep: a run
-    in the checkout, a ``run_agent`` directive to the
-    checkout's rsi7d file whose task text starts with the ``autorouter``
-    scope, and the child run's caps nested inside the job's.
-    """
-    home = tmp_path / "home"
-    monkeypatch.setenv("KISS_HOME", str(home))
-    assert load_jobs() == []
-
-    created = AutorouterSea().on_picked_as_model(str(_SEA_PATH.parent))
-    assert created.startswith("created:"), created
-    (job,) = load_jobs()
-    assert job["name"] == autorouter_sea.RSI7D_JOB_NAME
-    assert job["enabled"] is True
-    assert job["schedule"] == autorouter_sea.RSI7D_JOB_SCHEDULE == "0 1 * * 6"
-    assert job["work_dir"] == _OWNER
-    assert job["max_budget"] == 30.0 and job["timeout"] == 7800.0
-    assert job["model_name"] in (
-        autorouter_sea.RSI7D_JOB_MODEL,
-        autorouter_sea.orchestrator_model(),
-    )
-    runnable = get_available_models()
-    if runnable:  # a keyless install falls back to the default model, "No model"
-        assert job["model_name"] in runnable
-    prompt = job["prompt"]
-    assert prompt.startswith("Call the run_agent tool IMMEDIATELY")
-    assert f"agent        = {autorouter_sea.RSI7D_SEA_RELATIVE!r}" in prompt
-    assert f"task         = {autorouter_sea.RSI7D_TASK!r}" in prompt
-    assert "timeout      = '7200'" in prompt and "max_budget   = '25.0'" in prompt
-    assert f"model        = {job['model_name']!r}" in prompt
-    assert "options" not in prompt
-    assert "model_name" not in prompt
-    scope = parse_scope(autorouter_sea.RSI7D_TASK)
-    assert scope.names == ("autorouter",) and scope.error == ""
-
-    # A second pick (from another directory of the checkout) changes nothing.
-    again = AutorouterSea().on_picked_as_model(str(_CHECKOUT / "src"))
-    assert yaml.safe_load(again)["exists"]["id"] == job["id"], again
-    assert [j["id"] for j in load_jobs()] == [job["id"]]
-
-    # A paused job is resumed rather than duplicated.
-    assert cron_job("pause", job_id=job["id"]).startswith("pause:")
-    assert load_jobs()[0]["enabled"] is False
-    resumed = AutorouterSea().on_picked_as_model(str(_CHECKOUT))
-    assert yaml.safe_load(resumed)["resumed"]["id"] == job["id"], resumed
-    (job_after,) = load_jobs()
-    assert job_after["enabled"] is True and job_after["next_run_at"]
-
-
-def test_picking_autorouter_outside_a_checkout_schedules_a_scratch_dir_job(
-    tmp_path: Path, foreign_dir: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Without a checkout: no work dir and a relay to the installed rsi7d file."""
-    monkeypatch.setenv("KISS_HOME", str(tmp_path / "home"))
-    assert AutorouterSea().on_picked_as_model(str(foreign_dir)).startswith("created:")
-    (job,) = load_jobs()
-    assert job["work_dir"] == ""
-    installed = _SEA_PATH.parents[1] / "rsi7d" / "rsi7d_sea.py"
-    assert installed.is_file()
-    assert f"agent        = {str(installed)!r}" in job["prompt"]
-
-
-def test_kiss_checkout_resolves_a_linked_worktree_to_its_owning_checkout(tmp_path: Path) -> None:
-    """A task worktree (``.git`` file) is discarded later, so the durable checkout is returned."""
-    repo = tmp_path / "repo"
-    seed_repo(repo)
-    (repo / autorouter_sea.RSI7D_SEA_RELATIVE).parent.mkdir(parents=True)
-    (repo / autorouter_sea.RSI7D_SEA_RELATIVE).write_text("", encoding="utf-8")
-    git(repo, "add", ".")
-    git(repo, "commit", "-q", "-m", "seas")
-    git(repo, "worktree", "add", "-q", str(tmp_path / "wt"))
-    worktree = tmp_path / "wt"
-    assert (worktree / ".git").is_file()
-    assert autorouter_sea.kiss_checkout(str(worktree / "src")) == str(repo.resolve())
-    # A ``.git`` file that is not a linked worktree's stays where it is.
-    other = tmp_path / "other"
-    (other / autorouter_sea.RSI7D_SEA_RELATIVE).parent.mkdir(parents=True)
-    (other / autorouter_sea.RSI7D_SEA_RELATIVE).write_text("", encoding="utf-8")
-    (other / ".git").write_text("gitdir: /somewhere/else\n", encoding="utf-8")
-    assert autorouter_sea.kiss_checkout(str(other)) == str(other.resolve())
-
-
-def test_concurrent_first_picks_schedule_a_single_job(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reset_registry: None
-) -> None:
-    """Picks racing from a checkout and from a scratch dir create one job, not one each.
-
-    Through the daemon's real hook runner (``run_picked_hook``), which runs
-    one hook at a time per directory and lets those of the two directories
-    overlap: the cron store's ``ensure`` is what keeps the job single.
-    """
-    monkeypatch.setenv("KISS_HOME", str(tmp_path / "home"))
-    assert sea_commands.model_sea("autorouter") == _SEA_PATH
-    before = set(threading.enumerate())
-    barrier = threading.Barrier(8, timeout=30)
-
-    def pick(work_dir: str) -> None:
-        barrier.wait()
-        sea_commands.run_picked_hook("autorouter", work_dir)
-
-    threads = [
-        threading.Thread(
-            target=pick, args=(str(_CHECKOUT) if i % 2 else str(tmp_path),), daemon=True
-        )
-        for i in range(8)
-    ]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=60)
-    assert not any(thread.is_alive() for thread in threads), "a picked-hook thread hung"
-    # ``run_picked_hook`` abandons a hook thread still running after its
-    # cap; join the hook threads this test started before reading the store.
-    hooks = [t for t in threading.enumerate() if t not in before and t.name == "sea-picked-hook"]
-    for hook in hooks:
-        hook.join(timeout=60)
-    assert not any(hook.is_alive() for hook in hooks), "a hook thread hung"
-    assert len(load_jobs()) == 1, load_jobs()
-
-
-def test_kiss_checkout_resolves_a_relative_gitdir_against_the_worktree(tmp_path: Path) -> None:
-    """``gitdir: ../repo/.git/worktrees/wt`` names the checkout relative to the worktree."""
-    repo = tmp_path / "repo"
-    (repo / autorouter_sea.RSI7D_SEA_RELATIVE).parent.mkdir(parents=True)
-    (repo / autorouter_sea.RSI7D_SEA_RELATIVE).write_text("", encoding="utf-8")
-    (repo / ".git").mkdir()
-    worktree = tmp_path / "wt"
-    worktree.mkdir()
-    (worktree / ".git").write_text("gitdir: ../repo/.git/worktrees/wt\n", encoding="utf-8")
-    assert autorouter_sea.kiss_checkout(str(worktree)) == str(repo.resolve())
-
-
 def test_hook_thread_that_cannot_start_is_logged_and_the_caller_goes_on(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -667,7 +507,7 @@ def test_hook_thread_that_cannot_start_is_logged_and_the_caller_goes_on(
     """With the process out of threads, ``run_picked_hook`` logs a warning instead of raising."""
     if not thread_start_can_be_starved():
         pytest.skip("RLIMIT_NPROC does not starve Thread.start here (Windows or root)")
-    monkeypatch.setenv("KISS_HOME", str(tmp_path / "home"))
+    use_home(monkeypatch, tmp_path / "home")
     with nproc_limit_lowered_to_one(), caplog.at_level("WARNING", logger="kiss.sea_commands"):
         sea_commands.run_picked_hook("autorouter", str(tmp_path))
     assert any("on_picked_as_model() not run" in r.getMessage() for r in caplog.records)

@@ -68,11 +68,12 @@ def test_channel_slash_prompt_job_runs_in_the_channel_work_dir(
     scratch.mkdir()
     job = {"id": "abcd1234", "name": "chan", "prompt": "/mychan post the daily digest"}
     status, text = cron_agent._run_prompt_job(
-        job, scratch, cron_agent._job_work_dir(job, scratch), cron_agent.PROMPT_TIMEOUT_SECONDS,
+        job, scratch, cron_agent._job_work_dir(job, scratch),
     )
     assert (status, text) == ("ok", "done")
     assert captured[0]["work_dir"] == str(_home / "channel_work")
-    assert captured[0]["auto_classify"] is False
+    # Cron overrides no classification setting: the SEA's own decides, as in the chat.
+    assert captured[0]["auto_classify"] is None
 
 
 def test_plain_prompt_job_still_runs_in_the_scratch_dir(
@@ -84,7 +85,7 @@ def test_plain_prompt_job_still_runs_in_the_scratch_dir(
     scratch.mkdir()
     job = {"id": "abcd1234", "name": "plain", "prompt": "summarise the day"}
     status, _ = cron_agent._run_prompt_job(
-        job, scratch, cron_agent._job_work_dir(job, scratch), cron_agent.PROMPT_TIMEOUT_SECONDS,
+        job, scratch, cron_agent._job_work_dir(job, scratch),
     )
     assert status == "ok"
     assert captured[0]["work_dir"] == str(scratch)
@@ -101,14 +102,14 @@ def test_job_work_dir_is_still_passed_and_still_clashes_with_a_channel_sea(
     project.mkdir()
     job = {"id": "abcd1234", "name": "proj", "prompt": "lint it", "work_dir": str(project)}
     status, _ = cron_agent._run_prompt_job(
-        job, scratch, cron_agent._job_work_dir(job, scratch), cron_agent.PROMPT_TIMEOUT_SECONDS,
+        job, scratch, cron_agent._job_work_dir(job, scratch),
     )
     assert status == "ok"
     assert captured[0]["work_dir"] == str(project)
 
     job["prompt"] = "/mychan post"
     status, text = cron_agent._run_prompt_job(
-        job, scratch, cron_agent._job_work_dir(job, scratch), cron_agent.PROMPT_TIMEOUT_SECONDS,
+        job, scratch, cron_agent._job_work_dir(job, scratch),
     )
     assert status == "error"
     assert "locks work_dir=" in str(text)

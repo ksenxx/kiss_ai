@@ -99,7 +99,7 @@ def _make_db(
 
 def _tasks(path: Path) -> dict[str, str]:
     """Return every task's id mapped to its recorded work directory."""
-    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    con = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
     try:
         return {
             str(task_id): str(work_dir)
@@ -181,6 +181,53 @@ def _shares(path: Path) -> tuple[list[str], list[str]]:
         if con.execute("PRAGMA table_info(chat_owners)").fetchall():
             owned = [str(row[0]) for row in con.execute("SELECT chat_id FROM chat_owners")]
         return [str(row[0]) for row in con.execute("SELECT object_id FROM shares")], owned
+    finally:
+        con.close()
+
+
+_JOB_PROMPT = "prompt-of-a-job-that-stays-at-home"
+
+
+def _add_job(path: Path, job_id: str) -> None:
+    """Give a database a scheduled job, a row of ``cron`` as ``cron_agent.save_jobs`` writes it."""
+    con = sqlite3.connect(path)
+    con.execute(
+        "INSERT INTO cron(id, job) VALUES (?, ?)",
+        (job_id, json.dumps({"id": job_id, "name": "nightly", "prompt": _JOB_PROMPT})),
+    )
+    con.commit()
+    con.close()
+
+
+def _jobs(path: Path) -> list[str]:
+    """Return the ids of a database's scheduled jobs."""
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        return [str(row[0]) for row in con.execute("SELECT id FROM cron")]
+    finally:
+        con.close()
+
+
+_WAITING = "message-that-waits-at-home"
+
+
+def _add_waiting_message(path: Path, chat_id: str) -> None:
+    """Have a message of the machine's owner wait in *chat_id* for its owner's answer."""
+    con = sqlite3.connect(path)
+    con.execute(
+        "INSERT INTO write_requests(chat_id, user, by_owner, peer, id, command, created_at)"
+        " VALUES (?, '', 1, 0, 'W1', ?, 1.0)",
+        (chat_id, json.dumps({"type": "run", "prompt": _WAITING})),
+    )
+    con.commit()
+    con.close()
+
+
+def _waiting(path: Path) -> list[str]:
+    """Return the chats of a database that a message waits in."""
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        return [str(row[0]) for row in con.execute("SELECT chat_id FROM write_requests")]
     finally:
         con.close()
 
@@ -315,6 +362,36 @@ class SyncTaskDbBothWaysTest(unittest.TestCase):
         self.assertEqual(sorted(_tasks(self.remote_db)), ["L1", "L2", "R1", "R2"])
         # Merged in place, so no database was replaced wholesale.
         self.assertEqual(_backups(self.remote_kiss), [])
+
+    def test_uri_syntax_in_a_path_is_part_of_its_name(self) -> None:
+        """A ``#``, ``?`` or ``%41`` in the homes or the temp dir is not SQLite URI syntax.
+
+        The script's read-only probes name their database in a ``file:`` URI.
+        Built from the raw path, it made SQLite look for ``…/o`` instead of
+        the database under ``…/o#dd?%41``.  The three ways a database travels
+        are run: the merge in place, then (with no database here) the download
+        of the remote's snapshot, then (with none there) the upload of this
+        machine's.
+        """
+        odd = Path(self.tmp) / "o#dd?%41"
+        local_db = odd / "laptop" / ".kiss" / "history.db"
+        remote_db = odd / "server" / ".kiss" / "history.db"
+        for directory in (local_db.parent, remote_db.parent, odd / "tmp"):
+            directory.mkdir(parents=True)
+        self.env.update(
+            KISS_HOME=str(local_db.parent), REMOTE_HOME=str(odd / "server"), TMPDIR=str(odd / "tmp")
+        )
+        _make_db(local_db, ["L1"])
+        _make_db(remote_db, ["R1"])
+
+        for whole in (None, local_db, remote_db):
+            with self.subTest(sent_whole_to=whole and whole.parent.parent.name):
+                for trio in whole.parent.glob("history.db*") if whole else ():
+                    trio.unlink()
+                result = self._sync(_LAPTOP, _SERVER)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(sorted(_tasks(local_db)), ["L1", "R1"])
+                self.assertEqual(sorted(_tasks(remote_db)), ["L1", "R1"])
 
     def test_a_live_local_task_is_not_mistaken_for_remote_work(self) -> None:
         """The deploy task itself must not make the final restart refuse.
@@ -679,34 +756,58 @@ class SyncTaskDbBothWaysTest(unittest.TestCase):
         that leaves holds no share, no word on the owner of a chat (the
         other machine works that out from the chat's tasks) and the
         guest's address nowhere in its bytes.
+
+        So are its scheduled jobs (the ``cron`` table): one that
+        travelled would fire on both machines.  The copy that leaves
+        holds no job and its prompt nowhere in its bytes.
+
+        So are the messages that wait in a chat for its owner's answer
+        (audit K1-2: the owner's travelled, and waited on the other
+        machine as its owner's).
         """
         _make_db(self.local_db, ["L1"], work_dir=_LAPTOP, chat_id="C")
         _add_project(self.local_db, "C")
         _add_share(self.local_db, "C")
+        _add_job(self.local_db, "J1")
+        _add_waiting_message(self.local_db, "C")
         result = self._sync(_LAPTOP, _SERVER)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(_tasks(self.remote_db), {"L1": _SERVER})
+        self.assertEqual(_waiting(self.remote_db), [])
+        self.assertEqual(_files_holding(self.remote_kiss, _WAITING), [])
+        self.assertEqual(_waiting(self.local_db), ["C"])
         self.assertEqual(_projects(self.remote_db), ([], []))
         self.assertEqual(_files_holding(self.remote_kiss, _PROJECT_KEY), [])
         self.assertEqual(_projects(self.local_db), (["P1"], ["C"]))
         self.assertEqual(_shares(self.remote_db), ([], []))
         self.assertEqual(_files_holding(self.remote_kiss, _GUEST), [])
         self.assertEqual(_shares(self.local_db), (["C"], ["C"]))
+        self.assertEqual(_jobs(self.remote_db), [])
+        self.assertEqual(_files_holding(self.remote_kiss, _JOB_PROMPT), [])
+        self.assertEqual(_jobs(self.local_db), ["J1"])
 
         # The other way: the server has the project, this machine no database.
         shutil.rmtree(self.local_kiss)
         self.local_kiss.mkdir()
         _add_project(self.remote_db, "D")
         _add_share(self.remote_db, "D")
+        _add_job(self.remote_db, "J2")
+        _add_waiting_message(self.remote_db, "D")
         result = self._sync(_LAPTOP, _SERVER)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(_tasks(self.local_db), {"L1": _LAPTOP})
+        self.assertEqual(_waiting(self.local_db), [])
+        self.assertEqual(_files_holding(self.local_kiss, _WAITING), [])
+        self.assertEqual(_waiting(self.remote_db), ["D"])
         self.assertEqual(_projects(self.local_db), ([], []))
         self.assertEqual(_files_holding(self.local_kiss, _PROJECT_KEY), [])
         self.assertEqual(_projects(self.remote_db), (["P1"], ["D"]))
         self.assertEqual(_shares(self.local_db), ([], []))
         self.assertEqual(_files_holding(self.local_kiss, _GUEST), [])
         self.assertEqual(_shares(self.remote_db), (["D"], ["D"]))
+        self.assertEqual(_jobs(self.local_db), [])
+        self.assertEqual(_files_holding(self.local_kiss, _JOB_PROMPT), [])
+        self.assertEqual(_jobs(self.remote_db), ["J2"])
 
     def test_a_database_whose_projects_cannot_be_taken_out_does_not_travel(self) -> None:
         """A copy that may still hold a project's API keys is not sent, either way."""

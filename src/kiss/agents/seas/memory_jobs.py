@@ -22,7 +22,7 @@ from typing import Any
 
 from kiss.agents.sorcar.agent_dispatch import _parent_model_config
 from kiss.agents.sorcar.cron_agent import RUN_CONTEXT_END, _current_task_text
-from kiss.agents.sorcar.sorcar_agent import _attribute_side_call_usage, side_call_binding
+from kiss.agents.sorcar.sorcar_agent import _attribute_side_agent_usage, side_call_binding
 from kiss.core.kiss_agent import KISSAgent
 from kiss.core.kiss_error import ModelRefusalError, OutputCapError
 from kiss.core.models.model_families import other_family_model
@@ -183,9 +183,9 @@ class ModelCalls:
         except (ModelRefusalError, OutputCapError):
             reply = ""
         finally:
-            _attribute_side_call_usage(
-                self.caller, model, agent.budget_used, agent.total_tokens_used, binding
-            )
+            # Filed under the model that ran it: a refused call is made once
+            # more on the refusal fallback model of the settings.
+            _attribute_side_agent_usage(self.caller, model, agent, binding)
             self.calls += 1
             self.cost += agent.budget_used
         return reply

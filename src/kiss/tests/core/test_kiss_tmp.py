@@ -12,9 +12,8 @@ Branches no test here can reach:
 
 * a ``kiss-tmp`` that belongs to another user (it takes a second
   account to make one; the two names being taken is covered with files);
-* a machine with no boot id to read, and the boot id of the other
-  operating systems (Linux's ``boot_id`` on macOS and the reverse; the
-  Windows registry);
+* the boot id of the other operating systems (Linux's ``boot_id`` on
+  macOS and the reverse; the Windows registry);
 * Windows, where the directory is taken as it is.
 """
 
@@ -36,6 +35,7 @@ import kiss
 from kiss.agents.sorcar.useful_tools import _clean_env
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.kiss_tmp import SUBAGENT_DIR_PREFIX, _boot_id, kiss_tmp_dir
+from kiss.tests.conftest import is_root
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX ownership and modes")
 
@@ -152,6 +152,56 @@ def test_directory_without_a_readable_marker_loses_nothing(
     assert (path / ".boot").read_text() == _boot_id()
 
 
+_BOOT_ID_UNREAD = (
+    "import os, resource, tempfile\n"
+    "from kiss.core.kiss_tmp import kiss_tmp_dir\n"
+    "tempfile.gettempdir()\n"
+    "soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)\n"
+    "free = os.open(os.devnull, os.O_RDONLY)\n"
+    "os.close(free)\n"
+    "resource.setrlimit(resource.RLIMIT_NOFILE, (free, hard))\n"
+    "try:\n"
+    "    path = kiss_tmp_dir()\n"
+    "except OSError:\n"
+    "    resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))\n"
+    "    print('refused')\n"
+    "    path = kiss_tmp_dir()\n"
+    "resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))\n"
+    "(path / 'live').write_text('new')\n"
+)
+"""A process that first asks for the directory with no file descriptor left: its read of
+the boot id fails, and it knows no boot id for the rest of its life.  It writes a file in
+the first directory it is handed."""
+
+
+def test_process_that_could_not_read_the_boot_id_deletes_the_marker_and_keeps_the_content(
+    temp_dir: Path,
+) -> None:
+    """It cannot tell an earlier boot's marker from this boot's.  Left in place, an earlier
+    boot's would have the next process that reads the id empty the directory of what this
+    one has made since.
+
+    Round 2 (C2-R1): with no descriptor left it could not read the marker either, took both
+    for missing and was handed the directory with the marker in place; only a second call
+    deleted it.  The call that can neither read nor delete the marker now fails."""
+    path = kiss_tmp_dir()
+    (path / "stray.log").write_text("old")
+    (path / ".boot").write_text("the boot before this one")
+    env = {**os.environ, "TMPDIR": str(temp_dir), "PYTHONPATH": str(Path(kiss.__file__).parents[1])}
+
+    child = subprocess.run(
+        [sys.executable, "-c", _BOOT_ID_UNREAD],
+        env=env, timeout=120, check=True, capture_output=True, text=True,
+    )
+    assert child.stdout == "refused\n", "the directory was handed out with the marker unread"
+    assert not (path / ".boot").exists()
+    assert kiss_tmp_dir() == path
+
+    assert (path / "live").read_text() == "new"
+    assert (path / "stray.log").read_text() == "old"
+    assert (path / ".boot").read_text() == _boot_id()
+
+
 @pytest.mark.parametrize("unwritable", [".boot", ".boot.lock"])
 def test_marker_or_lock_that_cannot_be_written_keeps_the_directory_usable(
     temp_dir: Path, unwritable: str,
@@ -166,6 +216,31 @@ def test_marker_or_lock_that_cannot_be_written_keeps_the_directory_usable(
     (path / "task1").mkdir()
     assert kiss_tmp_dir() == path
     assert (path / "task1").is_dir()
+
+
+def test_marker_that_cannot_be_read_counts_as_an_earlier_boots(temp_dir: Path) -> None:
+    """Round 2 (C2-R1): an unreadable marker was taken for a missing one, so a directory whose
+    lock could not be taken either was handed out with the marker in place, for the next
+    process that reads it to empty.  The call fails while the marker stays; once the lock
+    can be taken the marker is deleted and nothing else is."""
+    if is_root():
+        pytest.skip("root reads the marker and opens the lock whatever their modes")
+    path = kiss_tmp_dir()
+    (path / "stray.log").write_text("old")
+    (path / ".boot").write_text("the boot before this one")
+    (path / ".boot").chmod(0)
+    (path / ".boot.lock").chmod(0o400)
+
+    with pytest.raises(PermissionError):
+        kiss_tmp_dir()
+    assert stat.S_IMODE((path / ".boot").stat().st_mode) == 0
+    (path / ".boot.lock").chmod(0o600)
+    assert kiss_tmp_dir() == path
+    assert not (path / ".boot").exists()
+    assert kiss_tmp_dir() == path
+
+    assert (path / "stray.log").read_text() == "old"
+    assert (path / ".boot").read_text() == _boot_id()
 
 
 def test_marker_of_an_earlier_boot_that_cannot_be_replaced_is_deleted(temp_dir: Path) -> None:

@@ -6,8 +6,8 @@
 // End-to-end tests for the docked task-info panel's rows and the
 // task's progress over them, the info subpanel at the top of the Task
 // Info body (media/chat.html + media/main.js, remote
-// desktop mode). The subpanel shows the /ask agent's
-// (src/kiss/agents/seas/ask/ask_sea.py) short answer on what the visible
+// desktop mode). The subpanel shows the /eta agent's
+// (src/kiss/agents/seas/eta/eta_sea.py) short answer on what the visible
 // tab's RUNNING task has done so far, fetched from the daemon through
 // the getTaskUpdate / taskUpdate protocol (kiss.server.task_update):
 //
@@ -26,9 +26,17 @@
 // * the report body is sanitized: HTML content (starting with '<') is
 //   rendered as-is through kissSanitize, anything else through marked;
 //   scripts and event-handler attributes never reach the DOM,
-// * a reply with no run yet but a dueAt (the daemon asks a minute
-//   after the task started) shows the "first update" paragraph and
-//   status "First update at HH:MM" with the refresh button enabled;
+// * a task shows its progress from its start: its start is polled at
+//   once, and again when the status with the run's start arrives
+//   while no update state is on hand (a submit is announced before
+//   its run is registered, and a poll can get to the daemon first),
+//   and the daemon's reply for a task it has no id for yet (the state
+//   of a first update in flight) shows the "Preparing the first
+//   update…" paragraph, which the run's own start does not repaint;
+// * a reply with no run yet but a dueAt (a daemon of an earlier
+//   release asks a minute after the task started) shows the "press
+//   refresh" paragraph and status "First update at HH:MM" with the
+//   refresh button enabled;
 // * running:true without content shows the "Preparing the first
 //   update…" paragraph, status "Updating…" and a disabled, spinning
 //   #meta-info-refresh button; a finished run shows "Updated HH:MM" plus
@@ -279,10 +287,14 @@ async function main() {
 
       // A workdir change alone (task_settings for the same tab) is not
       // a retarget: the report stays, no poll fires, the token holds.
+      // The settings call the task simple: a complex one would go
+      // into compact mode with the report on hand, where the Live
+      // card shows the progress instead of this panel
+      // (compactMode.test.js).
       const before = polls(wv).length;
       send(win, {
         type: 'task_settings',
-        settings: {work_dir: '/other/dir', task_id: 'task-9'},
+        settings: {work_dir: '/other/dir', task_id: 'task-9', simple: true},
         tabId: TAB,
         taskId: 'task-9',
       });
@@ -297,8 +309,94 @@ async function main() {
   );
 
   await test(
-    'a task younger than a minute shows when its first update is due, ' +
-      'with the refresh button enabled',
+    'a task shows its progress from its start: the first update is ' +
+      'being prepared before the daemon has an id for the task',
+    () => {
+      const wv = makePage();
+      const win = wv.win;
+      assert.ok(!infoVisible(win), 'no task, no progress block');
+      setRunning(win, true);
+      // The start is polled at once, not an interval later.  A submit
+      // is announced before its run is registered: a poll that gets to
+      // the daemon first (from another page of the tab, or on its way
+      // to another machine) finds no task yet.
+      assert.strictEqual(polls(wv).length, 1);
+      replyToPoll(win, lastPoll(wv), {taskId: '', exists: false, sig: ''});
+      assert.ok(!infoVisible(win), 'nothing to show yet');
+      // The status that carries the run's start is sent by the run's
+      // worker, and the daemon answers for the run from its submit on:
+      // the page asks again on it.  The reply for a task without a
+      // history row yet is the state of a first update in flight,
+      // naming no task.
+      send(win, {type: 'status', running: true, startTs: 1700000000000});
+      assert.strictEqual(polls(wv).length, 2);
+      // A status that repeats the start asks nothing more, not even
+      // while the reply is still on its way.
+      send(win, {type: 'status', running: true, startTs: 1700000000000});
+      assert.strictEqual(polls(wv).length, 2);
+      replyToPoll(win, lastPoll(wv), {
+        taskId: '',
+        sig: '0.000:1',
+        running: true,
+      });
+      assert.ok(infoVisible(win), 'the progress block shows from the start');
+      // Nor does another start while an update state is on hand.
+      send(win, {type: 'status', running: true, startTs: 1700000001000});
+      assert.strictEqual(polls(wv).length, 2);
+      assert.strictEqual(statusText(win), 'Updating\u2026');
+      const pending = contentEl(win).querySelector('p.meta-info-pending');
+      assert.strictEqual(
+        pending.textContent,
+        'Preparing the first update\u2026',
+      );
+      assert.strictEqual(refreshBtn(win).disabled, true);
+
+      // The row is allocated and the next poll runs the first update:
+      // its state has the same signature, so nothing is repainted ...
+      wv.clock.tick(POLL_MS);
+      const next = lastPoll(wv);
+      assert.strictEqual(next.knownSig, '0.000:1');
+      send(win, {
+        type: 'taskUpdate',
+        tabId: next.tabId,
+        token: next.token,
+        taskId: 'task-1',
+        exists: true,
+        sig: '0.000:1',
+        unchanged: true,
+        running: true,
+      });
+      assert.strictEqual(
+        contentEl(win).querySelector('p.meta-info-pending'),
+        pending,
+        'the same paragraph still stands',
+      );
+
+      // ... until the first report is in; the next is due 5 minutes on.
+      wv.clock.tick(POLL_MS);
+      const at = 1700000020000;
+      replyToPoll(win, lastPoll(wv), {
+        sig: '1700000020.000:0',
+        content: '<p>Reading the request.</p>',
+        updatedAt: at,
+        dueAt: at + 300000,
+      });
+      assert.ok(contentEl(win).textContent.includes('Reading the request.'));
+      assert.strictEqual(statusText(win), updatedLabel(win, at));
+      assert.strictEqual(refreshBtn(win).disabled, false);
+
+      // A run this page joins is announced with its start: one poll.
+      setRunning(win, false);
+      const before = polls(wv).length;
+      send(win, {type: 'status', running: true, startTs: 1700000030000});
+      assert.strictEqual(polls(wv).length, before + 1);
+    },
+  );
+
+  await test(
+    'a daemon of an earlier release, which runs the first update a ' +
+      'minute into the task, shows when it is due, with the refresh ' +
+      'button enabled',
     () => {
       const wv = runningPage();
       const win = wv.win;
@@ -309,8 +407,7 @@ async function main() {
       assert.ok(pending, 'first-update paragraph rendered');
       assert.strictEqual(
         pending.textContent,
-        'The first update is asked a minute after the task starts; ' +
-          'press refresh to ask now.',
+        'Press refresh to ask for the first update now.',
       );
       assert.ok(infoVisible(win), 'the waiting state shows the subpanel');
       assert.strictEqual(
@@ -649,6 +746,7 @@ async function main() {
     const win = wv.win;
     assert.ok(!win.document.body.classList.contains('remote-desktop'));
     setRunning(win, true);
+    send(win, {type: 'status', running: true, startTs: 1700000000000});
     wv.clock.tick(POLL_MS * 3);
     assert.strictEqual(
       polls(wv).length,

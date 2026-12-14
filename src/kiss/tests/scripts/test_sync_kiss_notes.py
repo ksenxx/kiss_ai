@@ -28,7 +28,7 @@ from typing import IO
 
 import pytest
 
-from kiss.agents.seas.autorouter.autorouter_sea import log_decision
+from kiss.agents.seas.tier_routing import log_decision
 from kiss.core.file_lock import lock_exclusive, unlock
 from kiss.core.processes import kill_process_tree, popen_process_group
 from kiss.scripts import sync_kiss_notes as notes
@@ -70,7 +70,7 @@ ROW_A = "| 2026-09-27 10:00 | t1 | grep | small | m-small | tier small 0.9 | pen
 ROW_B = "| 2026-09-27 10:02 | t2 | fix bug | medium | m-med | tier medium 0.7 | pending |\n"
 ROW_C = "| 2026-09-27 10:05 | t1 | grep | small | m-small | tier small 0.9 | passed |\n"
 
-EVIDENCE = """_Observed in the task history, refreshed 2026-09-27 by /rsi7d._
+EVIDENCE = """_Observed in the task history, refreshed 2026-09-27 by the weekly job._
 
 Window: 2026-09-20 to 2026-09-27 UTC, 2,684 tasks.
 
@@ -182,7 +182,7 @@ def test_same_day_evidence_is_combined_row_by_row_and_bullet_by_bullet() -> None
 def test_same_day_evidence_conflicts_resolve_the_same_way_on_both_machines() -> None:
     """Equal counts, or different headers: the base (more rows, then the greater layout) wins
     outright, so ``merge(a, b) == merge(b, a)`` and a sync converges."""
-    stamp = "_Observed in the task history, refreshed 2026-09-27 by /rsi7d._\n"
+    stamp = "_Observed in the task history, refreshed 2026-09-27 by the weekly job._\n"
     a = stamp + "\n| model | tasks | fail |\n|---|---|---|\n| a | 10 | 1 |\n"
     b = stamp + "\n| model | tasks | fail |\n|---|---|---|\n| a | 10 | 9 |\n"
     assert notes.merge_evidence(a, b) == notes.merge_evidence(b, a) == b
@@ -233,7 +233,7 @@ def test_a_same_day_merge_merged_again_with_either_copy_stays_as_it_is() -> None
 def test_same_day_evidence_without_a_table_or_bullets_borrows_them() -> None:
     """The base lacking bullets gets the other's appended; the base is the copy with more
     rows, then more bullets; count-less rows stay last."""
-    stamp = "_Observed in the task history, refreshed 2026-09-27 by /rsi7d._\n"
+    stamp = "_Observed in the task history, refreshed 2026-09-27 by the weekly job._\n"
     ours = stamp + "\nNothing measured.\n"
     theirs = (
         stamp + "\n| model | tasks |\n|---|---|\n| a | 5 |\n| b | n/a |\n| c | 9 |\n\n- a: fine.\n"
@@ -370,7 +370,7 @@ def _refresh(path: Path, text: str) -> IO[str]:
 def test_a_note_replaced_while_it_is_merged_is_merged_again(tmp_path: Path) -> None:
     """A merge that finds its note replaced by a rename merges into the file now at the path.
 
-    A writer that takes none of the note's locks (an editor, a daemon from before ``/rsi7d``
+    A writer that takes none of the note's locks (an editor, a daemon from before the writer
     took the lock file) renames a fresh AUTOROUTER.md over the old one; a merge holding the
     old file open wrote the incoming rows into that orphan and said "updated".
     Here every file at the path stays locked until the next one has replaced it, so each
@@ -662,7 +662,7 @@ def _merge_under(profile: Callable[..., object], path: Path, text: str) -> None:
 
 
 def _replace_under_lock(path: Path, text: str) -> None:
-    """Thread body: put *text* at *path* the way ``/rsi7d`` refreshes the evidence."""
+    """Thread body: put *text* at *path* the way its writer refreshes the evidence."""
     with notes.rename_lock(str(path)):
         notes.replace_note(str(path), text)
 
@@ -983,6 +983,28 @@ def test_a_note_that_stays_locked_fails_its_own_sync_only(tmp_path: Path) -> Non
         ("", "sync_kiss_notes: " + locked),
     ]
     assert [run.returncode for run in runs] == [1, 1, 1, 1] and not into.exists()
+
+
+def test_the_remote_read_refuses_a_named_pipe_instead_of_waiting_for_its_writer(
+    tmp_path: Path,
+) -> None:
+    """The remote's shell finds a regular note, then ``python3`` opens whatever is there by then.
+
+    A named pipe put in the note's place in between was opened as this machine's
+    ``read_note`` never opens one: waiting for a writer, before the lock's deadline
+    began and under an ssh whose keep-alives go on being answered (ended at the timeout here).
+    """
+    pipe = tmp_path / "AUTOROUTER.md"
+    os.mkfifo(pipe)
+    done = subprocess.run(
+        [sys.executable, "-c", notes.REMOTE_READ, str(pipe)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert (done.returncode, done.stdout) == (1, "")
+    assert done.stderr == f"{pipe} is not a regular file\n"
 
 
 def test_sync_with_nothing_anywhere_and_with_a_dead_connection(tmp_path: Path) -> None:

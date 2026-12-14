@@ -99,6 +99,10 @@ def test_stuck_probes_time_out(stuck_bin: Path, tmp_path: Path) -> None:
         stuck_bin, "osascript", standalone_app.macos_windows_on_screen, 4242, timeout=TIMEOUT
     )
     assert windows is None
+    listed = _stuck_probe(
+        stuck_bin, "osascript", standalone_app.macos_windows, 4242, timeout=TIMEOUT
+    )
+    assert listed is None
     activated = _stuck_probe(
         stuck_bin, "open", standalone_app.macos_activate_running, bundle, timeout=TIMEOUT
     )

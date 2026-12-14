@@ -242,7 +242,7 @@ def code(film: Film) -> None:
     # The file's pane took the right sidebar's place: the sidebar is a drawer now.
     film.click(app.locator("#meta-drawer"))
     film.hold(300)
-    film.click(app.locator("#meta-scm .meta-section-toggle"))
+    film.click(app.locator("#meta-scm-tab"))
     film.settle("!!document.querySelector('#scm-graph .scm-commit')")
     film.hold(600)
     film.click(app.locator("#scm-graph .scm-commit").first)
@@ -264,7 +264,7 @@ def code(film: Film) -> None:
 
 
 YESTERDAY = (world.NOW - timedelta(days=1)).date().isoformat()
-# The sections of the right sidebar the tour opens: the section, what the pointer
+# The views of the right sidebar the tour shows: the view, what the pointer
 # then goes to (its tooltip tells more), and the film time it rests there.
 PANELS = (
     ("schedule", "#meta-schedule-list li:nth-child(2) .sidebar-panel-sub", 1000),
@@ -279,13 +279,31 @@ RIGHT_SIDE = stage.close_up(FILM, (FILM.width - FILM.side) / (FILM.window_w - FI
 MACHINES = "#chat-machine:has(option:nth-child(2))"
 
 
-def section(film: Film, name: str, detail: str, ms: int) -> None:
-    """Open the section ``name`` of the right sidebar and rest the pointer on its ``detail``."""
+def view(film: Film, name: str, detail: str, ms: int) -> None:
+    """Bring the view ``name`` of the right sidebar on show and rest the pointer on its ``detail``.
+
+    A view is a section of its own (``recommendations``: ``#meta-recommendations``)
+    or a tab of a section (``schedule``: the tab ``#meta-schedule-tab`` of
+    Connectors · Schedule · Spend, with the pane ``#meta-schedule-pane``).  The
+    section is opened if it is folded, and the tab picked if another one is.
+
+    Args:
+        film: The film.
+        name: The view, as its ids name it.
+        detail: What the pointer rests on, a selector inside the view.
+        ms: The film time the pointer rests there.
+    """
     app = film.app
-    film.click(app.locator(f"#meta-{name} .meta-section-toggle"))
-    # The whole section is on show before a tooltip covers part of it.
+    tab = app.locator(f"#meta-{name}-tab")
+    tabbed = tab.count() > 0
+    owner = app.locator(".meta-section", has=tab) if tabbed else app.locator(f"#meta-{name}")
+    if owner.locator(".meta-section-toggle").get_attribute("aria-expanded") == "false":
+        film.click(owner.locator(".meta-section-toggle"))
+    if tabbed and tab.get_attribute("aria-selected") == "false":
+        film.click(tab)
+    # The whole view is on show before a tooltip covers part of it.
     film.hold(400)
-    film.point(app.locator(f"#meta-{name} {detail}"))
+    film.point(app.locator(f"#meta-{name}-pane {detail}" if tabbed else f"#meta-{name} {detail}"))
     film.hold(ms)
 
 
@@ -309,10 +327,10 @@ def panels(film: Film) -> None:
     film.hold(300)
     film.zoom(RIGHT_SIDE, 200)
     schedule, *others = PANELS
-    section(film, *schedule)
+    view(film, *schedule)
     machines(film)
     for other in others:
-        section(film, *other)
+        view(film, *other)
     film.zoom(stage.home(FILM), 200)
 
 

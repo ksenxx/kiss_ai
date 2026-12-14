@@ -305,6 +305,7 @@ class _FakeServer(_CommandsMixin):
         self.printer: Any = _FakePrinter()
         self.work_dir = "/tmp"
         self._state_lock = threading.RLock()
+        self._models_revision = 0
 
 
     def last(self, event_type: str) -> dict[str, Any] | None:
@@ -386,11 +387,17 @@ class TestMyModelsCommandHandlers(_MyModelsFileCase):
         self.assertEqual(err["command"], "saveMyModel")
         self.assertIsNone(self.server.last("myModelsData"))
 
-        # Without a connId the error still goes out (to all).
-        self.server._cmd_save_my_model({"name": "_x"})
+        # Unnumbered, the refusal names no save.
+        self.assertNotIn("generation", err)
+
+        # Without a connId the error still goes out (to all), echoing
+        # the number the page stamped the save with: two saves may await
+        # their answers, and the refusal is for this one.
+        self.server._cmd_save_my_model({"name": "_x", "generation": 7})
         err = self.server.last("error")
         assert err is not None
         self.assertNotIn("connId", err)
+        self.assertEqual(err["generation"], 7)
 
     def test_save_my_model_tolerates_non_string_fields(self) -> None:
         self.server._cmd_save_my_model({

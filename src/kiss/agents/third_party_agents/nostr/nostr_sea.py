@@ -15,6 +15,7 @@ Usage::
 
 from __future__ import annotations
 
+import contextlib
 import json
 import time
 from typing import Any
@@ -25,11 +26,27 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     ChannelConfig,
     ToolMethodBackend,
     channel_main,
+    config_file_lock,
+    state_changes,
+    write_private_file,
 )
 from kiss.core.config import kiss_home
 
 _NOSTR_DIR = kiss_home() / "third_party_agents" / "nostr"
 _config = ChannelConfig(_NOSTR_DIR, ("private_key",))
+_DEFAULT_RELAYS = "wss://relay.damus.io"
+
+
+def _parse_key(text: str) -> Any:
+    """Return the pynostr private key that *text* (``nsec...`` or hex) names."""
+    from pynostr.key import PrivateKey
+
+    return PrivateKey.from_nsec(text) if text.startswith("nsec") else PrivateKey.from_hex(text)
+
+
+def _relay_list(text: str) -> list[str]:
+    """Return the relay URLs of a comma-separated list."""
+    return [relay.strip() for relay in text.split(",") if relay.strip()]
 
 
 class NostrSea(ChannelSea):
@@ -61,6 +78,7 @@ class NostrChannelBackend(ToolMethodBackend):
     def __init__(self) -> None:
         self._private_key: Any = None
         self._public_key: str = ""
+        self._stored_key: str = ""  # the stored key text whose relay list this backend has
         self._relays: list[str] = []
         self._connection_info: str = ""
 
@@ -70,22 +88,19 @@ class NostrChannelBackend(ToolMethodBackend):
         if not cfg:  # pragma: no branch
             self._connection_info = "No Nostr config found."
             return False
+        # The relay list is the stored sign-in's, whether or not its key can be loaded.
+        self._stored_key = cfg["private_key"]
+        self._relays = _relay_list(cfg.get("relays", _DEFAULT_RELAYS))
         try:
-            from pynostr.key import PrivateKey
-
-            pk_str = cfg["private_key"]
-            if pk_str.startswith("nsec"):  # pragma: no branch
-                self._private_key = PrivateKey.from_nsec(pk_str)
-            else:
-                self._private_key = PrivateKey.from_hex(pk_str)
-            self._public_key = self._private_key.public_key.hex()
-            relays_str = cfg.get("relays", "wss://relay.damus.io")
-            self._relays = [r.strip() for r in relays_str.split(",") if r.strip()]
-            self._connection_info = f"Nostr key loaded, pubkey: {self._public_key[:16]}..."
-            return True
+            key = _parse_key(self._stored_key)
+            public_key = key.public_key.hex()
         except Exception as e:
+            self._private_key, self._public_key = None, ""
             self._connection_info = f"Nostr key load failed: {e}"
             return False
+        self._private_key, self._public_key = key, public_key
+        self._connection_info = f"Nostr key loaded, pubkey: {self._public_key[:16]}..."
+        return True
 
     def poll_messages(
         self, channel_id: str, oldest: str, limit: int = 10
@@ -109,12 +124,17 @@ class NostrChannelBackend(ToolMethodBackend):
         from pynostr.relay_manager import RelayManager
 
         manager = RelayManager(timeout=6)
-        for relay_url in self._relays:  # pragma: no branch
-            manager.add_relay(relay_url)
-        manager.publish_event(event)
-        manager.run_sync()
-        time.sleep(1.0)
-        manager.close_all_relay_connections()
+        try:
+            for relay_url in self._relays:  # pragma: no branch
+                manager.add_relay(relay_url)
+            manager.publish_event(event)
+            manager.run_sync()
+            time.sleep(1.0)
+        finally:
+            # Also after a failure, which leaves the relays it reached connected;
+            # a close that fails does not hide that failure.
+            with contextlib.suppress(Exception):
+                manager.close_all_relay_connections()
 
     def _publish_event(self, kind: int, content: str, tags: list | None = None) -> dict[str, Any]:
         """Publish a Nostr event to all configured relays."""
@@ -250,6 +270,47 @@ class NostrChannelBackend(ToolMethodBackend):
         """
         return json.dumps({"ok": True, "relays": self._relays})
 
+    def _edit_relays(self, relay_url: str, add: bool) -> str:
+        """Add *relay_url* to, or remove it from, the stored relay list of this backend's key.
+
+        The list is read, changed and written as one step under the
+        config's lock: the edits of two agents are both kept, and a
+        sign-out is not undone.  Nothing is written for a key that was
+        signed out or replaced meanwhile, and the backend's own list
+        changes only once the new one is stored.
+
+        Args:
+            relay_url: The relay to add or remove.
+            add: Whether to add it; otherwise it is removed.
+
+        Returns:
+            JSON string with ok status and, when ok, the stored relay list.
+        """
+        path = _config.path
+        refused = json.dumps({"ok": False, "error": "Not authenticated"})
+        try:
+            # ``state_changes`` and the look at the config: an account that is
+            # being deleted must not get its folder back with a lock file in it.
+            with state_changes():
+                if not path.exists():
+                    return refused
+                with config_file_lock(path):
+                    cfg = _config.load()
+                    if not cfg or cfg["private_key"] != self._stored_key:
+                        return refused
+                    relays = _relay_list(cfg.get("relays", _DEFAULT_RELAYS))
+                    if not add:
+                        relays = [relay for relay in relays if relay != relay_url]
+                    elif relay_url not in relays:
+                        relays.append(relay_url)
+                    write_private_file(
+                        path, json.dumps({**cfg, "relays": ",".join(relays)}, indent=2)
+                    )
+        except Exception as e:
+            return json.dumps({"ok": False, "error": str(e)})
+        self._relays = relays
+        return json.dumps({"ok": True, "relays": relays})
+
     def add_relay(self, relay_url: str) -> str:
         """Add a Nostr relay to the configuration.
 
@@ -259,13 +320,7 @@ class NostrChannelBackend(ToolMethodBackend):
         Returns:
             JSON string with ok status.
         """
-        if relay_url not in self._relays:  # pragma: no branch
-            self._relays.append(relay_url)
-        cfg = _config.load()
-        if cfg:  # pragma: no branch
-            cfg["relays"] = ",".join(self._relays)
-            _config.save({"private_key": cfg["private_key"], "relays": cfg["relays"]})
-        return json.dumps({"ok": True, "relays": self._relays})
+        return self._edit_relays(relay_url, add=True)
 
     def remove_relay(self, relay_url: str) -> str:
         """Remove a Nostr relay from the configuration.
@@ -276,12 +331,7 @@ class NostrChannelBackend(ToolMethodBackend):
         Returns:
             JSON string with ok status.
         """
-        self._relays = [r for r in self._relays if r != relay_url]
-        cfg = _config.load()
-        if cfg:  # pragma: no branch
-            cfg["relays"] = ",".join(self._relays)
-            _config.save({"private_key": cfg["private_key"], "relays": cfg["relays"]})
-        return json.dumps({"ok": True, "relays": self._relays})
+        return self._edit_relays(relay_url, add=False)
 
 
 class NostrAgent(BaseChannelAgent):
@@ -290,21 +340,7 @@ class NostrAgent(BaseChannelAgent):
     def __init__(self) -> None:
         super().__init__("Nostr Agent")
         self._backend = NostrChannelBackend()
-        cfg = _config.load()
-        if cfg:  # pragma: no branch
-            try:
-                from pynostr.key import PrivateKey
-
-                pk_str = cfg["private_key"]
-                if pk_str.startswith("nsec"):  # pragma: no branch
-                    self._backend._private_key = PrivateKey.from_nsec(pk_str)
-                else:
-                    self._backend._private_key = PrivateKey.from_hex(pk_str)
-                self._backend._public_key = self._backend._private_key.public_key.hex()
-                relays_str = cfg.get("relays", "wss://relay.damus.io")
-                self._backend._relays = [r.strip() for r in relays_str.split(",") if r.strip()]
-            except Exception:
-                pass
+        self._backend.connect()  # reads the stored config only: no relay is contacted
 
     def _is_authenticated(self) -> bool:
         """Return True if the backend is authenticated."""
@@ -339,7 +375,7 @@ class NostrAgent(BaseChannelAgent):
             except Exception as e:
                 return json.dumps({"ok": False, "error": str(e)})
 
-        def authenticate_nostr(private_key: str, relays: str = "wss://relay.damus.io") -> str:
+        def authenticate_nostr(private_key: str, relays: str = _DEFAULT_RELAYS) -> str:
             """Configure Nostr with a private key.
 
             Args:
@@ -351,20 +387,15 @@ class NostrAgent(BaseChannelAgent):
             """
             if not private_key.strip():  # pragma: no branch
                 return "private_key cannot be empty."
-            if not [r for r in relays.split(",") if r.strip()]:
+            if not _relay_list(relays):
                 return "relays cannot be empty."
             try:
-                from pynostr.key import PrivateKey
-
                 pk_str = private_key.strip()
-                if pk_str.startswith("nsec"):  # pragma: no branch
-                    pk = PrivateKey.from_nsec(pk_str)
-                else:
-                    pk = PrivateKey.from_hex(pk_str)
-                agent._backend._private_key = pk
-                agent._backend._public_key = pk.public_key.hex()
-                agent._backend._relays = [r.strip() for r in relays.split(",") if r.strip()]
-                _config.save({"private_key": pk_str.strip(), "relays": relays.strip()})
+                pk = _parse_key(pk_str)
+                # Saved first, then loaded like any stored sign-in: a key that
+                # cannot be stored is not the agent's.
+                _config.save({"private_key": pk_str, "relays": relays.strip()})
+                agent._backend.connect()
                 return json.dumps(
                     {
                         "ok": True,
@@ -384,6 +415,7 @@ class NostrAgent(BaseChannelAgent):
             _config.clear()
             agent._backend._private_key = None
             agent._backend._public_key = ""
+            agent._backend._stored_key = ""
             return "Nostr configuration cleared."
 
         return [check_nostr_auth, authenticate_nostr, clear_nostr_auth]

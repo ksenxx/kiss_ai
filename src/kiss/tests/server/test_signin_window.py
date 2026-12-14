@@ -30,6 +30,7 @@ from kiss.core.locked import locked_call
 from kiss.server import signin
 from kiss.server.signin import SIGNIN_HOOK
 from kiss.tests.local_ws import LocalReader, LocalWriter
+from kiss.tests.server.pause import Pause
 from kiss.tests.server.test_update_available_check import _UpdateCheckTestBase
 
 HOOK = """#!/bin/bash
@@ -392,9 +393,9 @@ class TestSigninWindow(SigninHookCase):
         await self._send(reader, {"type": "signinLogin", "provider": "google", "attempt": "a9"})
         error = await self._wait_for_event(reader, "signinError")
         self.assertEqual((error["attempt"], error["error"]), ("a9", "no sign-in hook"))
-        # Without a token nothing is stamped (an older page).
+        # Without a token nothing is stamped (an older page); one that is no text is none.
         self._install_hook()
-        await self._send(reader, {"type": "signinLogin", "provider": "google"})
+        await self._send(reader, {"type": "signinLogin", "provider": "google", "attempt": 7})
         url = await self._wait_for_event(reader, "signinUrl")
         self.assertNotIn("attempt", url)
         await self._send(reader, {"type": "signinPaste", "text": " http://127.0.0.1:1/?code=1 "})
@@ -508,6 +509,31 @@ class TestSigninWindow(SigninHookCase):
         await self.server._server_api.cancel_background_replies()
         self.assertIsNotNone(await asyncio.to_thread(proc.wait, 5))
         self.assertIsNone(self.server._server_api.signin._proc)
+
+    async def test_a_click_still_on_its_way_at_shutdown_starts_no_login(self) -> None:
+        """A click whose thread gets to the hook after the shutdown runs nothing.
+
+        The thread is held (a :class:`Pause` hook) where it looks the
+        hook up, while the daemon shuts down and finds no login to end.
+        Let go, it started one, which outlived the daemon.  That takes
+        an installed hook, this module's stub (a brand ships its own);
+        the click that finds none, after it, is not answered either.
+        """
+        self._install_hook()
+        reader, _ = await self._ready("tab-a")
+        api = self.server._server_api
+        with Pause(signin.signin_hook.__code__, lambda local: True) as click:
+            await self._send(reader, {"type": "signinLogin", "provider": "google"})
+            self.assertTrue(await asyncio.to_thread(click.paused.wait, 30))
+            await api.cancel_background_replies()
+            await asyncio.to_thread(api.signin.shutdown)
+        # The pong follows the click's handler: the held thread is done by then.
+        self.assertEqual(await self._pending_signin_events(reader), [])
+        self.assertIsNone(api.signin._proc)
+        # Nor is a click that finds no hook answered once the daemon has shut down.
+        (self.home / SIGNIN_HOOK).unlink()
+        await self._send(reader, {"type": "signinLogin", "provider": "google"})
+        self.assertEqual(await self._pending_signin_events(reader), [])
 
 
 if __name__ == "__main__":

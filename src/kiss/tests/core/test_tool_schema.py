@@ -100,6 +100,8 @@ def test_text_catalog_carries_the_declared_schema_whole() -> None:
         {"file_report": file_report, "ping": ping, "knock": knock, "plain": _plain}
     )
     assert "knock" not in catalog
+    # With nothing but unlisted tools there is no catalog: no call format, no rules.
+    assert _build_text_based_tools_prompt({"knock": knock}) == ""
     assert (
         f"- **file_report**: File the findings.\n  Parameters (JSON schema): {json.dumps(SCHEMA)}"
         in catalog

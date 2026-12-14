@@ -40,7 +40,10 @@ const {
   click,
   stubDesktop,
   stubMonaco,
+  answerCheckPaths,
 } = require('./simplify2_harness');
+const {findLinks} = require('./file_link_helpers');
+const {writeReport, reportRequests} = require('./subagent_tab_helpers');
 const {
   toastButton,
   contentTabStrips,
@@ -434,6 +437,16 @@ async function testUndoDuringASaveKeepsTheTabDirty() {
   assert.strictEqual(first.content, 'v1 edited');
   editor._undo();
   assert.strictEqual(editor.getModel().getValue(), 'v1 on disk');
+  // A link's reply with the bytes the editor is back on settles nothing
+  // meanwhile: the save in flight does.
+  send(win, {
+    type: 'fileContent',
+    tabId: 'b1',
+    path: FILE_PATH,
+    name: 'notes.txt',
+    content: 'v1 on disk',
+    version: 'ver-1',
+  });
 
   const question = closeContentTabStrip(win);
   assert.strictEqual(
@@ -509,6 +522,172 @@ async function testUndoneTextAfterARefusedOrALostSave() {
   lost.win.close();
 }
 
+// W2 audit 2026-12-13: a save refused as a conflict says the disk no
+// longer holds the text the file was opened with.  An undo back to that
+// text, before the reply or after it, read as "nothing to save": the
+// tab closed without a question on text the disk does not hold.
+async function testUndoneTextAfterAConflictIsUnsaved() {
+  for (const undoBeforeReply of [true, false]) {
+    const ctx = makePage();
+    const {win, posted} = ctx;
+    const {editor} = await openDirtyContentTab(ctx);
+    const saveBtn = win.document.querySelector('.content-save-btn');
+    click(win, saveBtn);
+    if (undoBeforeReply) editor._undo();
+    send(win, {
+      type: 'fileSaved',
+      token: saves(posted)[0].token,
+      ok: false,
+      conflict: true,
+      error: 'notes.txt changed on disk since it was opened',
+    });
+    if (!undoBeforeReply) editor._undo();
+    assert.strictEqual(saveBtn.disabled, false, 'BUG - nothing to save');
+    assert.ok(win.document.querySelector('.chat-tab-dirty'), 'the dot stays');
+    assert.ok(closeContentTabStrip(win), 'BUG - the tab closed unasked');
+    assert.strictEqual(contentTabStrips(win).length, 1);
+    win.close();
+  }
+}
+
+// W3 audit 2026-12-13: another window saved the very text this dirty
+// editor holds, and a click on the file's link brought the disk's copy.
+// The tab took the new stamp but kept the opened text as the saved one:
+// an undo back to it read as "nothing to save" although the disk held
+// the edit, and the next save replaced the other window's text under a
+// stamp the daemon accepts.  The bytes a reply carries and their stamp
+// move together.
+async function testReopenWithTheEditedBytesMovesTheSavedText() {
+  const ctx = makePage();
+  const {win, posted} = ctx;
+  const {editor} = await openDirtyContentTab(ctx);
+  const saveBtn = win.document.querySelector('.content-save-btn');
+  const reopen = (content, version) =>
+    send(win, {
+      type: 'fileContent',
+      tabId: 'b1',
+      path: FILE_PATH,
+      name: 'notes.txt',
+      content,
+      version,
+    });
+  // Bytes the editor does not hold say nothing of its text.
+  reopen('written by somebody else', 'ver-9');
+  assert.strictEqual(saveBtn.disabled, false, 'still unsaved');
+  reopen('v1 edited', 'ver-2');
+  assert.strictEqual(saveBtn.disabled, true, 'the disk holds the edit');
+  assert.ok(!win.document.querySelector('.chat-tab-dirty'), 'no dot either');
+  editor._undo();
+  assert.strictEqual(editor.getModel().getValue(), 'v1 on disk');
+  const question = closeContentTabStrip(win);
+  assert.ok(question, 'BUG - the tab closed on text the disk does not hold');
+  click(win, toastButton(question, 'Save and close'));
+  const [save] = saves(posted);
+  assert.strictEqual(save.content, 'v1 on disk');
+  assert.strictEqual(save.version, 'ver-2', "over the other window's save");
+  win.close();
+}
+
+// Round 2 of that audit: an open asked for before a save was answered
+// may have read the file before the save wrote it, and a registered
+// machine answers it after the save (its reads queue apart).  The reply
+// replaced the saved text on screen with the older bytes, or, holding
+// the bytes the user had undone back to, made them the saved text: the
+// tab read clean while the disk held the edit.  Such a reply only brings
+// the tab forward; an open asked for since the save is the disk's.
+async function testAnOpenAskedBeforeASaveSettlesNothingAfterIt() {
+  let created;
+  const {win, posted} = makeSharedPage({
+    beforeScripts: w => {
+      created = stubMonaco(w);
+      answerCheckPaths(w);
+    },
+  });
+  const {editor} = await openDirtyContentTab({win, posted, created});
+  const api = win._testApi;
+  const fileTab = api.getActiveTabId();
+  const saveBtn = () => win.document.querySelector('.content-save-btn');
+  // Every press of the file's link in the chat asks for the file.
+  api.switchToTab('a1');
+  send(win, {type: 'prompt', text: 'see ' + FILE_PATH + ' today', tabId: 'a1'});
+  const [link] = findLinks(win, FILE_PATH);
+  const ask = () => {
+    api.switchToTab('a1');
+    click(win, link);
+    api.switchToTab(fileTab);
+    return posted.filter(m => m.type === 'openFile').pop();
+  };
+  const answer = (open, content, version) =>
+    send(win, {
+      type: 'fileContent',
+      tabId: open.tabId,
+      path: FILE_PATH,
+      name: 'notes.txt',
+      content,
+      version,
+      token: open.token,
+    });
+  const save = version => {
+    click(win, saveBtn());
+    const sent = saves(posted).pop();
+    send(win, {type: 'fileSaved', token: sent.token, ok: true, version});
+    return sent;
+  };
+  const early = [ask(), ask()];
+  save('ver-2');
+  answer(early[0], 'v1 on disk', 'ver-1');
+  await sleep(0);
+  assert.deepStrictEqual(
+    [created.length, editor.getModel().getValue(), saveBtn().disabled],
+    [1, 'v1 edited', true],
+    'BUG - the bytes from before the save took the place of the saved text',
+  );
+  editor._undo();
+  answer(early[1], 'v1 on disk', 'ver-1');
+  assert.strictEqual(
+    saveBtn().disabled,
+    false,
+    'BUG - an older read made the undone text the saved one',
+  );
+  const second = save('ver-3');
+  assert.deepStrictEqual(
+    [second.content, second.version],
+    ['v1 on disk', 'ver-2'],
+    'on top of the first save',
+  );
+  answer(ask(), 'written since', 'ver-4');
+  await sleep(0);
+  assert.strictEqual(created[created.length - 1].value, 'written since');
+  // A finished task's report is asked for like an open (a `report:`
+  // token): the path it wrote resolves to this very file.
+  const askReport = () => {
+    writeReport(win, 'reports/out.md', 'text', {tabId: 'a1'});
+    send(win, {type: 'task_done', success: true, tabId: 'a1'});
+    return reportRequests(posted).pop();
+  };
+  created[created.length - 1].editor._type('edited again');
+  const report = askReport();
+  click(win, saveBtn());
+  created[created.length - 1].editor._undo();
+  send(win, {
+    type: 'fileSaved',
+    token: saves(posted).pop().token,
+    ok: true,
+    version: 'ver-5',
+  });
+  answer(report, 'written since', 'ver-4');
+  assert.strictEqual(
+    saveBtn().disabled,
+    false,
+    'BUG - a report read before the save made the undone text the saved one',
+  );
+  assert.strictEqual(save('ver-6').version, 'ver-5', 'on top of that save');
+  answer(askReport(), 'the report since', 'ver-7');
+  await sleep(0);
+  assert.strictEqual(created[created.length - 1].value, 'the report since');
+  win.close();
+}
+
 (async () => {
   const {test, report} = makeRunner();
   await test(
@@ -518,6 +697,18 @@ async function testUndoneTextAfterARefusedOrALostSave() {
   await test(
     'the undone text after a refused or a lost save',
     testUndoneTextAfterARefusedOrALostSave,
+  );
+  await test(
+    'the undone text after a conflict is unsaved',
+    testUndoneTextAfterAConflictIsUnsaved,
+  );
+  await test(
+    'a reopen with the edited bytes moves the saved text',
+    testReopenWithTheEditedBytesMovesTheSavedText,
+  );
+  await test(
+    'an open asked for before a save settles nothing after it',
+    testAnOpenAskedBeforeASaveSettlesNothingAfterIt,
   );
   await test(
     'a late reload reply leaves the user where they are',

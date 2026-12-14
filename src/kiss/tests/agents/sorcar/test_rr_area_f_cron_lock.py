@@ -38,7 +38,7 @@ def test_blocking_lock_yields_truthy_and_creates_0600_file(
 ) -> None:
     with cron_agent._jobs_lock(blocking=True) as held:
         assert held
-    lock_path = cron_agent._jobs_path().with_suffix(".lock")
+    lock_path = tmp_path / "cron" / "jobs.lock"
     assert lock_path.is_file()
     if not IS_WINDOWS:  # Windows has no POSIX mode bits to tighten
         assert stat.S_IMODE(os.stat(lock_path).st_mode) == 0o600

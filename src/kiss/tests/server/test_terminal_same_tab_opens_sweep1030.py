@@ -24,14 +24,13 @@ opens already waiting for the lock get it in their order of arrival
 (CPython hands a released lock to its longest waiter), so reversing
 them takes a thread-scheduling hook, a test double.  This test drives
 the same tab and connection through the real service in the order that
-can be forced: both opens queued behind another tab's spawn (held on a
-FIFO, as in ``test_audit1013_terminal_open_lock``) and the tab closed
-meanwhile.  Neither starts a shell, and a later open starts a fresh one.
+can be forced: both opens queued behind another tab's spawn (held as
+in ``test_audit1013_terminal_open_lock``) and the tab closed meanwhile.
+Neither starts a shell, and a later open starts a fresh one.
 """
 
 from __future__ import annotations
 
-import os
 import sys
 import time
 from pathlib import Path
@@ -41,8 +40,8 @@ import pytest
 
 from kiss.tests.server.test_audit1013_terminal_open_lock import (
     _open_in_thread,
-    _release_fifo,
     bash_shell,  # noqa: F401  (fixture used by param name)
+    held_spawn,
     service,  # noqa: F401  (fixture used by param name)
 )
 from kiss.tests.server.test_terminal_tab_service import session_count
@@ -56,19 +55,15 @@ def test_both_waiting_opens_of_a_closed_tab_start_no_shell(
     svc, printer = service
     work = tmp_path / "work"
     work.mkdir()
-    bash_shell.parent.mkdir(parents=True)
-    os.mkfifo(bash_shell)
-    # Another tab's spawn holds the spawn lock, stuck on the FIFO.
-    holder = _open_in_thread(svc, "tab-x", "conn-x", work)
-    time.sleep(0.3)
-    first = _open_in_thread(svc, "tab-t", "stream", work)
-    second = _open_in_thread(svc, "tab-t", "stream", work)
-    try:
+    # Another tab's spawn holds the spawn lock.
+    with held_spawn() as spawn:
+        holder = _open_in_thread(svc, "tab-x", "conn-x", work)
+        assert spawn.paused.wait(10.0)
+        first = _open_in_thread(svc, "tab-t", "stream", work)
+        second = _open_in_thread(svc, "tab-t", "stream", work)
         time.sleep(0.3)
         assert holder.is_alive() and first.is_alive() and second.is_alive()
         svc.close("tab-t", "stream")
-    finally:
-        _release_fifo(bash_shell)
     for opener in (holder, first, second):
         opener.join(10.0)
         assert not opener.is_alive()

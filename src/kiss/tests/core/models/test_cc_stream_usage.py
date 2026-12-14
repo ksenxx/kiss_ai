@@ -17,13 +17,18 @@ Event shapes below match real ``claude --print --output-format stream-json
 """
 
 import json
+import sys
+import threading
+from collections.abc import Iterator
 from pathlib import Path
+from types import FrameType
 
 import pytest
 
+from kiss.core import tool_interrupt
 from kiss.core.config import DEFAULT_CONFIG
 from kiss.core.kiss_error import KISSError
-from kiss.core.models.claude_code_model import ClaudeCodeModel
+from kiss.core.models.claude_code_model import ClaudeCodeModel, _ObjectSpans
 from kiss.core.models.model_info import calculate_cost
 from kiss.tests.core.models.test_cli_subprocess_lifecycle import install_cli
 
@@ -60,6 +65,38 @@ def _make_model(rec: _Recorder) -> ClaudeCodeModel:
 
 def _parse(m: ClaudeCodeModel, events: list[dict]) -> tuple[str, dict]:
     return m._parse_stream_events(iter(json.dumps(e) for e in events))
+
+
+_CALL = '{"tool_calls":[{"name":"dummy","arguments":{}}]}'
+_NESTED_CALL = '{"tool_calls":[{"name":"second","arguments":{"a":{"b":1}}}]}'
+_TOO_DEEP = "[" * 100_000 + "]" * 100_000  # an array past the JSON decoder's recursion limit
+# The decoder refuses an integer of more digits than the interpreter converts:
+# 4300 unless ``PYTHONINTMAXSTRDIGITS`` or ``-X int_max_str_digits`` sets
+# another limit, or none (0), and then such an integer is plain JSON.
+_DIGIT_LIMIT = sys.get_int_max_str_digits()
+_TOO_LONG = "7" * (min(_DIGIT_LIMIT, 100_000) + 1)  # an integer just past that limit
+_digits_limited = pytest.mark.skipif(
+    not 0 < _DIGIT_LIMIT <= 100_000,
+    reason="this interpreter refuses no integer of a practical length",
+)
+
+
+def _text_then_no_more(*texts: str) -> Iterator[str]:
+    """Stream *texts* as the text deltas of one block; reading past them fails the test."""
+    yield json.dumps({"type": "content_block_start"})
+    for text in texts:
+        yield json.dumps(
+            {"type": "content_block_delta", "delta": {"type": "text_delta", "text": text}}
+        )
+    pytest.fail("the parser read on past the text that ends the turn")
+
+
+def _stop_as_the_merge_returns(frame: FrameType, event: str, arg: object) -> None:
+    """Profile hook: inject a Stop into this thread as a message's usage has been summed."""
+    if event == "return" and frame.f_code.co_name == "_merge_usage" and frame.f_locals["add"]:
+        sys.setprofile(None)
+        tool_interrupt.inject_async_exception(threading.get_ident(), KeyboardInterrupt)
+
 
 class TestNoDrainAfterKissToolCallStop:
     """Once a KISS tool_calls block ends the turn, nothing more is consumed."""
@@ -101,6 +138,125 @@ class TestNoDrainAfterKissToolCallStop:
             "request_usages": [{"input_tokens": 11, "output_tokens": 7}],
         }
         assert "post-stop output" not in "".join(rec.text_tokens())
+
+    @pytest.mark.parametrize(
+        ("texts", "calls"),
+        [
+            ((_CALL, '{"result":42}'), _CALL),
+            ((_CALL, '{"res', 'ult":42}'), _CALL),
+            ((_CALL, "{not json"), _CALL),
+            (
+                (_CALL, "\n", _NESTED_CALL[:50], _NESTED_CALL[50:], '{"result":42}'),
+                f"{_CALL}\n{_NESTED_CALL}",
+            ),
+        ],
+    )
+    def test_an_object_that_is_not_a_call_ends_the_turn(
+        self, texts: tuple[str, ...], calls: str
+    ) -> None:
+        """A ``{`` after the call may open the next one.  One that closes as
+        anything else, or cannot be JSON, is the model imagining the result:
+        the turn ends there (it used to be read on for as long as the model
+        wrote, the stall deadline rearmed by every line)."""
+        m = _make_model(_Recorder())
+        content, _ = m._parse_stream_events(_text_then_no_more(*texts), stop_on_tool_calls=True)
+        assert content == calls
+        assert m._stopped_for_tool_calls is True
+
+    @pytest.mark.parametrize(
+        "example",
+        [
+            pytest.param(
+                '{"id":' + _TOO_LONG + "}", marks=_digits_limited, id="integer past the digit limit"
+            ),
+            pytest.param('{"a":' + _TOO_DEEP + "}", id="nesting past the recursion limit"),
+        ],
+    )
+    def test_an_object_the_decoder_refuses_is_not_a_call(self, example: str) -> None:
+        """``json.loads`` raises ``ValueError`` or ``RecursionError`` for such an
+        object.  The final parser skips it, and so does the stream's probe
+        (which let the exception end the turn): the call after it is found."""
+        m = _make_model(_Recorder())
+        texts = ("sample tool_calls entries: ", example, "\n", _CALL, " and so on")
+        content, _ = m._parse_stream_events(_text_then_no_more(*texts), stop_on_tool_calls=True)
+        assert content == "".join(texts[:-1])
+        assert [call["name"] for call in m._parse_tool_calls(content)] == ["dummy"]
+
+    @pytest.mark.parametrize(
+        ("refused", "ending", "stopped"),
+        [
+            pytest.param(_TOO_DEEP, "}", False, id="nested too deep, closed"),
+            pytest.param(_TOO_DEEP, " and prose", True, id="nested too deep, left open"),
+            pytest.param(_TOO_LONG, "}", True, marks=_digits_limited, id="integer past the limit"),
+        ],
+    )
+    def test_a_call_inside_an_object_the_decoder_refuses(
+        self, refused: str, ending: str, stopped: bool
+    ) -> None:
+        """An object nested past the decoder's recursion limit keeps the
+        envelope inside it: closed, the final parser skips both, so the turn
+        is no call; left open, the envelope is the call and the turn ends at
+        it.  One holding an integer past the digit limit never parses: the
+        envelope inside it is the call however the text goes on."""
+        m = _make_model(_Recorder())
+        deep = 'tool_calls {"a":' + refused + ',"x":' + _CALL
+        events = [
+            {"type": "content_block_start"},
+            {"type": "content_block_delta", "delta": {"type": "text_delta", "text": deep}},
+            {"type": "content_block_delta", "delta": {"type": "text_delta", "text": ending}},
+        ]
+        content, _ = m._parse_stream_events(
+            iter(json.dumps(e) for e in events), stop_on_tool_calls=True
+        )
+        assert m._stopped_for_tool_calls is stopped
+        assert content == (deep if stopped else deep + ending)
+        assert bool(m._parse_tool_calls(content)) is stopped
+
+
+class _SpanScans:
+    """Profile hook: counts the calls of ``_ObjectSpans.feed`` made while it is installed."""
+
+    count = 0
+
+    def __call__(self, frame: FrameType, event: str, arg: object) -> None:
+        if event == "call" and frame.f_code is _ObjectSpans.feed.__code__:
+            self.count += 1
+
+
+_JSON_REPLY = '{"answer": {"items": [1, {"n": 2}]}}'
+
+
+@pytest.mark.parametrize("tools", [False, True], ids=["plain", "tool-bearing"])
+@pytest.mark.parametrize(
+    "events",
+    [
+        [{"type": "assistant", "message": {"content": [{"type": "text", "text": _JSON_REPLY}]}}],
+        [
+            {"type": "content_block_start"},
+            {"type": "content_block_delta", "delta": {"type": "text_delta", "text": _JSON_REPLY}},
+        ],
+    ],
+    ids=["whole message", "deltas"],
+)
+def test_only_a_turn_that_may_carry_tools_indexes_the_objects_of_its_text(
+    events: list[dict], tools: bool
+) -> None:
+    """The index serves to end a turn at its tool call.  A plain generation built
+    one too, brace by brace, for a JSON reply nobody would look into."""
+    rec = _Recorder()
+    m = _make_model(rec)
+    scans = _SpanScans()
+    previous = sys.getprofile()
+    sys.setprofile(scans)
+    try:
+        content, _ = m._parse_stream_events(
+            iter(json.dumps(e) for e in events), stop_on_tool_calls=tools
+        )
+    finally:
+        sys.setprofile(previous)
+    assert content == _JSON_REPLY and rec.text_tokens() == [_JSON_REPLY]
+    assert (scans.count > 0) is tools
+
 
 def _se(event: dict) -> dict:
     return {"type": "stream_event", "event": event}
@@ -161,6 +317,32 @@ class TestPerMessageUsageAccounting:
         assert m.extract_input_output_token_counts_from_response(response) == (
             103, 29, 1900, 1000, 0,
         )
+        assert m.take_partial_usage_response() is None
+
+    def test_a_stop_while_a_message_closes_bills_it_once(self) -> None:
+        """A Stop injected between the sum of a closing message's usage and
+        the clearing of what was summed left the message open as well, so
+        the failed turn was billed for it twice."""
+        m = _make_model(_Recorder())
+        events = [
+            _se({"type": "message_start", "message": {"usage": {"input_tokens": 100}}}),
+            _se({"type": "message_delta", "usage": {"output_tokens": 10}}),
+            _se({"type": "message_stop"}),
+        ]
+        previous = sys.getprofile()
+        sys.setprofile(_stop_as_the_merge_returns)
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                _parse(m, events)
+        finally:
+            sys.setprofile(previous)
+        usage = {"input_tokens": 100, "output_tokens": 10}
+        assert m.take_partial_usage_response() == {
+            "usage": usage,
+            "api_billed": False,
+            "requests": 1,
+            "request_usages": [usage],
+        }
         assert m.take_partial_usage_response() is None
 
     def test_tool_stopped_turn_bills_the_message_cut_short(self) -> None:

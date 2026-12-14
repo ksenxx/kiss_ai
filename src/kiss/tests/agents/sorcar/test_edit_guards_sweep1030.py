@@ -17,19 +17,35 @@
   refused a one-line ``sed -i`` followed by any ``\\n`` in the command.
 * F15: ``output_shows_file`` read the whole file before its cap and
   searched only the head, so a ``tail`` of a big log never counted.
+
+Audit 2026-12-13, slice S4:
+
+* S4-1: ``output_shows_file`` and the read of a worktree's ``.git`` file
+  waited for good on a FIFO that took the file's name after ``is_file``
+  saw a file there, and a ``gitdir:`` with a NUL failed the ``Read``.
+* S4-2: the members of a group piped into a group each followed the rest
+  of the pipeline again, so a chain of such groups was walked two to the
+  power of its length times, and its one file probed as often.
 """
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import os
 import subprocess
+import sys
 import tracemalloc
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
 from kiss.agents.sorcar.edit_guards import (
+    HEREDOC_UNKNOWN_VERDICT,
     HEREDOC_VERDICT,
+    _main_checkout,
     heredoc_guard,
     heredoc_targets,
     output_shows_file,
@@ -286,3 +302,108 @@ def test_a_tail_of_a_big_file_counts_as_a_read(tmp_path: Path) -> None:
     out = tools.Edit(str(big), "the very last line", "edited last line")
     assert out.startswith("Successfully"), out[:200]
     assert big.read_text().endswith("edited last line\n")
+
+
+def _answer_without_a_writer(fifo: Path, call: Callable[..., object], *args: object) -> object:
+    """Return ``call(*args)``, which must not wait for a writer of *fifo* (10 s at most)."""
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(call, *args)
+        try:
+            return future.result(timeout=10)
+        finally:
+            # A reader still waiting in ``open`` gets its writer, so the pool can end.
+            with contextlib.suppress(OSError):  # ENXIO: no reader is waiting
+                os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+
+
+@posix_only("named pipes")
+def test_a_fifo_that_took_the_files_name_is_not_waited_for(tmp_path: Path) -> None:
+    """S4-1: a file swapped for a FIFO after ``is_file`` saw it is no read, and no wait.
+
+    ``output_shows_file`` and the read of a worktree's ``.git`` file opened
+    whatever held the name by then with a plain ``open``: a FIFO with no
+    writer, for good.  A ``gitdir:`` with a NUL in it names no checkout,
+    and only the one line of a ``.git`` file is read.
+    """
+    shown = tmp_path / "shown.txt"
+    os.mkfifo(shown)
+    assert _answer_without_a_writer(shown, output_shows_file, "a shown line\n", shown) is False
+    marker = tmp_path / "marker"
+    os.mkfifo(marker)
+    assert _answer_without_a_writer(marker, _main_checkout, marker) is None
+    worktree = tmp_path.resolve() / "wt"
+    worktree.mkdir()
+    (worktree / "a.txt").write_text("hello\n")
+    with (worktree / ".git").open("wb") as file:
+        file.write(b"gitdir: /x/\0y/.git/worktrees/wt\n")
+        file.truncate(64_000_000)  # sparse
+    tracemalloc.start()
+    try:
+        assert repo_read_key(worktree / "a.txt") == f"{worktree}::a.txt"
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 4_000_000, peak
+    assert "hello" in UsefulTools(work_dir=str(worktree)).Read(str(worktree / "a.txt"))
+
+
+def _probe(probed: list[str], existing: str, path: str) -> bool:
+    """Record *path* in *probed*; whether it is the *existing* file."""
+    probed.append(path)
+    return path == existing
+
+
+class _CallCounter:
+    """A profile function that counts the Python calls made while it is set."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def __call__(self, frame: object, event: str, arg: object) -> None:
+        self.calls += event == "call"
+
+
+def _calls_of_rewrite_guard(command: str) -> int:
+    """Return how many Python calls ``rewrite_guard`` makes for *command*, which it lets run."""
+    counter = _CallCounter()
+    previous = sys.getprofile()
+    sys.setprofile(counter)
+    try:
+        verdict = rewrite_guard(command, "/w")
+    finally:
+        sys.setprofile(previous)
+    assert verdict is None
+    return counter.calls
+
+
+def test_a_chain_of_piped_groups_is_followed_once() -> None:
+    """S4-2: a file after ``cat <<EOF | { cat; cat; } | { cat; cat; } ...`` counts once.
+
+    Each member of a group piped into a group was followed through the
+    rest of the chain again: two to the power of its length copies of
+    the one file, each probed by the guard, before any verdict.
+    """
+    chain = "cat <<'EOF'" + " | { cat; cat; }" * 10
+    one = f"{chain} > out.txt\nabc\nEOF\n"
+    assert heredoc_targets(one) == ["out.txt"]
+    probed: list[str] = []
+    assert heredoc_guard(one, "/w", functools.partial(_probe, probed, "")) is None
+    assert probed == ["/w/out.txt"]
+    assert heredoc_guard(one, "/w", functools.partial(_probe, probed, "/w/out.txt")) == (
+        HEREDOC_VERDICT.format(path="/w/out.txt"))
+    # two files and a reader only the shell knows after the chain: each once, in order
+    three = f"{chain} | {{ cat > a.txt; tee b.txt | $X; }}\nabc\nEOF\n"
+    assert heredoc_targets(three) == ["a.txt", "b.txt"]
+    probed.clear()
+    assert heredoc_guard(three, "/w", functools.partial(_probe, probed, "")) == (
+        HEREDOC_UNKNOWN_VERDICT.format(command="$X"))
+    assert probed == ["/w/a.txt", "/w/b.txt"]
+    assert heredoc_guard(three, "/w", functools.partial(_probe, probed, "/w/b.txt")) == (
+        HEREDOC_VERDICT.format(path="/w/b.txt"))
+    # the walk that tells a script copied into a file from one that runs: linear in the chain
+    script = (" > s.py\npython3 - <<PY\ntext = open('a').read().replace('a', 'b')\n"
+              "open('a', 'w').write(text)\nPY\nEOF\n")
+    short, long = (
+        _calls_of_rewrite_guard("cat <<'EOF'" + " | { cat; cat; }" * stages + script)
+        for stages in (6, 12))
+    assert long < 4 * short, (short, long)

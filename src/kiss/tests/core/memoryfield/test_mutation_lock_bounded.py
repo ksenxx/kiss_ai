@@ -62,3 +62,15 @@ def test_memory_delete_reports_a_lock_it_could_not_get(tools: MemoryTools) -> No
     assert reply.startswith("Error:") and "still locked by another process" in reply
     assert tools.memory.page_path("p").exists()
     assert tools.memory_delete("p") == "Deleted p."
+
+
+def test_index_sync_reports_a_lock_it_could_not_get(tools: MemoryTools) -> None:
+    """A sync writes its rows under the same lock, and waits no longer for it."""
+    tools.memory.write("p", "body")  # a page the index does not hold yet
+    with (
+        exclusive_file_lock(Path(f"{tools.memory.root}.lock")),
+        pytest.raises(TimeoutError, match="still locked by another process"),
+    ):
+        tools.index.sync()
+    assert tools.index.count() == 0
+    assert tools.index.sync().added == 1

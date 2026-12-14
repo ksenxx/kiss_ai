@@ -33,8 +33,8 @@ milliseconds, so re-issuing the server certificate on a LAN IP change
 never stalls the daemon (an RSA key generation would hold the GIL for a
 noticeable fraction of a second).  A CA or a certificate that an earlier
 version made with a P-256 key stays in use until it is renewed for
-another reason: replacing a CA would undo the trust of every browser and
-enrolled machine.  Such a CA goes on signing with SHA-256, the hash that
+another reason: replacing a CA would undo the trust of every browser
+that trusts it.  Such a CA goes on signing with SHA-256, the hash that
 belongs to its curve.  The CA carries a Common Name because iOS lists
 trusted roots by it under Settings > General > About > Certificate Trust
 Settings.
@@ -72,15 +72,6 @@ CA_CERT_FILE = "ca.pem"
 CA_KEY_FILE = "ca-key.pem"
 SERVER_CERT_FILE = "cert.pem"
 SERVER_KEY_FILE = "key.pem"
-CLIENT_CERT_FILE = "client.pem"
-CLIENT_KEY_FILE = "client-key.pem"
-TRUSTED_CLIENTS_DIR = "trusted-clients"
-"""Subdirectory of the TLS directory holding the CAs of enrolled machine links.
-
-Every ``*.pem`` file in it is a CA certificate whose client certificates
-the daemon admits as a machine link (:mod:`kiss.agents.sorcar.machines`):
-``/machine add user@host`` on the other machine writes its CA here over
-ssh.  Deleting a file revokes that machine at its next connection."""
 TLS_LOCK_FILE = ".tls.lock"
 """Lock file (in the TLS directory) serialising every writer of the directory."""
 TLS_LOCK_TIMEOUT_S = 30.0
@@ -105,6 +96,12 @@ when it sent none for it (one more round trip), so two endpoints that
 both know ML-KEM-1024 always use it.  A client sends its one key share
 for the first group.  A peer that offers X25519 or P-256 only is refused."""
 
+TLS_CLASSICAL_GROUPS = "secp384r1"
+"""The key-exchange groups of a first-party TLS context whose OpenSSL refuses
+:data:`TLS_GROUPS`: P-384 alone, the elliptic curve of CNSA 1.0 and the last
+of :data:`TLS_GROUPS`, so such a context and one with :data:`TLS_GROUPS`
+connect."""
+
 TLS_SUITES = "TLS_AES_256_GCM_SHA384"
 """The TLS 1.3 cipher suites of a first-party TLS context: the one of CNSA."""
 
@@ -115,15 +112,12 @@ _HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$")
 def apply_tls_policy(ctx: ssl.SSLContext) -> ssl.SSLContext:
     """Bring *ctx* to the TLS policy of first-party connections and return it.
 
-    TLS 1.3 becomes the oldest version *ctx* speaks, for a server and for
-    a client context alike.  Where the interpreter can name them (Python
-    3.15: ``SSLContext.set_ciphersuites`` and ``set_groups``) the TLS 1.3
-    suites become :data:`TLS_SUITES` and the key-exchange groups
-    :data:`TLS_GROUPS`.  An OpenSSL that does not know the groups (before
-    3.5) keeps its own, and so does every older Python, whose ``ssl``
-    module cannot name a group: OpenSSL 3.5 then offers and prefers the
-    X25519 and ML-KEM-768 hybrid with ``TLS_AES_256_GCM_SHA384`` by
-    itself.  Nothing *ctx* already refuses is admitted.
+    TLS 1.3 becomes the oldest version *ctx* speaks, :data:`TLS_SUITES`
+    its TLS 1.3 cipher suites and :data:`TLS_GROUPS` its key-exchange
+    groups, for a server and for a client context alike.  Where OpenSSL
+    refuses the groups (before 3.5 it knows no ML-KEM group), *ctx* gets
+    :data:`TLS_CLASSICAL_GROUPS` and the log a warning: never OpenSSL's
+    own groups, which admit X25519 and P-256.
 
     Args:
         ctx: A context that connects two parts of KISS.  Not one that
@@ -134,15 +128,16 @@ def apply_tls_policy(ctx: ssl.SSLContext) -> ssl.SSLContext:
         *ctx*.
     """
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-    set_suites = getattr(ctx, "set_ciphersuites", None)
-    if set_suites:
-        set_suites(TLS_SUITES)
-    set_groups = getattr(ctx, "set_groups", None)
-    if set_groups:
-        try:
-            set_groups(TLS_GROUPS)
-        except ssl.SSLError:
-            logger.debug("This OpenSSL knows no ML-KEM group; its own groups stay", exc_info=True)
+    ctx.set_ciphersuites(TLS_SUITES)
+    try:
+        ctx.set_groups(TLS_GROUPS)
+    except ssl.SSLError:
+        ctx.set_groups(TLS_CLASSICAL_GROUPS)
+        logger.warning(
+            "%s knows no ML-KEM group (OpenSSL 3.5 does): this TLS context exchanges keys "
+            "with %s alone, which is not post-quantum",
+            ssl.OPENSSL_VERSION, TLS_CLASSICAL_GROUPS,
+        )
     return ctx
 
 
@@ -154,11 +149,6 @@ def _host_label() -> str:
     """Return this machine's hostname when it is a usable DNS label, else ''."""
     host = socket.gethostname().strip().rstrip(".")
     return host if _HOSTNAME_RE.match(host) and len(host) <= 253 else ""
-
-
-def _host_or_localhost() -> str:
-    """Return :func:`_host_label`, or ``localhost`` when the hostname is no label."""
-    return _host_label() or "localhost"
 
 
 def _subject(common_name: str) -> x509.Name:
@@ -236,7 +226,8 @@ def generate_local_ca(
         The generated CA certificate and private key, in that order.
     """
     key = _generate_key()
-    name = _subject(f"{_CA_COMMON_NAME_PREFIX} {_host_or_localhost()}"[:64])
+    host = _host_label() or "localhost"
+    name = _subject(f"{_CA_COMMON_NAME_PREFIX} {host}"[:64])
     now = _now()
     cert = (
         x509.CertificateBuilder()
@@ -527,96 +518,6 @@ def ensure_local_ca(tls_dir: Path) -> tuple[x509.Certificate, ec.EllipticCurvePr
     return generate_local_ca(ca_cert_path, ca_key_path)
 
 
-def ensure_local_client_pair(tls_dir: Path) -> tuple[Path, Path]:
-    """Make ``tls_dir`` hold a usable CA and a current client certificate.
-
-    Like :func:`ensure_local_tls_pair` for the certificate the daemon
-    presents as a machine link: the CA is generated when unusable, the
-    client certificate re-issued when missing, mismatched, expiring or
-    not signed by the current CA.  The caller holds the TLS lock.
-
-    Args:
-        tls_dir: Directory holding the PEM files.
-
-    Returns:
-        ``(cert_path, key_path)`` of the client certificate to present.
-    """
-    ca_cert, ca_key = ensure_local_ca(tls_dir)
-    cert_path, key_path = tls_dir / CLIENT_CERT_FILE, tls_dir / CLIENT_KEY_FILE
-    if _current_pair(cert_path, key_path, ca_cert) is None:
-        logger.info("Issuing the machine-link client certificate in %s", tls_dir)
-        # Same shape as the server certificate, with the clientAuth
-        # extended key usage and no SAN; its Common Name names this host.
-        # A remote daemon admits it once the local CA is in its
-        # TRUSTED_CLIENTS_DIR.
-        issue_leaf(
-            cert_path, key_path, ca_cert, ca_key, _generate_key(),
-            f"{PRODUCT_NAME} machine link {_host_or_localhost()}"[:64],
-            ExtendedKeyUsageOID.CLIENT_AUTH,
-        )
-    return cert_path, key_path
-
-
-def trusted_client_cas(trusted_dir: Path) -> list[tuple[str, bytes]]:
-    """Return the ``(name, PEM)`` of every enrolled client CA in *trusted_dir*.
-
-    One entry per ``*.pem`` file (its stem is the name), in name order;
-    a missing directory yields ``[]`` and an unreadable file is skipped.
-    """
-    try:
-        paths = sorted(p for p in trusted_dir.iterdir() if p.suffix == ".pem" and p.is_file())
-    except OSError:
-        return []
-    cas: list[tuple[str, bytes]] = []
-    for path in paths:
-        try:
-            cas.append((path.stem, path.read_bytes()))
-        except OSError:
-            logger.debug("Cannot read %s", path, exc_info=True)
-    return cas
-
-
-def enrolled_client_ca(peer_cert_der: bytes, trusted_dir: Path) -> str:
-    """Return the name of the enrolled CA that issued the peer certificate, or ''.
-
-    The TLS layer already verified the chain; this re-checks the leaf's
-    signature against the CA files that are in *trusted_dir* NOW, so a
-    machine whose file was deleted is refused at its next handshake
-    even though the live SSL context still trusts its CA.
-
-    Args:
-        peer_cert_der: The peer's leaf certificate in DER form.
-        trusted_dir: The :data:`TRUSTED_CLIENTS_DIR` directory.
-    """
-    try:
-        leaf = x509.load_der_x509_certificate(peer_cert_der)
-        extensions = leaf.extensions
-    except Exception:  # not a certificate, or one whose extensions do not parse
-        return ""
-    try:
-        if extensions.get_extension_for_class(x509.BasicConstraints).value.ca:
-            return ""  # a CA certificate (the enrolled one itself) is not a client
-    except x509.ExtensionNotFound:
-        pass
-    for name, pem in trusted_client_cas(trusted_dir):
-        try:
-            leaf.verify_directly_issued_by(x509.load_pem_x509_certificate(pem))
-        except Exception:
-            continue
-        return name
-    return ""
-
-
-def ca_label(ca_cert_path: Path) -> str:
-    """Return a file-name label for the CA: ``<host>-<8 hex of its fingerprint>``.
-
-    The name a remote daemon stores this daemon's CA under in its
-    :data:`TRUSTED_CLIENTS_DIR`: readable (``gpu-box-1a2b3c4d``), and
-    unique per CA so a regenerated CA enrols as a new file.
-    """
-    return f"{_host_or_localhost()}-{_ca_digest(ca_cert_path)[:4].hex()}"
-
-
 def ensure_local_tls_pair(
     tls_dir: Path, lan_ips: Iterable[str] = (),
 ) -> tuple[Path, Path]:
@@ -649,18 +550,14 @@ def ensure_local_tls_pair(
     return cert_path, key_path
 
 
-def _ca_digest(ca_cert_path: Path) -> bytes:
-    """Return the SHA-256 fingerprint bytes of the certificate at *ca_cert_path*."""
-    return _load_certificate(ca_cert_path).fingerprint(hashes.SHA256())
-
-
 def ca_fingerprint(ca_cert_path: Path) -> str:
     """Return the SHA-256 fingerprint of the CA certificate as ``AA:BB:...``.
 
     Shown next to the download link so a user can compare it with what the
     phone displays before trusting the certificate.
     """
-    return ":".join(f"{b:02X}" for b in _ca_digest(ca_cert_path))
+    digest = _load_certificate(ca_cert_path).fingerprint(hashes.SHA256())
+    return digest.hex(":").upper()
 
 
 def ca_common_name(ca_cert_path: Path) -> str:

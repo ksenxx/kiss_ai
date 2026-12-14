@@ -14,6 +14,10 @@ it into the real ``Govee-API-Key`` header at the network boundary.
 Device-state queries classify as reads; ``/device/control`` calls are
 writes and follow the Sentinel write policy (grants).
 
+Govee has one account on a machine, that key: code bound to another
+account (``use_workspace``) and the account flags of the channel CLIs
+are answered with :data:`ONE_ACCOUNT`.
+
 Usage:
     ./govee.py list                       # show all devices
     ./govee.py state "Living room lamp"   # query current state
@@ -28,12 +32,31 @@ import json
 import os
 import sys
 import uuid
+from collections.abc import Callable
 from typing import Any
 from urllib.request import Request, urlopen
 
 API = "https://openapi.api.govee.com/router/api/v1"
 
 EXCLUDED_NAMES = {"permanent outdoor lights", "string lights"}
+
+ONE_ACCOUNT = (
+    "Govee has one account on this machine: the API key in $GOVEE_API_KEY or in the "
+    "vault entry 'govee'. Run it without a workspace (the account 'default')."
+)
+"""Why no other account than ``default`` is served, as a sentence for the user."""
+
+_ACCOUNT_FLAGS = ("--workspace", "--list-workspaces", "--delete-workspace")
+
+# The words of each subcommand that takes any, for its usage error.
+_USAGE = {
+    "state": "state <device>",
+    "on": "on <device>",
+    "off": "off <device>",
+    "brightness": "brightness <device> <percent>",
+    "color": "color <device> <hex RGB>",
+    "kelvin": "kelvin <device> <kelvin>",
+}
 
 # Muse-mode boundary session and surrogate, created once per process.
 _MUSE_SESSION: tuple[Any, str] | None = None
@@ -123,8 +146,13 @@ def _muse_request(method: str, url: str, payload: dict | None) -> Any:
 
 def _request(path: str, payload: dict | None = None) -> dict:
     url = f"{API}{path}"
+    from kiss.agents.sorcar.channel_workspace import current_workspace
     from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
 
+    # Every call to the API passes here: code bound to another account
+    # gets neither the machine's key nor a vault entry of its own.
+    if current_workspace() != "default":
+        sys.exit(f"error: {ONE_ACCOUNT}")
     if muse_auth_enabled():
         resp = _muse_request("POST" if payload else "GET", url, payload)
         if resp.status_code >= 400:
@@ -209,14 +237,13 @@ def cmd_power(name: str, on: bool) -> None:
 def cmd_brightness(name: str, pct: int) -> None:
     """Set brightness 1..100."""
     d = find_device(name)
-    r = control(d, "devices.capabilities.range", "brightness", int(pct))
+    r = control(d, "devices.capabilities.range", "brightness", pct)
     print(json.dumps(r, indent=2))
 
 
-def cmd_color(name: str, hex_rgb: str) -> None:
-    """Set color from hex RGB string like ff8800."""
+def cmd_color(name: str, rgb: int) -> None:
+    """Set color from an RGB number like 0xff8800."""
     d = find_device(name)
-    rgb = int(hex_rgb.lstrip("#"), 16)
     r = control(d, "devices.capabilities.color_setting", "colorRgb", rgb)
     print(json.dumps(r, indent=2))
 
@@ -224,8 +251,25 @@ def cmd_color(name: str, hex_rgb: str) -> None:
 def cmd_kelvin(name: str, k: int) -> None:
     """Set color temperature in kelvin."""
     d = find_device(name)
-    r = control(d, "devices.capabilities.color_setting", "colorTemperatureK", int(k))
+    r = control(d, "devices.capabilities.color_setting", "colorTemperatureK", k)
     print(json.dumps(r, indent=2))
+
+
+def _hex_rgb(text: str) -> int:
+    """Parse a hex RGB string like ``ff8800`` or ``#ff8800``."""
+    return int(text.lstrip("#"), 16)
+
+
+def _arg(cmd: str, args: list[str], index: int, parse: Callable[[str], Any] = str) -> Any:
+    """Return word *index* after subcommand *cmd*, parsed, or exit with the command's usage.
+
+    ``main`` reads every word of a subcommand with this before it runs
+    the subcommand, so a missing or malformed word makes no request.
+    """
+    try:
+        return parse(args[index])
+    except (IndexError, ValueError):
+        sys.exit(f"usage: govee.py {_USAGE[cmd]}")
 
 
 def main(argv: list[str]) -> None:
@@ -250,20 +294,24 @@ def main(argv: list[str]) -> None:
         return
     cmd = argv[1]
     args = argv[2:]
+    # An account flag of the channel CLIs, wherever it stands and
+    # however its value is attached: there is no account to name.
+    if any(word.partition("=")[0] in _ACCOUNT_FLAGS for word in argv[1:]):
+        sys.exit(f"error: {ONE_ACCOUNT}")
     if cmd == "list":
         cmd_list()
     elif cmd == "state":
-        cmd_state(args[0])
+        cmd_state(_arg(cmd, args, 0))
     elif cmd == "on":
-        cmd_power(args[0], True)
+        cmd_power(_arg(cmd, args, 0), True)
     elif cmd == "off":
-        cmd_power(args[0], False)
+        cmd_power(_arg(cmd, args, 0), False)
     elif cmd == "brightness":
-        cmd_brightness(args[0], int(args[1]))
+        cmd_brightness(_arg(cmd, args, 0), _arg(cmd, args, 1, int))
     elif cmd == "color":
-        cmd_color(args[0], args[1])
+        cmd_color(_arg(cmd, args, 0), _arg(cmd, args, 1, _hex_rgb))
     elif cmd == "kelvin":
-        cmd_kelvin(args[0], int(args[1]))
+        cmd_kelvin(_arg(cmd, args, 0), _arg(cmd, args, 1, int))
     else:
         sys.exit(f"unknown command: {cmd}")
 

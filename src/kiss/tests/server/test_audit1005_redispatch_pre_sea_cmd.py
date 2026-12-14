@@ -31,14 +31,21 @@ or patches.
 
 The same harness closes the tab between the run's release of it and the
 re-dispatch: the follow-up then starts no task in the closed tab.
+
+It also opens another chat in the tab while the run's script is being
+executed: what the script changes of its run (chat, title, folder) is
+then not written over the chat the tab shows (audit 2026-12-13 V7-2).
 """
 
 from __future__ import annotations
 
+import functools
+import sys
 import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from types import CodeType, FrameType
 from typing import Any
 
 import pytest
@@ -47,7 +54,9 @@ from kiss.agents.sorcar import sea_commands
 from kiss.server import agent_state
 from kiss.server.json_printer import JsonPrinter
 from kiss.server.server import AgentServer
+from kiss.server.tab_registry import TabRegistry
 from kiss.tests.agents.sorcar.conftest import reset_sea_registry
+from kiss.tests.lock_injection import inject_stop
 from kiss.tests.server.conftest import clear_tab_states
 from kiss.tests.server.parallel_agent_harness import IsolatedKissHome
 from kiss.tests.server.pause import Pause
@@ -72,6 +81,20 @@ class Sea(BaseSea):
 
     def settings(self, settings):
         return settings | {{"use_memory": False}}
+"""
+
+
+_OVERRIDE = "a1213override"
+_OVERRIDE_SEA_BODY = """
+from kiss.agents.seas.base.base_sea import BaseSea
+
+
+class Sea(BaseSea):
+    def description(self):
+        return "puts its run on another chat and in another folder"
+
+    def settings(self, settings):
+        return settings | {{"chat_id": "a1213-script-chat", "work_dir": {work_dir!r}}}
 """
 
 
@@ -226,3 +249,124 @@ def test_followup_of_a_tab_closed_since_its_run_ended_starts_no_task(tmp_path: P
     assert started == [], started
     assert agent_state.find_by_tab(_TAB) is None
     assert not server.tab_registry.has_tab(_TAB), "the closed tab is listed again"
+
+
+def _row(server: AgentServer) -> dict[str, str]:
+    """The registry's row of the tab."""
+    return next(row for row in server.tab_registry.snapshot() if row["tabId"] == _TAB)
+
+
+def _register_override_sea(tmp_path: Path) -> None:
+    """Register the SEA that puts its run on ``a1213-script-chat``, in a folder of its own."""
+    script_dir = tmp_path / "script-dir"
+    script_dir.mkdir()
+    sea = tmp_path / "seas" / _OVERRIDE / f"{_OVERRIDE}_sea.py"
+    sea.parent.mkdir(parents=True)
+    sea.write_text(_OVERRIDE_SEA_BODY.format(work_dir=str(script_dir)), encoding="utf-8")
+    sea_commands.refresh_registry()
+    assert sea_commands.get_command(_OVERRIDE) is not None
+
+
+def _start_override_run(server: AgentServer, tmp_path: Path) -> None:
+    """Start a task of that SEA in the tab."""
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    server._cmd_run({
+        "type": "run",
+        "tabId": _TAB,
+        "prompt": f"/{_OVERRIDE} the script's task",
+        "workDir": str(work_dir),
+        "model": _UNKNOWN_MODEL,
+        "classifyTasks": False,
+    })
+
+
+@pytest.mark.parametrize("meanwhile", ["another chat", "reopened", "its chat replayed"])
+def test_a_script_leaves_alone_the_tab_published_again_meanwhile(
+    tmp_path: Path, meanwhile: str
+) -> None:
+    """A script's chat, title and folder are its run's, not the tab's once the tab is another's.
+
+    The run is held as its script is about to be executed and the tab
+    is published again: another chat is opened in it, or it is closed
+    and then opened again empty, or closed and the run's own chat
+    replayed into it (V7-R2: the chat a tab shows does not tell whose
+    publication it is).  The script then puts the run on a chat and a
+    folder of its own: the tab's row, its view and its transcript stay
+    as published, and the run goes on unseen on the script's chat.
+    """
+    _register_override_sea(tmp_path)
+    printer = _LatePromptPrinter()
+    server = AgentServer(printer=printer)
+    with Pause(AgentServer._apply_sea.__code__, lambda _locals: True) as script:
+        _start_override_run(server, tmp_path)
+        assert script.paused.wait(_WAIT_S), "the run never got to its script"
+        state = agent_state.find_by_tab(_TAB)
+        assert state is not None
+        shown = "a1213-opened-chat"
+        if meanwhile == "another chat":
+            server._replay_session(shown, _TAB)
+        else:
+            run_chat = state.chat_id
+            server._cmd_close_tab({"type": "closeTab", "tabId": _TAB})
+            if meanwhile == "reopened":
+                shown = ""
+                server._cmd_open_tab({"type": "openTab", "tabId": _TAB, "title": "new tab"})
+            else:
+                shown = run_chat
+                server._replay_session(run_chat, _TAB)
+        opened, opened_at = _row(server), len(printer.events)
+        viewed = server._tab_chat_views.get(_TAB)
+        script.release()
+    _wait_idle()
+    assert opened["chatId"] == shown
+    assert _row(server) == opened
+    assert server._tab_chat_views.get(_TAB) == viewed != "a1213-script-chat"
+    assert state.chat_id == "a1213-script-chat"
+    cleared = [
+        e for e in printer.events[opened_at:] if e.get("type") == "clear" and e.get("tabId") == _TAB
+    ]
+    assert cleared == [], cleared
+
+
+def _stop_at_return_of(code: CodeType, frame: FrameType, event: str, _arg: object) -> None:
+    """A thread's profile function: the runner's Stop, injected as it returns from *code*."""
+    if event == "return" and frame.f_code is code:
+        sys.setprofile(None)
+        inject_stop(threading.current_thread())
+
+
+@pytest.mark.parametrize(
+    "publication",
+    [TabRegistry._set_tab_locked, AgentServer._registry_update_tab],
+    ids=["as the rows change", "as the tabs were told"],
+)
+def test_a_run_stopped_as_its_script_s_chat_is_published_is_on_that_chat(
+    tmp_path: Path, publication: Any
+) -> None:
+    """A Stop between the registry's row and the tab's view leaves both on the script's chat.
+
+    The row is written first, on the run's thread, and the view follows
+    it.  A Stop raised in between (as the registry's call ends, where
+    one injected while the rows change is raised, or on the return from
+    the publication) left the row on the script's chat, the run and the
+    view on the chat before it, and the tabs untold: a later task of
+    that chat took the tab for one of its viewers (V7-RR2).
+    """
+    _register_override_sea(tmp_path)
+    printer = _LatePromptPrinter()
+    server = AgentServer(printer=printer)
+    threading.setprofile(functools.partial(_stop_at_return_of, publication.__code__))
+    try:
+        _start_override_run(server, tmp_path)
+    finally:
+        threading.setprofile(None)
+    state = agent_state.find_by_tab(_TAB)
+    assert state is not None
+    _wait_idle()
+    assert _row(server)["chatId"] == "a1213-script-chat"
+    assert server._tab_chat_views.get(_TAB) == state.chat_id == "a1213-script-chat"
+    told = [e["tabs"] for e in printer.events if e.get("type") == "tabs_state"]
+    assert [row["chatId"] for row in told[-1] if row["tabId"] == _TAB] == ["a1213-script-chat"]
+    cleared = [e for e in printer.events if e.get("type") == "clear" and e.get("tabId") == _TAB]
+    assert cleared[-1]["chat_id"] == "a1213-script-chat"

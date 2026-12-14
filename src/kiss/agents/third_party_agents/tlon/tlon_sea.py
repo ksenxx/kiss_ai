@@ -16,6 +16,7 @@ Usage::
 from __future__ import annotations
 
 import json
+import threading
 import time
 import uuid
 from typing import Any
@@ -28,11 +29,17 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     ChannelConfig,
     ToolMethodBackend,
     channel_main,
+    dump_bounded,
 )
 from kiss.core.config import kiss_home
 
 _TLON_DIR = kiss_home() / "third_party_agents" / "tlon"
 _config = ChannelConfig(_TLON_DIR, ("ship_url", "code"))
+
+_NO_SHIP = (
+    "Tlon ship name not configured. Re-run authenticate_tlon with the "
+    "ship parameter (e.g. '~sampel-palnet')."
+)
 
 
 class TlonSea(ChannelSea):
@@ -63,29 +70,73 @@ class TlonChannelBackend(ToolMethodBackend):
     def __init__(self) -> None:
         self._ship_url: str = ""
         self._ship: str = ""
+        self._code: str = ""
         self._session: requests.Session = requests.Session()
+        self._logged_in: bool = False
         self._channel_uid: str = ""
         self._poke_id: int = 0
+        # Guards the login of the session and the numbering of its pokes.
+        self._lock = threading.Lock()
         self._connection_info: str = ""
+
+    def _use_ship(
+        self, cfg: dict[str, str] | None = None, session: requests.Session | None = None
+    ) -> None:
+        """Point the backend at the ship of the settings *cfg*, on a new Eyre channel.
+
+        The ship's URL, its name and its code are kept from this one
+        reading of the settings, so the code never goes to a ship that
+        another setup stored before or since.
+
+        Args:
+            cfg: The settings (``ship_url``, ``code``, ``ship``); ``None``
+                for no ship.
+            session: A session that is logged in to the ship; ``None``
+                for a new one, which logs in before its first request.
+        """
+        cfg = cfg or {}
+        with self._lock:
+            self._session.close()
+            self._ship_url, self._code = cfg.get("ship_url", ""), cfg.get("code", "")
+            self._ship = cfg.get("ship", "").strip().lstrip("~")
+            self._session = session or requests.Session()
+            self._logged_in = session is not None
+            self._channel_uid, self._poke_id = "", 0
+
+    def _logged_in_session(self) -> requests.Session:
+        """Return the session, logged in to the ship with its code if it was not.
+
+        The caller holds ``_lock``.  Every request starts here, so the
+        tools of a backend that never ran :meth:`connect` (the one an
+        agent builds from the stored settings, without asking the ship)
+        log in before their first request, once.
+
+        Raises:
+            RuntimeError: When the backend has no ship or the ship
+                refuses the code.
+            requests.RequestException: When the ship cannot be reached.
+        """
+        if not self._logged_in:
+            if not self._ship_url:
+                raise RuntimeError("No Tlon config found.")
+            resp = self._session.post(
+                f"{self._ship_url}/~/login", data={"password": self._code}, timeout=10
+            )
+            if resp.status_code not in (200, 204):
+                raise RuntimeError(f"Tlon login failed: {resp.status_code}")
+            self._logged_in = True
+        return self._session
 
     def connect(self) -> bool:
         """Authenticate with Urbit ship."""
-        cfg = _config.load()
-        if not cfg:  # pragma: no branch
-            self._connection_info = "No Tlon config found."
-            return False
-        self._ship_url = cfg["ship_url"]
-        self._ship = cfg.get("ship", "").strip().lstrip("~")
+        self._use_ship(_config.load())
         try:
-            resp = self._session.post(
-                f"{self._ship_url}/~/login",
-                data={"password": cfg["code"]},
-                timeout=10,
-            )
-            if resp.status_code in (200, 204):  # pragma: no branch
-                self._connection_info = f"Connected to {self._ship_url}"
-                return True
-            self._connection_info = f"Tlon login failed: {resp.status_code}"
+            with self._lock:
+                self._logged_in_session()
+            self._connection_info = f"Connected to {self._ship_url}"
+            return True
+        except RuntimeError as e:
+            self._connection_info = str(e)
             return False
         except Exception as e:
             self._connection_info = f"Tlon connection failed: {e}"
@@ -166,29 +217,14 @@ class TlonChannelBackend(ToolMethodBackend):
             JSON string with ok status.
         """
         try:
-            result = self.poke(
-                "channels",
-                "channel-action",
-                json.dumps(
-                    {
-                        "channel-action": {
-                            "post": {
-                                "group": group_path,
-                                "channel": channel_name,
-                                "action": {
-                                    "add": {
-                                        "memo": {
-                                            "content": [{"inline": [content]}],
-                                            "author": f"~{self._ship}",
-                                        }
-                                    }
-                                },
-                            }
-                        }
-                    }
-                ),
-            )
-            return result
+            # The author is the ship the action is reserved for, whatever is set up meanwhile.
+            session, url, action = self._next_action()
+            memo = {"content": [{"inline": [content]}], "author": f"~{action['ship']}"}
+            post = {"group": group_path, "channel": channel_name, "action": {"add": {"memo": memo}}}
+            action.update(app="channels", mark="channel-action")
+            action["json"] = {"channel-action": {"post": post}}
+            resp = session.put(url, json=[action], timeout=30)
+            return json.dumps({"ok": resp.status_code in (200, 204)})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -221,31 +257,39 @@ class TlonChannelBackend(ToolMethodBackend):
             RuntimeError: If no ship name is configured.
         """
         if not self._ship:
-            raise RuntimeError(
-                "Tlon ship name not configured. Re-run authenticate_tlon with the "
-                "ship parameter (e.g. '~sampel-palnet')."
-            )
-        if not self._channel_uid:
-            self._channel_uid = f"{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}"
-        self._poke_id += 1
+            raise RuntimeError(_NO_SHIP)
         try:
-            resp = self._session.put(
-                f"{self._ship_url}/~/channel/{self._channel_uid}",
-                json=[
-                    {
-                        "id": self._poke_id,
-                        "action": "poke",
-                        "ship": self._ship,
-                        "app": app,
-                        "mark": mark,
-                        "json": json.loads(json_body),
-                    }
-                ],
-                timeout=30,
-            )
+            session, url, action = self._next_action()
+            action.update(app=app, mark=mark, json=json.loads(json_body))
+            resp = session.put(url, json=[action], timeout=30)
             return json.dumps({"ok": resp.status_code in (200, 204)})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
+
+    def _next_action(self) -> tuple[requests.Session, str, dict[str, Any]]:
+        """Reserve the next action of the Eyre channel, from one reading of the ship.
+
+        The session, the channel and the id of the action are taken
+        under the lock and sent from locals: pokes of two threads never
+        share an id, and what is sent goes to the ship the action names,
+        as that ship, whatever a setup stores meanwhile.
+
+        Returns:
+            The logged-in session, the channel's URL and the action with
+            its ``id``, ``action`` and ``ship``.
+
+        Raises:
+            RuntimeError: If no ship name is configured or the login fails.
+        """
+        with self._lock:
+            if not self._ship:
+                raise RuntimeError(_NO_SHIP)
+            session = self._logged_in_session()
+            if not self._channel_uid:
+                self._channel_uid = f"{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}"
+            self._poke_id += 1
+            url = f"{self._ship_url}/~/channel/{self._channel_uid}"
+            return session, url, {"id": self._poke_id, "action": "poke", "ship": self._ship}
 
     def scry(self, app: str, path: str) -> str:
         """Perform a scry request on an Urbit app.
@@ -258,12 +302,12 @@ class TlonChannelBackend(ToolMethodBackend):
             JSON string with scry result.
         """
         try:
-            resp = self._session.get(
-                f"{self._ship_url}/~/scry/{app}{path}.json",
-                timeout=30,
-            )
+            with self._lock:
+                session = self._logged_in_session()
+                url = f"{self._ship_url}/~/scry/{app}{path}.json"
+            resp = session.get(url, timeout=30)
             if resp.status_code == 200:  # pragma: no branch
-                return json.dumps({"ok": True, "data": resp.json()}, indent=2)[:8000]
+                return dump_bounded({"ok": True, "data": resp.json()})
             return json.dumps({"ok": False, "error": f"HTTP {resp.status_code}"})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
@@ -275,10 +319,9 @@ class TlonAgent(BaseChannelAgent):
     def __init__(self) -> None:
         super().__init__("Tlon Agent")
         self._backend = TlonChannelBackend()
-        cfg = _config.load()
-        if cfg:  # pragma: no branch
-            self._backend._ship_url = cfg["ship_url"]
-            self._backend._ship = cfg.get("ship", "").strip().lstrip("~")
+        # Held while the stored settings and the backend's ship change, so both name one ship.
+        self._setup_lock = threading.Lock()
+        self._backend._use_ship(_config.load())
 
     def _is_authenticated(self) -> bool:
         """Return True if the backend is authenticated."""
@@ -318,25 +361,27 @@ class TlonAgent(BaseChannelAgent):
             for val, name in [(ship_url, "ship_url"), (code, "code")]:  # pragma: no branch
                 if not val.strip():  # pragma: no branch
                     return f"{name} cannot be empty."
-            agent._backend._ship_url = ship_url.strip().rstrip("/")
-            agent._backend._ship = ship.strip().lstrip("~")
+            # The new settings are tried on a session of their own: the
+            # backend keeps the ship it has until the new one accepts the code.
+            cfg = {
+                "ship_url": ship_url.strip().rstrip("/"),
+                "code": code.strip(),
+                "ship": ship.strip().lstrip("~"),
+            }
+            session = requests.Session()
             try:
-                resp = agent._backend._session.post(
-                    f"{agent._backend._ship_url}/~/login",
-                    data={"password": code.strip()},
-                    timeout=10,
+                resp = session.post(
+                    f"{cfg['ship_url']}/~/login", data={"password": cfg["code"]}, timeout=10
                 )
                 if resp.status_code in (200, 204):  # pragma: no branch
-                    _config.save(
-                        {
-                            "ship_url": ship_url.strip().rstrip("/"),
-                            "code": code.strip(),
-                            "ship": ship.strip().lstrip("~"),
-                        }
-                    )
+                    with agent._setup_lock:
+                        _config.save(cfg)
+                        agent._backend._use_ship(cfg, session)
                     return json.dumps({"ok": True, "message": "Tlon configured."})
+                session.close()
                 return json.dumps({"ok": False, "error": f"Login failed: {resp.status_code}"})
             except Exception as e:
+                session.close()
                 return json.dumps({"ok": False, "error": str(e)})
 
         def clear_tlon_auth() -> str:
@@ -345,9 +390,9 @@ class TlonAgent(BaseChannelAgent):
             Returns:
                 Status message.
             """
-            _config.clear()
-            agent._backend._ship_url = ""
-            agent._backend._ship = ""
+            with agent._setup_lock:
+                _config.clear()
+                agent._backend._use_ship()
             return "Tlon configuration cleared."
 
         return [check_tlon_auth, authenticate_tlon, clear_tlon_auth]

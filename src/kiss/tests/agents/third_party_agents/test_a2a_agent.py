@@ -24,6 +24,7 @@ import pytest
 import requests
 
 import kiss.agents.third_party_agents.a2a.a2a_sea as a2a_mod
+from kiss.agents.sorcar.channel_workspace import use_workspace
 from kiss.agents.third_party_agents.a2a.a2a_sea import (
     A2AAgent,
     A2AChannelBackend,
@@ -33,6 +34,7 @@ from kiss.core.brand import PRODUCT_NAME
 from kiss.tests.agents.third_party_agents.conftest import connect_on_ephemeral_port
 from kiss.tests.agents.third_party_agents.muse_test_utils import auth_tools
 from kiss.tests.agents.third_party_agents.recording_http import raw_post_status
+from kiss.tests.conftest import posix_only
 
 _AUTH_TRIO = {"check_a2a_auth", "authenticate_a2a", "clear_a2a_auth"}
 _BACKEND_TOOLS = {"a2a_discover", "a2a_call", "a2a_get_task"}
@@ -203,13 +205,15 @@ def test_inbound_outbound_end_to_end(refusing_port: int) -> None:
         assert err["code"] == -32001
         err = _rpc(base, "bogus/method", {}, token="sekret").json()["error"]
         assert err["code"] == -32601
-        bad = requests.post(
-            base + "/",
-            data=b"not json",
-            headers={"Authorization": "Bearer sekret"},
-            timeout=10,
-        )
-        assert bad.json()["error"]["code"] == -32700
+        # No JSON at all, and JSON nested past the parser's depth.
+        for body in (b"not json", b"[" * 100_000):
+            bad = requests.post(
+                base + "/",
+                data=body,
+                headers={"Authorization": "Bearer sekret"},
+                timeout=10,
+            )
+            assert bad.json()["error"]["code"] == -32700
 
         # Replying to a context with no pending task raises, with either
         # an unknown task id or an empty thread_ts.
@@ -314,6 +318,25 @@ def test_turn_limit_per_context_per_hour() -> None:
 def _audit_entries() -> list[dict]:
     """Read all JSONL entries from the audit log."""
     return [json.loads(line) for line in _audit_path().read_text().splitlines()]
+
+
+@posix_only("creating a symlink needs no privilege")
+def test_a_named_accounts_server_logs_into_the_accounts_folder() -> None:
+    """The server of the account ``work`` appends to that account's log, never through a link."""
+    with use_workspace("work"):
+        backend, port = _configured_backend()
+        audit = _audit_path()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        assert "result" in _rpc(base, "message/send", _send_params("hi", "ctx")).json()
+        assert audit.parent.name == "work" and len(audit.read_text().splitlines()) == 1
+        # With a link in the log's place the request is still served, and logged nowhere.
+        audit.unlink()
+        audit.symlink_to(_audit_path())
+        assert "result" in _rpc(base, "message/send", _send_params("again", "ctx")).json()
+        assert not _audit_path().exists()
+    finally:
+        backend.disconnect()
 
 
 def test_same_context_pending_tasks_each_get_their_own_reply() -> None:

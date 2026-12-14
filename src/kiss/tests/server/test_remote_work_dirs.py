@@ -138,9 +138,13 @@ class TestRemoteWorkDirs(IsolatedAsyncioTestCase):
     async def test_set_work_dir_with_machine_adopts_on_the_machine_only(self) -> None:
         reply = await self._ask({
             "type": "setWorkDir", "workDir": str(self.box_other), "machine": "box",
+            "token": "workdir:7",
         }, "machineWorkDirs")
         self.assertEqual(reply["error"], "")
         self.assertTrue(reply["set"])
+        # Audit 2026-12-13 (W4-1): the reply names the pick it answers, so
+        # the page can tell it from the reply to another pick or a read.
+        self.assertEqual(reply["token"], "workdir:7")
         self.assertEqual(reply["workDir"], str(self.box_other))
         self.assertEqual(
             [row["path"] for row in reply["recentWorkDirs"]],
@@ -197,9 +201,11 @@ class TestRemoteWorkDirs(IsolatedAsyncioTestCase):
         self.assertIsNone(dirs["maxBudget"])
         picked = await self._ask({
             "type": "setWorkDir", "workDir": str(self.box_other), "machine": "nope",
+            "token": "workdir:8",
         }, "machineWorkDirs")
         self.assertIn("no machine named 'nope'", picked["error"])
         self.assertTrue(picked["set"])
+        self.assertEqual(picked["token"], "workdir:8")
         self.assertEqual(self._remote_config()["work_dir"], str(self.box_work))
         listing = await self._ask({
             "type": "listDir", "path": str(self.box_work), "token": "picker:1", "machine": "nope",
@@ -224,11 +230,17 @@ class TestRemoteWorkDirs(IsolatedAsyncioTestCase):
         before = await self._ask({"type": "getMachines"}, "machines")
         self.assertEqual([m["name"] for m in before["machines"] if not m["local"]], ["box"])
         # Registered behind the daemon's back, as `/machine add` or the
-        # CLI does: the cached report is stale and is rebuilt.
-        await asyncio.to_thread(mach.add_machine, "box2", self.remote.url, "pw-remote")
+        # CLI does: the cached report is stale and is rebuilt.  (A second
+        # daemon: a machine has one entry in the registry, whatever it is
+        # named.)
+        other = await asyncio.to_thread(
+            start_remote_daemon, Path(self.tmpdir) / "remote2-home", password="pw-remote2",
+        )
+        self.addCleanup(other.stop)
+        await asyncio.to_thread(mach.add_and_introduce, "box2", other.url, "pw-remote2")
         after = await self._machines_listing(["box", "box2"])
         self.assertEqual(after["action"], "")
-        await asyncio.to_thread(mach.remove_machine, "box2")
+        await asyncio.to_thread(mach.remove_and_tell, "box2")
         await self._machines_listing(["box"])
 
     async def _machines_listing(self, expected: list[str]) -> dict[str, Any]:

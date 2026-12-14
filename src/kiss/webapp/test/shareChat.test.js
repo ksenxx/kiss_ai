@@ -618,6 +618,79 @@ async function run() {
     });
   }
 
+  // Audit 2026-12-13 (W5-1): `share_done` named only the tab and was
+  // taken for whatever export was in flight.  The page of an export
+  // given up on is still written when its history comes late; its
+  // `share_done` then found the retry, opened the button under it and
+  // forgot the token the retry's own history is matched by.
+  for (const [when, echoed] of [
+    ['before the retry is answered', true],
+    ['before the retry is answered, by a daemon that echoes no token', false],
+    ['after the retry sent its page', true],
+  ]) {
+    await test(`W5-1: the late share_done of an export given up on, ${when}, is not its retry's`, () => {
+      const wv = makePage();
+      const win = wv.win;
+      const shareBtn = win.document.getElementById('share-btn');
+      const asked = () => wv.posted.filter(m => m.type === 'shareChatTasks');
+      const exported = () => wv.posted.filter(m => m.type === 'shareChat');
+      const TAB = runSmallTask(wv, 'chat-late-write', 'task-late-write');
+      send(win, {type: 'status', running: false, tabId: TAB});
+      const history = req =>
+        send(win, {
+          type: 'share_tasks',
+          tabId: req.tabId,
+          chatId: req.chatId,
+          token: req.token,
+          tasks: [],
+        });
+      const written = (cmd, name) =>
+        send(win, {
+          type: 'share_done',
+          tabId: cmd.tabId,
+          ok: true,
+          path: `/w/reports/${name}.html`,
+          ...(echoed ? {token: cmd.token} : {}),
+        });
+      const failsafe = recordTimers(win, 120000);
+      click(shareBtn);
+      fireTimers(failsafe);
+      // No other export is in flight: the late history writes the page.
+      history(asked()[0]);
+      // The retry is clicked before the daemon has answered for it.
+      click(shareBtn);
+      const retrySent = when.startsWith('after');
+      if (retrySent) history(asked()[1]);
+      written(exported()[0], 'given-up');
+      assert.ok(
+        !shareBtn.classList.contains('share-ok'),
+        "BUG - the page of the export given up on is shown as the retry's",
+      );
+      click(shareBtn);
+      assert.strictEqual(
+        asked().length,
+        2,
+        'BUG - the late answer released the button under the retry',
+      );
+      if (!retrySent) history(asked()[1]);
+      assert.strictEqual(
+        exported().length,
+        2,
+        "BUG - the retry's own history is no longer taken",
+      );
+      // Its own answer ends the retry: the page is announced once, and
+      // the button takes the next click.
+      written(exported()[1], 'retry');
+      assert.ok(shareBtn.classList.contains('share-ok'));
+      assert.deepStrictEqual(
+        Array.from(win.document.querySelectorAll('#output .ev.note'), b => b.textContent),
+        ['Note: Chat page saved to /w/reports/retry.html'],
+      );
+      click(shareBtn);
+      assert.strictEqual(asked().length, 3, 'the button works again');
+    });
+  }
+
   await test('2026-11-04 W5 F2: a queued follow-up echo does not split the task in two', () => {
     // The daemon echoes a follow-up typed into the running task with
     // setTaskText (then prompt): the same task goes on, so the export

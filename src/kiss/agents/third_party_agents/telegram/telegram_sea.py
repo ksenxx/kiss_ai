@@ -17,21 +17,33 @@ Usage::
 from __future__ import annotations
 
 import json
+import logging
 import sys
 import threading
 from functools import partial
+from operator import itemgetter
 from types import SimpleNamespace
 from typing import Any
 
 import requests
 
 from kiss.agents.seas.base.base_sea import ChannelSea
+from kiss.agents.third_party_agents._account_inbox import (
+    account_inbox,
+    clear_sign_in_files,
+    drop_account_inbox,
+    replace_sign_in,
+    sign_in_change,
+    sign_in_id,
+    trim_inbox,
+)
 from kiss.agents.third_party_agents._channel_agent_utils import (
     BaseChannelAgent,
     ChannelConfig,
     ToolMethodBackend,
     channel_main,
     config_file_lock,
+    dump_bounded,
     write_private_file,
 )
 from kiss.core import guest
@@ -45,7 +57,58 @@ _config = ChannelConfig(_TELEGRAM_DIR, ("bot_token",))
 # owner; a guest's file (:mod:`kiss.core.guest`) is one the guest may read.
 _open_for_user = partial(guest.open_file, work_dir="")
 
+logger = logging.getLogger(__name__)
+
 _DEFAULT_API_BASE = "https://api.telegram.org"
+
+# Most messages kept for the gateways of other chats (:func:`.trim_inbox`).
+_MAX_PARKED = 1000
+
+
+def _parked_id(message: dict[str, Any]) -> int:
+    """Return the update id of a message kept in the account's inbox (-1 when it has none)."""
+    update_id = message.get("update_id")
+    return update_id if isinstance(update_id, int) else -1
+
+
+def _parked_chat(message: dict[str, Any]) -> Any:
+    """Return the chat of a message kept in the account's inbox."""
+    return message.get("chat_id")
+
+
+def _exchange_parked(
+    chat_id: str, offset: int, foreign: list[dict[str, Any]], sign_in: str | None
+) -> list[dict[str, Any]]:
+    """Keep *foreign* for the gateways of their chats and return what is kept for *chat_id*.
+
+    A bot has one stream of updates, and asking for it with an offset
+    drops every earlier update for good.  A gateway that watches one
+    chat therefore keeps the messages of the other chats in the
+    account's inbox (:func:`.account_inbox`), each once, before its
+    cursor moves past them.  A kept message stays until the gateway of
+    its chat asks with an offset above it, which is the cursor that
+    gateway stores once it has handled the message; at the cap the
+    messages of chats no gateway watches go first (:func:`.trim_inbox`).
+
+    Args:
+        chat_id: The chat the polling gateway watches.
+        offset: The first update id that gateway has not handled.
+        foreign: The messages of other chats this poll fetched, each
+            with its ``update_id``.
+        sign_in: The :func:`.sign_in_id` the polling backend was wired
+            under: the inbox of a bot that replaced its bot is neither
+            read nor changed (``AccountDeletedError``).
+
+    Returns:
+        The kept messages of *chat_id* from *offset* on.
+    """
+    with account_inbox(_config, sign_in) as inbox:
+        inbox[:] = [m for m in inbox if _parked_chat(m) != chat_id or _parked_id(m) >= offset]
+        kept = {_parked_id(m) for m in inbox}
+        mine = [m for m in inbox if _parked_chat(m) == chat_id]
+        inbox += [m for m in foreign if m["update_id"] not in kept]
+        trim_inbox(_config, inbox, _MAX_PARKED, _parked_chat)
+    return mine
 
 
 class TelegramSea(ChannelSea):
@@ -396,6 +459,8 @@ class TelegramChannelBackend(ToolMethodBackend):
         self._api_base: str = _DEFAULT_API_BASE
         self._http: Any = requests
         self._muse: bool = False
+        # The id of the sign-in the bot was wired under (:func:`.sign_in_id`); None: bound to none.
+        self._sign_in: str | None = None
 
     def _wire_deferred(self) -> None:
         """Run the Muse wiring :class:`TelegramAgent` deferred, once, before the first request.
@@ -469,6 +534,7 @@ class TelegramChannelBackend(ToolMethodBackend):
         )
 
         migrated = False
+        sign_in = sign_in_id(_config)  # read first: a later replacement makes it stale
         token = _raw_config().get("bot_token")
         if isinstance(token, str) and token:
             # Store-if-absent is ATOMIC in the daemon: a config token
@@ -491,6 +557,7 @@ class TelegramChannelBackend(ToolMethodBackend):
             _scrub_config_token(expected=token)
         self._http = MuseBoundarySession("telegram")
         self._muse = True
+        self._sign_in = sign_in
         # Published last (see ``_wire_deferred``).
         self._bot = _TelegramBot(self, handle.token)
         return True
@@ -533,6 +600,7 @@ class TelegramChannelBackend(ToolMethodBackend):
             except Exception as e:
                 self._connection_info = f"Telegram auth failed: {e}"
                 return False
+        self._sign_in = sign_in_id(_config)  # read first: a later replacement makes it stale
         cfg = _config.load()
         if not cfg:  # pragma: no branch
             self._connection_info = "No Telegram token found."
@@ -570,6 +638,13 @@ class TelegramChannelBackend(ToolMethodBackend):
           + 1)`` — suitable for persisting verbatim and passing back as
           ``oldest`` on the next poll — or the passed-in ``oldest``
           unchanged when no updates arrived.
+        - With a ``channel_id`` the messages of other chats are kept for
+          the gateways of those chats, and the ones other gateways kept
+          for this chat are returned with the fetched ones
+          (:func:`_exchange_parked`).  While Telegram may hold more
+          updates than this poll fetched, kept messages above the
+          fetched ones wait, so the cursor never passes an unfetched
+          update.
 
         Never raises: any transport, HTTP, or parse failure returns
         ``([], oldest)`` so a failed poll can never break a channel tick.
@@ -590,8 +665,9 @@ class TelegramChannelBackend(ToolMethodBackend):
             requested = int(oldest) if oldest.isdigit() and int(oldest) > 0 else None
             candidates = [c for c in (legacy, requested) if c is not None]
             payload: dict[str, Any] = {"timeout": 0, "limit": min(limit, 100)}
+            offset = max(candidates, default=0)
             if candidates:
-                payload["offset"] = max(candidates)
+                payload["offset"] = offset
             response = self._http.post(
                 f"{self._api_base}/bot{self._bot_token()}/getUpdates",
                 headers=self._request_headers(),
@@ -601,27 +677,47 @@ class TelegramChannelBackend(ToolMethodBackend):
             data = response.json()
             if not data.get("ok"):
                 return [], oldest
+            updates = data.get("result", [])
             messages: list[dict[str, Any]] = []
+            foreign: list[dict[str, Any]] = []
             highest = -1
-            for update in data.get("result", []):
+            for update in updates:
                 update_id = int(update["update_id"])
                 highest = max(highest, update_id)
-                if update_id > self._last_update_id:
-                    self._last_update_id = update_id
                 msg = update.get("message") or update.get("channel_post")
                 if msg and msg.get("text"):
                     chat_id = str(msg["chat"]["id"])
-                    if not channel_id or chat_id == channel_id:
-                        messages.append(
-                            {
-                                "ts": str(msg["message_id"]),
-                                "date": str(float(msg["date"])) if msg.get("date") else "",
-                                "user": str(msg["from"]["id"]) if msg.get("from") else "",
-                                "text": msg["text"],
-                                "message_id": str(msg["message_id"]),
-                                "chat_id": chat_id,
-                            }
-                        )
+                    mine = not channel_id or chat_id == channel_id
+                    (messages if mine else foreign).append(
+                        {
+                            "ts": str(msg["message_id"]),
+                            "date": str(float(msg["date"])) if msg.get("date") else "",
+                            "user": str(msg["from"]["id"]) if msg.get("from") else "",
+                            "text": msg["text"],
+                            "message_id": str(msg["message_id"]),
+                            "chat_id": chat_id,
+                            "update_id": update_id,
+                        }
+                    )
+            if channel_id:
+                fetched = {m["update_id"] for m in messages}
+                more_pending = len(updates) >= payload["limit"]
+                messages += [
+                    m
+                    for m in _exchange_parked(channel_id, offset, foreign, self._sign_in)
+                    if m["update_id"] not in fetched
+                    and not (more_pending and m["update_id"] > highest)
+                ]
+                messages.sort(key=itemgetter("update_id"))
+                if 0 < limit < len(messages):
+                    # The oldest are handed on and the cursor stops behind them: the
+                    # rest stay kept, or are fetched again, for the next poll.
+                    del messages[limit:]
+                    highest = messages[-1]["update_id"]
+            for message in messages:
+                highest = max(highest, message.pop("update_id"))
+            # Only now, with the whole batch read: a failed poll confirms nothing.
+            self._last_update_id = max(self._last_update_id, highest)
             new_cursor = str(highest + 1) if highest >= 0 else oldest
             return messages, new_cursor
         except Exception:
@@ -957,7 +1053,7 @@ class TelegramChannelBackend(ToolMethodBackend):
                         "message_id": str(msg.message_id) if msg else "",
                     }
                 )
-            return json.dumps({"ok": True, "updates": results}, indent=2)[:8000]
+            return dump_bounded({"ok": True, "updates": results})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -1120,40 +1216,45 @@ def _muse_authenticate(backend: TelegramChannelBackend, bot_token: str) -> str:
         return json.dumps({"ok": False, "error": str(e)})
     if failure:
         return json.dumps({"ok": False, "error": failure})
-    try:
-        prev_raw: str | None = _config.path.read_text()
-    except OSError:
-        prev_raw = None
-    try:
-        # The Telegram config exists only to hold the token, which now
-        # lives in the vault; remove any plaintext copy first.
-        _config.clear()
-        store_credentials("telegram", {"kind": "path", "token": bot_token}, [])
-        if backend._wire_muse():  # pragma: no branch - credential was just stored
-            return json.dumps(
-                {
-                    "ok": True,
-                    "message": "Telegram token saved and validated (Muse-auth).",
-                    "username": user.get("username"),
-                    "id": user.get("id"),
-                }
-            )
-        error = json.dumps(  # pragma: no cover - defense in depth
-            {"ok": False, "error": backend._connection_info}
-        )
-    except Exception as e:
-        error = json.dumps({"ok": False, "error": str(e)})
-    # Restore the pre-call config bytes; a failed swap must not leave
-    # half-migrated state (the restored bytes are exactly what was on
-    # disk before, so no new secret lands in the file).
-    with contextlib.suppress(Exception):
-        if prev_raw is None:
+    with sign_in_change(_config):  # stored, wired and the earlier bot's inbox retired as one step
+        try:
+            prev_raw: str | None = _config.path.read_text()
+        except OSError:
+            prev_raw = None
+        try:
+            # The Telegram config exists only to hold the token, which now
+            # lives in the vault; remove any plaintext copy first.
             _config.clear()
-        else:
-            # Atomic 0600 restore, serialized against every other
-            # config writer via the shared config lock.
-            with config_file_lock(_config.path):
-                write_private_file(_config.path, prev_raw)
+            store_credentials("telegram", {"kind": "path", "token": bot_token}, [])
+            # The vault does not tell whether this is the bot stored before: what that
+            # one received for other chats is not handed on as this one's.  Before the
+            # wiring, whose backend is then the first receiver of the new sign-in.
+            drop_account_inbox(_config)
+            if backend._wire_muse():  # pragma: no branch - credential was just stored
+                return json.dumps(
+                    {
+                        "ok": True,
+                        "message": "Telegram token saved and validated (Muse-auth).",
+                        "username": user.get("username"),
+                        "id": user.get("id"),
+                    }
+                )
+            error = json.dumps(  # pragma: no cover - defense in depth
+                {"ok": False, "error": backend._connection_info}
+            )
+        except Exception as e:
+            error = json.dumps({"ok": False, "error": str(e)})
+        # Restore the pre-call config bytes; a failed swap must not leave
+        # half-migrated state (the restored bytes are exactly what was on
+        # disk before, so no new secret lands in the file).
+        with contextlib.suppress(Exception):
+            if prev_raw is None:
+                _config.clear()
+            else:
+                # Atomic 0600 restore, serialized against every other
+                # config writer via the shared config lock.
+                with config_file_lock(_config.path):
+                    write_private_file(_config.path, prev_raw)
     backend._bot = None
     backend._muse = False
     backend._http = requests
@@ -1182,6 +1283,7 @@ class TelegramAgent(BaseChannelAgent):
             # the real token never enters this process once migrated.
             self._backend._lazy_muse = True
             return
+        self._backend._sign_in = sign_in_id(_config)
         cfg = _config.load()
         if cfg:  # pragma: no branch
             self._backend._bot = _TelegramBot(self._backend, cfg["bot_token"], requests.Session())
@@ -1247,8 +1349,10 @@ class TelegramAgent(BaseChannelAgent):
             try:
                 bot = _TelegramBot(agent._backend, bot_token, requests.Session())
                 me = bot.get_me()
-                _config.save({"bot_token": bot_token})
-                agent._backend._bot = bot
+                with sign_in_change(_config):  # saved and published as one step
+                    replace_sign_in(_config, {"bot_token": bot_token}, "bot_token")
+                    agent._backend._bot = bot
+                    agent._backend._sign_in = sign_in_id(_config)
                 return json.dumps(
                     {
                         "ok": True,
@@ -1266,16 +1370,18 @@ class TelegramAgent(BaseChannelAgent):
             Returns:
                 Status message.
             """
-            _config.clear()
-            agent._backend._bot = None
-            agent._backend._muse = False
-            agent._backend._http = requests
             from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
 
-            if muse_auth_enabled():
-                from kiss.agents.third_party_agents.muse_auth.client import clear_credentials
+            with sign_in_change(_config):  # no setup lands between the files and the vault
+                clear_sign_in_files(_config)
+                agent._backend._bot = None
+                agent._backend._muse = False
+                agent._backend._http = requests
+                agent._backend._sign_in = sign_in_id(_config)
+                if muse_auth_enabled():
+                    from kiss.agents.third_party_agents.muse_auth.client import clear_credentials
 
-                clear_credentials("telegram")
+                    clear_credentials("telegram")
             return "Telegram authentication cleared."
 
         return [check_telegram_auth, authenticate_telegram, clear_telegram_auth]
@@ -1296,6 +1402,7 @@ def _make_backend() -> TelegramChannelBackend:
             return backend
         print("Not authenticated. Run: kiss-telegram -t 'authenticate'")
         sys.exit(1)
+    backend._sign_in = sign_in_id(_config)
     cfg = _config.load()
     if not cfg:  # pragma: no branch
         print("Not authenticated. Run: kiss-telegram -t 'authenticate'")

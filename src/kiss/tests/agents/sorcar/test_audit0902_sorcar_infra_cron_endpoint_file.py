@@ -37,15 +37,13 @@ def _isolated_kiss_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path
 
 
 def _job() -> dict[str, object]:
-    return {"id": "abcd1234", "name": "hi", "prompt": "say hi", "max_budget": 0}
+    return {"id": "abcd1234", "name": "hi", "prompt": "say hi"}
 
 
 def _run(tmp_path: Path) -> str:
     work_dir = tmp_path / "run"
     work_dir.mkdir(exist_ok=True)
-    status, text = cron_agent._run_prompt_job(
-        _job(), work_dir, work_dir, cron_agent.PROMPT_TIMEOUT_SECONDS,
-    )
+    status, text = cron_agent._run_prompt_job(_job(), work_dir, work_dir)
     assert status == "error"
     assert text is not None
     return text

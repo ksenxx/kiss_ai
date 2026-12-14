@@ -21,18 +21,18 @@ A REAL browser (Playwright Chromium) visits the chat page of a REAL
   use the microphone: "List devices" is refused at first, as it is for
   a user who has not allowed the microphone, and lists them once it is
   allowed.  Dictation then opens the microphone chosen and moves to
-  another one picked while it listens; the "sent" clip of a message
-  sounds on the speaker chosen; the mute button stops a reply that is
-  being spoken and silences what comes after it; and the three choices
-  are there after a reload.
+  another one picked while it listens, here or on another page of the
+  profile, whose choice the browser tells this page of; the "sent"
+  clip of a message sounds on the speaker chosen; the mute button
+  stops a reply that is being spoken and silences what comes after it;
+  and the three choices are there after a reload.
 
 Nothing of the page is replaced: the recorder of ``_REMEMBER_AUDIO_JS``
 hands every call on to the browser and notes the microphone each
 request opened and the speaker each clip sounded on.  What a real
 device cannot be made to do on demand (a microphone or a speaker that
-was unplugged, a browser that cannot route sound, another page of the
-profile) is driven in ``src/kiss/webapp/test/audioPrefs.test.js`` and
-``chatSounds.test.js``.
+was unplugged, a browser that cannot route sound) is driven in
+``src/kiss/webapp/test/audioPrefs.test.js`` and ``chatSounds.test.js``.
 """
 
 from __future__ import annotations
@@ -47,7 +47,11 @@ from playwright.sync_api import expect, sync_playwright
 from kiss.core.config import DEFAULT_CONFIG
 from kiss.tests.agents.seas.sea_contract import system_message, tool_names
 from kiss.tests.agents.sorcar.test_summary_tool import _first_request
-from kiss.tests.conftest import reload_retrying_network_change, wait_for
+from kiss.tests.conftest import (
+    goto_retrying_network_change,
+    reload_retrying_network_change,
+    wait_for,
+)
 from kiss.tests.server.test_explorer_scm_commands import (
     _request,
     harness,  # noqa: F401  (module fixture used by param name)
@@ -88,6 +92,30 @@ _REMEMBER_AUDIO_JS = """
   };
 }
 """
+# The page chooses the default microphone in the task in which it has
+# waited for another page to choose one, so what the browser tells it
+# of that page's choice (`window.__heard`: the value of each `storage`
+# event) comes after its own.  The other page says by a cookie that it
+# has chosen: a page reads the cookies afresh without ending its task.
+# `window.__waited` is whether the cookie came.
+_CHOOSE_AFTER_ANOTHER_PAGE_JS = """
+() => {
+  window.__heard = [];
+  window.addEventListener('storage', event => window.__heard.push(event.newValue));
+  setTimeout(() => {
+    const until = performance.now() + 20000;
+    while (!document.cookie.includes('micChosenElsewhere') && performance.now() < until);
+    window.__waited = document.cookie.includes('micChosenElsewhere');
+    const list = document.getElementById('cfg-audio-mic');
+    list.value = '';
+    list.dispatchEvent(new Event('change', {bubbles: true}));
+  }, 0);
+}
+"""
+_CHOOSE_ELSEWHERE_JS = """mic => {
+  localStorage.setItem('kissAudioMic', mic);
+  document.cookie = 'micChosenElsewhere=1';
+}"""
 # The daemon's `talk` event for a spoken reply, delivered the way
 # media/transport.js delivers every event of the daemon.
 _SPEAK_JS = """([audioB64, talkId]) => window.dispatchEvent(new MessageEvent('message', {
@@ -258,6 +286,32 @@ def test_voice_and_speech_lists_the_devices_and_the_page_uses_the_ones_chosen(br
         page.wait_for_function("() => window.__mics.length === 3")
         assert page.evaluate("window.__mics[2]") == "Fake Audio Input 1"
         expect(dictate).to_have_attribute("aria-pressed", "true")
+
+        # Another page of the profile chooses a microphone, and this page
+        # hears of it only after the user chose the default here: that choice
+        # stands, and the dictation, which moved for it, does not start over
+        # for the late news.  The next choice of that page is the newer one:
+        # the dictation moves to it.
+        here = page.input_value("#cfg-audio-mic")
+        elsewhere = page.locator("#cfg-audio-mic option", has_text="Fake Audio Input 2")
+        late = elsewhere.get_attribute("value")
+        other = context.new_page()
+        goto_retrying_network_change(other, harness.base_url + "/")
+        page.evaluate(_CHOOSE_AFTER_ANOTHER_PAGE_JS)
+        other.evaluate(_CHOOSE_ELSEWHERE_JS, late)
+        page.wait_for_function("mic => window.__heard.includes(mic)", arg=late)
+        assert page.evaluate("window.__waited"), "the other page never got to choose"
+        page.wait_for_function("() => window.__mics.length > 3")
+        other.evaluate("mic => localStorage.setItem('kissAudioMic', mic)", here)
+        page.wait_for_function(
+            "() => window.__mics.length > 4 && window.__mics.at(-1) === 'Fake Audio Input 1'",
+        )
+        assert page.evaluate("window.__mics.slice(3)") == [
+            "Fake Default Audio Input", "Fake Audio Input 1",
+        ]
+        expect(page.locator("#cfg-audio-mic option:checked")).to_have_text("Fake Audio Input 1")
+        expect(dictate).to_have_attribute("aria-pressed", "true")
+        other.close()
         page.click("#settings-panel-close")
         dictate.click()
         expect(dictate).to_have_attribute("aria-pressed", "false")

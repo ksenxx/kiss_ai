@@ -5,6 +5,7 @@
 """Test suite for DockerManager without mocking."""
 
 import contextlib
+import functools
 import os
 import re
 import threading
@@ -12,19 +13,27 @@ import time
 import unittest
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import docker
 import docker.errors
 import pytest
 import requests
 
-from kiss.agents.sorcar.docker_manager import OWNER_LABEL, DockerManager, owner_label_value
+from kiss.agents.sorcar.docker_manager import (
+    OWNER_LABEL,
+    DockerManager,
+    _run_until,
+    owner_label_value,
+)
+from kiss.core import tool_interrupt
 from kiss.tests.agents.sorcar.docker_test_containers import (
     IMAGE,
     image_container_ids,
     is_docker_available,
     remove_new_image_containers,
 )
+from kiss.tests.server.pause import Pause
 
 
 @unittest.skipUnless(is_docker_available(), "Docker daemon is not running")
@@ -290,6 +299,49 @@ def test_bash_until_re_runs_the_command_until_its_output_matches() -> None:
                           poll_seconds=3)
         assert time.monotonic() - t0 < 10, result
         assert "[until 'NEVER': not matched after 1 runs and" in result
+
+
+def _noted_run(runs: list[tuple[float, float]], seconds: float) -> tuple[int, str, int]:
+    """One run of a poll that never matches: note when it began and the seconds it was given."""
+    runs.append((time.monotonic(), seconds))
+    return 0, "polled", 0
+
+
+def _poll_for_5_seconds(runs: list[tuple[float, float]], verdicts: list[str]) -> None:
+    """Thread body: poll every second for 5 s and keep the verdict."""
+    verdicts.append(_run_until(functools.partial(_noted_run, runs), "NEVER", 1.0, 5.0, None)[1])
+
+
+def _waits_its_interval(thread: threading.Thread, frame_locals: dict[str, Any]) -> bool:
+    """Whether *thread* begins the wait of a poll's whole interval, a second (for ``Pause``)."""
+    return threading.current_thread() is thread and frame_locals["timeout"] == 1.0
+
+
+def test_bash_until_starts_no_run_once_its_deadline_has_passed() -> None:
+    """A wait between two runs that ends late is followed by no run (audit S3-7).
+
+    The time left was taken before the wait and compared with the
+    interval after it: a wait that ended past the deadline (a late
+    wake-up, a suspended process) ran the command once more, with a
+    negative timeout.  The poll's thread is held here as it begins the
+    wait of its interval, a second, until its 5 s deadline has passed.
+    """
+    runs: list[tuple[float, float]] = []
+    verdicts: list[str] = []
+    poll = threading.Thread(target=_poll_for_5_seconds, args=(runs, verdicts), daemon=True)
+    waits = functools.partial(_waits_its_interval, poll)
+    with Pause(tool_interrupt.wait_interruptible.__code__, waits) as pause:
+        poll.start()
+        limit = time.monotonic() + 30
+        while not pause.paused.wait(0.1):
+            # A search of the first output that left less than the interval: no such wait.
+            assert poll.is_alive() and time.monotonic() < limit, f"no wait of an interval: {runs}"
+        ((began, given),) = runs
+        time.sleep(max(0.0, began + given - time.monotonic()) + 0.1)  # the deadline passes
+    poll.join(30)
+    assert not poll.is_alive(), "the poll did not end"
+    assert [seconds for _, seconds in runs] == [5.0], runs
+    assert verdicts and "not matched after 1 runs" in verdicts[0], verdicts
 
 
 if __name__ == "__main__":

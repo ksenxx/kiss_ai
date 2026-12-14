@@ -14,11 +14,14 @@ const MEDIA = path.join(__dirname, '..', 'media');
 
 // The page scripts in the order chat.html loads them.  makePage evals the
 // three the chat always needs plus whatever `extraScripts` names, in this
-// order, so a suite gets the same globals the browser page has.
+// order, so a suite gets the same globals the browser page has.  A suite
+// of a part of the page that not every installation has names the
+// scripts of that part with addPageScripts.
 const PAGE_SCRIPTS = [
+  'panelCopy.js',
+  'signInCard.js',
   'highlight.min.js',
   'marked.min.js',
-  'panelCopy.js',
   'tips.js',
   'api.js',
   'contentContextMenu.js',
@@ -31,13 +34,28 @@ const PAGE_SCRIPTS = [
   'mobileSwipe.js',
   'appWindow.js',
   'audioPrefs.js',
-  'userChatEmoji.js',
-  'userChatFormat.js',
-  'userChat.js',
+  'kissSounds.js',
+  'machinesPane.js',
+  'textAutocomplete.js',
   'main.js',
+  'panelExpand.js',
   'voice.js',
 ];
 const DEFAULT_SCRIPTS = ['panelCopy.js', 'api.js', 'main.js'];
+
+/**
+ * Name further page scripts, which chat.html loads in this order right
+ * after the script `after`, so that makePage takes them in
+ * `extraScripts`.
+ *
+ * @param {string} after A page script makePage knows.
+ * @param {Array<string>} names The scripts chat.html loads after it.
+ */
+function addPageScripts(after, names) {
+  const at = PAGE_SCRIPTS.indexOf(after);
+  assert.ok(at >= 0, after + ' is not a chat.html page script');
+  PAGE_SCRIPTS.splice(at + 1, 0, ...names);
+}
 
 /**
  * chat.html with its placeholders filled and its script tags stripped.
@@ -1347,6 +1365,7 @@ module.exports = {
   showTips,
   MEDIA,
   newDom,
+  addPageScripts,
   makePage,
   loadPageScripts,
   makePreloadedPage,

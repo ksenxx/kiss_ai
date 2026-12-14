@@ -32,7 +32,6 @@ class TestAPIKeyEnvVarsType:
             "GEMINI_API_KEY",
             "OPENAI_API_KEY",
             "ANTHROPIC_API_KEY",
-            "ANTHROPIC_WORKSPACE_ID",
             "OPENROUTER_API_KEY",
             "AWS_BEARER_TOKEN_BEDROCK",
             "AWS_ACCESS_KEY_ID",

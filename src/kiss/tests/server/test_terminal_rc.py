@@ -22,6 +22,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -137,6 +138,44 @@ def test_a_corrupt_rc_file_is_rewritten(home: Path) -> None:
     assert rc.read_text(encoding="utf-8") == BASH_RC
     assert with_persistent_history(["/bin/zsh"])[0] == ["/bin/zsh"]
     assert zshrc.read_text(encoding="utf-8") == ZSH_ZSHRC
+
+
+def _start(argv: list[str], started: list[list[str]]) -> None:
+    """Thread body: note the command :func:`with_persistent_history` starts *argv* with."""
+    started.append(with_persistent_history(argv)[0])
+
+
+@pytest.mark.parametrize(
+    ("shell", "rc_file", "text"),
+    [("/bin/bash", "bashrc", BASH_RC), ("/bin/zsh", "zdotdir/.zshrc", ZSH_ZSHRC)],
+    ids=["bash", "zsh"],
+)
+def test_a_fifo_in_an_rc_files_place_is_replaced_not_waited_on(
+    home: Path, shell: str, rc_file: str, text: str,
+) -> None:
+    """A FIFO where the owner's start-up file belongs does not hold the shell's start.
+
+    The file was compared through a plain open, which waits for a
+    writer of a FIFO for good, under the lock every tab's shell starts
+    under.  The start runs on a thread, so that wait fails the test
+    instead of hanging it; a writer then frees the thread.
+    """
+    rc = rc_dir() / rc_file
+    rc.parent.mkdir(parents=True)
+    os.mkfifo(rc)
+    started: list[list[str]] = []
+    starter = threading.Thread(target=_start, args=([shell], started), daemon=True)
+    starter.start()
+    starter.join(5)
+    held = starter.is_alive()
+    if held:
+        with open(rc, "w", encoding="utf-8"):
+            pass
+        starter.join(5)
+    assert not held, "the shell's start waited for a writer of the FIFO"
+    assert started and started[0][0] == shell
+    assert stat.S_ISREG(rc.stat().st_mode)
+    assert rc.read_text(encoding="utf-8") == text
 
 
 def test_unwritable_rc_dir_leaves_the_shell_as_it_is(

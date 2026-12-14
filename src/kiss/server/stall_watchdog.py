@@ -18,18 +18,56 @@ every *interval* seconds; when the heartbeat itself cannot get the GIL
 for *timeout* seconds, the watchdog dumps every thread's stack to the
 process's stderr (the systemd-appended ``kiss-web-stderr.log``),
 naming the frame that is stuck.
+
+faulthandler has ONE such timer per process, so the running watchdogs
+share it: it is armed for the one with the shortest timeout, and a
+watchdog that ends hands it to those still running (:func:`_arm`).
 """
 
 import faulthandler
 import logging
 import sys
 import threading
+from operator import attrgetter
 from typing import TextIO
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_TIMEOUT_SECS = 60.0
 _DEFAULT_INTERVAL_SECS = 5.0
+
+# The running watchdogs, which share the process's one timer; both are
+# read and written only under ``_lock``.
+_lock = threading.Lock()
+_live: list["StallWatchdog"] = []
+
+
+def _arm() -> None:
+    """Arm the process's timer for the running watchdog with the shortest timeout.
+
+    One ``dump_traceback_later`` call does it: it replaces the running
+    timer, so no stall can begin while the timer is off or on a longer
+    timeout, and it leaves that timer alone when it refuses a target.
+    A watchdog whose target was closed under it (a test harness closing
+    its captured stderr) has nothing left to dump into: its heartbeat
+    is ended, whether the timer was its own or not.  The timer is
+    cancelled only when there is no watchdog left to arm it for.  The
+    caller holds ``_lock``.
+    """
+    armed = False
+    for watchdog in sorted(_live, key=attrgetter("_timeout")):
+        try:
+            if armed:
+                watchdog._target.fileno()
+            else:
+                faulthandler.dump_traceback_later(
+                    watchdog._timeout, repeat=True, file=watchdog._target
+                )
+                armed = True
+        except ValueError:
+            watchdog._stopped.set()
+    if not armed:
+        faulthandler.cancel_dump_traceback_later()
 
 
 class StallWatchdog:
@@ -49,22 +87,22 @@ class StallWatchdog:
         )
 
     def _heartbeat(self) -> None:
-        while not self._stopped.is_set():
-            try:
-                faulthandler.dump_traceback_later(
-                    self._timeout, repeat=True, file=self._target,
-                )
-            except ValueError:
-                # The target was closed under us (a test harness closing
-                # its captured stderr); nothing is left to dump into.
-                break
-            self._stopped.wait(self._interval)
-        faulthandler.cancel_dump_traceback_later()
+        try:
+            while not self._stopped.wait(self._interval):
+                with _lock:
+                    _arm()
+        finally:
+            # Also when the arming raised (no thread left for the timer):
+            # a watchdog without a heartbeat does not stay listed.
+            with _lock:
+                _live.remove(self)
+                _arm()
 
     def stop(self) -> None:
         """Disarm the watchdog: cancel the pending dump and end the heartbeat.
 
-        Blocks until the heartbeat thread has exited (at most about one
+        The process's timer then serves the watchdogs still running, if
+        any.  Blocks until the heartbeat thread has exited (at most about one
         heartbeat interval).  Calling it more than once is harmless.
         """
         self._stopped.set()
@@ -105,6 +143,17 @@ def start_stall_watchdog(
 
     watchdog = StallWatchdog(timeout, interval, target)
     watchdog.thread.start()
+    # Armed here, not by the heartbeat thread once it gets to run: a stall,
+    # or the end of another watchdog, may come right after this returns.
+    try:
+        with _lock:
+            _live.append(watchdog)
+            _arm()
+    except BaseException:
+        # The caller is handed no watchdog to stop when the timer could not
+        # be armed: the heartbeat is ended here, which unlists the watchdog.
+        watchdog.stop()
+        raise
     logger.info(
         "Stall watchdog armed: all thread stacks are dumped to stderr if the "
         "interpreter is unresponsive for %.0fs",

@@ -234,14 +234,22 @@ class TalkPlayer:
         player = player_command()
         if player is None:
             return False
-        if locked_call(self._lock, self._admit_locked, event.get("talkId")):
-            self._queue.put((dict(event), player))
+        # A task's thread plays its own talk (``WebPrinter._fanout_talk``), and
+        # a Stop must not land between the record of the id and the queue: the
+        # clip would never play, the same talk sent again being a spoken one.
+        locked_call(self._lock, call_without_injection, self._admit_locked, (dict(event), player))
         return True
 
-    def _admit_locked(self, talk_id: Any) -> bool:
-        """Make sure the worker runs and record *talk_id*; ``False`` when spoken or shut down."""
+    def _admit_locked(self, entry: tuple[dict[str, Any], list[str]]) -> None:
+        """Start the worker, queue *entry* and record its id; nothing when spoken or shut down.
+
+        Under ``_lock``, as the shutdown's wake-up is queued: no clip
+        follows it into the queue, and two talks are queued in the
+        order they were admitted in.
+        """
+        talk_id = entry[0].get("talkId")
         if self._closed.is_set() or (talk_id and talk_id in self._spoken_ids):
-            return False
+            return
         # The worker before the record: a start that fails (thread
         # exhaustion) raises out of ``play`` with nothing remembered,
         # so the talk re-sent once the pressure is over still plays.
@@ -249,14 +257,13 @@ class TalkPlayer:
             self._worker = threading.Thread(
                 target=self._drain, name="sorcar-talk-player", daemon=True
             )
-            # A task's thread plays its own talk (``WebPrinter._fanout_talk``).
-            call_without_injection(self._worker.start)
+            self._worker.start()
+        self._queue.put(entry)
         if talk_id:
             self._spoken_ids[talk_id] = None
             if len(self._spoken_ids) > _MAX_TALK_IDS:
                 for stale in list(self._spoken_ids)[: _MAX_TALK_IDS // 2]:
                     del self._spoken_ids[stale]
-        return True
 
     def _drain(self) -> None:
         """Worker loop: play queued events one at a time, until :meth:`shutdown`."""
@@ -352,21 +359,26 @@ def shutdown() -> None:
     """Shut the shared player down, if there is one: the daemon's shutdown.
 
     Called by ``web_server.RemoteAccessServer._shutdown_children``.
-    Bounded and idempotent (:meth:`TalkPlayer.shutdown`).  The next
-    :func:`shared_player` call makes a fresh player, for an embedder
-    that starts another server in this process.
+    Bounded and idempotent (:meth:`TalkPlayer.shutdown`).  The player
+    stays the shared one until it has stopped: a second shutdown
+    meanwhile (the daemon's SIGTERM failsafe next to its own cleanup)
+    waits for the same worker instead of returning with the clip still
+    playing, and a talk meanwhile reaches this closed player, not a
+    fresh one that would play over it.  The next :func:`shared_player`
+    call after that makes a fresh player, for an embedder that starts
+    another server in this process.
     """
-    player = locked_call(_shared_lock, _take_shared_player)
+    player = _shared_player
     if player is not None:
         player.shutdown()
+        locked_call(_shared_lock, _forget_shared_player, player)
 
 
-def _take_shared_player() -> TalkPlayer | None:
+def _forget_shared_player(player: TalkPlayer) -> None:
+    """Under ``_shared_lock``: *player*, stopped, is no longer the shared one (unless exiting)."""
     global _shared_player
-    player = _shared_player
-    if not _exiting:
+    if _shared_player is player and not _exiting:
         _shared_player = None
-    return player
 
 
 def _shutdown_at_exit() -> None:

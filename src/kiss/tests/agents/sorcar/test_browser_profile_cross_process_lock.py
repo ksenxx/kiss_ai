@@ -23,12 +23,17 @@ headless Chromium launches against a temp profile — never the user's real
 """
 
 import functools
+import os
 import subprocess
 import sys
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from kiss.agents.sorcar.web_use_tool import WebUseTool, _read_lock_pid
 from kiss.core.file_lock import exclusive_file_lock
@@ -91,8 +96,6 @@ with exclusive_file_lock(lock_path):
 
 def _spawn(script: Path, *args: str, env_home: Path) -> subprocess.Popen:
     """Start a real child interpreter running *script* with an isolated home."""
-    import os
-
     env = os.environ.copy()
     env["KISS_HOME"] = str(env_home)
     return subprocess.Popen(
@@ -178,6 +181,72 @@ def _open_then_close(tool: WebUseTool, opened: threading.Event, close: threading
         tool.close()
 
 
+@contextmanager
+def _launches(
+    tools: list[WebUseTool],
+) -> Iterator[tuple[list[threading.Thread], list[threading.Event]]]:
+    """A thread that launches each of *tools* and the event set once its browser is open.
+
+    The tools are closed and the threads that were started joined at the end.
+    """
+    opened, close = [threading.Event() for _ in tools], threading.Event()
+    threads = [
+        threading.Thread(target=_open_then_close, args=(tool, event, close))
+        for tool, event in zip(tools, opened)
+    ]
+    try:
+        yield threads, opened
+    finally:
+        close.set()
+        for thread in threads:
+            if thread.ident is not None:
+                thread.join(60)
+
+
+@functools.cache
+def _learn_user_agent() -> None:
+    """Launch a browser, once in this process, so that none after it is launched twice.
+
+    Without a virtual display (macOS) the first headless launch of a
+    process is closed once it has reported its user agent and launched
+    again with the headed one (``_reconcile_headless_user_agent``).  That
+    second launch chooses its profile anew, no lock held since the first:
+    which of two tools launching at once ends in which directory is then
+    decided after the launch that :func:`_second_launch_waits` holds.
+    The launch made here is that first one; the later ones are given the
+    user agent up front.
+    """
+    tool = WebUseTool(user_data_dir=None, headless=True)
+    try:
+        tool._ensure_browser()
+    finally:
+        tool.close()
+
+
+def _second_launch_waits(tools: list[WebUseTool], cleaned: Path, ends_in: str) -> None:
+    """The second tool's launch waits for the first's, held where it cleans *cleaned*.
+
+    Released, the first has *cleaned* and the second opens *ends_in*: each
+    browser is launched once (:func:`_learn_user_agent`).
+    """
+    _learn_user_agent()
+    with _launches(tools) as (launches, opened):
+        cleanup = WebUseTool._clean_singleton_locks.__code__
+        with Pause(cleanup, functools.partial(_cleans, str(cleaned))) as held:
+            launches[0].start()
+            assert held.paused.wait(60), "the first launch never reached the profile's cleanup"
+            launches[1].start()
+            deadline = time.monotonic() + 60
+            while tools[1]._playwright is None and time.monotonic() < deadline:  # its driver starts
+                time.sleep(0.01)
+            assert not opened[1].wait(2), "the second launch did not wait for the lock"
+            held.release()
+            assert opened[0].wait(120) and opened[1].wait(120)
+        assert tools[0]._browser_pid and tools[1]._browser_pid
+        assert _read_lock_pid(str(cleaned)) == tools[0]._browser_pid
+        assert _read_lock_pid(ends_in) == tools[1]._browser_pid
+
+
 @posix_only("a symlink to the profile; Chromium's SingletonLock names the profile's holder")
 def test_a_profile_and_a_link_to_it_are_one_profile_to_the_guard(tmp_path):
     """A launch through a symlink to a profile waits for the launch that has the profile (S18/F1).
@@ -193,31 +262,89 @@ def test_a_profile_and_a_link_to_it_are_one_profile_to_the_guard(tmp_path):
     actual.mkdir()
     alias.symlink_to(actual, target_is_directory=True)
     tools = [WebUseTool(user_data_dir=str(path), headless=True) for path in (actual, alias)]
-    opened, close = [threading.Event(), threading.Event()], threading.Event()
-    launches = [
-        threading.Thread(target=_open_then_close, args=(tool, event, close))
-        for tool, event in zip(tools, opened)
-    ]
-    try:
+    _second_launch_waits(tools, actual, f"{alias}_1")
+
+
+@posix_only("Chromium's SingletonLock names the profile's holder; a symlink to a profile")
+@pytest.mark.parametrize("linked", [False, True], ids=["named", "linked"])
+def test_a_variant_and_the_profile_it_also_is_are_one_profile_to_the_guard(tmp_path, linked):
+    """A launch that moves on to ``<profile>_1`` holds off one of that directory as a profile.
+
+    S15-10: the locks were named for the profile a tool is given alone.
+    A tool whose profile was busy chose ``<profile>_1`` under its own; a
+    tool given that directory itself (or the one a link of that name
+    leads to) held another, so it opened the profile the first was
+    about to clean, which then removed that browser's live
+    ``SingletonLock`` and opened the profile a second time.  The first
+    launch is held where it removes the singleton files of the variant,
+    whose lock it has taken as well.
+    """
+    base, variant = tmp_path / "data", tmp_path / "data_1"
+    base.mkdir()
+    (base / "SingletonLock").symlink_to(f"testhost-{os.getpid()}")  # a live browser has it
+    profile = variant
+    if linked:
+        profile = tmp_path / "elsewhere"
+        profile.mkdir()
+        variant.symlink_to(profile, target_is_directory=True)
+    tools = [WebUseTool(user_data_dir=str(path), headless=True) for path in (base, profile)]
+    _second_launch_waits(tools, variant, f"{profile}_1")
+
+
+@posix_only("Chromium's SingletonLock names the profile's holder")
+def test_a_variant_under_launch_as_a_profile_is_neither_deleted_nor_chosen(tmp_path):
+    """A launch leaves ``<profile>_1`` alone while another tool launches it as its profile.
+
+    S15-10, the other order: a crashed browser's ``SingletonLock`` made
+    the directory a stale variant to a launch of the busy ``<profile>``,
+    which deleted it with all that the other tool had stored there, then
+    chose it and opened it under the other tool's launch.  That launch is
+    held where it removes the singleton files, the profile's lock its own.
+    """
+    base, variant = tmp_path / "data", tmp_path / "data_1"
+    reaped = subprocess.Popen(["true"])
+    reaped.wait()
+    for path, pid in ((base, os.getpid()), (variant, reaped.pid)):  # a live browser's, a dead one's
+        path.mkdir()
+        (path / "SingletonLock").symlink_to(f"testhost-{pid}")
+    (variant / "logins").write_text("stored")
+    tools = [WebUseTool(user_data_dir=str(path), headless=True) for path in (variant, base)]
+    with _launches(tools) as (launches, opened):
         cleanup = WebUseTool._clean_singleton_locks.__code__
-        with Pause(cleanup, functools.partial(_cleans, str(actual))) as held:
+        with Pause(cleanup, functools.partial(_cleans, str(variant))) as held:
             launches[0].start()
-            assert held.paused.wait(60), "the first launch never reached the profile's cleanup"
+            assert held.paused.wait(60), "the profile's own launch never reached its cleanup"
             launches[1].start()
-            deadline = time.monotonic() + 60
-            while tools[1]._playwright is None and time.monotonic() < deadline:  # its driver starts
-                time.sleep(0.01)
-            assert not opened[1].wait(2), "the launch through the link did not wait for the lock"
+            assert opened[1].wait(120), "the launch of the busy profile found no variant"
+            assert (variant / "logins").exists(), "the profile of a launch under way was deleted"
+            assert _read_lock_pid(f"{base}_2") == tools[1]._browser_pid
             held.release()
-            assert opened[0].wait(120) and opened[1].wait(120)
-        assert tools[0]._browser_pid and tools[1]._browser_pid
-        assert _read_lock_pid(str(actual)) == tools[0]._browser_pid
-        assert _read_lock_pid(f"{alias}_1") == tools[1]._browser_pid
+            assert opened[0].wait(120)
+        assert _read_lock_pid(str(variant)) == tools[0]._browser_pid
+
+
+@posix_only("Chromium's SingletonLock names the profile's holder; a symlink")
+@pytest.mark.parametrize("busy", [False, True], ids=["free", "busy"])
+def test_a_variant_whose_lock_cannot_be_made_is_passed_over(tmp_path, busy):
+    """A ``<profile>_1`` that leads where no lock file can be made costs a launch nothing.
+
+    The lock of every variant there is was taken, wanted or not: one
+    that could not be made (a link into what holds no file) failed the
+    launch of the free profile beside it, and of a busy one, which has
+    the next variant to open.
+    """
+    base = tmp_path / "data"
+    (tmp_path / "plain").write_text("a file, where a folder would hold the lock")
+    (tmp_path / "data_1").symlink_to(tmp_path / "plain" / "profile", target_is_directory=True)
+    if busy:
+        base.mkdir()
+        (base / "SingletonLock").symlink_to(f"testhost-{os.getpid()}")  # a live browser has it
+    tool = WebUseTool(user_data_dir=str(base), headless=True)
+    try:
+        assert tool.go_to_url("data:text/html,<title>there</title>").startswith("Page: there")
+        assert _read_lock_pid(f"{base}_2" if busy else str(base)) == tool._browser_pid
     finally:
-        close.set()
-        for launch in launches:
-            if launch.ident is not None:
-                launch.join(60)
+        tool.close()
 
 
 def _take_profile_lock(tool: WebUseTool, taken: threading.Event) -> None:

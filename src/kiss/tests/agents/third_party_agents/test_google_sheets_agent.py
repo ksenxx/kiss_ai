@@ -19,6 +19,7 @@ fresh temporary directory and the config paths resolve ``$KISS_HOME`` lazily.
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 
 import pytest
 
@@ -67,6 +68,12 @@ _DRIVE_FILES = [
     }
 ]
 
+# What the spreadsheet "big" holds: each is more than a tool result may carry.
+_LONG_CELL = 'say "hi" \\' * 801  # 8,010 characters; JSON escapes three in ten of them
+_MANY_ROWS = [[f"row {i}", i] for i in range(1500)]
+_MANY_SHEETS = [{"properties": {"sheetId": i, "title": f"Sheet {i}"}} for i in range(400)]
+_MANY_FILES = [{"id": f"s{i}", "name": f"Budget {i}"} for i in range(600)]
+
 
 class _SheetsRequestHandler(RecordingHandler):
     """Emulates the Google Sheets v4 + Drive v3 REST APIs and records requests."""
@@ -78,6 +85,14 @@ class _SheetsRequestHandler(RecordingHandler):
             return
         if path == "/spreadsheets/ss1":
             self._reply(200, json.dumps(_SPREADSHEET_INFO))
+        elif path == "/spreadsheets/big":
+            self._reply(200, json.dumps({**_SPREADSHEET_INFO, "sheets": _MANY_SHEETS}))
+        elif path == "/spreadsheets/big/values/cell":
+            self._reply(200, json.dumps({"range": "Sheet1!A1", "values": [[_LONG_CELL]]}))
+        elif path == "/spreadsheets/big/values/rows":
+            self._reply(200, json.dumps({"range": "Sheet1!A1:B1500", "values": _MANY_ROWS}))
+        elif path == "/big/drive/v3/files":
+            self._reply(200, json.dumps({"files": _MANY_FILES}))
         elif path == "/spreadsheets/fail500":
             self._reply(500, json.dumps({"error": {"message": "Internal error"}}))
         elif path.startswith("/spreadsheets/ss1/values/"):
@@ -175,13 +190,36 @@ def backend(sheets_server, google):
 pytestmark = pytest.mark.usefixtures("isolated_kiss_home")
 
 
-def test_poll_messages_returns_empty(backend) -> None:
-    """poll_messages returns no messages: the Sheets REST API has no inbound stream."""
-    b, server = backend
-    messages, cursor = b.poll_messages("anything", "42", limit=5)
-    assert messages == []
-    assert cursor == "42"
-    assert server.requests == []
+def test_a_result_over_the_size_limit_is_cut_inside_its_values(backend) -> None:
+    """A result of more than 8,000 characters loses rows or the end of a cell, never a brace.
+
+    Every such result still parses, says ``"truncated": true`` and keeps
+    its other keys; what is left of the cut value is its beginning.
+    """
+    b, _ = backend
+    b._drive_base_url = f"{b._base_url}/big/drive/v3"
+    # The server answers each addSheet request with the request itself.
+    replies = [{"addSheet": {"properties": {"sheetId": 77, "title": f"T{i}"}}} for i in range(300)]
+    whole: Sequence[object]  # a list of the answer, or the text of its one cell
+    for text, key, whole in (
+        (b.gsheets_get_values("big", "rows"), "values", _MANY_ROWS),
+        (b.gsheets_get_values("big", "cell"), "values", [[_LONG_CELL]]),
+        (b.gsheets_list_spreadsheets(), "files", _MANY_FILES),
+        (b.gsheets_batch_update("ss1", json.dumps(replies)), "replies", replies),
+    ):
+        assert len(text) <= 8000
+        result = json.loads(text)
+        assert result["ok"] is True and result["truncated"] is True
+        kept = result[key]
+        if whole == [[_LONG_CELL]]:
+            assert result["range"] == "Sheet1!A1"
+            assert len(kept) == 1 and len(kept[0]) == 1
+            kept, whole = kept[0][0], _LONG_CELL
+        assert 0 < len(kept) < len(whole) and kept == whole[: len(kept)]
+    info = json.loads(b.gsheets_get_info("big"))
+    assert (info["spreadsheet_id"], info["title"], info["truncated"]) == ("ss1", "Budget", True)
+    assert 0 < len(info["sheets"]) < 400
+    assert info["sheets"][-1]["title"] == f"Sheet {len(info['sheets']) - 1}"
 
 
 def test_create_spreadsheet_default_sheet(backend) -> None:
@@ -281,6 +319,10 @@ def test_update_values_raw_option(backend) -> None:
     )
     assert result["ok"] is True
     assert server.requests[-1]["query"]["valueInputOption"] == ["RAW"]
+    result = json.loads(b.gsheets_append_values("ss1", "A1", "[[1]]", value_input_option="RAW"))
+    assert result == {"ok": True, "updated_range": "Sheet1!A3:B3", "updated_cells": 2}
+    assert server.requests[-1]["query"]["valueInputOption"] == ["RAW"]
+    assert [r["method"] for r in server.requests] == ["PUT", "POST"]  # one request each
 
 
 def test_append_values(backend) -> None:

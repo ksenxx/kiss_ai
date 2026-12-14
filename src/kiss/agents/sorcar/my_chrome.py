@@ -36,15 +36,19 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import math
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from kiss.core import guest
 from kiss.core.browser_handoff import MY_CHROME, NOT_OPENED, Opened
 from kiss.core.kiss_tmp import kiss_tmp_dir
+
+if TYPE_CHECKING:
+    from kiss.agents.sorcar.chrome_bridge import ChromeBridge
 
 logger = logging.getLogger(__name__)
 
@@ -123,15 +127,30 @@ def _refuse_guest() -> None:
         raise guest.Refused(f"my Chrome is not for a guest of this machine: {NOT_FOR_A_GUEST}")
 
 
+def _call_on(bridge: ChromeBridge, action: str, args: dict[str, Any], timeout: float) -> Any:
+    """Run *action* in the Chrome connected to *bridge*, which is neither started nor waited for.
+
+    The tab an action worked in is handed to this machine's Browser
+    tab service, which shows it on every KISS surface
+    (:func:`kiss.agents.sorcar.chrome_mirror.show`); the action's
+    answer is the extension's, whatever becomes of that.
+
+    Raises:
+        ChromeBridgeError: No extension is connected, or the action failed.
+    """
+    from kiss.agents.sorcar import chrome_mirror  # deferred: websockets import cost
+
+    result, origin = bridge.call_from(action, args, timeout)
+    chrome_mirror.show(bridge, origin, action, args, result)
+    return result
+
+
 def call_here(action: str, args: dict[str, Any], timeout: float) -> Any:
     """Run *action* in the Chrome connected to this machine's bridge.
 
     The bridge is started on first use, and a bridge without a
     connection is given a few seconds for the extension to find it.
-    The tab an action worked in is handed to this machine's Browser
-    tab service, which shows it on every KISS surface
-    (:func:`kiss.agents.sorcar.chrome_mirror.show`); the action's
-    answer is the extension's, whatever becomes of that.
+    The tab the action worked in is shown (:func:`_call_on`).
 
     Args:
         action: A key of :data:`ACTIONS`.
@@ -148,8 +167,7 @@ def call_here(action: str, args: dict[str, Any], timeout: float) -> Any:
         guest.Refused: The calling code runs for a guest.
     """
     _refuse_guest()
-    # deferred: websockets import cost
-    from kiss.agents.sorcar import chrome_bridge, chrome_mirror
+    from kiss.agents.sorcar import chrome_bridge  # deferred: websockets import cost
 
     try:
         bridge = chrome_bridge.ChromeBridge.instance()
@@ -159,9 +177,7 @@ def call_here(action: str, args: dict[str, Any], timeout: float) -> Any:
         # Started by this very call (daemon setting off, or a CLI run):
         # the extension finds the new config on its next retry.
         bridge.wait_for_extension(_CONNECT_WAIT_SECS)
-    result = bridge.call(action, args, timeout=timeout)
-    chrome_mirror.show(bridge, action, args, result)
-    return result
+    return _call_on(bridge, action, args, timeout)
 
 
 def call(action: str, args: dict[str, Any], timeout: float) -> Any:
@@ -203,7 +219,9 @@ def open_here(url: str) -> Opened:
     """Open *url* as a tab of the Chrome connected to this machine's bridge.
 
     Nothing is started and nothing is waited for: a sign-in page goes
-    to the user's Chrome only where the extension is connected already.
+    to the user's Chrome only where the extension is connected already,
+    through the bridge that was found connected (one shut down since,
+    or whose extension left, opens no tab).
 
     Args:
         url: The page.
@@ -215,11 +233,14 @@ def open_here(url: str) -> Opened:
     """
     from kiss.agents.sorcar import chrome_bridge  # deferred: websockets import cost
 
-    if guest.active() or not _is_web_page(url) or not chrome_bridge.extension_connected():
+    if guest.active() or not _is_web_page(url):
+        return NOT_OPENED, 0
+    bridge = chrome_bridge.connected_bridge()
+    if bridge is None:
         return NOT_OPENED, 0
     try:
-        tab = call_here("open_tab", {"url": url}, _OPEN_WAIT_SECS)
-    except (BridgeNotStartedError, chrome_bridge.ChromeBridgeError) as e:
+        tab = _call_on(bridge, "open_tab", {"url": url}, _OPEN_WAIT_SECS)
+    except chrome_bridge.ChromeBridgeError as e:
         logger.warning("my chrome: cannot open %s: %s", url, e)
         return NOT_OPENED, 0
     return MY_CHROME, int(tab["id"])
@@ -281,11 +302,36 @@ def save_shot(data_url: Any, shot_dir: str) -> str:
         png = base64.b64decode(data_url.split(",", 1)[1], validate=True)
     except Exception as e:  # noqa: BLE001 - a buggy/compromised extension must not crash the tool
         return f"Error: the extension returned an undecodable screenshot payload: {e}"
-    # ns: no same-second collisions.
-    out = Path(shot_dir, f"chrome-shot-{time.time_ns()}.png")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_bytes(png)
-    return f"Screenshot saved to {out.as_posix()} ({out.stat().st_size} bytes)."
+    Path(shot_dir).mkdir(parents=True, exist_ok=True)
+    while True:
+        out = Path(shot_dir, f"chrome-shot-{time.time_ns()}.png")
+        try:
+            # Exclusive: a save that read the same clock tick has the name, so take the next.
+            with out.open("xb") as file:
+                file.write(png)
+        except FileExistsError:
+            continue
+        return f"Screenshot saved to {out.as_posix()} ({out.stat().st_size} bytes)."
+
+
+def _wait_secs(timeout: Any) -> float | None:
+    """Return an agent's *timeout* as seconds within 1 .. :data:`_MAX_WAIT_SECS`.
+
+    The agent's timeout must not park the task for hours, and a
+    deadline already past would drop the extension's connection while
+    Chrome still runs the action.
+
+    Returns:
+        The bounded seconds; ``None`` for what is no number of seconds
+        (NaN is one no wait takes).
+    """
+    try:
+        seconds = float(timeout)
+    except OverflowError:  # an integer no float holds: beyond one of the bounds
+        seconds = math.inf if timeout > 0 else -math.inf
+    except (TypeError, ValueError):
+        return None
+    return None if math.isnan(seconds) else min(max(seconds, 1.0), _MAX_WAIT_SECS)
 
 
 def run_action(
@@ -308,9 +354,8 @@ def run_action(
         uid: Element number from a snapshot.
         text: Replacement value for type_text.
         timeout: Seconds to wait for the extension's answer, bounded to
-            1 .. 120: the agent's timeout must not park the task for
-            hours, and a deadline already past would drop the
-            extension's connection while Chrome still runs the action.
+            1 .. 120 (:func:`_wait_secs`); one that is no number of
+            seconds is answered with an error, and nothing is sent.
         shot_dir: Where a screenshot is saved.
 
     Returns:
@@ -338,8 +383,11 @@ def run_action(
         if not given[name] and name != "text":
             return f"Error: action '{action}' needs {wanted}."
         args[wire_name] = given[name]
+    seconds = _wait_secs(timeout)
+    if seconds is None:
+        return f"Error: the timeout must be a number of seconds, not {timeout!r}."
     try:
-        result = call(action, args, min(max(float(timeout), 1.0), _MAX_WAIT_SECS))
+        result = call(action, args, seconds)
     except BridgeNotStartedError as e:
         return f"Error starting the Chrome bridge: {e}"
     except chrome_bridge.ChromeBridgeError as e:

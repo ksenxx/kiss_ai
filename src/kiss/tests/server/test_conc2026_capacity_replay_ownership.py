@@ -44,6 +44,7 @@ from kiss.server.agent_state import AgentState
 from kiss.server.server import AgentServer
 from kiss.server.tab_registry import _MAX_TABS
 from kiss.tests.server._memory_printer import MemoryPrinter
+from kiss.tests.server.pause import Pause
 from kiss.tests.server.test_review2_stale_run_undo import _Base
 
 
@@ -63,6 +64,47 @@ def test_a_new_run_at_capacity_is_refused_before_starting(tmp_path: Path) -> Non
     assert any(e.get("code") == "prompt_refused" for e in printer.emitted)
     assert not any(e["type"] == "clear" for e in printer.emitted)
     assert agent_state.find_by_tab("overflow") is None
+
+
+def test_messages_typed_into_a_run_refused_at_capacity_go_back_too(tmp_path: Path) -> None:
+    """A run registers its state, then publishes its tab outside the
+    lock.  A message typed into the tab meanwhile is queued on that
+    state, and only the run's announcement echoes it: the refusal for
+    capacity named the run's prompt alone, so the page waited for the
+    message for good, and the chat the run made up stayed the tab's."""
+    printer = MemoryPrinter()
+    server = AgentServer(printer=printer)
+    server.use_private_tab_registry(tmp_path / "tabs.json")
+    for i in range(_MAX_TABS):
+        server.tab_registry.update_tab(f"occupied-{i}", create=True)
+    tab = "overflow-typed"
+    run = {"tabId": tab, "prompt": "start", "promptId": "p-start", "workDir": str(tmp_path)}
+    starter = threading.Thread(target=server._cmd_run, args=(run,), daemon=True)
+
+    def publishing_the_run(frame_locals: dict[str, Any]) -> bool:
+        return frame_locals.get("tab_id") == tab and bool(frame_locals.get("by_run"))
+
+    with Pause(AgentServer._registry_update_tab.__code__, publishing_the_run) as pause:
+        starter.start()
+        assert pause.paused.wait(10)
+        state = agent_state.find_by_tab(tab)
+        assert state is not None
+        note = {"name": "note.txt", "mimeType": "text/plain", "data": "bm90ZQ=="}
+        server._cmd_run(
+            {"tabId": tab, "prompt": "plain", "promptId": "p-plain", "attachments": [note]},
+        )
+        # The blocks a tagged message is queued as do not keep its id.
+        server._cmd_run({"tabId": tab, "prompt": "<task>tagged</task>", "promptId": "p-tagged"})
+    starter.join(30)
+
+    refused = [e.get("promptIds") for e in printer.emitted if e.get("code") == "prompt_refused"]
+    assert refused == [["p-start"], ["p-plain", "p-tagged"]]
+    assert not any(e["type"] in ("clear", "prompt") for e in printer.emitted)
+    assert agent_state.find_by_tab(tab) is None
+    assert tab not in server._tab_chat_views
+    assert not state.unattributed_prompt_echoes
+    assert not (state.pending_user_messages or state.pending_user_attachments)
+    assert not (state.queued_followup_tasks or state.queued_followup_files)
 
 
 

@@ -75,7 +75,7 @@ function fail(msg, err) {
  * shim synchronously.
  */
 function bootShim(win) {
-  win.__BRAND__ = {productName: 'KISS Sorcar', shortName: 'KISS'};
+  win.__BRAND__ = {productName: 'KISS Sorcar', shortName: 'Sorcar'};
   win.eval(readShimJs() + '\n//# sourceURL=ws-shim.js');
   win.document.dispatchEvent(
     new win.Event('DOMContentLoaded', {bubbles: true}),

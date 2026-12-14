@@ -13,7 +13,9 @@ auto-commit) ran twice.  Now only a close seen before the command went
 out is retried; a close during the wait fails the request.
 
 A real ``wss://`` daemon stand-in (:func:`kiss.tests.local_ws.fake_daemon`)
-records every command it receives; nothing is mocked.
+admits the link as a daemon does (:func:`_admit`: the handshake of
+``machine_channel``, every later message sealed) and records every
+command it receives; nothing is mocked.
 
 The same stand-in, given a handler of the test's own, stages the link's
 races (audit A09): a retirement during the handshake, a socket abandoned
@@ -37,34 +39,60 @@ import pytest
 from websockets.asyncio.server import ServerConnection
 from websockets.exceptions import ConnectionClosed
 from websockets.protocol import State
+from websockets.typing import Data
 
-from kiss.agents.sorcar import local_endpoint
+from kiss.agents.sorcar import local_endpoint, machine_channel
 from kiss.agents.sorcar.machines import Machine, MachineError, MachineLink
+from kiss.core import pqc
 from kiss.tests.local_ws import fake_daemon
 from kiss.tests.server.pause import Pause
+
+
+async def _admit(
+    ws: ServerConnection, key: pqc.SignKey, auth: Data | None = None,
+) -> machine_channel.Channel:
+    """Admit the machine that dialled *ws*, as a daemon does; return the channel of its link.
+
+    The daemon's end of the handshake of ``machine_channel``: the answer
+    to the hello in the link's ``auth`` frame (*auth*, when the caller
+    has read that frame already), the machine's finish and the sealed
+    ``auth_ok``.  The stand-in keeps no registry: it admits whoever dials.
+
+    Args:
+        ws: The connection the machine dialled.
+        key: The stand-in's signing key.
+        auth: The link's ``auth`` frame; read from *ws* when ``None``.
+    """
+    hello = machine_channel.Hello.parse(json.loads(auth or await ws.recv())["machine"])
+    answer, session = machine_channel.answer(hello, key)
+    await ws.send(json.dumps(answer))
+    channel = session.channel(client=False)
+    channel.open(await ws.recv())  # the machine's finish
+    await ws.send(channel.seal(json.dumps({"type": "auth_ok"})))
+    return channel
 
 
 class _Daemon:
     """A stand-in daemon on its own loop thread, keeping its files in *tmp*.
 
-    Answers ``probe`` with ``probeReply`` and closes the connection after
-    the answer when ``close_after_answer`` is set; records every command
-    and closes the connection without answering the first ``paste``.
+    Admits the link, answers ``probe`` with ``probeReply`` and closes the
+    connection after the answer when ``close_after_answer`` is set;
+    records every command and closes the connection without answering
+    the first ``paste``.
     """
 
     def __init__(
         self, tmp: Path,
         handler: Callable[[ServerConnection], Awaitable[None]] | None = None,
-        *, answer_auth: bool = True,
     ) -> None:
-        """*handler* (default: the one above) serves each connection; the stand-in
-        answers the ``auth`` frame first unless *answer_auth* is false."""
+        """*handler* (default: the one above) serves each connection from its first
+        frame, the link's ``auth``: it admits the link itself (:func:`_admit`)."""
         self.tmp = tmp
         self.ca_file = tmp / "ca.pem"
+        self.key = pqc.new_sign_key()
         self.received: list[str] = []
         self.close_after_answer = False
         self._handler = handler or self._handle
-        self._answer_auth = answer_auth
         self._loop = asyncio.new_event_loop()
         self._closed = asyncio.Event()
         self._ready = threading.Event()
@@ -77,9 +105,7 @@ class _Daemon:
             raise AssertionError("the stand-in daemon never came up")
 
     async def _serve(self) -> None:
-        async with fake_daemon(
-            self.tmp, self._handler, answer_auth=self._answer_auth,
-        ) as endpoint:
+        async with fake_daemon(self.tmp, self._handler, answer_auth=False) as endpoint:
             served = local_endpoint.read_endpoint(endpoint)
             assert served is not None
             self.url = served.url
@@ -88,14 +114,15 @@ class _Daemon:
 
     async def _handle(self, ws: ServerConnection) -> None:
         try:
+            channel = await _admit(ws, self.key)
             async for message in ws:
-                command: dict[str, Any] = json.loads(message)
+                command: dict[str, Any] = json.loads(channel.open(message))
                 self.received.append(command["type"])
                 if command["type"] == "paste" and self.received.count("paste") == 1:
                     return  # the machine has the command; the connection dies
-                await ws.send(json.dumps({
+                await ws.send(channel.seal(json.dumps({
                     "type": command["type"] + "Reply", "generation": command["generation"],
-                }))
+                })))
                 if self.close_after_answer:
                     return
         except ConnectionClosed:
@@ -114,7 +141,10 @@ class _Daemon:
 def _link(daemon: _Daemon) -> MachineLink:
     port = daemon.url.split(":")[2].split("/")[0]
     return MachineLink(
-        Machine(name="m", url=f"https://127.0.0.1:{port}", password="pw"),
+        Machine(
+            name="m", url=f"https://127.0.0.1:{port}",
+            key=machine_channel.encoded(daemon.key.public),
+        ),
         cert_file=daemon.ca_file,
     )
 
@@ -178,6 +208,8 @@ def test_a_socket_found_closed_again_or_on_its_first_use_fails_the_request_unsen
         served.append(ws)
         if len(served) == 1:
             await daemon._handle(ws)
+        else:
+            await _admit(ws, daemon.key)
 
     daemon = _Daemon(tmp_path, answer_the_first_connection_only)
     daemon.close_after_answer = True
@@ -224,18 +256,20 @@ def test_a_retirement_during_the_handshake_refuses_the_request_before_it_is_sent
     received: list[str] = []
 
     async def hold_auth_until_retired(ws: ServerConnection) -> None:
-        await ws.recv()  # the auth frame
+        auth = await ws.recv()
         auth_received.set()
         await asyncio.get_running_loop().run_in_executor(None, retire_started.wait, 10)
-        await ws.send(json.dumps({"type": "auth_ok"}))
         try:
-            command: dict[str, Any] = json.loads(await ws.recv())
+            channel = await _admit(ws, daemon.key, auth)
+            command: dict[str, Any] = json.loads(channel.open(await ws.recv()))
             received.append(command["type"])
-            await ws.send(json.dumps({"type": "probeReply", "generation": command["generation"]}))
+            await ws.send(channel.seal(json.dumps(
+                {"type": "probeReply", "generation": command["generation"]},
+            )))
         except ConnectionClosed:
             return
 
-    daemon = _Daemon(tmp_path, hold_auth_until_retired, answer_auth=False)
+    daemon = _Daemon(tmp_path, hold_auth_until_retired)
     link = _link(daemon)
     outcome: list[object] = []
     requester = threading.Thread(target=_request_collecting, args=(link, outcome))
@@ -266,6 +300,7 @@ def test_a_request_woken_by_abandon_does_not_back_the_machine_off(tmp_path: Path
 
     async def never_answer(ws: ServerConnection) -> None:
         try:
+            await _admit(ws, daemon.key)
             await ws.recv()  # the command; the host sleeps before the answer
             command_received.set()
             await ws.wait_closed()
@@ -306,18 +341,18 @@ def test_a_handshake_that_succeeds_after_another_failed_clears_the_back_off(
     async def answer_first_after_the_other_fails(ws: ServerConnection) -> None:
         nonlocal connections
         connections += 1
-        await ws.recv()  # the auth frame
+        auth = await ws.recv()
         if connections != 1:
             return  # the later handshake: closed without an answer
         first_auth_received.set()
         await asyncio.get_running_loop().run_in_executor(None, other_failed.wait, 10)
-        await ws.send(json.dumps({"type": "auth_ok"}))
         try:
+            await _admit(ws, daemon.key, auth)
             await ws.wait_closed()
         except ConnectionClosed:
             return
 
-    daemon = _Daemon(tmp_path, answer_first_after_the_other_fails, answer_auth=False)
+    daemon = _Daemon(tmp_path, answer_first_after_the_other_fails)
     link = _link(daemon)
     streams: list[Any] = []
     first = threading.Thread(target=lambda: streams.append(link.open_connection(timeout=10)))
@@ -355,7 +390,7 @@ def test_an_unexpected_answer_to_the_auth_frame_refuses_the_link_and_hangs_up(
         await ws.wait_closed()
         hung_up.set()
 
-    daemon = _Daemon(tmp_path, answer_busy, answer_auth=False)
+    daemon = _Daemon(tmp_path, answer_busy)
     link = _link(daemon)
     try:
         with pytest.raises(MachineError, match=r"refused the connection: \{'type': 'busy'\}"):

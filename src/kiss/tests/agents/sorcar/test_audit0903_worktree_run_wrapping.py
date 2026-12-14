@@ -207,7 +207,7 @@ class TestDaemonReportsTheFailureAsHtml(LocalDaemonTestCase):
         self.assertRegex(summary, r"\A<p>Task failed with error: [^<>]*</p>\Z")
         self.assertIn("not-a-dir &amp; unicode string", summary)
         self.assertEqual(row["success"], 0)
-        # Classified by its text alone, as ``rsi7d`` does, it is still a failure.
+        # Classified by its text alone, as a reader of the history does, it is still a failure.
         self.assertTrue(is_failed_result(summary))
 
         [broadcast] = [frame for frame in frames if frame.get("type") == "result"]

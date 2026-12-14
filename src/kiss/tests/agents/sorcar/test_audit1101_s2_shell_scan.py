@@ -20,9 +20,11 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import time
 import timeit
 from pathlib import Path
+from types import FrameType
 
 import pytest
 
@@ -1930,3 +1932,135 @@ def test_an_ansi_c_string_is_the_text_bash_decodes(tmp_path: Path) -> None:
     assert _overwritten(tmp_path, shown, ["victim"]) == {"victim"}
     assert _verdict(shown, {"victim"}) == unknown
     assert _verdict("$RUN $'\\uff1c\\uff1cEOF\\n'", {"victim"}) == unknown  # a wide ``<``
+
+
+class _Calls:
+    """Counts the calls of the scanner's function *name*: a profile hook of the interpreter."""
+
+    def __init__(self, name: str) -> None:
+        self.name, self.count = name, 0
+
+    def __call__(self, frame: FrameType, event: str, arg: object) -> None:
+        code = frame.f_code
+        scanner = simple_commands.__code__.co_filename
+        if event == "call" and code.co_name == self.name and code.co_filename == scanner:
+            self.count += 1
+
+
+def _calls(name: str, command: str) -> int:
+    """How often the scan of *command* calls the scanner's function *name*; it runs as it is."""
+    counter, previous = _Calls(name), sys.getprofile()
+    sys.setprofile(counter)
+    try:
+        simple_commands(command, "/w")
+    finally:
+        sys.setprofile(previous)
+    return counter.count
+
+
+def _branches(redirecting: int, unchanged: int) -> str:
+    """*redirecting* branches that may each open a log of their own, then *unchanged* more."""
+    text = " ".join(f'if test "$x"; then exec >day-{i}.log; else :; fi;'
+                    for i in range(redirecting))
+    return text + " if :; then :; else :; fi;" * unchanged + " echo done"
+
+
+#: A command and the files its last command may write to, in the order the scan lists them.
+_JOINED_OUTPUTS = (
+    (_branches(3, 2), ["/w/day-0.log", "/w/day-1.log", "/w/day-2.log"]),
+    ('if test "$x"; then exec >a.log; elif test "$y"; then exec >a.log; else exec >b.log; '
+     "fi; echo hi", ["/w/a.log", "/w/a.log", "/w/b.log"]),  # a branch's own repeat is kept
+    ('exec >a.log; if test "$x"; then exec >a.log; else exec >"$v"; fi; echo hi',
+     ["/w/a.log", "$v"]),
+    ("case $x in a) exec >a.log;; b) exec >b.log;; *) exec >a.log;; esac; echo hi",
+     ["/w/a.log", "/w/b.log", "/w/a.log"]),
+    ("f() { exec >f.log; }; g() { exec >f.log; exec >g.log; }; "
+     'test "$x" && exec >a.log; f; g; echo hi', ["/w/g.log", "/w/f.log"]),  # a function's
+    ("f() { exec >a.log; }; exec >a.log; f; echo hi", ["/w/a.log"]),
+    ("exec >a.log; (exec >b.log; echo sub); echo hi", ["/w/a.log"]),
+)
+
+
+def test_the_outputs_of_many_branches_are_joined_without_comparing_them_all() -> None:
+    """Audit 2026-12-13 S12-7: where a branch ends, the files the shell's output may be are
+    those of either state.  Each one was looked up in the tuple of the others: 400 branches
+    that may each open a log, and 400 more that open none, compared words 10 million times
+    and took 3.1 s of CPU; they take 0.12 s.  The order and the repeats are as they were."""
+    for command, outputs in _JOINED_OUTPUTS:
+        scanned = simple_commands(command, "/w")[-1].outputs
+        assert [sink.text for sink in scanned] == outputs, command
+    assert _scan_cpu_seconds(_branches(400, 400)) < 12 * _scan_cpu_seconds(_branches(100, 100))
+
+
+#: A value only the shell knows, and the command word ``"$D"`` runs after ``D=value``:
+#: its text, and the program when the value ends in a literal ``/name``.
+_PATH_VALUES = (
+    ('"$base/"', "$D", None), ('"$base/bin"', "$base/bin", "bin"),
+    ('"$base/bin/tool"', "$base/bin/tool", "tool"), ('"$base//tool"', "$base//tool", "tool"),
+    ('"$base/bin//"', "$D", None), ('"$a/x/$b/c.d+e-f"', "$a/x/$b/c.d+e-f", "c.d+e-f"),
+    ('"$base/bin/tool!"', "$D", None), ('"/$base"', "$D", None), ('"$base/é"', "$D", None),
+)
+
+
+def test_the_literal_end_of_a_value_is_found_from_its_end() -> None:
+    """Audit 2026-12-13 S12-8: whether a value ends in a literal ``/name`` was searched from
+    the left, and a value that ends in none (a ``/``, a ``!``) was read again from every
+    ``/`` in it: 16,000 of them took 5.2 s of CPU for the one assignment, and 11.7 s when
+    the value is read again where it is expanded.  What a value ends in is as it was."""
+    for value, text, program in _PATH_VALUES:
+        word = simple_commands(f'D={value}; "$D" x', "/w")[-1].words[0]
+        assert (word.text, word.path) == (text, program is not None), value
+        if program is not None:
+            assert simple_commands(f'D={value}; "$D" x', "/w")[-1].program() == program
+    # the value is read as it was assigned where a longer word expands it
+    joined = simple_commands('D="$base/bin"; "$D/tool" x', "/w")[-1].words[0]
+    assert (joined.text, joined.path) == ("$base/bin/tool", True)
+    deep = "/a" * 16000
+    for command in (f'S="$base{deep}/"', f'S="$base{deep}/$x!"',
+                    f'D="$base{deep}/$x/name"; "$D" x'):
+        assert _scan_cpu_seconds(command) < 0.5, command[-24:]
+
+
+def test_the_words_of_a_script_the_scan_read_are_looked_up_once() -> None:
+    """Audit 2026-12-13 S12-9: whether a word of ``eval`` or of a shell is its script was
+    asked of the whole script for each word, also for a command that hands no text on:
+    ``eval`` with 16,000 words took 4.9 s of CPU.  A script is still told by the word it is,
+    not by its text: an operand or a here-string that can spell a ``<`` too is kept."""
+    assert _scan_cpu_seconds("eval echo" + " ok" * 16000) < 1.0
+    unknown = HEREDOC_UNKNOWN_VERDICT.format(command="a command the shell runs on its own")
+    for command, verdict in (
+            ("bash -c 'cat < in'; $RUN x", None), ("bash -c 'cat < in' name; $RUN x", None),
+            ("bash -c 'cat < in' 'cat < in'; $RUN x", unknown),  # the same text, as ``$0``
+            ("bash -c 'cat < in' <<< 'a < b'; $RUN x", unknown),
+            ("bash -c 'cat < in' <<< plain; $RUN x", None),
+            ("eval 'cat < in' 'cat < in'; $RUN x", None),  # both are the script
+            ("setsid bash -c 'cat < in'; $RUN x", None),
+            ("setsid bash -c 'cat < in' 'cat < in'; $RUN x", unknown)):
+        assert _verdict(command, {"victim"}) == verdict, command
+
+
+def test_a_statement_takes_one_snapshot_and_a_nested_shell_is_found_once() -> None:
+    """Audit 2026-12-13 S12-12 and S12-13: where a list ends, the state it and its first
+    pipeline start in was copied twice (the variables, the exported names, the functions),
+    and the command line of a shell that a runner names was looked for twice.  What a
+    pipeline's stage and a background list leave behind is as it was."""
+    assert _calls("scope", "a=1;b=2;echo hi;") == 4  # the start, and one for each ``;``
+    # one for each ``&&``, ``||``, newline and ``&`` too, none for the ``|`` inside a pipeline
+    assert _calls("scope", "a=1 && b=2 || c=3\necho hi | cat & echo ho") == 5
+    for command, cwd, words in (
+            ("cd sub | cat; pwd", "/w", "pwd"), ("cd sub & pwd", "/w", "pwd"),
+            ("cd sub && cd deeper | cat; pwd", "/w/sub", "pwd"),
+            ("cd one && cd two & cd three; pwd", "/w/three", "pwd"),
+            ("cd one; cd two | cat & pwd", "/w/one", "pwd"),
+            ("a=1; a=2 | cat; echo $a", "/w", "echo 1"), ("a=1 & a=2; echo $a", "/w", "echo 2"),
+            ("x=1 && x=2 | cat || x=3; echo $x", "/w", "echo $x")):
+        last = simple_commands(command, "/w")[-1]
+        assert (last.cwd, " ".join(word.text for word in last.words)) == (cwd, words), command
+    # the runner's command and the one of the shell it names: each asked once
+    nested = "find . -exec sh -c 'cat > victim <<EOF\nowned\nEOF' {} \\;"
+    assert _calls("_nested_shell", nested) == 2
+    assert _verdict(nested, {"victim"}) == HEREDOC_VERDICT.format(path="/w/victim")
+    moved = "setsid nohup sh -c 'cd sub; cat > victim <<EOF\nowned\nEOF'"
+    assert _verdict(moved, {"victim"}) is None
+    assert [simple.program() for simple in simple_commands(nested, "/w", optimistic=True)] == [
+        "find"]  # the gate's reading stops at the runner

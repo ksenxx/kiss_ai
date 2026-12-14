@@ -282,6 +282,79 @@ class TestKeepAliveOnlyStreamStallsOut:
         assert "stall" in str(error).lower()
         assert elapsed < _DEADLINE / 2, f"the stall took {elapsed:.1f}s to surface"
 
+    @pytest.mark.parametrize(("cut", "refusal_seconds"), [("stall", 1.5), ("stop", 6.0)])
+    def test_a_slow_refusal_does_not_use_up_the_watchdog(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        gemini_endpoint: tuple[str, GeminiScript],
+        cut: str,
+        refusal_seconds: float,
+    ) -> None:
+        """The error reply of an attempt that is retried is not the stream to watch.
+
+        The first attempt is refused with a 503 whose body outlasts the
+        stall timeout.  The watchdog took that open reply for the stream's
+        response, cut it at the stall and was done: the retry, a chunk and
+        then keep-alives only, was read with nobody watching it, past the
+        stall timeout and past a Stop (audit C4-1).
+        """
+        base_url, script = gemini_endpoint
+        script.refusals = 1
+        script.refusal_seconds = refusal_seconds
+        script.play([chunk([text_part("Working on it")])], after="keepalive")
+        model = _make_model(
+            monkeypatch,
+            base_url,
+            stream_stall_timeout=0.5,
+            http_options={"retry_options": {"attempts": 2, **_QUICK}},
+        )
+        stop = threading.Event()
+        outcome: dict[str, BaseException] = {}
+        worker = threading.Thread(target=_generate_under, args=(stop, model, outcome), daemon=True)
+        worker.start()
+        patience = _DEADLINE / 2
+        if cut == "stop":
+            assert script.serving.wait(10), "the endpoint never refused the request"
+            time.sleep(1.0)  # two stall periods into the refusal
+            stop.set()
+            patience = 3.0  # the refusal has 5 s to go: the Stop ends the read, not its end
+        worker.join(patience)
+        assert not worker.is_alive(), "the turn reads on with no watchdog left"
+        if cut == "stop":
+            assert isinstance(outcome.get("error"), KeyboardInterrupt), f"got {outcome!r}"
+            assert len(script.requests) == 1, "the request was sent again after the Stop"
+        else:
+            assert isinstance(outcome.get("error"), TimeoutError), f"got {outcome!r}"
+            assert "stall" in str(outcome["error"]).lower()
+            assert len(script.requests) == 2, "the refused attempt was not retried"
+
+    def test_headers_that_never_complete_after_a_refusal_stall_out(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        gemini_endpoint: tuple[str, GeminiScript],
+    ) -> None:
+        """A retry cut at the header deadline is a stall, whatever the attempt before it got.
+
+        The refusal of the first attempt was kept as the turn's response,
+        so the cut of the retry was not seen as one made before any
+        response opened and its transport error was raised as it came.
+        """
+        base_url, script = gemini_endpoint
+        script.refusals = 1
+        script.play([], headers="drip")
+        model = _make_model(
+            monkeypatch,
+            base_url,
+            stream_stall_timeout=0.2,
+            http_options={"retry_options": {"attempts": 2, **_QUICK}},
+        )
+
+        error, _elapsed = _run_bounded(model)
+
+        assert len(script.requests) == 2, "the refused attempt was not retried"
+        assert isinstance(error, TimeoutError), f"got {error!r}"
+        assert "stall" in str(error).lower()
+
     @pytest.mark.parametrize(
         ("refusals", "retry_options", "chunks", "requests", "failure"),
         [

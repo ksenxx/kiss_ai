@@ -503,6 +503,37 @@ class TestAgentOverrideAndRestore(_ServerTestCase):
                 [("agent", self.agent_target), ("restore", restored)],
             )
 
+    def test_a_default_saved_while_a_run_ends_is_the_one_the_picker_goes_back_to(self) -> None:
+        """The daemon's default is read under the hold of the run's end, not before it.
+
+        The end of a run asks for the tab's own model before that hold
+        (the tab registry is not asked under it), and a ``saveConfig``
+        may land in between.  The picker of a tab without a pick is
+        handed back to the default that was saved, the model the tab's
+        next task runs on, not to the one from before the save.
+        """
+        tab_id = "tab-none"
+        self.server._handle_command({"type": "openTab", "tabId": tab_id})
+        before = self.server._tab_model(tab_id)
+        others = [
+            str(entry["name"]) for entry in self.server._offered_models()
+            if entry["vendor"] != "Router" and entry["name"] != before
+        ]
+        if not others:
+            self.skipTest("needs two models on offer, to save another default")
+        self.server.printer._model_override_tabs.add(tab_id)
+
+        own_model = self.server._own_model(tab_id, "")
+        self.server._cmd_save_config({"type": "saveConfig", "config": {"default_model": others[0]}})
+        with self.server._state_lock:
+            self.server._restore_user_model_pick(tab_id, own_model)
+
+        self.assertEqual(
+            [(p["source"], p["model"]) for p in self.picks() if p["tabId"] == tab_id],
+            [("restore", others[0])],
+        )
+        self.assertEqual(self.server._tab_model(tab_id), others[0])
+
     def test_a_tab_the_daemon_no_longer_knows_still_gets_its_picker_back(
         self,
     ) -> None:

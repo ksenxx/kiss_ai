@@ -20,10 +20,13 @@ before it yields its first event, one run per line.
 The tear-down has two steps, the watchdog's disarm and the stream's
 close, and a Stop ending the first used to skip the second: the
 generator was finished, so nothing closed the HTTP response any more.
+One landing on the disarm's entry skipped the disarm itself, and one
+landing where the disarm sets its event left that event's lock held.
 """
 
 from __future__ import annotations
 
+import functools
 import sys
 import threading
 import time
@@ -33,6 +36,7 @@ from typing import Any
 import pytest
 
 from kiss.core.models.stream_abort import StreamAbortWatchdog, stop_aware_events
+from kiss.tests.lock_injection import stop_as_it_takes_its_lock
 
 _NAME = "sweep1030-start-window-watchdog"
 # Far beyond the test: an orphaned watchdog would still be polling.
@@ -125,23 +129,35 @@ def test_a_stop_at_any_line_before_the_first_event_leaves_no_watchdog() -> None:
     raise AssertionError("stop_aware_events never yielded its first event")
 
 
-def _stop_as_the_disarm_returns(frame: FrameType, event: str, arg: Any) -> None:
-    """Profile hook: a Stop lands as ``StreamAbortWatchdog.stop`` returns, its thread gone."""
-    if event == "return" and frame.f_code is StreamAbortWatchdog.stop.__code__:
+def _stop_at_the_disarm(at: str, frame: FrameType, event: str, arg: Any) -> None:
+    """Profile hook: a Stop lands at the ``call`` or the ``return`` (*at*) of the disarm."""
+    if event == at and frame.f_code is StreamAbortWatchdog.stop.__code__:
         sys.setprofile(None)
         raise KeyboardInterrupt("injected stop")
 
 
-def test_a_stop_as_the_watchdog_is_disarmed_still_closes_the_stream() -> None:
-    """A Stop that ends the disarm of a stream being closed does not skip the stream's close."""
+@pytest.mark.parametrize(
+    "hook",
+    [
+        functools.partial(_stop_at_the_disarm, "call"),
+        stop_as_it_takes_its_lock(threading.Event.set, StreamAbortWatchdog.stop),
+        functools.partial(_stop_at_the_disarm, "return"),
+    ],
+    ids=["entering-it", "setting-its-event", "leaving-it"],
+)
+def test_a_stop_as_the_watchdog_is_disarmed_still_closes_the_stream(hook: Any) -> None:
+    """A Stop landing in the disarm of a stream being closed skips neither the disarm nor the
+    stream's close.  On the disarm's entry it left the watchdog polling (for good on a stream
+    with no response yet); where the disarm had taken the lock of its event it left that lock
+    held and the watchdog blocked on it."""
     stream = _Stream()
     events = stop_aware_events(stream, stall_timeout=_STALL, name=_NAME)
     assert next(events) == "first"
-    sys.setprofile(_stop_as_the_disarm_returns)
+    sys.setprofile(hook)
     try:
-        with pytest.raises(KeyboardInterrupt, match="injected stop"):
+        with pytest.raises(KeyboardInterrupt):
             events.close()
     finally:
         sys.setprofile(None)
     assert stream.closed, "the Stop in the disarm skipped the stream's close"
-    assert _no_watchdog_within(5.0)
+    assert _no_watchdog_within(5.0), "the Stop in the disarm left the watchdog running"

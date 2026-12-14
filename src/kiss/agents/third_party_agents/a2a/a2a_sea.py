@@ -45,7 +45,9 @@ import requests
 from kiss.agents.seas.base.base_sea import BaseSea
 from kiss.agents.third_party_agents._backend_utils import (
     ThreadedHTTPServer,
+    announced_length,
     drain_queue_messages,
+    read_body,
     start_http_server,
     stop_http_server,
 )
@@ -193,15 +195,15 @@ class A2AChannelBackend(ToolMethodBackend):
         }
 
     def _audit(self, method: str, context_id: str, ok: bool) -> None:
-        """Append one JSONL audit line for an inbound request."""
+        """Append one JSONL audit line for an inbound request to the bound account's log."""
         line = json.dumps({"ts": time.time(), "method": method, "contextId": context_id, "ok": ok})
         try:
             with self._lock:
-                audit_path = _config.path.parent / "a2a_audit.jsonl"
+                audit_path = _config.account_path("a2a_audit.jsonl")
                 audit_path.parent.mkdir(parents=True, exist_ok=True)
                 with audit_path.open("a", encoding="utf-8") as f:
                     f.write(line + "\n")
-        except OSError:
+        except (OSError, ValueError):  # a ValueError: a link is on the way to the account's log
             logger.warning("Could not write A2A audit log", exc_info=True)
 
     def _turn_limit_exceeded(self, context_id: str) -> bool:
@@ -289,7 +291,7 @@ class A2AChannelBackend(ToolMethodBackend):
         """Dispatch one inbound JSON-RPC request body."""
         try:
             req = json.loads(body.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, RecursionError):  # not UTF-8, not JSON, or nested too deep
             self._audit("", "", False)
             return _rpc_error(None, -32700, "parse error")
         if not isinstance(req, dict) or req.get("jsonrpc") != "2.0":
@@ -344,17 +346,20 @@ class A2AChannelBackend(ToolMethodBackend):
                         backend._audit("", "", False)
                         self._send_json(401, {"error": "unauthorized"})
                         return
-                raw_length = (self.headers.get("Content-Length") or "").strip()
-                if not (raw_length.isascii() and raw_length.isdecimal()) or len(raw_length) > 10:
+                length = announced_length(self)
+                if length is None:
                     backend._audit("", "", False)
                     self._send_json(400, {"error": "missing or invalid Content-Length"})
                     return
-                length = int(raw_length)
                 if length > _MAX_BODY_BYTES:
                     backend._audit("", "", False)
                     self._send_json(413, {"error": "payload too large"})
                     return
-                body = self.rfile.read(length)
+                body = read_body(self, length)
+                if body is None:  # the sender closed before the body was whole
+                    backend._audit("", "", False)
+                    self._send_json(400, {"error": "incomplete request body"})
+                    return
                 self._send_json(200, backend._handle_rpc(body))
 
             def log_message(self, *args: Any) -> None:  # type: ignore[override]

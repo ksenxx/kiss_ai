@@ -469,18 +469,21 @@ def test_search_lists_a_page_deleted_since_the_scan_without_its_statement(tmp_pa
     assert "       > The daemon port is in the unit file." in lines
 
 
-class RewritesPageAtItsStatement:
-    """Profile hook: another task rewrites *page* as the search is about to quote its statement."""
+class RewritesPageOnceFound:
+    """Profile hook: another task rewrites the page of hit *name* as its text is to be read."""
 
-    def __init__(self, memory: MemoryDir, page: str, body: str) -> None:
+    def __init__(self, memory: MemoryDir, name: str, body: str) -> None:
         self.memory = memory
-        self.page = page
+        self.name = name
         self.body = body
 
     def __call__(self, frame: FrameType, event: str, arg: object) -> None:
-        if (event == "call" and frame.f_code is MemoryTools._statement.__code__
-                and frame.f_locals["hit"].name == self.page):
-            self.memory.write(self.page, self.body)
+        if (
+            event == "call"
+            and frame.f_code is MemoryTools._locate.__code__
+            and frame.f_locals["name"] == self.name
+        ):
+            self.memory.write(self.name.rpartition("/")[2], self.body)
 
 
 def test_search_does_not_quote_a_page_rewritten_since_it_was_indexed(tmp_path: Path) -> None:
@@ -492,7 +495,7 @@ def test_search_does_not_quote_a_page_rewritten_since_it_was_indexed(tmp_path: P
     tools.memory_write("paella", "- paella takes saffron threads and rice", title="Paella")
     rewritten = "- hammers are kept in the garage\n- saffron threads are expensive"
     previous = sys.getprofile()
-    sys.setprofile(RewritesPageAtItsStatement(MemoryDir(tmp_path), "spices", rewritten))
+    sys.setprofile(RewritesPageOnceFound(MemoryDir(tmp_path), "spices", rewritten))
     try:
         lines = tools.memory_search("saffron threads").splitlines()
     finally:
@@ -504,6 +507,24 @@ def test_search_does_not_quote_a_page_rewritten_since_it_was_indexed(tmp_path: P
     # Indexed as rewritten by the next search, the page is quoted where it matches now.
     lines = tools.memory_search("saffron threads").splitlines()
     assert "       > - saffron threads are expensive" in lines
+
+
+def test_pull_does_not_show_a_page_rewritten_since_it_was_indexed(tmp_path: Path) -> None:
+    """The score is the indexed text's: the page as rewritten was shown under it,
+    whatever it had come to say."""
+    tools = MemoryTools(tmp_path, embed=hashed_embedding, domains={"cooking": "recipes"})
+    tools.memory_write("cooking/spices", "- saffron threads are expensive", title="Spices")
+    tools.memory_write("paella", "- paella takes saffron threads and rice", title="Paella")
+    hook = RewritesPageOnceFound(MemoryDir(tmp_path / "cooking"), "cooking/spices", "bananas")
+    previous = sys.getprofile()
+    sys.setprofile(hook)
+    try:
+        pulled = tools.memory_pull("saffron threads")
+    finally:
+        sys.setprofile(previous)
+    assert tools.memory_read("cooking/spices").endswith("\nbananas\n")
+    assert pulled.startswith("### paella.md  (score ") and pulled.count("### ") == 1
+    assert "bananas" not in pulled
 
 
 @live_api

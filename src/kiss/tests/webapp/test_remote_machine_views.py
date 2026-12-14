@@ -63,7 +63,7 @@ class Box:
             self.home, password="pw-box", config={"work_dir": str(self.work)},
         )
         mach.save_machines([])
-        mach.add_machine("box", self.daemon.url, "pw-box")
+        mach.add_and_introduce("box", self.daemon.url, "pw-box")
 
     def stop(self) -> None:
         self.daemon.stop()
@@ -113,16 +113,19 @@ def _open(browser: Browser, harness: ExplorerHarness) -> Page:
         page.wait_for_function(
             "() => !document.body.classList.contains('meta-hidden')", timeout=5000,
         )
-    _show(page, "meta-explorer")
+    _show(page, "explorer")
     page.wait_for_selector(".explorer-row.is-file", state="attached", timeout=15000)
     return page
 
 
-def _show(page: Page, section: str) -> None:
-    """Expand *section* (the panel shows one section at a time)."""
-    if page.locator(f"#{section}.collapsed").count():
-        page.click(f"#{section} .meta-section-toggle")
-    page.wait_for_selector(f"#{section}:not(.collapsed)", state="attached", timeout=5000)
+def _show(page: Page, view: str) -> None:
+    """Bring the workspace view *view* (``explorer`` or ``scm``) on show:
+    expand the views' section (the panel shows one section at a time)
+    and pick the view's tab."""
+    if page.locator("#meta-explorer.collapsed").count():
+        page.click("#meta-explorer .meta-section-toggle")
+    page.wait_for_selector("#meta-explorer:not(.collapsed)", state="attached", timeout=5000)
+    page.click(f"#meta-{view}-tab")
 
 
 def _wait_roots(page: Page, roots: list[str]) -> None:
@@ -153,7 +156,7 @@ def test_machine_pick_shows_the_machines_explorer_and_source_control(
         )
         names = page.evaluate(FILE_NAMES)
         assert "README.md" not in names, names
-        _show(page, "meta-scm")
+        _show(page, "scm")
         _wait_branch(page, "box-main")
         page.wait_for_function(
             "() => [...document.querySelectorAll('#scm-graph .scm-commit')]"
@@ -163,7 +166,7 @@ def test_machine_pick_shows_the_machines_explorer_and_source_control(
         # Home again: this daemon's repository and folders.
         page.select_option("#chat-machine", "")
         _wait_branch(page, "main")
-        _show(page, "meta-explorer")
+        _show(page, "explorer")
         _wait_roots(page, [str(harness.work_dir), str(harness.plain_dir)])
         page.wait_for_function(
             "() => (" + FILE_NAMES + ")().includes('README.md')", timeout=15000,

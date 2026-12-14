@@ -38,6 +38,7 @@ from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.utils import (
     atomic_write_text,
     read_bytes_waiting_for_writer,
+    replace_waiting_for_readers,
     unlink_waiting_for_holders,
 )
 
@@ -143,16 +144,32 @@ class Page:
         return page_summary(self.frontmatter)
 
 
-def read_page_text(path: Path) -> str:
-    """Read a page as UTF-8, replacing undecodable bytes so a damaged page stays usable.
+def read_page_bytes(path: Path) -> bytes:
+    """Read the bytes of a page file.
 
     Pages are shared between agents and rewritten atomically, so the read
     waits out a concurrent ``os.replace`` on Windows instead of failing.
+    Only a regular file is read: a named pipe at a page's name has no
+    writer, and a plain ``open`` of it never returns (with the memory's
+    lock held, when a write or a sync reads the stored page).
 
     Args:
         path: The page file.
+
+    Raises:
+        FileNotFoundError: If *path* does not exist.
+        OSError: (``EINVAL``) If *path* is a pipe, a device or a socket.
     """
-    return read_bytes_waiting_for_writer(path).decode("utf-8", errors="replace")
+    return read_bytes_waiting_for_writer(path, regular_only=True)
+
+
+def read_page_text(path: Path) -> str:
+    """Read a page as UTF-8, replacing undecodable bytes so a damaged page stays usable.
+
+    Args:
+        path: The page file (read by :func:`read_page_bytes`).
+    """
+    return read_page_bytes(path).decode("utf-8", errors="replace")
 
 
 def now_iso() -> str:
@@ -416,7 +433,7 @@ class MemoryDir:
         with self._mutation_lock():
             now = now_iso()  # the one time of this write
             try:
-                stored: bytes | None = read_bytes_waiting_for_writer(path)
+                stored: bytes | None = read_page_bytes(path)
             except FileNotFoundError:
                 stored = None  # create semantics
             if expected is not None and stored != (expected.encode("utf-8") or None):
@@ -501,7 +518,12 @@ class MemoryDir:
             raise ValueError(f"{directory} is a symlink; the tombstone directory must not be.")
         return directory
 
-    def delete(self, name: str, expected: str | None = None) -> None:
+    def delete(
+        self,
+        name: str,
+        expected: str | None = None,
+        moved_to: Path | None = None,
+    ) -> None:
         """Delete page *name*, leaving a tombstone that records when.
 
         The tombstone, ``.tombstones/<name>`` holding the deletion time as
@@ -512,6 +534,11 @@ class MemoryDir:
             name: Page name (``.md`` optional).
             expected: Delete only if the page's bytes are still this text
                 (see :meth:`write`); ``None`` deletes whatever is stored.
+            moved_to: Move the page to this path instead of unlinking it.
+                The move is what takes the page out of the memory, with
+                the memory's lock held: the file there is the receipt of
+                a deletion no other task can have made (a merge keeps its
+                members' in its archive).
 
         Raises:
             FileNotFoundError: If the page does not exist.
@@ -527,9 +554,7 @@ class MemoryDir:
         with self._mutation_lock():
             if not path.is_file():
                 raise FileNotFoundError(f"Page {path.name} does not exist.")
-            if expected is not None and (
-                read_bytes_waiting_for_writer(path) != expected.encode("utf-8")
-            ):
+            if expected is not None and read_page_bytes(path) != expected.encode("utf-8"):
                 raise PageChangedError(f"Page {path.name} changed since it was read.")
             # Tombstone first, page second: a delete that fails or is
             # interrupted in between leaves the page beside a stale
@@ -540,4 +565,7 @@ class MemoryDir:
             atomic_write_text(
                 tombstone, now_iso() + "\n", create_mode=0o666, follow_symlink=False
             )
-            unlink_waiting_for_holders(path)
+            if moved_to is None:
+                unlink_waiting_for_holders(path)
+            else:
+                replace_waiting_for_readers(path, moved_to)

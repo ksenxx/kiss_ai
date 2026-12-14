@@ -25,11 +25,14 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import shutil
 import stat
 import sys
 import threading
 import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -56,7 +59,7 @@ from kiss.agents.third_party_agents._channel_cli import (
 from kiss.agents.third_party_agents.telegram.telegram_sea import TelegramAgent
 from kiss.agents.third_party_agents.telegram.telegram_sea import main as telegram_main
 from kiss.core import config as config_module
-from kiss.core.file_lock import lock_exclusive
+from kiss.core.file_lock import lock_exclusive, unlock
 from kiss.core.models.model_info import get_default_model
 from kiss.tests.agents.third_party_agents.channel_backends import RecordingBackend, ThreadBackend
 from kiss.tests.agents.third_party_agents.recording_daemon import (
@@ -102,6 +105,107 @@ class RaisingTypingBackend(RecordingBackend):
     def send_typing(self, channel_id: str, thread_ts: str = "") -> None:
         """Simulate a platform error in the typing indicator."""
         raise ConnectionError("typing not supported right now")
+
+
+class PagedThreadBackend(ThreadBackend):
+    """Thread backend that serves a thread as Slack does: a page of replies from *oldest* on.
+
+    ``agent_posts`` join the thread when the typing indicator is sent, right before a
+    task is launched: what an agent posts there itself while it runs.
+    """
+
+    agent_posts: tuple[dict[str, Any], ...] = ()
+
+    def poll_thread_messages(
+        self, channel_id: str, thread_ts: str, oldest: str, limit: int = 100
+    ) -> tuple[list[dict[str, Any]], str]:
+        """Return the first *limit* replies at or after *oldest* and the cursor past them."""
+        replies = self.thread_replies[thread_ts]
+        page = [reply for reply in replies if float(reply["ts"]) >= float(oldest)][:limit]
+        return page, f"{float(page[-1]['ts']) + 0.000001:.6f}" if page else oldest
+
+    def send_typing(self, channel_id: str, thread_ts: str = "") -> None:
+        """Record the indicator and let the agent post."""
+        super().send_typing(channel_id, thread_ts)
+        self.thread_replies[thread_ts] += self.agent_posts
+
+
+class StoppedAfterTaskBackend(ThreadBackend):
+    """Thread backend whose tick is stopped where it reads the thread again after a task."""
+
+    def poll_thread_messages(
+        self, channel_id: str, thread_ts: str, oldest: str, limit: int = 100
+    ) -> tuple[list[dict[str, Any]], str]:
+        """Serve the thread until a task was launched for it, then stop the tick."""
+        if self.typing:
+            raise KeyboardInterrupt
+        return super().poll_thread_messages(channel_id, thread_ts, oldest, limit)
+
+
+class DestructiveBackend(RecordingBackend):
+    """Backend whose poll consumes what it returns, as Signal's ``receive`` does.
+
+    A poll returns two messages; the rest waits in the bound state.  ``stop_at`` stops
+    the tick as that many tasks were about to be launched, ``stop_in_send`` as it sends.
+    """
+
+    stop_at = 0
+    stop_in_send = False
+
+    def bind_channel_state(self, state: dict[str, Any]) -> None:
+        """Keep the state the runner saves, to park messages in."""
+        self.state = state
+
+    def poll_messages(
+        self, channel_id: str, oldest: str, limit: int = 50
+    ) -> tuple[list[dict[str, Any]], str]:
+        """Return the two messages that waited longest; what was received is received once."""
+        waiting = [*self.state["pending_envelopes"], *self.messages]
+        self.messages = []
+        self.state["pending_envelopes"] = waiting[2:]
+        return waiting[:2], oldest
+
+    def send_typing(self, channel_id: str, thread_ts: str = "") -> None:
+        """Record the indicator; stop the tick at the configured launch."""
+        super().send_typing(channel_id, thread_ts)
+        if len(self.typing) == self.stop_at:
+            raise KeyboardInterrupt
+
+    def send_message(self, channel_id: str, text: str, thread_ts: str = "") -> None:
+        """Record the message, or stop the tick before it is sent."""
+        if self.stop_in_send:
+            raise KeyboardInterrupt
+        super().send_message(channel_id, text, thread_ts)
+
+
+class ReplacedAccountBackend(ThreadBackend):
+    """Backend whose account is deleted, and added again under its name, while the tick runs.
+
+    As the tick connects or, when the backend has thread replies, as the tick reads a thread.
+    """
+
+    def __init__(self, state_path: Path, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.state_path = state_path
+
+    def _replace_account(self) -> None:
+        """Remove the account's folder, as its deletion does, and make the new account's."""
+        shutil.rmtree(self.state_path.parent)
+        self.state_path.parent.mkdir()
+        save_channel_state(self.state_path, default_channel_state())
+
+    def connect(self) -> bool:
+        """Connect; without thread replies, to the account that replaced the tick's."""
+        if not self.thread_replies:
+            self._replace_account()
+        return super().connect()
+
+    def poll_thread_messages(
+        self, channel_id: str, thread_ts: str, oldest: str, limit: int = 100
+    ) -> tuple[list[dict[str, Any]], str]:
+        """Serve the thread of the account that is replaced as it is read."""
+        self._replace_account()
+        return super().poll_thread_messages(channel_id, thread_ts, oldest, limit)
 
 
 _CONTINUATION_TEXT = "continuation done"
@@ -170,10 +274,20 @@ class TestChannelState:
         state = load_channel_state(tmp_path / "nope.json")
         assert state == default_channel_state()
 
-    def test_load_corrupt_returns_default_schema(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            b"{not json",
+            b"\xff",  # not UTF-8
+            b'{"failures": ' + b"9" * 5000 + b"}",  # an integer past Python's digit limit
+            b"[" * 200_000,  # nested past the parser's depth
+        ],
+        ids=["not-json", "not-utf8", "long-integer", "deep-nesting"],
+    )
+    def test_load_corrupt_returns_default_schema(self, tmp_path: Path, raw: bytes) -> None:
         """A corrupt file yields the default schema instead of raising."""
         path = tmp_path / "bad.json"
-        path.write_text("{not json", encoding="utf-8")
+        path.write_bytes(raw)
         assert load_channel_state(path) == default_channel_state()
 
     def test_load_merges_missing_keys(self, tmp_path: Path) -> None:
@@ -382,6 +496,60 @@ class TestDeliveryLedger:
         runner._send_reply("C1", "plain", "4.0")
         assert backend.sent == [("C1", "plain", "4.0")]
 
+    @pytest.mark.skipif(IS_WINDOWS, reason="a lock file that is held open cannot be removed")
+    def test_pending_reply_of_a_deleted_account_is_not_sent_through_its_replacement(
+        self, tmp_path: Path
+    ) -> None:
+        """A tick whose account went as it connected sends, polls and saves nothing."""
+        state_path = tmp_path / "account" / "channel_state_default_gen.json"
+        state_path.parent.mkdir()
+        state = default_channel_state()
+        state["ledger"] = [{"channel_id": "C1", "thread_ts": "3.0", "text": "hi", "created": 1.0}]
+        save_channel_state(state_path, state)
+        backend = ReplacedAccountBackend(
+            state_path, messages=[{"user": "alice", "text": "new", "ts": "9.0"}]
+        )
+        assert _make_runner(backend, state_path).run_once() == 0
+        assert (backend.sent, backend.polled_oldest) == ([], [])
+        assert load_channel_state(state_path) == default_channel_state()
+
+    def test_batch_of_a_destructive_poll_outlives_a_stopped_tick(
+        self, tmp_path: Path, launch_daemon: RecordingDaemon
+    ) -> None:
+        """What a destructive poll returned waits in the state until it is settled."""
+        state_path = tmp_path / "s.json"
+        texts = ("one", "two", "three")
+        received: list[dict[str, Any]] = [{"user": "", "bot": True, "text": "mine", "ts": "0.5"}]
+        received += [{"user": "alice", "text": t, "ts": f"{n}.0"} for n, t in enumerate(texts, 1)]
+        # A tick stopped at its first task, then one stopped at its second.
+        for stop_at, messages in ((1, received), (2, [])):
+            backend = DestructiveBackend(messages=messages)
+            backend.stop_at = stop_at
+            with pytest.raises(KeyboardInterrupt):
+                _make_runner(backend, state_path).run_once()
+        waiting = load_channel_state(state_path)["pending_envelopes"]
+        assert [message["text"] for message in waiting] == ["two", "three"]
+        assert _make_runner(DestructiveBackend(), state_path).run_once() == 2
+        assert load_channel_state(state_path)["pending_envelopes"] == []
+        prompts = launch_daemon.launched_prompts
+        assert len(prompts) == 3 and all(map(str.__contains__, prompts, texts))
+
+    def test_error_reply_of_a_failed_task_settles_its_message(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A tick stopped as it sends a failed task's error reply is not given the message again."""
+        state_path = tmp_path / "s.json"
+        _point_launcher_at(monkeypatch, tmp_path / "no-daemon.json")
+        received = [{"user": "alice", "text": t, "ts": "1.0"} for t in ("one", "two")]
+        backend = DestructiveBackend(messages=received)
+        backend.stop_in_send = True
+        with pytest.raises(KeyboardInterrupt):
+            _make_runner(backend, state_path).run_once()
+        state = load_channel_state(state_path)
+        assert [message["text"] for message in state["pending_envelopes"]] == ["two"]
+        errors = ["Error processing your message" in entry["text"] for entry in state["ledger"]]
+        assert errors == [True]
+
 
 class TestDmPairing:
     """DM pairing codes, no-spam behaviour, and the approval flow."""
@@ -534,6 +702,32 @@ def _admin_leaving_lock(frame_locals: dict[str, Any]) -> bool:
     return threading.current_thread().name == "admin" and "fp" in frame_locals
 
 
+def _admin_gives_up(state_path: Path) -> bool:
+    """Return whether the admin's wait for the tick lock ended at its deadline, without it."""
+    try:
+        with _channel_agent_utils._channel_state_lock_with_deadline(state_path, 0.05):
+            return False
+    except SystemExit:
+        return True
+
+
+def _tick_lock_is_had(state_path: Path) -> bool:
+    """Return whether a look that waits 0.05 s for the changes of accounts got the tick lock."""
+    with channel_state_lock(state_path, blocking=False, patience=0.05) as lock_fp:
+        return lock_fp is not None
+
+
+def _tick_ends_before_a_late_attempt(tick_lock: Any, frame_locals: dict[str, Any]) -> bool:
+    """End the tick as an attempt for its lock starts with no time left; hold nothing.
+
+    A *matching* of :class:`Pause` on ``channel_state_lock``: its entry
+    has no ``fp`` yet (:func:`_admin_leaving_lock`).
+    """
+    if "fp" not in frame_locals and frame_locals["patience"] <= 0:
+        unlock(tick_lock)
+    return False
+
+
 @pytest.mark.usefixtures("isolated_kiss_home")
 class TestPairingAdminCli:
     """channel_main --approve / --list-pending driven through a real main().
@@ -628,6 +822,31 @@ class TestPairingAdminCli:
         assert final["pending_pairing"] == {}
         assert final["failures"] == 1
         assert "Approved user: bob" in capsys.readouterr().out
+
+    def test_a_look_for_the_tick_lock_does_not_wait_out_the_changes_of_accounts(self) -> None:
+        """The admin's deadline and a tick's look end while ``state_changes`` is held elsewhere."""
+        state_path = self._seed_state("pair-busy", {})
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with _channel_agent_utils.state_changes():  # as the deletion of an account does
+                assert pool.submit(_admin_gives_up, state_path).result(timeout=10)
+                assert not pool.submit(_tick_lock_is_had, state_path).result(timeout=10)
+            assert pool.submit(_tick_lock_is_had, state_path).result(timeout=10)
+
+    def test_admin_starts_no_attempt_for_the_tick_lock_after_its_deadline(self) -> None:
+        """A tick that ends once the admin's deadline has passed is not waited for.
+
+        The wait is 0.05 s and a poll interval is 0.25 s: the sleep after
+        the first attempt ran past the deadline, the attempt after it
+        found the lock free, and the admin wrote 0.2 s after it had
+        given up by its own clock.  The tick lock is let go right as
+        such an attempt starts, so no timing decides the outcome.
+        """
+        state_path = self._seed_state("pair-late", {})
+        with channel_state_lock(state_path, blocking=False) as tick_lock:
+            assert tick_lock is not None
+            late = partial(_tick_ends_before_a_late_attempt, tick_lock)
+            with Pause(inspect.unwrap(channel_state_lock).__code__, late):
+                assert _admin_gives_up(state_path)
 
     def test_list_pending_prints_pairs(
         self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
@@ -1116,6 +1335,81 @@ class TestContinuationFailureCursor:
         )
         assert launch_daemon.run_commands[-1]["cronJob"] is True
 
+    def test_followup_past_the_first_page_of_a_long_thread_is_answered_once(
+        self, tmp_path: Path, launch_daemon: RecordingDaemon
+    ) -> None:
+        """A thread is read from its marker on, page after page, the agent's own post included."""
+        state_path = tmp_path / "s.json"
+        self._seed_state(state_path, "1.0", "150.0")
+        handled = [{"user": "alice", "text": "old", "ts": f"{ts}.0"} for ts in range(2, 151)]
+        answers = [{"bot": True, "text": "answer", "ts": f"{ts}.0"} for ts in range(151, 271)]
+        fresh = {"user": "alice", "text": "follow up", "ts": "300.0"}
+        backend = PagedThreadBackend(
+            cursor="99", thread_replies={"1.0": [*handled, *answers, fresh]}
+        )
+        # More than a page of handled replies, then a whole page of bot posts, come first.
+        assert _make_runner(backend, state_path).run_once() == 1
+        assert [text for _, text, _ in backend.sent] == [_CONTINUATION_TEXT]
+        # The agent answers the next follow-up in the thread itself: no summary is added.
+        backend.thread_replies["1.0"].append({"user": "alice", "text": "more", "ts": "400.0"})
+        backend.agent_posts = ({"bot": True, "text": "my own answer", "ts": "401.0"},)
+        assert _make_runner(backend, state_path).run_once() == 1
+        assert len(backend.sent) == 1
+        assert load_channel_state(state_path)["threads"]["1.0"]["last_reply_ts"] == "400.0"
+        assert _make_runner(backend, state_path).run_once() == 0
+        assert len(launch_daemon.launched_prompts) == 2
+
+    def test_followup_of_a_tick_stopped_before_its_reply_was_recorded_runs_again(
+        self, tmp_path: Path, launch_daemon: RecordingDaemon
+    ) -> None:
+        """The marker moves with the reply's ledger entry, not when the task ends."""
+        state_path = tmp_path / "s.json"
+        self._seed_state(state_path, "100.0", "101.0")
+        replies = {"100.0": [{"user": "alice", "text": "follow up", "ts": "105.0"}]}
+        stopped = StoppedAfterTaskBackend(cursor="99", thread_replies=replies)
+        with pytest.raises(KeyboardInterrupt):
+            _make_runner(stopped, state_path).run_once()
+        state = load_channel_state(state_path)
+        assert (state["threads"]["100.0"]["last_reply_ts"], state["ledger"]) == ("101.0", [])
+        backend = ThreadBackend(cursor="99", thread_replies=replies)
+        assert _make_runner(backend, state_path).run_once() == 1
+        assert [text for _, text, _ in backend.sent] == [_CONTINUATION_TEXT]
+        assert load_channel_state(state_path)["threads"]["100.0"]["last_reply_ts"] == "105.0"
+        assert len(launch_daemon.launched_prompts) == 2
+
+    @pytest.mark.skipif(IS_WINDOWS, reason="a lock file that is held open cannot be removed")
+    @pytest.mark.parametrize("asked_in", ["100.0", "200.0"])
+    def test_tick_of_an_account_deleted_as_it_read_a_thread_ends_there(
+        self, tmp_path: Path, launch_daemon: RecordingDaemon, asked_in: str
+    ) -> None:
+        """Such a tick launches no task for a follow-up of that thread and reads no later thread."""
+        state_path = tmp_path / "account" / "channel_state_default_gen.json"
+        state_path.parent.mkdir()
+        self._seed_state(state_path, "100.0", "101.0")
+        state = load_channel_state(state_path)
+        earlier = {"chat_id": "c2", "last_reply_ts": "201.0", "updated_at": time.time() - 60}
+        state["threads"]["200.0"] = earlier  # read after the thread 100.0
+        save_channel_state(state_path, state)
+        replies = {asked_in: [{"user": "alice", "text": "follow up", "ts": "205.0"}]}
+        backend = ReplacedAccountBackend(state_path, cursor="99", thread_replies=replies)
+        assert _make_runner(backend, state_path).run_once() == 0
+        assert (backend.thread_polls, launch_daemon.launched_prompts) == (["100.0"], [])
+        assert backend.sent == []
+        assert load_channel_state(state_path) == default_channel_state()
+
+    def test_followup_answered_with_silence_is_not_run_again(self, tmp_path: Path) -> None:
+        """A task that asks for no reply settles its follow-up as much as one that is answered."""
+        state_path = tmp_path / "s.json"
+        self._seed_state(state_path, "100.0", "101.0")
+        replies = {"100.0": [{"user": "alice", "text": "thanks", "ts": "105.0"}]}
+        backend = ThreadBackend(cursor="99", thread_replies=replies)
+        with serve_recording_daemon(
+            _kiss_web_launcher, "_ENDPOINT_FILE_OVERRIDE", text="[SILENT]", chat_id="chat-cont"
+        ) as silent:
+            assert _make_runner(backend, state_path).run_once() == 1
+            assert _make_runner(backend, state_path).run_once() == 0
+            assert (backend.sent, len(silent.launched_prompts)) == ([], 1)
+
     def test_thread_poll_failure_keeps_cursor_without_breaker(self, tmp_path: Path) -> None:
         """A thread-poll failure keeps the cursor and skips the breaker."""
         state_path = tmp_path / "s.json"
@@ -1137,6 +1431,13 @@ class TestStateSchemaValidation:
             ('{"paused_until": NaN}', "paused_until", 0.0),
             ('{"paused_until": Infinity}', "paused_until", 0.0),
             ('{"paused_until": true}', "paused_until", 0.0),
+            # Finite numbers that no date can show: past the float range, past time_t,
+            # and past the calendar.
+            pytest.param(
+                '{"paused_until": ' + "9" * 400 + "}", "paused_until", 0.0, id="pause-past-float"
+            ),
+            ('{"paused_until": 1e300}', "paused_until", 0.0),
+            ('{"paused_until": 1e17}', "paused_until", 0.0),
             ('{"threads": ["a", "b"]}', "threads", {}),
             ('{"threads": {"t1": "not-a-dict"}}', "threads", {}),
             ('{"failures": "three"}', "failures", 0),
@@ -1168,15 +1469,19 @@ class TestStateSchemaValidation:
         path = tmp_path / "state.json"
         path.write_text(
             json.dumps(
-                {"threads": {"t1": {"chat_id": 5, "last_reply_ts": [1], "updated_at": "x"}}}
+                {
+                    "threads": {
+                        "t1": {"chat_id": 5, "last_reply_ts": [1], "updated_at": "x"},
+                        "t2": {"chat_id": "c2", "last_reply_ts": "2.0", "updated_at": 10**400},
+                    }
+                }
             ),
             encoding="utf-8",
         )
-        assert load_channel_state(path)["threads"]["t1"] == {
-            "chat_id": "",
-            "last_reply_ts": "",
-            "updated_at": 0.0,
-        }
+        threads = load_channel_state(path)["threads"]
+        assert threads["t1"] == {"chat_id": "", "last_reply_ts": "", "updated_at": 0.0}
+        # A number past the float range is that field's default; the entry's other fields stay.
+        assert threads["t2"] == {"chat_id": "c2", "last_reply_ts": "2.0", "updated_at": 0.0}
 
     def test_pairing_ts_normalized_to_float(self, tmp_path: Path) -> None:
         """A valid pending code with a bad ts keeps the code, zeroes ts."""
@@ -1197,16 +1502,26 @@ class TestStateSchemaValidation:
         path.write_text(json.dumps({"ledger": [entry]}), encoding="utf-8")
         assert load_channel_state(path)["ledger"] == [entry]
 
-    def test_run_once_survives_schema_invalid_state(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        ("raw", "kept"),
+        [
+            (
+                '{"paused_until": "not-a-number", "threads": [], "failures": "x", '
+                '"ledger": "oops", "cursor": 7}',
+                {},
+            ),
+            # A pause no date can show is no pause, and the valid field beside it stays.
+            ('{"paused_until": 1e300, "approved_users": ["bob"]}', {"approved_users": ["bob"]}),
+        ],
+    )
+    def test_run_once_survives_schema_invalid_state(
+        self, tmp_path: Path, raw: str, kept: dict[str, Any]
+    ) -> None:
         """A tick over a schema-invalid state file neither crashes nor corrupts."""
         state_path = tmp_path / "state.json"
-        state_path.write_text(
-            '{"paused_until": "not-a-number", "threads": [], "failures": "x", '
-            '"ledger": "oops", "cursor": 7}',
-            encoding="utf-8",
-        )
+        state_path.write_text(raw, encoding="utf-8")
         backend = RecordingBackend()
         runner = _make_runner(backend, state_path)
         assert runner.run_once() == 0
         assert backend.polled_oldest == ["0"]
-        assert load_channel_state(state_path) == default_channel_state()
+        assert load_channel_state(state_path) == {**default_channel_state(), **kept}

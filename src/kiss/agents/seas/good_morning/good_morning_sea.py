@@ -7,7 +7,8 @@
 The morning default cron job (:data:`kiss.agents.sorcar.cron_agent.DEFAULT_JOBS`,
 ``in_chat``) runs it in a new chat every surface opens.  The
 recommendations shown are the ones the 6-hourly ``/recommendations``
-run stored (:func:`kiss.agents.seas.recommendations.recommendations_sea.load_recommendations`);
+run stored, without those the user ran
+(:func:`kiss.agents.seas.recommendations.recommendations_sea.open_recommendations`);
 nothing is generated on the fly.
 """
 
@@ -18,7 +19,7 @@ from collections.abc import Callable
 from typing import Any
 
 from kiss.agents.seas.base.base_sea import WorkerSea
-from kiss.agents.seas.recommendations.recommendations_sea import load_recommendations
+from kiss.agents.seas.recommendations.recommendations_sea import open_recommendations
 
 SYSTEM_PROMPT = (
     "You open the user's day in a fresh chat.\n\n"
@@ -28,8 +29,9 @@ SYSTEM_PROMPT = (
     "suggestions as an ordered list, word for word, with when they were suggested; one "
     "closing question asking which of them, or what else, the user wants done today. "
     "Nothing else.\n\n"
-    "If none are stored, greet, say the first suggestions arrive after the next scheduled "
-    "/recommendations run, and ask what to do today."
+    "If none are stored, or the user already ran all of them, greet, say the next "
+    "suggestions arrive after the next scheduled /recommendations run, and ask what to do "
+    "today."
 )
 
 PROMPT = "Good morning: greet me, show the stored recommendations and ask what I want done."
@@ -38,12 +40,18 @@ PROMPT = "Good morning: greet me, show the stored recommendations and ask what I
 def stored_recommendations() -> str:
     """Return the suggestions the last scheduled ``/recommendations`` run stored.
 
+    Those the user already ran, or is running, are left out.
+
     Returns:
         One numbered line per suggestion preceded by how long ago they
-        were stored, or ``"No recommendations stored yet."``.
+        were stored; ``"No recommendations stored yet."``; or, when
+        every stored one was run, ``"The user already ran every
+        stored recommendation."``.
     """
-    stored = load_recommendations()
+    stored = open_recommendations()
     if not stored["tasks"]:
+        if stored["generatedAt"]:
+            return "The user already ran every stored recommendation."
         return "No recommendations stored yet."
     minutes = int((time.time() - float(stored["generatedAt"])) // 60)
     amount, unit = (minutes, "minute") if minutes < 60 else (minutes // 60, "hour")
@@ -76,10 +84,9 @@ class GoodMorningSea(WorkerSea):
         return [*super().tools(tools), stored_recommendations]
 
     def settings(self, settings: dict[str, Any]) -> dict[str, Any]:
-        """A one-step run: no built-in tools beyond ``finish``, 50 cents."""
+        """A one-step run: no built-in tools beyond ``finish``."""
         return settings | {
             "tool_profile": "none",
-            "max_budget": 0.5,
             "timeout": 300,
             "locked": ["tool_profile"],
         }

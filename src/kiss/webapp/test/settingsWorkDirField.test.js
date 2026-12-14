@@ -22,14 +22,15 @@
 //   * the chats that follow the default move when the daemon's word
 //     comes, the others stay where they are;
 //   * the list's rows "Choose ..." and "New folder ..." pick through
-//     the folder dialog;
+//     the folder dialog, which opens in the sheet, under the row of
+//     the button, and closes on an Escape before the sheet does;
 //   * a registered machine's sheet shows that machine's default among
 //     that machine's folders (its forwarded `configData`), browses
 //     them in the dialog and saves the pick there (`saveConfig`
 //     stamped `machine`);
 //   * the button shares one row with "Max budget" and "Default model",
 //     whose button is the same widget, and the list opens inside that
-//     row; the sheet's check boxes stand two to a row, in three rows.
+//     row; the sheet's check boxes stand two to a row.
 //
 // The sheet has no "Memory directory" field.
 
@@ -51,8 +52,10 @@ const {
   lastMsg,
   ofType,
   pickMachine,
+  twoTabs,
 } = require('./simplify2_harness');
 const {installTokenisedCss} = require('./designTokens');
+const {key} = require('./ui_antipattern_harness');
 const {
   currentDir,
   pick: pickHeaderDir,
@@ -446,6 +449,24 @@ function testChooseOpensTheFolderDialog() {
   );
   const listing = ofType(posted, 'listDir').pop();
   assert.strictEqual(listing.path, '/srv/other');
+  // It opens in the flow of the sheet, right under the row of its
+  // button: a region named by its title, with nothing modal about it.
+  const sheet = byId(win, 'settings-panel');
+  const budget = byId(win, 'cfg-max-budget');
+  assert.deepStrictEqual(
+    [
+      dialog.getAttribute('role'),
+      dialog.getAttribute('aria-labelledby'),
+      dialog.previousElementSibling,
+      sheet.contains(dialog),
+    ],
+    ['region', 'folder-picker-title', cell.closest('.config-defaults-row'), true],
+  );
+  assert.strictEqual(win.document.querySelector('[aria-modal]'), null);
+  // It is the sheet's, not the chat's: another chat that takes the
+  // pane leaves it open (the header's "Open Folder" goes with its chat).
+  twoTabs(win);
+  assert.ok(!dialog.hidden);
   // A file-system root is no folder to run in: the dialog says so and
   // stays open.
   const typed = dialog.querySelector('.folder-picker-input');
@@ -457,14 +478,38 @@ function testChooseOpensTheFolderDialog() {
     'A file-system root cannot be the working directory; pick a folder.',
   );
   assert.strictEqual(shownDir(win), '/srv/other');
-  click(win, dialog.querySelector('.folder-picker-cancel'));
-  // "New folder ..." opens the same dialog, its New Folder row unfolded.
+  // The sheet beside it stays in use: a press on another box, or
+  // outside the sheet, leaves it open, and a path typed into it is no
+  // edit of the sheet.
+  typed.dispatchEvent(new win.Event('input', {bubbles: true}));
+  for (const el of [budget, byId(win, 'output')]) {
+    for (const type of ['pointerdown', 'mousedown', 'click'])
+      el.dispatchEvent(new win.MouseEvent(type, {bubbles: true}));
+  }
+  assert.ok(!dialog.hidden && sheet.classList.contains('open'));
+  // An Escape in the dialog closes the dialog alone and hands the
+  // keyboard back to the button; one in another box of the sheet
+  // closes the dialog first too, and the next one the sheet.
+  typed.focus();
+  assert.strictEqual(key(win, typed, 'Escape'), false, 'the Escape is taken');
+  assert.ok(dialog.hidden && sheet.classList.contains('open'), 'the dialog alone');
+  assert.strictEqual(win.document.activeElement, folderField(win));
+  pickDefaultDir(win, CHOOSE);
+  budget.focus();
+  key(win, budget, 'Escape');
+  assert.ok(dialog.hidden && sheet.classList.contains('open'), 'the dialog first');
+  assert.strictEqual(win.document.activeElement, budget, 'the keyboard stays');
+  key(win, budget, 'Escape');
+  assert.ok(!sheet.classList.contains('open'), 'then the sheet');
+  openSettings(win);
+  // "New folder ..." opens the same dialog, its New Folder row unfolded;
+  // the sheet takes the dialog along when it closes.
   const newRow = dialog.querySelector('.folder-picker-new');
   assert.ok(newRow.hidden);
   pickDefaultDir(win, NEW_FOLDER);
   assert.ok(!dialog.hidden && !newRow.hidden);
-  click(win, dialog.querySelector('.folder-picker-cancel'));
   closeSettings(win);
+  assert.ok(dialog.hidden, 'closed with the sheet');
   assert.strictEqual(lastMsg(posted, 'saveConfig'), null, 'nothing was edited');
 
   // The folder picked in the dialog shows in the button and heads its
@@ -559,7 +604,16 @@ function testAMachinesSheetShowsAndSavesThatMachinesDefaultFolder() {
   );
   const listing = ofType(posted, 'listDir').pop();
   assert.deepStrictEqual([listing.machine, listing.path], ['gpu-box', '/gpu/work']);
-  click(win, dialog.querySelector('.folder-picker-cancel'));
+  // The sheet that turns to another machine with the chat header closes
+  // the dialog, whose folders are gpu-box's: a pick among them would be
+  // saved as the other machine's default.
+  pickMachine(win, '');
+  assert.deepStrictEqual(
+    [dialog.hidden, byId(win, 'settings-panel').classList.contains('for-machine')],
+    [true, false],
+  );
+  pickMachine(win, 'gpu-box');
+  sendGpuConfig(win, '/gpu/work');
   assert.deepStrictEqual(openDefaultDirs(win), [
     '/gpu/work',
     '/gpu/other',
@@ -588,13 +642,13 @@ function testAMachinesSheetShowsAndSavesThatMachinesDefaultFolder() {
   console.log('  ok - a machine\u2019s sheet shows and saves that machine\u2019s default folder');
 }
 
-function testTheSheetSetsItsDefaultsInOneRowAndItsCheckBoxesInThree() {
+function testTheSheetSetsItsDefaultsInOneRowAndItsCheckBoxesTwoToARow() {
   const {win} = makeFolderPage('/srv/project');
   installTokenisedCss(win, 'main.css');
   openSettings(win);
   const sheet = byId(win, 'settings-panel');
   // One row: the budget, the model, the folder.
-  const row = sheet.querySelector('.config-defaults-row');
+  const [row, fallbackRow] = sheet.querySelectorAll('.config-defaults-row');
   assert.deepStrictEqual(
     Array.from(row.children, cell => [
       cell.firstChild.textContent.trim(),
@@ -607,12 +661,24 @@ function testTheSheetSetsItsDefaultsInOneRowAndItsCheckBoxesInThree() {
     ],
   );
   assert.strictEqual(gridColumns(win, row), 3);
-  // The model and the folder are one widget: a button, alone in the
-  // wrapper its list moves into, that says what its list holds.  Its
-  // cell is no <label>: a press on a row of the list would press the
-  // button again.
+  // The fallback model of a refused request has the row under it to
+  // itself, as wide as the three: a list hangs from the row of its
+  // button, and this one is not to cover the row above.
+  assert.strictEqual(fallbackRow.previousElementSibling, row);
+  assert.strictEqual(fallbackRow.children.length, 1);
+  const fallbackCell = fallbackRow.firstElementChild;
+  assert.strictEqual(
+    fallbackCell.firstChild.textContent.trim(),
+    'Fallback model on a content-policy refusal',
+  );
+  assert.strictEqual(win.getComputedStyle(fallbackCell).gridColumn, '1 / -1');
+  // The model, the fallback model and the folder are one widget: a
+  // button, alone in the wrapper its list moves into, that says what
+  // its list holds.  Its cell is no <label>: a press on a row of the
+  // list would press the button again.
   for (const [id, kind] of [
     ['cfg-default-model', 'model'],
+    ['cfg-refusal-fallback-model', 'fallback'],
     ['cfg-default-work-dir', 'folder'],
   ]) {
     const button = byId(win, id);
@@ -623,7 +689,8 @@ function testTheSheetSetsItsDefaultsInOneRowAndItsCheckBoxesInThree() {
     assert.deepStrictEqual(Array.from(button.parentNode.children), [button]);
     assert.strictEqual(button.parentNode.parentNode.tagName, 'DIV');
   }
-  // The check boxes, two to a row: three rows.
+  // The check boxes, two to a row.  Those of the sounds are not among
+  // them: each is on the row of its sound, in the "Sounds" subpanel.
   const grid = sheet.querySelector('.config-toggles');
   assert.deepStrictEqual(
     Array.from(grid.children, cell => {
@@ -636,14 +703,13 @@ function testTheSheetSetsItsDefaultsInOneRowAndItsCheckBoxesInThree() {
       ['cfg-compaction', 'checkbox', 'Compaction'],
       ['cfg-summaries', 'checkbox', 'Show/hide summaries'],
       ['cfg-chrome-bridge', 'checkbox', 'Drive my Chrome'],
-      ['cfg-chat-sounds', 'checkbox', 'Play chat send/receive sounds'],
     ],
   );
   assert.ok(byId(win, 'cfg-summaries').checked, 'on until the user says no');
   assert.strictEqual(gridColumns(win, grid), 2);
   win.close();
   console.log(
-    '  ok - the sheet sets its three defaults in one row and its check boxes in three',
+    '  ok - the sheet sets its three defaults in one row and its check boxes two to a row',
   );
 }
 
@@ -702,7 +768,7 @@ function main() {
   testADefaultTheDaemonRefusesIsNotAdopted();
   testChooseOpensTheFolderDialog();
   testAMachinesSheetShowsAndSavesThatMachinesDefaultFolder();
-  testTheSheetSetsItsDefaultsInOneRowAndItsCheckBoxesInThree();
+  testTheSheetSetsItsDefaultsInOneRowAndItsCheckBoxesTwoToARow();
   testTheOpenListStaysInsideTheRowOfItsButton();
   console.log('settingsWorkDirField.test.js: all tests passed');
 }

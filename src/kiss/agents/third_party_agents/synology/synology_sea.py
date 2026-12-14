@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import json
 import logging
-import queue
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler
@@ -27,23 +26,40 @@ from urllib.parse import parse_qs
 import requests
 
 from kiss.agents.seas.base.base_sea import ChannelSea
+from kiss.agents.third_party_agents._account_inbox import (
+    InboxBackend,
+    drop_account_inbox,
+    keep_message,
+    replace_sign_in,
+    sign_in_change,
+    sign_in_id,
+)
 from kiss.agents.third_party_agents._backend_utils import (
     ThreadedHTTPServer,
-    drain_queue_messages,
+    announced_length,
+    drain_request_body,
+    read_body,
     start_http_server,
     stop_http_server,
 )
 from kiss.agents.third_party_agents._channel_agent_utils import (
     BaseChannelAgent,
     ChannelConfig,
-    ToolMethodBackend,
     channel_main,
+    clear_enrollment,
+    config_file_lock,
+    enroll_credential,
+    write_private_file,
 )
 from kiss.core.config import kiss_home
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_WEBHOOK_PORT = 18083
+# Most received messages kept for a poll; a webhook call beyond it is answered 503.
+_MAX_INBOX_MESSAGES = 1000
+# Longest webhook call read: a chat message and its few form fields.
+_MAX_BODY_BYTES = 1024 * 1024
 
 _SYNOLOGY_DIR = kiss_home() / "third_party_agents" / "synology"
 _config = ChannelConfig(_SYNOLOGY_DIR, ("webhook_url",))
@@ -111,7 +127,9 @@ def _scrub_config_webhook_token() -> None:
     Finishes the Muse migration automatically: ``config.json`` keeps the
     webhook URL minus its secret query parameter (plus the separate,
     inbound-only outgoing-webhook verification ``token``, which never
-    leaves this machine).
+    leaves this machine).  The caller holds the config's lock from
+    before it read the URL whose token it moved to the vault, so the
+    file rewritten here is the one that was migrated.
     """
     from kiss.agents.third_party_agents.muse_auth._common import strip_url_query_param
 
@@ -126,17 +144,23 @@ def _scrub_config_webhook_token() -> None:
     # (which may reuse its vault credential) from an explicitly
     # tokenless webhook URL (which must never revive a stale one).
     cfg["muse"] = "1"
-    from kiss.agents.third_party_agents._channel_agent_utils import save_json_config
+    # The raw primitive: the lock is held, and it is not reentrant.
+    write_private_file(_config.path, json.dumps({k: str(v) for k, v in cfg.items()}, indent=2))
 
-    save_json_config(_config.path, {k: str(v) for k, v in cfg.items()})
 
-
-class SynologyChatChannelBackend(ToolMethodBackend):
+class SynologyChatChannelBackend(InboxBackend):
     """Channel backend for Synology Chat webhooks.
 
     Sends messages via the incoming webhook URL. Receives messages
-    via a webhook server (outgoing webhook from Synology Chat).
+    via a webhook server (outgoing webhook from Synology Chat), which
+    keeps them in the account's inbox; a poll takes those of its channel
+    and leaves the others for the gateways of their channels
+    (:meth:`.InboxBackend.poll_messages`).
     """
+
+    _inbox_config = _config
+    _inbox_chat_key = "channel_id"
+    _inbox_keeps_other_chats = True
 
     def __init__(self) -> None:
         self._webhook_url: str = ""
@@ -146,7 +170,6 @@ class SynologyChatChannelBackend(ToolMethodBackend):
         self._lazy_muse: bool = False
         self._wire_lock = threading.Lock()
         self._surrogate: str = ""
-        self._message_queue: queue.Queue[dict[str, Any]] = queue.Queue()
         self._webhook_server: ThreadedHTTPServer | None = None
         self._webhook_thread: threading.Thread | None = None
         self._send_lock = threading.Lock()
@@ -227,6 +250,11 @@ class SynologyChatChannelBackend(ToolMethodBackend):
         vault credential is never revived into it.  No network round
         trip happens here.
 
+        The stored URL is read, its token moved to the vault and the URL
+        scrubbed under the config's lock: a configuration that another
+        agent saves meanwhile lands whole before all of it or whole
+        after it, never between the token's enrollment and the scrub.
+
         Returns:
             True when the backend is usable (boundary-wired or
             tokenless-legacy); False on a missing/invalid config.
@@ -243,49 +271,54 @@ class SynologyChatChannelBackend(ToolMethodBackend):
             store_credentials,
         )
 
-        cfg = _config.load_metadata() or {}
-        webhook_url = str(cfg.get("webhook_url") or "")
-        if not webhook_url:
+        if not _config.path.exists():  # no lock file is made for a config that is gone
             self._connection_info = "No Synology Chat config found."
             return False
-        # Validate before any credential state changes: a malformed
-        # legacy URL must not auto-migrate the token into a host scope
-        # Sentinel can never match, nor scrub it from the stored URL.
-        if not valid_http_url(webhook_url):
-            self._connection_info = (
-                f"Synology webhook URL {webhook_url!r} is not a valid http(s):// URL; "
-                "fix config.json and reconnect."
-            )
-            return False
-        self._token = str(cfg.get("token") or "")
-        embedded = _embedded_token(webhook_url)
-        if embedded:
-            store_credentials(
-                "synology",
-                {"kind": "query", "param": "token", "token": embedded},
-                [],
-                hosts=origin_hosts(webhook_url),
-                insecure_hosts=insecure_origin_hosts(webhook_url),
-            )
-        elif str(cfg.get("muse") or "") != "1":
-            # A tokenless webhook URL without the Muse migration marker
-            # is explicit user intent to run without a webhook secret
-            # (a scrubbed URL always carries the marker).  Never revive
-            # a stale vault credential into it.
-            self._wire_direct(webhook_url)
-            return True
-        handle = mint_surrogate("synology")
-        if handle is None:
-            # The marker says the webhook token was moved to the vault;
-            # with the vault entry gone there is no credential, so no
-            # request may leave on the direct path.
-            self._connection_info = (
-                "Synology webhook token missing from the Muse vault; "
-                "reauthentication required (authenticate_synology with the "
-                "webhook URL including its token)."
-            )
-            return False
-        _scrub_config_webhook_token()
+        self._sign_in = sign_in_id(_config)  # read first: a later replacement makes it stale
+        with config_file_lock(_config.path):
+            cfg = _config.load_metadata() or {}
+            webhook_url = str(cfg.get("webhook_url") or "")
+            if not webhook_url:
+                self._connection_info = "No Synology Chat config found."
+                return False
+            # Validate before any credential state changes: a malformed
+            # legacy URL must not auto-migrate the token into a host scope
+            # Sentinel can never match, nor scrub it from the stored URL.
+            if not valid_http_url(webhook_url):
+                self._connection_info = (
+                    f"Synology webhook URL {webhook_url!r} is not a valid http(s):// URL; "
+                    "fix config.json and reconnect."
+                )
+                return False
+            self._token = str(cfg.get("token") or "")
+            embedded = _embedded_token(webhook_url)
+            if embedded:
+                store_credentials(
+                    "synology",
+                    {"kind": "query", "param": "token", "token": embedded},
+                    [],
+                    hosts=origin_hosts(webhook_url),
+                    insecure_hosts=insecure_origin_hosts(webhook_url),
+                )
+            elif str(cfg.get("muse") or "") != "1":
+                # A tokenless webhook URL without the Muse migration marker
+                # is explicit user intent to run without a webhook secret
+                # (a scrubbed URL always carries the marker).  Never revive
+                # a stale vault credential into it.
+                self._wire_direct(webhook_url)
+                return True
+            handle = mint_surrogate("synology")
+            if handle is None:
+                # The marker says the webhook token was moved to the vault;
+                # with the vault entry gone there is no credential, so no
+                # request may leave on the direct path.
+                self._connection_info = (
+                    "Synology webhook token missing from the Muse vault; "
+                    "reauthentication required (authenticate_synology with the "
+                    "webhook URL including its token)."
+                )
+                return False
+            _scrub_config_webhook_token()
         self._surrogate = handle.token
         self._http = MuseBoundarySession("synology")
         self._muse = True
@@ -301,6 +334,7 @@ class SynologyChatChannelBackend(ToolMethodBackend):
             if not self._wire_muse():
                 return False
         else:
+            self._sign_in = sign_in_id(_config)  # read first: a later replacement makes it stale
             cfg = _config.load()
             if not cfg:  # pragma: no branch
                 self._connection_info = "No Synology Chat config found."
@@ -313,13 +347,27 @@ class SynologyChatChannelBackend(ToolMethodBackend):
         """Start the outgoing webhook HTTP server on *port* (0 = OS-assigned).
 
         On success ``connection_info`` names the port actually bound.
+        A call whose length is missing, malformed or absurd is refused
+        before any of its body is read (a negative one used to be read
+        until the sender closed), and so is a body the sender did not
+        send whole.
         """
         backend = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self) -> None:
-                length = int(self.headers.get("Content-Length", 0))
-                body = self.rfile.read(length)
+                length = announced_length(self)
+                if length is None or length > _MAX_BODY_BYTES:
+                    self.send_response(400 if length is None else 413)
+                    self.end_headers()
+                    drain_request_body(self, length)  # lets the sender read the status
+                    return
+                body = read_body(self, length)
+                if body is None:
+                    self.send_response(400)
+                    self.end_headers()
+                    return
+                kept = True
                 try:
                     params = parse_qs(body.decode("utf-8"))
                     if "payload" in params:
@@ -328,18 +376,22 @@ class SynologyChatChannelBackend(ToolMethodBackend):
                         payload = {k: v[0] for k, v in params.items()}
                     token = str(payload.get("token", ""))
                     if not backend._token or token == backend._token:  # pragma: no branch
-                        backend._message_queue.put(
+                        kept = keep_message(
+                            _config,
                             {
                                 "ts": str(payload.get("timestamp", "")),
                                 "user": str(payload.get("user_id", "")),
                                 "username": str(payload.get("username", "")),
                                 "text": str(payload.get("text", "")),
                                 "channel_id": str(payload.get("channel_id", "")),
-                            }
+                            },
+                            _MAX_INBOX_MESSAGES,
+                            backend._sign_in,
                         )
                 except Exception:
                     pass
-                self.send_response(200)
+                # Acknowledged only once the message is in the inbox file.
+                self.send_response(200 if kept else 503)
                 self.end_headers()
 
             def log_message(self, *args: Any) -> None:  # type: ignore[override]
@@ -360,20 +412,6 @@ class SynologyChatChannelBackend(ToolMethodBackend):
         bound = self._webhook_server.server_address[1]
         self._connection_info = f"Synology Chat configured (webhook port {bound})"
         return True
-
-    def poll_messages(
-        self, channel_id: str, oldest: str, limit: int = 10
-    ) -> tuple[list[dict[str, Any]], str]:
-        """Drain the webhook message queue.
-
-        Drained messages not matching ``channel_id`` are discarded.
-        """
-        messages = drain_queue_messages(
-            self._message_queue,
-            limit=limit,
-            keep=lambda msg: not channel_id or msg.get("channel_id") == channel_id,
-        )
-        return messages, oldest
 
     def send_message(self, channel_id: str, text: str, thread_ts: str = "") -> None:
         """Send a Synology Chat message via the incoming webhook.
@@ -469,9 +507,15 @@ def _muse_authenticate(
     never leaves this machine, so it stays in the config.  A webhook URL
     with no embedded token has no secret to protect: it is stored as-is
     on the legacy direct path and any stale vault credential is cleared
-    so it cannot be revived into the new URL.  On failure the pre-call
-    config is restored.  Like the legacy tool, no validation request is
-    sent — an incoming webhook has no read endpoint.
+    so it cannot be revived into the new URL.  Either way the file and
+    the vault change as one enrollment under the config's lock
+    (:func:`enroll_credential`): a failed one leaves the configuration
+    that was stored before it, and one that another agent makes
+    meanwhile, or a clear, lands whole before or after it
+    (:func:`.sign_in_change`).  What was received for another webhook
+    URL does not stay in the inbox.  Like
+    the legacy tool, no validation request is sent — an incoming webhook
+    has no read endpoint.
 
     Args:
         backend: The agent's Synology backend to (re)wire.
@@ -481,19 +525,12 @@ def _muse_authenticate(
     Returns:
         JSON string with the configuration result.
     """
-    import contextlib
-    import os
-
     from kiss.agents.third_party_agents.muse_auth._common import (
         insecure_origin_hosts,
         origin_hosts,
         strip_url_query_param,
         valid_credential_value,
         valid_http_url,
-    )
-    from kiss.agents.third_party_agents.muse_auth.client import (
-        clear_credentials,
-        store_credentials,
     )
 
     if not valid_http_url(webhook_url):
@@ -511,46 +548,38 @@ def _muse_authenticate(
                 "control characters or stray whitespace; regenerate the webhook and retry.",
             }
         )
-    stored_url = strip_url_query_param(webhook_url, "token") if embedded else webhook_url
+    cfg = {"webhook_url": strip_url_query_param(webhook_url, "token") if embedded else webhook_url}
+    if embedded:
+        cfg["muse"] = "1"
+    if outgoing_token:
+        cfg["token"] = outgoing_token
     try:
-        prev_raw: str | None = _config.path.read_text()
-    except OSError:
-        prev_raw = None
-    try:
-        cfg = {"webhook_url": stored_url}
-        if embedded:
-            cfg["muse"] = "1"
-        if outgoing_token:
-            cfg["token"] = outgoing_token
-        _config.save(cfg)
-        if embedded:
-            store_credentials(
-                "synology",
-                {"kind": "query", "param": "token", "token": embedded},
-                [],
-                hosts=origin_hosts(webhook_url),
-                insecure_hosts=insecure_origin_hosts(webhook_url),
-            )
-        else:
-            # Explicit tokenless configuration: drop any stale vault
-            # credential instead of letting a later wire revive it into
-            # the new URL.
-            clear_credentials("synology")
-        if backend._wire_muse():  # pragma: no branch - config was just saved
+        with sign_in_change(_config):
+            stored = str((_config.load_metadata() or {}).get("webhook_url") or "")
+            if embedded:
+                enroll_credential(
+                    _config.path,
+                    cfg,
+                    "synology",
+                    {"kind": "query", "param": "token", "token": embedded},
+                    hosts=origin_hosts(webhook_url),
+                    insecure_hosts=insecure_origin_hosts(webhook_url),
+                )
+            else:
+                # Explicit tokenless configuration: drop any stale vault
+                # credential instead of letting a later wire revive it into
+                # the new URL.
+                enroll_credential(_config.path, cfg, "synology", None)
+            if strip_url_query_param(stored, "token") != cfg["webhook_url"]:
+                drop_account_inbox(_config)
+            # The wiring takes the config's lock itself, which is not reentrant.
+            wired = backend._wire_muse()
+        if wired:  # pragma: no branch - config was just saved
             return json.dumps({"ok": True, "message": "Synology Chat configured (Muse-auth)."})
         return json.dumps(  # pragma: no cover - defense in depth
             {"ok": False, "error": backend._connection_info}
         )
     except Exception as e:
-        # Restore the pre-call config so a failed enrollment leaves no
-        # half-migrated state.  The restored bytes are exactly what was
-        # already on disk, so no new secret lands in the file.
-        with contextlib.suppress(Exception):
-            if prev_raw is None:
-                _config.clear()
-            else:
-                _config.path.write_text(prev_raw)
-                os.chmod(_config.path, 0o600)
         return json.dumps({"ok": False, "error": str(e)})
 
 
@@ -570,6 +599,7 @@ class SynologyChatAgent(BaseChannelAgent):
             # once migrated.
             self._backend._lazy_muse = True
             return
+        self._backend._sign_in = sign_in_id(_config)
         cfg = _config.load()
         if cfg:  # pragma: no branch
             self._backend._webhook_url = cfg["webhook_url"]
@@ -626,9 +656,15 @@ class SynologyChatAgent(BaseChannelAgent):
 
             if muse_auth_enabled():
                 return _muse_authenticate(agent._backend, webhook_url.strip(), token.strip())
-            agent._backend._webhook_url = webhook_url.strip()
-            agent._backend._token = token.strip()
-            _config.save({"webhook_url": webhook_url.strip(), "token": token.strip()})
+            with sign_in_change(_config):  # saved and published as one step
+                replace_sign_in(
+                    _config,
+                    {"webhook_url": webhook_url.strip(), "token": token.strip()},
+                    "webhook_url",
+                )
+                agent._backend._webhook_url = webhook_url.strip()
+                agent._backend._token = token.strip()
+                agent._backend._sign_in = sign_in_id(_config)
             return json.dumps({"ok": True, "message": "Synology Chat configured."})
 
         def clear_synology_auth() -> str:
@@ -637,18 +673,15 @@ class SynologyChatAgent(BaseChannelAgent):
             Returns:
                 Status message.
             """
-            _config.clear()
-            agent._backend._webhook_url = ""
-            agent._backend._token = ""
-            agent._backend._surrogate = ""
-            agent._backend._http = requests
-            agent._backend._muse = False
-            from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
-
-            if muse_auth_enabled():
-                from kiss.agents.third_party_agents.muse_auth.client import clear_credentials
-
-                clear_credentials("synology")
+            with sign_in_change(_config):  # no setup lands between file, vault and inbox
+                clear_enrollment(_config.path, "synology")
+                drop_account_inbox(_config)
+                agent._backend._webhook_url = ""
+                agent._backend._token = ""
+                agent._backend._surrogate = ""
+                agent._backend._http = requests
+                agent._backend._muse = False
+                agent._backend._sign_in = sign_in_id(_config)
             return "Synology Chat configuration cleared."
 
         return [check_synology_auth, authenticate_synology, clear_synology_auth]
@@ -664,6 +697,7 @@ def _make_backend() -> SynologyChatChannelBackend:
             return backend
         print("Not configured. Run: kiss-synology -t 'authenticate'")
         sys.exit(1)
+    backend._sign_in = sign_in_id(_config)
     cfg = _config.load()
     if not cfg:  # pragma: no branch
         print("Not configured. Run: kiss-synology -t 'authenticate'")

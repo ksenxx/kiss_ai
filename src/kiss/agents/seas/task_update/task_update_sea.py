@@ -6,14 +6,14 @@
 
 ``/task_update <task_id>`` in the chat runs it as a sub-task through
 ``run_agent`` (see :mod:`kiss.agents.sorcar.sea_commands`).  (The
-task-info panel's periodic task update is the ``/ask`` agent's answer,
+task-info panel's periodic task update is the ``/eta`` agent's answer,
 see :mod:`kiss.server.task_update`; :data:`PROMPT_TEMPLATE` still
 identifies the rows of the releases in which this agent produced it.)
 
 The agent reads the task's persisted transcript (``$KISS_HOME/history.db``)
 through the :func:`task_transcript` tool defined here (a thin wrapper
 over :func:`kiss.agents.sorcar.task_digest.transcript_page`) and
-answers :data:`PROMPT_TEMPLATE` with a short markdown progress report.
+answers with a short markdown progress report.
 """
 
 from __future__ import annotations
@@ -89,18 +89,6 @@ class TaskUpdateSea(WorkerSea):
         return tools + [task_transcript]
 
 
-def build_prompt(task_id: str) -> str:
-    """Return the agent's prompt for *task_id* (:data:`PROMPT_TEMPLATE`).
-
-    Args:
-        task_id: The ``task_history`` row id of the task to report on.
-
-    Returns:
-        The filled-in prompt text.
-    """
-    return PROMPT_TEMPLATE.format(task_id=task_id)
-
-
 def task_transcript(task_id: str, start: int = 0, count: int = 150) -> str:
     """Return a page of the digested transcript of a Sorcar task.
 
@@ -121,8 +109,13 @@ def task_transcript(task_id: str, start: int = 0, count: int = 150) -> str:
         ``start + count - 1``, and a line telling how many entries
         remain; or an error line when no task has that id.
     """
-    from kiss.agents.sorcar.task_digest import transcript_page
+    from kiss.agents.sorcar.task_digest import no_task, transcript_page
+    from kiss.server import access
 
+    # The model chose the id: a task the session's user may not read is none to it.
+    task_id = str(task_id or "").strip()
+    if not access.caller_reads(task_id):
+        return no_task(task_id)
     return transcript_page(task_id, start, count)
 
 

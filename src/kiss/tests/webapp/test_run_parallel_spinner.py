@@ -121,6 +121,13 @@ function renderChatMachine() { calls.push('renderChatMachine'); }
 // field that setRunningState locks while the chat runs; spied like
 // the others.
 function renderChatWorkDir() { calls.push('renderChatWorkDir'); }
+// Collaborator added when compact mode began following the running
+// state of the tab on screen; spied like the others.
+function syncCompactMode() { calls.push('syncCompactMode'); }
+// Collaborator added when the Chats list began marking the running
+// task of the chat on screen; spied like the others.
+const metaShownSettings = null;
+function reportVisibleTask(s) { calls.push('reportVisibleTask'); }
 
 """
         + set_running_state_src

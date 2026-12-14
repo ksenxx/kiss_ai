@@ -11,23 +11,30 @@ agent on the other learned.
 
 These tests run the real script against a sandbox "remote": a fake ``ssh`` on
 ``PATH`` executes the remote half locally with ``HOME`` pointed at another
-directory, and a fake ``scp`` copies into that directory.  The pages are real
-memory pages (written and read back through :class:`MemoryDir`) and the vector
-index is the real one, so what is checked is what a deploy does.
+directory.  The pages are real memory pages (written and read back through
+:class:`MemoryDir`) and the vector index is the real one, so what is checked
+is what a deploy does.  The test of two syncs at once runs through the real
+``ssh`` client and a private ``sshd`` as well (:meth:`Sandbox.log_in_to`).
 """
 
 from __future__ import annotations
 
 import errno
+import getpass
 import json
 import os
 import re
+import shlex
+import shutil
+import signal
 import stat
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -37,10 +44,13 @@ from kiss.core.memoryfield.index import VectorIndex, hashed_embedding
 from kiss.core.memoryfield.pages import MemoryDir
 from kiss.scripts import merge_memory_pages
 from kiss.tests.conftest import is_root, posix_only
+from kiss.tests.ssh_server import SSHD, SshServer, start_sshd
 
 ROOT = Path(__file__).resolve().parents[4]
 SCRIPT = ROOT / "scripts" / "sync-memory.sh"
 MERGE = ROOT / "src" / "kiss" / "scripts" / "merge_memory_pages.py"
+# The real client, for the test that logs in to a private sshd with it.
+REAL_SSH = shutil.which("ssh") or ""
 
 pytestmark = posix_only("drives the bash sync-memory.sh with a bash ssh stand-in")
 
@@ -56,12 +66,6 @@ done
 shift                       # drop the user@host argument
 export HOME="$REMOTE_HOME"
 exec bash -c "$*"
-"""
-
-# scp -q SRC user@host:.kiss/  ->  a copy under the remote's HOME.
-FAKE_SCP = """#!/bin/bash
-while [[ "${1:-}" == -* ]]; do shift; done
-exec cp "$1" "$REMOTE_HOME/${2#*:}"
 """
 
 # An ssh whose connection drops: exit status 255, like the real client.
@@ -86,10 +90,10 @@ class Sandbox:
         self.local_mem = self.local_home / ".kiss" / "memories"
         self.remote_mem = self.remote_home / ".kiss" / "memories"
         self.bindir = tmp / "bin"
+        self.target = "me@fakehost"
         for directory in (self.local_home / ".kiss", self.remote_home / ".kiss", self.bindir):
             directory.mkdir(parents=True)
         self.install("ssh", FAKE_SSH)
-        self.install("scp", FAKE_SCP)
 
     def install(self, name: str, text: str) -> None:
         """Put an executable stub named *name* on the sandbox PATH."""
@@ -97,8 +101,36 @@ class Sandbox:
         path.write_text(text)
         path.chmod(path.stat().st_mode | stat.S_IXUSR)
 
-    def run(self) -> subprocess.CompletedProcess[str]:
-        """Run the real sync-memory.sh against the sandbox remote."""
+    def log_in_to(self, server: SshServer) -> None:
+        """Reach the remote through the real ``ssh`` client and *server*, not the stand-in.
+
+        The script gives the client no option, so the ones a login to the
+        test server takes (its port, and the key and known-hosts file of
+        ``server.config``) come from a wrapper on ``PATH`` that runs the
+        real client with them.  The sessions' ``HOME`` is the server's.
+        """
+        self.target = f"{getpass.getuser()}@{server.host}"
+        self.install(
+            "ssh",
+            f"#!/bin/bash\nexec {shlex.quote(REAL_SSH)} -F {shlex.quote(str(server.config))}"
+            f' -p {server.port} -o BatchMode=yes -o StrictHostKeyChecking=no "$@"\n',
+        )
+
+    def run(self, script: Path = SCRIPT) -> subprocess.CompletedProcess[str]:
+        """Run the real sync-memory.sh (or the copy *script*) against the sandbox remote."""
+        sync = self.start(script)
+        try:
+            stdout, stderr = sync.communicate()
+        finally:
+            stop([sync])
+        return subprocess.CompletedProcess(sync.args, sync.returncode, stdout, stderr)
+
+    def start(self, script: Path = SCRIPT) -> subprocess.Popen[str]:
+        """Start sync-memory.sh against the sandbox remote, in a session of its own (:func:`stop`).
+
+        Args:
+            script: The script to run: the real one, or a copy in another checkout.
+        """
         env = dict(os.environ)
         env.update(
             {
@@ -109,13 +141,36 @@ class Sandbox:
                 "KISS_HOME": str(self.local_home / ".kiss"),
             }
         )
-        return subprocess.run(
-            ["bash", str(SCRIPT), "me@fakehost"],
+        return subprocess.Popen(
+            ["bash", str(script), self.target],
             env=env,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            check=False,
+            start_new_session=True,
         )
+
+
+def wait_until(ready: Callable[[], object], running: list[subprocess.Popen[str]]) -> None:
+    """Poll until *ready* holds; fail when one of *running* ends first, or after a minute.
+
+    A minute is as long as a merge itself waits for a lock: a child that is
+    alive and has not got as far as *ready* by then is stalled.
+    """
+    deadline = time.monotonic() + 60
+    while not ready():
+        for process in running:
+            assert process.poll() is None, process.communicate(timeout=30)
+        assert time.monotonic() < deadline, f"{ready} did not hold within a minute"
+        time.sleep(0.01)
+
+
+def stop(processes: list[subprocess.Popen[str]]) -> None:
+    """Kill what still runs of *processes*, each with the session it leads, and reap it."""
+    for process in processes:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+        process.wait(timeout=30)
 
 
 @pytest.fixture
@@ -203,7 +258,9 @@ def test_domain_memories_travel_with_the_general_memory(box: Sandbox) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
     for mem in (box.local_mem, box.remote_mem):
         assert MemoryDir(mem / "kiss").page_names() == [
-            "clash", "laptop-repo-fact", "server-repo-fact",
+            "clash",
+            "laptop-repo-fact",
+            "server-repo-fact",
         ]
         assert MemoryDir(mem).page_names() == ["general-fact"]
     assert MemoryDir(box.remote_mem / "kiss").read("clash").body.strip() == "server view"
@@ -346,17 +403,23 @@ def test_a_transfer_that_breaks_leaves_both_memories_as_they_were(box: Sandbox) 
     assert "Could not merge this machine's pages into me@fakehost:" in result.stdout
     assert MemoryDir(box.local_mem).page_names() == ["a"]
     assert MemoryDir(box.remote_mem).page_names() == ["b"]
-    assert not (box.remote_home / ".kiss" / "memories.incoming").exists()
+    assert not list((box.remote_home / ".kiss").glob("memories.incoming*"))
 
 
 def test_the_helper_that_cannot_be_copied_stops_the_push(box: Sandbox) -> None:
     """Without merge_memory_pages.py on the remote, nothing is sent there."""
     MemoryDir(box.local_mem).write("a", "aa")
-    box.install("scp", "#!/bin/bash\nexit 1\n")
+    box.install(
+        "ssh",
+        FAKE_SSH.replace(
+            'exec bash -c "$*"', 'case "$*" in *"cat > "*) exit 1 ;; esac\nexec bash -c "$*"'
+        ),
+    )
     result = box.run()
     assert result.returncode == 1
     assert "Could not copy merge_memory_pages.py to me@fakehost" in result.stdout
     assert not box.remote_mem.exists()
+    assert not list((box.remote_home / ".kiss").glob("memories.incoming*"))
 
 
 def test_a_remote_answering_nonsense_for_its_home_directory_stops_the_run(
@@ -398,40 +461,130 @@ def test_paths_with_spaces_and_apostrophes_survive_the_remote_command_line(
     assert MemoryDir(remote_dir).page_names() == ["a", "b"]
 
 
-def test_a_memory_kept_where_the_sync_stages_its_pages_is_refused_untouched(
-    box: Sandbox,
+def staged(kiss_dir: Path, page: str) -> list[Path]:
+    """The copies of *page* that pushes under way have unpacked under the remote's *kiss_dir*."""
+    return list(kiss_dir.glob(f"memories.incoming*/pages/{page}"))
+
+
+BOTH_TRANSPORTS = pytest.mark.parametrize(
+    "through_sshd",
+    [
+        False,
+        pytest.param(
+            True, marks=pytest.mark.skipif(not (SSHD and REAL_SSH), reason="no sshd or ssh here")
+        ),
+    ],
+    ids=["stand-in", "sshd"],
+)
+
+
+def private_sshd(box: Sandbox, *others: Sandbox) -> SshServer:
+    """Start an ``sshd`` of the test's own and send *box* and *others* through it by the real ssh.
+
+    Its sessions have *box*'s remote home as ``HOME``, checked by a login
+    before anything is synced there: it lands in the sandbox, not in this
+    user's home.  The caller stops the server.
+    """
+    server = start_sshd(box.tmp / "sshd", None, home=box.remote_home)
+    try:
+        for laptop in (box, *others):
+            laptop.log_in_to(server)
+        login = subprocess.run(
+            [str(box.bindir / "ssh"), box.target, 'printf %s "$HOME"'],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        assert login.stdout == str(box.remote_home), login.stderr
+    except BaseException:
+        server.stop()
+        raise
+    return server
+
+
+@BOTH_TRANSPORTS
+def test_two_syncs_sending_to_one_machine_each_merge_their_own_pages(
+    box: Sandbox, through_sshd: bool
 ) -> None:
-    """The scratch directory is removed wholesale, so a memory there is refused, not deleted."""
-    remote_dir = box.remote_home / ".kiss" / "memories.incoming"
-    (box.remote_home / ".kiss" / "config.json").write_text(
-        json.dumps({"memory_dir": str(remote_dir)})
-    )
-    MemoryDir(remote_dir).write("precious", "must survive")
+    """Every run unpacks into a scratch directory of its own on the remote, and removes only that.
+
+    All runs shared ``~/.kiss/memories.incoming``, which each emptied before
+    it unpacked: a second laptop's sync replaced the pages the first had sent
+    while the first's merge waited for the memory's lock -- held here, as by
+    an agent writing a page -- and the first then merged the second's pages
+    for its own.  Its newer ``note`` never arrived, and it still reported the
+    two memories in sync.
+
+    They shared ``~/.kiss/merge_memory_pages.py`` as well, which each copied
+    there before it ran it: the second's copy emptied the script the first was
+    starting, and an empty script merges nothing and fails nothing (the next
+    test).  That moment cannot be held open here; what is checked is that a
+    run leaves nothing in the place the runs share.
+
+    Once with the stand-in ``ssh`` and once through the real client and a
+    private ``sshd``: the remote half then runs as in a deploy, in a login
+    of its own with the system's ``python3``.
+
+    Inside one merge, the moment between comparing a page and copying it
+    cannot be held open without a test double; the merge copies the bytes it
+    compared (``merge_memory_pages.read_file``).
+    """
+    kiss_dir = box.remote_home / ".kiss"
+    write(box.remote_mem, "note", "v2", "2026-01-02T00:00:00Z")
+    write(box.local_mem, "note", "v3", "2026-01-03T00:00:00Z")
+    second = Sandbox(box.tmp / "second")
+    second.remote_home = box.remote_home
+    write(second.local_mem, "from-second", "page", "2026-01-01T00:00:00Z")
+    server = private_sshd(box, second) if through_sshd else None
+    syncs: list[subprocess.Popen[str]] = []
+    try:
+        with exclusive_file_lock(Path(f"{box.remote_mem}.lock"), timeout=5.0):
+            for laptop, sent in ((box, "note.md"), (second, "from-second.md")):
+                syncs.append(laptop.start())
+                wait_until(partial(staged, kiss_dir, sent), syncs)
+        outputs = [sync.communicate(timeout=120) for sync in syncs]
+    finally:
+        stop(syncs)
+        if server is not None:
+            server.stop()
+    assert [sync.returncode for sync in syncs] == [0, 0], outputs
+    assert MemoryDir(box.remote_mem).read("note").body.strip() == "v3"
+    assert MemoryDir(box.remote_mem).page_names() == ["from-second", "note"]
+    assert sorted(path.name for path in kiss_dir.iterdir()) == ["memories", "memories.lock"]
+
+
+@BOTH_TRANSPORTS
+def test_a_merge_that_reports_nothing_is_not_a_sync(box: Sandbox, through_sshd: bool) -> None:
+    """A merge script that ends without its count line has merged nothing, whatever its status.
+
+    An empty ``merge_memory_pages.py`` runs without an error and prints
+    nothing: the sync announced ``This machine's memory: .`` and that both
+    machines hold the same pages.  It is what a run found on the remote
+    while another run's copy of the script was under way; here the script of
+    the checkout the sync runs from is empty, so both passes meet it -- the
+    remote one through the stand-in ``ssh`` and through a real login.
+    """
+    scripts = box.tmp / "checkout" / "src" / "kiss" / "scripts"
+    scripts.mkdir(parents=True)
+    (scripts / MERGE.name).write_text("")
+    (box.tmp / "checkout" / "scripts").mkdir()
+    sync = Path(shutil.copy(SCRIPT, box.tmp / "checkout" / "scripts"))
     MemoryDir(box.local_mem).write("a", "aa")
-    result = box.run()
+    MemoryDir(box.remote_mem).write("b", "bb")
+    server = private_sshd(box) if through_sshd else None
+    try:
+        result = box.run(sync)
+    finally:
+        if server is not None:
+            server.stop()
     assert result.returncode == 1
-    assert "which this sync uses as its scratch directory" in result.stderr
-    assert MemoryDir(remote_dir).page_names() == ["precious"]
+    assert f"Could not merge {box.target}'s pages into" in result.stdout
+    assert f"Could not merge this machine's pages into {box.target}:" in result.stdout
+    assert "not in sync yet" in result.stderr
     assert MemoryDir(box.local_mem).page_names() == ["a"]
-    # The same for a memory below it.
-    (box.remote_home / ".kiss" / "config.json").write_text(
-        json.dumps({"memory_dir": str(remote_dir / "deeper")})
-    )
-    MemoryDir(remote_dir / "deeper").write("deep", "must survive too")
-    assert box.run().returncode == 1
-    assert MemoryDir(remote_dir / "deeper").page_names() == ["deep"]
-    # And for the same directory under other spellings: a ``.`` component,
-    # and a symlink to it.
-    (box.remote_home / ".kiss" / "link-to-incoming").symlink_to(remote_dir)
-    for alias in (
-        str(box.remote_home / ".kiss" / "." / "memories.incoming"),
-        str(box.remote_home / ".kiss" / "link-to-incoming"),
-    ):
-        (box.remote_home / ".kiss" / "config.json").write_text(json.dumps({"memory_dir": alias}))
-        result = box.run()
-        assert result.returncode == 1, alias
-        assert "which this sync uses as its scratch directory" in result.stderr, alias
-        assert MemoryDir(remote_dir).page_names() == ["precious"], alias
+    assert MemoryDir(box.remote_mem).page_names() == ["b"]
+    assert not list((box.remote_home / ".kiss").glob("memories.incoming*"))
 
 
 def test_a_relative_memory_dir_on_the_remote_is_refused_with_advice(box: Sandbox) -> None:
@@ -468,7 +621,8 @@ def test_a_page_deleted_on_one_machine_is_deleted_on_the_other(box: Sandbox) -> 
     # The tombstones are on both machines now, so a third one learns of the deletions too.
     for mem in (box.local_mem, box.remote_mem):
         assert sorted(p.name for p in (mem / ".tombstones").iterdir()) == [
-            "wrong-here", "wrong-there",
+            "wrong-here",
+            "wrong-there",
         ]
     # ``kept 2``: the unchanged page, and the deleted one held out by this machine's tombstone.
     assert "This machine's memory: added 0 updated 0 kept 2 conflicts 0 removed 1" in result.stdout
@@ -724,7 +878,7 @@ def test_merge_compares_bytes_so_line_endings_count(tmp_path: Path) -> None:
     sys.platform != "darwin", reason="needs a file the owner cannot replace: chflags uchg"
 )
 def test_merge_leaves_no_scratch_file_when_a_page_cannot_be_replaced(tmp_path: Path) -> None:
-    """A rename that fails after the copy takes the ``*.md.incoming`` scratch file away again.
+    """A rename that fails after the copy takes the ``*.incoming`` scratch file away again.
 
     The only way to make the rename fail once the copy into the same directory
     succeeded, without a test double, is a file the owner may not replace: the
@@ -758,12 +912,13 @@ def test_merge_of_a_missing_source_creates_nothing(tmp_path: Path) -> None:
 
 
 def merge_in_background(source: Path, dest: Path) -> subprocess.Popen[str]:
-    """Start the merge script the way the sync runs it, without waiting for it."""
+    """Start the merge script the way the sync runs it, without waiting for it (:func:`stop`)."""
     return subprocess.Popen(
         [sys.executable, str(MERGE), str(source), str(dest)],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        start_new_session=True,
     )
 
 
@@ -853,8 +1008,10 @@ def locked_by_another_process(lock: Path) -> bool:
     ("domains", "held_first"),
     [
         # Domains ``a`` and ``z`` lead to the same two directories, the other way round.
-        ({"dst1": {"a": "one", "m": "zzz", "z": "two"}, "dst2": {"a": "two", "z": "one"}},
-         ("one", "two")),
+        (
+            {"dst1": {"a": "one", "m": "zzz", "z": "two"}, "dst2": {"a": "two", "z": "one"}},
+            ("one", "two"),
+        ),
         # Each memory is a domain memory of the other: here the memories' own locks cross.
         ({"dst1": {"m": "zzz", "z": "dst2"}, "dst2": {"z": "dst1"}}, ("dst1", "dst2")),
     ],
@@ -880,17 +1037,215 @@ def test_two_merges_take_the_locks_they_share_in_one_order(
         with exclusive_file_lock(tmp_path / "zzz.lock", timeout=5.0):
             for dst, held in zip(domains, held_first):
                 merges.append(merge_in_background(tmp_path / f"src-{dst}", tmp_path / dst))
-                while not locked_by_another_process(tmp_path / f"{held}.lock"):
-                    assert merges[-1].poll() is None, merges[-1].communicate()
-                    time.sleep(0.01)
+                wait_until(partial(locked_by_another_process, tmp_path / f"{held}.lock"), merges)
         outputs = [script.communicate(timeout=30) for script in merges]
     finally:
-        for script in merges:
-            script.kill()
+        stop(merges)
     assert outputs == [
         (f"added {len(targets)} updated 0 kept 0 conflicts 0 removed 0\n", "")
         for targets in domains.values()
     ]
+
+
+@pytest.mark.parametrize(
+    "meanwhile", ["the source gets a domain memory", "an alias is retargeted", "a link appears"]
+)
+def test_merge_writes_only_into_the_directories_it_locked(tmp_path: Path, meanwhile: str) -> None:
+    """What a merge writes into is what it took the locks of before it waited, or nothing.
+
+    The merge listed the source's domain memories and resolved the
+    destination's to take their locks, waited, and then listed and resolved
+    again to write.  ``zzz``, locked here before the merge starts, holds it
+    between the two with the lock of ``dom`` taken.  Meanwhile one of:
+
+    * the source gets a domain memory ``late``, which the merge leaves out;
+    * the alias ``dom`` is pointed from ``one`` at another directory, ``two``;
+    * ``dom``, a directory of the destination's own -- there was none until
+      the merge made it -- gives way to a link to ``two``.
+
+    The locks of ``late`` and ``two`` are held here to the end, as by agents
+    writing there; the merge wrote into ``late`` and, through the link that
+    appeared, into ``two`` without them.  A destination whose names lead
+    elsewhere after the wait is refused whole: the directory locked is no
+    longer the one the memory names.
+    """
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    for name in ("dst", "one", "two", "zzz"):
+        (tmp_path / name).mkdir()
+    (dst / "m").symlink_to(tmp_path / "zzz", target_is_directory=True)
+    held = dst / "dom.lock"
+    if meanwhile != "a link appears":
+        (dst / "dom").symlink_to(tmp_path / "one", target_is_directory=True)
+        held = tmp_path / "one.lock"
+    for name in ("dom", "m"):
+        write(src / name, "memo", "page", "2026-01-02T00:00:00Z")
+    merges: list[subprocess.Popen[str]] = []
+    with (
+        exclusive_file_lock(tmp_path / "two.lock", timeout=5.0),
+        exclusive_file_lock(dst / "late.lock", timeout=5.0),
+    ):
+        try:
+            with exclusive_file_lock(tmp_path / "zzz.lock", timeout=5.0):
+                merges.append(merge_in_background(src, dst))
+                wait_until(partial(locked_by_another_process, held), merges)
+                if meanwhile == "the source gets a domain memory":
+                    write(src / "late", "memo", "page", "2026-01-02T00:00:00Z")
+                else:
+                    if (dst / "dom").is_symlink():
+                        (dst / "dom").unlink()
+                    elif (dst / "dom").exists():
+                        (dst / "dom").rmdir()
+                    (dst / "dom").symlink_to(tmp_path / "two", target_is_directory=True)
+            stdout, stderr = merges[0].communicate(timeout=30)
+        finally:
+            stop(merges)
+        written = sorted(str(path.relative_to(tmp_path)) for path in tmp_path.glob("*/memo.md"))
+        if meanwhile == "the source gets a domain memory":
+            assert stdout == "added 2 updated 0 kept 0 conflicts 0 removed 0\n", stderr
+            assert written == ["one/memo.md", "zzz/memo.md"] and not (dst / "late").exists()
+        else:
+            assert merges[0].returncode == 1, stdout
+            assert f"{dst / 'dom'} leads to {tmp_path / 'two'} now" in stderr
+            assert written == []
+
+
+def test_merge_refuses_a_domain_that_moved_after_the_locks_were_taken(tmp_path: Path) -> None:
+    """A domain memory that gave way to a link during the merge is refused when its turn comes.
+
+    The names were followed again once, when the locks had been taken.  The
+    pages before a domain memory can take long to merge after that, and a
+    domain moved away meanwhile, with a link to ``two`` in its place, had
+    its pages written into ``two`` -- whose lock is held here to the end,
+    as by an agent writing there.  The moment is held open by taking the
+    locks here and merging under them, which is all ``locked_merge`` does.
+    """
+    src, dst, two = tmp_path / "src", tmp_path / "dst", tmp_path / "two"
+    two.mkdir()
+    write(src, "a", "page", "2026-01-02T00:00:00Z")
+    write(src / "dom", "memo", "page", "2026-01-02T00:00:00Z")
+    with (
+        exclusive_file_lock(tmp_path / "two.lock", timeout=5.0),
+        merge_memory_pages.memory_locks(dst, ["dom"]) as roots,
+    ):
+        (dst / "dom").rename(tmp_path / "original")
+        (dst / "dom").symlink_to(two, target_is_directory=True)
+        with pytest.raises(OSError, match=f"{dst / 'dom'} leads to {two} now"):
+            merge_memory_pages.merge(src, roots[""], 0.0, domains=roots)
+    assert (dst / "a.md").exists()  # merged before the domain's turn, and stays
+    assert not list(tmp_path.glob("*/memo.md"))
+
+
+def test_the_time_of_an_equal_page_goes_to_the_file_that_was_read(tmp_path: Path) -> None:
+    """The later time of two equal copies goes to the page that was compared, not to its name.
+
+    The merge read the destination's page, found the incoming bytes equal
+    and then set the time by name: a page moved away in between, with a
+    link or another file left at its name, had that one take the time.  The
+    moment between the read and the timestamp cannot be held open in a
+    running merge, so the two steps the merge takes are taken here.
+    """
+    page, moved, other = tmp_path / "lesson.md", tmp_path / "moved.md", tmp_path / "other.txt"
+    for path in (page, other):
+        path.write_text("same")
+        os.utime(path, (1_000_000_000, 1_000_000_000))
+    merge_memory_pages.set_time(page, merge_memory_pages.read_file(page)[1], 1_500_000_000)
+    assert page.stat().st_mtime == 1_500_000_000
+    status = merge_memory_pages.read_file(page)[1]
+    page.rename(moved)
+    page.symlink_to(other)
+    with pytest.raises(OSError):
+        merge_memory_pages.set_time(page, status, 1_700_000_000)
+    page.unlink()
+    page.write_text("same")
+    written = page.stat().st_mtime
+    with pytest.raises(OSError, match="replaced while it was compared"):
+        merge_memory_pages.set_time(page, status, 1_700_000_000)
+    assert [path.stat().st_mtime for path in (other, moved, page)] == [
+        1_000_000_000,
+        1_500_000_000,
+        written,
+    ]
+
+
+@pytest.mark.parametrize("entry", ["pipe", "link", "dangling link"])
+def test_merge_refuses_what_is_no_regular_file_where_a_page_belongs(
+    tmp_path: Path, entry: str
+) -> None:
+    """A named pipe or a symlink at a destination page's name fails the merge and stays as it is.
+
+    Nothing writes to such a pipe, so reading it as the page it stands for
+    never returned -- for an incoming page as for an incoming deletion --
+    with the memory's locks held: every agent writing to that memory then
+    waited as well, until its own timeout.
+
+    A link is no page to the memory either, and the merge followed it: the
+    file it leads to, here one with the incoming page's bytes, was given that
+    page's time, and an incoming deletion removed the link; a dangling link
+    counted as no page at all and the incoming page took its place.
+    """
+    for incoming in ("page", "deletion"):
+        src, dst = tmp_path / f"src-{incoming}", tmp_path / f"dst-{incoming}"
+        linked = tmp_path / f"linked-{incoming}.txt"
+        dst.mkdir()
+        if entry == "pipe":
+            os.mkfifo(dst / "lesson.md")
+        else:
+            (dst / "lesson.md").symlink_to(linked)
+        if entry == "link":
+            linked.write_text(page_text("incoming", "2026-01-02T00:00:00Z"))
+            os.utime(linked, (1_000_000_000, 1_000_000_000))
+        if incoming == "page":
+            write(src, "lesson", "incoming", "2026-01-02T00:00:00Z")
+        else:
+            tombstone(src, "lesson", "2026-01-03T00:00:00Z")
+        before = os.lstat(dst / "lesson.md")
+        script = merge_in_background(src, dst)
+        try:
+            _, stderr = script.communicate(timeout=30)
+        finally:
+            stop([script])
+        assert script.returncode == 1, incoming
+        assert "not a regular file" in stderr and "lesson.md" in stderr, incoming
+        after = os.lstat(dst / "lesson.md")
+        assert (after.st_ino, after.st_mode) == (before.st_ino, before.st_mode), incoming
+        assert linked.exists() == (entry == "link"), incoming
+        assert entry != "link" or linked.stat().st_mtime == 1_000_000_000, incoming
+        assert not locked_by_another_process(Path(f"{dst}.lock")), incoming
+        assert sorted(p.name for p in dst.iterdir()) == ["lesson.md"], incoming
+
+
+def test_merge_leaves_the_files_beside_a_page_alone(tmp_path: Path) -> None:
+    """The copy of a page is staged under a name of its own, not ``<page>.md.incoming``.
+
+    A file of that name lying in the memory was written over by the staged
+    copy and gone with the rename -- or, when the rename failed (here: a
+    directory where the tombstone belongs), removed as the copy's remains.
+    """
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    write(src, "lesson", "new", "2026-01-02T00:00:00Z")
+    (src / "lesson.md").chmod(0o640)
+    write(dst, "lesson", "old", "2026-01-01T00:00:00Z")
+    (dst / "lesson.md.incoming").write_text("someone's own file")
+    # A page's file name may be as long as a file name can be: the staged copy's name
+    # was the page's with 18 characters added, which no directory takes.
+    longest = "a" * (os.pathconf(dst, "PC_NAME_MAX") - len(".md"))
+    write(src, longest, "long", "2026-01-02T00:00:00Z")
+    result = merge(src, dst)
+    assert result.stdout == "added 1 updated 1 kept 0 conflicts 0 removed 0\n", result.stderr
+    assert sorted(p.name for p in dst.iterdir()) == [
+        f"{longest}.md",
+        "lesson.md",
+        "lesson.md.incoming",
+    ]
+    assert (dst / "lesson.md.incoming").read_text() == "someone's own file"
+    assert stat.S_IMODE((dst / "lesson.md").stat().st_mode) == 0o640
+    tombstone(src, "gone", "2026-01-03T00:00:00Z")
+    (dst / ".tombstones" / "gone").mkdir(parents=True)
+    (dst / ".tombstones" / "gone.incoming").write_text("someone's own file")
+    result = merge(src, dst)
+    assert result.returncode == 1 and "gone" in result.stderr
+    assert sorted(p.name for p in (dst / ".tombstones").iterdir()) == ["gone", "gone.incoming"]
+    assert (dst / ".tombstones" / "gone.incoming").read_text() == "someone's own file"
 
 
 def descriptors_on(path: Path) -> list[int]:
@@ -1022,7 +1377,11 @@ def test_merge_honours_tombstones_on_either_side(tmp_path: Path) -> None:
     assert result.stdout == "added 1 updated 0 kept 1 conflicts 0 removed 2\n"
     assert MemoryDir(dst).page_names() == ["revived", "rewritten"]
     assert sorted(p.name for p in (dst / ".tombstones").iterdir()) == [
-        "held-out", "removed", "twice-newer", "twice-older", "unstamped",
+        "held-out",
+        "removed",
+        "twice-newer",
+        "twice-older",
+        "unstamped",
     ]
     assert (dst / ".tombstones" / "twice-newer").read_text() == "2026-09-20T10:00:00Z\n"
     assert (dst / ".tombstones" / "twice-older").read_text() == "2026-09-20T10:00:00Z\n"

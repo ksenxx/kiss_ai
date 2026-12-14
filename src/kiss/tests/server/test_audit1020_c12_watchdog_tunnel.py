@@ -77,8 +77,6 @@ class TestHungTunnelRestartKeepsTheHeartbeat(_LoopbackServerCase):
 
     async def test_heartbeat_arrives_while_the_restart_runs(self) -> None:
         client, _endpoint = await self._connect()
-        # The machine is signed in, so its owner coming online is told to the page.
-        self.assertEqual((await self._recv(client))["type"], "users")
         self._tunnel_has_died()
         started = time.monotonic()
         self.server._watchdog_task = asyncio.create_task(self.server._watchdog())

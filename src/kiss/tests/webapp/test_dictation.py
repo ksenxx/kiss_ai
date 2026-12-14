@@ -18,8 +18,13 @@ are the fixed replies of a local stand-in for the transcription API.
 
 What a real microphone cannot be made to do on demand (a permission
 prompt nobody answers, a device unplugged in mid-sentence, a transcript
-that never comes) is driven with a scripted microphone in
-``src/kiss/webapp/test/dictation.test.js``.
+that never comes, a missing microphone answered after the deadline) is
+driven with a scripted microphone in
+``src/kiss/webapp/test/dictation.test.js``.  Which microphones the
+page asked for is read off the list the full Chromium keeps of them
+(``chrome://webrtc-internals``), on a machine with no microphone: a
+mic turned off while the browser looks for a chosen one that is gone
+asks for no other.
 """
 
 from __future__ import annotations
@@ -31,6 +36,7 @@ import wave
 from pathlib import Path
 
 import pytest
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import expect, sync_playwright
 
 from kiss.core.speech_synthesis import (
@@ -67,6 +73,18 @@ _MIC_COLOUR_JS = """token => {
   probe.remove();
   return [getComputedStyle(document.getElementById('dictate-btn')).color, expected];
 }"""
+
+# The id of a microphone the browser does not have (any more).
+_GONE_MIC = "a-microphone-unplugged-since"
+
+# Ask the browser for the microphone it knows by an id, as the mic does
+# for the one chosen in Settings: the name of its refusal, or "granted".
+_ASK_FOR_MIC_JS = """id => navigator.mediaDevices
+  .getUserMedia({audio: {deviceId: {exact: id}}})
+  .then(stream => {
+    stream.getTracks().forEach(track => track.stop());
+    return 'granted';
+  }, refusal => refusal.name)"""
 
 # Keep what the mic looked like each time its state changed: its classes
 # and the colour of its icon.
@@ -281,6 +299,105 @@ def test_the_mic_turned_off_in_mid_sentence_types_what_it_heard(
         assert 0.5 < heard_seconds < 15, "cut at the click, not at the tone's end"
         assert len(speech_api.transcriptions) == 1, "one request to the transcription API"
         assert not speech_api.chats, "and none for a translation"
+    finally:
+        browser.close()
+
+
+def test_a_chosen_microphone_that_is_gone_gives_way_to_the_default_one_of_a_mic_left_on(
+    chromium, harness, tmp_path, speech_api,
+):
+    """The microphone chosen in Settings has been unplugged since.
+
+    The browser refuses the request for it.  A mic turned off while the
+    browser still looks stays off and reports nothing; a mic left on
+    listens on the default microphone instead.
+    """
+    _mic_wav(tmp_path / "tone.wav", _tone_pcm(20.0), SAMPLE_RATE)
+    browser = _launch(chromium, str(tmp_path / "tone.wav"))
+    try:
+        _context, page, _sent = _open_page(browser, harness)
+        # The page reads the choice when it loads.
+        page.evaluate("id => localStorage.setItem('kissAudioMic', id)", _GONE_MIC)
+        page.reload()
+        page.wait_for_selector("#task-input", state="visible", timeout=30_000)
+        mic = page.locator("#dictate-btn")
+        # On and off in one task: off while the browser looks for the microphone.
+        mic.evaluate("mic => { mic.click(); mic.click(); }")
+        # The browser answers its requests in turn: once it has refused
+        # this one, it has refused the mic's.
+        assert page.evaluate(_ASK_FOR_MIC_JS, _GONE_MIC) == "OverconstrainedError"
+        expect(mic).to_have_class("toggle-btn")
+        expect(mic).to_have_attribute("data-tooltip", re.compile(r"^(?!Dictation error)"))
+        expect(page.locator(".kiss-notification")).to_have_count(0)
+        mic.click()
+        expect(mic).to_have_class(re.compile(r"\bdictate-hearing\b"), timeout=30_000)
+        mic.click()
+        expect(page.locator("#task-input")).to_have_value(_HEARD, timeout=120_000)
+    finally:
+        browser.close()
+
+
+# The requests for a microphone in the list Chromium's diagnostics page
+# keeps of them (what each asked for, and how it failed), and whether
+# the list has both requests for the microphone given.
+_MIC_REQUESTS_JS = """() => Array.from(
+  document.querySelectorAll('.user-media-request-div-class'), request => request.textContent)"""
+_LISTED_TWICE_JS = """id => Array.from(document.querySelectorAll('.user-media-request-div-class'))
+  .filter(request => request.textContent.includes(id)).length === 2"""
+
+
+def _asked_for_the_chosen_microphone(page, diagnostics, probe: str) -> list[bool]:
+    """Each microphone request the mic has made so far: whether it named the chosen one.
+
+    The browser answers the requests of a page in turn and lists them
+    in the order they were made.  So the page asks twice for *probe*,
+    a microphone no machine has: the first refusal comes after the
+    mic's own, and whatever the mic asked for on that is listed before
+    the second request.
+    """
+    for _ in range(2):
+        assert page.evaluate(_ASK_FOR_MIC_JS, probe) == "NotFoundError"
+    diagnostics.wait_for_function(_LISTED_TWICE_JS, arg=probe)
+    requests = diagnostics.evaluate(_MIC_REQUESTS_JS)
+    return [_GONE_MIC in request for request in requests if "probe-" not in request]
+
+
+def test_a_mic_turned_off_while_the_browser_looks_for_a_chosen_microphone_asks_for_no_other(
+    chromium, harness,
+):
+    """The machine has no microphone, and the one chosen in Settings is gone.
+
+    The full Chromium lists what a page asked it for.  A mic turned off
+    while the browser still looks for the chosen microphone asks for
+    that one alone; a mic left on asks for the default one too, and
+    fails as there is none.
+    """
+    try:
+        browser = chromium.launch(
+            headless=True, channel="chromium", args=["--ignore-certificate-errors"],
+        )
+    except PlaywrightError:
+        pytest.skip("the full Chromium, whose diagnostics page lists the requests, is not here")
+    try:
+        context, page, _sent = _open_page(browser, harness)
+        if page.evaluate(_ASK_FOR_MIC_JS, "probe-0") != "NotFoundError":
+            pytest.skip("this machine has a microphone")
+        diagnostics = context.new_page()
+        diagnostics.goto("chrome://webrtc-internals/")
+        page.evaluate("id => localStorage.setItem('kissAudioMic', id)", _GONE_MIC)
+        page.reload()
+        page.wait_for_selector("#task-input", state="visible", timeout=30_000)
+        mic = page.locator("#dictate-btn")
+        # On and off in one task: off while the browser looks for the microphone.
+        mic.evaluate("mic => { mic.click(); mic.click(); }")
+        assert _asked_for_the_chosen_microphone(page, diagnostics, "probe-1") == [True]
+        expect(mic).to_have_class("toggle-btn")
+        mic.click()
+        expect(mic).to_have_attribute(
+            "data-tooltip", re.compile(r"^Dictation error:"), timeout=30_000,
+        )
+        asked = _asked_for_the_chosen_microphone(page, diagnostics, "probe-2")
+        assert sorted(asked) == [False, True, True], "the default one, of the mic left on alone"
     finally:
         browser.close()
 

@@ -32,6 +32,9 @@ tmp/
 # Lock sidecar the model updater creates next to the catalog it writes
 # (update_models.catalog_lock); never part of the repository or the wheel.
 .MODEL_INFO.json.lock
+# Lock sidecar an optimization holds next to the target it proposes a text for
+# (skillopt_sea.run_optimization); never part of the repository or the wheel.
+.*.proposed.lock
 src/kiss/benchmarks/results/
 !src/kiss/benchmarks/results/.gitkeep
 src/kiss/benchmarks/swebench_pro/vendor/

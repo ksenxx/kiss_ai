@@ -22,10 +22,16 @@ import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
+from types import FrameType
 from typing import Any
 
 import pytest
 
+from kiss.agents.sorcar.channel_workspace import (
+    WORKSPACE_ENV_VAR,
+    enter_workspace,
+    exit_workspace,
+)
 from kiss.agents.sorcar.mcp_servers import (
     MCPManager,
     MCPServerConfig,
@@ -34,10 +40,12 @@ from kiss.agents.sorcar.mcp_servers import (
     save_mcp_server,
     user_mcp_config_path,
 )
+from kiss.agents.sorcar.package_install import delete_reply
 from kiss.agents.sorcar.packages import (
     INSTALL_RECORD,
     KINDS,
     SETTINGS_FILE,
+    Package,
     PackageError,
     Server,
     installed_packages,
@@ -49,13 +57,19 @@ from kiss.agents.sorcar.packages import (
     package_skills,
     packages_dir,
     part_files,
-    server_paths,
+    server_files,
 )
 from kiss.agents.sorcar.skills import Skill, discover_skills, load_skill_content, make_skill_tool
 from kiss.tests.conftest import posix_only
 
 _MANIFESTS = {"extension": "gemini-extension.json", "plugin": ".claude-plugin/plugin.json"}
 _MIB = 1024 * 1024
+
+
+def server_paths(package: Package) -> list[tuple[str, Path]]:
+    """The files and folders of *package* that its stdio servers name and that exist."""
+    return server_files(package)[0]
+
 
 _SERVER_SCRIPT = '''
 import os
@@ -512,8 +526,8 @@ def test_a_package_is_read_within_a_budget_of_steps(
 
     nested = "- " + "[" * 32 + "0," * 400 + "]" * 32 + "\n"  # what PyYAML is slowest to load
     merging = "m0: &m0 {a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8}\n" + "".join(
-        f"m{n}: &m{n} {{<<: [*m{n - 1}, *m{n - 1}]}}\n" for n in range(1, 10)
-    )  # 8,176 pairs merged by 282 characters
+        f"m{n}: &m{n} {{<<: *m{n - 1}, k{n}: 0}}\n" for n in range(1, 121)
+    )  # 8,100 pairs merged: each mapping copies those of the one before
     unclosed = "---\n" + "\n" * (_MIB - 4)  # no block: a text whose every line was read to say so
     for text, most in (
         (f"---\n{nested * (16_384 // len(nested))}---\nGo.\n", 5),
@@ -905,6 +919,183 @@ def test_package_servers_have_their_variables_written_out(
     assert load_mcp_servers(project) == {**servers, "plug": mine}
     saved = json.loads(user_mcp_config_path().read_text(encoding="utf-8"))
     assert list(saved["mcpServers"]) == ["plug"]
+
+
+class _PauseBeforeFolder:
+    """``sys.setprofile`` hook of one thread: wait, once, where a folder is about to be made."""
+
+    def __init__(self) -> None:
+        self.reached = threading.Event()
+        self.resume = threading.Event()
+
+    def __call__(self, frame: FrameType, event: str, arg: Any) -> None:
+        if event == "c_call":
+            makes = arg is os.mkdir
+        else:
+            makes = event == "call" and frame.f_code is os.makedirs.__code__
+        if makes and not self.reached.is_set():
+            self.reached.set()
+            self.resume.wait(60)
+
+
+def _servers_into(
+    found: dict[str, MCPServerConfig], project: str, pause: _PauseBeforeFolder,
+) -> None:
+    sys.setprofile(pause)
+    try:
+        found.update(package_servers(project))
+    finally:
+        sys.setprofile(None)
+
+
+@pytest.mark.parametrize(
+    ("deleted", "installed", "servers", "data_folder"),
+    [
+        # Gone: not made again, and a plugin that is gone has no server.
+        (True, None, [], False),
+        # Another plugin has its name by now (S7-R4): the servers are that one's, and so is
+        # the folder that is made.
+        (True, {"name": "demo"}, [], False),
+        (True, {"name": "demo", "mcpServers": {"other": {"command": "other"}}}, ["other"], True),
+        # A folder that is not named after its plugin is none.
+        (True, {"name": "moved", "mcpServers": {"other": {"command": "other"}}}, [], False),
+        # Still there, and another task made its data folder first.
+        (False, None, ["example"], True),
+    ],
+)
+def test_a_plugin_deleted_while_its_servers_are_read_is_not_made_again(
+    home: Path, deleted: bool, installed: dict[str, Any] | None, servers: list[str],
+    data_folder: bool,
+) -> None:
+    """Sweep 2026-12-13, S7-6: the data folder of a deleted plugin brought its folder back.
+
+    What was left was no plugin, so nothing could delete it, and it
+    had the name, so nothing could install the plugin again.
+    """
+    example = {"example": {"command": "example"}}
+    root = _install("plugin", "demo", {"name": "demo", "mcpServers": example})
+    pause = _PauseBeforeFolder()
+    found: dict[str, MCPServerConfig] = {}
+    reader = threading.Thread(
+        target=_servers_into, args=(found, str(home / "project"), pause), daemon=True,
+    )
+    reader.start()
+    try:
+        assert pause.reached.wait(30)
+        if not deleted:
+            (root / ".data").mkdir()
+        else:
+            assert delete_reply("plugin", "demo")["ok"]
+            if installed is not None:
+                _install("plugin", "demo", installed, {"skills/one/SKILL.md": _md("One.", "1")})
+    finally:
+        pause.resume.set()
+        reader.join(timeout=60)
+    assert not reader.is_alive()
+    assert os.listdir(packages_dir("plugin")) == ([] if deleted and installed is None else ["demo"])
+    assert (sorted(found), (root / ".data").is_dir()) == (servers, data_folder)
+
+
+def _servers_found(found: dict[str, MCPServerConfig], project: str) -> None:
+    found.update(package_servers(project))
+
+
+@pytest.mark.parametrize("released", [True, False])
+def test_the_servers_of_a_plugin_are_read_under_the_packages_lock(
+    home: Path, released: bool,
+) -> None:
+    """Sweep 2026-12-13, S7-RR1 and S7-RR3: servers read beside a delete were the old plugin's.
+
+    A plugin that had its data folder was read without the lock, and a
+    reader that waited in vain for the lock returned what it had read
+    before the delete.
+    """
+    import shutil
+
+    from kiss.agents.sorcar.packages import packages_lock
+    from kiss.core.file_lock import exclusive_file_lock
+
+    root = _install("plugin", "demo", {"name": "demo", "mcpServers": {"old": {"command": "old"}}})
+    if released:
+        (root / ".data").mkdir()
+    found: dict[str, MCPServerConfig] = {}
+    reader = threading.Thread(
+        target=_servers_found, args=(found, str(home / "project")), daemon=True,
+    )
+    with exclusive_file_lock(packages_lock("plugin")):
+        reader.start()
+        reader.join(timeout=1)
+        assert reader.is_alive()  # it waits for the lock, as it would behind a delete
+        shutil.rmtree(root)
+        if released:
+            _install("plugin", "demo", {"name": "demo", "mcpServers": {"new": {"command": "new"}}})
+        else:
+            reader.join(timeout=60)  # it gives up after LOCK_SECONDS
+    reader.join(timeout=60)
+    assert not reader.is_alive()
+    assert sorted(found) == (["new"] if released else [])
+
+
+class _LeaveAtRead:
+    """``sys.settrace`` hook: the task that set a variable leaves as the variable is read, once."""
+
+    def __init__(self, name: str) -> None:
+        self._name = name
+        self.leave = threading.Event()
+        self.left = threading.Event()
+
+    def __call__(self, frame: FrameType, event: str, arg: Any) -> None:
+        if (
+            event == "call"
+            and frame.f_code is type(os.environ).__getitem__.__code__
+            and frame.f_locals["key"] == self._name
+            and not self.leave.is_set()
+        ):
+            self.leave.set()
+            assert self.left.wait(30)
+
+
+def _in_workspace(entered: threading.Event, hook: _LeaveAtRead) -> None:
+    """A task of a channel agent: in its workspace until *hook* has it leave."""
+    assert enter_workspace("demo")
+    entered.set()
+    hook.leave.wait(60)
+    exit_workspace("demo")
+    hook.left.set()
+
+
+def test_a_task_leaving_its_workspace_does_not_end_the_reading_of_a_package(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sweep 2026-12-13, S7-10: the environment was copied name by name, and a name could be gone.
+
+    The last task of a workspace takes the workspace's variable out of
+    the daemon's environment; a listing that had read the names by
+    then failed with ``KeyError`` on the value.
+    """
+    monkeypatch.delenv(WORKSPACE_ENV_VAR, raising=False)
+    monkeypatch.delenv("DEMO_KEY", raising=False)
+    servers = {"run": {"command": "run", "args": ["${DEMO_KEY}"]}}
+    _install("extension", "demo", {"name": "demo", "mcpServers": servers})
+    (package,) = installed_packages("extension")
+    hook = _LeaveAtRead(WORKSPACE_ENV_VAR)
+    entered = threading.Event()
+    task = threading.Thread(target=_in_workspace, args=(entered, hook), daemon=True)
+    task.start()
+    assert entered.wait(30)
+    previous = sys.gettrace()  # coverage's tracer, when measuring
+    sys.settrace(hook)
+    try:
+        missing = missing_variables(package)
+    finally:
+        sys.settrace(previous)
+        hook.leave.set()
+        task.join(timeout=60)
+    assert hook.left.is_set() and WORKSPACE_ENV_VAR not in os.environ
+    assert missing == ["DEMO_KEY"]
+    assert [server.args for server in package_servers(str(home / "project")).values()] == [
+        ("${DEMO_KEY}",),
+    ]
 
 
 def test_missing_variables_and_files_of_a_package_are_reported(

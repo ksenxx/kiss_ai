@@ -24,6 +24,7 @@ from pathlib import Path
 
 import pytest
 
+from kiss.agents.sorcar.channel_workspace import enter_workspace, exit_workspace
 from kiss.agents.sorcar.useful_tools import UsefulTools, _clean_env
 
 
@@ -88,6 +89,26 @@ def test_a_sub_agents_command_has_its_private_folder_as_temp_dir(tmp_path: Path)
     in_tmp_and_temp = sys.platform != "win32"
     assert _same_dir(tmp, private) is in_tmp_and_temp, output
     assert _same_dir(temp, private) is in_tmp_and_temp, output
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix shell semantics")
+def test_a_command_gets_no_workspace_of_a_channel_task(tmp_path: Path) -> None:
+    """Sweep 2026-12-13: a channel task's workspace is the daemon's own, not a command's.
+
+    The daemon publishes the workspace of its running channel task in
+    its environment, and every command of every task was started with a
+    copy of it.  A test session one of them started found a workspace
+    held that no task of its own had entered: four tests of the hold
+    failed in a full run.
+    """
+    assert enter_workspace("account-a", timeout=5)
+    try:
+        output = UsefulTools(work_dir=str(tmp_path)).Bash(
+            'echo "workspace=${KISS_CHANNEL_WORKSPACE-none}"', "probe",
+        )
+    finally:
+        exit_workspace("account-a")
+    assert output.strip() == "workspace=none"
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Unix shell semantics")

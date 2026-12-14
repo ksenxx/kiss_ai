@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from kiss.agents.seas.autorouter import autorouter_sea
+from kiss.agents.seas import tier_routing
 from kiss.core.file_lock import lock_exclusive
 
 WRITERS = 8
@@ -29,7 +29,7 @@ ROUNDS = 40
 def _log_after_barrier(barrier: threading.Barrier, index: int, results: list[str]) -> None:
     """Wait for every writer, then log one decision whose unit names *index*."""
     barrier.wait(timeout=30)
-    results[index] = autorouter_sea.log_decision(f"unit-{index}", "small", "m", "r")
+    results[index] = tier_routing.log_decision(f"unit-{index}", "small", "m", "r")
 
 
 def _race_first_writers(home: Path) -> list[str]:
@@ -50,10 +50,10 @@ def _race_first_writers(home: Path) -> list[str]:
     for thread in threads:
         thread.join(timeout=30)
         assert not thread.is_alive()
-    assert results == [f"logged to {home / autorouter_sea.LEDGER_NAME}"] * WRITERS, results
+    assert results == [f"logged to {home / tier_routing.LEDGER_NAME}"] * WRITERS, results
     names = sorted(p.name for p in home.iterdir())
-    assert names == [autorouter_sea.LEDGER_NAME], names
-    return (home / autorouter_sea.LEDGER_NAME).read_text(encoding="utf-8").splitlines()
+    assert names == [tier_routing.LEDGER_NAME], names
+    return (home / tier_routing.LEDGER_NAME).read_text(encoding="utf-8").splitlines()
 
 
 def _race_every_round(root: str) -> None:
@@ -62,7 +62,7 @@ def _race_every_round(root: str) -> None:
     The body of :func:`_racing_child`'s process, which sets ``KISS_HOME`` for good and where
     pytest rewrites no assertion: a failed one names what it read.
     """
-    header = autorouter_sea.LEDGER_HEADER.splitlines()
+    header = tier_routing.LEDGER_HEADER.splitlines()
     for round_index in range(ROUNDS):
         lines = _race_first_writers(Path(root) / f"home-{round_index}")
         assert lines[: len(header)] == header, lines
@@ -103,10 +103,10 @@ def test_writers_stuck_on_the_ledger_lock_die_with_their_child(tmp_path: Path) -
     The second round's ledger is locked here before the child starts: past its first
     round, the child's writers poll that lock until the child is killed.
     """
-    first = tmp_path / "home-0" / autorouter_sea.LEDGER_NAME
-    stuck = tmp_path / "home-1" / autorouter_sea.LEDGER_NAME
+    first = tmp_path / "home-0" / tier_routing.LEDGER_NAME
+    stuck = tmp_path / "home-1" / tier_routing.LEDGER_NAME
     stuck.parent.mkdir()
-    stuck.write_text(autorouter_sea.LEDGER_HEADER, encoding="utf-8")
+    stuck.write_text(tier_routing.LEDGER_HEADER, encoding="utf-8")
     with stuck.open("a", encoding="utf-8") as held:
         assert lock_exclusive(held, blocking=False)
         with _racing_child(tmp_path) as child:
@@ -117,4 +117,4 @@ def test_writers_stuck_on_the_ledger_lock_die_with_their_child(tmp_path: Path) -
             with pytest.raises(subprocess.TimeoutExpired):
                 child.wait(timeout=1)
     assert child.returncode not in (None, 0)  # killed, then reaped: none of its writers is left
-    assert stuck.read_text(encoding="utf-8") == autorouter_sea.LEDGER_HEADER
+    assert stuck.read_text(encoding="utf-8") == tier_routing.LEDGER_HEADER

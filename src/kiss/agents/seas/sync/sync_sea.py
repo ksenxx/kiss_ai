@@ -129,7 +129,7 @@ once more, so that every checkout ends up with what all the others pushed. Nothi
 """ """\
 
 
-## Lessons from recent runs (rsi7d)
+## Lessons from recent runs
 - The calls above are the whole job: after the machines' results and the `git_sync`
   report are in, run no Bash (`git rev-parse`, `git reflog`, `git status`, here or on a
   machine) to verify them; the reports are the evidence. One run spent 20 of its 32

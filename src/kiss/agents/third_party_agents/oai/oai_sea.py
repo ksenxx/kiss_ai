@@ -41,11 +41,11 @@ Usage::
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import hmac
 import json
 import logging
-import os
 import socket
 import sys
 import threading
@@ -56,9 +56,14 @@ from pathlib import Path
 from typing import Any
 
 from kiss.agents.seas.base.base_sea import BaseSea
+from kiss.agents.sorcar.channel_workspace import use_workspace_in_process
+from kiss.agents.third_party_agents import channel_accounts
 from kiss.agents.third_party_agents._backend_utils import (
+    DeadlineRequestHandler,
     ThreadedHTTPServer,
+    announced_length,
     drain_request_body,
+    read_body,
     start_http_server,
     stop_http_server,
 )
@@ -67,6 +72,9 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     ChannelConfig,
     ToolMethodBackend,
     channel_main,
+    config_file_lock,
+    state_changes,
+    write_private_file,
 )
 from kiss.core.config import kiss_home
 
@@ -80,7 +88,22 @@ _MAX_CHAT_MAP_ENTRIES = 5000
 _OPENAI_COMPAT_DIR = kiss_home() / "third_party_agents" / "openai_compat"
 _config = ChannelConfig(_OPENAI_COMPAT_DIR, ("api_key", "port"))
 
-_chat_map_lock = threading.Lock()
+
+def _stored_sign_in() -> tuple[int, int] | None:
+    """Return what tells the bound account's stored sign-in from an earlier or a later one.
+
+    Every save writes the config file anew, so its identity is that of
+    one sign-in: the key alone is not, the same one may be given again.
+
+    Returns:
+        The inode and the modification time of the config file, or
+        ``None`` without one.
+    """
+    try:
+        status = _config.path.stat()
+    except OSError:
+        return None
+    return status.st_ino, status.st_mtime_ns
 
 
 class OaiSea(BaseSea):
@@ -112,8 +135,8 @@ class OaiSea(BaseSea):
 
 
 def _chat_map_path() -> Path:
-    """Return the conversation→chat_id map file path (KISS_HOME-aware)."""
-    return _config.path.parent / "chat_map.json"
+    """Return the bound account's conversation→chat_id map file path (KISS_HOME-aware)."""
+    return _config.account_path("chat_map.json")
 
 
 def _content_text(content: Any) -> str:
@@ -192,49 +215,62 @@ def _lookup_chat_id(key: str) -> str:
     Returns:
         The stored chat id, or ``""`` when unknown.
     """
-    with _chat_map_lock:
-        path = _chat_map_path()
-        if not path.exists():
-            return ""
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            return ""
-        if not isinstance(data, dict):
-            return ""
-        return str(data.get(key, "") or "")
+    try:
+        return str(_read_chat_map(_chat_map_path()).get(key, "") or "")
+    except OSError:
+        return ""
 
 
-def _store_chat_id(key: str, chat_id: str) -> None:
-    """Persist a conversation key → daemon chat id mapping.
+def _read_chat_map(path: Path) -> dict[str, Any]:
+    """Return the stored conversation map.
+
+    Args:
+        path: The map file (:func:`_chat_map_path`).
+
+    Returns:
+        The map; an empty one when the file is missing or does not hold
+        a JSON object (bad JSON, bad UTF-8).
+
+    Raises:
+        OSError: When the file is there and cannot be read: its writer
+            must not take it for empty and replace it.
+    """
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _store_chat_id(key: str, chat_id: str, *more_keys: str) -> None:
+    """Persist conversation key → daemon chat id mappings.
 
     The map is trimmed to its most recent :data:`_MAX_CHAT_MAP_ENTRIES`
-    entries so a long-running server cannot grow it unboundedly.
+    entries so a long-running server cannot grow it unboundedly.  It is
+    written like a config file (``write_private_file``), through a
+    temporary file with a name of its own: a link beside the map is
+    never written through.  The read, the change and the write are one
+    step under the map's file lock, for every server of the account: two
+    ``--serve`` processes do not overwrite each other's entries.
 
     Args:
         key: Conversation key from :func:`_conversation_key`.
         chat_id: The daemon chat session id to store.
+        *more_keys: Further keys of the same conversation.
     """
-    with _chat_map_lock:
-        path = _chat_map_path()
-        data: dict[str, str] = {}
-        if path.exists():
-            try:
-                loaded = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    data = {str(k): str(v) for k, v in loaded.items()}
-            except (json.JSONDecodeError, OSError):
-                data = {}
-        data.pop(key, None)
-        data[key] = chat_id
+    path = _chat_map_path()
+    with config_file_lock(path):
+        try:
+            data = {str(k): str(v) for k, v in _read_chat_map(path).items()}
+        except OSError as e:
+            logger.warning("Chat map not updated, it cannot be read: %s", e)
+            return
+        for one_key in (key, *more_keys):
+            data.pop(one_key, None)
+            data[one_key] = chat_id
         while len(data) > _MAX_CHAT_MAP_ENTRIES:
             data.pop(next(iter(data)))
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = path.with_name(path.name + ".tmp")
-        tmp_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        if sys.platform != "win32":
-            tmp_path.chmod(0o600)
-        os.replace(tmp_path, path)
+        write_private_file(path, json.dumps(data, indent=2))
 
 
 def _send_json(handler: BaseHTTPRequestHandler, status: int, obj: dict[str, Any]) -> None:
@@ -251,19 +287,6 @@ def _send_json(handler: BaseHTTPRequestHandler, status: int, obj: dict[str, Any]
     handler.send_header("Content-Length", str(len(body)))
     handler.end_headers()
     handler.wfile.write(body)
-
-
-def _content_length(handler: BaseHTTPRequestHandler) -> int | None:
-    """Return the request's ``Content-Length``, or ``None`` when missing or malformed.
-
-    Args:
-        handler: The active request handler.
-    """
-    try:
-        length = int(handler.headers.get("Content-Length"))  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return None
-    return length if length >= 0 else None
 
 
 def _send_error(handler: BaseHTTPRequestHandler, status: int, message: str, err_type: str) -> None:
@@ -299,13 +322,17 @@ class OpenAICompatChannelBackend(ToolMethodBackend):
         self._server: ThreadedHTTPServer | None = None
         self._server_thread: threading.Thread | None = None
         self._connection_info: str = ""
+        # The sign-in the key was read from (:func:`_stored_sign_in`).
+        self._sign_in: tuple[int, int] | None = None
 
     def connect(self) -> bool:
         """Load the stored config and start the embedded API server."""
+        sign_in = _stored_sign_in()  # looked at first: a sign-in stored meanwhile is another
         cfg = _config.load()
         if not cfg:
             self._connection_info = "No OpenAI-compatible API config found."
             return False
+        self._sign_in = sign_in
         self._api_key = cfg["api_key"]
         self._bind_host = cfg.get("bind_host") or _DEFAULT_BIND_HOST
         self._model_name = cfg.get("model_name", "")
@@ -320,8 +347,8 @@ class OpenAICompatChannelBackend(ToolMethodBackend):
         """Start the OpenAI-compatible HTTP server on the configured address."""
         backend = self
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self) -> None:
+        class Handler(DeadlineRequestHandler):  # a client that stalls or trickles is dropped
+            def do_GET(self) -> None:  # noqa: N802 - http.server naming
                 if self.path.split("?", 1)[0] == "/v1/models":
                     _send_json(
                         self,
@@ -334,18 +361,20 @@ class OpenAICompatChannelBackend(ToolMethodBackend):
                 else:
                     _send_error(self, 404, f"Unknown path: {self.path}", "invalid_request_error")
 
-            def do_POST(self) -> None:
+            def do_POST(self) -> None:  # noqa: N802 - http.server naming
                 if self.path.split("?", 1)[0] != "/v1/chat/completions":
                     _send_error(self, 404, f"Unknown path: {self.path}", "invalid_request_error")
                     # Closing on unread request bytes resets the
                     # connection and loses the response (Windows
                     # clients see WinError 10053 instead of the 404).
-                    drain_request_body(self, _content_length(self))
+                    drain_request_body(self, announced_length(self))
                     return
                 try:
                     backend._handle_chat_completions(self)
                 except (BrokenPipeError, ConnectionResetError):
                     pass
+                except TimeoutError:
+                    raise  # a stalled client, not a server error: the connection is dropped
                 except Exception:
                     logger.error("chat/completions handler error", exc_info=True)
                     try:
@@ -373,11 +402,33 @@ class OpenAICompatChannelBackend(ToolMethodBackend):
         logger.info("%s", self._connection_info)
         return True
 
+    def _keep_chat(
+        self, sign_in: tuple[int, int] | None, key: str, chat_id: str, *more_keys: str
+    ) -> None:
+        """Store a conversation's daemon chat for the sign-in its request came in under.
+
+        The task that ended may have outlasted the account.  Nothing is
+        stored for one that was signed out or deleted since the request
+        came in (the store would make the account's folder anew), nor
+        for one signed in again since, under the same name and with the
+        same key too.  The look and the store are one step for a
+        deletion (:func:`state_changes`).
+
+        Args:
+            sign_in: The server's sign-in when the request came in.
+            key: Conversation key from :func:`_conversation_key`.
+            chat_id: The daemon chat session id to store.
+            *more_keys: Further keys of the same conversation.
+        """
+        with state_changes():
+            if sign_in is not None and _stored_sign_in() == sign_in:
+                _store_chat_id(key, chat_id, *more_keys)
+
     def _handle_chat_completions(self, handler: BaseHTTPRequestHandler) -> None:
         """Serve one ``POST /v1/chat/completions`` request."""
         auth = handler.headers.get("Authorization", "")
         token = auth[len("Bearer ") :].strip() if auth.startswith("Bearer ") else ""
-        length = _content_length(handler)
+        length = announced_length(handler)
         if not token or not hmac.compare_digest(token, self._api_key):
             _send_error(handler, 401, "Invalid or missing bearer token.", "invalid_request_error")
             # Same as the 404 above: let the client finish sending so
@@ -395,7 +446,10 @@ class OpenAICompatChannelBackend(ToolMethodBackend):
         if length > _MAX_BODY_BYTES:
             _send_error(handler, 413, "Request body too large.", "invalid_request_error")
             return
-        body = handler.rfile.read(length)
+        body = read_body(handler, length)
+        if body is None:  # the client ended its upload early
+            _send_error(handler, 400, "Incomplete request body.", "invalid_request_error")
+            return
         try:
             payload = json.loads(body.decode("utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError):
@@ -433,6 +487,7 @@ class OpenAICompatChannelBackend(ToolMethodBackend):
             _send_error(handler, 400, "The last user message is empty.", "invalid_request_error")
             return
 
+        sign_in = self._sign_in  # the one the task runs for, whatever the server is on later
         prior = messages[:last_user] + messages[last_user + 1 :]
         chat_id = _lookup_chat_id(_conversation_key(prior))
         system_prompt = _system_prompt_text(messages)
@@ -451,9 +506,10 @@ class OpenAICompatChannelBackend(ToolMethodBackend):
 
         text = result.text
         if result.chat_id:
-            _store_chat_id(_conversation_key(messages), result.chat_id)
             with_reply = list(messages) + [{"role": "assistant", "content": text}]
-            _store_chat_id(_conversation_key(with_reply), result.chat_id)
+            self._keep_chat(
+                sign_in, _conversation_key(messages), result.chat_id, _conversation_key(with_reply)
+            )
 
         # Label the response with the model actually forwarded to the
         # daemon; when none is configured the daemon default runs, which
@@ -676,6 +732,7 @@ class OpenAICompatAgent(BaseChannelAgent):
                     "model_name": model_name.strip(),
                 }
             )
+            agent._backend._sign_in = _stored_sign_in()
             agent._backend._api_key = api_key.strip()
             agent._backend._port = port_num
             agent._backend._bind_host = bind_host.strip() or _DEFAULT_BIND_HOST
@@ -724,11 +781,30 @@ def _serve() -> None:
 def main() -> None:
     """Run the OpenAICompatAgent from the command line.
 
-    With ``--serve`` the OpenAI-compatible API server runs in the
-    foreground; otherwise the standard channel CLI handles the task.
+    With ``--serve`` the OpenAI-compatible API server of the account
+    ``--workspace`` names runs in the foreground; otherwise the standard
+    channel CLI handles the task.
     """
     if "--serve" in sys.argv:
-        _serve()
+        parser = argparse.ArgumentParser(prog="kiss-oai")
+        parser.add_argument("--serve", action="store_true", help="Run the API server")
+        parser.add_argument(
+            "--workspace",
+            default=channel_accounts.DEFAULT,
+            help="The account whose server to run (default: 'default')",
+        )
+        args = parser.parse_args()
+        try:
+            channel_accounts.checked(args.workspace)
+        except ValueError as exc:
+            print(f"Error: {exc}")
+            sys.exit(1)
+        # The server and its request threads work on one account for as long as it runs.
+        use_workspace_in_process(args.workspace)
+        try:
+            _serve()
+        finally:
+            use_workspace_in_process("")
         return
     channel_main(
         OpenAICompatAgent,

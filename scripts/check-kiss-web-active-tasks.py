@@ -19,7 +19,10 @@ in its state directory (see ``kiss.agents.sorcar.local_endpoint``).
 The probe connects to that URL, authenticates as a local client and
 speaks the daemon's JSON protocol:
 
-* Request:  ``{"type":"activeTasksQuery"}``
+* Request:  ``{"type":"activeTasksQuery"}``, with ``"holdSeconds":<n>``
+  when the asker stops or restarts the daemon right after an idle answer:
+  an idle daemon then admits no task for that long (one it admitted
+  after its answer would be ended with it); an older daemon ignores it.
 * Response: ``{"type":"activeTasksResponse","count":<int>,"tabs":[...],
   "restartPendingFile":<path>}`` -- the last key only from a daemon that
   finishes a deferred restart by itself (``kiss.server.deferred_restart``).
@@ -27,9 +30,10 @@ speaks the daemon's JSON protocol:
 Output
 ======
 
-For a busy daemon that names a ``restartPendingFile``, that path is the
-one line on stdout: ``install.sh`` records the restart it defers there.
-Nothing is printed otherwise.
+For a daemon that names a ``restartPendingFile``, busy or idle, that
+path is the one line on stdout: ``install.sh`` records there the restart
+it defers, or the update it leaves to the daemon to make.  Nothing is
+printed otherwise.
 
 Exit codes
 ==========
@@ -61,6 +65,14 @@ Environment
   may well be running tasks, it just cannot say.  This is the
   ``unsupported-query`` policy of ``daemonHealth.js``; install.sh's
   runtime setup uses it because it restarts a daemon it did not build.
+* ``KISS_ACTIVE_TASKS_HANDOVER`` — when set to ``1``, an idle daemon
+  that names no ``restartPendingFile`` exits ``1`` instead of ``0``: the
+  caller has an update to leave to the daemon, and this one cannot take
+  it.  So does an endpoint file that is there and cannot be read: the
+  daemon that wrote it may run.  Together with the strict policy, exit
+  ``0`` with nothing on stdout then means that no daemon is there.
+* ``KISS_ACTIVE_TASKS_HOLD`` — the ``holdSeconds`` to ask for; none
+  when unset or no positive number.
 """
 
 from __future__ import annotations
@@ -119,30 +131,41 @@ def _classify_message(msg: object) -> str:
 
 
 def _read_endpoint(endpoint_file: Path) -> tuple[str, str, str | None] | None:
-    """Return ``(url, token, ca)`` from the endpoint file, or ``None``."""
+    """Return ``(url, token, ca)`` from the endpoint file, ``None`` when there is no such file.
+
+    Raises:
+        ValueError: The file names no endpoint or cannot be read.  One in
+            a directory that cannot be searched counts: it may be there.
+    """
     try:
-        data = json.loads(endpoint_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        text = endpoint_file.read_text(encoding="utf-8")
+    except (FileNotFoundError, NotADirectoryError):
         return None
+    except OSError as exc:
+        raise ValueError(str(exc)) from exc
+    data = json.loads(text)
     if not isinstance(data, dict):
-        return None
+        raise ValueError("not a JSON object")
     url, token, ca = data.get("url"), data.get("token"), data.get("ca")
     if not isinstance(url, str) or not isinstance(token, str) or not url or not token:
-        return None
+        raise ValueError("no url and token")
     return url, token, ca if isinstance(ca, str) else None
 
 
 def _probe_active_tasks(
-    endpoint_file: Path, timeout: float, strict: bool = False,
+    endpoint_file: Path, timeout: float, strict: bool = False, handover: bool = False,
+    hold: float = 0.0,
 ) -> tuple[int, str]:
     """Probe the kiss-web daemon for active tasks.
 
     Returns a ``(exit_code, message)`` tuple.  ``exit_code`` follows
     the module docstring's contract (0 safe, 1 unsafe; with *strict*
-    a daemon that cannot answer the query is unsafe too).  ``message``
+    a daemon that cannot answer the query is unsafe too, with
+    *handover* one that names no ``restartPendingFile``).  A positive
+    *hold* is the ``holdSeconds`` the query asks for.  ``message``
     is a single human-readable line written to stderr by ``main``; the
-    ``restartPendingFile`` of a busy daemon is printed to stdout here
-    (see Output above).
+    ``restartPendingFile`` of the daemon is printed to stdout here (see
+    Output above).
 
     The reader is a loop rather than a single ``recv`` because the
     daemon registers every connected client as a broadcast
@@ -152,7 +175,15 @@ def _probe_active_tasks(
     activeTasksQuery`` error shows the daemon predates the accounting
     we need to defer to, or the deadline elapses.
     """
-    endpoint = _read_endpoint(endpoint_file)
+    try:
+        endpoint = _read_endpoint(endpoint_file)
+    except ValueError:
+        if handover:
+            return 1, (
+                f"kiss-web endpoint file {endpoint_file} cannot be read, so a "
+                "kiss-web that runs cannot be asked; remove the file if none runs."
+            )
+        endpoint = None
     if endpoint is None:
         return 0, (
             f"kiss-web endpoint file not present at {endpoint_file}; "
@@ -176,7 +207,10 @@ def _probe_active_tasks(
             compression=None,
         ) as ws:
             ws.send(json.dumps({"type": "auth", "token": token}))
-            ws.send(json.dumps({"type": "activeTasksQuery"}))
+            query: dict[str, object] = {"type": "activeTasksQuery"}
+            if hold > 0:
+                query["holdSeconds"] = hold
+            ws.send(json.dumps(query))
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -233,12 +267,17 @@ def _probe_active_tasks(
             f"kiss-web probe at {url} returned non-integer "
             f"count {count!r}; refusing to kill."
         )
+    restart_pending_file = msg.get("restartPendingFile")
+    if isinstance(restart_pending_file, str) and restart_pending_file:
+        print(restart_pending_file)
+    elif handover:
+        return 1, (
+            f"kiss-web at {url} names no file to leave an update in; "
+            "it cannot take one over."
+        )
     if count > 0:
         tabs_raw = msg.get("tabs") or []
         tabs = [t for t in tabs_raw if isinstance(t, str)]
-        restart_pending_file = msg.get("restartPendingFile")
-        if isinstance(restart_pending_file, str) and restart_pending_file:
-            print(restart_pending_file)
         return 1, (
             f"kiss-web has {count} in-flight task(s): "
             f"{', '.join(tabs) if tabs else '<unnamed>'}.  Refusing to kill."
@@ -246,19 +285,24 @@ def _probe_active_tasks(
     return 0, f"kiss-web is idle (count=0) at {url}; safe to kill."
 
 
+def _seconds(name: str, default: float) -> float:
+    """The number of seconds the environment variable *name* holds, else *default*."""
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the probe and write a status line to stderr."""
     del argv  # No CLI args; configured via environment variables.
     env = os.environ.get("KISS_SORCAR_LOCAL")
     endpoint_file = Path(env) if env else _default_endpoint_file()
-    try:
-        timeout = float(os.environ.get(
-            "KISS_ACTIVE_TASKS_TIMEOUT", str(DEFAULT_TIMEOUT),
-        ))
-    except ValueError:
-        timeout = DEFAULT_TIMEOUT
+    timeout = _seconds("KISS_ACTIVE_TASKS_TIMEOUT", DEFAULT_TIMEOUT)
     strict = os.environ.get("KISS_ACTIVE_TASKS_STRICT") == "1"
-    exit_code, message = _probe_active_tasks(endpoint_file, timeout, strict)
+    handover = os.environ.get("KISS_ACTIVE_TASKS_HANDOVER") == "1"
+    hold = _seconds("KISS_ACTIVE_TASKS_HOLD", 0.0)
+    exit_code, message = _probe_active_tasks(endpoint_file, timeout, strict, handover, hold)
     print(message, file=sys.stderr)
     return exit_code
 

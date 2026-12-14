@@ -17,6 +17,8 @@ import contextlib
 import hashlib
 import hmac
 import json
+import select
+import socket
 import sys
 import time
 from collections.abc import Iterator
@@ -26,14 +28,21 @@ import pytest
 import requests
 
 import kiss.agents.third_party_agents.dingtalk.dingtalk_sea as dingtalk_mod
+from kiss.agents.third_party_agents._account_inbox import account_inbox
+from kiss.agents.third_party_agents._channel_agent_utils import config_lock_path
 from kiss.agents.third_party_agents.dingtalk.dingtalk_sea import (
     DingTalkAgent,
     DingTalkChannelBackend,
 )
 from kiss.tests.agents.third_party_agents.conftest import connect_on_ephemeral_port
-from kiss.tests.agents.third_party_agents.muse_test_utils import tools_by_name
+from kiss.tests.agents.third_party_agents.muse_test_utils import (
+    HoldAt,
+    tools_by_name,
+    traced_worker,
+)
 from kiss.tests.agents.third_party_agents.recording_http import (
     JsonWebhookServer,
+    half_closed_post_status,
     raw_post_status,
     serve_json_webhook,
 )
@@ -51,6 +60,14 @@ def _connected_backend(config: dict[str, Any]) -> Iterator[tuple[DingTalkChannel
         yield backend, port
     finally:
         backend.disconnect()
+
+
+def _next_tick_backend() -> DingTalkChannelBackend:
+    """The backend of another gateway tick: the stored sign-in loaded, its listener stopped."""
+    backend = DingTalkChannelBackend()
+    assert backend.connect()
+    backend.disconnect()
+    return backend
 
 
 def _dingtalk_sign(key: str, timestamp_ms: str) -> str:
@@ -315,6 +332,185 @@ def test_inbound_callback_bad_content_length_handled_and_server_stays_up() -> No
         assert status == 200
         messages, _ = backend.poll_messages("c1", "0")
         assert [m["text"] for m in messages] == ["still alive"]
+
+
+def test_callback_acknowledged_after_the_last_poll_reaches_the_next_backend() -> None:
+    """A 200 means the message is in the account's inbox file: the next tick's poll finds it.
+
+    A gateway tick polls once and then works for minutes with the
+    listener still up; what the listener acknowledged meanwhile sat in a
+    queue of the backend object and went with it.
+    """
+    with _connected_backend({"webhook_url": "https://x?access_token=1"}) as (backend, port):
+        payload = {"senderId": "u1", "conversationId": "c1", "text": {"content": "run this"}}
+        assert backend.poll_messages("c1", "0")[0] == []  # the tick's only poll
+        assert [_post_callback(port, payload, {}) for _ in range(3)] == [200] * 3
+        fresh = DingTalkChannelBackend()
+        polled = fresh.poll_messages("c1", "0", limit=2)[0]
+        polled += fresh.poll_messages("c1", "0", limit=2)[0]  # beyond the limit: the next poll
+        assert [m["text"] for m in polled] == ["run this"] * 3
+        inbox = dingtalk_mod._config.account_path("inbox.json")
+        assert fresh.poll_messages("", "0")[0] == [] and not inbox.exists()
+        # A full inbox keeps nothing more, so nothing more is acknowledged: DingTalk sends it again.
+        with account_inbox(dingtalk_mod._config) as kept:
+            kept.extend({"channel_id": "c1"} for _ in range(1000))
+        assert _post_callback(port, payload, {}) == 503
+        # Clearing the configuration drops what no poll took and keeps nothing after it.
+        tools_by_name(DingTalkAgent())["clear_dingtalk_auth"]()
+        assert not inbox.exists()
+        assert _post_callback(port, payload, {}) == 503 and not inbox.exists()
+
+
+def test_listener_keeps_nothing_for_a_configuration_that_replaced_its_own() -> None:
+    """A callback is kept only for the sign-in its listener was started with.
+
+    The check was that some configuration is stored: a listener that
+    outlived a new sign-in put its message into the new one's inbox.  A
+    sign-in over a stored configuration takes that one's kept messages too.
+    """
+    payload = {"senderId": "u1", "conversationId": "c1", "text": {"content": "old"}}
+    tools = tools_by_name(DingTalkAgent())
+    with _connected_backend({"webhook_url": "https://x?access_token=1"}) as (_, port):
+        assert _post_callback(port, payload, {}) == 200
+        tools["authenticate_dingtalk"]("https://y?access_token=2")  # replaces it, no clear
+        assert _post_callback(port, payload, {}) == 503
+        tools["clear_dingtalk_auth"]()
+        tools["authenticate_dingtalk"]("https://y?access_token=2")
+        assert _post_callback(port, payload, {}) == 503
+        assert DingTalkChannelBackend().poll_messages("", "0")[0] == []
+    current = DingTalkChannelBackend()  # a listener of the stored sign-in keeps its callbacks
+    try:
+        port = connect_on_ephemeral_port(dingtalk_mod._config, current, "_webhook_server")
+        assert _post_callback(port, payload, {}) == 200
+    finally:
+        current.disconnect()
+    assert len(_next_tick_backend().poll_messages("c1", "0")[0]) == 1
+
+
+def test_callback_read_across_a_reconnect_is_kept_for_the_listener_that_accepted_it() -> None:
+    """A request belongs to the sign-in its listener was started with.
+
+    The handler read the sign-in of its backend once the body was whole.  A
+    reconnect of that backend to a new sign-in changed it under a request the
+    old listener was still reading, whose message went into the new inbox.
+    """
+    message = json.dumps(
+        {"senderId": "u1", "conversationId": "c1", "text": {"content": "old"}}
+    ).encode()
+    head = b"POST / HTTP/1.1\r\nContent-Length: %d\r\n\r\n" % len(message)
+    with _connected_backend({"webhook_url": "https://x?access_token=1"}) as (backend, port):
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as peer:
+            peer.sendall(head + message[:-1])
+            # Connections are accepted in their order: the one above has its handler by now.
+            assert raw_post_status(port, "") == 400
+            tools_by_name(DingTalkAgent())["authenticate_dingtalk"]("https://y?access_token=2")
+            connect_on_ephemeral_port(dingtalk_mod._config, backend, "_webhook_server")
+            peer.sendall(message[-1:])
+            assert peer.recv(1024).split()[1] == b"503"
+        assert backend.poll_messages("", "0")[0] == []
+
+
+def test_poll_of_a_replaced_sign_in_leaves_the_inbox_of_the_new_one() -> None:
+    """A backend whose sign-in was replaced takes nothing and drops nothing.
+
+    Only the keeping of a callback looked at the sign-in: the poll of a tick
+    that had connected before the replacement discarded the new sign-in's
+    messages as another conversation's, or returned them as its own.
+    """
+    payload = {"senderId": "u1", "conversationId": "cB", "text": {"content": "new"}}
+    with _connected_backend({"webhook_url": "https://x?access_token=1"}) as (stale, _):
+        tools_by_name(DingTalkAgent())["authenticate_dingtalk"]("https://y?access_token=2")
+        current = DingTalkChannelBackend()
+        try:
+            port = connect_on_ephemeral_port(dingtalk_mod._config, current, "_webhook_server")
+            assert [_post_callback(port, payload, {}) for _ in range(2)] == [200, 200]
+        finally:
+            current.disconnect()
+        assert stale.poll_messages("cA", "0")[0] == []
+        assert len(current.poll_messages("cB", "0", limit=1)[0]) == 1
+        assert stale.poll_messages("", "0")[0] == []
+        # Another tick of the same sign-in takes what the first one left.
+        assert [m["text"] for m in _next_tick_backend().poll_messages("cB", "0")[0]] == ["new"]
+
+
+def test_messages_left_by_a_stopped_sign_in_are_not_handed_to_the_next_one() -> None:
+    """A kept message is taken only by the sign-in it was received for.
+
+    A sign-in saves the configuration and then removes the inbox of the one
+    it replaces.  Stopped in between, it left that inbox to the new sign-in,
+    whose first poll returned the old messages.
+    """
+    payload = {"senderId": "u1", "conversationId": "c1", "text": {"content": "old"}}
+    config = dingtalk_mod._config
+    with _connected_backend({"webhook_url": "https://x?access_token=1"}) as (_, port):
+        assert _post_callback(port, payload, {}) == 200
+    # What the stopped sign-in leaves: its configuration saved, the old inbox still there.
+    config.save({"webhook_url": "https://y?access_token=2", "port": "0", "sign_in": "next"})
+    assert config.account_path("inbox.json").exists()
+    assert _next_tick_backend().poll_messages("", "0")[0] == []
+    assert not config.account_path("inbox.json").exists()
+
+
+def test_clear_takes_a_configuration_and_its_inbox_together() -> None:
+    """A clear leaves no configuration without the message that was kept for it.
+
+    The clear is held where it asks for the lock of the inbox.  It had
+    removed the configuration by then, so a sign-in and its callback
+    that came meanwhile were stored, and the clear went on to delete the
+    message kept for the new configuration.  It now takes that lock first.
+    """
+    payload = {"senderId": "u1", "conversationId": "c1", "text": {"content": "kept"}}
+    config = dingtalk_mod._config
+    config.save({"webhook_url": "https://x?access_token=1"})
+    hold = HoldAt(config_lock_path.__code__, path=config.account_path("inbox.json"))
+    with traced_worker(hold) as pool:
+        clearing = pool.submit(tools_by_name(DingTalkAgent())["clear_dingtalk_auth"])
+        assert hold.held.wait(10)
+        with _connected_backend({"webhook_url": "https://y?access_token=2"}) as (_, port):
+            assert _post_callback(port, payload, {}) == 200
+        hold.release.set()
+        clearing.result(timeout=10)
+    kept = DingTalkChannelBackend().poll_messages("", "0")[0]
+    assert bool(kept) == config.path.exists()
+
+
+def _answer(peer: socket.socket) -> bytes:
+    """What the server answered on *peer*: nothing when it closed or reset the connection."""
+    try:
+        return peer.recv(1024)
+    except ConnectionError:
+        return b""
+
+
+def test_cut_short_or_malformed_callback_is_not_acknowledged() -> None:
+    """Only a callback whose message was kept is answered 200."""
+    message = json.dumps(
+        {"senderId": "u1", "conversationId": "c1", "text": {"content": "whole"}}
+    ).encode()
+    head = b"POST / HTTP/1.1\r\nContent-Length: %d\r\n\r\n" % len(message)
+    with _connected_backend({"webhook_url": "https://x?access_token=1"}) as (backend, port):
+        assert backend._webhook_server is not None
+        backend._webhook_server.connection_timeout = 0.5
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as peer:
+            peer.sendall(b"POST / HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc")
+            assert peer.recv(1024) == b""  # a sender that stalls is closed without a status
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as peer:
+            # A sender that never stalls for the timeout but takes longer than it for the body:
+            # a byte every 0.1 s, never the last one, until the server closes.  The handler
+            # may start late; its deadline ends the read long before the bytes run out.
+            peer.sendall(head)
+            sent = 0
+            with contextlib.suppress(ConnectionError):  # the server closes meanwhile
+                while sent < len(message) - 1 and not select.select([peer], [], [], 0.1)[0]:
+                    peer.sendall(message[sent : sent + 1])
+                    sent += 1
+            assert sent < len(message) - 1 and _answer(peer) == b""
+        # The sender is gone one byte before the body is whole: what came is a whole message.
+        assert half_closed_post_status(port, "", message) == 400
+        for body in (b"not json", b"[1]", b'{"text": "no object"}'):
+            url = f"http://127.0.0.1:{port}/"
+            assert requests.post(url, data=body, timeout=10).status_code == 400
+        assert backend.poll_messages("", "0")[0] == []
 
 
 def test_connect_fails_without_config() -> None:

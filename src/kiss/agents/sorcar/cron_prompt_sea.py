@@ -6,20 +6,16 @@
 
 :func:`kiss.agents.sorcar.cron_agent._run_prompt_job` runs every LLM
 cron job through ``run_agent(agent=<this file>, task=<preamble + job
-prompt>, ...)``: the job's model, budget and timeout travel as the
-tool's arguments, its work directory as ``options``, and the task
-text is the prompt.  This file pins what every unattended run needs:
-no task classification (an unattended run must not stall on it) and
-the short system prompt of :data:`CRON_RUN_RULES` on top of the lite
-base instead of the full ``SYSTEM.md`` — a scheduled run reads its
-mailbox or runs a check, it does not need the 27 KB of development and
-research rules on every turn.  It is not registered as a slash command.
+prompt>, ...)``: the job's model travels as the tool's argument, its
+work directory as ``options``, and the task text is the prompt.  The
+run is an ordinary task otherwise: the pre-run classifier chooses its
+system prompt as it does for a chat task, its budget is the default of
+Settings and it has no time limit.  This file adds what an unattended
+run needs on top, the rules of :data:`CRON_RUN_RULES`.  It is not
+registered as a slash command.
 """
 
-from typing import Any
-
 from kiss.agents.seas.base.base_sea import BaseSea
-from kiss.core.base import SYSTEM_PROMPT, SYSTEM_PROMPT_LITE
 
 CRON_RUN_RULES = """
 
@@ -38,7 +34,6 @@ worth reporting.
 - Tools: Read a file before you Edit or Write it; keep scratch files in the Scratch dir of \
 Task Settings; batch independent shell commands into one Bash call; a command expected to \
 run longer than a minute goes to Bash(background=true) + bash_job(wait).
-- Do not create, modify or remove scheduled jobs.
 
 </scheduled_run>
 """
@@ -54,22 +49,10 @@ class CronPromptSea(BaseSea):
             "cron agent, not meant to be invoked by hand."
         )
 
-    def settings(self, settings: dict[str, Any]) -> dict[str, Any]:
-        """Return the run settings of a scheduled prompt job."""
-        return settings | {"auto_classify": False}
-
     def system_prompt(self, system_prompt: str) -> str:
-        """Return the short system prompt of a scheduled run: the lite base plus the cron rules.
-
-        The lite base replaces the full ``SYSTEM.md``; a suffix the
-        daemon appended after the base (``system_prompt`` setting, SEA
-        layers) is kept.  A prompt that does not start with the full
-        ``SYSTEM.md`` (a caller-supplied base) is returned with the
-        cron rules appended.
+        """Return *system_prompt* followed by the rules of a scheduled run.
 
         Args:
             system_prompt: The assembled system prompt of the run.
         """
-        if system_prompt.startswith(SYSTEM_PROMPT):
-            return SYSTEM_PROMPT_LITE + CRON_RUN_RULES + system_prompt[len(SYSTEM_PROMPT):]
         return system_prompt + CRON_RUN_RULES

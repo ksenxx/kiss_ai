@@ -12,8 +12,8 @@ and that a plain copy would clobber:
 
 * ``AUTOROUTER.md`` -- the observed model evidence the autorouter SEA
   splices into its prompt: a stamp line ``_Observed in the task history,
-  refreshed YYYY-MM-DD by /rsi7d._``, a window paragraph, one table (a row
-  per model, its task count in the second column) and bullets.  ``/rsi7d``
+  refreshed YYYY-MM-DD ..._``, a window paragraph, one table (a row
+  per model, its task count in the second column) and bullets.  Its writer
   rewrites it wholesale on each machine from that machine's copy of the
   task history.  Merge rule: the copy with the later stamp wins outright
   (evidence from an older window is stale, not complementary); two copies
@@ -96,8 +96,10 @@ that goes silent later is dropped after ServerAliveCountMax probes
 ServerAliveInterval seconds apart.
 """
 
-REMOTE_READ = f"""import fcntl, sys, time
-note = open(sys.argv[1], "rb")
+REMOTE_READ = f"""import fcntl, os, stat, sys, time
+note = os.fdopen(os.open(sys.argv[1], os.O_RDONLY | os.O_NONBLOCK), "rb")
+if not stat.S_ISREG(os.fstat(note.fileno()).st_mode):
+    sys.exit(sys.argv[1] + " is not a regular file")
 deadline = time.monotonic() + {LOCK_SECONDS}
 while True:
     try:
@@ -357,7 +359,7 @@ def _task_count(row: str) -> int | None:
     """Return the integer in a row's second cell (``1,809`` counts too), or ``None``.
 
     ``None`` also for a row whose first cell starts with "other" (the
-    "others (7 models)" tally ``/rsi7d`` writes last), so it stays last.
+    "others (7 models)" tally, which is written last), so it stays last.
     """
     parts = cells(row)
     if len(parts) < 2 or parts[0].lower().startswith("other"):
@@ -551,8 +553,8 @@ def rename_lock(path: str) -> Iterator[bool]:
 
     The lock of whoever replaces what is at *path* by a rename, held from
     before the note is read until after the rename: a merge of the
-    evidence (:func:`merge_into_file`) and ``/rsi7d``, which rewrites the
-    evidence wholesale.  They take turns, so neither renames its text over
+    evidence (:func:`merge_into_file`) and the evidence's writer, which
+    rewrites it wholesale.  They take turns, so neither renames its text over
     one the other wrote after it had read the note.  The lock is
     :func:`lock_note`'s, on the lock file, which is created empty and
     private to its user when missing and never deleted.  A merge through
@@ -604,7 +606,7 @@ def _rename_locks(path: str) -> Iterator[str | None]:
     """Hold the lock file of every name on the way from *path* to its file, for the block.
 
     That of *path* and of each symlink followed from it (:func:`rename_lock`),
-    in that order.  ``/rsi7d`` replaces the note, symlink or not, and a merge
+    in that order.  The evidence's writer replaces the note, symlink or not, and a merge
     the file a symlinked note leads to: both wait, so *path* leads to one
     file from here until the block ends, by whichever of its names a merge
     was given.
@@ -649,7 +651,7 @@ def replace_note(path: str, text: str, like: IO[str] | None = None, mode: int = 
         text: The note's new text.
         like: The open note the new file is to stand in for.  ``None`` leaves
             the new file what it is, a file its user just made: what
-            ``/rsi7d`` has always renamed over the evidence.
+            the evidence's writer has always renamed over it.
         mode: The permission bits the new file is made with (less the
             umask's); those of *like* replace them.
 
@@ -700,8 +702,8 @@ def merge_into_file(name: str, path: str, theirs: str | None) -> str:
     the new one and never a mix of them.  The file renamed over is the one
     *path* leads to (a symlinked note stays a symlink), and the merge
     holds the lock file of each name on the way to it from before it opens
-    the note (:func:`_rename_locks`), as ``/rsi7d`` holds the note's to
-    replace the evidence: the two take turns as well.  Evidence that is
+    the note (:func:`_rename_locks`), as the evidence's writer holds the
+    note's to replace it: the two take turns as well.  Evidence that is
     not there yet is made the same way, so no reader finds it empty.
     Where no new file can stand in for the evidence -- a lock file cannot be had, the
     directory takes no new file, the note has an ACL or a second name, or
@@ -713,7 +715,7 @@ def merge_into_file(name: str, path: str, theirs: str | None) -> str:
     there as the ledger is, with no lock file.
 
     Whoever replaces a note by a rename without these locks (an editor, a
-    daemon from before ``/rsi7d`` took the lock file) is not waited for: a
+    daemon from before the evidence's writer took the lock file) is not waited for: a
     merge that then finds another file at *path* than the one it merged
     into, in place, merges again, into that one.
 

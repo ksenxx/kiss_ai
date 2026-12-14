@@ -34,16 +34,14 @@ import json
 import sqlite3
 import ssl
 import threading
-from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 from websockets.sync.client import connect as ws_connect
-from websockets.sync.server import Server, ServerConnection, serve
 
 from kiss.agents.sorcar import machines as mach
-from kiss.tests.local_ws import make_test_tls
+from kiss.tests.link_stand_in import stand_in
 from kiss.tests.remote_daemon import start_remote_daemon
 
 PASSWORD = "pw-remote"
@@ -135,7 +133,7 @@ def test_a_save_over_the_link_is_answered_with_its_own_list(tmp_path: Path) -> N
     remote = start_remote_daemon(tmp_path / "remote-home", password=PASSWORD)
     try:
         mach.save_machines([])
-        link = mach.link_for(mach.add_machine("box", remote.url, PASSWORD))
+        link = mach.link_for(mach.add_and_introduce("box", remote.url, PASSWORD).machine)
         # The link's socket is up before the other client starts.
         assert link.request({"type": "getMyModels"}, "myModelsData")["models"] == []
         stop = threading.Event()
@@ -174,7 +172,7 @@ def test_two_links_counting_alike_each_get_their_own_answer(tmp_path: Path) -> N
     remote = start_remote_daemon(tmp_path / "remote-home", password=PASSWORD)
     try:
         mach.save_machines([])
-        machine = mach.add_machine("box", remote.url, PASSWORD)
+        machine = mach.add_and_introduce("box", remote.url, PASSWORD).machine
         links = [mach.link_for(machine), mach.link_for(machine, "panels")]
         assert links[0] is not links[1]
         for link in links:  # both sockets up, both counters at 1
@@ -226,7 +224,7 @@ def test_a_tags_read_over_the_link_is_answered_for_its_own_task(tmp_path: Path) 
             # Tasks that ended: one the daemon still runs takes no edit of its tags.
             db.execute("UPDATE task_history SET tags = 'work', end_ts = 1000")
         mach.save_machines([])
-        link = mach.link_for(mach.add_machine("box", remote.url, PASSWORD))
+        link = mach.link_for(mach.add_and_introduce("box", remote.url, PASSWORD).machine)
         read = {"type": "getTaskTags", "taskId": mine}
         assert link.request(read, "taskTags")["tags"] == ["work"]  # the link's socket is up
         stop = threading.Event()
@@ -294,36 +292,6 @@ def test_on_the_wire_only_the_requester_gets_the_echo(tmp_path: Path) -> None:
         remote.stop()
 
 
-def _stand_in(
-    tmp: Path, auth_ok: dict[str, Any], answer: Callable[[dict[str, Any]], list[dict[str, Any]]],
-) -> tuple[Server, mach.Machine, Path]:
-    """Serve a daemon stand-in over ``wss://``; its machine entry and pinned CA.
-
-    Answers the link's ``auth`` with *auth_ok* and every later command
-    with the frames *answer* returns for it.  The caller shuts the
-    server down.
-    """
-    certfile, keyfile, ca_file = make_test_tls(tmp)
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.load_cert_chain(certfile, keyfile)
-    # As ``web_server._create_ssl_context``: a TLS 1.3 session ticket
-    # read by the sync client's receive thread while its main thread
-    # writes the upgrade intermittently loses the upgrade.
-    ctx.num_tickets = 0
-
-    def handler(ws: ServerConnection) -> None:
-        ws.recv()  # the link's auth frame
-        ws.send(json.dumps(auth_ok))
-        for raw in ws:
-            for frame in answer(json.loads(raw)):
-                ws.send(json.dumps(frame))
-
-    server = serve(handler, "127.0.0.1", 0, ssl=ctx)
-    threading.Thread(target=server.serve_forever, name="stand-in-daemon", daemon=True).start()
-    url = f"https://127.0.0.1:{server.socket.getsockname()[1]}"
-    return server, mach.Machine(name="stand-in", url=url, password="pw"), ca_file
-
-
 def _older_daemon_answer(cmd: dict[str, Any]) -> list[dict[str, Any]]:
     """An older daemon's answer: the list, echoing no generation."""
     return [{"type": "myModelsData", "models": [{"name": "old"}]}]
@@ -339,8 +307,8 @@ def _push_then_echo(cmd: dict[str, Any]) -> list[dict[str, Any]]:
 
 def test_a_link_reads_an_older_daemon_as_before(tmp_path: Path) -> None:
     """Without ``echoesGeneration`` in the ``auth_ok``, the type's first frame is the answer."""
-    server, machine, ca_file = _stand_in(
-        tmp_path, {"type": "auth_ok", "local": False}, _older_daemon_answer,
+    server, machine, ca_file = stand_in(
+        tmp_path, _older_daemon_answer, {"type": "auth_ok", "local": False},
     )
     link = mach.MachineLink(machine, cert_file=ca_file)
     try:
@@ -353,8 +321,8 @@ def test_a_link_reads_an_older_daemon_as_before(tmp_path: Path) -> None:
 
 def test_a_link_skips_the_push_before_its_echo(tmp_path: Path) -> None:
     """With ``echoesGeneration``, a generation-free frame of the type is not the answer."""
-    server, machine, ca_file = _stand_in(
-        tmp_path, {"type": "auth_ok", "local": False, "echoesGeneration": True}, _push_then_echo,
+    server, machine, ca_file = stand_in(
+        tmp_path, _push_then_echo, {"type": "auth_ok", "local": False, "echoesGeneration": True},
     )
     link = mach.MachineLink(machine, cert_file=ca_file)
     try:

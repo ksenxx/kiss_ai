@@ -103,12 +103,13 @@ from kiss.agents.sorcar.mcp_tool_search import (
     upfront_tool_chars,
 )
 from kiss.agents.sorcar.skills import load_permission_rules, skill_permission
-from kiss.core import guard_proxy, guest, tool_interrupt, user_context
+from kiss.core import guard_proxy, guest, singularity, tool_interrupt, user_context
 from kiss.core.config import kiss_home
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.locked import locked, locked_call
+from kiss.core.processes import child_environ
 from kiss.core.tool_schema import tool_schema
-from kiss.core.utils import atomic_write_text
+from kiss.core.utils import atomic_write_bytes, atomic_write_text
 
 logger = logging.getLogger(__name__)
 
@@ -276,6 +277,22 @@ def _guest_store() -> Path | None:
     return None if ctx is None else ctx.store
 
 
+def _kept_open(store: Path | None) -> contextlib.AbstractContextManager[bool]:
+    """Return the block that keeps *store* open while it is written to; it says whether it is.
+
+    A guest's store (:func:`_guest_store`) is held for the block by
+    the module that seals it (``multiuser.user_store``,
+    :mod:`kiss.core.singularity`): it is not sealed under the write.
+    The owner has no store (``None``), and an installation without
+    that module seals none: there is nothing to hold.
+    """
+    stores = None if store is None else singularity.module("multiuser.user_store")
+    if stores is None:
+        return contextlib.nullcontext(store is None or store.is_dir())
+    held: contextlib.AbstractContextManager[bool] = stores.keep_open(store)
+    return held
+
+
 def _strings(value: Any) -> tuple[str, ...]:
     """Return the items of the JSON list *value* as strings; none when it is no list."""
     return tuple(str(item) for item in value) if isinstance(value, list) else ()
@@ -403,13 +420,20 @@ def load_mcp_servers(work_dir: str) -> dict[str, MCPServerConfig]:
     from kiss.agents.sorcar.packages import package_servers
 
     work_dir = guest.work_dir(work_dir)
-    user = user_mcp_config_path()
     servers = package_servers(work_dir) if user_context.current() is None else {}
-    servers.update(_load_config_file(user, work_dir))
+    servers.update(_load_config_file(user_mcp_config_path(), work_dir))
+    servers.update(_project_servers(work_dir))
+    return servers
+
+
+def _project_servers(work_dir: str) -> dict[str, MCPServerConfig]:
+    """Load the servers of the project files of *work_dir*, which count before the user's."""
+    user = user_mcp_config_path()
     cwd = os.path.abspath(work_dir)
+    servers: dict[str, MCPServerConfig] = {}
     for path in (claude_project_mcp_config_path(work_dir), project_mcp_config_path(work_dir)):
         if path == user:
-            continue  # the home directory's: read above, as the user's
+            continue  # the home directory's: read as the user's
         for name, cfg in _load_config_file(path, work_dir).items():
             servers[name] = replace(cfg, cwd=cwd) if cfg.transport == "stdio" else cfg
     return servers
@@ -438,6 +462,44 @@ def save_mcp_server(cfg: MCPServerConfig, scope: str, work_dir: str) -> Path:
         kiss.core.guest.Refused: When the project's file is not one the
             current guest may write (:func:`_in_guest_work_folder`).
     """
+    return _save_server(cfg, scope, work_dir, keep=False)[0]
+
+
+def add_mcp_server(cfg: MCPServerConfig, work_dir: str) -> MCPServerConfig:
+    """Configure *cfg* for the user unless a server of its name is configured already.
+
+    For a caller that found no server of that name and configures one
+    (:func:`~kiss.agents.sorcar.mcp_oauth.resolve_server`), which
+    another caller may have done since: for the user, or for the
+    project, whose server is the one that counts in *work_dir*.
+
+    Args:
+        cfg: The server configuration to save.
+        work_dir: The project directory.
+
+    Returns:
+        The server of that name as the call leaves it: the project's
+        when it has one (nothing is saved then), else the one of
+        ``$KISS_HOME/mcp.json``, which is *cfg* or the one that was there.
+
+    Raises:
+        ValueError, OSError: As :func:`save_mcp_server`.
+    """
+    return _save_server(cfg, "user", work_dir, keep=True)[1]
+
+
+def _save_server(
+    cfg: MCPServerConfig, scope: str, work_dir: str, keep: bool
+) -> tuple[Path, MCPServerConfig]:
+    """Save *cfg* in the *scope* config file; with *keep*, only if no server has that name.
+
+    Returns:
+        The config file, and the server of that name it has then, as
+        found or written under the config lock.  With *keep*, the
+        project's server of that name instead when it has one: a save
+        for the user beneath it would configure a server that no task
+        of the project loads.
+    """
     work_dir = guest.work_dir(work_dir)
     path = (
         user_mcp_config_path() if scope == "user"
@@ -448,6 +510,9 @@ def save_mcp_server(cfg: MCPServerConfig, scope: str, work_dir: str) -> Path:
     else:
         path.parent.mkdir(parents=True, exist_ok=True)
     with exclusive_file_lock(_config_lock_path(), timeout=_LOCK_TIMEOUT_S):
+        shadowing = _project_servers(work_dir).get(cfg.name) if keep else None
+        if shadowing is not None:
+            return path, shadowing
         try:
             raw = json.loads(_config_text(path, work_dir))
         except FileNotFoundError:
@@ -459,41 +524,11 @@ def save_mcp_server(cfg: MCPServerConfig, scope: str, work_dir: str) -> Path:
             raise ValueError(
                 f'{path} is not an MCP config ({{"mcpServers": {{...}}}}); fix or remove it'
             )
-        entries[cfg.name] = cfg.to_json()
-        _write_config(path, raw, work_dir)
-    return path
-
-
-def remove_mcp_server(name: str, work_dir: str) -> list[Path]:
-    """Remove server *name* from every writable MCP config file.
-
-    The write path's counterpart of :func:`save_mcp_server`.
-
-    Args:
-        name: The server name to remove.
-        work_dir: The project directory (for the project-scope files).
-
-    Returns:
-        The config files the server was actually removed from.
-    """
-    work_dir = guest.work_dir(work_dir)
-    removed: list[Path] = []
-    with exclusive_file_lock(_config_lock_path(), timeout=_LOCK_TIMEOUT_S):
-        for path in (
-            user_mcp_config_path(),
-            claude_project_mcp_config_path(work_dir),
-            project_mcp_config_path(work_dir),
-        ):
-            try:
-                raw = json.loads(_config_text(path, work_dir))
-            except (OSError, ValueError, guest.Refused):
-                continue
-            entries = raw.get("mcpServers") if isinstance(raw, dict) else None
-            if isinstance(entries, dict) and name in entries:
-                del entries[name]
-                _write_config(path, raw, work_dir)
-                removed.append(path)
-    return removed
+        kept = _parse_server_entry(cfg.name, entries.get(cfg.name)) if keep else None
+        if kept is None:
+            entries[cfg.name] = cfg.to_json()
+            _write_config(path, raw, work_dir)
+    return path, kept or cfg
 
 
 def _write_config(path: Path, raw: dict[str, Any], work_dir: str) -> None:
@@ -582,7 +617,14 @@ class FileTokenStorage:
     store is sealed and its folder removed once nobody works for the
     guest (:mod:`kiss.server.user_store`).  A write that comes after
     that is refused (:meth:`_write_lock`): it would make the folder
-    again, as one that is deleted, never sealed.
+    again, as one that is deleted, never sealed.  A write that comes
+    before, from a connection left behind
+    (:func:`_park_until_stopped`), holds the store open until it is
+    done (:func:`_kept_open`): it is in what is sealed, not in a
+    folder that was sealed already and is about to be removed.  A
+    guest's storage makes ``mcp_auth`` alone, never the store above
+    it: a step that makes a folder or a file fails by itself where
+    the store is gone.
     """
 
     def __init__(self, server_name: str, server_url: str = "") -> None:
@@ -597,17 +639,23 @@ class FileTokenStorage:
         self._seen_tokens: Any = None
         self._refreshing = False
 
-    def _write_lock(self) -> Any:
-        """Return the inter-process lock every change of the stored JSON is made under.
+    @contextlib.contextmanager
+    def _write_lock(self) -> Iterator[None]:
+        """Hold the inter-process lock every change of the stored JSON is made under.
+
+        A guest's store is kept open for as long (class docstring).
 
         Raises:
             FileNotFoundError: When this is a guest's storage and their
-                store is closed (class docstring); the lock's own file
-                would already make the folder again.
+                store is closed.
         """
-        if self._store is not None and not self._store.is_dir():
-            raise FileNotFoundError(f"{self._store} is closed; {self.path.name} is not written")
-        return exclusive_file_lock(self._lock_path, timeout=_LOCK_TIMEOUT_S)
+        with _kept_open(self._store) as is_open:
+            if not is_open:
+                raise FileNotFoundError(f"{self._store} is closed; {self.path.name} is not written")
+            with exclusive_file_lock(
+                self._lock_path, timeout=_LOCK_TIMEOUT_S, parents=self._store is None
+            ):
+                yield
 
     def _read(self) -> dict[str, Any]:
         """Read the stored JSON payload (empty dict when absent/bad)."""
@@ -624,8 +672,12 @@ class FileTokenStorage:
         written, and ``os.replace`` swaps it in atomically — so the
         credentials are never observable with wider permissions and a
         crash can never leave a partial file.
+
+        Raises:
+            FileNotFoundError: When this is a guest's storage and their
+                store was closed under the write lock (class docstring).
         """
-        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.path.parent.mkdir(parents=self._store is None, exist_ok=True, mode=0o700)
         try:
             # mkdir applies the mode only on creation; repair a
             # pre-existing world-readable auth dir too.
@@ -634,7 +686,7 @@ class FileTokenStorage:
             logger.debug("could not chmod auth dir", exc_info=True)
         if self.server_url:
             data["server_url"] = self.server_url
-        atomic_write_text(self.path, json.dumps(data, indent=2) + "\n", mode=0o600)
+        atomic_write_bytes(self.path, (json.dumps(data, indent=2) + "\n").encode(), mode=0o600)
 
     def _load(self, data: dict[str, Any], key: str, model: Any) -> Any:
         """Return ``data[key]`` validated as the pydantic *model*, else ``None``."""
@@ -647,7 +699,7 @@ class FileTokenStorage:
             logger.debug("invalid %s in %s", key, self.path, exc_info=True)
             return None
 
-    async def get_tokens(self) -> Any:
+    async def get_tokens(self, data: dict[str, Any] | None = None) -> Any:
         """Return the stored :class:`~mcp.shared.auth.OAuthToken`, if any.
 
         The SDK treats a loaded token as valid until a request fails, so
@@ -655,26 +707,35 @@ class FileTokenStorage:
         with an empty ``access_token``: the provider then refreshes it
         (when a refresh token exists) instead of sending a dead token
         and falling into a full browser sign-in.
+
+        Args:
+            data: The stored JSON, from a caller that read it once for
+                all it takes from it (the provider: the tokens, their
+                expiry, the client and the server's metadata of one
+                moment, whatever a sign-in stores meanwhile); read
+                here by default.  The token and its expiry are of one
+                read either way.
         """
         from mcp.shared.auth import OAuthToken
 
-        data = self._read()
+        if data is None:
+            data = self._read()
         self._seen_tokens = data.get("tokens")
         token = self._load(data, "tokens", OAuthToken)
         if token is None:
             return None
-        deadline = self.refresh_deadline()
+        deadline = self.refresh_deadline(data)
         if deadline is not None and time.time() >= deadline:
             token.access_token = ""
         return token
 
-    def refresh_deadline(self) -> float | None:
+    def refresh_deadline(self, data: dict[str, Any] | None = None) -> float | None:
         """When the stored access token is due for a refresh, if its expiry was recorded.
 
         A minute before the stored ``expires_at``, so a token is never
-        sent in its last seconds.
+        sent in its last seconds.  *data* is :meth:`get_tokens`'s.
         """
-        expires_at = self._read().get("expires_at")
+        expires_at = (self._read() if data is None else data).get("expires_at")
         return expires_at - 60 if isinstance(expires_at, (int, float)) else None
 
     @contextlib.asynccontextmanager
@@ -696,11 +757,16 @@ class FileTokenStorage:
 
         Raises:
             TimeoutError: When another holder kept the lock for *timeout*.
+            FileNotFoundError: When this is a guest's storage and their
+                store was closed just after the grant was found in it
+                (class docstring).
         """
         lock_path = self.path.with_suffix(".refresh.lock")
         deadline = time.monotonic() + timeout
         while self.path.exists():
-            with exclusive_file_lock(lock_path, blocking=False) as held:
+            with exclusive_file_lock(
+                lock_path, blocking=False, parents=self._store is None
+            ) as held:
                 if held:
                     self._refreshing = True
                     try:
@@ -713,11 +779,14 @@ class FileTokenStorage:
             await asyncio.sleep(0.05)
         yield
 
-    def get_oauth_metadata(self) -> Any:
-        """Return the authorization server metadata saved at sign-in, if any."""
+    def get_oauth_metadata(self, data: dict[str, Any] | None = None) -> Any:
+        """Return the authorization server metadata saved at sign-in, if any.
+
+        *data* is :meth:`get_tokens`'s.
+        """
         from mcp.shared.auth import OAuthMetadata
 
-        return self._load(self._read(), "oauth_metadata", OAuthMetadata)
+        return self._load(self._read() if data is None else data, "oauth_metadata", OAuthMetadata)
 
     def set_oauth_metadata(self, metadata: Any) -> None:
         """Persist the authorization server metadata discovered at sign-in.
@@ -806,19 +875,23 @@ class FileTokenStorage:
         if failure is not None:
             raise failure
 
-    async def get_client_info(self) -> Any:
+    async def get_client_info(self, data: dict[str, Any] | None = None) -> Any:
         """Return the stored OAuth client registration, if any (the SDK's coroutine form)."""
-        return self.client_info()
+        return self.client_info(data)
 
-    def client_info(self) -> Any:
+    def client_info(self, data: dict[str, Any] | None = None) -> Any:
         """Return the stored OAuth client registration, if any.
 
         A plain file read; callers outside the SDK (the sign-in flow)
-        need no event loop for it.
+        need no event loop for it.  *data* is :meth:`get_tokens`'s.
         """
         from mcp.shared.auth import OAuthClientInformationFull
 
-        return self._load(self._read(), "client_info", OAuthClientInformationFull)
+        return self._load(
+            self._read() if data is None else data,
+            "client_info",
+            OAuthClientInformationFull,
+        )
 
     async def set_client_info(self, client_info: Any) -> None:
         """Persist the dynamically registered OAuth client information.
@@ -1168,7 +1241,7 @@ async def _enter_transport(stack: Any, config: MCPServerConfig, auth: Any) -> tu
         params = StdioServerParameters(
             command=config.command,
             args=list(config.args),
-            env={**os.environ, **env} if config.inherit_env else env,
+            env={**child_environ(), **env} if config.inherit_env else env,
             cwd=config.cwd or None,
         )
         # ``stdio_client``'s ``errlog`` default is a *default argument*, so

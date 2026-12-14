@@ -15,7 +15,7 @@ tests/server.
 
 from __future__ import annotations
 
-from kiss.server.web_server import MEDIA_DIR
+from kiss.server.helpers import media_bytes
 from kiss.tests.server.test_simplification_lockdown_web_server import (
     _ServerTestBase,
 )
@@ -26,7 +26,7 @@ class TestHttpEndpointMatrix(_ServerTestBase):
 
     async def test_media_file_served_with_mime_type(self) -> None:
         """GET /media/main.css returns the exact file bytes with a CSS MIME."""
-        expected = (MEDIA_DIR / "main.css").read_bytes()
+        expected = media_bytes("main.css")
         status, headers, body = await self._http_get("/media/main.css")
         self.assertEqual(status, 200)
         self.assertEqual(headers["content-type"], "text/css")

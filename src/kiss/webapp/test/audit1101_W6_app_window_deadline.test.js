@@ -29,6 +29,13 @@
 // under a deadline that never expires, since a pause of 2 s between the
 // request and its answer would otherwise make a correct page take the
 // fallback (WT5 F2).
+//
+// The last test is the page's wait for a popup that another page of
+// the browser opened a moment ago (the note in localStorage): it asks
+// the daemon again and opens nothing until the note has run out.  That
+// two real pages which start together open one popup between them is
+// checked in a real browser (test_app_start_page.py): the lock the
+// pages take turns by is the browser's.
 
 const assert = require('assert');
 const fs = require('fs');
@@ -93,13 +100,21 @@ function abortControl() {
  * Run the page's script as the popup itself (window.name set) or as the
  * app window, against `base`, recording what it does to the window.
  * With `control`, the page gets that AbortSignal instead of the
- * platform's timed one.
+ * platform's timed one.  `items` is what its localStorage holds
+ * besides the saved `bounds`, and takes what the page stores.
+ * `clocks` are the page's wall clock and its running time.
  */
-function runPage(base, name, bounds, control) {
+function runPage(base, name, bounds, control, items = {}, clocks = {Date, performance}) {
   const actions = [];
+  if (bounds) items.kissAppWindowBounds = JSON.stringify(bounds);
   const context = {
     URL,
     URLSearchParams,
+    setTimeout,
+    Date: clocks.Date,
+    performance: clocks.performance,
+    // No `locks`: as a page that is not served securely has it.
+    navigator: {},
     AbortSignal: control
       ? {
           timeout: ms => {
@@ -115,7 +130,12 @@ function runPage(base, name, bounds, control) {
       replace: url => actions.push('replace:' + url),
     },
     document: {},
-    localStorage: {getItem: () => (bounds ? JSON.stringify(bounds) : null)},
+    localStorage: {
+      getItem: key => (key in items ? items[key] : null),
+      setItem: (key, value) => {
+        items[key] = value;
+      },
+    },
     screenX: 0,
     screenY: 0,
     outerWidth: 800,
@@ -276,6 +296,93 @@ async function main() {
           'open:kiss-app-window:popup,left=0,top=0,width=800,height=600',
           'close',
         ]);
+      } finally {
+        await daemon.close();
+      }
+    },
+  );
+
+  await test(
+    'a page that finds the note of a popup opened a moment ago asks ' +
+      'again and opens none; once the note has run out it opens its own, ' +
+      'and notes that; a note from a time to come has run out',
+    async () => {
+      let asked = 0;
+      const daemon = await startDaemon((_req, res) => {
+        asked += 1;
+        res.writeHead(200, {'Content-Type': 'application/json'});
+        res.end('{"open":false}');
+      });
+      try {
+        const items = {kissAppWindowOpening: String(Date.now())};
+        const actions = runPage(daemon.base, '', null, null, items);
+        await waitFor(() => asked > 2, 'the page asks again', WATCHDOG_MS);
+        assert.deepStrictEqual(actions, [], 'no popup beside the one on its way');
+        // The note is good for 12 s: here it is put back by that long.
+        const stale = String(Date.now() - 12000);
+        items.kissAppWindowOpening = stale;
+        assert.strictEqual(
+          await firstAction(actions),
+          'open:kiss-app-window:popup,left=0,top=0,width=800,height=600',
+        );
+        assert.ok(
+          Number(items.kissAppWindowOpening) >= Number(stale) + 12000,
+          'the page notes the popup it opened',
+        );
+        // A note from a time to come is none (the clock was set back
+        // since it was written), nor is one that is no time: the page
+        // opens its popup at the daemon's first answer.  It used to wait
+        // for as long as the clock stayed behind the note.
+        for (const note of [String(Date.now() + 3600000), 'Infinity']) {
+          const before = asked;
+          const later = runPage(daemon.base, '', null, null, {
+            kissAppWindowOpening: note,
+          });
+          assert.strictEqual(
+            await firstAction(later),
+            'open:kiss-app-window:popup,left=0,top=0,width=800,height=600',
+          );
+          assert.strictEqual(asked, before + 1, 'note ' + note);
+        }
+      } finally {
+        await daemon.close();
+      }
+    },
+  );
+
+  await test(
+    'a clock set back while a page waits gives the note it waits for no ' +
+      'more time: once the 12 s the note had are over the page opens its popup',
+    async () => {
+      let asked = 0;
+      const daemon = await startDaemon((_req, res) => {
+        asked += 1;
+        res.writeHead(200, {'Content-Type': 'application/json'});
+        res.end('{"open":false}');
+      });
+      // The page's clocks under the test's control (as the deadline is
+      // above): `passed` ms more have run on both, and the wall clock
+      // was set back by `back` ms.
+      let passed = 0;
+      let back = 0;
+      const clocks = {
+        Date: {now: () => Date.now() + passed - back},
+        performance: {now: () => performance.now() + passed},
+      };
+      try {
+        const items = {kissAppWindowOpening: String(Date.now())};
+        const actions = runPage(daemon.base, '', null, null, items, clocks);
+        await waitFor(() => asked > 1, 'the page asks again', WATCHDOG_MS);
+        assert.deepStrictEqual(actions, [], 'no popup beside the one on its way');
+        // 12 s on, the clock is set back to the moment of the note: by
+        // the clock the note is new.  The page used to wait 12 s more
+        // (longer than the watchdog here), and again at every such step.
+        passed = 12000;
+        back = Date.now() + passed - Number(items.kissAppWindowOpening);
+        assert.strictEqual(
+          await firstAction(actions),
+          'open:kiss-app-window:popup,left=0,top=0,width=800,height=600',
+        );
       } finally {
         await daemon.close();
       }

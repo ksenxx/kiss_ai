@@ -35,15 +35,28 @@
 // parsing.  Assets main.js adds later on demand (the Monaco editor
 // from its CDN, the voice model, the swapped highlight theme sheet)
 // have their own fallbacks and must not restart the app.
+//
+// An asset whose response stalls (a dead link the browser has not
+// noticed: no error, no end) fires no event at all, and the parser
+// waits for a script like that for good, the transport queueing
+// every message for a parse that never ends.  A minute of parsing in
+// which no asset arrives reloads the page too, at most twice in a
+// row: that count is kept until a document has parsed.  The document
+// after those, or the first one of a tab whose storage keeps no
+// count, is given up: it is stopped, the transport is told to keep
+// no more messages for it (``kiss-load-abandoned``), and the loading
+// overlay says that the page did not load, with a Reload button in
+// place of a spinner that would turn for good.
 (function () {
   // A JSON list of the Date.now() stamps of this tab's recent reloads.
   const _RELOADS = 'sorcar-asset-reloads';
   const _WINDOW_MS = 30000;
   const _MAX_RELOADS = 3;
-  // Set once this document reloads: the other assets of the same
-  // document that fail too (the document lives on until the reload
-  // commits) must not each take a stamp of the budget.
-  let _reloading = false;
+  // Set once this document reloads or is given up: the other assets
+  // of the same document that fail too (it lives on until the reload
+  // commits; one given up is stopped, which fails every asset it
+  // still awaits) must not each take a stamp of the budget.
+  let _done = false;
   // The URL of the failed asset ('' for anything else: an inline
   // script, an image, the window's own error events).  src / href /
   // rel read as '' when the attribute is missing.
@@ -56,7 +69,7 @@
   function _reloadOnAssetLoadError(ev) {
     const url = _assetUrl(ev.target);
     if (!url) return;
-    if (_reloading) return;
+    if (_done) return;
     if (document.readyState !== 'loading') return;
     if (url.indexOf(window.location.origin + '/') !== 0) return;
     try {
@@ -73,8 +86,70 @@
       // No storage means no loop guard: leave the failure visible.
       return;
     }
-    _reloading = true;
+    _done = true;
     window.location.reload();
   }
   window.addEventListener('error', _reloadOnAssetLoadError, true);
+
+  // How many documents in a row this tab reloaded for a stalled asset.
+  const _STALLS = 'sorcar-asset-stalls';
+  const _STALL_MS = 60000;
+  const _MAX_STALLS = 2;
+  let _stall = null;
+  // Whether this document may reload for its stalled asset; a reload
+  // that it may is counted here.
+  function _stallReloadLeft() {
+    try {
+      const stalls = Number(sessionStorage.getItem(_STALLS)) || 0;
+      if (stalls >= _MAX_STALLS) return false;
+      sessionStorage.setItem(_STALLS, String(stalls + 1));
+      return true;
+    } catch (_e) {
+      // As above: no storage, no loop guard.
+      return false;
+    }
+  }
+  // Stop this document, which will not load: the request that stalls
+  // ends with it, and the parse (no later script runs).  The
+  // transport, when it is there, was keeping every message for the end
+  // of that parse and is told that there is none.  The overlay's
+  // content is replaced, its message node included: what the transport
+  // writes there of its connection is no word on this document.
+  function _giveUp() {
+    window.stop();
+    window.dispatchEvent(new Event('kiss-load-abandoned'));
+    const msg = document.getElementById('kiss-server-loading-msg');
+    if (!msg) return;
+    const said = document.createElement('div');
+    said.className = msg.className;
+    said.textContent = 'The page did not finish loading.';
+    const reload = document.createElement('button');
+    reload.type = 'button';
+    reload.className = 'auth-modal-btn auth-modal-ok';
+    reload.style.marginTop = '12px';
+    reload.textContent = 'Reload';
+    reload.onclick = () => window.location.reload();
+    msg.parentNode.replaceChildren(said, reload);
+  }
+  function _reloadOnStall() {
+    if (_done) return;
+    _done = true;
+    if (_stallReloadLeft()) window.location.reload();
+    else _giveUp();
+  }
+  // Every asset that arrives (its load event, which stops at the
+  // document) begins the wait again.
+  function _awaitAsset() {
+    clearTimeout(_stall);
+    _stall = setTimeout(_reloadOnStall, _STALL_MS);
+  }
+  document.addEventListener('load', _awaitAsset, true);
+  document.addEventListener('DOMContentLoaded', () => {
+    document.removeEventListener('load', _awaitAsset, true);
+    clearTimeout(_stall);
+    try {
+      sessionStorage.removeItem(_STALLS);
+    } catch (_e) {}
+  });
+  _awaitAsset();
 })();

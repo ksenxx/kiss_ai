@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import os
-import tempfile
+import sys
 import threading
 import time
 from collections.abc import Iterator, Sequence
@@ -18,9 +18,10 @@ from typing import Any
 import pytest
 import yaml
 
-from kiss.agents.seas.autorouter.autorouter_sea import Candidates, tiers_by_cost
 from kiss.agents.seas.base.base_sea import BaseSea
+from kiss.agents.seas.recommendations.feedback import feedback_file
 from kiss.agents.seas.recommendations.recommendations_sea import recommendations_file
+from kiss.agents.seas.tier_routing import Candidates, tiers_by_cost
 from kiss.agents.seas.write_paper.write_paper_sea import _find_tex_binary
 from kiss.agents.sorcar import machines
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
@@ -212,10 +213,10 @@ def empty_machines() -> Iterator[None]:
     that lists or registers machines must not see (or leave behind) the
     ones another test registered.
     """
-    previous = machines.load_machines()
+    previous, queued = machines.load_machines(), machines.queued_introductions()
     machines.save_machines([])
     yield
-    machines.save_machines(previous)
+    machines.save_machines(previous, queued)
 
 
 @pytest.fixture
@@ -244,13 +245,16 @@ def recommendations_path() -> Iterator[Path]:
 
     The file lives in the session-wide ``KISS_HOME``: a test that wrote
     it and failed before its own clean-up would otherwise leak it into
-    the next test reading "the stored recommendations".
+    the next test reading "the stored recommendations".  The record of
+    the lists shown and the suggestions clicked goes with it.
     """
     path = recommendations_file()
     path.unlink(missing_ok=True)
+    feedback_file().unlink(missing_ok=True)
     path.parent.mkdir(parents=True, exist_ok=True)
     yield path
     path.unlink(missing_ok=True)
+    feedback_file().unlink(missing_ok=True)
 
 
 @pytest.fixture
@@ -265,6 +269,25 @@ def tex_bin() -> str:
     if not pdflatex or not Path(pdflatex).is_file():
         pytest.skip("pdflatex is not installed")
     return str(Path(pdflatex).parent)
+
+
+def tex_program(directory: Path, source: str, name: str = "pdflatex") -> str:
+    """Write Python *source* as the executable *name* in *directory*; return the directory.
+
+    The paper and patent builds take the directory of their TeX programs as ``tex_bin`` and
+    run ``pdflatex`` in the document's directory, so a program there shows where and when a
+    build runs its program, or stands for a TeX that hangs or floods its output.  It is
+    written in Python, which Windows runs too (:func:`install_cli_script`); a shell script
+    it does not.
+    """
+    # Imported here, not at the top: importing ``kiss.tests.conftest`` gives the
+    # interpreter a fresh ``KISS_HOME``, and the child interpreters that import
+    # this module for a scenario must keep the one they inherit.
+    from kiss.tests.conftest import install_cli_script
+
+    directory.mkdir(parents=True, exist_ok=True)
+    install_cli_script(directory / name, f"#!{sys.executable}\n{source}")
+    return str(directory)
 
 
 def run_sea(
@@ -351,29 +374,6 @@ def commit(repo: Path, message: str, files: dict[str, str] | None = None, when: 
     return git(repo, "rev-parse", "HEAD")
 
 
-def fake_checkout(root: Path, seas: dict[str, str]) -> Path:
-    """Lay out a KISS checkout's ``src/kiss/agents/seas`` under *root* and return that folder.
-
-    *seas* maps a SEA name to the source of its ``<name>/<name>_sea.py``;
-    rsi7d's editors and miners find the folder through the cwd, so the
-    caller also chdirs to *root*.
-    """
-    folder = root / "src" / "kiss" / "agents" / "seas"
-    for name, source in seas.items():
-        (folder / name).mkdir(parents=True)
-        (folder / name / f"{name}_sea.py").write_text(source, encoding="utf-8")
-    return folder
-
-
-def add_extra(path: Path) -> None:
-    """Append a harmless ``extra()`` helper to the module at *path*: a change the gate accepts.
-
-    Args:
-        path: The Python file to edit in place.
-    """
-    path.write_text(path.read_text() + "\n\ndef extra() -> int:\n    return 1\n")
-
-
 def persist_task(
     prompt: str,
     events: Sequence[dict[str, Any]] = (),
@@ -425,49 +425,6 @@ def persist_task(
             )
             db.commit()
     return task_id
-
-
-@pytest.fixture
-def empty_history() -> None:
-    """Start the test with no rows in the session's shared task history.
-
-    The whole pytest process shares one ``KISS_HOME`` (see the top-level
-    ``conftest.py``), so a test that lists "every recent run" would also
-    see the rows earlier tests persisted, in whatever order they ran.
-    Earlier agent runs also leave ``events`` rows that reference their
-    ``task_history`` rows (the foreign key is enforced), so the writer
-    thread is drained and the events go first, under the write lock the
-    writer also takes.
-    """
-    _flush_chat_events()
-    db = _get_db()
-    with _rw_lock.write_lock():
-        db.execute("DELETE FROM events")
-        db.execute("DELETE FROM task_history")
-        db.commit()
-
-
-@pytest.fixture
-def own_temp_dir(
-    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
-) -> Path:
-    """Give the test a temp directory of its own, so the agents' one in it starts empty.
-
-    The session's temp directory is shared by its tests, and on Windows,
-    where a pytest process gets no root of its own (the top-level
-    ``conftest.py``), by every process of a parallel run: a test that
-    emptied ``<kiss-tmp>/rsi7d`` there deleted the files a test of
-    another process was working on.  The directory is made beside the
-    test's ``tmp_path``, not in it: a fake checkout there must not find
-    the agents' files in its ``git status``.
-
-    Returns:
-        The directory ``tempfile`` and the test's child processes use.
-    """
-    temp = tmp_path_factory.mktemp("t")
-    monkeypatch.setattr(tempfile, "tempdir", str(temp))
-    monkeypatch.setenv("TMPDIR", str(temp))
-    return temp
 
 
 JUDGE = "memory-job-judge"

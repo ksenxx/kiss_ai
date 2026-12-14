@@ -19,13 +19,14 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import inspect
 import json
 import sys
 import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from types import FrameType
+from types import CodeType, FrameType
 from typing import Any
 
 import pytest
@@ -190,13 +191,15 @@ def _wait_any(tool: Callable[..., str], ids: str, replies: list[str]) -> None:
     replies.append(tool(ids, "wait_any", "120"))
 
 
+_JOB = {
+    "name": "sorcar", "prompt": "no daemon runs this", "model_name": "", "budget": None,
+    "sea_path": agent_dispatch.DEFAULT_AGENT_PATH, "timeout": 5.0, "alias": "",
+}
+
+
 def _launch(work_dir: Path) -> agent_dispatch.AgentJob:
     """Launch a real job as ``run_agent`` does; no daemon is there, so it ends in an error."""
-    job = agent_dispatch.new_agent_job("sorcar", {
-        "name": "sorcar", "prompt": "no daemon runs this", "work_dir": str(work_dir),
-        "sea_path": agent_dispatch.DEFAULT_AGENT_PATH, "model_name": "", "budget": None,
-        "timeout": 5.0, "alias": "",
-    }, None)
+    job = agent_dispatch.new_agent_job("sorcar", {**_JOB, "work_dir": str(work_dir)}, None)
     agent_dispatch.launch_agent_job(job)
     return job
 
@@ -300,6 +303,60 @@ def test_an_interrupted_wait_any_leaves_its_results_unread(
     )
 
 
+class _FinishAtSecondRead:
+    """``Pause`` matcher that never holds: *job* finishes as this thread reads ``finished`` again.
+
+    *held* is the hold of *job*'s thread at the text of its result, which that thread
+    records without the registry lock; the second read is the second scan of one poll.
+    """
+
+    def __init__(self, job: agent_dispatch.AgentJob, held: Pause) -> None:
+        self.job = job
+        self.held = held
+        self.reader = threading.current_thread()
+        self.reads = 0
+
+    def __call__(self, frame_locals: dict[str, Any]) -> bool:
+        if frame_locals.get("self") is self.job and threading.current_thread() is self.reader:
+            self.reads += 1
+            if self.reads == 2:
+                self.held.release()
+                self.job.thread.join(20)
+        return False
+
+
+def test_wait_any_names_a_job_that_finishes_during_its_poll(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Audit 2026-12-13 (S1-4): one poll read each job's ``finished`` twice, the lock no help.
+
+    A job that finished between the two scans was in neither list: the lead said
+    ``running: none`` over a result the call did not return.
+    """
+    monkeypatch.setenv("KISS_SORCAR_LOCAL", str(tmp_path / "no-daemon.json"))
+    tool = make_agent_job_tool()
+    done = _launch(tmp_path)
+    done.thread.join(20)
+    held = Pause(agent_dispatch.format_dispatch_result.__code__,
+                 functools.partial(_on_thread, "agent-job-"))
+    late = agent_dispatch.new_agent_job("sorcar", {**_JOB, "work_dir": str(tmp_path)}, None)
+    finished = inspect.getattr_static(agent_dispatch.AgentJob, "finished").fget.__code__
+    reads = Pause(finished, _FinishAtSecondRead(late, held))
+    with Pauses(held, reads):
+        agent_dispatch.launch_agent_job(late)
+        assert held.paused.wait(20)
+        out = tool("", "wait_any", "20")
+    assert out == (
+        f"Finished: {done.job_id}; running: {late.job_id}.\n\n"
+        f"Job {done.job_id} ({done.name} agent task) finished:\n{done.result}"
+    )
+    late.thread.join(20)
+    assert tool("", "wait_any", "20") == (
+        f"Finished: {late.job_id}; running: none.\n\n"
+        f"Job {late.job_id} ({late.name} agent task) finished:\n{late.result}"
+    )
+
+
 def test_wait_any_refuses_unknown_ids_bad_timeouts_and_an_empty_task() -> None:
     tool = make_agent_job_tool()
     assert tool("", "wait_any") == (
@@ -387,6 +444,71 @@ def test_waits_end_early_once_every_job_finished_with_a_result_unread(
         assert "ended early" not in report and "running (pid" not in report.split("\n", 1)[0]
     finally:
         daemon.close()
+
+
+class _HoldAtLine:
+    """Trace function: hold its thread at the *n*-th line event of *code*'s own frame."""
+
+    def __init__(self, code: CodeType, n: int) -> None:
+        self.code = code
+        self.n = n
+        self.seen = 0
+        self.held = threading.Event()
+        self.go = threading.Event()
+
+    def __call__(self, frame: FrameType, event: str, arg: object) -> Any:
+        if frame.f_code is not self.code:
+            return None
+        if event == "line":
+            self.seen += 1
+            if self.seen == self.n:
+                self.held.set()
+                self.go.wait(30)
+        return self
+
+
+def _ask(notes: list[str], trace: _HoldAtLine | None) -> None:
+    """One wait of the standalone owner asking whether to end early, traced by *trace*."""
+    sys.settrace(trace)
+    try:
+        notes.append(unread_results_note(None))
+    finally:
+        sys.settrace(None)
+
+
+def test_two_overlapping_waits_are_not_both_ended_over_one_unread_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Audit 2026-12-13 (S1-5): the note's check and its mark were not one critical section.
+
+    Tools run on helper threads: two waits of one task (a ``Bash(until=)`` poll, a
+    ``bash_job`` wait) both passed the check before either marked the job, and the one
+    unread result ended both.  The first wait is held at each line of the note in turn
+    while the second asks.
+    """
+    monkeypatch.setenv("KISS_SORCAR_LOCAL", str(tmp_path / "no-daemon.json"))
+    code = inspect.unwrap(unread_results_note).__code__
+    point = 0
+    held = True
+    while held:  # one line further each round, until the note has no line left
+        point += 1
+        _launch(tmp_path).thread.join(20)
+        notes: list[str] = []
+        hold = _HoldAtLine(code, point)
+        first = threading.Thread(target=_ask, args=(notes, hold))
+        second = threading.Thread(target=_ask, args=(notes, None))
+        first.start()
+        while first.is_alive() and not hold.held.is_set():
+            time.sleep(0.005)
+        held = hold.held.is_set()
+        second.start()
+        second.join(0.3)  # it answers at once, or waits for the first to leave the note
+        hold.go.set()
+        first.join(20)
+        second.join(20)
+        assert len(notes) == 2 and sorted(map(bool, notes)) == [False, True], (point, notes)
+        agent_dispatch.kill_jobs_of(None)  # one job a round: the note runs the same lines
+    assert point > 4, "the note had too few lines for the race to be exercised"
 
 
 def _poll(tools: UsefulTools, outs: list[str]) -> None:

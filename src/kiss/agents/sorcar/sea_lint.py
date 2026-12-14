@@ -25,14 +25,17 @@ Rules, each a :class:`Finding` code:
 ``renamed-key``
     ``settings()`` uses a former key name
     (:data:`~kiss.agents.sorcar.sea_settings.RENAMED_SETTINGS`);
-    ``--fix`` rewrites it.
+    ``--fix`` rewrites it, unless the same dict sets the current name
+    too (it would hold the key twice): keep one of the two by hand.
 ``verdict``
     A ``tool_call_hook`` returns a literal ``None`` or string, the
     allow / refuse spellings of older hooks.  The contract is a
     :class:`~kiss.core.tool_verdict.Verdict`: ``ALLOW`` allows,
     ``refuse(text)`` refuses.  ``--fix`` rewrites ``None`` to ``ALLOW``
     and ``"text"`` to ``refuse("text")`` and imports both names from
-    ``kiss.agents.seas.base.base_sea``.
+    ``kiss.agents.seas.base.base_sea``, unless the hook may read
+    something else under the name (an unrelated import, a variable of
+    the hook, a star import after the ``base_sea`` one).
 ``base-class``
     ``settings()`` writes ``"kind": ...``, ``"preset": ...`` or
     ``"channel": True``: what a SEA is became its base class
@@ -91,8 +94,8 @@ Rules, each a :class:`Finding` code:
 
 Cost and duration rules (a ``max_budget`` below the script's observed
 cost, a ``timeout`` below its observed duration) need the task history
-and live in the ``rsi7d`` settings tuner, not here: this checker is
-environment-free so that ``uv run check`` is deterministic.
+and are not checked here: this checker is environment-free so that
+``uv run check`` is deterministic.
 """
 
 from __future__ import annotations
@@ -104,7 +107,7 @@ import io
 import json
 import re
 import tokenize
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
@@ -121,7 +124,14 @@ from kiss.agents.sorcar.sea_commands import (
     registered_entries,
     sea_script_in,
 )
-from kiss.agents.sorcar.sea_docs import BLOCK, GENERATED_FILES, REPO_ROOT
+from kiss.agents.sorcar.sea_docs import (
+    BLOCK,
+    GENERATED_FILES,
+    REPO_ROOT,
+    RewriteConflictError,
+    publish_rewrite,
+    read_original,
+)
 from kiss.agents.sorcar.sea_settings import (
     META_SETTINGS,
     PARSE_ERRORS,
@@ -134,7 +144,6 @@ from kiss.agents.sorcar.sea_settings import (
     settings_dicts,
     settings_literals,
 )
-from kiss.core.utils import atomic_write_text
 
 REMOVED_GETTERS = (
     "model",
@@ -249,7 +258,7 @@ def lint_all(
             except (OSError, *PARSE_ERRORS):
                 continue  # lint_sea reports it below as ``broken: cannot parse``
             except SeaError as exc:
-                print(f"not fixed {exc}")  # the codemod's own failure; the script is unchanged
+                print(f"not fixed {exc}")  # the script is as it was, or as saved meanwhile
                 continue
             for line in fixed:
                 print(f"fixed {line}")
@@ -303,13 +312,14 @@ def _stale_declares_claim(match: re.Match[str]) -> str:
     ``settings()`` returns as written (before its base class's defaults
     are laid under it), so a settings change of a bundled SEA is caught in
     every page that quotes it.  The command is the bundled one
-    (:func:`bundled_commands`, as ``sea docs`` renders it): a user's
-    ``SEAS.md`` script of the same name must not make the checkout's
-    pages stale.
+    (:func:`bundled_commands` without the private package, as ``sea
+    docs`` renders it): a user's ``SEAS.md`` script of the same name
+    must not make the checkout's pages stale, and the pages name no
+    private SEA.
     """
     name = match.group(1) or match.group(4)
     claim = match.group(2) or match.group(3)
-    path = bundled_commands().get(name)
+    path = bundled_commands(private=False).get(name)
     if path is None:
         return f"`/{name}` is not a registered command"
     try:
@@ -497,24 +507,28 @@ def _known_model(name: str, script: Path) -> bool:
 def _lint_source(path: Path, source: str, tree: ast.Module) -> list[Finding]:
     """Return the findings that need only the script's text and AST."""
     findings: list[Finding] = []
-    for node in _settings_dict_keys(tree):
-        if node.value in RENAMED_SETTINGS:
-            findings.append(
-                Finding(
-                    path,
-                    "renamed-key",
-                    f"settings() key {node.value!r} is now {RENAMED_SETTINGS[node.value]!r}",
-                    fixable=True,
-                )
+    for _key, old, fixable in _renamed_keys(tree):
+        clash = "" if fixable else ", which the same dict sets too: keep one"
+        findings.append(
+            Finding(
+                path,
+                "renamed-key",
+                f"settings() key {old!r} is now {RENAMED_SETTINGS[old]!r}{clash}",
+                fixable=fixable,
             )
-    for node in _literal_verdicts(tree):
+        )
+    for node, name, fixable in _literal_verdicts(tree):
+        by_hand = "" if fixable else (
+            f"; the script binds {name!r} to something else: import it from "
+            "kiss.agents.seas.base.base_sea under another name by hand"
+        )
         findings.append(
             Finding(
                 path,
                 "verdict",
                 f"line {node.lineno}: tool_call_hook returns {node.value!r}; return ALLOW or "
-                f"refuse(text) (a Verdict, from kiss.agents.seas.base.base_sea)",
-                fixable=True,
+                f"refuse(text) (a Verdict, from kiss.agents.seas.base.base_sea){by_hand}",
+                fixable=fixable,
             )
         )
     for entry in _removed_entries(tree):
@@ -618,39 +632,147 @@ def _code_strings(tree: ast.Module) -> list[ast.Constant]:
     ]
 
 
-def _settings_dict_keys(tree: ast.Module) -> list[ast.Constant]:
-    """Return the string constants naming settings keys inside the SEA's ``settings`` method.
+def _renamed_keys(tree: ast.Module) -> list[tuple[ast.Constant, str, bool]]:
+    """Return the string constants inside the SEA's ``settings`` method that name a renamed
+    settings key, each with that name and whether ``--fix`` may write the current name in
+    its place.
 
     The keys of every settings dict of the method (:func:`settings_dicts`:
     a dict the return value is built from, not ``model_config``'s
     contents nor a dict the method only reads), plus the string
-    elements of a ``locked`` list, which name keys too.
+    elements of a ``locked`` list, which name keys too.  A key whose
+    dict has the current name as a key as well is not renamed: the dict
+    would hold that key twice and Python keep the later value,
+    whichever the author meant.
     """
-    keys: list[ast.Constant] = []
+    renamed: list[tuple[ast.Constant, str, bool]] = []
     for sub in settings_dicts(tree):
+        names = {key.value for key in sub.keys if isinstance(key, ast.Constant)}
         for key, value in zip(sub.keys, sub.values, strict=True):
             if not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
                 continue
-            keys.append(key)
+            if key.value in RENAMED_SETTINGS:
+                renamed.append((key, key.value, RENAMED_SETTINGS[key.value] not in names))
             if key.value == "locked" and isinstance(value, ast.List | ast.Tuple):
-                keys.extend(
-                    e
+                renamed.extend(
+                    (e, e.value, True)
                     for e in value.elts
-                    if isinstance(e, ast.Constant) and isinstance(e.value, str)
+                    if isinstance(e, ast.Constant)
+                    and isinstance(e.value, str)
+                    and e.value in RENAMED_SETTINGS
                 )
-    return keys
+    return renamed
 
 
-def _literal_verdicts(tree: ast.Module) -> list[ast.Constant]:
+def _literal_verdicts(tree: ast.Module) -> list[tuple[ast.Constant, str, bool]]:
     """Return every ``None`` or string literal a ``tool_call_hook`` method of the script
-    (:func:`~kiss.agents.sorcar.sea_settings.sea_methods`) returns itself."""
+    (:func:`~kiss.agents.sorcar.sea_settings.sea_methods`) returns itself, each with the
+    ``base_sea`` name that says it now (``ALLOW`` for ``None``, ``refuse`` for a string) and
+    whether ``--fix`` may write that name: not where the hook may read something else under
+    it (:func:`_taken`)."""
     return [
-        ret.value
-        for node in sea_methods(tree, "tool_call_hook")
-        for ret in own_statements(node)
+        (ret.value, name, not _taken(tree, hook, name))
+        for hook in sea_methods(tree, "tool_call_hook")
+        for ret in own_statements(hook)
         if isinstance(ret, ast.Return) and isinstance(ret.value, ast.Constant)
         and (ret.value.value is None or isinstance(ret.value.value, str))
+        for name in ("ALLOW" if ret.value.value is None else "refuse",)
     ]
+
+
+def _taken(tree: ast.Module, hook: ast.FunctionDef, name: str) -> bool:
+    """Return whether *name*, read in *hook*, may be anything but the ``base_sea`` object of
+    that name.
+
+    It may where a scope the hook reads names from (:func:`_visible`)
+    binds it to something else: an assignment, a parameter, a ``def``,
+    a ``class`` or an import of anything but the ``base_sea`` object.
+    So it may where any function assigns it as a ``global``, and where
+    a star import, which binds names the source does not show, runs
+    after the ``base_sea`` import: the script's own, or the one
+    ``--fix`` adds below the leading imports (:func:`_leading_lines`).
+    The reference ``--fix`` wrote could name that instead, so the
+    rewrite is left to the author.
+    """
+    ours = {
+        id(alias): (imp.lineno, imp.col_offset)
+        for imp in tree.body if isinstance(imp, ast.ImportFrom)
+        and imp.module == "kiss.agents.seas.base.base_sea"
+        for alias in imp.names if alias.name == name and alias.asname in (None, name)
+    }
+    imported_at = max(ours.values(), default=(_leading_lines(tree) + 1, 0))
+    for node in _visible(tree, hook):
+        if isinstance(node, ast.alias) and node.name == "*":
+            if (node.lineno, node.col_offset) >= imported_at:
+                return True
+        elif id(node) not in ours and _bound(node) == name:
+            return True
+    return any(isinstance(node, ast.Global) and name in node.names for node in ast.walk(tree))
+
+
+def _visible(scope: ast.AST, hook: ast.FunctionDef) -> Iterator[ast.AST]:
+    """Yield the nodes of *scope* that can bind a name read in *hook*, which it contains.
+
+    The nodes of the module's own namespace, of every function around
+    the hook and of the hook itself.  Not the body of a class (its
+    names are attributes, not variables of its methods) nor the inside
+    of any other function, lambda or class: a parameter of another
+    method shadows nothing in the hook.  What one of those has
+    evaluated in the scope around it is of that scope
+    (:func:`_evaluated_outside`).
+    """
+    todo = list(ast.iter_child_nodes(scope))
+    while todo:
+        node = todo.pop()
+        if not isinstance(scope, ast.ClassDef):
+            yield node
+        if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda | ast.ClassDef):
+            todo.extend(ast.iter_child_nodes(node))
+            continue
+        todo.extend(_evaluated_outside(node))
+        if node.lineno <= hook.lineno and (hook.end_lineno or 0) <= (node.end_lineno or 0):
+            yield from _visible(node, hook)
+
+
+def _evaluated_outside(
+    node: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda | ast.ClassDef,
+) -> list[ast.AST]:
+    """Return what the function, lambda or class *node* has evaluated in the scope around it,
+    where a ``:=`` in it binds: its decorators, the defaults of its parameters, its bases and
+    its class keywords."""
+    if isinstance(node, ast.ClassDef):
+        return [*node.decorator_list, *node.bases, *node.keywords]
+    defaults: list[ast.AST] = [*node.args.defaults, *filter(None, node.args.kw_defaults)]
+    return defaults if isinstance(node, ast.Lambda) else [*node.decorator_list, *defaults]
+
+
+def _leading_lines(tree: ast.Module) -> int:
+    """Return the line the module docstring and the imports *tree* starts with end on (0
+    without them): ``--fix`` puts the import it adds below it."""
+    end = 0
+    for index, statement in enumerate(tree.body):
+        docstring = index == 0 and isinstance(statement, ast.Expr) and isinstance(
+            statement.value, ast.Constant
+        ) and isinstance(statement.value.value, str)
+        if not docstring and not isinstance(statement, ast.Import | ast.ImportFrom):
+            break
+        end = statement.end_lineno or 0
+    return end
+
+
+def _bound(node: ast.AST) -> str | None:
+    """Return the name *node* binds (``None`` when it binds none)."""
+    if isinstance(node, ast.Name):
+        return None if isinstance(node.ctx, ast.Load) else node.id
+    if isinstance(node, ast.alias):
+        return node.asname or node.name.partition(".")[0]
+    if isinstance(node, ast.arg):
+        return node.arg
+    if isinstance(node, ast.MatchMapping):
+        return node.rest
+    # A ``def``, a ``class``, ``except ... as``, a ``match`` capture, a type parameter.
+    bound = getattr(node, "name", None)
+    return bound if isinstance(bound, str) else None
 
 
 _BASE_CLASS_OF: dict[str, dict[object, str]] = {
@@ -680,7 +802,7 @@ def _removed_entries(tree: ast.Module) -> list[_RemovedEntry]:
     entry of a ``settings()`` dict.
 
     Nested dicts (``model_config``'s contents) are not settings and are
-    left alone, as in :func:`_settings_dict_keys`.  A ``kind`` or
+    left alone, as in :func:`_renamed_keys`.  A ``kind`` or
     ``channel`` literal the table does not know asks for no base class
     (the entry is still dropped); a value that is not a literal cannot
     be read here, so the entry is left for a hand migration.
@@ -934,11 +1056,11 @@ def _rewrites(tree: ast.Module, data: bytes) -> list[tuple[int, int, str, str]]:
         return data[start:end].decode("utf-8")
 
     edits: list[tuple[int, int, str, str]] = []
-    for key in _settings_dict_keys(tree):
-        if key.value in RENAMED_SETTINGS:
-            new = RENAMED_SETTINGS[key.value]
-            edits.append((*_span(key, offsets), _renamed_literal(text(key), key.value, new),
-                          f"{key.value!r} -> {new!r}"))
+    for key, old, fixable in _renamed_keys(tree):
+        if fixable:
+            new = RENAMED_SETTINGS[old]
+            edits.append((*_span(key, offsets), _renamed_literal(text(key), old, new),
+                          f"{old!r} -> {new!r}"))
     needed: set[str] = set()
     entries = [entry for entry in _removed_entries(tree) if entry.base is not None]
     base = max((entry.base for entry in entries if entry.base), key=SEA_BASES.index, default="")
@@ -964,14 +1086,15 @@ def _rewrites(tree: ast.Module, data: bytes) -> list[tuple[int, int, str, str]]:
         for start, end, new, run in _drop_spans(locked, starts, ends, indexes, offsets, "[]"):
             names = ", ".join(repr(cast(ast.Constant, locked.elts[i]).value) for i in run)
             edits.append((start, end, new, f"unlock {names}"))
-    for node in _literal_verdicts(tree):
+    for node, name, fixable in _literal_verdicts(tree):
+        if not fixable:
+            continue
         if node.value is None:
             edits.append((*_span(node, offsets), "ALLOW", "None -> ALLOW"))
-            needed.add("ALLOW")
         else:
             edits.append((*_span(node, offsets), f"refuse({text(node)})",
                           f"{node.value!r} -> refuse({node.value!r})"))
-            needed.add("refuse")
+        needed.add(name)
     imported = {
         alias.asname or alias.name
         for node in tree.body if isinstance(node, ast.ImportFrom)
@@ -979,22 +1102,16 @@ def _rewrites(tree: ast.Module, data: bytes) -> list[tuple[int, int, str, str]]:
     }
     missing = sorted(needed - imported)
     if missing:
-        # Where the first statement starts (there is one: the class or the
-        # hook the names are for), below the comments ahead of it: a
-        # shebang counts on line 1 only, a ``coding`` cookie on lines 1 and
-        # 2.  Then after the module docstring and the leading imports: an
-        # import after the class would leave the class's new base undefined.
-        at = next(
+        # After the module docstring and the leading imports: an import
+        # after the class would leave the class's new base undefined.
+        # Without them, where the first statement starts (there is one:
+        # the class or the hook the names are for), below the comments
+        # ahead of it: a shebang counts on line 1 only, a ``coding``
+        # cookie on lines 1 and 2.
+        at = offsets[_leading_lines(tree)] or next(
             offset for offset, line in zip(offsets, lines)
             if line.strip() and not line.lstrip().startswith(b"#")
         )
-        for index, statement in enumerate(tree.body):
-            docstring = index == 0 and isinstance(statement, ast.Expr) and isinstance(
-                statement.value, ast.Constant
-            ) and isinstance(statement.value.value, str)
-            if not docstring and not isinstance(statement, ast.Import | ast.ImportFrom):
-                break
-            at = offsets[statement.end_lineno or 0]
         import_line = f"from kiss.agents.seas.base.base_sea import {', '.join(missing)}\n"
         edits.append((at, at, import_line, f"import {', '.join(missing)}"))
     return edits
@@ -1012,7 +1129,12 @@ def _read_source(path: Path) -> tuple[str, str]:
         SyntaxError: The cookie names an unknown encoding.
         ValueError: The bytes do not decode (``UnicodeDecodeError``).
     """
-    data = path.read_bytes()
+    return _decoded(path.read_bytes())
+
+
+def _decoded(data: bytes) -> tuple[str, str]:
+    """Return the text of the script whose bytes are *data* and the name of its encoding
+    (:func:`_read_source`)."""
     encoding = tokenize.detect_encoding(io.BytesIO(data).readline)[0]
     return data.decode(encoding), encoding
 
@@ -1021,7 +1143,7 @@ def fix_sea(path: Path) -> list[str]:
     """Rewrite the fixable findings of the script at *path* in place (:func:`_rewrites`).
 
     The rewritten script replaces the file atomically
-    (:func:`kiss.core.utils.atomic_write_text`), so a daemon loading
+    (:func:`~kiss.agents.sorcar.sea_docs.publish_rewrite`), so a daemon loading
     the script meanwhile reads the old or the new text, never a
     truncated one; it is written in the script's own encoding, a
     byte-order mark included (:func:`_read_source`).
@@ -1034,10 +1156,13 @@ def fix_sea(path: Path) -> list[str]:
 
     Raises:
         SeaError: The rewritten bytes no longer parse as ``import`` reads
-            them (a failure of the codemod itself, not of the script); the
-            file is left as it was.
+            them (a failure of the codemod itself, not of the script), or
+            the script was saved, removed or replaced while it was
+            rewritten or the rewrite staged (writing the rewrite of the
+            script as read would undo that); the file is left as it is.
     """
-    source, encoding = _read_source(path)
+    original = read_original(path)
+    source, encoding = _decoded(original.data)
     tree = ast.parse(source, filename=str(path))
     # ``ast`` columns are UTF-8 byte offsets: slice the encoded source.
     data = source.encode("utf-8")
@@ -1058,10 +1183,10 @@ def fix_sea(path: Path) -> list[str]:
             raise SeaError(
                 f"{path}: the rewrite no longer parses and was not saved: {exc}"
             ) from exc
-        # Passed through the writer's UTF-8 unchanged by ``surrogateescape``.
-        atomic_write_text(
-            path, rewritten.decode("utf-8", "surrogateescape"), errors="surrogateescape"
-        )
+        try:
+            publish_rewrite(original, rewritten)
+        except RewriteConflictError as exc:
+            raise SeaError(f"{path}: {exc} while it was rewritten; run the fix again") from exc
     return list(reversed(changed))
 
 

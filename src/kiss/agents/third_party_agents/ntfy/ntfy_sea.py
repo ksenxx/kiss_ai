@@ -35,7 +35,6 @@ import logging
 import sys
 import threading
 from typing import Any
-from urllib.parse import urlparse
 
 import requests
 
@@ -45,7 +44,10 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     ChannelConfig,
     ToolMethodBackend,
     channel_main,
-    save_json_config,
+    clear_enrollment,
+    config_file_lock,
+    enroll_credential,
+    write_private_file,
 )
 from kiss.core.brand import HOME_DIR
 from kiss.core.config import kiss_home
@@ -68,8 +70,8 @@ class NtfySea(ChannelSea):
             "Publishes notifications to and reads messages from the ntfy topic configured in "
             f"~/{HOME_DIR}/third_party_agents/ntfy/config.json (optional self-hosted server and "
             "access "
-            "token); use it with `run_agent(agent=\"ntfy\", task=...)` or the "
-            "`kiss-ntfy -t \"<task>\"` CLI (`kiss-ntfy --channel <topic>` polls the topic and "
+            'token); use it with `run_agent(agent="ntfy", task=...)` or the '
+            '`kiss-ntfy -t "<task>"` CLI (`kiss-ntfy --channel <topic>` polls the topic and '
             "answers new messages)."
         )
 
@@ -93,8 +95,16 @@ def _scrub_config_token() -> None:
 
     Finishes the Muse migration automatically: the non-secret ``topic``,
     ``server`` and ``echo_tag`` keys are kept so the config file stays
-    loadable while never containing the secret again.
+    loadable while never containing the secret again.  The file is read,
+    filtered and written under its lock, so a save that another agent
+    makes meanwhile is not replaced by an older copy.
     """
+    with config_file_lock(_config.path):
+        _scrub_config_token_locked()
+
+
+def _scrub_config_token_locked() -> None:
+    """:func:`_scrub_config_token` for a caller that holds the config's lock."""
     try:
         cfg = json.loads(_config.path.read_text())
     except (OSError, ValueError):
@@ -102,7 +112,7 @@ def _scrub_config_token() -> None:
     if not isinstance(cfg, dict) or not cfg.get("token"):
         return
     kept = {k: str(v) for k, v in cfg.items() if k != "token" and v}
-    save_json_config(_config.path, kept)
+    write_private_file(_config.path, json.dumps(kept, indent=2))
 
 
 def _extra_hosts(server: str) -> tuple[str, ...]:
@@ -121,10 +131,9 @@ def _extra_hosts(server: str) -> tuple[str, ...]:
     Returns:
         ``("host:port",)``, or ``()`` when the URL has no host.
     """
-    from kiss.agents.third_party_agents.muse_auth._common import url_origin_entry
+    from kiss.agents.third_party_agents.muse_auth._common import origin_hosts
 
-    entry = url_origin_entry(server)
-    return (entry,) if entry else ()
+    return origin_hosts(server)
 
 
 def _insecure_extra_hosts(server: str) -> tuple[str, ...]:
@@ -136,17 +145,9 @@ def _insecure_extra_hosts(server: str) -> tuple[str, ...]:
     Returns:
         ``("host:port",)`` for a plain-HTTP non-loopback server, else ``()``.
     """
-    from kiss.agents.third_party_agents.muse_auth._common import (
-        canonical_host,
-        is_loopback_host,
-        url_origin_entry,
-    )
+    from kiss.agents.third_party_agents.muse_auth._common import insecure_origin_hosts
 
-    parsed = urlparse(server)
-    host = canonical_host(parsed.hostname or "")
-    if parsed.scheme == "http" and host and not is_loopback_host(host):
-        return (url_origin_entry(server),)
-    return ()
+    return insecure_origin_hosts(server)
 
 
 class NtfyChannelBackend(ToolMethodBackend):
@@ -167,7 +168,6 @@ class NtfyChannelBackend(ToolMethodBackend):
         self._muse: bool = False
         self._muse_error: str = ""
         self._lazy_muse: bool = False
-        self._explicit_tokenless: bool = False
         self._wire_lock = threading.Lock()
         self._send_lock = threading.Lock()
         self._connection_info: str = ""
@@ -203,6 +203,8 @@ class NtfyChannelBackend(ToolMethodBackend):
         if not cfg:  # pragma: no branch
             self._connection_info = "No ntfy config found."
             return False
+        # A connection is live use: a wiring that was deferred is done here, once.
+        self._lazy_muse = False
         self._apply_config(cfg)
         if self._muse_error:
             # The configured token could not be wired through the Muse
@@ -223,23 +225,21 @@ class NtfyChannelBackend(ToolMethodBackend):
         the legacy direct path because there is no credential to
         protect.
         """
-        self._topic = cfg["topic"]
-        self._server = (cfg.get("server") or _DEFAULT_SERVER).rstrip("/")
-        self._token = cfg.get("token", "")
-        self._echo_tag = cfg.get("echo_tag") or _DEFAULT_ECHO_TAG
+        self._set_fields(cfg)
         self._http = requests
         self._muse = False
         self._muse_error = ""
         from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
 
-        # An explicit ``token: ""`` in config.json (a tokenless
-        # rotation done while Muse was off) is authoritative user
-        # intent: it overrides any stale vault entry.  A scrubbed
-        # Muse config has NO token key, so this only fires for a
-        # deliberately-removed token.
-        self._explicit_tokenless = "token" in cfg and not cfg["token"]
         if muse_auth_enabled() and not self._lazy_muse:
             self._wire_muse_or_fail_closed()
+
+    def _set_fields(self, cfg: dict[str, str]) -> None:
+        """Copy the topic, server, token and echo tag of *cfg* onto the backend."""
+        self._topic = cfg["topic"]
+        self._server = (cfg.get("server") or _DEFAULT_SERVER).rstrip("/")
+        self._token = cfg.get("token", "")
+        self._echo_tag = cfg.get("echo_tag") or _DEFAULT_ECHO_TAG
 
     def _wire_muse_or_fail_closed(self) -> None:
         """Wire the Muse boundary for the applied config; a failure leaves the backend tokenless.
@@ -253,31 +253,35 @@ class NtfyChannelBackend(ToolMethodBackend):
         from kiss.agents.third_party_agents.muse_auth.client import MuseAuthError
 
         try:
-            self._wire_muse(explicit_tokenless=self._explicit_tokenless)
+            self._wire_muse()
         except MuseAuthError as e:
             self._token = ""
             self._muse_error = f"ntfy Muse-auth wiring failed: {e}"
             self._connection_info = self._muse_error
 
-    def _wire_muse(self, explicit_tokenless: bool = False) -> None:
+    def _wire_muse(self) -> None:
         """Enroll/mint the ntfy token surrogate and wire the boundary session.
 
-        A plaintext token in the just-read config is the newest user
+        The stored config is read again here, under its lock, and the
+        vault is brought in line with that one: a wiring that was
+        deferred to the first request works on what is stored now, not
+        on the config the backend was built from, which a sign-in of
+        another agent may have replaced since.
+
+        A plaintext token in the stored config is the newest user
         intent (initial migration, or a rotation done while Muse was
         off): it replaces any vault enrollment, and is scrubbed from
-        ``config.json`` only after the vault holds it.  Without a token
+        ``config.json`` only after the vault holds it.  An explicit
+        ``token: ""`` (a token deliberately removed while Muse was off;
+        a scrubbed Muse config has no token key) drops a stale vault
+        entry, so it cannot be silently revived.  Without a token
         anywhere the backend stays legacy (nothing to protect).
 
-        Args:
-            explicit_tokenless: True when config.json carries an
-                explicit empty ``token`` (the user deliberately removed
-                it while Muse was off); any stale vault entry is dropped
-                so it cannot be silently revived.
-
         Raises:
-            MuseAuthError: When the configured server URL is malformed,
-                the daemon rejects the enrollment, or the daemon is
-                unreachable (the caller resets the backend tokenless).
+            MuseAuthError: When ntfy was signed out meanwhile, the
+                configured server URL is malformed, the daemon rejects
+                the enrollment, or the daemon is unreachable (the caller
+                resets the backend tokenless).
         """
         from kiss.agents.third_party_agents.muse_auth._common import valid_http_url
         from kiss.agents.third_party_agents.muse_auth.client import (
@@ -288,34 +292,42 @@ class NtfyChannelBackend(ToolMethodBackend):
             store_credentials,
         )
 
-        # Validate before any credential state changes: a malformed
-        # legacy server URL must not auto-migrate the token into a host
-        # scope Sentinel can never match, nor scrub the plaintext copy.
-        if not valid_http_url(self._server):
-            raise MuseAuthError(
-                f"configured ntfy server {self._server!r} is not a valid http(s):// URL; "
-                "fix config.json and reconnect"
-            )
-        if explicit_tokenless:
-            # Honor the deliberate removal: drop any stale vault entry
-            # and stay on the legacy tokenless direct path.
-            clear_credentials("ntfy")
-            return
-        if self._token:
-            store_credentials(
-                "ntfy",
-                {"kind": "bearer", "token": self._token},
-                [],
-                hosts=_extra_hosts(self._server),
-                insecure_hosts=_insecure_extra_hosts(self._server),
-            )
-        handle = mint_surrogate("ntfy")
-        if handle is None:
-            return
-        _scrub_config_token()
-        self._token = handle.token
-        self._http = MuseBoundarySession("ntfy")
-        self._muse = True
+        signed_out = MuseAuthError("ntfy was signed out; configure it again")
+        if not _config.path.exists():  # no lock file is made for a config that is gone
+            raise signed_out
+        with config_file_lock(_config.path):
+            cfg = _config.load()
+            if not cfg:
+                raise signed_out
+            self._set_fields(cfg)
+            # Validate before any credential state changes: a malformed
+            # legacy server URL must not auto-migrate the token into a host
+            # scope Sentinel can never match, nor scrub the plaintext copy.
+            if not valid_http_url(self._server):
+                raise MuseAuthError(
+                    f"configured ntfy server {self._server!r} is not a valid http(s):// URL; "
+                    "fix config.json and reconnect"
+                )
+            if "token" in cfg and not self._token:
+                # Honor the deliberate removal: drop any stale vault entry
+                # and stay on the legacy tokenless direct path.
+                clear_credentials("ntfy")
+                return
+            if self._token:
+                store_credentials(
+                    "ntfy",
+                    {"kind": "bearer", "token": self._token},
+                    [],
+                    hosts=_extra_hosts(self._server),
+                    insecure_hosts=_insecure_extra_hosts(self._server),
+                )
+            handle = mint_surrogate("ntfy")
+            if handle is None:
+                return
+            _scrub_config_token_locked()
+            self._token = handle.token
+            self._http = MuseBoundarySession("ntfy")
+            self._muse = True
 
     def _auth_headers(self) -> dict[str, str]:
         """Return HTTP headers with Bearer authorization when a token is set."""
@@ -324,11 +336,16 @@ class NtfyChannelBackend(ToolMethodBackend):
         return {}
 
     def _echo_tags(self) -> list[str]:
-        """Return the echo tag as a list of stripped comma-separated sub-tags."""
-        return [t.strip() for t in self._echo_tag.split(",") if t.strip()]
+        """Return the echo tag's stripped comma-separated sub-tags.
+
+        A tag of separators only (``",, ,"``) names none: the default tag
+        is used, so the agent's own messages are still told apart.
+        """
+        tags = [t.strip() for t in self._echo_tag.split(",") if t.strip()]
+        return tags or [_DEFAULT_ECHO_TAG]
 
     def _fetch_messages(
-        self, topic: str, oldest: str, limit: int
+        self, channel_id: str, oldest: str, limit: int
     ) -> tuple[list[dict[str, Any]], str]:
         """Fetch and normalize messages from an ntfy topic, raising on failure.
 
@@ -338,8 +355,12 @@ class NtfyChannelBackend(ToolMethodBackend):
         prepended to the normalized ``text`` so downstream consumers that
         only read ``text`` still see it.
 
+        The topic is read once the deferred wiring has run: that reads
+        the stored config again, which may name another topic than the
+        backend was built with.
+
         Args:
-            topic: Topic to poll.
+            channel_id: Topic to poll when no topic is configured.
             oldest: ``since`` cursor: the id of the last message an
                 earlier poll returned (ntfy serves the messages after
                 it), or empty for all.  A unix time selects the
@@ -355,6 +376,7 @@ class NtfyChannelBackend(ToolMethodBackend):
             requests.RequestException: If the HTTP request itself fails.
         """
         self._wire_deferred()
+        topic = self._topic or channel_id
         resp = self._http.get(
             f"{self._server}/{topic}/json",
             params={"poll": "1", "since": oldest or "all"},
@@ -364,9 +386,7 @@ class NtfyChannelBackend(ToolMethodBackend):
         if resp.status_code != 200:
             # Include the body: a Muse-auth denial carries the grant
             # instructions the user needs to approve the action.
-            raise RuntimeError(
-                f"ntfy poll failed: HTTP {resp.status_code}: {resp.text[:300]}"
-            )
+            raise RuntimeError(f"ntfy poll failed: HTTP {resp.status_code}: {resp.text[:300]}")
         messages: list[dict[str, Any]] = []
         newest = oldest
         for line in resp.text.splitlines():
@@ -388,6 +408,8 @@ class NtfyChannelBackend(ToolMethodBackend):
             messages.append(
                 {
                     "ts": str(event_time),
+                    # The event's own id: two messages of one second get a chat each.
+                    "thread_ts": str(event.get("id") or event_time),
                     "user": event_topic,
                     "text": text,
                     "title": title,
@@ -422,11 +444,10 @@ class NtfyChannelBackend(ToolMethodBackend):
             poll, see :meth:`_fetch_messages`); ``([], oldest)`` on any
             failure.
         """
-        topic = self._topic or channel_id
         try:
-            messages, cursor = self._fetch_messages(topic, oldest, limit)
+            messages, cursor = self._fetch_messages(channel_id, oldest, limit)
         except Exception:
-            logger.debug("ntfy poll failed for topic %s", topic, exc_info=True)
+            logger.debug("ntfy poll failed for topic %s", self._topic or channel_id, exc_info=True)
             return [], oldest
         if oldest.isdigit() and len(oldest) < 12:
             messages = [msg for msg in messages if int(msg["ts"]) > int(oldest)]
@@ -455,9 +476,7 @@ class NtfyChannelBackend(ToolMethodBackend):
                 f"{self._server}/{topic}", data=text.encode("utf-8"), headers=headers, timeout=30
             )
         if not 200 <= resp.status_code < 300:
-            raise RuntimeError(
-                f"ntfy publish failed: HTTP {resp.status_code}: {resp.text[:300]}"
-            )
+            raise RuntimeError(f"ntfy publish failed: HTTP {resp.status_code}: {resp.text[:300]}")
 
     def is_from_bot(self, msg: dict[str, Any]) -> bool:
         """Return True when a polled message carries the echo tag.
@@ -516,8 +535,7 @@ class NtfyChannelBackend(ToolMethodBackend):
                     {
                         "ok": False,
                         "error": (
-                            f"ntfy publish failed: HTTP {resp.status_code}: "
-                            f"{resp.text[:300]}"
+                            f"ntfy publish failed: HTTP {resp.status_code}: {resp.text[:300]}"
                         ),
                     }
                 )
@@ -545,7 +563,7 @@ class NtfyChannelBackend(ToolMethodBackend):
             the failure reason.
         """
         try:
-            messages, _ = self._fetch_messages(self._topic, "" if since == "all" else since, limit)
+            messages, _ = self._fetch_messages("", "" if since == "all" else since, limit)
             return json.dumps({"ok": True, "messages": messages})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
@@ -646,30 +664,24 @@ class NtfyAgent(BaseChannelAgent):
                 # config untouched.  A deliberately tokenless setup
                 # drops any stale vault credential instead.
                 from kiss.agents.third_party_agents.muse_auth._common import valid_http_url
-                from kiss.agents.third_party_agents.muse_auth.client import (
-                    MuseAuthError,
-                    clear_credentials,
-                    store_credentials,
-                )
+                from kiss.agents.third_party_agents.muse_auth.client import MuseAuthError
 
                 if not valid_http_url(cfg["server"]):
                     return "server must be an http(s):// URL with a hostname and valid port."
                 persisted = {k: v for k, v in cfg.items() if k != "token"}
                 try:
-                    # Write the non-secret metadata FIRST: it never holds
-                    # the token, so a failure here leaves the prior vault
-                    # credential and config intact (transactional order).
-                    _config.save(persisted)
-                    if cfg["token"]:
-                        store_credentials(
-                            "ntfy",
-                            {"kind": "bearer", "token": cfg["token"]},
-                            [],
-                            hosts=_extra_hosts(cfg["server"]),
-                            insecure_hosts=_insecure_extra_hosts(cfg["server"]),
-                        )
-                    else:
-                        clear_credentials("ntfy")
+                    # The metadata and the vault change as one enrollment,
+                    # under the config's lock: a failure puts the previous
+                    # file back beside the previous credential.  Without a
+                    # token the vault's credential is dropped.
+                    enroll_credential(
+                        _config.path,
+                        persisted,
+                        "ntfy",
+                        {"kind": "bearer", "token": cfg["token"]} if cfg["token"] else None,
+                        hosts=_extra_hosts(cfg["server"]),
+                        insecure_hosts=_insecure_extra_hosts(cfg["server"]),
+                    )
                     agent._backend._apply_config(persisted)
                 except (MuseAuthError, OSError) as e:
                     return json.dumps({"ok": False, "error": str(e)})
@@ -686,19 +698,15 @@ class NtfyAgent(BaseChannelAgent):
             Returns:
                 Status message.
             """
-            _config.clear()
+            # The config and the vault credential go as one clear: a sign-in
+            # that another agent makes meanwhile stays whole or goes whole.
+            clear_enrollment(_config.path, "ntfy")
             agent._backend._topic = ""
             agent._backend._server = _DEFAULT_SERVER
             agent._backend._token = ""
             agent._backend._echo_tag = _DEFAULT_ECHO_TAG
             agent._backend._http = requests
             agent._backend._muse = False
-            from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
-
-            if muse_auth_enabled():
-                from kiss.agents.third_party_agents.muse_auth.client import clear_credentials
-
-                clear_credentials("ntfy")
             return "ntfy configuration cleared."
 
         return [check_ntfy_auth, authenticate_ntfy, clear_ntfy_auth]
@@ -711,6 +719,11 @@ def _make_backend() -> NtfyChannelBackend:
     if not cfg:  # pragma: no branch
         print("Not configured. Run: kiss-ntfy -t 'authenticate'")
         sys.exit(1)
+    from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
+
+    # The tick's connect() wires the Muse boundary, once; wired here too,
+    # every tick would mint a surrogate that the next line of work drops.
+    backend._lazy_muse = muse_auth_enabled()
     backend._apply_config(cfg)
     return backend
 

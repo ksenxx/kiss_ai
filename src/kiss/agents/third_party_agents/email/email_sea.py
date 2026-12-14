@@ -21,6 +21,7 @@ Usage::
 from __future__ import annotations
 
 import email
+import hashlib
 import html
 import imaplib
 import json
@@ -29,6 +30,8 @@ import re
 import smtplib
 import sys
 import threading
+import time
+from datetime import UTC
 from email.header import decode_header, make_header
 from email.message import EmailMessage, Message
 from email.utils import formatdate, make_msgid, parseaddr, parsedate_to_datetime
@@ -50,6 +53,19 @@ _config = ChannelConfig(_EMAIL_DIR, ("imap_host", "smtp_host", "email_address", 
 
 _AUTOMATED_FROM_MARKERS = ("noreply", "no-reply", "donotreply", "mailer-daemon")
 _AUTOMATED_PRECEDENCE = ("bulk", "junk", "list")
+
+# How much of a message ``recent_messages`` fetches: the headers and the start of the text.
+_HEAD_BYTES = 16384
+# The identity ``poll_messages`` gives a mail as its ``thread_ts``: ``<UIDVALIDITY>.<UID>`` of
+# the mailbox it was polled from and the account that polled it (``_account_scope``).  It
+# names one mail; the ``Message-ID`` header may be missing or shared, and the mailbox of
+# another account has the same UIDs.
+_POLLED_ID = re.compile(r"(\d+)\.(\d+)\.([0-9a-f]{12})")
+
+
+def _account_scope(address: str) -> str:
+    """Return the part of a polled mail's identity that names the account *address*."""
+    return hashlib.sha256(address.lower().encode()).hexdigest()[:12]
 
 
 class EmailSea(ChannelSea):
@@ -145,9 +161,32 @@ def _is_automated_mail(msg: Message) -> bool:
     auto_submitted = str(msg.get("Auto-Submitted", "")).strip().lower()
     if auto_submitted and auto_submitted != "no":
         return True
+    return _is_bulk_mail(msg)
+
+
+def _is_bulk_mail(msg: Message) -> bool:
+    """Return True for mailing-list and bulk mail.
+
+    Its ``Precedence`` is bulk/junk/list, or it has a ``List-Id`` header.
+    """
     if str(msg.get("Precedence", "")).strip().lower() in _AUTOMATED_PRECEDENCE:
         return True
     return msg.get("List-Id") is not None
+
+
+def _imap_date(timestamp: float) -> str:
+    """Format an epoch time as the UTC day IMAP searches by, e.g. ``7-Dec-2026``."""
+    _weekday, day, month, year = formatdate(timestamp).split()[:4]
+    return f"{int(day)}-{month}-{year}"
+
+
+def _arrival_time(fetched: list[Any]) -> float:
+    """Return the ``INTERNALDATE`` of a FETCH answer in epoch seconds, 0.0 when it names none."""
+    for part in fetched:
+        arrived = imaplib.Internaldate2tuple(part[0] if isinstance(part, tuple) else part)
+        if arrived:
+            return time.mktime(arrived)
+    return 0.0
 
 
 def _normalize_mail(msg: Message, mailbox: str) -> dict[str, str]:
@@ -170,6 +209,8 @@ def _normalize_mail(msg: Message, mailbox: str) -> dict[str, str]:
     try:
         date = parsedate_to_datetime(str(msg.get("Date", "")))
         if date is not None:
+            if date.tzinfo is None:  # a ``-0000`` date is UTC, not the machine's zone
+                date = date.replace(tzinfo=UTC)
             ts = str(date.timestamp())
     except Exception:
         ts = ""
@@ -182,6 +223,20 @@ def _normalize_mail(msg: Message, mailbox: str) -> dict[str, str]:
         "thread_ts": str(msg.get("Message-ID", "")).strip(),
         "subject": subject,
         "reply_to": reply_to,
+    }
+
+
+def _reply_route(mail: dict[str, str]) -> dict[str, str]:
+    """Return where the reply to a normalized *mail* goes and what it answers.
+
+    ``from`` is the ``Reply-To`` address, else the sender's (standard
+    email semantics); ``message_id`` is the real header, ``""`` when
+    the mail has none.
+    """
+    return {
+        "from": mail["reply_to"] or mail["user"],
+        "subject": mail["subject"],
+        "message_id": mail["thread_ts"],
     }
 
 
@@ -257,7 +312,8 @@ class EmailChannelBackend(ToolMethodBackend):
 
     def __init__(self) -> None:
         self._cfg: dict[str, str] = {}
-        self._threads: dict[str, dict[str, str]] = {}
+        # The reply route of each polled mail, by (mailbox, ``thread_ts``).
+        self._threads: dict[tuple[str, str], dict[str, str]] = {}
         self._lock = threading.Lock()
         self._connection_info: str = ""
 
@@ -300,22 +356,131 @@ class EmailChannelBackend(ToolMethodBackend):
                 smtp.login(self._cfg["email_address"], self._cfg["password"])
                 smtp.send_message(msg)
 
-    def _find_by_message_id(self, imap: imaplib.IMAP4_SSL, message_id: str) -> list[str]:
-        """Search the selected mailbox for a Message-ID, returning sequence numbers."""
-        status, data = imap.search(None, f'HEADER Message-ID "{_angle(message_id)}"')
+    def _select(self, imap: imaplib.IMAP4_SSL, mailbox: str) -> str:
+        """Select *mailbox* and return its ``UIDVALIDITY`` (``"0"`` when the server names none)."""
+        status, _ = imap.select(_quote_mailbox(mailbox))
+        if status != "OK":
+            raise RuntimeError(f"Cannot select the mailbox {mailbox!r}")
+        validity = imap.response("UIDVALIDITY")[1][0]
+        return validity.decode("ascii") if validity else "0"
+
+    def _search(self, imap: imaplib.IMAP4_SSL, criteria: str) -> list[str]:
+        """Return the UIDs of the selected mailbox's mail that matches *criteria*, oldest first.
+
+        A UID names one mail for as long as the mailbox keeps its
+        ``UIDVALIDITY``; ``[]`` when the server refuses the search.
+        """
+        status, data = imap.uid("SEARCH", criteria)
         if status != "OK" or not data or not isinstance(data[0], bytes):
             return []
-        return data[0].decode("ascii").split()
+        return sorted(data[0].decode("ascii").split(), key=int)
 
-    def _fetch_message(
-        self, imap: imaplib.IMAP4_SSL, num: str, peek: bool = False
-    ) -> Message | None:
-        """Fetch one message by sequence number, optionally without marking it read."""
-        parts = "(BODY.PEEK[])" if peek else "(RFC822)"
-        status, fetched = imap.fetch(num, parts)
+    def _find_by_message_id(self, imap: imaplib.IMAP4_SSL, message_id: str) -> list[str]:
+        """Search the selected mailbox for a Message-ID, returning UIDs."""
+        return self._search(imap, f'HEADER Message-ID "{_angle(message_id)}"')
+
+    def _fetch_message(self, imap: imaplib.IMAP4_SSL, uid: str) -> Message | None:
+        """Fetch one message by UID without marking it read; ``None`` when it is gone."""
+        status, fetched = imap.uid("FETCH", uid, "(BODY.PEEK[])")
         if status != "OK" or not fetched or not isinstance(fetched[0], tuple):
             return None
         return email.message_from_bytes(fetched[0][1])
+
+    def _fetch_head(self, imap: imaplib.IMAP4_SSL, num: str) -> tuple[float, Message] | None:
+        """Fetch the start of one message and the time it arrived, without marking it read.
+
+        The first :data:`_HEAD_BYTES` bytes are fetched: the headers and
+        the start of the text.  Base64 text decodes in groups of four
+        characters and stays encoded when a single character is left
+        over, so the cut is moved back to the last whole group of its
+        line.
+
+        Returns:
+            ``(arrival, message)``: the server's ``INTERNALDATE`` in
+            epoch seconds (0.0 when the server names none) and the
+            parsed start of the message; ``None`` when the server sent
+            no message.
+        """
+        status, fetched = imap.fetch(num, f"(INTERNALDATE BODY.PEEK[]<0.{_HEAD_BYTES}>)")
+        if status != "OK" or not fetched or not isinstance(fetched[0], tuple):
+            return None
+        raw = fetched[0][1]
+        if len(raw) == _HEAD_BYTES:
+            line_start = raw.rfind(b"\n") + 1
+            raw = raw[: _HEAD_BYTES - (_HEAD_BYTES - line_start) % 4]
+        return _arrival_time(fetched), email.message_from_bytes(raw)
+
+    def recent_messages(self, since: float, limit: int) -> list[dict[str, Any]]:
+        """List the INBOX mail that arrived since *since*, without the bulk mail.
+
+        Reads only: the mailbox is opened read-only (``EXAMINE``) and
+        each message is fetched with ``BODY.PEEK``, its first
+        :data:`_HEAD_BYTES` alone (the headers and the start of the
+        body).  The text is ``subject: body``, or the one of them the
+        mail has, the body as :func:`_message_body_text` finds it there:
+        without the files attached to a multipart mail, but with the
+        text of a mail that is one attached file.  A mail's time is when
+        the server received it (``INTERNALDATE``, which ``SINCE``
+        searches by), its ``Date`` header only where the server names
+        none.  IMAP's ``SINCE`` compares days without a time, so the
+        search starts a day early: a mail the server received before
+        *since* is passed over and takes no place of *limit*; where the
+        time is the ``Date`` header, the caller drops what is older
+        (:func:`kiss.agents.third_party_agents.recent_messages.channel_messages`).
+        Mailing-list and bulk mail is skipped; at most three times
+        *limit* messages are looked at, and one the server does not
+        send is passed over.
+
+        Args:
+            since: Epoch seconds from which mail is wanted.
+            limit: Most messages to return.
+
+        Returns:
+            ``{"time", "sender", "where", "text", "mine"}`` dicts, newest
+            first.
+
+        Raises:
+            imaplib.IMAP4.error, OSError: The mailbox could not be read,
+                or the server sent none of the messages it was asked for.
+        """
+        own_address = self._cfg["email_address"].lower()
+        with self._lock:
+            imap = self._imap_login()
+            try:
+                imap.select("INBOX", readonly=True)
+                status, data = imap.search(None, "SINCE", _imap_date(since - 86400))
+                if status != "OK":
+                    raise imaplib.IMAP4.error(f"SEARCH command error: {status} {data}")
+                nums = data[0].decode("ascii").split() if data[0] else []
+                messages: list[dict[str, Any]] = []
+                failed = fetched = 0
+                for num in reversed(nums[-3 * limit :]):
+                    if len(messages) == limit:
+                        break
+                    head = self._fetch_head(imap, num)
+                    if head is None:
+                        failed += 1
+                        continue
+                    fetched += 1
+                    arrival, msg = head
+                    if 0.0 < arrival < since or _is_bulk_mail(msg):
+                        continue
+                    mail = _normalize_mail(msg, "INBOX")
+                    body = mail["text"].removeprefix(f"Subject: {mail['subject']}\n\n")
+                    messages.append(
+                        {
+                            "time": arrival or float(mail["ts"] or 0.0),
+                            "sender": mail["username"] or mail["user"],
+                            "where": "inbox",
+                            "text": ": ".join(part for part in (mail["subject"], body) if part),
+                            "mine": mail["user"].lower() == own_address,
+                        }
+                    )
+                if failed and not fetched:
+                    raise imaplib.IMAP4.error(f"FETCH failed for all {failed} messages tried")
+                return messages
+            finally:
+                self._imap_logout(imap)
 
     def poll_messages(
         self, channel_id: str, oldest: str, limit: int = 10
@@ -326,30 +491,47 @@ class EmailChannelBackend(ToolMethodBackend):
         ``\\Seen``; the channel runner marks a message read via
         :meth:`ack_message` only after its task has been handled, so no
         mail is lost if the process dies mid-task.
+
+        A polled mail's ``thread_ts`` is ``<UIDVALIDITY>.<UID>.<account>``
+        (:data:`_POLLED_ID`), which names that mail alone: its reply is
+        routed, it is acknowledged and its chat is continued by that,
+        and its ``Message-ID`` header (missing in some mail, shared by
+        other) is in ``message_id``.  The cursor is
+        the identity of the last mail returned: the next poll starts
+        after it and goes round to the oldest unread mail, so unread
+        mail the runner never acknowledges (an unapproved sender's)
+        cannot keep later mail out of *limit* forever.
         """
         mailbox = channel_id or "INBOX"
         try:
             with self._lock:
                 imap = self._imap_login()
                 try:
-                    imap.select(_quote_mailbox(mailbox))
-                    status, data = imap.search(None, "UNSEEN")
-                    nums = (
-                        data[0].decode("ascii").split()
-                        if status == "OK" and data and data[0]
-                        else []
+                    validity = self._select(imap, mailbox)
+                    account = _account_scope(self._cfg["email_address"])
+                    uids = self._search(imap, "UNSEEN")
+                    cursor = _POLLED_ID.fullmatch(oldest)
+                    after = (
+                        int(cursor[2])
+                        if cursor and cursor.group(1, 3) == (validity, account)
+                        else 0
                     )
+                    first = next((i for i, uid in enumerate(uids) if int(uid) > after), 0)
                     messages: list[dict[str, Any]] = []
-                    for num in nums:
+                    for uid in uids[first:] + uids[:first]:
                         if len(messages) >= limit:
                             break
-                        msg = self._fetch_message(imap, num, peek=True)
+                        msg = self._fetch_message(imap, uid)
                         if msg is None or _is_automated_mail(msg):
                             continue
                         normalized = _normalize_mail(msg, mailbox)
-                        self._cache_thread(normalized)
+                        route = _reply_route(normalized)
+                        route["account"] = self._cfg["email_address"]
+                        normalized["message_id"] = route["message_id"]
+                        normalized["thread_ts"] = f"{validity}.{uid}.{account}"
+                        self._threads[mailbox, normalized["thread_ts"]] = route
                         messages.append(normalized)
-                    return messages, oldest
+                    return messages, messages[-1]["thread_ts"] if messages else oldest
                 finally:
                     self._imap_logout(imap)
         except Exception:
@@ -361,88 +543,109 @@ class EmailChannelBackend(ToolMethodBackend):
 
         Called by the channel runner after the message's task has been
         handled.  :meth:`poll_messages` searches ``UNSEEN`` with a peek
-        fetch and never advances a cursor, so without this ack every
-        still-unread email would spawn a fresh task and a fresh SMTP
-        reply on every tick.  The message's ``thread_ts`` is its
-        Message-ID.
+        fetch, so without this ack every still-unread email would spawn
+        a fresh task and a fresh SMTP reply on every tick.  The
+        message's ``thread_ts`` is the
+        identity :meth:`poll_messages` gave it: that UID alone is
+        flagged, and only while the mailbox has the ``UIDVALIDITY`` it
+        was polled under.
 
         Args:
             channel_id: Mailbox the message came from (fallback when the
                 message dict lacks ``channel_id``).
             msg: The handled message dict from :meth:`poll_messages`.
         """
-        message_id = str(msg.get("thread_ts", "")).strip()
-        if not message_id:
+        identity = _POLLED_ID.fullmatch(str(msg.get("thread_ts", "")))
+        if identity is None:
             return
         mailbox = str(msg.get("channel_id", "")) or channel_id or "INBOX"
-        result = json.loads(self.mark_email_read(message_id, mailbox))
-        if not result.get("ok"):
-            logger.warning(
-                "Could not mark email %s in %s as read: %s",
-                message_id,
-                mailbox,
-                result.get("error"),
-            )
+        try:
+            with self._lock:
+                imap = self._imap_login()
+                try:
+                    if self._select(imap, mailbox) != identity[1]:
+                        raise RuntimeError("the mailbox no longer has that UIDVALIDITY")
+                    status, _ = imap.uid("STORE", identity[2], "+FLAGS", "\\Seen")
+                    if status != "OK":
+                        raise RuntimeError(f"STORE failed with status {status!r}")
+                finally:
+                    self._imap_logout(imap)
+        except Exception as e:
+            logger.warning("Could not mark email %s in %s as read: %s", identity[0], mailbox, e)
 
-    def _cache_thread(self, normalized: dict[str, str]) -> None:
-        """Cache the reply route for a polled message.
+    def reply_route(
+        self, channel_id: str, thread_ts: str, stored: dict[str, str]
+    ) -> dict[str, str]:
+        """Return the reply route of the mail a poll named *thread_ts*, for the runner to keep.
 
-        Prefers the ``Reply-To`` address over ``From`` for the
-        outbound recipient (standard email semantics).  When the mail
-        has no Message-ID, ``thread_ts`` is set to ``ts`` and the
-        cache is keyed by it so a threaded reply still resolves the
-        sender.
-        """
-        sender = normalized.get("reply_to") or normalized["user"]
-        if not normalized["thread_ts"]:
-            normalized["thread_ts"] = normalized["ts"]
-        if normalized["thread_ts"]:
-            self._threads[normalized["thread_ts"]] = {
-                "subject": normalized["subject"],
-                "from": sender,
-            }
+        The runner stores the route with a reply it could not send and
+        hands it back as *stored* to the process that sends the reply
+        again.  The mailbox is not read a second time: the mail may be
+        gone by then, and its UID names another mail in another mailbox
+        or account.
 
-    def _resolve_outbound(self, channel_id: str, thread_ts: str) -> tuple[str, str]:
-        """Resolve the recipient and subject for :meth:`send_message`.
-
-        ``ChannelRunner`` passes the polled mailbox as ``channel_id``;
-        for a threaded reply the real recipient is the cached sender of
-        the mail being replied to, so a ``channel_id`` that is not an
-        email address falls back to that cached sender.
+        Args:
+            channel_id: The polled mailbox (``""`` is ``INBOX``).
+            thread_ts: The identity the poll gave the mail.
+            stored: A route this method returned to an earlier process, or ``{}``.
 
         Returns:
-            ``(recipient, subject)`` tuple.
+            The route: the sender, the subject, the Message-ID and the
+            account that polled the mail; ``{}`` when no poll named it.
         """
-        subject = "Message from KISS Email Agent"
-        recipient = channel_id
-        if thread_ts:
-            thread = self._threads.get(thread_ts, {})
-            subject = thread.get("subject", "") or "your message"
-            if "@" not in recipient:
-                recipient = thread.get("from", "") or recipient
-        return recipient, subject
+        key = (channel_id or "INBOX", thread_ts)
+        if stored:
+            self._threads[key] = stored
+        return self._threads.get(key, {})
+
+    def _resolve_outbound(self, channel_id: str, thread_ts: str) -> tuple[str, str, str]:
+        """Resolve the recipient, the subject and the Message-ID answered for :meth:`send_message`.
+
+        ``ChannelRunner`` passes the polled mailbox as ``channel_id``
+        and the polled mail's identity as ``thread_ts``: the reply goes
+        to that mail's sender (a mailbox may be named like an address),
+        under its subject, and answers its real ``Message-ID``.  Any
+        other ``thread_ts`` is the Message-ID being answered, in a mail
+        to the address ``channel_id``.
+
+        Returns:
+            ``(recipient, subject, in_reply_to)`` tuple.
+
+        Raises:
+            RuntimeError: When the mail was polled by another account
+                than the configured one.
+        """
+        if not thread_ts:
+            return channel_id, "Message from KISS Email Agent", ""
+        route = self.reply_route(channel_id, thread_ts, {})
+        if route and route.get("account") != self._cfg.get("email_address"):
+            raise RuntimeError("The mail being answered was polled by another email account.")
+        recipient = route.get("from", "") if route else channel_id
+        in_reply_to = thread_ts if "@" in thread_ts else route.get("message_id", "")
+        return recipient, route.get("subject", "") or "your message", in_reply_to
 
     def send_message(self, channel_id: str, text: str, thread_ts: str = "") -> None:
         """Send an email to *channel_id* (a recipient address).
 
-        When ``thread_ts`` (the Message-ID being replied to) is given,
-        the mail is threaded via ``In-Reply-To``/``References`` and the
-        subject becomes ``Re: <original subject>``; if ``channel_id``
-        is a mailbox name rather than an address (as in channel poll
-        mode), the reply goes to the original sender.
+        When ``thread_ts`` (the polled mail, or the Message-ID, being
+        replied to) is given, the mail is threaded via
+        ``In-Reply-To``/``References`` and the subject becomes
+        ``Re: <original subject>``; if ``thread_ts`` names a mail polled
+        from the mailbox ``channel_id`` (as in channel poll mode), the
+        reply goes to the original sender.
 
         Raises:
             RuntimeError: If no valid recipient email address can be
                 resolved (prevents sending to a bogus recipient such
-                as a mailbox name).
+                as a mailbox name), or the mail being answered was
+                polled by another account.
         """
-        recipient, subject = self._resolve_outbound(channel_id, thread_ts)
+        recipient, subject, in_reply_to = self._resolve_outbound(channel_id, thread_ts)
         if "@" not in recipient:
             raise RuntimeError(
                 f"Cannot send email: no valid recipient address resolved for "
                 f"channel {channel_id!r}, thread {thread_ts!r} (got {recipient!r})."
             )
-        in_reply_to = thread_ts if "@" in thread_ts else ""
         msg = _build_outbound(
             self._cfg["email_address"], recipient, subject, text, in_reply_to=in_reply_to
         )
@@ -493,15 +696,9 @@ class EmailChannelBackend(ToolMethodBackend):
                 imap = self._imap_login()
                 try:
                     imap.select(_quote_mailbox(mailbox))
-                    status, data = imap.search(None, "UNSEEN")
-                    nums = (
-                        data[0].decode("ascii").split()
-                        if status == "OK" and data and data[0]
-                        else []
-                    )
                     emails: list[dict[str, Any]] = []
-                    for num in nums[:limit]:
-                        msg = self._fetch_message(imap, num, peek=True)
+                    for uid in self._search(imap, "UNSEEN")[:limit]:
+                        msg = self._fetch_message(imap, uid)
                         if msg is None:
                             continue
                         normalized: dict[str, Any] = _normalize_mail(msg, mailbox)
@@ -529,10 +726,10 @@ class EmailChannelBackend(ToolMethodBackend):
                 imap = self._imap_login()
                 try:
                     imap.select(_quote_mailbox(mailbox))
-                    nums = self._find_by_message_id(imap, message_id)
-                    if not nums:
+                    uids = self._find_by_message_id(imap, message_id)
+                    if not uids:
                         return json.dumps({"ok": False, "error": "Message not found."})
-                    msg = self._fetch_message(imap, nums[0], peek=True)
+                    msg = self._fetch_message(imap, uids[0])
                     if msg is None:
                         return json.dumps({"ok": False, "error": "Fetch failed."})
                     normalized = _normalize_mail(msg, mailbox)
@@ -558,10 +755,10 @@ class EmailChannelBackend(ToolMethodBackend):
                 imap = self._imap_login()
                 try:
                     imap.select(_quote_mailbox(mailbox))
-                    nums = self._find_by_message_id(imap, message_id)
-                    if not nums:
+                    uids = self._find_by_message_id(imap, message_id)
+                    if not uids:
                         return json.dumps({"ok": False, "error": "Message not found."})
-                    status, _ = imap.store(nums[0], "+FLAGS", "\\Seen")
+                    status, _ = imap.uid("STORE", uids[0], "+FLAGS", "\\Seen")
                     return _store_result(status)
                 finally:
                     self._imap_logout(imap)

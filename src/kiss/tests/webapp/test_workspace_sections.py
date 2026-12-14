@@ -5,11 +5,13 @@
 # ruff: noqa: F811  (the `harness` module fixture is imported from
 #   kiss.tests.server.test_explorer_scm_commands and is intentionally
 #   shadowed by test parameters of the same name)
-"""End-to-end browser tests for the remote webapp's workspace sections.
+"""End-to-end browser tests for the remote webapp's workspace views.
 
-The task-info panel on the right of the remote webapp carries two
-collapsible sections for the workspace, beside Task Info, Schedule,
-Skills, Connectors and Spend:
+The task-info panel on the right of the remote webapp carries one
+collapsible section for the workspace, Explorer · Source Control,
+beside Task Info, Users, Skills · Extensions · Plugins and Connectors
+· Schedule · Spend.  It has a tab for each of its two views, and shows
+the view whose tab is picked:
 
 * **Explorer** — the workspace folder tree (``listDir`` →
   ``dirListing``); a folder click lists it in place, a file click opens
@@ -157,11 +159,52 @@ def _toggle_sel(section_id: str) -> str:
 
 
 def _show_section(page, section_id: str) -> None:
-    """Expand the Explorer / Source Control section if it is collapsed
-    (an expanded section is live already)."""
+    """Expand the section if it is collapsed (an expanded section is
+    live already)."""
     if page.locator(f"#{section_id}.collapsed").count():
         page.click(_toggle_sel(section_id))
     page.wait_for_selector(f"#{section_id}:not(.collapsed)", state="attached")
+
+
+def _show_view(page, view: str) -> None:
+    """Bring a workspace view on show: expand the Explorer · Source
+    Control section if it is collapsed and pick the view's tab (*view*
+    is ``explorer`` or ``scm``)."""
+    _show_section(page, "meta-explorer")
+    page.click(f"#meta-{view}-tab")
+    page.wait_for_selector(f"#meta-{view}-pane:not([hidden])", state="attached")
+
+
+def _bring_panel_back(page) -> None:
+    """Bring the task-info panel back with its drawer after a content
+    tab slid it off the content pane."""
+    page.wait_for_selector("body.meta-hidden", state="attached", timeout=5000)
+    page.click("#meta-drawer")
+    page.wait_for_function(
+        "() => !document.body.classList.contains('meta-hidden')"
+        " && document.getElementById('meta-panel').getBoundingClientRect().right"
+        "    <= window.innerWidth + 1",
+        timeout=5000,
+    )
+
+
+def _assert_view_set_like_the_panel(page, names: list[str], rows: list[str]) -> None:
+    """The view on show is set like the rest of the task-info panel: its
+    text (elements of the classes *names*) as a Task Info row (which has
+    a chat summary's font) or, what is secondary to it, at the size of a
+    section's header; the fill of its rows (the selectors *rows*)
+    reaching out of the panel's column, which the section's header
+    keeps, halfway into the panel's padding, as every row of the panel."""
+    shown = shown_panel_fonts(page, "#meta-list .meta-item", "#meta-panel .sidebar-hdr")
+    for name in names:
+        assert name in shown, (name, shown)
+    header = "#meta-explorer .meta-section-hdr"
+    insets = panel_insets(page, "meta-panel", [header, *rows])
+    column = insets[header]
+    for selector in rows:
+        assert insets[selector] == pytest.approx(
+            [column[0] / 2, column[1] / 2], abs=0.5,
+        ), (selector, insets)
 
 
 def _fold_section(page, section_id: str) -> None:
@@ -171,14 +214,15 @@ def _fold_section(page, section_id: str) -> None:
     page.wait_for_selector(f"#{section_id}.collapsed", state="attached")
 
 
-def test_workspace_sections_sit_in_the_task_info_panel(browser, harness):
+def test_workspace_section_sits_in_the_task_info_panel(browser, harness):
     """The task-info panel stacks Task Info (the task's progress is the
-    top of its body, not a section of its own), Explorer, Source
-    Control, Schedule, Users (always there, also on this daemon
-    where nobody has signed in), Skills, Connectors (the section
-    with the id ``meta-apps``), Spend and Recommendations (hidden while
-    it has no task, as on this daemon); the history panel on the left
-    holds the Chats view alone, with no activity bar."""
+    top of its body, not a section of its own), Users (always there,
+    also on this daemon where nobody has signed in), Explorer · Source
+    Control (the section with the id ``meta-explorer``), Skills ·
+    Extensions · Plugins, Connectors · Schedule · Spend (the section
+    with the id ``meta-apps``) and Recommendations (hidden while it has
+    no task, as on this daemon); the history panel on the left holds
+    the Chats view alone, with no activity bar."""
     context, page, _ = _open_page(browser, harness)
     try:
         assert page.locator("#activity-bar").count() == 0
@@ -187,25 +231,28 @@ def test_workspace_sections_sit_in_the_task_info_panel(browser, harness):
             "els => els.map(e => e.id)",
         )
         assert ids == [
-            "meta-section-info", "meta-explorer", "meta-scm",
-            "meta-schedule", "meta-users", "meta-skills", "meta-apps", "meta-spend",
+            "meta-section-info", "meta-users", "meta-explorer", "meta-skills", "meta-apps",
         ]
         assert page.locator("#meta-section-info-body > #meta-info").count() == 1
         # Recommendations ends the stack, hidden: nothing is suggested yet.
         assert page.eval_on_selector(
             "#meta-panel > .meta-section:last-of-type", "el => [el.id, el.hidden]",
         ) == ["meta-recommendations", True]
-        # The label span only: the Source Control toggle also carries
-        # the uncommitted-file count (#scm-hdr-count) once the git
-        # status arrives, which this harness's repo has.
-        labels = page.eval_on_selector_all(
-            "#meta-explorer .meta-section-toggle, #meta-scm .meta-section-toggle",
-            "els => els.map(e => e.querySelector('span').textContent.trim())",
-        )
-        assert labels == ["Explorer", "Source Control"]
-        assert page.locator("#meta-explorer").is_visible()
-        assert page.locator("#meta-scm").is_visible()
-        # Both sections are inside the docked panel on the right.
+        # The label span only: the toggle also carries the
+        # uncommitted-file count (#scm-hdr-count) once the git status
+        # arrives, which this harness's repo has.
+        assert page.eval_on_selector(
+            "#meta-explorer .meta-section-toggle",
+            "e => e.querySelector('span').textContent.trim()",
+        ) == "Explorer \u00b7 Source Control"
+        # A tab for each view under the header, the Explorer's picked.
+        assert page.eval_on_selector_all(
+            "#meta-explorer .meta-tab",
+            "els => els.map(e => [e.textContent, e.getAttribute('aria-selected')])",
+        ) == [["Explorer", "true"], ["Source Control", "false"]]
+        assert page.locator("#meta-explorer-tab").is_visible()
+        assert page.locator("#meta-scm-tab").is_visible()
+        # The section is inside the docked panel on the right.
         panel_box = page.locator("#meta-panel").bounding_box()
         tree_box = page.locator("#explorer-tree").bounding_box()
         assert panel_box is not None and tree_box is not None
@@ -218,48 +265,74 @@ def test_workspace_sections_sit_in_the_task_info_panel(browser, harness):
         assert views_box["x"] < sidebar_box["x"] + 40
         assert page.locator("#sidebar-tab-history-panel").is_visible()
         assert page.locator("#history-list").is_visible()
-        # Both load for the workspace without any click.
+        # The Explorer, whose tab is the picked one, loads for the
+        # workspace without any click; Source Control shows in its
+        # place once its tab is picked.
         page.wait_for_selector(".explorer-row.is-file", timeout=15000)
+        assert page.locator("#scm-body").is_hidden()
+        page.click("#meta-scm-tab")
         page.wait_for_selector("#scm-graph .scm-commit", timeout=15000)
+        assert page.locator("#explorer-tree").is_hidden()
     finally:
         context.close()
 
 
-def test_workspace_sections_are_a_remote_only_surface(browser, harness):
-    """The served markup carries both sections ``hidden``; the page
+def test_workspace_section_is_a_remote_only_surface(browser, harness):
+    """The served markup carries the section ``hidden``; the page
     (body.remote-chat) lifts that once main.js runs."""
     context, page, _ = _open_page(browser, harness)
     try:
         html = context.request.get(harness.base_url + "/").text()
-        assert 'id="meta-explorer" aria-label="Explorer" hidden' in html
-        assert 'id="meta-scm" aria-label="Source Control" hidden' in html
-        assert page.evaluate(
-            "() => !document.getElementById('meta-explorer').hidden"
-            " && !document.getElementById('meta-scm').hidden"
+        assert (
+            'id="meta-explorer" aria-label="Explorer &middot; Source Control" hidden' in html
         )
+        assert page.evaluate("() => !document.getElementById('meta-explorer').hidden")
     finally:
         context.close()
 
 
-def test_sections_collapse_and_expand_independently(browser, harness):
+def test_the_tabs_swap_the_views_and_the_section_folds_both(browser, harness):
     context, page, _ = _open_page(browser, harness)
     try:
         page.wait_for_selector(".explorer-row.is-file", timeout=15000)
-        _fold_section(page, "meta-explorer")
-        assert page.locator("#explorer-tree").is_hidden()
-        assert page.locator("#scm-body").is_visible()
-        assert page.locator(_toggle_sel("meta-explorer")).get_attribute("aria-expanded") == "false"
-        _fold_section(page, "meta-scm")
+        # One view shows at a time, the one whose tab is picked, with
+        # its own refresh button in the section's header.
         assert page.locator("#scm-body").is_hidden()
+        assert page.locator("#explorer-refresh").is_visible()
+        assert page.locator("#scm-refresh").is_hidden()
+        _show_view(page, "scm")
+        assert page.locator("#scm-body").is_visible()
+        assert page.locator("#explorer-tree").is_hidden()
+        assert page.locator("#scm-refresh").is_visible()
+        assert page.locator("#explorer-refresh").is_hidden()
+        # Folding the section leaves its header alone.
+        _fold_section(page, "meta-explorer")
+        assert page.locator("#scm-body").is_hidden()
+        assert page.locator("#meta-explorer-tabs").is_hidden()
+        assert page.locator(_toggle_sel("meta-explorer")).get_attribute("aria-expanded") == "false"
         # The Chats view is unaffected.
         assert page.locator("#sidebar-tab-history-panel").is_visible()
         assert page.locator("#history-list").is_visible()
+        # The section opens on the tab that was picked.
         _show_section(page, "meta-explorer")
-        assert page.locator("#explorer-tree").is_visible()
         assert page.locator(_toggle_sel("meta-explorer")).get_attribute("aria-expanded") == "true"
-        assert page.locator("#scm-body").is_hidden()
-        _show_section(page, "meta-scm")
         assert page.locator("#scm-body").is_visible()
+        assert page.locator("#explorer-tree").is_hidden()
+        _show_view(page, "explorer")
+        assert page.locator("#explorer-tree").is_visible()
+        assert page.locator("#scm-body").is_hidden()
+        # Picking a tab leaves the tab strip where it is.  The working
+        # tree's status is on hand by now: the header counts its files
+        # behind either tab, and its branch is named in the Source
+        # Control pane (the Changes row), not in the header, which is
+        # therefore as tall behind one tab as behind the other.
+        page.wait_for_function("document.getElementById('scm-hdr-count').textContent === '4'")
+        strip_top = "document.getElementById('meta-explorer-tabs').getBoundingClientRect().top"
+        behind_explorer = page.evaluate(strip_top)
+        _show_view(page, "scm")
+        assert page.locator("#scm-branch").inner_text() == "main"
+        assert page.locator("#scm-branch").is_visible()
+        assert page.evaluate(strip_top) == behind_explorer
     finally:
         context.close()
 
@@ -350,7 +423,7 @@ def test_explorer_file_click_opens_a_content_tab(browser, harness):
 def test_source_control_shows_changes_and_commit_graph(browser, harness):
     context, page, frames = _open_page(browser, harness)
     try:
-        _show_section(page, "meta-scm")
+        _show_view(page, "scm")
         page.wait_for_selector("#scm-changes .scm-row", timeout=15000)
         page.wait_for_selector("#scm-graph .scm-commit", timeout=15000)
         assert page.locator("#scm-branch").inner_text() == "main"
@@ -413,28 +486,23 @@ def test_source_control_shows_changes_and_commit_graph(browser, harness):
         assert st[-1]["token"] == lg[-1]["token"]
         assert st[-1]["workDir"] == str(harness.work_dir)
         assert lg[-1]["limit"] == 50
-        # Explorer and Source Control are set like the rest of the panel:
-        # a row's text as a Task Info row (which has a chat summary's
-        # font), what is secondary to it at the size of a section's
-        # header.  A row's fill reaches out of the panel's column,
-        # halfway into the panel's padding, as every row of the panel;
-        # the commit graph stays in the column.
+        # Source Control and the Explorer are set like the rest of the
+        # panel, each measured while its tab is the picked one; the
+        # commit graph stays in the panel's column.
+        _assert_view_set_like_the_panel(
+            page,
+            [
+                "scm-branch", "scm-group-hdr", "scm-path", "scm-dir", "scm-status",
+                "scm-commit-subject", "scm-ref", "scm-commit-meta",
+            ],
+            ["#scm-changes .scm-row", "#scm-graph .scm-commit"],
+        )
+        header, cell = "#meta-explorer .meta-section-hdr", "#scm-graph .scm-graph-cell"
+        insets = panel_insets(page, "meta-panel", [header, cell])
+        assert insets[cell][0] == pytest.approx(insets[header][0], abs=0.5), insets
+        _show_view(page, "explorer")
         page.wait_for_selector(".explorer-row.is-file", timeout=15000)
-        shown = shown_panel_fonts(page, "#meta-list .meta-item", "#meta-panel .sidebar-hdr")
-        for name in (
-            "explorer-name", "scm-branch", "scm-group-hdr", "scm-path", "scm-dir",
-            "scm-status", "scm-commit-subject", "scm-ref", "scm-commit-meta",
-        ):
-            assert name in shown, (name, shown)
-        header, cell = "#meta-scm .meta-section-hdr", "#scm-graph .scm-graph-cell"
-        rows = [".explorer-row", "#scm-changes .scm-row", "#scm-graph .scm-commit"]
-        insets = panel_insets(page, "meta-panel", [header, cell, *rows])
-        column = insets[header]
-        for selector in rows:
-            assert insets[selector] == pytest.approx(
-                [column[0] / 2, column[1] / 2], abs=0.5,
-            ), (selector, insets)
-        assert insets[cell][0] == pytest.approx(column[0], abs=0.5), insets
+        _assert_view_set_like_the_panel(page, ["explorer-name"], [".explorer-row"])
     finally:
         context.close()
 
@@ -442,7 +510,7 @@ def test_source_control_shows_changes_and_commit_graph(browser, harness):
 def test_commit_click_lists_modified_files_and_opens_them(browser, harness):
     context, page, frames = _open_page(browser, harness)
     try:
-        _show_section(page, "meta-scm")
+        _show_view(page, "scm")
         page.wait_for_selector("#scm-graph .scm-commit", timeout=15000)
         second = page.locator(
             f"#scm-graph .scm-commit[data-scm-sha='{harness.shas['second']}']"
@@ -505,14 +573,7 @@ def test_commit_click_lists_modified_files_and_opens_them(browser, harness):
         )
         # The diff tab slid the panel off the content pane; the drawer
         # brings it back.
-        page.wait_for_selector("body.meta-hidden", state="attached", timeout=5000)
-        page.click("#meta-drawer")
-        page.wait_for_function(
-            "() => !document.body.classList.contains('meta-hidden')"
-            " && document.getElementById('meta-panel').getBoundingClientRect().right"
-            "    <= window.innerWidth + 1",
-            timeout=5000,
-        )
+        _bring_panel_back(page)
         # Collapse again.
         second.click()
         assert second.get_attribute("aria-expanded") == "false"
@@ -542,7 +603,7 @@ def test_commit_click_lists_modified_files_and_opens_them(browser, harness):
 def test_uncommitted_row_lists_the_working_tree_changes(browser, harness):
     context, page, _ = _open_page(browser, harness)
     try:
-        _show_section(page, "meta-scm")
+        _show_view(page, "scm")
         page.wait_for_selector("#scm-graph .scm-commit.is-worktree", timeout=15000)
         row = page.locator("#scm-graph .scm-commit.is-worktree")
         assert row.locator(".scm-commit-meta").inner_text() == "4 files"
@@ -557,19 +618,22 @@ def test_uncommitted_row_lists_the_working_tree_changes(browser, harness):
         context.close()
 
 
-def test_collapsed_section_survives_a_reload(browser, harness):
+def test_collapsed_section_and_picked_tab_survive_a_reload(browser, harness):
     context, page, _ = _open_page(browser, harness)
     try:
+        _show_view(page, "scm")
         page.wait_for_selector("#scm-graph .scm-commit", timeout=15000)
-        _fold_section(page, "meta-scm")
+        _fold_section(page, "meta-explorer")
         reload_retrying_network_change(page)
         page.wait_for_selector("#task-input", state="visible", timeout=30000)
-        page.wait_for_selector(".explorer-row.is-file", timeout=15000)
-        assert page.locator("#meta-scm.collapsed").count() == 1
+        page.wait_for_selector("#meta-explorer.collapsed", state="attached", timeout=15000)
         assert page.locator("#scm-body").is_hidden()
-        # Expanding it loads the graph for the workspace.
-        _show_section(page, "meta-scm")
+        # Expanding it shows the view whose tab was picked, Source
+        # Control, which loads the graph for the workspace.
+        _show_section(page, "meta-explorer")
+        assert page.locator("#meta-scm-tab").get_attribute("aria-selected") == "true"
         page.wait_for_selector("#scm-graph .scm-commit", timeout=15000)
+        assert page.locator("#explorer-tree").is_hidden()
     finally:
         context.close()
 
@@ -596,7 +660,7 @@ def test_refresh_relists_folders_keeping_them_expanded(browser, harness):
         # and the daemon's task-news broadcasts refresh the view at
         # times of their own (one that ran git before the file existed
         # would leave the count at 4 for good).
-        _show_section(page, "meta-scm")
+        _show_view(page, "scm")
         page.click("#scm-refresh")
         page.wait_for_function(
             "document.getElementById('scm-changes-count').textContent === '5'",
@@ -609,7 +673,7 @@ def test_refresh_relists_folders_keeping_them_expanded(browser, harness):
             timeout=15000,
         )
         # And the Explorer drops the vanished file on its next refresh.
-        _show_section(page, "meta-explorer")
+        _show_view(page, "explorer")
         page.click("#explorer-refresh")
         page.wait_for_function(
             "sel => !document.querySelector(sel)",
@@ -703,8 +767,10 @@ def test_keyboard_model_roving_tabindex_and_arrows(browser, harness):
             f"{_OPEN_TAB_COUNT_JS} >= 2", timeout=15000,
         )
         assert len(_sent(frames, "openFile")) == n_open + 1
-        # Source Control rows: one tab stop as well.
-        _show_section(page, "meta-scm")
+        # Source Control rows: one tab stop as well.  (The file's tab
+        # slid the panel off the content pane.)
+        _bring_panel_back(page)
+        _show_view(page, "scm")
         page.wait_for_selector("#scm-graph .scm-commit", timeout=15000)
         scm_stops = page.eval_on_selector_all(
             "#scm-body .scm-commit, #scm-body .scm-row",
@@ -772,18 +838,18 @@ def test_orphaned_content_tab_keeps_browsing_its_folder(browser, harness):
         persistence._delete_task(task_id)
 
 
-def test_collapsed_sections_catch_up_when_expanded(browser, harness):
-    """Task news while a section is collapsed marks it dirty: the
-    Explorer / Source Control section reloads the moment it is
-    expanded instead of showing what it listed before."""
+def test_views_out_of_sight_catch_up_when_shown(browser, harness):
+    """Task news while a view is out of sight (its section collapsed,
+    or the other view's tab picked) marks it dirty: the view reloads
+    the moment it shows instead of showing what it listed before."""
     context, page, frames = _open_page(browser, harness)
     extra = harness.work_dir / "arrived-later.txt"
     try:
-        # Both sections are live; fold them.
+        # Both views are loaded, Source Control last; fold their section.
         page.wait_for_selector(".explorer-row.is-file", timeout=15000)
+        _show_view(page, "scm")
         page.wait_for_selector("#scm-changes .scm-row", timeout=15000)
         _fold_section(page, "meta-explorer")
-        _fold_section(page, "meta-scm")
         n_list = len(_sent(frames, "listDir"))
         # A reload of Source Control asks for the status and the log.  The
         # status alone is also what the header's badge asks for every five
@@ -794,8 +860,8 @@ def test_collapsed_sections_catch_up_when_expanded(browser, harness):
         extra.write_text("late\n")
         # The daemon's task news (a tasks_updated broadcast, here
         # delivered through the page's own message channel exactly as
-        # the WebSocket layer would) arrives while both are folded: no
-        # request goes out...
+        # the WebSocket layer would) arrives while the section is
+        # folded: no request goes out...
         page.evaluate(
             "window.dispatchEvent(new MessageEvent('message', "
             "{data: {type: 'tasks_updated'}}))"
@@ -803,15 +869,17 @@ def test_collapsed_sections_catch_up_when_expanded(browser, harness):
         page.wait_for_timeout(700)
         assert len(_sent(frames, "listDir")) == n_list
         assert len(_sent(frames, "gitLog")) == n_log
-        # ...but each section reloads as soon as it is expanded.
+        # ...but the view on show reloads as soon as the section is
+        # expanded, and the other one as soon as its tab is picked.
         _show_section(page, "meta-explorer")
-        page.wait_for_selector(
-            _explorer_row_sel("/arrived-later.txt"), timeout=15000,
-        )
-        _show_section(page, "meta-scm")
         page.wait_for_function(
             "document.getElementById('scm-changes-count').textContent === '5'",
             timeout=15000,
+        )
+        assert len(_sent(frames, "listDir")) == n_list
+        _show_view(page, "explorer")
+        page.wait_for_selector(
+            _explorer_row_sel("/arrived-later.txt"), timeout=15000,
         )
     finally:
         if extra.exists():
@@ -819,11 +887,11 @@ def test_collapsed_sections_catch_up_when_expanded(browser, harness):
         context.close()
 
 
-def test_phone_drawer_holds_the_sections_and_closes_on_file_open(browser, harness):
-    """On the phone layout the sections live in the task-info drawer:
-    its close button must not sit on top of the Explorer / Source
-    Control refresh buttons, and opening a file closes the drawer so
-    the tab shows."""
+def test_phone_drawer_holds_the_views_and_closes_on_file_open(browser, harness):
+    """On the phone layout the views live in the task-info drawer: its
+    close button must not sit on top of the Explorer / Source Control
+    refresh button, and opening a file closes the drawer so the tab
+    shows."""
     context, page, frames = _open_page_mobile(browser, harness)
     try:
         # At phone width a notification toast sits at the top of the
@@ -852,7 +920,7 @@ def test_phone_drawer_holds_the_sections_and_closes_on_file_open(browser, harnes
         page.wait_for_timeout(300)
         assert page.locator("#meta-panel").evaluate("el => el.classList.contains('open')")
         assert len(_sent(frames, "listDir")) == n_list + 1
-        _show_section(page, "meta-scm")
+        _show_view(page, "scm")
         hit = page.evaluate(
             """() => {
               const b = document.getElementById('scm-refresh')
@@ -864,6 +932,7 @@ def test_phone_drawer_holds_the_sections_and_closes_on_file_open(browser, harnes
         )
         assert hit == "scm-refresh"
         # Opening a file from the drawer closes it so the tab shows.
+        _show_view(page, "explorer")
         _explorer_row(page, "README.md").click()
         page.wait_for_function(
             "!document.getElementById('meta-panel').classList.contains('open')",
@@ -924,7 +993,7 @@ def test_views_report_a_plain_folder_without_git(browser, harness):
         # The folder is this chat's own: the shared server, whose working
         # directory is the default of every chat, stays on the repository.
         assert harness.server._agent_server.work_dir == str(harness.work_dir)
-        _show_section(page, "meta-scm")
+        _show_view(page, "scm")
         page.wait_for_function(
             "document.querySelector('#scm-changes .sidebar-empty') && "
             "document.querySelector('#scm-changes .sidebar-empty').textContent"
@@ -932,6 +1001,14 @@ def test_views_report_a_plain_folder_without_git(browser, harness):
             timeout=15000,
         )
         assert page.locator("#scm-branch").inner_text() == ""
+        # With no count to show, the header's badge keeps its room, unseen.
+        badge = (
+            "(() => { const b = document.getElementById('scm-hdr-count');"
+            " return [b.textContent, getComputedStyle(b).visibility,"
+            " b.getBoundingClientRect().width]; })()"
+        )
+        text, visibility, room = page.evaluate(badge)
+        assert (text, visibility) == ("", "hidden") and room > 0, (text, visibility, room)
         # The graph is filled by the separate gitLog reply, which may land
         # after gitStatus (each runs its own git subprocess); until then
         # the pane reads "Loading...".
@@ -945,7 +1022,13 @@ def test_views_report_a_plain_folder_without_git(browser, harness):
         _set_work_dir(page, str(harness.work_dir))
         page.wait_for_selector("#scm-graph .scm-commit", timeout=15000)
         assert page.locator("#scm-branch").inner_text() == "main"
-        _show_section(page, "meta-explorer")
+        # The count of the repository's four uncommitted files takes the
+        # room the badge kept: the title beside it has as much as before,
+        # so a count that comes or goes never wraps it.
+        text, visibility, width = page.evaluate(badge)
+        assert (text, visibility) == ("4", "visible"), (text, visibility)
+        assert width == pytest.approx(room, abs=1)
+        _show_view(page, "explorer")
         page.wait_for_function(
             "document.querySelector(\".explorer-row[aria-level='1']\") && "
             "document.querySelector(\".explorer-row[aria-level='1']\")"
@@ -997,31 +1080,120 @@ def _set_work_dir(page, work_dir: str) -> None:
     )
 
 
+# Where the folder picker lies in the task-info panel: its box (none
+# before it first opens), the Explorer's tab strip over it and tree
+# under it, the panel's box, the share of the panel a body has
+# (--meta-body-share, which sets every body's minimum), and what would
+# make the picker a dialog over the page.
+_EXPLORER_PICKER_JS = """
+() => {
+  const box = (id) => {
+    const el = document.getElementById(id);
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    return {top: r.top, bottom: r.bottom, left: r.left, right: r.right, height: r.height};
+  };
+  const panel = document.getElementById('meta-panel');
+  const picker = document.getElementById('folder-picker');
+  return {
+    picker: box('folder-picker'), tabs: box('meta-explorer-tabs'),
+    tree: box('explorer-tree'), panel: box('meta-panel'),
+    share: parseFloat(getComputedStyle(panel).getPropertyValue('--meta-body-share')),
+    position: picker && getComputedStyle(picker).position,
+    role: picker && picker.getAttribute('role'),
+    modal: document.querySelectorAll('[aria-modal]').length,
+  };
+}
+"""
+
+
+def _fold_sections_but(page, section_id: str) -> None:
+    """Fold every expanded section of the task-info panel except
+    *section_id*, as a user does who needs the panel's height for one
+    section."""
+    others = page.evaluate(
+        "(keep) => [...document.querySelectorAll("
+        "'#meta-panel .meta-section:not([hidden]):not(.collapsed)')]"
+        ".map((s) => s.id).filter((id) => id !== keep)",
+        section_id,
+    )
+    for other in others:
+        page.click(_toggle_sel(other))
+        page.wait_for_selector(f"#{other}.collapsed", state="attached")
+
+
+def _turn_phone(page, width: int, height: int) -> None:
+    """Give the window the size *width* x *height* and wait until the
+    task-info drawer, which is as tall as the window, has measured its
+    bodies' share for it (main.js does so from a ResizeObserver, which
+    the browser calls while it renders the next frame)."""
+    page.set_viewport_size({"width": width, "height": height})
+    page.wait_for_function(
+        "(h) => document.getElementById('meta-panel').getBoundingClientRect().height === h",
+        arg=height,
+    )
+    page.evaluate("() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))")
+
+
 def test_folder_picker_taller_than_the_screen_scrolls_to_its_buttons(browser, harness):
     """With a recent folder listed and its "New Folder" row open, the
     folder picker's rows are taller than a phone held sideways
-    (568x320).  The dialog scrolls: the path box at its top and the
-    buttons at its bottom can all be brought under the pointer, and
-    Cancel closes it."""
+    (568x320).  The picker is no dialog over the page: it opens in the
+    flow of the task-info drawer, at the top of the Explorer, whose
+    tree gives it its room.  With the other sections folded it has
+    what the headers leave and scrolls: the path box at its top and the
+    buttons at its bottom can all be brought under the pointer.  Cancel
+    closes it, and the tree has its room and its share of the panel
+    back, though the panel was laid out anew (the phone was turned)
+    while the picker had them."""
     # A folder of its own: one the Explorer shows is not listed as recent.
     recent = os.path.join(harness.tmpdir, "recent")
     os.makedirs(recent, exist_ok=True)
     record_recent_work_dir(recent)
-    context, page, _ = _open_page(browser, harness)
+    context, page, _ = _open_page_mobile(browser, harness)
     try:
+        # Before the drawer opens: see
+        # test_phone_drawer_holds_the_views_and_closes_on_file_open.
+        _dismiss_toasts(page)
+        page.click("#meta-drawer-btn")
+        page.wait_for_selector("#meta-panel.open", timeout=15000)
+        page.wait_for_timeout(500)
         _show_section(page, "meta-explorer")
+        _fold_sections_but(page, "meta-explorer")
+        _turn_phone(page, 568, 320)
+        before = page.evaluate(_EXPLORER_PICKER_JS)
+        assert before["tree"]["height"] > 40, "the tree has the room the headers leave"
         _open_add_folder_picker(page)
         page.wait_for_selector(
             "#folder-picker .folder-picker-recent:not([hidden]) .workdir-item", timeout=15000,
         )
-        _dismiss_toasts(page)
         page.click("#folder-picker .folder-picker-new-btn")
-        page.set_viewport_size({"width": 568, "height": 320})
+        # The phone is turned upright and back: the panel is laid out
+        # twice with the picker in it.
+        _turn_phone(page, 390, 844)
+        _turn_phone(page, 568, 320)
+        shown = page.evaluate(_EXPLORER_PICKER_JS)
+        assert (shown["role"], shown["position"], shown["modal"]) == ("region", "static", 0)
+        # Between the Explorer's tabs and its tree, across the panel,
+        # with the room the tree had.
+        assert shown["tabs"]["bottom"] <= shown["picker"]["top"] + 1
+        assert shown["picker"]["bottom"] <= shown["tree"]["top"] + 1
+        assert shown["picker"]["left"] >= shown["panel"]["left"]
+        assert shown["picker"]["right"] <= shown["panel"]["right"] + 1
+        assert shown["picker"]["height"] >= before["tree"]["height"] - 2
+        assert shown["tree"]["bottom"] <= before["tree"]["bottom"] + 1, "nothing is pushed down"
         assert page.evaluate(_UNREACHABLE_JS, [
             "#folder-picker .folder-picker-" + name
             for name in ("input", "new-create", "new-btn", "cancel", "select")
         ]) == []
         page.click("#folder-picker .folder-picker-cancel")
         page.wait_for_selector("#folder-picker", state="hidden", timeout=15000)
+        after = page.evaluate(_EXPLORER_PICKER_JS)
+        assert abs(after["tree"]["height"] - before["tree"]["height"]) <= 1
+        assert abs(after["share"] - before["share"]) <= 1
+        # The keyboard is back on the row whose menu opened the picker.
+        assert page.evaluate(
+            "document.activeElement.matches('#explorer-tree > .explorer-row.is-root')",
+        )
     finally:
         context.close()

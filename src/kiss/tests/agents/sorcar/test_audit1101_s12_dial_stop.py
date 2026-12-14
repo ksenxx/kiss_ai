@@ -52,8 +52,9 @@ from typing import Any
 import pytest
 from websockets.sync.client import ClientConnection
 
-from kiss.agents.sorcar import local_endpoint
+from kiss.agents.sorcar import local_endpoint, machine_channel
 from kiss.agents.sorcar import machines as mach
+from kiss.core import pqc
 from kiss.server.task_runner import inject_keyboard_interrupt
 from kiss.tests.local_ws import make_test_tls
 from kiss.tests.remote_daemon import start_remote_daemon
@@ -62,6 +63,11 @@ from kiss.tests.server.pause import Pause
 REQUESTER = "s12-requester"
 BUDGET = 4.0
 """Seconds a stalled handshake or exchange below may take: long against the time a Stop needs."""
+
+
+def _some_key() -> str:
+    """The key the registry holds of a machine that never gets as far as answering with it."""
+    return machine_channel.encoded(pqc.new_sign_key().public)
 
 
 def _parked_in(ident: int, code: CodeType) -> bool:
@@ -91,7 +97,7 @@ def test_stop_while_waiting_for_auth_ok_closes_the_socket(
     readers: list[int] = []  # the thread that reads the daemon's answer
     outcome: dict[str, Any] = {}
     try:
-        machine = mach.add_machine("box", daemon.url, "pw")
+        machine = mach.add_and_introduce("box", daemon.url, "pw").machine
         link = mach.MachineLink(machine)
 
         def requester() -> None:
@@ -158,8 +164,8 @@ def test_stop_during_a_stalled_handshake_frees_the_requester_and_starts_no_back_
     dialling = threading.Event()
     outcome: dict[str, Any] = {}
     with socket.create_server(("127.0.0.1", 0)) as hole:  # accepts in the kernel, never answers
-        silent = mach.Machine("silent", f"https://127.0.0.1:{hole.getsockname()[1]}")
-        link = mach.MachineLink(silent, cert_file=ca_file)
+        url = f"https://127.0.0.1:{hole.getsockname()[1]}"
+        link = mach.MachineLink(mach.Machine("silent", url, key=_some_key()), cert_file=ca_file)
 
         def requester() -> None:
             try:
@@ -217,7 +223,7 @@ def test_a_stop_as_a_stream_handshake_is_counted_in_holds_no_retirement(
     bound for a handshake nobody was making (audit 2026-11-12, B4).
     """
     monkeypatch.setenv("KISS_HOME", str(tmp_path / "local"))
-    link = mach.MachineLink(mach.Machine("nowhere", "https://127.0.0.1:1"))
+    link = mach.MachineLink(mach.Machine("nowhere", "https://127.0.0.1:1", key=_some_key()))
     outcome: dict[str, Any] = {}
     worker = threading.Thread(
         target=_open_stream, args=(link, outcome, _stop_once_counted_in), name=REQUESTER,
@@ -254,7 +260,7 @@ def test_a_stop_as_a_stream_handshake_is_counted_out_hangs_the_new_socket_up(
     sockets: list[ClientConnection] = []
     outcome: dict[str, Any] = {}
     try:
-        link = mach.MachineLink(mach.add_machine("box", daemon.url, "pw"))
+        link = mach.MachineLink(mach.add_and_introduce("box", daemon.url, "pw").machine)
 
         def note_socket(frame_locals: dict[str, Any]) -> bool:
             sockets.append(frame_locals["ws"])
@@ -348,7 +354,7 @@ def kept(
     monkeypatch.setenv("KISS_HOME", str(tmp_path / "local"))
     daemon = start_remote_daemon(tmp_path / "remote", password="pw", env={"HOME": str(tmp_path)})
     try:
-        link = mach.MachineLink(mach.add_machine("box", daemon.url, "pw"))
+        link = mach.MachineLink(mach.add_and_introduce("box", daemon.url, "pw").machine)
         assert link.request({"type": "ping"}, "pong")["type"] == "pong"
         ws = link._ws
         assert ws is not None

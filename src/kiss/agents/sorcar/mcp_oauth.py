@@ -61,9 +61,9 @@ from kiss.agents.sorcar.mcp_servers import (
     MCPServerConfig,
     _enter_transport,
     _guest_store,
+    add_mcp_server,
     describe_exception,
     load_mcp_servers,
-    save_mcp_server,
 )
 from kiss.core import tool_interrupt, user_context
 from kiss.core.brand import PRODUCT_NAME
@@ -193,9 +193,9 @@ class _GrantStorage(FileTokenStorage):
     #: The client the provider acts as: the registration as last read or stored here.
     _client_id: str | None = None
 
-    async def get_client_info(self) -> Any:
+    async def get_client_info(self, data: dict[str, Any] | None = None) -> Any:
         """Return the stored OAuth client registration, if any: the client the provider acts as."""
-        info = self.client_info()
+        info = self.client_info(data)
         self._client_id = getattr(info, "client_id", None)
         return info
 
@@ -266,10 +266,13 @@ def _provider_class() -> Any:
         """An ``OAuthClientProvider`` over a grant that other providers refresh too.
 
         The SDK loads the stored grant once and refreshes its own copy.
-        Each request here first re-reads the store (tokens, client,
-        the refresh deadline and the authorization server metadata)
-        under the store's refresh lock, and the SDK's refresh, if still
-        due, runs under that lock.  A refresh answered without a refresh
+        Each request here first re-reads the store under the store's
+        refresh lock, and the SDK's refresh, if still due, runs under
+        that lock.  The tokens, the client, the refresh deadline and
+        the authorization server metadata come from one read of the
+        file: a sign-in stores its grant without the refresh lock, and
+        the tokens of one grant are not to be taken with the expiry or
+        the client of the grant stored next.  A refresh answered without a refresh
         token keeps the one it used (:class:`_GrantStorage`).  The
         authorization server metadata a sign-in discovers is stored
         ahead of the grant it leads to (:meth:`_keep_metadata`).
@@ -301,12 +304,13 @@ def _provider_class() -> Any:
                     flow = super().async_auth_flow(request)
                     try:
                         async with store.refreshing():
-                            context.current_tokens = stored = await store.get_tokens()
-                            context.client_info = await store.get_client_info()
-                            context.token_expiry_time = store.refresh_deadline()
+                            data = store._read()
+                            context.current_tokens = stored = await store.get_tokens(data)
+                            context.client_info = await store.get_client_info(data)
+                            context.token_expiry_time = store.refresh_deadline(data)
                             # As stored now: another provider's sign-in since may
                             # have recorded the token endpoint the grant goes to.
-                            self._metadata = context.oauth_metadata = store.get_oauth_metadata()
+                            self._metadata = context.oauth_metadata = store.get_oauth_metadata(data)
                             if stored and stored.access_token == rejected:
                                 # As good as expired: the SDK refreshes it first.
                                 context.token_expiry_time = time.time() - 1
@@ -330,6 +334,16 @@ def _provider_class() -> Any:
                         return
                     finally:
                         await flow.aclose()
+
+        async def _initialize(self) -> None:
+            """Keep the grant as :meth:`async_auth_flow` has just read it.
+
+            The SDK loads the tokens and the client here for a
+            provider's first request, and again after a refresh that
+            failed, with a read of the store each: what a sign-in
+            stored since, taken with the expiry of the grant before it.
+            """
+            self._initialized = True
 
         async def _keep_metadata(self) -> None:
             """Store the authorization server metadata once the flow has discovered it.
@@ -379,19 +393,36 @@ def drop_stale_registration(storage: FileTokenStorage) -> bool:
     rejects when the registration named another one (older KISS versions
     registered ``http://localhost:0/callback``).
 
+    The registration is looked at once more under the storage's write
+    lock, where it is removed: another sign-in may have dropped it and
+    registered anew since the first look, and that registration and
+    its grant stay.
+
     Args:
         storage: The server's token storage.
 
     Returns:
         True when a stale registration (and its tokens) was removed.
+
+    Raises:
+        FileNotFoundError: When a stale registration is stored for a
+            guest whose store is closed (:meth:`FileTokenStorage.clear`).
     """
+    if not _stale_registration(storage):
+        return False
+    with storage._write_lock():
+        stale = _stale_registration(storage)
+        if stale:
+            storage.path.unlink(missing_ok=True)
+    return stale
+
+
+def _stale_registration(storage: FileTokenStorage) -> bool:
+    """Whether *storage* holds a client registration that lacks the current redirect URI."""
     info = storage.client_info()
-    if info is None:
-        return False
-    if MCP_REDIRECT_URI in [str(uri) for uri in (info.redirect_uris or [])]:
-        return False
-    storage.clear()
-    return True
+    return info is not None and MCP_REDIRECT_URI not in [
+        str(uri) for uri in (info.redirect_uris or [])
+    ]
 
 
 def _record_redirect(receiver: _RedirectServer | _PastedRedirect, target: str) -> int:
@@ -857,7 +888,10 @@ def resolve_server(name: str, url: str, transport: str, work_dir: str) -> MCPSer
         work_dir: Project directory (for project-scope configs).
 
     Returns:
-        The server configuration (saved to ``$KISS_HOME/mcp.json`` when new).
+        The server configuration (saved to ``$KISS_HOME/mcp.json`` when
+        new).  Of two callers that configure a name at the same time,
+        the later one finds the other's server configured: its save
+        leaves that server as it is.
 
     Raises:
         ValueError: When the server is unknown and no URL was given, the
@@ -865,34 +899,34 @@ def resolve_server(name: str, url: str, transport: str, work_dir: str) -> MCPSer
             given for a configured name, a new server has no name or a
             transport that is no remote one, or it cannot be saved
             because ``$KISS_HOME/mcp.json`` does not parse (see
-            :func:`~kiss.agents.sorcar.mcp_servers.save_mcp_server`).
+            :func:`~kiss.agents.sorcar.mcp_servers.add_mcp_server`).
     """
     configured = load_mcp_servers(work_dir).get(name)
-    if configured is not None:
-        if url and url != configured.url:
+    if configured is None:
+        new_url = url
+        if not url:
+            if name not in KNOWN_MCP_SERVERS:
+                raise ValueError(
+                    f"Unknown MCP server {name!r}: pass its url (known servers: "
+                    f"{', '.join(sorted(KNOWN_MCP_SERVERS))})"
+                )
+            transport, new_url = KNOWN_MCP_SERVERS[name]
+        elif not name or transport not in ("", "http", "sse"):
+            # Saved as given, a "stdio" entry would drop the URL and launch no command.
             raise ValueError(
-                f"MCP server {name!r} is already configured with {configured.url}; edit its "
-                "config or choose another name"
+                "A new MCP server needs a name and transport http or sse "
+                f"(got name {name!r}, transport {transport!r})"
             )
-        if configured.transport not in ("http", "sse"):
-            raise ValueError(f"MCP server {name!r} is a local stdio server; it needs no sign-in")
-        return configured
-    if not url:
-        if name not in KNOWN_MCP_SERVERS:
-            raise ValueError(
-                f"Unknown MCP server {name!r}: pass its url (known servers: "
-                f"{', '.join(sorted(KNOWN_MCP_SERVERS))})"
-            )
-        transport, url = KNOWN_MCP_SERVERS[name]
-    elif not name or transport not in ("", "http", "sse"):
-        # Saved as given, a "stdio" entry would drop the URL and launch no command.
+        new = MCPServerConfig(name=name, transport=transport or "http", url=new_url)
+        configured = add_mcp_server(new, work_dir)
+    if url and url != configured.url:
         raise ValueError(
-            "A new MCP server needs a name and transport http or sse "
-            f"(got name {name!r}, transport {transport!r})"
+            f"MCP server {name!r} is already configured with {configured.url}; edit its "
+            "config or choose another name"
         )
-    cfg = MCPServerConfig(name=name, transport=transport or "http", url=url)
-    save_mcp_server(cfg, "user", work_dir)
-    return cfg
+    if configured.transport not in ("http", "sse"):
+        raise ValueError(f"MCP server {name!r} is a local stdio server; it needs no sign-in")
+    return configured
 
 
 def _session_answer(session: MCPLoginSession) -> dict[str, Any]:

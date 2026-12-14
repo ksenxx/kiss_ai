@@ -11,11 +11,15 @@ Core-only tests (depending only on ``kiss.core``) moved here from
 from __future__ import annotations
 
 import contextlib
+import errno
+import functools
 import json
+import logging
 import os
 import re
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -28,6 +32,7 @@ from pathlib import Path
 import pytest
 
 import kiss.core.user_config as user_config
+from kiss.core import key_store
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.processes import bash_version, pid_alive
 from kiss.core.tool_interrupt import ToolCallInterrupted, inject_async_exception
@@ -48,7 +53,7 @@ from kiss.core.user_config import (
     save_api_key,
     save_config,
 )
-from kiss.core.utils import atomic_write_text
+from kiss.core.utils import _staging_path, atomic_write_text
 from kiss.tests.conftest import (
     AMBIENT_AWS_ENV_VARS,
     HOT_READER_PAUSE,
@@ -56,8 +61,14 @@ from kiss.tests.conftest import (
     is_root,
     posix_only,
 )
+from kiss.tests.server.pause import Pause
 
 _BASH_VERSION = bash_version()
+
+
+def store_text() -> str:
+    """Return the text of the canonical key store: what is sealed, then what is not yet."""
+    return key_store.read(api_keys_env_path().parent)
 
 
 @pytest.fixture(autouse=True)
@@ -95,11 +106,10 @@ def _isolate_config(
     # applied last and the original wins.
     #
     # Absent keys: ``monkeypatch.delenv(key, raising=False)`` records
-    # NOTHING, so a key the tests then set directly (e.g. a fake
-    # ANTHROPIC_WORKSPACE_ID written by load_api_keys()) leaked into
-    # every later test file in the process and poisoned live Anthropic
-    # calls with a 400 "must be a valid workspace ID".  The explicit
-    # snapshot restore after ``yield`` removes such keys.
+    # NOTHING, so a key the tests then set directly (a fake value
+    # written by load_api_keys()) leaked into every later test file in
+    # the process and poisoned its live calls.  The explicit snapshot
+    # restore after ``yield`` removes such keys.
     env_snapshot = {key: os.environ.get(key) for key in API_KEY_ENV_VARS}
     for key, val in env_snapshot.items():
         if val is not None:
@@ -197,6 +207,43 @@ def _relink(link: Path, target: Path) -> None:
     staged = link.with_name("relinked")
     staged.symlink_to(target)
     os.replace(staged, link)
+
+
+def _note_lock_asked_for(lock_path: Path, asked: threading.Event, local: dict[str, object]) -> bool:
+    """Set *asked* when the ``exclusive_file_lock`` just entered is for *lock_path*; hold nobody."""
+    if local.get("lock_path") == lock_path:
+        asked.set()
+    return False
+
+
+# Prints, as JSON, what the settings calls make of a config and an RC that are
+# named pipes: whether the defaults are loaded, the error of each save, whether
+# the config is a pipe still, and the budget a save stores once it is gone (the
+# settings lock was let go).  A process of its own: a call that waits on a pipe
+# is killed with it, and no thread of the test's is left holding the settings lock.
+_SETTINGS_CALLS_ON_PIPES = """
+import json
+import stat
+
+from kiss.core import user_config
+
+config = user_config._config_path()
+seen = [user_config.load_config() == user_config.DEFAULTS]
+try:
+    user_config.save_config({"max_budget": 3})
+except OSError as error:
+    seen.append(error.errno)
+try:
+    user_config.save_api_key("OPENAI_API_KEY", "sk-pipe")
+except OSError as error:
+    seen.append(error.errno)
+user_config._migrate_legacy_rc_keys()
+seen.append(stat.S_ISFIFO(config.lstat().st_mode))
+config.unlink()
+user_config.save_config({"max_budget": 3})
+seen.append(user_config.load_config()["max_budget"])
+print(json.dumps(seen))
+"""
 
 
 class TestLoadSaveConfig:
@@ -306,6 +353,67 @@ class TestLoadSaveConfig:
         link.symlink_to(real)
         atomic_write_text(link, "{}", follow_symlink=False)
         assert not link.is_symlink() and real.read_text() == "kept"
+        # A link whose file another writer is publishing (its staging file is
+        # there, the file not yet: inside a Windows replace too) is not dangling.
+        real.unlink()
+        _relink(link, real)
+        staged = Path(_staging_path(real))
+        staged.write_text("theirs")
+        atomic_write_text(link, "mine")
+        assert link.is_symlink() and real.read_text() == "mine"
+        os.replace(staged, real)
+        assert link.is_symlink() and real.read_text() == "theirs"
+        # A dangling link into a directory this account cannot write is replaced
+        # as well: no lock is made where it could not publish a file either.
+        if not is_root():
+            real.unlink()
+            real.with_name(".config.lock").unlink()
+            real.parent.chmod(0o555)
+            try:
+                save_config({"max_budget": 6})
+            finally:
+                real.parent.chmod(0o755)
+            assert not link.is_symlink() and load_config()["max_budget"] == 6
+        # So is one into a directory that is not there.
+        _relink(link, tmp_path / "gone" / "config.json")
+        save_config({"max_budget": 4})
+        assert not link.is_symlink() and load_config()["max_budget"] == 4
+        assert not (tmp_path / "gone").exists()
+
+    @posix_only("creating a symlink needs no privilege")
+    def test_a_save_through_a_link_waits_for_the_writer_publishing_its_file(
+        self, tmp_path: Path,
+    ) -> None:
+        """The file a link names is not there while its own home's writer publishes it
+        (a first save; on Windows an instant inside every replace).  A save through the
+        link took the link for a dangling one: it waited for no lock of that writer's and
+        put a file holding its own settings alone where the link was."""
+        real = tmp_path.resolve() / "actual" / "config.json"
+        real.parent.mkdir()
+        link = user_config._config_path()
+        link.parent.mkdir(parents=True)
+        link.symlink_to(real)
+        their_lock = real.with_name(".config.lock")
+        asked = threading.Event()
+        notes = Pause(
+            exclusive_file_lock.__wrapped__.__code__,  # type: ignore[attr-defined]
+            functools.partial(_note_lock_asked_for, their_lock, asked),
+        )
+        outcome: list[BaseException | None] = []
+        saver = threading.Thread(
+            target=_call_into, args=(outcome, save_config, {"summaries": False}), daemon=True,
+        )
+        with exclusive_file_lock(their_lock), notes:
+            saver.start()
+            deadline = time.monotonic() + 30
+            while saver.is_alive() and not asked.is_set() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            atomic_write_text(real, json.dumps({"max_budget": 8}))
+        saver.join(60)
+        assert not saver.is_alive(), "the save never returned"
+        assert outcome == [None]
+        assert link.is_symlink()
+        assert json.loads(real.read_text()) == {"max_budget": 8, "summaries": False}
 
     def test_record_recent_work_dir_stores_extra_entries_in_one_write(
         self, tmp_path: Path,
@@ -341,6 +449,27 @@ class TestLoadSaveConfig:
         cfg_path.mkdir()
         assert load_config() == DEFAULTS
 
+    @posix_only("a named pipe is made with os.mkfifo")
+    def test_a_named_pipe_for_the_config_or_an_rc_is_refused_not_waited_on(self) -> None:
+        """A pipe nobody writes to held its reader in ``open`` for good: a save with the
+        settings lock taken, the key migration of every daemon start."""
+        config, rc = user_config._config_path(), _shell_rc_path("bash")
+        config.parent.mkdir(parents=True)
+        os.mkfifo(config)
+        os.mkfifo(rc)
+        calls = subprocess.run(
+            [sys.executable, "-c", _SETTINGS_CALLS_ON_PIPES],
+            env={**os.environ, "KISS_HOME": str(config.parent)},
+            capture_output=True, text=True, timeout=120,
+        )
+        assert calls.returncode == 0, calls.stderr
+        # Defaults are loaded, neither save changes anything, the migration skips the RC:
+        # the config is a pipe still.  The next save stores once the pipe is gone.
+        assert json.loads(calls.stdout) == [True, errno.EINVAL, errno.EINVAL, True, 3]
+        assert stat.S_ISFIFO(rc.lstat().st_mode)
+        assert store_text() == ""
+        assert load_config()["max_budget"] == 3
+
     def test_voice_chat_id_is_drawn_once_for_every_caller(self) -> None:
         """The voice chat's id is drawn on first use and stored beside the
         settings already there.  Callers that all find none stored agree on
@@ -370,7 +499,7 @@ class TestApiKeySave:
     ) -> None:
         monkeypatch.setenv("SHELL", "/bin/zsh")
         save_api_key("GEMINI_API_KEY", "test-key-123")
-        content = api_keys_env_path().read_text()
+        content = store_text()
         assert (
             f"export GEMINI_API_KEY={shlex.quote('test-key-123')}" in content
         )
@@ -419,7 +548,7 @@ class TestApiKeySave:
         """fish cannot source a bash-syntax file, so no hook is written."""
         monkeypatch.setenv("SHELL", "/usr/bin/fish")
         save_api_key("ANTHROPIC_API_KEY", "ant-key")
-        content = api_keys_env_path().read_text()
+        content = store_text()
         assert "export ANTHROPIC_API_KEY=ant-key" in content
         rc = Path.home() / ".config" / "fish" / "config.fish"
         assert not rc.exists()
@@ -454,7 +583,7 @@ class TestApiKeySave:
                 save_api_key("OPENAI_API_KEY", "new")
         finally:
             rc.chmod(0o600)
-        assert env_file.read_text() == "export OPENAI_API_KEY=old\n"
+        assert store_text() == "export OPENAI_API_KEY=old\n"
         assert os.environ["OPENAI_API_KEY"] == "old"
         assert config_module.DEFAULT_CONFIG.OPENAI_API_KEY == "old"
 
@@ -467,7 +596,7 @@ class TestApiKeySave:
             'export GEMINI_API_KEY="old-key"\n# other stuff\n',
         )
         save_api_key("GEMINI_API_KEY", "new-key")
-        content = env_file.read_text()
+        content = store_text()
         assert f"export GEMINI_API_KEY={shlex.quote('new-key')}" in content
         assert "old-key" not in content
         assert "# other stuff" in content
@@ -503,7 +632,7 @@ class TestApiKeySave:
         assert "# fish comment" in content
         assert (
             "export OPENAI_API_KEY=new-fish-key"
-            in api_keys_env_path().read_text()
+            in store_text()
         )
 
     def test_save_key_no_trailing_newline(
@@ -515,7 +644,7 @@ class TestApiKeySave:
         env_file.parent.mkdir(parents=True, exist_ok=True)
         env_file.write_text("# no trailing newline")
         save_api_key("OPENAI_API_KEY", "test-key")
-        content = env_file.read_text()
+        content = store_text()
         assert "# no trailing newline\n" in content
         assert f"export OPENAI_API_KEY={shlex.quote('test-key')}" in content
 
@@ -530,11 +659,12 @@ class TestApiKeySave:
     def test_store_file_is_owner_only(
         self, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """The canonical store holds every key, so it must be mode 0600."""
+        """The canonical store holds every key, so it must be mode 0600, and sealed."""
         monkeypatch.setenv("SHELL", "/bin/zsh")
         save_api_key("GEMINI_API_KEY", "secret")
-        mode = api_keys_env_path().stat().st_mode & 0o777
-        assert mode == 0o600
+        files = [api_keys_env_path().with_name(key_store.SEALED_FILE), api_keys_env_path()]
+        assert [file.stat().st_mode & 0o777 for file in files] == [0o600, 0o600]
+        assert not any(b"secret" in file.read_bytes() for file in files)
 
     def test_save_key_refreshes_default_config(
         self, monkeypatch: pytest.MonkeyPatch,
@@ -566,7 +696,7 @@ class TestApiKeySave:
         save_api_key("GEMINI_API_KEY", "gem-key")
         save_api_key("OPENAI_API_KEY", "oai-key")
         save_api_key("ANTHROPIC_API_KEY", "ant-key")
-        content = api_keys_env_path().read_text()
+        content = store_text()
         assert f"export GEMINI_API_KEY={shlex.quote('gem-key')}" in content
         assert f"export OPENAI_API_KEY={shlex.quote('oai-key')}" in content
         assert f"export ANTHROPIC_API_KEY={shlex.quote('ant-key')}" in content
@@ -586,11 +716,10 @@ class TestApiKeyDelete:
 
         monkeypatch.setenv("SHELL", "/bin/zsh")
         save_api_key("GEMINI_API_KEY", "gem-key-del")
-        env_file = api_keys_env_path()
-        assert "gem-key-del" in env_file.read_text()
+        assert "gem-key-del" in store_text()
 
         save_api_key("GEMINI_API_KEY", "")
-        content = env_file.read_text()
+        content = store_text()
         assert "gem-key-del" not in content
         assert "GEMINI_API_KEY" not in content
         assert "GEMINI_API_KEY" not in os.environ
@@ -669,7 +798,7 @@ class TestApiKeyDelete:
         assert "OPENAI_API_KEY" not in content
         assert (
             f"export OPENAI_API_KEY={shlex.quote('new-val')}"
-            in api_keys_env_path().read_text()
+            in store_text()
         )
 
     def test_delete_keeps_the_other_commands_of_a_compound_rc_line(
@@ -1457,13 +1586,12 @@ class TestApiKeyDelete:
         save_api_key("GEMINI_API_KEY", "")
         load_api_keys()
         assert "GEMINI_API_KEY" not in os.environ
-        store = api_keys_env_path()
-        assert "GEMINI_API_KEY=" not in store.read_text()
-        # The "sourced" marker is written once, also when a hand edit
-        # left it as a last line without its newline.
-        store.write_text(store.read_text().rstrip("\n"))
+        assert "GEMINI_API_KEY=" not in store_text()
+        # The "sourced" marker is written once, also when it is the
+        # last line of the store and has no newline.
+        key_store.write(api_keys_env_path().parent, store_text().rstrip("\n"))
         save_api_key("GEMINI_API_KEY", "")
-        assert store.read_text().count(user_config._RC_SOURCED_MARKER) <= 1
+        assert store_text().count(user_config._RC_SOURCED_MARKER) <= 1
 
     def test_delete_preserves_prefixed_key_names(
         self, monkeypatch: pytest.MonkeyPatch,
@@ -1702,25 +1830,35 @@ class TestLoadApiKeys:
         load_api_keys()
 
     def test_load_imports_non_model_tokens(
-        self, monkeypatch: pytest.MonkeyPatch,
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
     ) -> None:
         """Every assignment loads, not only the settings-panel key names.
 
         Deploys ship channel tokens (``GH_TOKEN``-style) in the same
         file; on the remote these used to reach the daemon only through
         the systemd ``EnvironmentFile=``, which the loader replaces.
+        A line an earlier release stored for a setting that no longer
+        exists (``ANTHROPIC_WORKSPACE_ID``) is such an assignment: it
+        loads without a warning and is no key of the settings panel.
         """
         monkeypatch.setenv("SHELL", "/bin/zsh")
         monkeypatch.delenv("KISS_TEST_CHANNEL_TOKEN", raising=False)
+        monkeypatch.delenv("ANTHROPIC_WORKSPACE_ID", raising=False)
         env_file = api_keys_env_path()
-        env_file.parent.mkdir(parents=True, exist_ok=True)
+        # A home of this account alone: one open to others is closed, which the log says.
+        env_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         env_file.write_text(
             "export KISS_TEST_CHANNEL_TOKEN=tok-1\n"
+            "export ANTHROPIC_WORKSPACE_ID=wrkspc_stored\n"
             "# a comment\n"
             "not an assignment\n",
         )
-        load_api_keys()
+        with caplog.at_level(logging.WARNING, logger=user_config.__name__):
+            load_api_keys()
         assert os.environ.get("KISS_TEST_CHANNEL_TOKEN") == "tok-1"
+        assert os.environ.pop("ANTHROPIC_WORKSPACE_ID") == "wrkspc_stored"
+        assert caplog.records == []
+        assert "ANTHROPIC_WORKSPACE_ID" not in user_config.get_current_api_keys()
         del os.environ["KISS_TEST_CHANNEL_TOKEN"]
 
     def test_load_skips_shell_only_and_expansion_lines(
@@ -1850,7 +1988,7 @@ class TestLoadApiKeys:
         monkeypatch.delenv("OPENAI_API_KEY", raising=False)
         load_api_keys()
         assert os.environ.get("GEMINI_API_KEY") == "legacy-key"
-        assert "GEMINI_API_KEY=legacy-key" in api_keys_env_path().read_text()
+        assert "GEMINI_API_KEY=legacy-key" in store_text()
         crlf_key = os.environ.get("OPENAI_API_KEY")
         assert crlf_key == "crlf-key"
 
@@ -1867,7 +2005,7 @@ class TestLoadApiKeys:
         env_file.write_text("export GEMINI_API_KEY=canonical\n")
         load_api_keys()
         assert os.environ.get("GEMINI_API_KEY") == "canonical"
-        assert "stale-rc" not in env_file.read_text()
+        assert "stale-rc" not in store_text()
 
     def test_migration_ignores_daemon_environment(
         self, monkeypatch: pytest.MonkeyPatch,
@@ -1885,7 +2023,7 @@ class TestLoadApiKeys:
         load_api_keys()
         env_file = api_keys_env_path()
         if env_file.exists():
-            assert "ad-hoc-value" not in env_file.read_text()
+            assert "ad-hoc-value" not in store_text()
         assert os.environ["GEMINI_API_KEY"] == "ad-hoc-value"
 
     def test_migration_works_with_empty_path(
@@ -1984,7 +2122,7 @@ class TestLoadApiKeys:
         assert os.environ.get("GEMINI_API_KEY") == "other-only"
         assert os.environ.get("ANTHROPIC_API_KEY") == "current-expanded"
         assert os.environ.get("OPENROUTER_API_KEY") is None
-        assert "obsolete-key" not in api_keys_env_path().read_text()
+        assert "obsolete-key" not in store_text()
 
     def test_a_later_rc_assignment_wins_even_when_it_cannot_be_imported(
         self, monkeypatch: pytest.MonkeyPatch,
@@ -2002,7 +2140,7 @@ class TestLoadApiKeys:
         monkeypatch.delenv("OPENAI_API_KEY", raising=False)
         monkeypatch.delenv("GEMINI_API_KEY", raising=False)
         load_api_keys()
-        store = api_keys_env_path().read_text()
+        store = store_text()
         assert "old" not in store and os.environ.get("OPENAI_API_KEY") is None
         assert "stale" not in store and os.environ.get("GEMINI_API_KEY") == "later-key"
 
@@ -2092,7 +2230,7 @@ class TestLoadApiKeys:
             "GEMINI_API_KEY=second\n",
         )
         save_api_key("GEMINI_API_KEY", "final")
-        content = env_file.read_text()
+        content = store_text()
         assert content.count("GEMINI_API_KEY") == 1
         assert "export GEMINI_API_KEY=final" in content
 
@@ -2181,7 +2319,6 @@ class TestApiKeyEnvVarsConstant:
             "GEMINI_API_KEY",
             "OPENAI_API_KEY",
             "ANTHROPIC_API_KEY",
-            "ANTHROPIC_WORKSPACE_ID",
             "OPENROUTER_API_KEY",
             "AWS_BEARER_TOKEN_BEDROCK",
             "AWS_ACCESS_KEY_ID",
@@ -2388,7 +2525,7 @@ class TestReviewRegressions:
         assert os.environ.get("GEMINI_API_KEY") == "legacy-after-guard"
         assert os.environ.get("OPENAI_API_KEY") == "current"
         assert os.environ.get("ANTHROPIC_API_KEY") == "same-line"
-        store = api_keys_env_path().read_text()
+        store = store_text()
         assert "legacy-after-guard" in store
         assert "OPENAI_API_KEY=old" not in store
         # Everything was read from the text: the shell was never spawned.
@@ -2421,7 +2558,8 @@ class TestReviewRegressions:
         monkeypatch.setenv("SHELL", f"/bin/{shell}")
         names = (
             "OPENAI_API_KEY", "GEMINI_API_KEY", "ANTHROPIC_API_KEY", "CODEX_ACCESS_TOKEN",
-            "OPENROUTER_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_WORKSPACE_ID", "AWS_REGION",
+            "OPENROUTER_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "AWS_BEARER_TOKEN_BEDROCK",
+            "AWS_REGION",
         )
         for name in names:
             monkeypatch.delenv(name, raising=False)
@@ -2434,7 +2572,7 @@ class TestReviewRegressions:
             "export OPENROUTER_API_KEY=replaced\n"
             "case x in x) export OPENROUTER_API_KEY=in-a-clause;; esac\n"
             "export CLAUDE_CODE_OAUTH_TOKEN=~/claude-token\n"
-            "export ANTHROPIC_WORKSPACE_ID=a:~/b\n"
+            "export AWS_BEARER_TOKEN_BEDROCK=a:~/b\n"
             "export AWS_REGION=exported\n"
             "AWS_REGION=for-one-command >/dev/null printf ''\n"
         )
@@ -2445,9 +2583,9 @@ class TestReviewRegressions:
         assert os.environ.get("CODEX_ACCESS_TOKEN") == "under-then"
         assert os.environ.get("OPENROUTER_API_KEY") == "in-a-clause"
         assert os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") == f"{Path.home()}/claude-token"
-        assert os.environ.get("ANTHROPIC_WORKSPACE_ID") == f"a:{Path.home()}/b"
+        assert os.environ.get("AWS_BEARER_TOKEN_BEDROCK") == f"a:{Path.home()}/b"
         assert os.environ.get("AWS_REGION") == "exported"
-        store = api_keys_env_path().read_text()
+        store = store_text()
         assert "OPENAI_API_KEY=current" in store
         assert "obsolete" not in store
         assert "never-assigned" not in store
@@ -2589,7 +2727,7 @@ class TestReviewRegressions:
         load_api_keys()
         assert _sourced(shell, rc) == f"key={value}\n"
         assert os.environ.get("OPENAI_API_KEY", "unset") == value
-        sourced_once = user_config._RC_SOURCED_MARKER in api_keys_env_path().read_text()
+        sourced_once = user_config._RC_SOURCED_MARKER in store_text()
         assert sourced_once is not from_text
 
     def test_migration_reads_a_redirection_as_the_shell_does(
@@ -3030,6 +3168,49 @@ class TestReviewRegressions:
             assert [target.read_text() for target in targets] == [empty] * 3
         assert link.is_symlink() and link.samefile(targets[moves])
 
+    @posix_only("creating a symlink needs no privilege")
+    def test_key_store_link_pointed_elsewhere_under_the_locks_is_not_followed_again(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The file the key store's link named when the locks were taken is read and replaced.
+
+        The save read the store through the link once more after it had
+        its locks: pointed elsewhere by then, the link gave it the text
+        of another file, which it wrote over the one it had locked
+        (review of the sealed store).  Here the link is pointed elsewhere
+        while the writer, the store's locks held, waits for the lock of
+        the shell RC: its key goes into the file it locked, beside what
+        that file held, and the other file is not touched.
+        """
+        monkeypatch.setenv("SHELL", "/bin/bash")
+        first, second = (tmp_path / name / "api_keys.env" for name in ("a-first", "z-second"))
+        for target in (first, second):
+            target.parent.mkdir()
+            target.write_text(f"export GEMINI_API_KEY=of-{target.parent.name}\n")
+        link = user_config.CONFIG_DIR / "api_keys.env"
+        link.parent.mkdir()
+        link.symlink_to(first)
+        rc = Path.home() / ".bashrc"
+        rc.write_text("# read by bash\n")
+        outcome: list[BaseException | None] = []
+        save = (save_api_key, "OPENAI_API_KEY", "arrived")
+        writer = threading.Thread(target=_call_into, args=(outcome, *save), daemon=True)
+        deadline = time.monotonic() + 60
+        with exclusive_file_lock(rc.with_name(".bashrc.kiss.lock"), timeout=30):
+            writer.start()
+            # The store's own lock is the last it takes: a-first, then home/.kiss.
+            while not _locked_elsewhere(link.with_name(".api_keys.env.kiss.lock")):
+                assert writer.is_alive() and time.monotonic() < deadline, outcome
+                time.sleep(0.01)
+            time.sleep(0.5)  # by now it waits for the RC's lock
+            _relink(link, second)
+        writer.join(60)
+        assert outcome == [None]
+        assert first.read_text() == (
+            "export GEMINI_API_KEY=of-a-first\nexport OPENAI_API_KEY=arrived\n"
+        )
+        assert second.read_text() == "export GEMINI_API_KEY=of-z-second\n"
+
     def test_migration_leaves_a_list_bash_runs_in_the_background_to_the_shell(
         self, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -3071,7 +3252,7 @@ class TestReviewRegressions:
         load_api_keys()
         loaded = [os.environ.get(name, "") for name in names]
         assert loaded == ["", "foreground", "foreground", "kept"]
-        assert "background" not in api_keys_env_path().read_text()
+        assert "background" not in store_text()
         # What the real shell holds, sourcing the same RC (bounded, clean environment).
         show = 'source "$1"; printf "%s\\n" ' + " ".join(f'"${name}"' for name in names)
         sourced = subprocess.run(
@@ -3109,13 +3290,13 @@ class TestReviewRegressions:
         scanned = user_config._scan_rc_text_for_keys(text, shell, {"OPENAI_API_KEY"})
         assert scanned == {"OPENAI_API_KEY": None}
         load_api_keys()
-        store = api_keys_env_path().read_text()
+        store = store_text()
         assert "export OPENAI_API_KEY=legacy-token\n" in store
         for value in ("new-token", ""):
             with pytest.raises(OSError, match="line 1 may set OPENAI_API_KEY"):
                 save_api_key("OPENAI_API_KEY", value)
         assert (rc.read_text(), other.read_text()) == (text, leftover)
-        assert api_keys_env_path().read_text() == store
+        assert store_text() == store
         assert os.environ["OPENAI_API_KEY"] == "legacy-token"
         for inert in (text.replace("<<EOF", "<<'EOF'"), text.replace("${", "\\${")):
             rc.write_text(inert)
@@ -3163,7 +3344,7 @@ class TestReviewRegressions:
         load_api_keys()
         loaded = [os.environ.get(name) for name in names]
         assert loaded == [None, None, "legacy-token"]
-        store = api_keys_env_path().read_text()
+        store = store_text()
         assert store == f"export ANTHROPIC_API_KEY=legacy-token\n{user_config._RC_SOURCED_MARKER}\n"
 
     @pytest.mark.parametrize("output", ["", " >/dev/null 2>&1"], ids=["shared", "redirected"])
@@ -3286,7 +3467,7 @@ class TestReviewRegressions:
         monkeypatch.setenv("SHELL", "/bin/bash")
         load_api_keys()
         assert "GEMINI_API_KEY" not in os.environ
-        assert "GEMINI_API_KEY" not in env_file.read_text()
+        assert "GEMINI_API_KEY" not in store_text()
 
     def test_symlinked_rc_edited_in_place(
         self, monkeypatch: pytest.MonkeyPatch,
@@ -3361,7 +3542,7 @@ class TestReviewRegressions:
         save_api_key("OPENAI_API_KEY", "abc\x00def")
         env_file = api_keys_env_path()
         if env_file.exists():
-            assert "abc" not in env_file.read_text()
+            assert "abc" not in store_text()
         assert "OPENAI_API_KEY" not in os.environ
 
         env_file.parent.mkdir(parents=True, exist_ok=True)
@@ -3525,12 +3706,10 @@ class TestNoApiKeyEnvLeak:
     for keys ABSENT from the environment — which records no restoration
     action — while tests such as
     ``test_code_only_upgrade_retires_systemd_mirror`` make
-    ``load_api_keys()`` write fake values (``v-ANTHROPIC_WORKSPACE_ID``)
-    straight into ``os.environ``.  The fake workspace id then survived
-    into later test FILES in the same pytest process, where a live
-    Anthropic call sent it as the ``anthropic-workspace-id`` header and
-    the API rejected the run with 400 "must be a valid workspace ID"
-    (full-suite run 2026-09-17, split py_08).
+    ``load_api_keys()`` write fake values (``v-<name>``) straight into
+    ``os.environ``.  A fake value then survived into later test FILES
+    in the same pytest process, where a live call was sent with it and
+    rejected (full-suite run 2026-09-17, split py_08).
 
     Defined last in this module so, in pytest's definition order, it
     runs after every test above has had the chance to leak.

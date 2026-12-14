@@ -173,6 +173,9 @@ def task_context(task_id: str) -> str:
     Returns:
         The context text, or an error line when no task has that id.
     """
-    from kiss.agents.sorcar.task_digest import context
+    from kiss.agents.sorcar.task_digest import context, no_task
+    from kiss.server import access
 
-    return context(task_id)
+    # The model chose the id: a task the session's user may not read is none to it.
+    task_id = str(task_id or "").strip()
+    return context(task_id) if access.caller_reads(task_id) else no_task(task_id)

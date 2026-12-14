@@ -19,6 +19,13 @@
 // over the tab's attachments finds no pending slot, so B either ships with
 // the prompt or (on a failed conversion) blocks the submit exactly like a
 // failed first attachment always has.
+//
+// Audit 2026-12 (W6-3), the other order: B fails BEFORE A settles.  A
+// failed slot leaves the list, so the pass that ran once A's wait ended
+// found no pending slot and no failure among the slots it had waited
+// for: the prompt went out without B, and the composer's reset took B's
+// error chip, the only trace of the loss.  The list counts its failures
+// now, and a wait during which one happened sends nothing.
 
 'use strict';
 
@@ -31,7 +38,44 @@ const {
   submits,
   settle,
   failDecode,
+  removeChip,
+  chipText,
 } = require('./attachment_helpers');
+
+/**
+ * B, added while the send waits for A, fails first; then A's wait ends
+ * (its chip is removed, which is no failure): nothing is sent, the
+ * prompt and B's error chip stay, and the next Enter, pressed by a user
+ * who has seen the failure, sends.
+ */
+async function lateAttachmentFailsFirst() {
+  const {win, posted, decodes} = makePage();
+  win._testApi.endLaunch();
+  const heic = name =>
+    new win.File([new Uint8Array([1, 2, 3])], name, {type: 'image/heic'});
+  paste(win, heic('A.heic'));
+  await settle(() => decodes.length >= 1);
+  typeAndEnter(win, 'compare both photos');
+  paste(win, heic('B.heic'));
+  await settle(() => decodes.length >= 2);
+  await failDecode(decodes, 1, 'B failed');
+  assert.strictEqual(submits(posted).length, 0, 'the send waits for A');
+  removeChip(win, 'A.heic');
+  await settle();
+  assert.strictEqual(
+    submits(posted).length,
+    0,
+    'a send whose late attachment failed first must not be sent: ' +
+      JSON.stringify(submits(posted).map(m => m.prompt)),
+  );
+  assert.match(chipText(win), /B\.heic: B failed/, "B's error chip stays");
+  const box = win.document.getElementById('task-input');
+  assert.strictEqual(box.value, 'compare both photos', 'the prompt stays');
+  typeAndEnter(win, 'compare both photos');
+  assert.strictEqual(submits(posted).length, 1, 'the next Enter sends');
+  assert.strictEqual(submits(posted)[0].attachments.length, 0);
+  win.close();
+}
 
 async function main() {
   const page = makePage();
@@ -104,6 +148,8 @@ async function main() {
     -1,
     'the composer was reset after the successful send',
   );
+
+  await lateAttachmentFailsFirst();
 
   console.log('audit0911_attachment_added_mid_send: OK');
 }

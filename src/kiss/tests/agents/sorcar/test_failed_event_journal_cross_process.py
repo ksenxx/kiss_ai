@@ -103,6 +103,24 @@ def _event_texts(task_id: str) -> list[str]:
     return [json.loads(row[0]).get("text", "") for row in rows]
 
 
+def _event_count(task_id: str, like: str = "%") -> int:
+    """Return how many persisted events of *task_id* have a JSON text matching *like*."""
+    count = persistence._get_db().execute(
+        "SELECT count(*) FROM events WHERE task_id = ? AND event_json LIKE ?", (task_id, like),
+    ).fetchone()[0]
+    return int(count)
+
+
+def _claimed_snapshot(home: Path, task_id: str, text: str) -> Path:
+    """Journal one event of *task_id* and claim it as a replayer does; return its snapshot."""
+    pattern = "history.db.failed_events.jsonl.consumed-*"
+    before = set(home.glob(pattern))
+    persistence._journal_failed_events([_journalled_event(task_id, text)], 4)
+    persistence._claim_journal_rows(persistence._failed_events_path(str(persistence._DB_PATH)))
+    (snapshot,) = set(home.glob(pattern)) - before
+    return snapshot
+
+
 def _journal_residue(home: Path) -> list[str]:
     """Return leftover journal files, ignoring the persistent lock file."""
     return sorted(
@@ -353,3 +371,98 @@ def test_a_replay_refreshes_the_rows_finalized_while_it_was_deferred(kiss_home: 
     ).fetchone()
     assert "secret" in str(row["tags"]).split(","), row["tags"]
     assert json.loads(row["model_costs"]) == {"other-model": [0.5, 100]}
+
+
+def test_a_snapshot_that_cannot_be_read_holds_the_newer_ones_back(kiss_home: Path) -> None:
+    """A read failure is not a vanished snapshot: nothing newer is replayed before it.
+
+    The unreadable snapshot used to be skipped like a deleted one: the
+    newer one took the lower seqs, and the older one, readable again,
+    followed it in the transcript for good.
+    """
+    task_id, _chat = persistence._add_task("ordered replay")
+    older = _claimed_snapshot(kiss_home, task_id, "older")
+    persistence._journal_failed_events([_journalled_event(task_id, "newer")], 4)
+    parked = kiss_home / "parked"
+    older.rename(parked)
+    older.mkdir()  # reading it fails, and not as a missing file
+    db = persistence._get_db()
+    # Whether an earlier replay committed it the database cannot tell either.
+    db.execute("ALTER TABLE replayed_journals RENAME TO parked_journals")
+    persistence._replay_failed_events()
+    db.execute("ALTER TABLE parked_journals RENAME TO replayed_journals")
+    assert _event_texts(task_id) == []
+    persistence._replay_failed_events()  # it can now: not replayed yet
+    assert _event_texts(task_id) == []
+    older.rmdir()
+    parked.rename(older)
+    persistence._replay_failed_events()
+    assert _event_texts(task_id) == ["older", "newer"]
+    assert _journal_residue(kiss_home) == []
+    assert persistence._replay_journal_snapshot(str(older)), "a snapshot that is gone held back"
+
+
+def test_a_replayed_snapshot_that_cannot_be_read_holds_nothing_back(kiss_home: Path) -> None:
+    """A snapshot an earlier replay committed, its file left behind, is passed over."""
+    task_id, _chat = persistence._add_task("committed snapshot")
+    committed = _claimed_snapshot(kiss_home, task_id, "committed by an earlier replay")
+    db = persistence._get_db()
+    db.execute(
+        "INSERT INTO replayed_journals (snapshot, timestamp) VALUES (?, 1.0)", (committed.name,),
+    )
+    db.commit()
+    parked = kiss_home / "parked"
+    committed.rename(parked)
+    committed.mkdir()
+    persistence._journal_failed_events([_journalled_event(task_id, "newer")], 4)
+    persistence._replay_failed_events()
+    assert _event_texts(task_id) == ["newer"]
+    committed.rmdir()
+    parked.rename(committed)
+    persistence._replay_failed_events()
+    assert _event_texts(task_id) == ["newer"], "the committed rows were inserted again"
+    assert _journal_residue(kiss_home) == []
+
+
+@pytest.mark.parametrize(("damaged", "stored"), [
+    # A charge record whose decoding raises a plain ValueError: stored as the text it is.
+    pytest.param(
+        {"event_json": '{"type": "gate_stage", "stage": "charge", "key": "k", "tokens": '
+         + "9" * 5000 + "}"},
+        2, id="number past the int limit",
+    ),
+    # A lone surrogate, in the event and in a charge key: SQLite binds neither.
+    pytest.param({"event_json": '{"type": "text", "text": "\ud800"}'}, 1, id="lone surrogate"),
+    pytest.param(
+        {"event_json": '{"type": "gate_stage", "stage": "charge", "key": "\\ud800"}'}, 1,
+        id="lone surrogate key",
+    ),
+    # An origin no path can be: resolving it raised out of the batch's database check.
+    pytest.param({"origin_db_path": "history.db\0"}, 1, id="NUL in the origin"),
+    pytest.param({"origin_db_path": "\ud800/history.db"}, 1, id="lone surrogate in the origin"),
+])
+def test_a_row_that_fails_every_write_holds_no_other_back(
+    kiss_home: Path, damaged: dict[str, str], stored: int,
+) -> None:
+    """One journalled row no write can take no longer starves the rows behind it.
+
+    Its batch failed at every replay, its snapshot stayed the oldest
+    pending one, and every later event of every task was journalled
+    behind it instead of written: a healthy database took none.
+    """
+    damaged_task, _chat = persistence._add_task("damaged row task")
+    later_task, _chat2 = persistence._add_task("later task")
+    origin = str(persistence._DB_PATH)
+    kept = {
+        "task_id": damaged_task, "event_json": json.dumps({"type": "text", "text": "kept"}),
+        "timestamp": 1.0, "origin_db_path": origin,
+    }
+    Path(persistence._failed_events_path(origin)).write_text(
+        "".join(json.dumps(row) + "\n" for row in (kept | damaged, kept)), encoding="utf-8",
+    )
+    for text in ("first", "second"):
+        persistence._queue_chat_event({"type": "text", "text": text}, later_task)
+        persistence._flush_chat_events(later_task)
+        assert _journal_residue(kiss_home) == []
+    assert _event_texts(later_task) == ["first", "second"]
+    assert (_event_count(damaged_task), _event_count(damaged_task, "%kept%")) == (stored, 1)

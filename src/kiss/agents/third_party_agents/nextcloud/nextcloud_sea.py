@@ -20,6 +20,7 @@ Usage::
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import sys
@@ -34,8 +35,9 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     ChannelConfig,
     ToolMethodBackend,
     channel_main,
+    config_file_lock,
+    dump_bounded,
     enroll_credential,
-    save_json_config,
 )
 from kiss.agents.third_party_agents._device_auth import (
     FOLLOW_ITS_INSTRUCTIONS,
@@ -50,6 +52,8 @@ from kiss.core.config import kiss_home
 logger = logging.getLogger(__name__)
 
 _NEXTCLOUD_DIR = kiss_home() / "third_party_agents" / "nextcloud"
+# 202: a deletion that a bridge still has to replicate.
+_OCS_SUCCESS = (200, 201, 202)
 _config = ChannelConfig(
     _NEXTCLOUD_DIR,
     (
@@ -106,25 +110,65 @@ def _basic_credential(username: str, password: str) -> str:
     return "Basic " + base64.b64encode(f"{username}:{password}".encode()).decode()
 
 
-def _scrub_config_password() -> None:
-    """Remove a vault-migrated ``password`` from config.json.
+class _OcsError(RuntimeError):
+    """The server refused a Talk request; the message names the HTTP and OCS status."""
 
-    Finishes the Muse migration automatically: the non-secret ``url``/
-    ``username`` metadata is kept (``username`` is needed to recognize
-    the bot's own messages) and the file is deleted when nothing but
-    the password was stored.
+
+def _ocs_data(resp: Any) -> Any:
+    """Return the ``ocs.data`` of a Talk answer.
+
+    A refusal also arrives inside an ``ocs`` envelope, some under HTTP
+    200, so envelope presence proves nothing: both the HTTP status and
+    the OCS meta statuscode must signal success.
+
+    Args:
+        resp: The HTTP response of a Talk API request.
+
+    Returns:
+        The ``data`` member of the envelope.
+
+    Raises:
+        _OcsError: When the server refused the request.
     """
     try:
-        cfg = json.loads(_config.path.read_text())
-    except (OSError, ValueError):
-        return
-    if not isinstance(cfg, dict) or "password" not in cfg:
-        return
-    kept = {k: str(v) for k, v in cfg.items() if k != "password" and v}
-    if kept:
-        save_json_config(_config.path, kept)
-    else:
-        _config.clear()
+        ocs = resp.json()["ocs"]
+        statuscode = ocs["meta"]["statuscode"]
+    except (ValueError, LookupError, TypeError):
+        ocs, statuscode = {}, None
+    if resp.status_code not in _OCS_SUCCESS or statuscode not in _OCS_SUCCESS:
+        raise _OcsError(f"HTTP {resp.status_code}, OCS statuscode {statuscode!r}")
+    return ocs.get("data")
+
+
+def _muse_sign_in_stored() -> bool:
+    """Return True when a server URL plus a vault (or not yet migrated) password is stored."""
+    from kiss.agents.third_party_agents.muse_auth.client import vault_has_credentials
+
+    cfg = _config.load_metadata() or {}
+    return bool(cfg.get("url")) and (
+        vault_has_credentials("nextcloud") or bool(cfg.get("password"))
+    )
+
+
+def _stored_sign_in() -> tuple[str | None, str]:
+    """Return what tells the stored sign-in from another one.
+
+    Returns:
+        The text of the config file (``None`` without one) and the
+        generation of the vault credential (``""`` while Muse-auth is
+        off, where the file holds the password).
+
+    Raises:
+        MuseAuthError: When the vault cannot be asked.
+    """
+    from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
+    from kiss.agents.third_party_agents.muse_auth.client import credential_generation
+
+    try:
+        text: str | None = _config.path.read_text()
+    except FileNotFoundError:
+        text = None
+    return text, credential_generation("nextcloud") if muse_auth_enabled() else ""
 
 
 class NextcloudTalkChannelBackend(ToolMethodBackend):
@@ -138,7 +182,6 @@ class NextcloudTalkChannelBackend(ToolMethodBackend):
         self._lazy_muse: bool = False
         self._wire_lock = threading.Lock()
         self._surrogate: str = ""
-        self._last_message_id: int = 0
         self._connection_info: str = ""
 
     def _wire_deferred(self) -> None:
@@ -194,26 +237,17 @@ class NextcloudTalkChannelBackend(ToolMethodBackend):
         return {"auth": self._auth, "headers": self._headers()}
 
     def _validate_credentials(self) -> tuple[bool, str]:
-        """Check the credentials with a ``/room`` read, strictly.
-
-        OCS error responses also arrive inside an ``ocs`` envelope (an
-        HTTP 401 carries ``meta.status == "failure"``), so envelope
-        presence proves nothing: both the HTTP status and the OCS meta
-        statuscode must signal success.
+        """Check the credentials with a ``/room`` read, strictly (:func:`_ocs_data`).
 
         Returns:
             ``(True, "")`` when the credentials are valid, else
             ``(False, detail)`` with a credential-free failure detail.
         """
-        resp = self._http.get(f"{self._base()}/room", timeout=30, **self._auth_kwargs())
         try:
-            meta = resp.json().get("ocs", {}).get("meta", {})
-        except ValueError:
-            meta = {}
-        statuscode = meta.get("statuscode")
-        if resp.status_code == 200 and statuscode in (200, 201):
-            return True, ""
-        return False, f"HTTP {resp.status_code}, OCS statuscode {statuscode!r}"
+            self._get("/room")
+        except _OcsError as e:
+            return False, str(e)
+        return True, ""
 
     def revoke_app_password(self) -> bool:
         """Revoke the app password this connection authenticates with.
@@ -239,23 +273,34 @@ class NextcloudTalkChannelBackend(ToolMethodBackend):
             return False
         return bool(resp.status_code == 200)
 
-    def _get(self, path: str, params: dict | None = None) -> dict[str, Any]:  # type: ignore[type-arg]
+    def _get(self, path: str, params: dict[str, Any] | None = None, chat_read: bool = False) -> Any:
+        """GET a Talk API path and return its checked ``ocs.data`` (:func:`_ocs_data`).
+
+        Args:
+            path: The path below the Talk API's base.
+            params: The query parameters.
+            chat_read: Whether this reads a chat's messages: Talk answers
+                that with 304 and no body when there is nothing to read,
+                which is no messages.  Any other request it answers 304
+                is refused.
+        """
         resp = self._http.get(
             f"{self._base()}{path}",
             params=params,
             timeout=30,
             **self._auth_kwargs(),
         )
-        return resp.json()  # type: ignore[no-any-return]
+        return [] if chat_read and resp.status_code == 304 else _ocs_data(resp)
 
-    def _post(self, path: str, data: dict | None = None) -> dict[str, Any]:  # type: ignore[type-arg]
+    def _post(self, path: str, data: dict[str, Any] | None = None) -> Any:
+        """POST to a Talk API path and return its checked ``ocs.data`` (:func:`_ocs_data`)."""
         resp = self._http.post(
             f"{self._base()}{path}",
             json=data,
             timeout=30,
             **self._auth_kwargs(),
         )
-        return resp.json()  # type: ignore[no-any-return]
+        return _ocs_data(resp)
 
     def _wire_muse(self) -> bool:
         """Acquire a Nextcloud surrogate and wire the boundary session.
@@ -266,7 +311,10 @@ class NextcloudTalkChannelBackend(ToolMethodBackend):
         Basic credential bound to the configured server origin (flagged
         as a consent-scoped insecure host when the URL is plain
         ``http``), and scrubbed from ``config.json`` only after the
-        vault holds it.  No network round trip happens here.
+        vault holds it.  The config's lock is held from the read to the
+        scrub, so the file scrubbed is the file migrated: a sign-in or a
+        clear of another agent lands whole before or whole after.  No
+        network round trip happens here.
 
         Returns:
             True when the backend holds a surrogate and boundary session.
@@ -282,39 +330,43 @@ class NextcloudTalkChannelBackend(ToolMethodBackend):
             store_credentials,
         )
 
-        cfg = _config.load_metadata() or {}
-        url = str(cfg.get("url") or "").rstrip("/")
-        if not url:
+        if not _config.path.exists():  # no lock file is made for a config that is gone
             self._connection_info = "No Nextcloud config found."
             return False
-        # Validate before any credential state changes: a malformed
-        # legacy URL must not auto-migrate the password into a host
-        # scope Sentinel can never match, nor scrub the plaintext copy.
-        if not valid_http_url(url):
-            self._connection_info = (
-                f"Nextcloud URL {url!r} is not a valid http(s):// URL; "
-                "fix config.json and reconnect."
-            )
-            return False
-        username = str(cfg.get("username") or "")
-        password = str(cfg.get("password") or "")
-        if password and username:
-            store_credentials(
-                "nextcloud",
-                {
-                    "kind": "header",
-                    "header": "Authorization",
-                    "token": _basic_credential(username, password),
-                },
-                [],
-                hosts=origin_hosts(url),
-                insecure_hosts=insecure_origin_hosts(url),
-            )
-        handle = mint_surrogate("nextcloud")
-        if handle is None:
-            self._connection_info = "No Nextcloud credential in the Muse vault or config."
-            return False
-        _scrub_config_password()
+        with config_file_lock(_config.path):
+            cfg = _config.load_metadata() or {}
+            url = str(cfg.get("url") or "").rstrip("/")
+            if not url:
+                self._connection_info = "No Nextcloud config found."
+                return False
+            # Validate before any credential state changes: a malformed
+            # legacy URL must not auto-migrate the password into a host
+            # scope Sentinel can never match, nor scrub the plaintext copy.
+            if not valid_http_url(url):
+                self._connection_info = (
+                    f"Nextcloud URL {url!r} is not a valid http(s):// URL; "
+                    "fix config.json and reconnect."
+                )
+                return False
+            username = str(cfg.get("username") or "")
+            password = str(cfg.get("password") or "")
+            if password and username:
+                store_credentials(
+                    "nextcloud",
+                    {
+                        "kind": "header",
+                        "header": "Authorization",
+                        "token": _basic_credential(username, password),
+                    },
+                    [],
+                    hosts=origin_hosts(url),
+                    insecure_hosts=insecure_origin_hosts(url),
+                )
+            handle = mint_surrogate("nextcloud")
+            if handle is None:
+                self._connection_info = "No Nextcloud credential in the Muse vault or config."
+                return False
+            _config.scrub_secrets_locked(("password",))
         self._url = url
         # Keep the username (for is_from_bot); the password never
         # lives in this process once migrated.
@@ -354,10 +406,7 @@ class NextcloudTalkChannelBackend(ToolMethodBackend):
     def join_channel(self, channel_id: str) -> None:
         """Join a Nextcloud Talk room via the self-join endpoint."""
         try:
-            result = self._post(f"/room/{channel_id}/participants/active")
-            statuscode = result.get("ocs", {}).get("meta", {}).get("statuscode", 0)
-            if statuscode not in (200, 201):
-                logger.warning("Nextcloud Talk join failed for %s: %s", channel_id, result)
+            self._post(f"/room/{channel_id}/participants/active")
         except Exception:
             logger.warning("Nextcloud Talk join failed for %s", channel_id, exc_info=True)
 
@@ -366,12 +415,15 @@ class NextcloudTalkChannelBackend(ToolMethodBackend):
     ) -> tuple[list[dict[str, Any]], str]:
         """Poll a Nextcloud Talk room for new messages.
 
-        Fetches the latest messages (``lookIntoFuture=0`` without
-        ``lastKnownMessageId``, which would page backwards) and filters
-        client-side to message ids greater than the numeric ``oldest``
-        cursor (``""``/``"0"`` = no cursor).  ``ts`` carries the Talk
-        message id (used as ``replyTo`` by :meth:`send_message`); the unix
-        epoch is kept under ``timestamp``.  Returns max id as the cursor.
+        Without a cursor (``""``/``"0"``) fetches the latest messages
+        (``lookIntoFuture=0`` without ``lastKnownMessageId``, which would
+        page backwards).  With one, asks for the messages that follow it,
+        oldest first (``lookIntoFuture=1`` after ``lastKnownMessageId``,
+        without waiting): the newest page alone would skip the rest of a
+        backlog longer than *limit*.  ``ts`` carries the Talk message id
+        (used as ``replyTo`` by :meth:`send_message`); the unix epoch is
+        kept under ``timestamp``.  Returns the id of the last message
+        delivered as the cursor.
         """
         if not channel_id:  # pragma: no branch
             return [], oldest
@@ -381,17 +433,20 @@ class NextcloudTalkChannelBackend(ToolMethodBackend):
             cursor = 0
         try:
             params: dict[str, Any] = {"lookIntoFuture": 0, "limit": limit}
-            result = self._get(f"/chat/{channel_id}", params=params)
-            msgs = result.get("ocs", {}).get("data", [])
+            if cursor:
+                params = {
+                    "lookIntoFuture": 1,
+                    "lastKnownMessageId": cursor,
+                    "limit": limit,
+                    "timeout": 0,
+                }
             messages: list[dict[str, Any]] = []
-            max_id = cursor
-            for msg in msgs:  # pragma: no branch
+            for msg in self._get(
+                f"/chat/{channel_id}", params, chat_read=True
+            ):  # pragma: no branch
                 msg_id = int(msg.get("id", 0) or 0)
                 if msg_id <= cursor:
                     continue
-                max_id = max(max_id, msg_id)
-                if msg_id > self._last_message_id:  # pragma: no branch
-                    self._last_message_id = msg_id
                 messages.append(
                     {
                         "ts": str(msg_id),
@@ -402,7 +457,8 @@ class NextcloudTalkChannelBackend(ToolMethodBackend):
                     }
                 )
             messages.sort(key=lambda m: int(m["ts"]))
-            return messages, str(max_id) if max_id else oldest
+            del messages[limit:]
+            return messages, messages[-1]["ts"] if messages else oldest
         except Exception:
             return [], oldest
 
@@ -415,10 +471,10 @@ class NextcloudTalkChannelBackend(ToolMethodBackend):
         kwargs: dict[str, Any] = {"message": text, "replyTo": 0}
         if thread_ts:  # pragma: no branch
             kwargs["replyTo"] = int(thread_ts)
-        result = self._post(f"/chat/{channel_id}", kwargs)
-        statuscode = result.get("ocs", {}).get("meta", {}).get("statuscode", 0)
-        if statuscode not in (200, 201):
-            raise RuntimeError(f"Nextcloud Talk send failed: {result}")
+        try:
+            self._post(f"/chat/{channel_id}", kwargs)
+        except _OcsError as e:
+            raise RuntimeError(f"Nextcloud Talk send failed: {e}") from e
 
     def is_from_bot(self, msg: dict[str, Any]) -> bool:
         """Check if message is from the bot."""
@@ -431,7 +487,6 @@ class NextcloudTalkChannelBackend(ToolMethodBackend):
             JSON string with room list (token, displayName, type).
         """
         try:
-            result = self._get("/room")
             rooms = [
                 {
                     "token": r.get("token", ""),
@@ -439,9 +494,9 @@ class NextcloudTalkChannelBackend(ToolMethodBackend):
                     "type": r.get("type", 0),
                     "participants": r.get("participantCount", 0),
                 }
-                for r in result.get("ocs", {}).get("data", [])
+                for r in self._get("/room")
             ]
-            return json.dumps({"ok": True, "rooms": rooms}, indent=2)[:8000]
+            return dump_bounded({"ok": True, "rooms": rooms})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -455,9 +510,7 @@ class NextcloudTalkChannelBackend(ToolMethodBackend):
             JSON string with room details.
         """
         try:
-            result = self._get(f"/room/{token}")
-            room_data = result.get("ocs", {}).get("data", {})
-            return json.dumps({"ok": True, "room": room_data}, indent=2)[:8000]
+            return dump_bounded({"ok": True, "room": self._get(f"/room/{token}")})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -478,8 +531,7 @@ class NextcloudTalkChannelBackend(ToolMethodBackend):
                 data["invite"] = invite
             if room_name:  # pragma: no branch
                 data["roomName"] = room_name
-            result = self._post("/room", data)
-            room = result.get("ocs", {}).get("data", {})
+            room = self._post("/room", data) or {}
             return json.dumps(
                 {
                     "ok": True,
@@ -500,9 +552,8 @@ class NextcloudTalkChannelBackend(ToolMethodBackend):
             JSON string with participant list.
         """
         try:
-            result = self._get(f"/room/{token}/participants")
-            participants = result.get("ocs", {}).get("data", [])
-            return json.dumps({"ok": True, "participants": participants}, indent=2)[:8000]
+            participants = self._get(f"/room/{token}/participants")
+            return dump_bounded({"ok": True, "participants": participants})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -531,9 +582,8 @@ class NextcloudTalkChannelBackend(ToolMethodBackend):
             }
             if last_known_message_id:  # pragma: no branch
                 params["lastKnownMessageId"] = last_known_message_id
-            result = self._get(f"/chat/{token}", params=params)
-            messages = result.get("ocs", {}).get("data", [])
-            return json.dumps({"ok": True, "messages": messages}, indent=2)[:8000]
+            messages = self._get(f"/chat/{token}", params, chat_read=True)
+            return dump_bounded({"ok": True, "messages": messages})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -549,9 +599,8 @@ class NextcloudTalkChannelBackend(ToolMethodBackend):
             JSON string with ok status and message id.
         """
         try:
-            result = self._post(f"/chat/{token}", {"message": message, "replyTo": reply_to})
-            msg_data = result.get("ocs", {}).get("data", {})
-            return json.dumps({"ok": True, "id": msg_data.get("id", "")})
+            msg_data = self._post(f"/chat/{token}", {"message": message, "replyTo": reply_to})
+            return json.dumps({"ok": True, "id": (msg_data or {}).get("id", "")})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -572,7 +621,8 @@ class NextcloudTalkChannelBackend(ToolMethodBackend):
                 timeout=30,
                 **self._auth_kwargs(),
             )
-            return json.dumps({"ok": resp.status_code == 200})
+            _ocs_data(resp)
+            return json.dumps({"ok": True})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -592,13 +642,14 @@ class NextcloudTalkChannelBackend(ToolMethodBackend):
                 timeout=30,
                 **self._auth_kwargs(),
             )
-            return json.dumps({"ok": resp.status_code == 200})
+            _ocs_data(resp)
+            return json.dumps({"ok": True})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
 
 def _muse_authenticate(
-    backend: NextcloudTalkChannelBackend, url: str, username: str, password: str
+    backend: NextcloudTalkChannelBackend, metadata: dict[str, str], password: str
 ) -> str:
     """Enroll already-validated Nextcloud credentials into the Muse vault.
 
@@ -609,7 +660,7 @@ def _muse_authenticate(
     goes straight into the vault as a header-kind Basic credential
     bound to the configured server origin, atomically replacing any
     previous entry, and is never written to ``config.json`` (only the
-    non-secret ``url``/``username`` metadata is, by
+    non-secret *metadata* is, by
     :func:`enroll_credential` under the config lock together with the
     store: a failed metadata write leaves the vault untouched, and a
     refused store puts the old metadata back, so the old credential
@@ -620,8 +671,9 @@ def _muse_authenticate(
 
     Args:
         backend: The agent's Nextcloud backend to (re)wire.
-        url: Nextcloud server base URL (validated).
-        username: Nextcloud login name.
+        metadata: The non-secret settings to store: the validated server
+            ``url``, the ``username`` and, for a browser sign-in, the
+            ``login_flow`` marker.
         password: Nextcloud password or app password.
 
     Returns:
@@ -632,15 +684,16 @@ def _muse_authenticate(
         origin_hosts,
     )
 
+    url = metadata["url"]
     try:
         enroll_credential(
             _config.path,
-            {"url": url, "username": username},
+            metadata,
             "nextcloud",
             {
                 "kind": "header",
                 "header": "Authorization",
-                "token": _basic_credential(username, password),
+                "token": _basic_credential(metadata["username"], password),
             },
             hosts=origin_hosts(url),
             insecure_hosts=insecure_origin_hosts(url),
@@ -687,14 +740,7 @@ class NextcloudTalkAgent(BaseChannelAgent):
         backend = self._backend
         if backend._url:
             return True
-        if not backend._lazy_muse:
-            return False
-        from kiss.agents.third_party_agents.muse_auth.client import vault_has_credentials
-
-        cfg = _config.load_metadata() or {}
-        return bool(cfg.get("url")) and (
-            vault_has_credentials("nextcloud") or bool(cfg.get("password"))
-        )
+        return backend._lazy_muse and _muse_sign_in_stored()
 
     def _get_auth_tools(self) -> list:
         """Return channel-specific authentication tool functions."""
@@ -719,16 +765,14 @@ class NextcloudTalkAgent(BaseChannelAgent):
                     "as authenticate_nextcloud(url=..., username=..., password=...)."
                 )
             try:
-                # The strict check (HTTP status AND OCS statuscode): a
-                # revoked app password answers 401 inside an OCS envelope,
-                # which list_rooms() would turn into an empty room list.
-                ok, detail = agent._backend._validate_credentials()
-                if not ok:
-                    return json.dumps({"ok": False, "error": f"Authentication failed: {detail}"})
-                result = json.loads(agent._backend.list_rooms())
-                return json.dumps({"ok": True, "room_count": len(result.get("rooms", []))})
+                # One strict read (HTTP status AND OCS statuscode): a revoked
+                # app password answers 401 inside an OCS envelope.
+                rooms = agent._backend._get("/room")
+            except _OcsError as e:
+                return json.dumps({"ok": False, "error": f"Authentication failed: {e}"})
             except Exception as e:
                 return json.dumps({"ok": False, "error": str(e)})
+            return json.dumps({"ok": True, "room_count": len(rooms)})
 
         def authenticate_nextcloud(url: str, username: str = "", password: str = "") -> str:
             """Connect to Nextcloud Talk by signing in in the browser.
@@ -796,19 +840,13 @@ class NextcloudTalkAgent(BaseChannelAgent):
             # Login Flow v2 answers with the server's canonical URL, which
             # clients are meant to use from then on (it falls back to the
             # URL the user gave when the answer carries none).
-            result = _apply_credentials(
+            return _apply_credentials(
                 agent._backend,
                 session.server_url(),
                 str(session.result["loginName"]),
                 str(session.result["appPassword"]),
+                login_flow=True,
             )
-            if json.loads(result).get("ok"):
-                # Remember that this app password exists only for this
-                # client, so clearing the connection revokes it again.
-                meta = _config.load_metadata() or {}
-                meta["login_flow"] = "true"
-                save_json_config(_config.path, meta)
-            return result
 
         def clear_nextcloud_auth() -> str:
             """Clear the stored Nextcloud credentials.
@@ -816,22 +854,39 @@ class NextcloudTalkAgent(BaseChannelAgent):
             Returns:
                 Status message.
             """
-            ConsentSession.cancel_active("nextcloud")
-            revoked = False
-            if (_config.load_metadata() or {}).get("login_flow") == "true":
-                revoked = agent._backend.revoke_app_password()
-            _config.clear()
-            agent._backend._url = ""
-            agent._backend._auth = ("", "")
-            agent._backend._surrogate = ""
-            agent._backend._http = requests
-            agent._backend._muse = False
             from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
+            from kiss.agents.third_party_agents.muse_auth.client import clear_credentials
 
-            if muse_auth_enabled():
-                from kiss.agents.third_party_agents.muse_auth.client import clear_credentials
-
-                clear_credentials("nextcloud")
+            ConsentSession.cancel_active("nextcloud")
+            # The sign-in that is cleared is the one stored now.  Revoking its
+            # app password takes a request, during which this agent or another
+            # may sign in: that sign-in is not this one, and stays.  Wired first,
+            # the surrogate of the revocation is this sign-in's: a later
+            # store ends it.
+            backend = agent._backend
+            with contextlib.suppress(Exception):
+                backend._wire_deferred()
+            signed_in = _stored_sign_in()
+            wired = (backend._url, backend._auth, backend._surrogate)
+            try:
+                stored = json.loads(signed_in[0] or "{}")
+                browser_made = stored.get("login_flow") == "true"
+            except (ValueError, AttributeError):
+                stored, browser_made = {}, False
+            revoked = browser_made and _revocation_backend(backend, stored).revoke_app_password()
+            # The config and the vault credential go as one clear: a sign-in
+            # that another agent makes meanwhile stays whole or goes whole.
+            with config_file_lock(_config.path):
+                if _stored_sign_in() == signed_in:
+                    if muse_auth_enabled():
+                        clear_credentials("nextcloud", signed_in[1])
+                    _config.path.unlink(missing_ok=True)
+            if (backend._url, backend._auth, backend._surrogate) == wired:  # no sign-in since
+                backend._url = ""
+                backend._auth = ("", "")
+                backend._surrogate = ""
+                backend._http = requests
+                backend._muse = False
             if revoked:
                 return "Nextcloud authentication cleared; the app password was revoked."
             return "Nextcloud authentication cleared."
@@ -844,20 +899,55 @@ class NextcloudTalkAgent(BaseChannelAgent):
         ]
 
 
+def _revocation_backend(
+    live: NextcloudTalkChannelBackend, stored: dict[str, str]
+) -> NextcloudTalkChannelBackend:
+    """Return a backend of its own that signs in as the stored sign-in, to revoke its password.
+
+    A sign-in made while the revocation is under way, through *live*
+    too, changes neither what this backend sends nor whom it sends it
+    as.  While Muse-auth is off the stored config holds the password
+    (what *live* holds may be an older sign-in's); with it on, the
+    surrogate *live* was wired with stands for the vault credential,
+    and a later store ends it.
+
+    Args:
+        live: The agent's backend, wired already when Muse-auth is on.
+        stored: The stored config of the sign-in to revoke.
+    """
+    backend = NextcloudTalkChannelBackend()
+    if live._muse:
+        backend._url, backend._auth, backend._surrogate = live._url, live._auth, live._surrogate
+        backend._http, backend._muse = live._http_obj, True
+    else:
+        backend._url = stored.get("url", "")
+        backend._auth = (stored.get("username", ""), stored.get("password", ""))
+    return backend
+
+
 def _apply_credentials(
-    backend: NextcloudTalkChannelBackend, url: str, username: str, password: str
+    backend: NextcloudTalkChannelBackend,
+    url: str,
+    username: str,
+    password: str,
+    login_flow: bool = False,
 ) -> str:
     """Validate and store a Nextcloud login name plus (app) password.
 
     Muse-auth mode enrolls the credential into the vault
     (:func:`_muse_authenticate`); legacy mode validates it directly and
-    writes ``config.json``.
+    writes ``config.json``.  The ``login_flow`` marker is stored in the
+    same write as the credentials it describes, so it can never end up
+    on a sign-in that another agent made meanwhile.
 
     Args:
         backend: The agent's Nextcloud backend to (re)wire.
         url: Nextcloud server base URL (validated, no trailing slash).
         username: Login name.
         password: Password or app password.
+        login_flow: True for an app password that a browser sign-in
+            issued for this client only, so clearing the connection
+            revokes it again.
 
     Returns:
         JSON string with the validation result.
@@ -869,11 +959,14 @@ def _apply_credentials(
     ok, detail = _probe_credentials(url, username, password)
     if not ok:
         return json.dumps({"ok": False, "error": f"Authentication failed: {detail}"})
+    metadata = {"url": url, "username": username}
+    if login_flow:
+        metadata["login_flow"] = "true"
     if muse_auth_enabled():
-        return _muse_authenticate(backend, url, username, password)
+        return _muse_authenticate(backend, metadata, password)
+    _config.save({**metadata, "password": password})
     backend._url = url
     backend._auth = (username, password)
-    _config.save({"url": url, "username": username, "password": password})
     return json.dumps({"ok": True, "message": "Nextcloud credentials saved."})
 
 
@@ -912,10 +1005,13 @@ def _make_backend() -> NextcloudTalkChannelBackend:
     from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
 
     if muse_auth_enabled():
-        if backend._wire_muse():
-            return backend
-        print("Not authenticated. Run: kiss-nextcloud -t 'authenticate'")
-        sys.exit(1)
+        if not _muse_sign_in_stored():
+            print("Not authenticated. Run: kiss-nextcloud -t 'authenticate'")
+            sys.exit(1)
+        # The tick's connect() wires the Muse boundary, once; wired here
+        # too, every tick would mint a surrogate that connect() replaces.
+        backend._lazy_muse = True
+        return backend
     cfg = _config.load()
     if not cfg:  # pragma: no branch
         print("Not authenticated. Run: kiss-nextcloud -t 'authenticate'")

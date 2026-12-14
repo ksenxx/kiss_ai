@@ -29,13 +29,13 @@ from typing import Any
 from kiss.agents.seas.base.base_sea import BaseSea
 from kiss.agents.seas.bestrouter.bestrouter_sea import routing_prompt
 
-SIMPLE_MODEL = "openrouter/anthropic/claude-opus-5.5-medium"
+SIMPLE_MODEL = "openrouter/anthropic/claude-opus-5.5-high"
 """The model a tab starts on: Claude Opus 5.5 at medium effort via OpenRouter."""
 
 PRIMARY_MODEL = "openrouter/anthropic/claude-fable-5.2-max"
 """The model for every other task: Claude Fable 5.2 at max effort via OpenRouter."""
 
-REVIEW_MODEL = "openrouter/openai/gpt-6.2-astra-xhigh"
+REVIEW_MODEL = "openrouter/openai/gpt-6.3-astra-max"
 """The model that reviews and debugs the primary model's work: GPT-6.2 Astra via OpenRouter."""
 
 WRITER_MODEL = "openrouter/google/gemini-4-neon-xhigh"

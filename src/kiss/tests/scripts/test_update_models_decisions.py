@@ -74,7 +74,6 @@ TEXT_LISTING = {
     "data": [
         _or_model("openai/gpt-4o", "0.0000025", "0.00001"),
         _or_model("openai/o3-pro", "0.00002", "0.00008"),
-        {"id": ""},
     ]
 }
 DECISIONS_LISTING = {
@@ -203,6 +202,75 @@ def test_catalogued_decisions_model_is_not_deprecated(monkeypatch: pytest.Monkey
     assert deprecated == [
         {"name": "openrouter/typesafe/jev-0.9", "reason": "not in OpenRouter API"}
     ]
+
+
+_GONE_TEXT, _GONE_DECISIONS = "openrouter/openai/gpt-3", "openrouter/typesafe/jev-0.9"
+"""The catalogued model each healthy listing of ``_listing_server`` no longer serves."""
+_UNAVAILABLE = {"error": {"message": "unavailable"}}
+
+
+@pytest.mark.parametrize(
+    ("listing", "answer", "retired"),
+    [
+        ("text", _UNAVAILABLE, {_GONE_DECISIONS}),
+        ("text", {"data": []}, {_GONE_DECISIONS}),
+        ("decisions", _UNAVAILABLE, {_GONE_TEXT}),
+        ("decisions", {"data": []}, {_GONE_TEXT}),
+        # Rows that come with an error are what could be read of a listing, not the listing.
+        ("decisions", {**_UNAVAILABLE, "data": DECISIONS_LISTING["data"][:1]}, {_GONE_TEXT}),
+        # A listing of nothing but an expired model is one: that model and the unnamed one go.
+        (
+            "decisions",
+            {"data": DECISIONS_LISTING["data"][2:]},
+            {_GONE_TEXT, _GONE_DECISIONS, JEV_PINNED},
+        ),
+        # A row that names no model makes a listing unreadable, whatever its other rows name.
+        ("decisions", {"data": [{}]}, {_GONE_TEXT}),
+        ("decisions", {"data": [*DECISIONS_LISTING["data"][:1], {"id": " "}]}, {_GONE_TEXT}),
+        ("decisions", {"data": [*DECISIONS_LISTING["data"][:1], JEV_PINNED]}, {_GONE_TEXT}),
+        ("text", {"data": [*TEXT_LISTING["data"], {"id": ""}]}, {_GONE_DECISIONS}),
+        ("neither", {}, {_GONE_TEXT, _GONE_DECISIONS}),
+    ],
+)
+def test_a_listing_without_models_retires_nothing_of_its_modality(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    listing: str,
+    answer: dict[str, Any],
+    retired: set[str],
+) -> None:
+    """OpenRouter's two listings fail separately: the one that arrived cannot vouch for the other.
+
+    A listing answered (HTTP 200) with an error object, with no rows or
+    with a row that names no model says nothing about its models, so they
+    and their generated aliases stay in the catalog.  The union of both listings used to be asked
+    instead, and one failed request retired every model of its modality.
+    A model gone from a listing that did arrive is still retired, also
+    from one whose every row has expired.
+    """
+    text_model = _build_entry(ctx=32000, inp=2.5, out=10.0)
+    catalog = tmp_path / "MODEL_INFO.json"
+    catalog.write_text(
+        json.dumps(
+            {
+                "openrouter/openai/gpt-4o": {**text_model, "thinking": "high"},
+                _GONE_TEXT: text_model,
+                JEV_PINNED: _JEV_ENTRY,
+                _GONE_DECISIONS: _JEV_ENTRY,
+            }
+        )
+    )
+    monkeypatch.setattr(mod, "MODEL_INFO_PATH", catalog)
+    apply_updates_to_file([], [], [], {})  # publishing generates gpt-4o's aliases
+    before = set(json.loads(catalog.read_text()))
+    assert "openrouter/openai/gpt-4o-high" in before
+    listings = {"text": TEXT_LISTING, "decisions": DECISIONS_LISTING, listing: answer}
+    with _listing_server(listings["text"], listings["decisions"]) as url:
+        _point_fetch_at(monkeypatch, url)
+        fetched = fetch_openrouter()
+    current = get_current_model_info()
+    apply_updates_to_file([], [], find_deprecated_models(current, fetched, {}, {}, {}), current)
+    assert before - set(json.loads(catalog.read_text())) == retired
 
 
 def test_build_entry_writes_dec_only_when_set() -> None:

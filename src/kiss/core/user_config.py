@@ -5,18 +5,22 @@
 """User configuration of the daemon and its settings panel.
 
 Persists user preferences to ``$KISS_HOME/config.json`` and manages the
-canonical API-key store ``$KISS_HOME/api_keys.env`` — the one file both
+canonical API-key store of ``$KISS_HOME`` — the one store both
 local and remote installs load keys from at daemon startup
-(:func:`load_api_keys`) and the one file the settings panel writes them
-to (:func:`save_api_key`).
+(:func:`load_api_keys`) and the one store the settings panel writes them
+to (:func:`save_api_key`).  The store is a text of ``export KEY=value``
+lines that :mod:`kiss.core.key_store` keeps sealed on disk, in
+``api_keys.env.kpq``; ``api_keys.env``, where the text used to be, is
+what a shell reads to get the keys, and keys found there as plain text
+count as the store's until they are sealed with the rest.
 
 The settings are the machine's: ``config.json`` is the one in the machine
 home (:func:`kiss.core.config.machine_home`) whoever the calling code runs
 for.  The API keys are each user's own: inside a guest context
 (:mod:`kiss.core.user_context`) :func:`api_keys_env_path` is the
 ``api_keys.env`` of the guest's store, and :func:`save_api_key`,
-:func:`stored_api_keys` and :func:`get_current_api_keys` work on that file
-alone.  The process environment, ``DEFAULT_CONFIG`` and the shell RCs of
+:func:`stored_api_keys` and :func:`get_current_api_keys` work on the key
+store of that folder alone.  The process environment, ``DEFAULT_CONFIG`` and the shell RCs of
 the daemon's account belong to the machine: a guest's key is never written
 into them, and :func:`load_api_keys` imports the machine's store only.
 """
@@ -36,14 +40,20 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from kiss.core import config as config_module
-from kiss.core import user_context
+from kiss.core import key_store, user_context
 from kiss.core.brand import HOME_DIR
-from kiss.core.config import DEFAULT_MAX_BUDGET, _env_flag, kiss_home, machine_home
+from kiss.core.config import (
+    DEFAULT_MAX_BUDGET,
+    DEFAULT_REFUSAL_FALLBACK_MODEL,
+    _env_flag,
+    kiss_home,
+    machine_home,
+)
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.locked import locked_call
 from kiss.core.processes import bash_version, run_process_group
@@ -51,7 +61,6 @@ from kiss.core.utils import (
     atomic_write_text,
     is_root_dir,
     read_bytes_waiting_for_writer,
-    read_text_waiting_for_writer,
 )
 
 logger = logging.getLogger(__name__)
@@ -199,6 +208,17 @@ DEFAULTS: dict[str, Any] = {
     # stands in, see ``persistence._load_default_model``.
     "default_model": "",
     "last_model": "",
+    # The model a task continues on when its model refuses a request on
+    # content policy (the Settings sheet's "Fallback model on a
+    # content-policy refusal"; a project may name its own).  Mirrored into
+    # ``DEFAULT_CONFIG.refusal_fallback_model`` by
+    # :func:`apply_config_to_env`; an agent reads it at the refusal
+    # (kiss.core.models.model_families.refusal_fallback_model).  "" =
+    # none: a model of another family is chosen instead.  The same
+    # KISS_REFUSAL_FALLBACK_MODEL variable as ``Config`` seeds the default.
+    "refusal_fallback_model": os.environ.get(
+        "KISS_REFUSAL_FALLBACK_MODEL", DEFAULT_REFUSAL_FALLBACK_MODEL
+    ),
     # The chat header's machine drop-down pick: the registered machine a
     # new chat's tasks run on ("" = this machine), one global setting
     # for every surface (``setMachine`` / ``machineChanged``).
@@ -236,7 +256,6 @@ API_KEY_ENV_VARS: frozenset[str] = frozenset(
         "GEMINI_API_KEY",
         "OPENAI_API_KEY",
         "ANTHROPIC_API_KEY",
-        "ANTHROPIC_WORKSPACE_ID",
         "OPENROUTER_API_KEY",
         # Amazon Bedrock credentials (``bedrock/`` Claude and GPT models);
         # AWS_REGION is not a secret but is stored and edited alongside them.
@@ -371,11 +390,15 @@ def _read_stored_config(cfg_path: Path, strict: bool = False) -> dict[str, Any]:
     read's ``FileNotFoundError`` alone, never by an existence precheck:
     ``Path.exists()`` answers ``False`` for a link into a directory the
     process may not traverse, and that file is unreadable, not absent.
+    A named pipe or a device at *cfg_path* is unreadable too, and is not
+    opened to be read: a pipe nobody writes to held the reader, and the
+    writer with the settings lock, for good.
     """
     try:
         # Waits out a concurrent ``save_config`` replace on Windows, so
         # the reader does not fall back to an empty config mid-swap.
-        stored = json.loads(read_bytes_waiting_for_writer(cfg_path).decode("utf-8"))
+        raw = read_bytes_waiting_for_writer(cfg_path, regular_only=True)
+        stored = json.loads(raw.decode("utf-8"))
     except (ValueError, OSError) as exc:
         if strict and isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError):
             raise
@@ -458,6 +481,39 @@ def setdefault_config(data: dict[str, Any]) -> dict[str, Any]:
     return locked_call(_config_lock, _save_config_locked, sanitize_config(data), True)
 
 
+def update_config(change: Callable[[dict[str, Any]], dict[str, Any]]) -> dict[str, Any]:
+    """Store the entries that *change* makes of the stored config and return that config.
+
+    Like :func:`save_config`, for an entry that follows from what is
+    stored (a stored list with one member more or less).  *change* is
+    given the stored configuration in the ``.config.lock`` section that
+    writes its entries, so two processes that change one entry cannot
+    both start from the same reading of it, the second replacing what
+    the first stored.
+
+    Args:
+        change: Returns the entries to store for the stored
+            configuration it is given (raw file contents, without
+            :data:`DEFAULTS`), which it leaves as it is.  It runs with
+            the config's locks held, so it neither reads nor writes the
+            config itself.  What it raises is raised here, and nothing
+            is written.
+
+    Returns:
+        The stored configuration after the write (raw file contents,
+        without :data:`DEFAULTS`); ``{}`` when *change* returned no
+        entry, and nothing was written.
+
+    Raises:
+        TimeoutError: another process held ``.config.lock`` for longer
+            than :data:`_LOCK_TIMEOUT_S`; nothing was written.
+        OSError: ``config.json`` exists but could not be read (a
+            ``PermissionError``, say); nothing was written, since the
+            merge would have dropped every setting it holds.
+    """
+    return locked_call(_config_lock, _save_config_locked, {}, False, change=change)
+
+
 def voice_chat_id() -> str:
     """Return the id of the chat that runs every task spoken after the voice wake word.
 
@@ -483,20 +539,34 @@ def voice_chat_id() -> str:
         return ""
 
 
-def _store_target(store: Path) -> Path:
-    """Return the file a write of *store* replaces: the regular file a link names, else *store*."""
-    if os.path.islink(store):
-        real = os.path.realpath(store)
-        if os.path.isfile(real):
-            return Path(real)
-    return store
+def _store_target_and_locks(store: Path, lock_path: Path) -> tuple[Path, dict[str, Path]]:
+    """Return the file a write of *store* replaces and the lock files of that write.
+
+    The file is the regular file a link names, else *store*.  The locks,
+    by the real path of each (one lock file under two paths is one
+    lock), are *lock_path* and, for a link, the lock of that name beside
+    the file the link names.  That one counts while the file is not
+    there too, in a directory this process can write (where a file can
+    be published at all): the name is absent while the file's own
+    writer publishes it for the first time, and on Windows for an
+    instant inside every replace, and that writer holds the lock.
+    """
+    lock_paths = {os.path.realpath(lock_path): lock_path}
+    if not os.path.islink(store):
+        return store, lock_paths
+    named = Path(os.path.realpath(store))
+    target = named if named.is_file() else store
+    if target is named or (named.parent.is_dir() and os.access(named.parent, os.W_OK)):
+        beside = named.with_name(lock_path.name)
+        lock_paths.setdefault(os.path.realpath(beside), beside)
+    return target, lock_paths
 
 
 @contextlib.contextmanager
 def _store_file_locks(store: Path, lock_path: Path) -> Iterator[Path]:
     """Hold the cross-process locks of one read-merge-write of the file *store*.
 
-    Yields the file to read and to replace (:func:`_store_target`).
+    Yields the file to read and to replace (:func:`_store_target_and_locks`).
 
     *lock_path* is the lock every writer of *store* takes.  A *store*
     that is a link to a regular file is written where that file lives,
@@ -512,34 +582,38 @@ def _store_file_locks(store: Path, lock_path: Path) -> Iterator[Path]:
     wait for each other.
 
     That order may put the lock beside the file first, so the link is
-    read before any lock is held, and it may name another file by the
-    time they all are: written then, that file would be replaced
+    read before any lock is held, and it may name a file elsewhere by
+    the time they all are: written then, that file would be replaced
     without its lock, from a content its own writer is changing.  The
-    link is therefore read again under the locks, and when it names
-    another file they are given up and taken anew for that one, once.
-    The caller writes the file yielded and follows no link again.
+    link is therefore read again under the locks, and when it has other
+    locks by then they are given up and taken anew, once.  Whether the
+    link names a file at all is judged under the locks alone: with them
+    held no writer is publishing it, so a link whose file is missing
+    then is a dangling one, which the caller's write replaces.  The
+    caller writes the file yielded and follows no link again.
 
     Raises:
         TimeoutError: A lock stayed held for :data:`_LOCK_TIMEOUT_S`,
             or *store* named another file after the second wait too.
     """
     for _ in range(2):
-        target = _store_target(store)
-        lock_paths = {os.path.realpath(lock_path): lock_path}  # by the file each path names
-        if target != store:
-            beside = target.with_name(lock_path.name)
-            lock_paths.setdefault(os.path.realpath(beside), beside)
+        _, lock_paths = _store_target_and_locks(store, lock_path)
         with contextlib.ExitStack() as locks:
             for real in sorted(lock_paths):
                 locks.enter_context(exclusive_file_lock(lock_paths[real], timeout=_LOCK_TIMEOUT_S))
-            if _store_target(store) == target:
+            target, held = _store_target_and_locks(store, lock_path)
+            if held == lock_paths:
                 yield target
                 return
     raise TimeoutError(f"{store} named another file after each wait for its locks")
 
 
 def _save_config_locked(
-    data: dict[str, Any], only_unset: bool, recent_work_dir: str | None = None,
+    data: dict[str, Any],
+    only_unset: bool,
+    recent_work_dir: str | None = None,
+    keep_work_dir: bool = False,
+    change: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Merge *data* into ``config.json`` under its flock; the caller holds ``_config_lock``.
 
@@ -548,8 +622,14 @@ def _save_config_locked(
     skipped.  With *recent_work_dir*, that directory is moved to the
     front of the stored ``recent_work_dirs`` list in the same write;
     the list is read under the flock, so another process's rows cannot
-    be replaced by a stale copy.  Returns the stored configuration
-    after the write.
+    be replaced by a stale copy.  With *keep_work_dir*, nothing at all
+    is written where the stored ``work_dir`` names a folder (one that
+    is no file-system root): see :func:`startup_work_dir`.  With
+    *change*, the entries to merge are what it returns for the stored
+    configuration, read under the flock; where it returns none, nothing
+    is written and ``{}`` is returned: see :func:`update_config`.
+    Otherwise returns the stored configuration, after the write if
+    there was one.
 
     Raises:
         OSError: ``config.json`` exists but could not be read; replacing
@@ -557,6 +637,14 @@ def _save_config_locked(
     """
     with _store_file_locks(_config_path(), _config_dir() / ".config.lock") as cfg_path:
         existing = _read_stored_config(cfg_path, strict=True)
+        if keep_work_dir:
+            stored = sanitize_config(existing).get("work_dir")
+            if stored and not is_root_dir(stored):
+                return existing
+        if change is not None:
+            data = sanitize_config(change(existing))
+            if not data:
+                return {}
         if recent_work_dir is not None:
             same = os.path.normpath(recent_work_dir)
             entries = [
@@ -701,8 +789,12 @@ def startup_work_dir(explicit: str | None = None) -> str:
     passed over at each step (:func:`kiss.core.utils.is_root_dir`).
     The home directory is what a first installation gets: it is stored
     as ``work_dir`` and recorded in ``recent_work_dirs``, so the pages
-    show it selected.  A ``config.json`` that cannot be read or written
-    is logged and never raised: the daemon starts all the same.
+    show it selected.  The stored ``work_dir`` is read again under the
+    ``.config.lock`` of that write: a folder another daemon or a deploy
+    stored since the first look is adopted and left as it is, where the
+    home directory used to be written over it.  A ``config.json`` that
+    cannot be read or written is logged and never raised: the daemon
+    starts all the same.
 
     Args:
         explicit: The directory the daemon was started with, if any.
@@ -721,11 +813,15 @@ def startup_work_dir(explicit: str | None = None) -> str:
     home = os.path.expanduser("~")
     if is_root_dir(home):
         return ""
+    row = home if os.path.isdir(home) else None  # as record_recent_work_dir has it
     try:
-        record_recent_work_dir(home, {"work_dir": home})
+        stored = locked_call(
+            _config_lock, _save_config_locked, {"work_dir": home}, False, row, keep_work_dir=True
+        )
     except OSError:
         logger.warning("Could not store the working directory %s", home, exc_info=True)
-    return home
+        return home
+    return str(stored["work_dir"])
 
 
 def _get_user_shell() -> str:
@@ -1424,8 +1520,8 @@ _FISH_COMMENT_LINE_RE = re.compile(r"[ \t]*#")
 """A line that is a comment: after a backslash-newline fish goes on with the line after it."""
 
 
-def _fish_rc_units(text: str) -> tuple[list[list[int]], int, int]:
-    """:func:`_rc_units` for fish: the commands of *text*, by the lines each spans.
+def _fish_rc_units(text: str, lines: list[str]) -> tuple[list[list[int]], int, int]:
+    """:func:`_rc_units` for fish: the commands of *text*, by the *lines* each spans.
 
     A command runs on past the end of its line inside a quote (``'…'``,
     where ``\\'`` and ``\\\\`` are the only escapes, and ``"…"``, where
@@ -1438,7 +1534,6 @@ def _fish_rc_units(text: str) -> tuple[list[list[int]], int, int]:
     closes a bracket it did not open, or that a comment line follows
     its backslash-newline in, nothing is known.
     """
-    lines = _RC_LINE_RE.findall(text)
     units: list[list[int]] = []
     unit = [0]  # the lines of the command being read
     stack: list[str] = []  # the open quotes and brackets, innermost last
@@ -1506,9 +1601,13 @@ def _fish_rc_units(text: str) -> tuple[list[list[int]], int, int]:
 
 
 def _rc_units(
-    text: str, shell: str, expanded: dict[int, str]
+    text: str, lines: list[str], shell: str, expanded: dict[int, str]
 ) -> tuple[list[list[int]], int, int]:
     """Read *shell*'s RC *text* as the shell does, into its commands.
+
+    *text* is what the shell reads (without the NUL characters a Bash
+    4+ drops) and *lines* its lines, the table the caller edits or
+    scans by.
 
     Returns ``(units, read, end)``.  *units* lists the commands in order,
     each as the indices of the lines (:data:`_RC_LINE_RE`) it spans: one
@@ -1536,10 +1635,7 @@ def _rc_units(
     here-documents and rules of its own (:func:`_fish_rc_units`).
     """
     if shell == "fish":
-        return _fish_rc_units(text)
-    if shell == "bash" and _bash_drops_nul_when_sourcing():
-        text = text.replace("\0", "")  # Bash 4+ drops them; zsh and Bash 3 read them
-    lines = _RC_LINE_RE.findall(text)
+        return _fish_rc_units(text, lines)
     starts = [0]
     for line in lines:
         starts.append(starts[-1] + len(line))
@@ -1688,14 +1784,20 @@ def _rc_one_line(text: str, shell: str) -> bool:
     return "\n" not in text and not (shell == "fish" and _FISH_OWN_RE.search(text))
 
 
-API_KEYS_ENV_FILE = "api_keys.env"
-"""Basename of the canonical API-key store inside ``$KISS_HOME``.
+API_KEYS_ENV_FILE = key_store.PLAIN_FILE
+"""Basename of the file a shell reads for the keys of ``$KISS_HOME``, mode 0600.
 
-One ``export KEY=value`` line per credential, bash syntax, mode 0600.
-The settings panel writes it (:func:`save_api_key`), the daemon loads it
-at startup (:func:`load_api_keys`), ``./rsorcar`` ships it to deploy
-targets, and ``scripts/install-api-keys.sh`` makes ``~/.bashrc`` source
-it — so every consumer, local or remote, reads the same file.
+The canonical API-key store is a text of one ``export KEY=value`` line
+per credential, bash syntax.  The settings panel writes it
+(:func:`save_api_key`) and the daemon loads it at startup
+(:func:`load_api_keys`); on disk it is sealed, in ``api_keys.env.kpq``
+beside this file (:mod:`kiss.core.key_store`).  This file is what
+``scripts/install-api-keys.sh`` makes ``~/.bashrc`` source: in a machine
+home whose store is sealed it holds the two lines that load the keys
+into the shell, and no key.  Keys that it does hold as plain text (an
+older release kept them here, ``./rsorcar`` ships them here to a deploy
+target, a line may be added by hand) are read as the last lines of the
+store, and sealed with the rest by the next save or daemon start.
 """
 
 SYSTEMD_ENV_FILE = "api_keys.systemd.env"
@@ -1712,13 +1814,14 @@ re-injected by systemd from a stale copy across a service restart.
 
 
 def api_keys_env_path() -> Path:
-    """Return the path of the caller's canonical API-key store.
+    """Return the path of the ``api_keys.env`` of the caller's canonical API-key store.
 
-    The machine's store stands beside ``config.json``: it is resolved
-    through :func:`_config_dir`, so tests (and ``$KISS_HOME`` overrides)
-    redirect the two together.  Inside a guest context
-    (:mod:`kiss.core.user_context`) it is the ``api_keys.env`` of the
-    guest's own store instead.
+    Its folder is the home whose key store the caller works on
+    (:mod:`kiss.core.key_store`).  The machine's stands beside
+    ``config.json``: it is resolved through :func:`_config_dir`, so
+    tests (and ``$KISS_HOME`` overrides) redirect the two together.
+    Inside a guest context (:mod:`kiss.core.user_context`) it is the
+    ``api_keys.env`` of the guest's own store instead.
     """
     if user_context.current() is None:
         return _config_dir() / API_KEYS_ENV_FILE
@@ -1989,8 +2092,8 @@ def _remove_systemd_mirror() -> None:
         logger.warning("Failed to remove %s", mirror, exc_info=True)
 
 
-def _read_user_text(path: Path) -> str:
-    """Read the key store or a shell RC, keeping bytes that are not UTF-8.
+def _read_rc_text(path: Path) -> str:
+    """Read a shell RC, keeping bytes that are not UTF-8 and its carriage returns.
 
     Decoded with ``surrogateescape``: a stray Latin-1 byte (an old
     ``café`` comment) becomes a lone surrogate instead of raising
@@ -1998,21 +2101,17 @@ def _read_user_text(path: Path) -> str:
     daemon start, and :func:`atomic_write_text` with the same handler
     writes it back unchanged.  Read waiting out a concurrent
     :func:`atomic_write_text` publish of the same file (a Windows
-    ``open`` fails during the replace): the store is read without its
-    lock by :func:`_import_api_keys_store`, and a channel agent the
-    daemon spawns must not start with no keys because the settings
-    panel was saving one.
-    """
-    return read_text_waiting_for_writer(path, errors="surrogateescape")
-
-
-def _read_rc_text(path: Path) -> str:
-    """Read a shell RC as :func:`_read_user_text` does, its carriage returns kept.
-
-    For :func:`_rc_units`: to the shell they are ordinary characters
+    ``open`` fails during the replace).  The carriage returns stay for
+    :func:`_rc_units`: to the shell they are ordinary characters
     and end no line.
+
+    Raises:
+        OSError: The RC cannot be read; also one that is no regular
+            file (a named pipe nobody writes to held the reader, and
+            with it the settings lock, for good).
     """
-    return read_bytes_waiting_for_writer(path).decode("utf-8", errors="surrogateescape")
+    raw = read_bytes_waiting_for_writer(path, regular_only=True)
+    return raw.decode("utf-8", errors="surrogateescape")
 
 
 def _has_line_break(value: str) -> bool:
@@ -2070,8 +2169,19 @@ def _edit_api_keys_env_file_locked(
 ) -> None:
     """Apply *mutations* to the canonical key store atomically.
 
-    *env_path* is the store's file as :func:`_api_keys_store_flock`
-    yielded it.
+    *env_path* is the store's ``api_keys.env`` as
+    :func:`_api_keys_store_flock` yielded it: the file that is read
+    and replaced, whatever a link in its place names by now.  The text
+    edited is the whole store's (:func:`kiss.core.key_store.read`: what
+    is sealed, then the plain lines of that file), and it is written
+    sealed (:func:`kiss.core.key_store.write`), which leaves no key in
+    ``api_keys.env``.  A store that cannot be sealed (the machine has
+    no usable keys, ``api_keys.env`` is a link to a file kept
+    elsewhere) is written as it was before stores were sealed: the log
+    says why, and the text goes to *env_path*.  Such a store has no
+    sealed part to delete then: a sealed file that could be read could
+    be written again, and none belongs to a file kept elsewhere
+    (:func:`kiss.core.key_store.sealed_beside`).
 
     Each entry maps a variable name to its new value, or to ``None`` to
     delete every line assigning it.  Existing assignment lines are
@@ -2090,10 +2200,13 @@ def _edit_api_keys_env_file_locked(
     write transaction so a concurrent process cannot invalidate the
     snapshot mid-flight.  A legacy systemd mirror is deleted inside the
     same critical section (see :func:`_remove_systemd_mirror`).
+
+    Raises:
+        OSError: The store cannot be read (a sealed store that does not
+            open here is never replaced) or written.
     """
-    lines: list[str] = []
-    if env_path.exists():
-        lines = _read_user_text(env_path).splitlines(keepends=True)
+    home = api_keys_env_path().parent
+    lines = key_store.read(home, env_path).splitlines(keepends=True)
     replaced: set[str] = set()
     new_lines: list[str] = []
     for line in lines:
@@ -2119,29 +2232,36 @@ def _edit_api_keys_env_file_locked(
     if tail and new_lines and not new_lines[-1].endswith("\n"):
         new_lines[-1] += "\n"
     new_lines += tail
-    # The store holds API keys: never world-readable, never observed
-    # half-written by a shell that is sourcing it.
-    atomic_write_text(
-        env_path, "".join(new_lines), mode=0o600, errors="surrogateescape", follow_symlink=False
-    )
+    text = "".join(new_lines)
+    try:
+        key_store.write(home, text, env_path)
+    except key_store.SealError as error:
+        logger.warning("%s; the API keys stay in the plain file %s", error, env_path)
+        # The file holds API keys: never world-readable, never observed
+        # half-written by a shell that is sourcing it.
+        atomic_write_text(
+            env_path, text, mode=0o600, errors="surrogateescape", follow_symlink=False
+        )
     _remove_systemd_mirror()
 
 
 def save_api_key(key_name: str, key_value: str) -> None:
     """Persist an API key in the canonical store — and nowhere else.
 
-    The canonical ``$KISS_HOME/api_keys.env`` gets an ``export
+    The canonical store of ``$KISS_HOME`` gets an ``export
     KEY=value`` line (replaced in place if the key is already there) —
     that is what :func:`load_api_keys` reads at every daemon start, on
-    local and remote installs alike.  The key is stored in that one
-    file only: any line assigning it in *any* supported shell RC
+    local and remote installs alike.  The store is kept sealed
+    (:mod:`kiss.core.key_store`), and the key is stored in that one
+    place only: any line assigning it in *any* supported shell RC
     (``~/.bashrc``, ``~/.zshrc``, fish's ``config.fish`` — where
     previous releases stored keys) is *removed*, and for a bash/zsh
-    user a one-line hook that sources the canonical store is installed
+    user a one-line hook that sources ``api_keys.env`` is installed
     in their RC instead — the same block
     ``scripts/install-api-keys.sh`` writes on deploy targets — so
     interactive terminals and ``uv run`` sessions keep seeing the keys
-    without holding a second copy.  fish cannot source a bash-syntax
+    without holding a second copy: that file loads them from the
+    sealed store.  fish cannot source a bash-syntax
     file, so fish gets no hook; tasks and tools spawned by the daemon
     still inherit the keys from its environment.
 
@@ -2188,8 +2308,9 @@ def save_api_key(key_name: str, key_value: str) -> None:
     environment disagreeing.
 
     Inside a guest context (:mod:`kiss.core.user_context`) the key is the
-    guest's: it is written to, or deleted from, the ``api_keys.env`` of
-    the guest's own store and nothing else happens.  The shell RCs are
+    guest's: it is written to, or deleted from, the key store of
+    the guest's own store, sealed to that guest's key, and nothing else
+    happens.  The shell RCs are
     those of the daemon's account, and ``os.environ`` and
     ``DEFAULT_CONFIG`` are read by every user's model calls and inherited
     by every program the daemon starts, so none of them is touched.
@@ -2387,7 +2508,7 @@ def _update_rc_for_key(rc: Path, text: str, shell: str, key_name: str, install_h
     seen = text.replace("\0", "") if drops_nul else text
     lines = _RC_LINE_RE.findall(seen)
     expanded: dict[int, str] = {}  # the here-document text the shell expands, by command
-    units, read, end = _rc_units(seen, shell, expanded)
+    units, read, end = _rc_units(seen, lines, shell, expanded)
     heads = {unit[0]: unit for unit in units}
     tail = list(range(read, len(lines)))  # the lines not read for certain: one text
     kept: list[str] = []
@@ -2465,7 +2586,8 @@ def apply_config_to_env(cfg: dict[str, Any]) -> None:
 
     Sets ``max_budget``, ``claude_code_use_subscription``,
     ``codex_use_subscription``, ``compaction`` (as
-    ``tool_output_compaction``) and ``summaries`` on the default config.
+    ``tool_output_compaction``), ``summaries`` and
+    ``refusal_fallback_model`` on the default config.
 
     A junk value (boolean, non-numeric, or non-finite) falls back to
     ``DEFAULTS['max_budget']``: the value can come from the
@@ -2497,6 +2619,14 @@ def apply_config_to_env(cfg: dict[str, Any]) -> None:
     # The global "Show/hide summaries" switch: every run reads it when it
     # starts (``SorcarAgent.run``).
     config_module.DEFAULT_CONFIG.summaries = bool(cfg.get("summaries", DEFAULTS["summaries"]))
+    # The global "Fallback model on a content-policy refusal": an agent
+    # reads it when its model refuses a request
+    # (``model_families.refusal_fallback_model``).
+    # A junk value is the default, by ``sanitize_config``'s string rule.
+    fallback = cfg.get("refusal_fallback_model", DEFAULTS["refusal_fallback_model"])
+    config_module.DEFAULT_CONFIG.refusal_fallback_model = sanitize_config(
+        {"refusal_fallback_model": fallback}
+    )["refusal_fallback_model"]
 
 
 def _parse_custom_headers(raw_headers: str) -> dict[str, str]:
@@ -2596,15 +2726,15 @@ def load_api_keys_readonly() -> None:
 def _store_assignments() -> list[tuple[str, str]]:
     """Return the assignments of the caller's key store, in the order of its lines.
 
-    The store (:func:`api_keys_env_path`) is parsed with
+    The store (:func:`kiss.core.key_store.read` of the folder of
+    :func:`api_keys_env_path`) is parsed with
     :func:`_parse_env_assignment`.  A missing store is empty; one that
-    cannot be read is logged and treated as empty too.
+    cannot be read (a sealed store that does not open here is one) is
+    logged and treated as empty too.
     """
     env_path = api_keys_env_path()
     try:
-        text = _read_user_text(env_path)
-    except FileNotFoundError:
-        text = ""
+        text = key_store.read(env_path.parent)
     except OSError:
         logger.warning("Failed to read %s", env_path, exc_info=True)
         text = ""
@@ -2651,14 +2781,14 @@ def _import_api_keys_store() -> None:
 
 
 def load_api_keys() -> None:
-    """Load API keys from the canonical ``$KISS_HOME/api_keys.env``.
+    """Load API keys from the canonical key store of ``$KISS_HOME``.
 
     The one key-loading mechanism shared by local and remote installs:
     the daemon calls this once at startup, and every assignment the
-    file holds (API keys, channel tokens — anything ``./rsorcar``
+    store holds (API keys, channel tokens — anything ``./rsorcar``
     shipped or :func:`save_api_key` wrote) is parsed **in Python**, with
     no shell involved, and imported into ``os.environ``.  The result is
-    a pure function of the file: no interactivity guard, RC syntax
+    a pure function of the store: no interactivity guard, RC syntax
     error, slow ``nvm`` init, or missing shell binary can change what
     gets loaded, which is why the remote systemd unit no longer needs an
     ``EnvironmentFile=`` and the local daemon no longer re-sources the
@@ -2671,6 +2801,10 @@ def load_api_keys() -> None:
     ``api_keys.systemd.env`` mirror of an old deploy is retired here
     too: a code-only upgrade (``git pull`` + service restart, no fresh
     deploy and no settings change) must also converge on one key file.
+    Keys the store still holds as plain text in ``api_keys.env`` (an
+    install updated from a release that kept them so, a deploy that
+    just shipped them) are sealed here as well
+    (:func:`_seal_plain_store`).
 
     The snapshot (reading the store), the ``os.environ`` import, and
     ``_refresh_config()`` all run under :data:`_config_lock` — the same
@@ -2698,9 +2832,28 @@ def load_api_keys() -> None:
             _migrate_legacy_rc_keys()
         except TimeoutError as exc:
             logger.warning("Skipping legacy RC key migration: %s", exc)
+        _seal_plain_store()
         _remove_systemd_mirror()
         with _config_lock:
             _import_api_keys_store()
+
+
+def _seal_plain_store() -> None:
+    """Seal the keys the caller's store holds as plain text; renew what its shells read.
+
+    :func:`kiss.core.key_store.seal_plain`, under :data:`_config_lock`
+    and the store's flock as every other writer of the store.  Best
+    effort, as the migration before it: a lock another process holds
+    past :data:`_LOCK_TIMEOUT_S`, a machine that cannot seal and a
+    store that cannot be read are logged, and the keys stay where they
+    are, to be read as before.
+    """
+    home = api_keys_env_path().parent
+    try:
+        with _config_lock, _api_keys_store_flock() as store:
+            key_store.seal_plain(home, store)
+    except OSError as error:
+        logger.warning("The API keys of %s were not sealed: %s", home, error)
 
 
 _MIGRATION_TIMEOUT_S = 5.0
@@ -2793,7 +2946,7 @@ def _scan_rc_text_for_keys(text: str, shell: str, wanted: set[str]) -> dict[str,
         text = text.replace("\0", "")  # Bash 4+ drops them
     lines = _RC_LINE_RE.findall(text)
     expanded: dict[int, str] = {}  # the here-document text the shell expands, by command
-    units, read, _ = _rc_units(text, shell, expanded)
+    units, read, _ = _rc_units(text, lines, shell, expanded)
     depth = 0  # the compound commands open where a command begins
     awaited = False  # the command before this one needs one after it (``&&``, ``then``)
     listed: set[str] = set()  # given a value by a command of the and/or-list still open
@@ -2982,13 +3135,11 @@ def _migrate_legacy_rc_keys() -> None:
     order and a completed deletion stays deleted.
     """
     with _config_lock, _api_keys_store_flock() as env_path:
-        store_text = ""
-        if env_path.exists():
-            try:
-                store_text = _read_user_text(env_path)
-            except OSError:
-                logger.warning("Failed to read %s", env_path, exc_info=True)
-                return
+        try:
+            store_text = key_store.read(api_keys_env_path().parent, env_path)
+        except OSError:
+            logger.warning("Failed to read %s", env_path, exc_info=True)
+            return
         present = {
             m.group(1)
             for line in store_text.splitlines()

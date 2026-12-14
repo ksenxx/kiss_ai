@@ -10,6 +10,14 @@ traffic through the daemon's network boundary, and thin wrappers over the daemon
 This module never reads the vault and never holds a real token
 (enrollment via :func:`store_credentials` hands the token straight to
 the daemon and keeps no copy).
+
+A connector names its service with the connector's own name
+(``"telegram"``); every function here that takes a service works on the
+vault entry of the account the calling code is bound to
+(:func:`kiss.agents.third_party_agents.channel_accounts.service`):
+``telegram`` for the account ``default``, ``telegram-work`` inside
+``use_workspace("work")``.  A :class:`MuseBoundarySession` keeps the
+account it was created for.
 """
 
 from __future__ import annotations
@@ -29,19 +37,21 @@ import requests
 from requests.structures import CaseInsensitiveDict
 from requests.utils import get_encoding_from_headers
 
+from kiss.agents.third_party_agents import channel_accounts
 from kiss.agents.third_party_agents.muse_auth._common import (
     PROTOCOL_VERSION,
+    listener_alive,
     muse_auth_dir,
     muse_auth_enabled,
     platform_supports_muse_daemon,
     recv_frame,
     send_frame,
     socket_path,
+    time_left,
 )
-from kiss.agents.third_party_agents.muse_auth.sentinel import grant_command
 from kiss.core import user_context
 from kiss.core.file_lock import exclusive_file_lock
-from kiss.core.processes import popen_process_group
+from kiss.core.processes import child_environ, popen_process_group
 
 __all__ = [
     "MuseAuthError",
@@ -90,26 +100,19 @@ class SurrogateCredentials:
 
 
 def _daemon_running() -> bool:
-    """Return whether the daemon socket accepts connections.
+    """Return whether a daemon listens on the daemon socket.
 
     Returns:
-        True when a connect() to the socket succeeds; always False where
-        the platform has no Unix-domain sockets (Windows), so callers
-        such as :func:`stop_daemon` stay clean no-ops there.
+        True when a listener is there (:func:`listener_alive`: the probe
+        never waits, and a listener with a full accept backlog counts);
+        always False where the platform has no Unix-domain sockets
+        (Windows), so callers such as :func:`stop_daemon` stay clean
+        no-ops there.
     """
-    if not hasattr(socket, "AF_UNIX"):
-        return False
-    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    try:
-        probe.connect(str(socket_path()))
-        return True
-    except OSError:
-        return False
-    finally:
-        probe.close()
+    return listener_alive(socket_path())
 
 
-def _connect_daemon(sock: socket.socket) -> None:
+def _connect_daemon(sock: socket.socket, deadline: float) -> None:
     """Connect *sock* to the daemon socket, waiting out a momentarily full accept backlog.
 
     A socket with a timeout is non-blocking underneath, and Linux answers
@@ -117,15 +120,15 @@ def _connect_daemon(sock: socket.socket) -> None:
     ``EAGAIN`` instead of queueing it.  A burst of concurrent clients (the
     first requests of many agent threads) hits that while the daemon's
     accept loop is still handing earlier connections to worker threads,
-    so retry until the socket's own timeout elapses.
+    so retry until *deadline*.
 
     Args:
         sock: An unconnected Unix-domain socket with a timeout set.
+        deadline: ``time.monotonic()`` value at which the wait ends.
 
     Raises:
-        OSError: When the daemon does not accept within the timeout.
+        OSError: When the daemon does not accept by *deadline*.
     """
-    deadline = time.monotonic() + (sock.gettimeout() or 0.0)
     while True:
         try:
             sock.connect(str(socket_path()))
@@ -136,40 +139,89 @@ def _connect_daemon(sock: socket.socket) -> None:
             time.sleep(0.005)
 
 
-def _raw_op(payload: dict[str, Any], timeout: float = 10.0) -> dict[str, Any] | None:
+# The default listener of an exchange: whichever daemon has the socket path.
+_ANY_LISTENER = (-1, -1, -1)
+
+
+def _exchange(
+    payload: dict[str, Any],
+    timeout: float,
+    listener: tuple[int, int, int] | None = _ANY_LISTENER,
+) -> dict[str, Any]:
+    """Send one frame to the listening daemon and return its reply.
+
+    *timeout* is one budget for the connect, the send and the whole
+    reply.  As the timeout of the socket it bounded each of them apart:
+    a connect that waited out a full backlog and a reply that came in
+    pieces got the whole time again, piece by piece.
+
+    Args:
+        payload: Request frame (must include ``op``).
+        timeout: Seconds the exchange may take.
+        listener: The socket file (:func:`_socket_id`) of the daemon the
+            frame is for; any daemon by default.
+
+    Returns:
+        The response frame.
+
+    Raises:
+        OSError: When no daemon listens, the time is up
+            (``TimeoutError``), or the socket path is no longer
+            *listener*'s (``ConnectionError``): nothing was sent then.
+        ValueError: When the reply is too large, or *timeout* negative.
+    """
+    deadline = time.monotonic() + timeout
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout)
+        _connect_daemon(sock, deadline)
+        # The path was the listener's before this connect and is still:
+        # the connection is to it.  (A successor binds a new socket file,
+        # and the path never names the old one again.)
+        if listener != _ANY_LISTENER and _socket_id() != listener:
+            raise ConnectionError("another muse-auth daemon has taken the socket path")
+        sock.settimeout(time_left(deadline))
+        send_frame(sock, payload)
+        return recv_frame(sock, deadline)
+
+
+def _raw_op(
+    payload: dict[str, Any],
+    timeout: float = 10.0,
+    listener: tuple[int, int, int] | None = _ANY_LISTENER,
+) -> dict[str, Any] | None:
     """Send one frame to an already-running daemon without auto-spawn.
 
     Args:
         payload: Request frame (must include ``op``).
-        timeout: Socket timeout in seconds.
+        timeout: Seconds the exchange may take (:func:`_exchange`).
+        listener: The socket file of the daemon the frame is for; any
+            daemon by default.
 
     Returns:
-        The response frame, or None when no daemon answers (or when the
-        platform has no Unix-domain sockets at all).
+        The response frame, or None when no daemon answers in time, when
+        the socket path is no longer *listener*'s (nothing was sent), or
+        when the platform has no Unix-domain sockets at all.
     """
     if not hasattr(socket, "AF_UNIX"):
         return None
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.settimeout(timeout)
     try:
-        _connect_daemon(sock)
-        send_frame(sock, payload)
-        return recv_frame(sock)
+        return _exchange(payload, timeout, listener)
     except (OSError, ValueError):
         return None
-    finally:
-        sock.close()
 
 
-def _daemon_protocol() -> int | None:
+def _daemon_protocol(timeout: float = 10.0) -> int | None:
     """Return the running daemon's protocol version.
+
+    Args:
+        timeout: Seconds the ``status`` exchange may take.
 
     Returns:
         The version from its ``status`` reply (pre-versioning daemons
         report none and count as 1), 0 for a listener that answers
         garbage, or None when no daemon is running.
     """
-    reply = _raw_op({"op": "status"})
+    reply = _raw_op({"op": "status"}, timeout)
     if reply is None:
         return None
     if not reply.get("ok"):
@@ -202,6 +254,38 @@ def _socket_id() -> tuple[int, int, int] | None:
     return (stat.st_dev, stat.st_ino, stat.st_ctime_ns)
 
 
+def _handshake(deadline: float) -> tuple[int | None, tuple[int, int, int] | None]:
+    """Return the listening daemon's protocol version and socket file, remembering a compatible one.
+
+    The socket file's identity is read on both sides of the ``status``
+    exchange and the answer counts only when it did not change: a
+    listener that replaced the one that answered has made no handshake
+    of its own, so the exchange is repeated with it until *deadline*.
+
+    Args:
+        deadline: ``time.monotonic()`` value that bounds the exchanges.
+
+    Returns:
+        The version (as :func:`_daemon_protocol`; ``PROTOCOL_VERSION``
+        only for the daemon whose socket is now remembered) and the
+        identity of the socket file of the daemon that reported it;
+        ``(None, None)`` when no daemon answers, or the listener kept
+        changing until *deadline*.
+    """
+    global _verified_socket_id
+    while True:
+        socket_id = _socket_id()
+        protocol = _daemon_protocol(max(0.05, deadline - time.monotonic()))
+        if protocol is None:
+            return None, None
+        if socket_id is not None and socket_id == _socket_id():
+            if protocol == PROTOCOL_VERSION:
+                _verified_socket_id = socket_id
+            return protocol, socket_id
+        if time.monotonic() >= deadline:
+            return None, None
+
+
 def ensure_daemon() -> None:
     """Start a protocol-compatible Muse-auth daemon if none is running.
 
@@ -215,11 +299,11 @@ def ensure_daemon() -> None:
     Raises:
         MuseAuthError: When the platform has no Unix-domain sockets
             (the daemon's only transport), when a compatible daemon
-            does not come up within 15s, or when the caller runs for a
+            does not come up in time (:func:`_spawn_daemon_locked`),
+            or when the caller runs for a
             guest (:func:`muse_auth_enabled`: no daemon is run for a
             guest, so every vault operation of a guest fails here).
     """
-    global _verified_socket_id
     if user_context.current() is not None:
         raise MuseAuthError(
             "the muse-auth daemon is the owner's: a guest's connectors keep their "
@@ -244,8 +328,7 @@ def ensure_daemon() -> None:
     socket_id = _socket_id()
     if socket_id is not None and socket_id == _verified_socket_id and _daemon_running():
         return
-    if _daemon_protocol() == PROTOCOL_VERSION:
-        _verified_socket_id = _socket_id()
+    if _handshake(time.monotonic() + 10.0)[0] == PROTOCOL_VERSION:
         return
     # Serialize the check-stop-spawn-wait sequence across processes so
     # concurrent callers start only one daemon: a waiter re-checks under
@@ -257,46 +340,63 @@ def ensure_daemon() -> None:
         _spawn_daemon_locked(directory)
 
 
+# Seconds :func:`_spawn_daemon_locked` gives a current daemon to be up:
+# ten for an incompatible one to leave and fifteen for its successor
+# to start.
+_STARTUP_SECONDS = 25.0
+
+
 def _spawn_daemon_locked(directory: Path) -> None:
     """Stop an incompatible daemon, spawn a current one and wait for it.
 
-    Must run under ``spawn.lock`` (see :func:`ensure_daemon`).
+    Must run under ``spawn.lock`` (see :func:`ensure_daemon`).  Every
+    step follows a handshake of its own, so it acts on the listener
+    that is there: an incompatible daemon is asked to stop by the
+    socket file that answered (a successor that took the socket path
+    since is asked for its version instead of waited on), and a daemon
+    is spawned only when nobody listens.
 
     Args:
         directory: The Muse-auth state directory (holds ``daemon.log``).
 
     Raises:
-        MuseAuthError: When a compatible daemon does not come up within 15s.
+        MuseAuthError: When a compatible daemon is not up within
+            ``_STARTUP_SECONDS``.
     """
-    global _verified_socket_id
-    protocol = _daemon_protocol()
-    if protocol == PROTOCOL_VERSION:
-        _verified_socket_id = _socket_id()
-        return
-    if protocol is not None:
-        # Incompatible daemon: ask it to stop and wait for the socket
-        # to die before spawning the current version.
-        _raw_op({"op": "stop"})
-        deadline = time.monotonic() + 10.0
-        while time.monotonic() < deadline and _daemon_running():
-            time.sleep(0.05)
-    with open(directory / "daemon.log", "ab") as log:
-        popen_process_group(
-            [sys.executable, "-m", "kiss.agents.third_party_agents.muse_auth.daemon"],
-            stdin=subprocess.DEVNULL,
-            stdout=log,
-            stderr=log,
-            env=os.environ.copy(),
-        )
-    deadline = time.monotonic() + 15.0
-    while time.monotonic() < deadline:
-        if _daemon_protocol() == PROTOCOL_VERSION:
-            _verified_socket_id = _socket_id()
+    deadline = time.monotonic() + _STARTUP_SECONDS
+    spawned = False
+    while True:
+        # Each exchange gets what is left of the startup budget.
+        protocol, socket_id = _handshake(deadline)
+        if protocol == PROTOCOL_VERSION:
             return
-        time.sleep(0.05)
-    raise MuseAuthError(
-        f"muse-auth daemon did not start; see {directory / 'daemon.log'}"
-    )
+        if time.monotonic() >= deadline:
+            raise MuseAuthError(f"muse-auth daemon did not start; see {directory / 'daemon.log'}")
+        if protocol is not None:
+            # Incompatible daemon: ask it to stop and wait until it has
+            # left the socket path.  A current daemon spawned while it
+            # listened has exited on finding it, so the next round
+            # spawns again.
+            _raw_op({"op": "stop"}, max(0.05, deadline - time.monotonic()), listener=socket_id)
+            while time.monotonic() < deadline and _socket_id() == socket_id and _daemon_running():
+                time.sleep(0.05)
+            spawned = False
+        elif spawned:
+            time.sleep(0.05)
+        else:
+            with open(directory / "daemon.log", "ab") as log:
+                # -P: ``python -m`` looks for ``kiss`` in the working directory first,
+                # and this process may run in a folder that somebody else writes to
+                # (a work folder the owner shares with a user of the machine): the
+                # daemon that holds the credentials must not take its code from there.
+                popen_process_group(
+                    [sys.executable, "-P", "-m", "kiss.agents.third_party_agents.muse_auth.daemon"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=log,
+                    stderr=log,
+                    env=child_environ(),
+                )
+            spawned = True
 
 
 def _op(payload: dict[str, Any], timeout: float = _DEFAULT_TIMEOUT) -> dict[str, Any]:
@@ -313,16 +413,10 @@ def _op(payload: dict[str, Any], timeout: float = _DEFAULT_TIMEOUT) -> dict[str,
         MuseAuthError: On transport failure.
     """
     ensure_daemon()
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.settimeout(timeout + 30.0)
     try:
-        _connect_daemon(sock)
-        send_frame(sock, payload)
-        return recv_frame(sock)
+        return _exchange(payload, timeout + 30.0)
     except (OSError, ValueError) as e:
         raise MuseAuthError(f"muse-auth daemon transport failure: {e}") from e
-    finally:
-        sock.close()
 
 
 def _checked(payload: dict[str, Any], timeout: float = _DEFAULT_TIMEOUT) -> dict[str, Any]:
@@ -377,6 +471,7 @@ def store_credentials(
         *only_if_absent* was set and a credential already existed.
     """
     info = creds if isinstance(creds, dict) else json.loads(creds.to_json())
+    service = channel_accounts.service(service)
     frame = {"op": "store_credentials", "service": service,
              "authorized_user_info": info, "scopes": scopes}
     if hosts:
@@ -402,7 +497,7 @@ def vault_has_credentials(service: str) -> bool:
     Returns:
         True when the service is enrolled.
     """
-    return (muse_auth_dir() / "vault" / f"{service}.json").is_file()
+    return (muse_auth_dir() / "vault" / f"{channel_accounts.service(service)}.json").is_file()
 
 
 def credential_generation(service: str) -> str:
@@ -416,12 +511,13 @@ def credential_generation(service: str) -> str:
         service: Connector service name.
 
     Returns:
-        The nonce, or ``""`` when the service is not enrolled (or was
-        enrolled before generations existed).
+        The nonce, a fixed marker for a credential stored before
+        generations existed, or ``""`` when the service is not enrolled.
 
     Raises:
         MuseAuthError: When the daemon cannot be reached.
     """
+    service = channel_accounts.service(service)
     return str(_checked({"op": "generation", "service": service})["generation"])
 
 
@@ -443,6 +539,7 @@ def token_status(service: str) -> str:
         MuseAuthError: When the service is not enrolled or the daemon
             cannot be reached.
     """
+    service = channel_accounts.service(service)
     return str(_checked({"op": "token_status", "service": service})["status"])
 
 
@@ -474,19 +571,24 @@ def mint_surrogate(service: str) -> SurrogateCredentials | None:
         A :class:`SurrogateCredentials`, or ``None`` when the service
         is not enrolled in the vault.
     """
+    service = channel_accounts.service(service)
     reply = _op({"op": "mint_surrogate", "service": service})
     if not reply.get("ok"):
         return None
     return SurrogateCredentials(service, str(reply["surrogate"]))
 
 
-def clear_credentials(service: str) -> None:
+def clear_credentials(service: str, generation: str | None = None) -> None:
     """Remove a service's credential (and surrogates) from the vault.
 
     Args:
         service: Connector service name.
+        generation: When given, the credential is removed only while it
+            is still of that generation (:func:`credential_generation`):
+            one stored since is another sign-in, and stays.
     """
-    _checked({"op": "clear_credentials", "service": service})
+    service = channel_accounts.service(service)
+    _checked({"op": "clear_credentials", "service": service, "generation": generation})
 
 
 def grant(service: str, action: str, scope: str, ttl: float = 0.0) -> str:
@@ -501,6 +603,7 @@ def grant(service: str, action: str, scope: str, ttl: float = 0.0) -> str:
     Returns:
         The new grant's ID.
     """
+    service = channel_accounts.service(service)
     reply = _checked({"op": "grant", "service": service, "action": action,
                       "scope": scope, "ttl": ttl})
     return str(reply["grant_id"])
@@ -516,14 +619,40 @@ def revoke(service: str, action: str = "") -> int:
     Returns:
         Number of grants removed.
     """
+    service = channel_accounts.service(service)
     return int(_checked({"op": "revoke", "service": service, "action": action})["removed"])
 
 
-def stop_daemon() -> None:
-    """Ask a running daemon to shut down; a no-op when none is running."""
-    if _daemon_running():
-        with contextlib.suppress(MuseAuthError):
-            _op({"op": "stop"})
+def stop_daemon(timeout: float = 10.0) -> bool:
+    """Ask a running daemon to shut down and wait until its socket is gone.
+
+    Never starts a daemon: the request goes to the listener that is
+    there (:func:`_raw_op`), so a daemon that left on its own in the
+    meantime is not re-spawned just to be stopped.  A guest's call is a
+    no-op (the daemon is the owner's).
+
+    Args:
+        timeout: Seconds to wait for the reply and for the socket.
+
+    Returns:
+        True when no daemon listens on the socket that was there (none
+        was running, or it stopped); False when it is still there after
+        *timeout*, or the caller is a guest.
+    """
+    if user_context.current() is not None:
+        return False
+    socket_id = _socket_id()
+    if socket_id is None or not _daemon_running():
+        return True
+    deadline = time.monotonic() + timeout
+    _raw_op({"op": "stop"}, timeout, listener=socket_id)
+    # The daemon unlinks its socket as its serve loop ends; a different
+    # identity is a successor, which this call did not ask to stop.
+    while _socket_id() == socket_id:
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.02)
+    return True
 
 
 def _denial_body(message: str) -> bytes:
@@ -565,6 +694,9 @@ def _boundary_call(
             "headers": headers,
             "body_b64": base64.b64encode(body).decode(),
             "timeout": timeout,
+            # When the caller's time is up, on the clock the daemon reads
+            # too: a request that waited for a worker has that much less.
+            "deadline": time.monotonic() + timeout,
         },
         timeout=timeout,
     )
@@ -581,7 +713,7 @@ class MuseBoundarySession:
     """
 
     def __init__(self, service: str) -> None:
-        self.service = service
+        self.service = channel_accounts.service(service)
 
     def request(
         self,
@@ -726,19 +858,11 @@ def bearer_surrogate(
             info = {"kind": "header", "header": header, "token": legacy_token}
         else:
             info = {"kind": "bearer", "token": legacy_token}
-        store_credentials(service, info, [], hosts=hosts, insecure_hosts=insecure_hosts)
+        # Store-if-absent, decided by the daemon: the look above is no
+        # lock, and an enrollment that landed since is the user's newer
+        # intent, which this legacy copy must not replace.
+        store_credentials(
+            service, info, [], hosts=hosts, insecure_hosts=insecure_hosts, only_if_absent=True
+        )
     handle = mint_surrogate(service)
     return handle.token if handle else ""
-
-
-def approval_hint(service: str, action: str) -> str:
-    """Return the user-facing instruction for approving an asked action.
-
-    Args:
-        service: Connector service name.
-        action: Action class.
-
-    Returns:
-        The grant CLI command string.
-    """
-    return grant_command(service, action)

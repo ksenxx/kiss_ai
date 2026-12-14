@@ -20,6 +20,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -30,6 +31,7 @@ from typing import Any
 
 import pytest
 
+from kiss.agents.sorcar import web_stealth
 from kiss.agents.sorcar.web_use_tool import _install_chromium
 from kiss.core.processes import (
     kill_process_group,
@@ -182,6 +184,38 @@ def test_installer_exit_status(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match="exited with status 3"):
         _install_chromium(command, timeout=30.0)
     os.kill(_grandchild_pid(pid_file), signal.SIGKILL)
+
+
+def _chromium_installed() -> bool:
+    """Return whether ``install chromium`` has nothing to download, so its run is offline."""
+    command = [sys.executable, "-P", "-m", web_stealth.playwright_package(), "install", "chromium"]
+    dry = subprocess.run(
+        [*command, "--dry-run"], capture_output=True, text=True, timeout=60, check=False
+    )
+    places = re.findall(r"Install location:\s*(.+)", dry.stdout)
+    return dry.returncode == 0 and bool(places) and all(Path(p.strip()).is_dir() for p in places)
+
+
+def test_the_installer_takes_no_package_from_the_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The default installer runs the installed Playwright, not a package in the working directory.
+
+    ``python -m`` looks there first, and the owner's first browser use
+    may run in a folder another user of the machine writes to.  Run
+    only where Chromium is installed: the installer then downloads
+    nothing and exits at once.
+    """
+    if not _chromium_installed():
+        pytest.skip("the installer would download Chromium")
+    marker = tmp_path / "imported"
+    planted = tmp_path / "shared" / web_stealth.playwright_package()
+    planted.mkdir(parents=True)
+    (planted / "__init__.py").write_text(f"open({str(marker)!r}, 'w').close()\n")
+    (planted / "__main__.py").write_text("")
+    monkeypatch.chdir(planted.parent)
+    _install_chromium(timeout=120.0)
+    assert not marker.exists(), "the installer imported the planted package"
 
 
 def _note_reaped_leader(signalled: list[int], entry: dict[str, Any]) -> bool:

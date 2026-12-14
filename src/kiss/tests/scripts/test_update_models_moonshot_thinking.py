@@ -122,14 +122,11 @@ class TestThinkingScaleSelection:
     def test_other_models_keep_openai_ladder(self) -> None:
         import kiss.scripts.update_models as mod
 
-        for name in (
-            "gpt-5.6-sol",
-            "o4-mini",
-            "openrouter/openai/gpt-5.5",
-            "openrouter/~anthropic/claude-opus-latest",
-            "glm-4.6",
-        ):
+        for name in ("openrouter/~anthropic/claude-opus-latest", "glm-4.6"):
             assert mod._thinking_scale_for(name) == OPENAI_LEVELS, name
+        # OpenAI's own models add ``max`` above ``xhigh``; Moonshot's ladder stays out.
+        for name in ("gpt-5.6-sol", "o4-mini", "openrouter/openai/gpt-5.5"):
+            assert mod._thinking_scale_for(name) == (*OPENAI_LEVELS, "max"), name
 
 
 def test_new_kimi_k3_with_max_emits_low_high_max_aliases(

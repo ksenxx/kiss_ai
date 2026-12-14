@@ -61,7 +61,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from kiss.core.config import machine_home
-from kiss.core.utils import atomic_write_text, is_root_dir
+from kiss.core.utils import atomic_write_text, is_root_dir, read_bytes_waiting_for_writer
 from kiss.server.helpers import SUGGESTION_LIMIT
 
 logger = logging.getLogger(__name__)
@@ -297,13 +297,16 @@ def _encode(text: str) -> bytes:
 
 
 def _end_dist(path: str, query: str) -> int:
-    """Distance from the last occurrence of lowercase *query* to the end of *path*.
+    """Distance from the last occurrence of lowercase *query* to the end of lowercase *path*.
 
     Zero for an empty query, so an unspecific query keeps index order.
+    Measured in the lowercase form, where the query is found: it may be
+    longer than *path* (``İ`` is two characters there).
     """
     if not query:
         return 0
-    return len(path) - path.lower().rfind(query) - len(query)
+    lower = path.lower()
+    return len(lower) - lower.rfind(query) - len(query)
 
 
 # Entries of one directory split by rank class: 0 = source/dirs, 1 = data
@@ -552,6 +555,10 @@ class FileView:
 
     def __contains__(self, path: str) -> bool:
         """Return whether *path* (exact spelling) is an entry of the view."""
+        if not path:
+            # No entry: what the blob of a view without entries holds between
+            # its two separators.
+            return False
         needle = b"\n" + _encode(path.lower()) + b"\n"
         pos = self._blob.find(needle)
         while pos >= 0:
@@ -605,8 +612,8 @@ class FileView:
         """Rank the view's entries for the picker.
 
         Entries the user has mentioned before (``usage`` count > 0) come
-        first as ``frequent`` items ordered by match position, recency
-        (later ``usage`` keys are more recent) and count; the remaining
+        first as ``frequent`` items ordered by match position and then
+        recency (later ``usage`` keys are more recent); the remaining
         matches follow as ``file`` items ordered by match position and
         then index priority.
 
@@ -625,16 +632,15 @@ class FileView:
         q = query.lower()
         if "\n" in q:
             return []
-        n_usage = len(usage)
         frequent = sorted(
-            (_end_dist(p, q), n_usage - rank, -count, p)
+            (_end_dist(p, q), -rank, p)
             for rank, (p, count) in enumerate(usage.items())
             if count > 0 and q in p.lower() and p in self
         )
-        out = [{"type": "frequent", "text": item[3]} for item in frequent[:limit]]
+        out = [{"type": "frequent", "text": item[2]} for item in frequent[:limit]]
         if len(out) >= limit:
             return out
-        seen = {item[3] for item in frequent}
+        seen = {item[2] for item in frequent}
         hits = sorted(self._hits(_encode(q), limit + len(seen)))
         for _, _, i in hits:
             p = self.paths[i]
@@ -1049,9 +1055,13 @@ class Picker:
 
 
 def _load_listings(path: Path, root: str) -> Listings:
-    """Read the persisted listings of *root* from *path*; ``{}`` if unusable."""
+    """Read the persisted listings of *root* from *path*; ``{}`` if unusable.
+
+    Only a regular file is read: a named pipe at *path* has no writer, and
+    the one worker thread would wait for it with every build behind it.
+    """
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(read_bytes_waiting_for_writer(path, regular_only=True))
         if data.get("version") != _CACHE_VERSION or data.get("root") != root:
             return {}
         return {
@@ -1212,12 +1222,13 @@ class FileIndexRegistry:
     def refresh(self, work_dir: str) -> None:
         """Queue a rescan of the root covering *work_dir* if it is indexed.
 
-        A root nobody has asked about yet is left alone: the first
-        request will scan it from scratch anyway.
+        Or is being indexed for the first time: that scan may have passed
+        the directory that changed.  A root nobody has asked about yet is
+        left alone: the first request will scan it from scratch anyway.
         """
         root, _ = self.root_for(work_dir)
         with self._lock:
-            if root in self._indexes:
+            if root in self._indexes or root == self._building:
                 self._enqueue_locked(root, None)
 
     def _enqueue_locked(self, root: str, on_ready: Callable[[], object] | None) -> bool:

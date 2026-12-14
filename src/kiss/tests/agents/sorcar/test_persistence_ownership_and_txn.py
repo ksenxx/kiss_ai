@@ -19,8 +19,9 @@ Covers audit findings:
   transcript was lost.
 * **I1** — schema booleans defaulted to 0 while every other layer
   defaults to True, and the migration mapped a MISSING key to 0.
-* **I4** — ``_update_task_columns`` interpolates the column names into
-  SQL but accepted any string.
+* **I4** — ``_save_task_result`` writes the result, and the verdict
+  only when it is given one (it once went through a helper that
+  interpolated any column name into SQL).
 * **D2** — one thread's ``_close_thread_db`` invalidated every OTHER
   thread's per-thread connection.
 * **D3** — ``_flush_chat_events`` busy-spun at 500 Hz and waited for
@@ -180,6 +181,46 @@ class OrphanSweepLivenessTest(_PersistenceTestCase):
         self.assertEqual(
             self._result_of(self.task_id),
             "Task terminated unexpectedly (process killed)",
+        )
+
+    def test_a_marker_that_cannot_be_probed_is_not_proof_of_death(self) -> None:
+        """Only a missing marker, or a lock that can be taken, says the owner is gone.
+
+        Any other failure of the probe (no permission, no free
+        descriptor, an I/O error) counted as death: the sweep marked
+        the live task killed and settled its ledger (``swept_tasks``).
+        A directory where a marker is looked for fails the ``open`` of
+        that one marker, whoever runs the test.  The row is pointed at
+        it: the marker its owner holds open cannot be moved out of the
+        way on Windows, which renames no open file.
+        """
+        db = th._get_db()
+        token = db.execute(
+            "SELECT owner FROM task_history WHERE id = ?", (self.task_id,),
+        ).fetchone()["owner"]
+        unprobeable = f"{token}-unprobeable"
+        marker = th._owner_dir() / f"{unprobeable}.lock"
+        marker.mkdir()
+        db.execute("UPDATE task_history SET owner = ? WHERE id = ?", (unprobeable, self.task_id))
+        try:
+            self.assertTrue(th._owner_is_alive(unprobeable))
+            self.assertEqual(th._recover_orphaned_tasks(set(), created_before=time.time()), 0)
+        finally:
+            marker.rmdir()
+            db.execute("UPDATE task_history SET owner = ? WHERE id = ?", (token, self.task_id))
+        row = db.execute(
+            "SELECT result, end_ts, id IN (SELECT task_id FROM swept_tasks) AS swept "
+            "FROM task_history WHERE id = ?",
+            (self.task_id,),
+        ).fetchone()
+        self.assertEqual(tuple(row), ("Agent Failed Abruptly", 0, 0))
+        # A probe that works again finds the lock held, then released.
+        self.assertEqual(th._recover_orphaned_tasks(set(), created_before=time.time()), 0)
+        self.proc.kill()
+        self.proc.join(timeout=30)
+        self.assertEqual(th._recover_orphaned_tasks(set(), created_before=time.time()), 1)
+        self.assertEqual(
+            self._result_of(self.task_id), "Task terminated unexpectedly (process killed)",
         )
 
     def test_owner_marker_is_removed_once_the_owner_dies(self) -> None:
@@ -512,27 +553,38 @@ class SchemaDefaultsTest(_PersistenceTestCase):
         self.assertEqual(int(row["is_parallel"]), 0)
 
 
-class UpdateTaskColumnGuardTest(_PersistenceTestCase):
-    """I4: only allow-listed columns may be interpolated into SQL."""
+class SaveTaskResultTest(_PersistenceTestCase):
+    """I4: a save writes the result, and the verdict only when given one."""
 
-    def test_a_non_allowlisted_column_raises(self) -> None:
-        """The long-removed ``extra`` column is rejected, not written."""
-        task_id, _chat = th._add_task("guard me")
-        with self.assertRaises(ValueError):
-            th._update_task_columns({"result": "ok", "extra": "{}"}, task_id)
+    def test_an_id_that_names_no_row_changes_and_journals_nothing(self) -> None:
+        """No id, a malformed one and one of no row leave the table and the journal alone."""
+        task_id, _chat = th._add_task("leave me")
+        for no_row in (None, "", "not-an-id", uuid.uuid4().hex):
+            th._save_task_result("lost", task_id=no_row, success=True)
         self.assertEqual(self._result_of(task_id), "Agent Failed Abruptly")
+        self.assertIsNone(self._success_of(task_id))
+        self.assertFalse(os.path.exists(th._final_results_path(str(th._DB_PATH))))
 
-    def test_result_still_round_trips(self) -> None:
-        """The allowed columns keep working, with and without a verdict."""
-        task_id, _chat = th._add_task("guard me too")
+    def test_result_round_trips_with_and_without_a_verdict(self) -> None:
+        """A save without a verdict keeps the stored one, and every other column."""
+        task_id, _chat = th._add_task("save me", chat_id="c" * 32, extra={"model": "m"})
         th._save_task_result("Task completed", task_id=task_id)
         self.assertEqual(self._result_of(task_id), "Task completed")
         self.assertIsNone(self._success_of(task_id))
         th._save_task_result("Could not do it", task_id=task_id, success=False)
         self.assertEqual(self._result_of(task_id), "Could not do it")
         self.assertEqual(self._success_of(task_id), 0)
-        th._save_task_result("Done after all", task_id=task_id, success=True)
-        self.assertEqual(self._success_of(task_id), 1)
+        before = self._row_of(task_id)
+        th._save_task_result("Said again", task_id=task_id)
+        self.assertEqual(self._row_of(task_id), {**before, "result": "Said again"})
+        th._save_task_result("Done", task_id=task_id, success=True)
+        self.assertEqual(self._row_of(task_id), {**before, "result": "Done", "success": 1})
+
+    def _row_of(self, task_id: str) -> dict[str, object]:
+        row = th._get_db().execute(
+            "SELECT * FROM task_history WHERE id = ?", (task_id,),
+        ).fetchone()
+        return dict(row)
 
     def _success_of(self, task_id: str) -> object:
         row = th._get_db().execute(

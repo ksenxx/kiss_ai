@@ -19,6 +19,7 @@ and then prints the ``codex exec --json`` event stream.
 """
 
 import asyncio
+import inspect
 import json
 import os
 import socket
@@ -27,6 +28,7 @@ import threading
 import time
 import tomllib
 from pathlib import Path
+from types import FrameType
 from typing import Any
 
 import pytest
@@ -35,7 +37,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from kiss.core import config as config_module
-from kiss.core import stop_signal
+from kiss.core import stop_signal, tool_interrupt
 from kiss.core.base import collecting_trajectories
 from kiss.core.kiss_agent import NATIVE_TOOLS_CONTINUE_MSG, KISSAgent
 from kiss.core.kiss_error import BudgetExceededError, ContextWindowExceededError, KISSError
@@ -204,6 +206,68 @@ def test_leaving_the_block_waits_for_a_call_still_executing() -> None:
     assert bridge.calls_in_flight == 0
     assert bridge.take_served() == [ServedCall("add", {}, "done")]
     assert bridge.take_served() == []
+
+
+_INTERRUPT_CODE = inspect.unwrap(tool_interrupt.interrupt_tool_call).__code__
+
+
+class _InterruptsSeen:
+    """Profile hook of a stopping thread: the ident each interrupt named, and its answer."""
+
+    def __init__(self) -> None:
+        self.attempts: list[tuple[int, object]] = []
+        self.first_returned = threading.Event()
+
+    def __call__(self, frame: FrameType, event: str, arg: object) -> None:
+        if event == "return" and frame.f_code is _INTERRUPT_CODE:
+            self.attempts.append((frame.f_locals["thread_ident"], arg))
+            self.first_returned.set()
+
+
+def test_a_stop_spares_the_call_of_a_thread_that_reused_a_handlers_ident() -> None:
+    """A Stop interrupts the tool calls of the bridge's own handler threads only.
+
+    The ident of a handler that ended names the next thread the process
+    starts, which may run another task's tool by the time the Stop
+    interrupts the handlers it listed.  The reuse is simulated (an ident
+    cannot be had on demand): another thread's call is registered under
+    the ident of a listed handler, whose tool returns once the Stop's
+    first interrupt of that ident has: refused, the other call untouched.
+    """
+    started = threading.Event()
+    handler_idents: list[int] = []
+    unrelated = tool_interrupt.new_tool_call("unrelated")
+    seen = _InterruptsSeen()
+
+    def execute(call: dict[str, Any]) -> tuple[str, str]:
+        handler_idents.append(threading.get_ident())
+        started.set()
+        seen.first_returned.wait(30)
+        return call["name"], "done"
+
+    stop = threading.Event()
+    profiler = sys.getprofile()
+    bridge = ToolBridge(ADD_SCHEMA, execute).__enter__()
+    stop_signal.set_thread_stop_event(stop)
+    try:
+        with socket.create_connection(("127.0.0.1", bridge.port)) as client:
+            request = {"op": "call", "name": "add", "arguments": {}, "token": bridge._server.token}
+            client.sendall(json.dumps(request).encode() + b"\n")
+            assert started.wait(5)
+            unrelated.thread_ident = handler_idents[0]
+            tool_interrupt.register_tool_call(unrelated)
+            stop.set()
+            sys.setprofile(seen)
+            bridge.__exit__(None, None, None)
+        assert not unrelated.interrupted and not unrelated.event.is_set()
+        assert seen.attempts[:1] == [(handler_idents[0], False)]  # the Stop did try
+        assert bridge.take_served() == [ServedCall("add", {}, "done")]
+    finally:
+        sys.setprofile(profiler)
+        seen.first_returned.set()  # ends the handler's tool when no interrupt did
+        bridge.__exit__(None, None, None)  # after a failure; the Stop's exit left it nothing
+        tool_interrupt.unregister_tool_call(unrelated)
+        stop_signal.set_thread_stop_event(None)
 
 
 @pytest.mark.parametrize("text", [

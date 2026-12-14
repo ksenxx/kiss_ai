@@ -545,6 +545,9 @@
     }
     return pending.then(
       text => {
+        // A clipboard with no text pastes nothing: inserted, the empty
+        // string would delete the selection.
+        if (!text) return false;
         // The read was asynchronous (the browser may have asked the user
         // first): a field the page made read-only, disabled or removed
         // meanwhile is left alone, as the native paste would leave it.
@@ -570,7 +573,7 @@
           return false;
         }
         if (!rendered(el)) return false;
-        const value = String(text || '');
+        const value = String(text);
         // The browser's own insertText command first: it acts on the
         // focused field, replaces the native selection (the only one a
         // `number` / `email` input has: selectionStart is null,
@@ -681,8 +684,8 @@
    * or when it returns nothing).
    *
    * Returns a handle with `close()` so a caller can dismiss an open menu
-   * (main.js closes it when a tree menu opens over it).  The listeners live
-   * as long as *doc* does.
+   * (main.js closes it when a tree menu opens over it) and `isOpen()`.
+   * The listeners live as long as *doc* does.
    */
   function installContentContextMenu(doc, opts) {
     const options = opts || {};
@@ -845,15 +848,29 @@
       if (menu) menuKeyNav(e, focusableItems(), close, close);
     }
 
+    // So does the focus moved to another control with no key and no
+    // pointer (a voice wake focuses the composer): the menu closes, and
+    // close() leaves the focus where it went.
+    function onFocusIn(e) {
+      if (menu && !menu.contains(e.target)) close();
+    }
+
+    // The keyboard is the open menu's: code that would move the focus
+    // for the user's convenience leaves it (main.js's composer).
+    function isOpen() {
+      return menu !== null;
+    }
+
     doc.addEventListener('contextmenu', onContextMenu);
     doc.addEventListener('click', onDocClick);
     doc.addEventListener('keydown', onKeyDown);
+    doc.addEventListener('focusin', onFocusIn);
     if (win) {
       win.addEventListener('blur', close);
       win.addEventListener('resize', close);
     }
 
-    return {close: close};
+    return {close: close, isOpen: isOpen};
   }
 
   /** Give *doc* the menu's stylesheet *css*, in place of the one it has. */
@@ -986,7 +1003,6 @@
     installContentContextMenu: installContentContextMenu,
     contentContextMenuBootstrapHtml: contentContextMenuBootstrapHtml,
     restylePreviewMenu: restylePreviewMenu,
-    copyViaTextarea: copyViaTextarea,
     menuKeyNav: menuKeyNav,
     clampMenu: clampMenu,
   };

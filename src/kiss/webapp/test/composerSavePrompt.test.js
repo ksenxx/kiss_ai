@@ -10,8 +10,10 @@
 // `promptsave-coverage` regions of media/main.js): the folder dialog in
 // its 'save' mode, which names a file, has the daemon create it
 // (fsAction newFile, which refuses a name that is taken) and then write
-// the composer's text into it (saveFile).  The real main.js runs over a
-// recording transport.  The daemon's answers are played as
+// the composer's text into it (saveFile).  The dialog is a panel in the
+// flow of the page, right above the composer, which the Save button
+// folds again; the page beside it stays in use.  The real main.js runs
+// over a recording transport.  The daemon's answers are played as
 // tests/server/test_save_file_command.py pins them on a live daemon
 // (TestSavePromptCommands).
 //
@@ -33,6 +35,9 @@ const {
   readyTabId,
   stubRaf,
   fakeMatchMedia,
+  twoTabs,
+  clickTab,
+  sendTabsState,
 } = require('./simplify2_harness');
 const {
   WD,
@@ -44,7 +49,12 @@ const {
   toast,
   openExplorer,
 } = require('./ui_antipattern_harness');
-const {answerListing, pick, CHOOSE} = require('./workdir_helpers');
+const {
+  answerListing,
+  answerWorkDirCheck,
+  pick,
+  CHOOSE,
+} = require('./workdir_helpers');
 
 const PROMPT = 'Fix the flaky test\n  then run the suite ';
 const BOX = 'gpu-box';
@@ -60,20 +70,30 @@ const TAKEN = {
 const READ_ONLY =
   "newFile failed: [Errno 13] Permission denied: '/elsewhere/prompt.md'";
 const DISK_FULL = `Failed to save ${WD}/prompt.md: [Errno 28] No space left on device`;
+const CHANGED = 'prompt.md changed on disk since it was opened';
+// The version the daemon gives a file that holds nothing (the SHA-256
+// of no bytes; tests/server/test_save_file_command.py pins it): the
+// file a save created, before its prompt is written.
+const EMPTY_FILE =
+  'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
 
 // The runner closes a test's pages when it has ended.
 const windows = [];
 const pageErrors = [];
 const {test, report} = makeRunner({windows});
 
-/** A desktop chat page whose chat runs in WD, with *text* in the composer. */
-function makePage(text) {
+/**
+ * A chat page whose chat runs in WD, with *text* in the composer: the
+ * desktop's, or with *wide* false a phone's, where a file takes the
+ * chat's place.
+ */
+function makePage(text, wide = true) {
   const page = makeChatPage({
     bodyClass: 'remote-chat',
     sourceUrl: 'promptsave-main.js',
     beforeScripts(w) {
       stubRaf(w);
-      fakeMatchMedia(w, true);
+      fakeMatchMedia(w, wide);
       forbidNativeDialogs(w);
       w.addEventListener('error', e => pageErrors.push(e.message));
     },
@@ -143,13 +163,15 @@ function answerCreate({win, posted}, refusal) {
 
 /**
  * The daemon's answer to the newest saveFile: the text is written, or
- * with *error* it is not.  Returns the command.
+ * with *error* it is not -- with *conflict* because the file is not
+ * the version the command names.  Returns the command.
  */
-function answerWrite({win, posted}, error) {
+function answerWrite({win, posted}, error, conflict) {
   const cmd = ofType(posted, 'saveFile').pop();
   const {tabId, token, path} = cmd;
   const reply = {type: 'fileSaved', ok: !error, path, tabId, token};
-  send(win, error ? Object.assign(reply, {error}) : reply);
+  if (error) Object.assign(reply, {error}, conflict ? {conflict} : {});
+  send(win, reply);
   return plain(cmd);
 }
 
@@ -190,6 +212,27 @@ async function main() {
     );
     assert.ok(shown(dialog()) && shown(part(win, 'file')), 'with its name row');
     assert.ok(!shown(part(win, 'replace')), 'and no question');
+    // It opens in the flow of the page, the last panel above the
+    // composer: a region named by its title, with nothing modal about
+    // it and no backdrop, which the Save button says it shows.
+    assert.deepStrictEqual(
+      [
+        dialog().getAttribute('role'),
+        dialog().getAttribute('aria-labelledby'),
+        dialog().parentNode,
+        dialog().nextElementSibling,
+      ],
+      ['region', 'folder-picker-title', byId(win, 'composer-panels'), null],
+    );
+    assert.strictEqual(win.document.querySelector('[aria-modal]'), null);
+    assert.ok(
+      !/fixed|absolute/.test(win.getComputedStyle(dialog()).position),
+      'it lies over nothing',
+    );
+    assert.deepStrictEqual(
+      [saveBtn.getAttribute('aria-expanded'), saveBtn.getAttribute('aria-controls')],
+      ['true', 'folder-picker'],
+    );
     const listed = {type: 'listDir', path: WD, workDir: WD};
     assert.deepStrictEqual(plain(listings(posted)), [
       {...listed, tabId: readyTabId(posted), token: 'picker:1'},
@@ -241,14 +284,18 @@ async function main() {
       },
     ]);
     answerCreate(page);
-    assert.deepStrictEqual(fileCommands(posted)[1], {
-      type: 'saveFile',
-      path: file,
-      content: PROMPT,
-      force: true,
-      tabId,
-      token: 'prompt:1',
-    });
+    assert.deepStrictEqual(
+      fileCommands(posted)[1],
+      {
+        type: 'saveFile',
+        path: file,
+        content: PROMPT,
+        version: EMPTY_FILE,
+        tabId,
+        token: 'prompt:1',
+      },
+      'BUG - the prompt is written over whatever the new file holds by now',
+    );
     assert.deepStrictEqual(shows(win), [true, '', ''], 'open until written');
     const listed = ofType(posted, 'listDir').length;
     answerWrite(page);
@@ -412,6 +459,108 @@ async function main() {
     assert.ok(toast(win, 'prompt-saved'));
   });
 
+  // Audit 2026-12-13 (W4-3): the file a save creates is empty until the
+  // prompt is written into it, a round trip later.  That write was
+  // forced, as Replace's is: what another editor had saved in the file
+  // by then was lost, and nobody had been asked.
+  test('the prompt is written into the file the save created only while that file is empty: what was saved there meanwhile stays, the dialog asks before it replaces it, and a save that went on without the dialog says how it ended', () => {
+    const page = saveDialog();
+    const {win, posted} = page;
+    const file = WD + '/prompt.md';
+    const guards = () =>
+      ofType(posted, 'saveFile').map(m => [m.version, m.force, m.token]);
+    press(win, 'select');
+    answerCreate(page);
+    answerWrite(page, CHANGED, true);
+    assert.deepStrictEqual(shows(win), [true, '', file + ' already exists.']);
+    press(win, 'replace-btn');
+    assert.deepStrictEqual(guards(), [
+      [EMPTY_FILE, undefined, 'prompt:1'],
+      [undefined, true, 'prompt:2'],
+    ]);
+    answerWrite(page);
+    assert.strictEqual(shows(win)[0], false);
+
+    click(win, byId(win, 'input-save-btn'));
+    answerListing(win, posted, WD, '', []);
+    press(win, 'select');
+    pick(win, CHOOSE);
+    answerCreate(page);
+    assert.deepStrictEqual(guards()[2], [EMPTY_FILE, undefined, 'prompt:3']);
+    answerWrite(page, CHANGED, true);
+    assert.strictEqual(
+      toast(win, 'prompt-saved').querySelector('.kiss-notification-message')
+        .textContent,
+      'Prompt not saved: ' + CHANGED,
+    );
+  });
+
+  // Audit 2026-12-13 (W4-5): a Save for a folder typed in the path box
+  // waits for that folder's listing, and then created the file under
+  // whatever the name box read by then, were it half typed.
+  test('a name edited while the folder typed for a Save is being listed takes that Save back: the listing creates nothing, and the next Save creates the file as it is named then', () => {
+    const {win, posted} = saveDialog();
+    typeInto(win, part(win, 'input'), '/elsewhere');
+    typeInto(win, part(win, 'file-name'), 'requested.md');
+    press(win, 'select');
+    typeInto(win, part(win, 'file-name'), 'not-yet-done');
+    answerListing(win, posted, '/elsewhere', '', []);
+    assert.deepStrictEqual(
+      fileCommands(posted),
+      [],
+      'BUG - a file was created under a name that was still being typed',
+    );
+    typeInto(win, part(win, 'file-name'), 'done.md');
+    press(win, 'select');
+    assert.deepStrictEqual(
+      fileCommands(posted).map(m => [m.path, m.name]),
+      [['/elsewhere', 'done.md']],
+    );
+  });
+
+  // Audit 2026-12-13 (W4-4): a folder picked in the chat header's
+  // drop-down closed whatever the one folder dialog was open for, when
+  // the daemon had listed the folder: "Save Prompt" went away, and the
+  // file a save of it had created stayed empty.
+  test('a folder picked in the chat header\'s drop-down leaves "Save Prompt" open beside it, and a save that is out goes on in the dialog', () => {
+    const page = makePage(PROMPT);
+    const {win, posted} = page;
+    const recent = ['/work/other', '/work/third'].map(path => ({path, ts: 1}));
+    send(win, {
+      type: 'configData',
+      config: {work_dir: WD, recent_work_dirs: recent},
+    });
+    const open = () => [
+      shows(win)[0],
+      byId(win, 'input-save-btn').getAttribute('aria-expanded'),
+    ];
+    // The folder is picked, then the dialog opens, then the daemon
+    // lists the folder.
+    pick(win, '/work/other');
+    openDialog(page);
+    answerWorkDirCheck(win, posted, '/work/other');
+    assert.deepStrictEqual(
+      open(),
+      [true, 'true'],
+      'BUG - the folder picked in the header closed "Save Prompt"',
+    );
+    // The folder is picked beside the open dialog, and listed while
+    // the dialog's save is out.
+    pick(win, '/work/third');
+    press(win, 'select');
+    answerWorkDirCheck(win, posted, '/work/third');
+    answerCreate(page);
+    assert.strictEqual(
+      ofType(posted, 'saveFile').length,
+      1,
+      'BUG - the file the save created is left empty',
+    );
+    assert.deepStrictEqual(open(), [true, 'true']);
+    answerWrite(page);
+    assert.deepStrictEqual(open(), [false, 'false']);
+    assert.ok(toast(win, 'prompt-saved'));
+  });
+
   test('an answer under another token is not the dialog\'s, and its "New Folder" still steps into the folder it made', () => {
     const page = saveDialog();
     const {win, posted} = page;
@@ -438,21 +587,27 @@ async function main() {
     assert.strictEqual(shows(win)[0], false);
   });
 
-  test('Cancel, the X, Escape and a press on the backdrop close the dialog, and an answer that arrives later does nothing', () => {
+  test('Cancel, the X, Escape in the dialog and a second press of the Save button close the dialog and hand the keyboard to that button, and an answer that arrives later does nothing', () => {
     const page = makePage(PROMPT);
     const {win, posted} = page;
-    const backdrop = new win.MouseEvent('mousedown', {bubbles: true});
+    const saveBtn = byId(win, 'input-save-btn');
     const closers = [
       () => press(win, 'cancel'),
       () => press(win, 'close'),
-      () => key(win, win.document.body, 'Escape'),
-      () => byId(win, 'folder-picker').dispatchEvent(backdrop),
+      () => key(win, part(win, 'file-name'), 'Escape'),
+      () => click(win, saveBtn),
     ];
     for (const close of closers) {
       openDialog(page);
       press(win, 'select');
+      part(win, 'file-name').focus();
       close();
       assert.strictEqual(shows(win)[0], false);
+      assert.deepStrictEqual(
+        [saveBtn.getAttribute('aria-expanded'), win.document.activeElement],
+        ['false', saveBtn],
+        'the button says so and has the keyboard',
+      );
       answerCreate(page);
       assert.deepStrictEqual(ofType(posted, 'saveFile'), [], 'none is written');
     }
@@ -474,6 +629,261 @@ async function main() {
     answerWrite(page);
     assert.strictEqual(shows(win)[0], false);
     assert.strictEqual(toast(win, 'prompt-saved'), null);
+    // The Save button is on show only while the composer has text: a
+    // dialog closed after the text went (the prompt was sent) hands the
+    // keyboard to the composer.
+    const inp = byId(win, 'task-input');
+    openDialog(page);
+    typeInto(win, inp, '');
+    part(win, 'file-name').focus();
+    press(win, 'cancel');
+    assert.deepStrictEqual(
+      [shows(win)[0], saveBtn.style.display, win.document.activeElement],
+      [false, 'none', inp],
+    );
+  });
+
+  test('the page beside the dialog stays in use: a press or an Escape outside it leaves it open, and an Escape in it closes it alone, not the promptlets panel open with it', () => {
+    const {win} = saveDialog();
+    const dialog = byId(win, 'folder-picker');
+    const tricks = byId(win, 'tricks-panel');
+    // The dialog's own edge was its backdrop once.
+    for (const el of [byId(win, 'output'), byId(win, 'task-input'), dialog]) {
+      for (const type of ['pointerdown', 'mousedown', 'click'])
+        el.dispatchEvent(new win.MouseEvent(type, {bubbles: true}));
+      assert.strictEqual(shows(win)[0], true, 'open after a press on ' + el.id);
+    }
+    assert.ok(key(win, win.document.body, 'Escape'), 'nothing takes the key');
+    assert.strictEqual(shows(win)[0], true);
+
+    click(win, byId(win, 'tricks-btn'));
+    assert.ok(tricks.classList.contains('open'), 'the promptlets panel opens');
+    part(win, 'file-name').focus();
+    assert.strictEqual(key(win, part(win, 'file-name'), 'Escape'), false);
+    assert.deepStrictEqual(
+      [shows(win)[0], tricks.classList.contains('open')],
+      [false, true],
+      'one Escape, one panel',
+    );
+    key(win, win.document.body, 'Escape');
+    assert.ok(!tricks.classList.contains('open'), 'the next closes the other');
+  });
+
+  test('there is one folder dialog: "Choose ..." of the chat header takes the open "Save Prompt" under the header, for the working directory; the save that was out goes on without the dialog, and a notification says how it ended', () => {
+    const page = saveDialog();
+    const {win, posted} = page;
+    const dialog = byId(win, 'folder-picker');
+    const saveBtn = byId(win, 'input-save-btn');
+    const file = WD + '/prompt.md';
+    const said = () =>
+      toast(win, 'prompt-saved').querySelector('.kiss-notification-message')
+        .textContent;
+    press(win, 'select');
+    pick(win, CHOOSE);
+    assert.deepStrictEqual(
+      [
+        shows(win)[0],
+        dialog.parentNode.id,
+        byId(win, 'folder-picker-title').textContent,
+        part(win, 'file').hidden,
+        saveBtn.getAttribute('aria-expanded'),
+      ],
+      [true, 'chat-panels', 'Open Folder as Working Directory', true, 'false'],
+    );
+    // Nobody cancelled the save: the file the daemon creates gets the
+    // prompt, under the save's token.  The dialog, the working
+    // directory's now, says nothing of it and stays.
+    answerCreate(page);
+    assert.deepStrictEqual(
+      ofType(posted, 'saveFile').map(m => [m.path, m.content, m.token]),
+      [[file, PROMPT, 'prompt:1']],
+    );
+    answerWrite(page);
+    assert.deepStrictEqual(
+      [said(), shows(win)],
+      ['Prompt saved to ' + file, [true, '', '']],
+    );
+    // And the Save button takes it back.
+    click(win, saveBtn);
+    assert.deepStrictEqual(
+      [shows(win)[0], dialog.parentNode.id, saveBtn.getAttribute('aria-expanded')],
+      [true, 'composer-panels', 'true'],
+    );
+    // A refusal that ends such a save is said too: no dialog is left to
+    // ask in whether to replace the file, or to show the refusal in.
+    const refusals = [
+      [() => answerCreate(page, TAKEN), TAKEN.error],
+      [() => (answerCreate(page), answerWrite(page, DISK_FULL)), DISK_FULL],
+    ];
+    for (const [refuse, error] of refusals) {
+      answerListing(win, posted, WD, '', []);
+      press(win, 'select');
+      pick(win, CHOOSE);
+      refuse();
+      assert.deepStrictEqual(
+        [said(), shows(win)],
+        ['Prompt not saved: ' + error, [true, '', '']],
+      );
+      click(win, saveBtn);
+    }
+    assert.strictEqual(
+      ofType(posted, 'saveFile').length,
+      2,
+      'a creation that is refused writes nothing',
+    );
+    // So is the connection that drops with the answer: the save ends,
+    // and the answer, were it to come, is nobody's.
+    answerListing(win, posted, WD, '', []);
+    press(win, 'select');
+    pick(win, CHOOSE);
+    for (const connected of [false, true])
+      send(win, {type: 'daemonStatus', connected});
+    assert.strictEqual(
+      said(),
+      'Prompt not saved: the connection to the server dropped. Save it again.',
+    );
+    answerCreate(page);
+    assert.strictEqual(ofType(posted, 'saveFile').length, 2);
+  });
+
+  test('a dialog open in the chat pane goes with its chat: another chat that takes the pane closes "Open Folder" and "Save Prompt", a save that was out is still written, on its machine, and a chat that comes back from a file keeps its dialog', () => {
+    const page = makePage(PROMPT, false);
+    const {win, posted} = page;
+    const tabId = readyTabId(posted);
+    const saveBtn = byId(win, 'input-save-btn');
+    pick(win, CHOOSE);
+    assert.strictEqual(shows(win)[0], true);
+    // A file takes the chat's place on a phone, and the chat comes back.
+    send(win, {
+      type: 'fileContent',
+      name: 'a.md',
+      path: WD + '/a.md',
+      content: '# a',
+      tabId,
+    });
+    assert.notStrictEqual(win._testApi.getActiveTabId(), tabId);
+    clickTab(win, tabId);
+    assert.strictEqual(shows(win)[0], true, 'the same chat: its dialog stays');
+    // Another chat: "Select Folder" there would give IT the folder.
+    const {second} = twoTabs(win);
+    assert.strictEqual(shows(win)[0], false, 'closed with the chat that asked');
+    assert.deepStrictEqual(ofType(posted, 'pickWorkDir'), []);
+
+    // "Save Prompt" of a chat whose tasks run on gpu-box, its save out.
+    clickTab(win, tabId);
+    send(win, {type: 'machines', machines: MACHINES, checkedAt: 1});
+    send(win, {type: 'tabMachine', tabId, machine: BOX});
+    send(win, {type: 'machineWorkDirs', machine: BOX, workDir: '/srv/proj'});
+    click(win, saveBtn);
+    answerListing(win, posted, '/srv/proj', BOX, []);
+    press(win, 'select');
+    clickTab(win, second);
+    assert.deepStrictEqual(
+      [shows(win)[0], saveBtn.getAttribute('aria-expanded')],
+      [false, 'false'],
+    );
+    // The other chat is this machine's, and so is its "Open Folder".
+    pick(win, CHOOSE);
+    assert.strictEqual(
+      byId(win, 'folder-picker-title').textContent,
+      'Open Folder as Working Directory',
+    );
+    answerCreate(page);
+    const write = answerWrite(page);
+    assert.deepStrictEqual(
+      [write.machine, write.path, write.content, write.tabId],
+      [BOX, '/srv/proj/prompt.md', PROMPT, tabId],
+      'written for the chat that saved it, not the one on screen',
+    );
+    assert.deepStrictEqual(
+      [
+        toast(win, 'prompt-saved').querySelector('.kiss-notification-message')
+          .textContent,
+        shows(win)[0],
+      ],
+      ['Prompt saved to /srv/proj/prompt.md', true],
+      'said, and the dialog of the chat on screen stays',
+    );
+  });
+
+  test('on a phone the dialog stays its chat\'s under a file that takes the chat\'s place: "Save" and "Select Folder" pressed there, and a save that goes on without the dialog, name that chat, not the file; a chat closed in another window takes its dialog with it', () => {
+    const page = makePage(PROMPT, false);
+    const {win, posted} = page;
+    const tabId = readyTabId(posted);
+    const {second} = twoTabs(win);
+    // The daemon lists both chats: one it lists no more is closed.
+    sendTabsState(win, [{tabId}, {tabId: second}]);
+    clickTab(win, tabId);
+    // "Save Prompt" of the chat, and a file in the chat's place.
+    openDialog(page);
+    send(win, {
+      type: 'fileContent',
+      name: 'a.md',
+      path: WD + '/a.md',
+      content: '# a',
+      tabId,
+    });
+    const fileTab = win._testApi.getActiveTabId();
+    assert.notStrictEqual(fileTab, tabId);
+    press(win, 'select');
+    const created = answerCreate(page);
+    const written = answerWrite(page);
+    assert.deepStrictEqual(
+      [created.tabId, written.tabId, shows(win)[0]],
+      [tabId, tabId, false],
+      'created and written for the chat that saves it',
+    );
+    // Its save out, the file, then the other chat: the save goes on
+    // without the dialog, still the first chat's.
+    clickTab(win, tabId);
+    openDialog(page);
+    press(win, 'select');
+    clickTab(win, fileTab);
+    clickTab(win, second);
+    assert.strictEqual(shows(win)[0], false);
+    answerCreate(page);
+    assert.strictEqual(answerWrite(page).tabId, tabId);
+    // "Open Folder" of the chat, accepted under the file.
+    clickTab(win, tabId);
+    pick(win, CHOOSE);
+    answerListing(win, posted, WD, '', []);
+    clickTab(win, fileTab);
+    press(win, 'select');
+    assert.deepStrictEqual(
+      plain(ofType(posted, 'pickWorkDir').map(m => [m.tabId, m.workDir])),
+      [[tabId, WD]],
+      'the folder of the chat that asked',
+    );
+    // The chat is closed in another window while the file is in its
+    // place: its dialog goes with it, and the chat that comes back
+    // finds none to give it a folder.
+    clickTab(win, tabId);
+    pick(win, CHOOSE);
+    answerListing(win, posted, WD, '', []);
+    clickTab(win, fileTab);
+    sendTabsState(win, [{tabId: second}]);
+    assert.strictEqual(shows(win)[0], false, 'closed with its chat');
+    clickTab(win, second);
+    assert.deepStrictEqual(
+      [shows(win)[0], ofType(posted, 'pickWorkDir').length],
+      [false, 1],
+    );
+    // So does the last chat, its save out: the prompt is still written.
+    openDialog(page);
+    typeInto(win, part(win, 'file-name'), 'last.md');
+    press(win, 'select');
+    clickTab(win, fileTab);
+    sendTabsState(win, []);
+    assert.strictEqual(shows(win)[0], false);
+    answerCreate(page);
+    assert.deepStrictEqual(
+      [
+        answerWrite(page).tabId,
+        toast(win, 'prompt-saved').querySelector('.kiss-notification-message')
+          .textContent,
+      ],
+      [second, 'Prompt saved to ' + WD + '/last.md'],
+    );
   });
 
   test('no page left an exception uncaught', () => {

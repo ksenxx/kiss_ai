@@ -151,7 +151,7 @@ def _hoist(value: Any, nested_key: str) -> Any:
 
 
 def _terminal_response_error(
-    status: str, reason: str, message: str, code: str | None, text: str = ""
+    status: str, reason: str, message: str, code: str | int | None, text: str = ""
 ) -> KISSError:
     """Return the error for a terminal ``failed`` / ``incomplete`` response.
 
@@ -484,6 +484,7 @@ class OpenAICompatibleModel2(OpenAICompatibleBase):
         model_config: dict[str, Any] | None = None,
         token_callback: TokenCallback | None = None,
         thinking_callback: ThinkingCallback | None = None,
+        registered: dict[str, Any] | None = None,
     ):
         """Initialize a Responses-API-targeting OpenAI-compatible model.
 
@@ -498,6 +499,8 @@ class OpenAICompatibleModel2(OpenAICompatibleBase):
             token_callback: Called with each streamed text token.
             thinking_callback: Called with ``True`` when a reasoning block
                 starts and ``False`` when it ends.
+            registered: The registry as the ``model`` factory read it (see
+                :class:`OpenAICompatibleBase`); read when needed, if omitted.
         """
         super().__init__(
             model_name,
@@ -506,6 +509,7 @@ class OpenAICompatibleModel2(OpenAICompatibleBase):
             model_config=model_config,
             token_callback=token_callback,
             thinking_callback=thinking_callback,
+            registered=registered,
         )
         self._pending_function_calls: list[dict[str, str]] = []
         # The request sent last, kept where a keep-alive ping may re-send it
@@ -2101,10 +2105,18 @@ class OpenAICompatibleModel2(OpenAICompatibleBase):
             for idx, slot in tool_calls.items()
             if str(slot.get("id", ""))
         }
+        terminal_call_ids: set[str] = set()
         for final_tc in final_tool_calls:
             iid = final_tc.get("item_id", "")
             fcid = final_tc.get("id", "")
             fname = final_tc.get("name", "")
+            if fcid and fcid in terminal_call_ids:
+                # Folded into the slot of the first, the two would reach
+                # the caller as one call with the second's name.
+                raise KISSError(
+                    f"Responses API returned function_call with a duplicate call_id: {final_tc!r}"
+                )
+            terminal_call_ids.add(fcid)
             if iid and iid in item_to_idx:
                 idx = item_to_idx[iid]
             elif fcid and fcid in call_id_to_idx:
@@ -2222,17 +2234,18 @@ class OpenAICompatibleModel2(OpenAICompatibleBase):
         )
 
     @staticmethod
-    def _failure_code(carrier: Any) -> str | None:
+    def _failure_code(carrier: Any) -> str | int | None:
         """Return the provider's error code *carrier* reports, if any.
 
         Args:
             carrier: As for :meth:`_failure_detail`: a failed response
                 carries ``error.code``, the stream's bare ``error`` event
-                its ``code`` directly.
+                its ``code`` directly.  OpenAI's code is a string, a
+                gateway's the number of the upstream HTTP status.
         """
         err = _get_attr_or_key(carrier, "error")
         code = _get_attr_or_key(err, "code") or _get_attr_or_key(carrier, "code")
-        return code if isinstance(code, str) else None
+        return code if isinstance(code, (str, int)) else None
 
     @classmethod
     def _response_has_message_text(cls, response: Any) -> bool:
@@ -2424,11 +2437,24 @@ class OpenAICompatibleModel2(OpenAICompatibleBase):
 
         content, raw_tool_calls, response, order = self._request_response(kwargs)
 
+        # A call_id names one call of the conversation: a repeated one is
+        # refused here, before the caller runs the calls, not by the next
+        # request's validation, after they ran.
+        seen_call_ids = {
+            item.get("call_id")
+            for item in self.conversation
+            if isinstance(item, dict) and item.get("type") == "function_call"
+        }
         for tc in raw_tool_calls:
             if not tc.get("id"):
                 raise KISSError(f"Responses API returned function_call without call_id: {tc!r}")
             if not tc.get("name"):
                 raise KISSError(f"Responses API returned function_call without name: {tc!r}")
+            if tc["id"] in seen_call_ids:
+                raise KISSError(
+                    f"Responses API returned function_call with a duplicate call_id: {tc!r}"
+                )
+            seen_call_ids.add(tc["id"])
 
         function_calls = self._build_function_calls(raw_tool_calls)
 
@@ -2477,10 +2503,11 @@ class OpenAICompatibleModel2(OpenAICompatibleBase):
                 for item in raw_items
                 if isinstance(item, dict) and item.get("type") == "function_call"
             }
+            # Real ids only: a blank one is shared by every call without one.
             existing_item_ids = {
-                item.get("id")
+                item["id"]
                 for item in raw_items
-                if isinstance(item, dict) and item.get("type") == "function_call"
+                if isinstance(item, dict) and item.get("type") == "function_call" and item.get("id")
             }
             item_output_indexes = order.item_indexes
             combined: list[tuple[int, int, dict[str, Any]]] = []

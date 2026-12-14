@@ -98,9 +98,9 @@ may override the values the pseudocode names.  The official
 ``optimize`` has no default budget and requires a stopping condition; a
 task that names none gets ten validation passes of metric calls.
 
-The run is on the caller's model and the toolset is the full one, as
-for ``/discover``.  The reflection model is the model the run is on
-unless the task names another.
+The run is on the caller's model and the toolset is the full one.
+The reflection model is the model the run is on unless the task names
+another.
 
 Three ways to run it::
 
@@ -126,7 +126,7 @@ from typing import Any
 
 from kiss.agents.seas.base.base_sea import BaseSea
 from kiss.agents.sorcar.agent_dispatch import _parent_model_config
-from kiss.agents.sorcar.sorcar_agent import _attribute_side_call_usage, side_call_binding
+from kiss.agents.sorcar.sorcar_agent import _attribute_side_agent_usage, side_call_binding
 from kiss.core.kiss_agent import KISSAgent
 from kiss.core.kiss_error import ModelRefusalError, OutputCapError
 from kiss.server.agent_state import current_agent
@@ -443,9 +443,9 @@ def reflect(text_file: str, records_file: str, new_text_file: str, model: str = 
     except (ModelRefusalError, OutputCapError) as error:
         reply, ended = error.text, error.stop_reason
     finally:
-        _attribute_side_call_usage(
-            caller, name, reflector.budget_used, reflector.total_tokens_used, binding
-        )
+        # Filed under the model that ran it: a refused call is made once
+        # more on the refusal fallback model of the settings.
+        _attribute_side_agent_usage(caller, name, reflector, binding)
     text = proposal(reply, ended in OUTPUT_LIMIT_STOPS)
     if not text and ended:
         return f"no proposal: the reply was refused or cut short ({ended})"

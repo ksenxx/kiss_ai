@@ -12,9 +12,8 @@ only reads between requests, and the websockets sync client pauses
 its reader once 16 frames are queued: from then on the pongs of the
 socket's own keepalive pings went unread and the keepalive closed the
 socket after four idle minutes.  The next request (a history fetch,
-a ping, the chat drop-down's focus) failed, the machine backed off as
-unreachable and, for an SSH machine, the tunnel every running tab's
-stream shares was closed under them.
+a ping, the chat drop-down's focus) failed and the machine backed off
+as unreachable.
 
 Both halves of the fix run against a real in-process daemon whose
 watchdog ticks every 50 ms and a link whose keepalive runs every
@@ -23,8 +22,11 @@ watchdog ticks every 50 ms and a link whose keepalive runs every
 * the request socket has no queue limit, so an idle link sees more
   heartbeats than that limit and still answers the next request;
 * a socket the daemon closed meanwhile is replaced by a fresh one
-  within the same request, without the back-off that would have
-  closed an SSH machine's tunnel.
+  within the same request, without the back-off that fails every
+  other request to the machine meanwhile.
+
+The daemon has a remote password (a machine is added with it) and the
+link is the encrypted, signed channel a registered machine gets.
 """
 
 from __future__ import annotations
@@ -94,7 +96,10 @@ class TestMachineLinkIdleHeartbeats(TestCase):
         self._thread.start()
         asyncio.run_coroutine_threadsafe(self.server.start_async(), self.loop).result(60)
         mach.save_machines([])
-        self.machine = mach.add_machine("box", f"https://127.0.0.1:{self.port}", "")
+        vc.save_config({"remote_password": "pw-box"})
+        self.machine = mach.add_and_introduce(
+            "box", f"https://127.0.0.1:{self.port}", "pw-box",
+        ).machine
         self.link = mach.link_for(self.machine)
 
     def tearDown(self) -> None:
@@ -152,8 +157,7 @@ class TestMachineLinkIdleHeartbeats(TestCase):
             self.assertLess(time.monotonic(), deadline, "the link's socket never saw the close")
             time.sleep(0.05)
         # The same request succeeds over a fresh socket; the machine is
-        # not written off (no back-off), so an SSH tunnel would have
-        # stayed open under a running tab's stream.
+        # not written off (no back-off).
         self.assertEqual(self.link.request({"type": "ping"}, "pong")["type"], "pong")
         self.assertIsNot(self.link._ws, socket_before)
         self.assertEqual(self.link._health.retry_at, 0.0)

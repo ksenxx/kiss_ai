@@ -3,7 +3,8 @@
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
 
-// A promptlet Add waits for the daemon's `tricksData` confirmation (or
+// A promptlet Add waits for its answer: from a daemon that sends no
+// result of its own (an older one), the `tricksData` confirmation (or
 // its `error` rejection).  An outage swallows that reply, and before
 // the fix the wait stayed armed across the reconnect: the NEXT
 // unaddressed `error` of the session — an update failure, an unknown
@@ -41,10 +42,17 @@ function dropAndReconnect(win) {
   send(win, {type: 'daemonStatus', connected: true});
 }
 
+// The list of such a daemon, as it answers the page's `ready`: it says
+// nothing of results, so its lists and its errors that name no command
+// are the answers to an add.
+function olderDaemonList(win, tricks) {
+  send(win, {type: 'tricksData', tricks, userCount: tricks.length});
+}
+
 function testOutageDropsThePendingAdd() {
   const {win, posted} = makePage();
   const doc = win.document;
-  win.__TRICKS__ = ['Alpha promptlet'];
+  olderDaemonList(win, ['Alpha promptlet']);
   doc.getElementById('tricks-btn').click();
 
   submitAdd(win, 'Delta promptlet');
@@ -158,7 +166,7 @@ function testRejectionStillShowsWithoutOutage() {
   // shown under the box when no outage intervened.
   const {win} = makePage();
   const doc = win.document;
-  win.__TRICKS__ = [];
+  olderDaemonList(win, []);
   doc.getElementById('tricks-btn').click();
   submitAdd(win, 'Echo promptlet');
   const duplicate = 'That promptlet is already in MY_INJECTION.md';

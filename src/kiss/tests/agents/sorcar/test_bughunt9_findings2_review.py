@@ -132,13 +132,11 @@ class TestWindowsCompatibility:
         proc = subprocess.run(
             [sys.executable, "-c", (
                 "from kiss.agents.sorcar.mcp_servers import ("
-                "MCPServerConfig, save_mcp_server, load_mcp_servers, "
-                "remove_mcp_server)\n"
+                "MCPServerConfig, save_mcp_server, load_mcp_servers)\n"
                 f"wd = {str(work_dir)!r}\n"
                 "save_mcp_server(MCPServerConfig(name='winsrv', "
                 "command='echo'), 'project', wd)\n"
                 "assert 'winsrv' in load_mcp_servers(wd)\n"
-                "assert remove_mcp_server('winsrv', wd)\n"
                 "print('WINDOWS-OK')\n"
             )],
             capture_output=True, text=True, timeout=180, env=env,

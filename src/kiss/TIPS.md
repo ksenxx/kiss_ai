@@ -8,7 +8,7 @@ If the Update button in settings fails, run the full installation command again.
 curl -fsSL https://raw.githubusercontent.com/ksenxx/kiss_ai/main/scripts/install.sh | bash
 ```
 
-If you have `Claude Code` or `Codex` subscription and if they are already authenticated, you will see `cc/*` or `codex/*` models in the model picker.  You can use them to get started quickly without API keys, but API keys with the `bestrouter` model are highly recommended for serious work. For simplicity, you should get an `openrouter` API key and select `ksrouter` in the model picker. 
+If you have `Claude Code` or `Codex` subscription and if they are already authenticated, you will see `cc/*` or `codex/*` models in the model picker.  You can use them to get started quickly without API keys, but API keys with the `bestrouter` model are highly recommended for serious work. For simplicity, you should get an `openrouter` API key. 
 
 For **enterprise and team support**, please contact [kisssorcar@gmail.com](kisssorcar@gmail.com). 
 
@@ -60,9 +60,9 @@ You can ask a question about the current task or the last task by prefixing the 
 2. **As a command.** Prefix a single task: `/autorouter add a --json flag to the export command and cover it with tests`. Run `/autorouter help` or `/bestrouter help` to print what each does.
 3. **From a running agent or a Python script.** `run_agent(agent="autorouter", task="...")` or `run_agent(agent="bestrouter", task="...")`.
 
-**What `autorouter` does.** Frontier models cost 40 to 100 times more per token than small models, while most agent tokens go to exploration, file reads, test output, and mechanical edits that a small model handles as well. `autorouter` splits the task into units of work that each have a mechanical acceptance check, classifies every unit into a `small`, `medium`, or `frontier` tier with the cheap non-generative `decide` tool, dispatches each unit to the cheapest model of that tier that your installation can run, verifies the result through the acceptance check, and escalates one tier up on a verified failure. Its objective is cost per accepted task, not cost per token. Every routing decision is appended to the ledger `~/{{HOME_DIR}}/MODEL_DECISIONS.md`, and `/rsi7d all` refreshes the router's per-model cost, speed, and reliability evidence from your own task history into `~/{{HOME_DIR}}/AUTOROUTER.md`, which the router reads on every run.
+**What `autorouter` does.** Frontier models cost 40 to 100 times more per token than small models, while most agent tokens go to exploration, file reads, test output, and mechanical edits that a small model handles as well. `autorouter` splits the task into units of work that each have a mechanical acceptance check, classifies every unit into a `small`, `medium`, or `frontier` tier with the cheap non-generative `decide` tool, dispatches each unit to the cheapest model of that tier that your installation can run, verifies the result through the acceptance check, and escalates one tier up on a verified failure. Its objective is cost per accepted task, not cost per token. Every routing decision is appended to the ledger `~/{{HOME_DIR}}/MODEL_DECISIONS.md`, and the router reads per-model cost, speed, and reliability evidence from `~/{{HOME_DIR}}/AUTOROUTER.md` on every run when that file exists.
 
-**What `bestrouter` does.** It answers simple questions and queries on `claude-opus-5-5-medium`, writes the documents, reports and results a human reads (the final summary included) on `gemini-4-neon-high`, and runs every other task, including software development, on `claude-fable-5-2-xhigh`, then dispatches `gpt-6-astra-high` through a non-blocking `run_agent` for a read-only review and debugging pass over that work, on at most 75% of the task budget. Use it when quality matters more than cost; it needs `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `GEMINI_API_KEY`, or `OPENROUTER_API_KEY`, set in Settings.
+**What `bestrouter` does.** It answers simple questions and queries on `claude-opus-5-5-medium`, writes the documents, reports and results a human reads (the final summary included) on `gemini-4-neon-high`, and runs every other task, including software development, on `claude-fable-5-2-xhigh`, then dispatches `gpt-6.3-astra-high` through a non-blocking `run_agent` for a read-only review and debugging pass over that work, on at most 75% of the task budget. Use it when quality matters more than cost; it needs `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `GEMINI_API_KEY`, or `OPENROUTER_API_KEY`, set in Settings.
 
 
 # Tip
@@ -70,10 +70,6 @@ You can ask a question about the current task or the last task by prefixing the 
 ## Sorcar Extension Agents (SEAs)
 
 A **Sorcar Extension Agent (SEA)** is a Python file that defines one `BaseSea` subclass, a complete custom agent: its methods (`settings`, `prompt`, `system_prompt`, `tools` and the two call hooks) compute the run's settings, task prompt, system prompt, model, budget, tools, and safety hooks. Pass the file's path as `sea_path` to `sorcar.run()` and the daemon executes it on every run. All third-party agents, such as the Slack and Gmail agents, are implemented in {{PRODUCT_NAME}} as SEAs. See the "Sorcar Extension Agents (SEAs)" section in `README.md` for a full example, and the detailed SEA guide at <https://github.com/ksenxx/kiss_ai/blob/main/src/kiss/server/README.md>.
-
-# Tip
-
-**Recursive self improvement (RSI)** of a SEA is enabled based on past trajectories of the SEA.  Run `/rsi7d <SEA_NAME> [<SEA_NAME> ...]` to self improve those SEAs from their trajectories of the last 7 days, `/rsi7d all` for every indexed SEA, or `/rsi7d --seas-dir <folder> [<SEA_NAME> ...]` for the SEAs of your own folder (one listed in `~/{{HOME_DIR}}/SEAS.md`, for instance): the tools mine and patch only the SEAs in that scope.  Free-form instructions may follow the scope.  `/rsi7d all` also covers KISS Sorcar itself (its system prompt `src/kiss/SYSTEM.md`, your `~/{{HOME_DIR}}/AGENTS.md`, and its code): changes to Sorcar itself are made only after it asks you for permission in the chat, unless your task text already grants it, e.g. `/rsi7d all, you may modify KISS Sorcar itself without asking`.
 
 # Tip
 
@@ -112,7 +108,7 @@ While a spoken task is running, you can also steer it and ask for its status usi
 
 Go to the Settings panel and open **Access my machine from the Internet**. Sign in with Google or Okta there; nothing is published until you do. Then pick a tunneling mode (the free Cloudflare tunnel is the default; the others are a Cloudflare tunnel of your own, Tailscale Funnel and the KISS tunnel server) and copy the URL shown. With the free Cloudflare tunnel, this URL contains a message showing the latest cloudflared URL where you can find the {{PRODUCT_NAME}} web app; with any other tunneling mode it is the web app's own address. Send the URL to your mobile device: you can SMS, Slack, or email it. View or set the remote password in the same subpanel.
 
-Open the URL in a browser on the mobile device and sign in with the same Google or Okta account, or enter your remote password. You will see the same chat interface as on your desktop.
+Open the URL in a browser on the mobile device and enter your remote password. You will see the same chat interface as on your desktop.
 
 On a phone the four desktop panes are four screens: swipe left or right to move between your chats, the chat, the open file, and the Task Info panel. The file screen is skipped while no file is open.
 
@@ -145,26 +141,6 @@ sorcar-docker
 ```
 
 It runs {{PRODUCT_NAME}} in a Docker container and serves the web app at `https://localhost:8787` on the host machine (the certificate is self-signed; accept it once or install `/ca.crt`). The web app password is printed in `docker logs`, or set `KISS_WEB_PASSWORD` before running it.
-
-# Tip
-
-## AI Discovery and Auto Research
-
-All you need to do is use a variant of the following prompt with {{PRODUCT_NAME}} (the `/discover` command runs the AI discovery loop):
-
-```
-/discover Can you AI discover the lightest and fastest AI model that will give >95% accuracy and recall on the data at \<</path/to/data>> at the cost of $0.25 per query?  Use 'modal' CLI to train your models on GPUs and evaluate if needed. Your total budget for Modal.com is $1,000. Experiment with a smaller data subset and fewer model parameters to run experiments quickly, then extrapolate. Do not STOP until you reach the goals. Create a detailed report.
-```
-
-# Tip
-
-## AI Optimization of Software and AI Systems
-
-All you need to do is use a variant of the following prompt with {{PRODUCT_NAME}} (the `/discover` command runs the AI discovery loop):
-
-```
-/discover Can you run the command \<<command>> in the background and monitor its output in real time to optimize the code at \<<folder_name_or_url>> for the following metrics: \<<speed, accuracy, recall, cost>>. Then use AI discovery to optimize.  You may add diagnostic code that prints metrics, such as running time, at a finer granularity.  Don't forget to remove the diagnostic code after optimization is complete. You MUST NOT STOP until the metrics achieve the following values: \<<give_concrete_values_for_metrics>>. Create a report.
-```
 
 # Tip
 

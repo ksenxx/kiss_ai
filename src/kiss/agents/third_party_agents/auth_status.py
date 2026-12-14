@@ -17,13 +17,16 @@ therefore runs this module as a short-lived subprocess::
 which prints one JSON array on stdout, one object per channel::
 
     {"name": "slack", "label": "Slack", "authenticated": true, "error": "",
-     "gateway": true}
+     "gateway": true, "accounts": ["default", "learningsystems"]}
 
+``accounts`` names the accounts of the channel that are signed in
+(:mod:`.channel_accounts`; a channel is connected when one is).
 :func:`probe_statuses` runs that subprocess and parses its answer; it
 serves the sidebar's Connectors panel and the ``/recommendations`` agent.
 The panel's Disconnect button runs the module the same way with
-``--disconnect <channel>`` (:func:`disconnect`), which forgets that
-channel's sign-in on this machine.
+``--disconnect <channel> [<account>]`` (:func:`disconnect`), which
+forgets the sign-in of that account of the channel (``default`` when
+none is named) on this machine.
 
 Channels are probed concurrently, each with a deadline: a channel whose
 constructor hangs (a network call, a stuck bridge) is reported with
@@ -64,14 +67,22 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any
 
 from kiss.agents.sorcar.agent_dispatch import available_channels
-from kiss.agents.third_party_agents import _google_oauth
-from kiss.agents.third_party_agents._channel_agent_utils import BaseChannelAgent
-from kiss.core import guard_proxy, guest, user_context
+from kiss.agents.sorcar.channel_workspace import use_workspace
+from kiss.agents.third_party_agents import _google_oauth, channel_accounts
+from kiss.agents.third_party_agents._channel_agent_utils import (
+    BaseChannelAgent,
+    ChannelConfig,
+    NotDone,
+    config_lock_path,
+    delete_named_account,
+)
+from kiss.core import guard_proxy, guest, singularity, user_context
 from kiss.core.config import kiss_home
 from kiss.core.user_context import UserContext
 
@@ -82,6 +93,16 @@ logger = logging.getLogger(__name__)
 _GUEST_USER = "KISS_GUEST_USER"
 _GUEST_HOME = "KISS_GUEST_HOME"
 
+# The servers this installation names for the connectors in place of the
+# services' own (a test names local ones).  A guest's subprocess asks the
+# servers the daemon asks: these are told to it beside what every helper
+# is told of the daemon's environment (:func:`kiss.core.guest.helper_env`).
+_ENDPOINTS = (
+    "DISCORD_API_BASE", "DISCORD_OAUTH_BASE", "GITHUB_OAUTH_BASE", "GOOGLE_API_BASE",
+    "GOOGLE_OAUTH_BASE", "KISS_SLACK_BASE_URL", "LINE_API_BASE", "MSTEAMS_LOGIN_BASE",
+    "TWITCH_OAUTH_BASE", "ZALO_API_BASE",
+)
+
 # Per-run deadline for the whole probe; channels still running when it
 # expires are reported as unknown.
 PROBE_TIMEOUT_SECONDS = 20.0
@@ -90,22 +111,36 @@ PROBE_TIMEOUT_SECONDS = 20.0
 # channels after PROBE_TIMEOUT_SECONDS by itself).
 PROBE_PROCESS_TIMEOUT_SECONDS = 45.0
 
+_MODULE = "kiss.agents.third_party_agents.auth_status"
 
-def _run_module(*args: str) -> Any:
-    """Run this module as a subprocess and return the JSON of its last output line.
+
+def _run_module(
+    *args: str, module: str = _MODULE, timeout: float = PROBE_PROCESS_TIMEOUT_SECONDS,
+) -> Any:
+    """Run a connector helper module as a subprocess and return the JSON of its last output line.
 
     The subprocess is a helper of the daemon working on the store of
-    whoever is current (module docstring).
+    whoever is current (module docstring).  Its environment is a
+    helper's (:func:`kiss.core.guest.helper_env`) with the servers the
+    daemon's environment names for the connectors (:data:`_ENDPOINTS`).
+    Python is started with ``-P``: it then takes no code from the folder
+    the daemon runs in, which may be one a guest's programs write to (a
+    work folder shared with the guest).
 
     Args:
         *args: The command-line arguments (none: the status probe).
+        module: The module to run: this one, or another whose ``main``
+            starts with :func:`helper_context`
+            (:mod:`kiss.agents.third_party_agents.recent_messages`).
+        timeout: Seconds the subprocess may take.
 
     Raises:
         OSError, subprocess.TimeoutExpired, ValueError, IndexError: The
-            subprocess did not start, did not finish in
-            :data:`PROBE_PROCESS_TIMEOUT_SECONDS`, or printed no JSON.
+            subprocess did not start, did not finish in *timeout*
+            seconds, or printed no JSON.
     """
     env = guest.helper_env()
+    env.update({name: os.environ[name] for name in _ENDPOINTS if name in os.environ})
     for_guest = []
     ctx = user_context.current()
     if ctx is not None:
@@ -113,10 +148,10 @@ def _run_module(*args: str) -> Any:
         env[_GUEST_USER], env[_GUEST_HOME] = ctx.user, str(ctx.home)
     with guest.helper():
         proc = subprocess.run(
-            [sys.executable, "-m", "kiss.agents.third_party_agents.auth_status", *for_guest, *args],
+            [sys.executable, "-P", "-m", module, *for_guest, *args],
             stdin=subprocess.DEVNULL,
             capture_output=True,
-            timeout=PROBE_PROCESS_TIMEOUT_SECONDS,
+            timeout=timeout,
             check=False,
             env=env,
         )
@@ -138,23 +173,24 @@ def probe_statuses() -> list[dict[str, Any]]:
     return data if isinstance(data, list) else []
 
 
-def disconnect(name: str) -> str:
-    """Forget channel *name*'s sign-in on this machine, in a subprocess.
+def disconnect(name: str, account: str = channel_accounts.DEFAULT) -> str:
+    """Forget the sign-in of one account of channel *name* on this machine, in a subprocess.
 
     Building the channel's agent means heavy imports, so the daemon
     runs :func:`disconnect_channel` the way it runs the probe.
 
     Args:
         name: The channel name, e.g. ``"slack"``.
+        account: The account, as the probe's ``accounts`` names it.
 
     Returns:
         ``""`` when the sign-in is forgotten, else why it is not.
     """
     try:
-        answer = _run_module("--disconnect", name)
+        answer = _run_module("--disconnect", name, account)
         return str(answer["error"])
     except (OSError, subprocess.TimeoutExpired, ValueError, LookupError, TypeError):
-        logger.warning("disconnecting %s failed", name, exc_info=True)
+        logger.warning("disconnecting %s (%s) failed", name, account, exc_info=True)
         return "the disconnect did not finish"
 
 
@@ -261,37 +297,236 @@ def vault_services() -> set[str] | None:
         return None
 
 
+def _channel_name(module: Any) -> str:
+    """Return the channel name of a channel module (``telegram`` for ``...telegram_sea``)."""
+    return str(module.__name__).rpartition(".")[2].removesuffix("_sea")
+
+
+def _root_service(module: Any) -> str:
+    """Return the vault service of the default account of *module*'s channel."""
+    name = _channel_name(module)
+    return getattr(module, "_SERVICE", None) or _MUSE_SERVICES.get(name, name)
+
+
+def _account_service(module: Any, account: str) -> str:
+    """Return the vault service of *account* of *module*'s channel.
+
+    ``<root>-<account>`` (:func:`.channel_accounts.service`), or what a
+    module that names its accounts' services itself says (Slack's
+    ``_muse_service``).
+    """
+    own_service = getattr(module, "_muse_service", None)
+    if callable(own_service):
+        return str(own_service(account))
+    return channel_accounts.service(_root_service(module), account)
+
+
+def account_path(module: Any, *parts: str) -> Path | None:
+    """Return the path of a file or folder of the bound account of *module*'s channel.
+
+    Args:
+        module: A channel module (``..._sea``).
+        *parts: The names from the account's folder down to the file;
+            none for the folder itself.
+
+    Returns:
+        The path in the folder of the module's ``_config`` file or of a
+        Google service's sign-in record (:func:`.channel_accounts.path`
+        from the channel's folder), or ``None`` for a module that keeps
+        its accounts itself (Slack).
+
+    Raises:
+        ValueError: When a link is on the way to the path
+            (:func:`.channel_accounts.path`); the text is for the user.
+    """
+    config = getattr(module, "_config", None)
+    if isinstance(config, ChannelConfig):
+        return config.account_path(*parts)
+    service = getattr(module, "_SERVICE", None)
+    if service in _google_oauth.SCOPES:
+        return channel_accounts.path(_google_oauth.service_dir(service), *parts)
+    return None
+
+
+def _own_accounts(module: Any) -> list[str] | None:
+    """Return the accounts *module* keeps itself (its ``accounts()``), else ``None``.
+
+    Args:
+        module: A channel agent module; Slack's names its workspaces.
+
+    Returns:
+        The names its ``accounts()`` lists, or ``None`` when it has none.
+    """
+    own: Callable[[], Iterable[object]] | None = getattr(module, "accounts", None)
+    return [str(account) for account in own()] if callable(own) else None
+
+
+def _account_names(module: Any) -> list[str]:
+    """Return the accounts *module*'s channel may be signed in with, ``default`` first.
+
+    A module that keeps its accounts itself names them with its
+    ``accounts()`` (Slack's workspaces); every other channel has
+    ``default`` and the named accounts that have a folder or a vault
+    entry (:func:`.channel_accounts.named`).  Whether an account is
+    signed in is :func:`_signed_in`'s question.
+    """
+    own = _own_accounts(module)
+    if own is not None:
+        names = sorted(own)
+    else:
+        with use_workspace(channel_accounts.DEFAULT):
+            channel_dir = account_path(module)
+        root = _root_service(module)
+        names = channel_accounts.named(channel_dir, root) if channel_dir else []
+    return [channel_accounts.DEFAULT, *(n for n in names if n != channel_accounts.DEFAULT)]
+
+
+def _agent(agent_cls: type[BaseChannelAgent], account: str) -> BaseChannelAgent:
+    """Build the agent of *account* of a channel; the caller is bound to that account.
+
+    An agent class that takes ``workspace`` (Slack's, whose default is
+    its ``default`` workspace) is given the account; every other one
+    takes the account it is built in.
+    """
+    if "workspace" in inspect.signature(agent_cls).parameters:
+        return agent_cls(workspace=account)
+    return agent_cls()
+
+
+def _signed_in(
+    agent_cls: type[BaseChannelAgent], account: str, enrolled: set[str] | None
+) -> bool:
+    """Return whether *account* of *agent_cls*'s channel is signed in.
+
+    The agents are built with Muse-auth off (see ``main``), so a sign-in
+    the vault holds is recognised here, by the account's vault service
+    (:func:`_account_service`).  A Google sign-in is its record file plus
+    its vault entry: an entry alone may be the leftover of an older install.
+    """
+    module = sys.modules[agent_cls.__module__]
+    root = _root_service(module)
+    with use_workspace(account):
+        if root in _google_oauth.SCOPES:
+            in_vault = enrolled is not None and _google_oauth.in_vault(root)
+        else:
+            in_vault = enrolled is not None and _account_service(module, account) in enrolled
+        return in_vault or bool(_agent(agent_cls, account)._is_authenticated())
+
+
+def _config_paths(module: Any) -> list[Path]:
+    """Return the paths of the config files of the bound account of *module*'s channel.
+
+    Raises:
+        ValueError: When a link is on the way to a config file of the account.
+    """
+    return [value.path for value in vars(module).values() if isinstance(value, ChannelConfig)]
+
+
+def _stored(
+    agent_cls: type[BaseChannelAgent], account: str, enrolled: set[str] | None
+) -> bool:
+    """Return whether a sign-in of *account* of *agent_cls*'s channel is stored on this machine.
+
+    A config file of it is on disk (:func:`_config_paths`), or the
+    account is signed in (:func:`_signed_in`).
+    """
+    with use_workspace(account):
+        on_disk = any(path.exists() for path in _config_paths(sys.modules[agent_cls.__module__]))
+    return on_disk or _signed_in(agent_cls, account, enrolled)
+
+
+def agent_accounts(
+    agent_cls: type[BaseChannelAgent], enrolled: set[str] | None = None
+) -> list[str]:
+    """Return the accounts of *agent_cls*'s channel that are signed in.
+
+    Args:
+        agent_cls: The channel's agent class.
+        enrolled: Services enrolled in the Muse-auth vault (see
+            :func:`vault_services`); an account whose service is in it
+            is connected whatever its credential files say.
+
+    Returns:
+        ``default`` first when it is signed in, then the others in name
+        order.
+    """
+    names = _account_names(sys.modules[agent_cls.__module__])
+    return [account for account in names if _signed_in(agent_cls, account, enrolled)]
+
+
+def has_account(
+    agent_cls: type[BaseChannelAgent], account: str, enrolled: set[str] | None = None
+) -> bool:
+    """Return whether anything of *account* of *agent_cls*'s channel is stored on this machine.
+
+    Args:
+        agent_cls: The channel's agent class.
+        account: The account.
+        enrolled: Services enrolled in the Muse-auth vault (see
+            :func:`vault_services`).
+
+    Returns:
+        ``True`` when the account is signed in or has a config file
+        (:func:`_stored`), or is a named account that still has a
+        folder or a vault entry.
+
+    Raises:
+        ValueError: When *account* is no account name and none of a
+            channel that keeps its accounts itself; the text is for the
+            user.
+    """
+    names = _account_names(sys.modules[agent_cls.__module__])
+    return account in names[1:] or _stored(agent_cls, account, enrolled)
+
+
+def connected_accounts(name: str) -> list[str]:
+    """Return the accounts of channel *name* that are signed in.
+
+    Reads the vault's enrollments itself (:func:`vault_services`) and
+    builds the channel's agent for each account that is not in the
+    vault, with Muse-auth as configured.
+
+    Args:
+        name: The channel name, e.g. ``"telegram"``.
+
+    Returns:
+        ``default`` first when it is signed in, then the others in name
+        order, e.g. ``["default", "work"]``.
+
+    Raises:
+        ImportError, RuntimeError: The channel has no agent module.
+    """
+    _, agent_cls = _channel_module(name)
+    return agent_accounts(agent_cls, vault_services())
+
+
 def channel_status(name: str, enrolled: set[str] | None = None) -> dict[str, Any]:
     """Probe one channel agent's authentication state.
 
     Args:
         name: The channel name, e.g. ``"slack"``.
         enrolled: Services enrolled in the Muse-auth vault (see
-            :func:`vault_services`); a channel whose service is in it is
-            connected whatever its credential files say.
+            :func:`vault_services`); an account of a channel whose
+            service is in it is connected whatever its credential files
+            say.
 
     Returns:
-        ``{"name", "label", "authenticated", "error", "gateway"}`` where
-        ``authenticated`` is ``True``/``False``, or ``None`` when the
+        ``{"name", "label", "authenticated", "error", "gateway",
+        "accounts"}`` where ``accounts`` names the accounts that are
+        signed in (:func:`agent_accounts`), ``authenticated`` tells
+        whether one is (``True``/``False``), or is ``None`` when the
         agent could not be built (``error`` then says why), and
         ``gateway`` tells whether the channel has a gateway (poll) mode:
         a chat of it can take tasks and get their results back.
     """
     agent_cls: type | None = None
     gateway = False
+    accounts: list[str] = []
     try:
         module, agent_cls = _channel_module(name)
         gateway = callable(getattr(module, "_make_backend", None))
-        service = getattr(module, "_SERVICE", None) or _MUSE_SERVICES.get(name, name)
-        # The agents are built with Muse-auth off (see ``main``), so a
-        # sign-in the vault holds is recognised here.  A Google one is its
-        # record file plus its vault entry: an entry alone may be the
-        # leftover of an older install.
-        if service in _google_oauth.SCOPES:
-            in_vault = enrolled is not None and _google_oauth.in_vault(service)
-        else:
-            in_vault = enrolled is not None and service in enrolled
-        authenticated: bool | None = in_vault or bool(agent_cls()._is_authenticated())
+        accounts = agent_accounts(agent_cls, enrolled)
+        authenticated: bool | None = bool(accounts)
         error = ""
     except Exception as exc:  # noqa: BLE001 - one broken channel must not hide the rest
         authenticated = None
@@ -302,33 +537,133 @@ def channel_status(name: str, enrolled: set[str] | None = None) -> dict[str, Any
         "authenticated": authenticated,
         "error": error,
         "gateway": gateway,
+        "accounts": accounts,
     }
 
 
-def disconnect_channel(name: str) -> str:
-    """Forget channel *name*'s sign-in on this machine.
+def forget_account(agent_cls: type[BaseChannelAgent], account: str) -> str:
+    """Forget the sign-in of *account* of *agent_cls*'s channel on this machine.
 
-    Calls the ``clear_*_auth`` tool of the channel's agent: the stored
-    credential (its files, its Muse-auth vault entry) goes; the account
-    at the service is not touched.
+    The default account is signed out: the ``clear_*_auth`` tool of an
+    agent built for it clears the stored credential (the account at the
+    service is not touched).  While Muse-auth is switched off the tool
+    leaves the vault entry, and the sign-in would be back once Muse-auth
+    is on again: the entry that is there before the tool runs goes
+    after it, and only that one (the vault tells an entry stored since
+    by its generation).  The account's folder is the channel's own and
+    stays, with the state of its gateways, as before a channel had
+    accounts.
+
+    A named account is deleted as one step for its gateways
+    (:func:`~kiss.agents.third_party_agents._channel_agent_utils.delete_named_account`):
+    its sign-in (the tool), its folder (:func:`account_path`) with all
+    that is in it, the state of its gateways included, and last its
+    vault entry.  A module that keeps its accounts itself deletes each
+    of them, ``default`` too, with its ``_remove_workspace``, and no
+    tool is called (Slack's workspace: its folder, its vault entry,
+    the state of its gateways, a sign-in under way).
+
+    Whether the tool cleared the sign-in is what the tool says: one
+    that left it answers with a
+    :class:`~kiss.agents.third_party_agents._channel_agent_utils.NotDone`,
+    and nothing more is removed then, nor is a tick of the account's
+    gateways that is under way kept from saving its state.  The files
+    on disk do not tell it: a config the tool left looks like one
+    another program wrote again once the tool had deleted it.
+
+    A sign-in that another program saves for the same account while
+    the disconnect runs is not kept apart from it by a lock: none that
+    both could take outlives the account's folder.  Of the default
+    account, what is saved once the tool is through stays whole: the
+    vault entry that goes after the tool is the earlier one.  Of a
+    named account, what is saved before the folder goes is deleted
+    with it, the vault entry too; a sign-in saved in the instant
+    between the removal of the folder and that of the vault entry can
+    be left without its credential or without its settings, and is
+    made again.
+
+    Args:
+        agent_cls: The channel's agent class.
+        account: The account: ``default``, an account name
+            (:func:`.channel_accounts.checked`), or a name the channel
+            module's own ``accounts()`` lists (a Slack workspace).
+
+    Returns:
+        ``""`` when the sign-in is forgotten, else what the clear tool
+        answered when it left the sign-in (WhatsApp's refuses while a
+        bridge it did not start is running and for a guest, and says
+        so when it cannot delete the session; Signal's when it cannot
+        delete the signal-cli store of a named account): the account's
+        folder is kept then.
+
+    Raises:
+        ValueError: When *account* is none of these, or a link is on
+            the way to a config file of it or in the place of that
+            file's lock file, and nothing is cleared; the text is for
+            the user.
+        OSError: When a file of the account's gateways cannot be
+            removed, and nothing is cleared (on Windows the lock file
+            that a tick under way holds open: the disconnect is
+            repeated when the tick has ended), or when the account's
+            folder cannot be removed.
+    """
+    from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
+    from kiss.agents.third_party_agents.muse_auth.client import (
+        clear_credentials,
+        credential_generation,
+        vault_has_credentials,
+    )
+
+    module = sys.modules[agent_cls.__module__]
+    own = _own_accounts(module)
+    if own is None or account not in own:
+        channel_accounts.checked(account)
+    with use_workspace(account):
+        for path in _config_paths(module):  # a link on the way to a config file or in the
+            config_lock_path(path)  # place of its lock file: refused before the tool clears any
+        folder = account_path(module)
+        if folder is None:
+            module._remove_workspace(account)
+            return ""
+        (clear,) = (
+            tool
+            for tool in _agent(agent_cls, account)._get_auth_tools()
+            if tool.__name__.startswith("clear_")
+        )
+        service = _account_service(module, account)
+        if account != channel_accounts.DEFAULT:
+            answer = delete_named_account(folder, clear, service)
+        else:
+            left = None  # the vault entry that the tool leaves, as it is before the tool runs
+            if not muse_auth_enabled() and vault_has_credentials(service):
+                left = credential_generation(service)
+            answer = clear()
+            if left is not None and not isinstance(answer, NotDone):
+                clear_credentials(service, left)
+    return str(answer) if isinstance(answer, NotDone) else ""
+
+
+def disconnect_channel(name: str, account: str = channel_accounts.DEFAULT) -> str:
+    """Forget the sign-in of one account of channel *name* on this machine.
 
     Args:
         name: The channel name, e.g. ``"slack"``.
+        account: The account, as the probe's ``accounts`` names it
+            (:func:`forget_account`).
 
     Returns:
-        ``""`` when the tool ran, else why it did not.
+        ``""`` when the sign-in is forgotten, else why it is not: the
+        channel is unknown, *account* is no account name, what the
+        channel's ``clear_*_auth`` tool answered when it refused, or
+        what stopped it or the removal of the account's folder.
     """
     if name not in available_channels():
         return f"unknown connector {name!r}"
     try:
         _, agent_cls = _channel_module(name)
-        (clear,) = (
-            tool for tool in agent_cls()._get_auth_tools() if tool.__name__.startswith("clear_")
-        )
-        clear()
+        return forget_account(agent_cls, account)
     except Exception as exc:  # noqa: BLE001 - whatever stops the tool is the answer
         return f"{type(exc).__name__}: {exc}"[:300]
-    return ""
 
 
 def all_channel_statuses(
@@ -362,8 +697,47 @@ def all_channel_statuses(
                 "authenticated": None,
                 "error": "status check timed out",
                 "gateway": False,
+                "accounts": [],
             })
     return results
+
+
+def helper_context(args: list[str]) -> tuple[UserContext | None, list[str]]:
+    """Return whom a helper subprocess works for, and its other arguments.
+
+    A first argument ``--guest`` says the process works for a guest, the
+    one its environment names (:data:`_GUEST_USER`, :data:`_GUEST_HOME`;
+    ``KISS_HOME`` is that guest's store): the process then connects to
+    public addresses only and gets the backstops of a daemon that serves
+    guests (:func:`kiss.core.guest.install`), so the threads it starts
+    run in the guest's context too.  Without the two variables it ends
+    without an answer.  Both are the work of the private package
+    (:mod:`kiss.core.singularity`): a process that does not have it
+    would hold a guest to nothing, so there the flag is refused before
+    anything of the guest's is read.
+
+    Args:
+        args: The subprocess's command-line arguments.
+
+    Returns:
+        The guest's context (``None``: the owner) and *args* without
+        the ``--guest`` flag.
+
+    Raises:
+        kiss.core.guest.Refused: ``--guest`` in a process without the
+            private module ``multiuser.guest``.
+    """
+    if args[:1] != ["--guest"]:
+        return None, args
+    if singularity.module("multiuser.guest") is None:
+        raise guest.Refused(
+            f"This installation is missing {singularity.PACKAGE}.multiuser.guest: "
+            "without it no helper process works for a guest."
+        )
+    guard_proxy.guard_process()
+    guest.install()
+    ctx = UserContext(os.environ[_GUEST_USER], kiss_home(), Path(os.environ[_GUEST_HOME]))
+    return ctx, args[1:]
 
 
 def main() -> None:
@@ -374,29 +748,18 @@ def main() -> None:
     Exits through ``os._exit`` so a probe thread stuck in a hung
     constructor cannot keep the process alive after the answer is out.
 
-    With the arguments ``--disconnect <channel>`` it forgets that
-    channel's sign-in instead (:func:`disconnect_channel`, with
-    Muse-auth as configured, so the vault entry goes too) and prints
-    ``{"error": "..."}``.  A first argument ``--guest`` says the
-    process works for a guest, the one its environment names
-    (:data:`_GUEST_USER`, :data:`_GUEST_HOME`; ``KISS_HOME`` is that
-    guest's store): it then connects to public addresses only and does
-    all of the above in that guest's context, with the backstops of a
-    daemon that serves guests (:func:`kiss.core.guest.install`), so the
-    probe threads run in the context too.  Without the two variables it
-    ends without an answer.
+    With the arguments ``--disconnect <channel> [<account>]`` it forgets
+    the sign-in of that account of the channel instead
+    (:func:`disconnect_channel`, with Muse-auth as configured, so the
+    vault entry goes too) and prints ``{"error": "..."}``.  With a first
+    argument ``--guest`` it does all of the above for a guest, in that
+    guest's context (:func:`helper_context`).
     """
-    args = sys.argv[1:]
-    ctx = None
-    if args[:1] == ["--guest"]:
-        guard_proxy.guard_process()
-        guest.install()
-        ctx = UserContext(os.environ[_GUEST_USER], kiss_home(), Path(os.environ[_GUEST_HOME]))
-        args = args[1:]
+    ctx, args = helper_context(sys.argv[1:])
     answer: Any
     with user_context.use(ctx):
-        if len(args) == 2 and args[0] == "--disconnect":
-            answer = {"error": disconnect_channel(args[1])}
+        if len(args) in (2, 3) and args[0] == "--disconnect":
+            answer = {"error": disconnect_channel(*args[1:])}
         else:
             enrolled = vault_services()
             os.environ["KISS_MUSE_AUTH"] = "0"

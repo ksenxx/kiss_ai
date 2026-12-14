@@ -62,13 +62,20 @@ import enum
 import json
 import logging
 import threading
+from collections.abc import Callable
+from contextlib import ExitStack
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
+from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.locked import locked_call
-from kiss.core.utils import atomic_write_text, is_root_dir
+from kiss.core.tool_interrupt import call_without_injection
+from kiss.core.utils import atomic_write_text, is_root_dir, read_bytes_waiting_for_writer
 
 logger = logging.getLogger(__name__)
+
+# The tabs files a registry of this process holds the lock of (:meth:`TabRegistry.take_over`).
+_SERVED_HERE: set[Path] = set()
 
 
 class OpenTabOutcome(enum.Enum):
@@ -196,6 +203,11 @@ def peer_user(address: str) -> str:
         The user; ``""``, the owner of this machine, for that daemon's owner.
     """
     return f"{_PEER}{address}" if address else ""
+
+
+def _close_token(tab_id: str, ack: str) -> str:
+    """What a ``closeTab`` command *ack* of *tab_id* is remembered as, among the decided acks."""
+    return f"close {_clean_str(tab_id)} {ack}"
 
 
 def _no_tab(tab_id: str) -> bool:
@@ -349,6 +361,13 @@ class TabRegistry:
         # Re-entrant: task threads take it through ``locked_call``
         # (see ``kiss.core.locked``) so a Stop injection cannot leak it.
         self._lock = threading.RLock()
+        # The file's one writer at a time, and what is known of the file
+        # (``_saved``, ``_persist_failed``).  Taken before ``_lock`` and
+        # never inside it: the file is written with ``_lock`` free
+        # (:meth:`_persist`).
+        self._file = threading.RLock()
+        # Whether a change waits to be written (:meth:`_save_locked`).
+        self._unwritten = False
         self._tabs: list[dict[str, str]] = []
         self._persist_failed = False
         # In-memory (never persisted) per-tab publication tokens: every
@@ -390,12 +409,22 @@ class TabRegistry:
         # it: :meth:`flush` writes when the state no longer matches, be it
         # after a write that failed or one a task's Stop cut short.
         self._saved = self._text()
+        # The lock a serving daemon holds on the file, see :meth:`take_over`.
+        self._ownership = ExitStack()
+        self._owned = False
+        # Set for a registry that must not write the file: a serving
+        # daemon's that did not get the lock, or has let it go.
+        self._fenced = False
         self._load()
 
     def _load(self) -> None:
-        """Read the persisted tab list, tolerating a missing file."""
+        """Read the persisted tab list, tolerating a missing file.
+
+        A path that is no regular file is unreadable: a named pipe put
+        there has no writer, and the daemon's start would wait on it.
+        """
         try:
-            raw = json.loads(self._path.read_text(encoding="utf-8"))
+            raw = json.loads(read_bytes_waiting_for_writer(self._path, regular_only=True))
         except FileNotFoundError:
             return
         except (OSError, ValueError):
@@ -431,15 +460,63 @@ class TabRegistry:
         return json.dumps({"tabs": self._tabs, "acks": list(self._decided_acks)}, indent=1)
 
     def _save_locked(self) -> None:
-        """Atomically persist the tab list (caller holds the lock).
+        """Leave the state for :meth:`_persist` to write (caller holds the lock).
 
-        A failed write never breaks live mirroring: the in-memory
-        state stays authoritative, the failure is logged loudly ONCE
-        per failure streak, and because every save writes the FULL
-        state, the next successful mutation (or :meth:`flush`) heals
-        the file.
+        The file is never written with the lock held.  A thread that
+        takes the lock inside another one would wait there for another
+        thread's write, and with it everything that waits for that
+        other lock: a run's close and a new chat change their tab's row
+        inside the daemon's state lock, which every tab's commands
+        take, a Stop included.
         """
-        text = self._text()
+        self._unwritten = True
+
+    def _change[T](self, save: bool, body: Callable[..., T], *args: Any) -> T:
+        """Run the mutator *body* under the lock and, with *save*, write what it left to write.
+
+        Returns what *body* returns.
+        """
+        result = locked_call(self._lock, body, *args)
+        if save:
+            self._persist()
+        return result
+
+    def _persist(self) -> None:
+        """Write the file if a change waits for it, unless this thread holds the lock.
+
+        A thread that holds the lock around several calls, which are
+        one step for it (:mod:`kiss.server.remote_tabs`), calls
+        :meth:`flush` once it has let go.
+        """
+        if not cast(Any, self._lock)._is_owned():
+            locked_call(self._file, self._write_file)
+
+    def _text_to_write_locked(self) -> str | None:
+        """Under ``_lock``: the state as text if a change waits to be written here, else ``None``.
+
+        A registry that is not the file's writer (:meth:`take_over`,
+        :meth:`release`) keeps its tabs in memory.
+        """
+        unwritten, self._unwritten = self._unwritten, False
+        return self._text() if unwritten and not self._fenced else None
+
+    def _write_file(self) -> None:
+        """Holding ``_file`` and not ``_lock``: atomically persist the state left to write.
+
+        The text is the state when the write starts, so the file never
+        goes back to an older one.  A failed write never breaks live
+        mirroring: the in-memory state stays authoritative, the failure
+        is logged loudly ONCE per failure streak, and because every
+        save writes the FULL state, the next successful mutation (or
+        :meth:`flush`) heals the file.
+        """
+        text = locked_call(self._lock, self._text_to_write_locked)
+        if text is None or text == self._saved:
+            return
+        # What the file holds is not known until the write has returned: a
+        # task's Stop can land once the file is replaced, and a state changed
+        # back meanwhile to the text noted last would count as saved.
+        self._saved = ""
         try:
             # The shared unique-temp writer: a fixed ``tabs.json.tmp``
             # let a sibling registry instance (another daemon, a test
@@ -476,13 +553,103 @@ class TabRegistry:
         reach the disk even when no tab was ever mutated, and (c) a
         mutation whose save a task's Stop cut short is not lost either.
         A no-op when the file already matches the in-memory state.
+        Also the write of a caller that changed the registry inside a
+        lock of its own (``save=False``, or the registry's lock held
+        around several calls), once it has let that lock go.
         """
         locked_call(self._lock, self._flush_locked)
+        self._persist()
 
     def _flush_locked(self) -> None:
-        """Under ``_lock``: the body of :meth:`flush`."""
+        """Under ``_lock``: the body of :meth:`flush`.
+
+        ``_saved`` is the writer's: a write under way reads as unsaved
+        here, and :meth:`_write_file` then finds the state written.
+        """
         if self._text() != self._saved:
             self._save_locked()
+
+    def take_over(self, timeout: float) -> bool:
+        """Become the file's one writer and read again what the last one left in it.
+
+        A daemon builds its registry before it has the port, while the
+        daemon it replaces still takes commands; that one then stops its
+        tasks and writes the file a last time (:meth:`flush`).  The rows
+        read at construction are stale by then, and the first save here
+        would publish them over the newer ones.  So the daemon serving
+        the file holds a lock next to it until its last write
+        (:meth:`release`), and its successor waits here for that.  The
+        file has no second writer: a registry that does not get the lock
+        (the holder neither exits nor lets go within *timeout*, the lock
+        file cannot be opened) still serves the tabs read now, so its
+        daemon comes up, but keeps them in memory and writes none.  A
+        registry nobody takes over (a private one, a test's) reads and
+        writes as before.
+
+        Args:
+            timeout: The most seconds to wait for the daemon of another
+                process that holds the file.  One of this process is
+                not waited for: it serves on, as the writer.
+
+        Returns:
+            Whether the tabs or the decided acks differ from those held
+            before the call: what the caller derived from them is stale.
+        """
+        owned = self._owned
+        if not owned:
+            # An attempt that gets no lock closes the lock file it opened here.
+            with ExitStack() as attempt:
+                try:
+                    owned = attempt.enter_context(
+                        exclusive_file_lock(
+                            self._path.with_name(self._path.name + ".lock"),
+                            blocking=self._path not in _SERVED_HERE,
+                            timeout=timeout,
+                        )
+                    )
+                except OSError:
+                    logger.warning("No lock on tab registry %s", self._path, exc_info=True)
+                if owned:
+                    _SERVED_HERE.add(self._path)
+                    attempt.callback(_SERVED_HERE.discard, self._path)
+                    self._ownership = attempt.pop_all()
+                else:
+                    logger.warning(
+                        "Tab registry %s is another daemon's to write; keeping the tabs in memory",
+                        self._path,
+                    )
+        changed: bool = locked_call(
+            self._file, locked_call, self._lock, self._serve_locked, owned,
+        )
+        return changed
+
+    def _serve_locked(self, owned: bool) -> bool:
+        """Under ``_file`` and ``_lock``: be the file's writer or fenced, and read the file again.
+
+        Returns whether the state changed.
+        """
+        self._owned = owned
+        self._fenced = not owned
+        before = self._text()
+        self._load()
+        return self._text() != before
+
+    def release(self) -> None:
+        """Let the next daemon take the file over: this one has written its last.
+
+        A worker that outlives the shutdown's bounded wait may still
+        change a tab afterwards; that change stays in memory, it is not
+        written over the rows of the daemon serving the file by then.
+        Does nothing for a registry that was not taken over, or was let go already.
+        """
+        locked_call(self._file, locked_call, self._lock, self._release_locked)
+
+    def _release_locked(self) -> None:
+        """Under ``_file`` and ``_lock`` (no write is under way): stop writing, then let go."""
+        if self._owned:
+            self._owned = False
+            self._fenced = True
+            self._ownership.close()
 
     def _bump_generation_locked(self, tab_id: str) -> int:
         """Stamp *tab_id* with a fresh publication token (lock held).
@@ -525,11 +692,7 @@ class TabRegistry:
         Args:
             tab_id: A chat tab or a sub-agent's tab.
         """
-        return locked_call(self._lock, self._user_of_locked, _clean_str(tab_id))
-
-    def _user_of_locked(self, tab_id: str) -> str:
-        """Under ``_lock``: the body of :meth:`user_of`."""
-        return self._whose_locked(tab_id) or ""
+        return locked_call(self._lock, self._whose_locked, _clean_str(tab_id)) or ""
 
     def _whose_locked(self, tab_id: str) -> str | None:
         """Under ``_lock``: whose *tab_id* is: ``None`` for nobody's, ``""`` for the owner's.
@@ -835,6 +998,7 @@ class TabRegistry:
         work_dir: str | None = None,
         model: str | None = None,
         machine: str = "",
+        save: bool = True,
     ) -> bool:
         """Set or clear what the user picked for the chat *tab_id* shows.
 
@@ -851,12 +1015,15 @@ class TabRegistry:
                 keeps it).
             machine: The registered machine *model* was picked for
                 (``""``: this machine).
+            save: ``False`` leaves the write of the file to the caller's
+                :meth:`flush`: a caller holding a lock that every tab's
+                commands take must not write the file under it.
 
         Returns:
-            Whether the registry changed (and was persisted).
+            Whether the registry changed (and, with *save*, was persisted).
         """
-        return locked_call(
-            self._lock, self._pick_locked, _clean_str(tab_id), work_dir, model, machine,
+        return self._change(
+            save, self._pick_locked, _clean_str(tab_id), work_dir, model, machine,
         )
 
     def _pick_locked(
@@ -879,6 +1046,26 @@ class TabRegistry:
         entry.update(picks)
         self._save_locked()
         return True
+
+    def rename_machine(self, name: str, new_name: str) -> bool:
+        """Make the models picked for the registered machine *name* the picks for *new_name*.
+
+        The machine was renamed: a model picked for it in a tab stays
+        that tab's pick for it (:meth:`picks` compares the names).
+
+        Returns:
+            Whether the registry changed (and was persisted).
+        """
+        return self._change(True, self._rename_machine_locked, name, new_name)
+
+    def _rename_machine_locked(self, name: str, new_name: str) -> bool:
+        """Under ``_lock``: the body of :meth:`rename_machine`."""
+        picked = [entry for entry in self._tabs if entry.get("pickedModelMachine") == name]
+        for entry in picked:
+            entry["pickedModelMachine"] = new_name
+        if picked:
+            self._save_locked()
+        return bool(picked)
 
     def _snapshot_locked(self, user: str | None) -> list[dict[str, str]]:
         """Under ``_lock``: the body of :meth:`snapshot`."""
@@ -912,11 +1099,7 @@ class TabRegistry:
 
     def has_tab(self, tab_id: str) -> bool:
         """Return whether *tab_id* is registered."""
-        return locked_call(self._lock, self._has_tab_locked, tab_id)
-
-    def _has_tab_locked(self, tab_id: str) -> bool:
-        """Under ``_lock``: the body of :meth:`has_tab`."""
-        return self._find_locked(_clean_str(tab_id)) is not None
+        return locked_call(self._lock, self._find_locked, _clean_str(tab_id)) is not None
 
     def generation(self, tab_id: str) -> int:
         """Return *tab_id*'s current publication token.
@@ -929,11 +1112,11 @@ class TabRegistry:
             the tab is unknown or was never published by this process
             (an entry loaded from disk).
         """
-        return locked_call(self._lock, self._generation_locked, tab_id)
+        return locked_call(self._lock, self._generation_locked, _clean_str(tab_id))
 
     def _generation_locked(self, tab_id: str) -> int:
         """Under ``_lock``: the body of :meth:`generation`."""
-        return self._generations.get(_clean_str(tab_id), 0)
+        return self._generations.get(tab_id, 0)
 
     def stamp_unregistered(self, tab_id: str) -> int:
         """Stamp a publication token for a tab that has NO registry row.
@@ -1072,18 +1255,14 @@ class TabRegistry:
             return OpenTabOutcome.EXISTS
         if _no_tab(tab_id):
             return OpenTabOutcome.FULL
-        return locked_call(self._lock, self._open_tab_locked, tab_id, title, work_dir, ack)
+        return self._change(True, self._open_tab_locked, tab_id, title, work_dir, ack)
 
     def _open_tab_locked(
         self, tab_id: str, title: str, work_dir: str, ack: str,
     ) -> OpenTabOutcome:
         """Under ``_lock``: the body of :meth:`open_tab`."""
-        if ack:
-            if ack in self._decided_acks:
-                return OpenTabOutcome.REPLAYED
-            self._decided_acks[ack] = None
-            if len(self._decided_acks) > _MAX_DECIDED_ACKS:
-                del self._decided_acks[next(iter(self._decided_acks))]
+        if ack and not self._decide_locked(ack):
+            return OpenTabOutcome.REPLAYED
         entry = self._find_locked(tab_id)
         user = self._whose_locked(tab_id) or ""
         if entry is not None:
@@ -1222,11 +1401,55 @@ class TabRegistry:
         self._closed_locked(tab_id)
         return True
 
-    def close_tab(self, tab_id: str) -> int:
+    def _decide_locked(self, token: str) -> bool:
+        """Under ``_lock``: note the command *token* as decided; False when it was before."""
+        if token in self._decided_acks:
+            return False
+        self._decided_acks[token] = None
+        if len(self._decided_acks) > _MAX_DECIDED_ACKS:
+            del self._decided_acks[next(iter(self._decided_acks))]
+        return True
+
+    def close_decided(self, tab_id: str, ack: str) -> bool:
+        """Return whether the ``closeTab`` command *ack* of *tab_id* was decided before.
+
+        For what a close does before the registry is asked to remove
+        the tab (its state is marked, a remote binding ended): a
+        command sent again does none of it, see :meth:`close_tab_once`.
+        """
+        return locked_call(self._lock, self._decided_acks.__contains__, _close_token(tab_id, ack))
+
+    def close_tab_once(self, tab_id: str, ack: str) -> int | None:
+        """Remove a tab for the ``closeTab`` command *ack*, unless that command was decided before.
+
+        A page sends its close again when the connection it sent it on
+        was lost before the answer.  The second one is the close the
+        daemon has decided, not another: the tab may have been opened
+        again since, on another surface.  So the command's *ack* is
+        remembered with the tokens of the opens (:meth:`open_tab`),
+        apart from them.  The decision, the removal and their save are
+        one step: the file never names a close as decided with its tab
+        still there, and a close that found no tab is decided (and
+        saved) all the same, so a daemon started from the file takes
+        the command sent again for the one decided, and no other.
+
+        Args:
+            tab_id: The tab the command closes.
+            ack: The command's ``ack`` token (not empty).
+
+        Returns:
+            ``None`` when the command was decided before: nothing was
+            removed.  Otherwise what :meth:`close_tab` returns.
+        """
+        return self._change(True, self._close_tab_locked, tab_id, ack)
+
+    def close_tab(self, tab_id: str, save: bool = True) -> int:
         """Remove a tab.
 
         Args:
             tab_id: The shared tab identifier.
+            save: ``False`` leaves the write of the file to the caller's
+                :meth:`flush` (see :meth:`pick`).
 
         Returns:
             The removal's clock token (positive, truthy) when the tab
@@ -1236,13 +1459,20 @@ class TabRegistry:
             to stand down when a later publication has legitimately
             reopened the tab.
         """
-        return locked_call(self._lock, self._close_tab_locked, tab_id)
+        return self._change(save, self._close_tab_locked, tab_id) or 0
 
-    def _close_tab_locked(self, tab_id: str) -> int:
-        """Under ``_lock``: the body of :meth:`close_tab`."""
+    def _close_tab_locked(self, tab_id: str, ack: str = "") -> int | None:
+        """Under ``_lock``: the body of :meth:`close_tab` and (with *ack*) :meth:`close_tab_once`.
+
+        Returns what they return.
+        """
         tab_id = _clean_str(tab_id)
+        if ack and not self._decide_locked(_close_token(tab_id, ack)):
+            return None
         entry = self._find_locked(tab_id)
         if entry is None:
+            if ack:
+                self._save_locked()
             return 0
         self._remove_locked(entry)
         token = self._removal_token_locked()
@@ -1275,7 +1505,7 @@ class TabRegistry:
         """Under ``_lock``: the body of :meth:`clock`."""
         return self._generation_counter
 
-    def close_tab_if_generation(self, tab_id: str, generation: int) -> bool:
+    def close_tab_if_generation(self, tab_id: str, generation: int, save: bool = True) -> bool:
         """Remove a tab only if nobody republished it since *generation*.
 
         The conditional twin of :meth:`close_tab` for compensating
@@ -1291,6 +1521,8 @@ class TabRegistry:
             tab_id: The shared tab identifier.
             generation: The token returned by the publication being
                 undone.
+            save: ``False`` leaves the write of the file to the caller's
+                :meth:`flush` (see :meth:`pick`).
 
         Returns:
             ``True`` when the tab still carried *generation* and was
@@ -1302,7 +1534,7 @@ class TabRegistry:
             # 0); a caller could otherwise capture that 0 and "match"
             # it here.  A real publication token is always positive.
             return False
-        return locked_call(self._lock, self._close_tab_if_generation_locked, tab_id, generation)
+        return self._change(save, self._close_tab_if_generation_locked, tab_id, generation)
 
     def _close_tab_if_generation_locked(self, tab_id: str, generation: int) -> bool:
         """Under ``_lock``: the body of :meth:`close_tab_if_generation`."""
@@ -1339,9 +1571,7 @@ class TabRegistry:
         tab_id = _clean_str(tab_id)
         if generation <= 0:
             return False
-        return locked_call(
-            self._lock, self._retitle_if_generation_locked, tab_id, title, generation,
-        )
+        return self._change(True, self._retitle_if_generation_locked, tab_id, title, generation)
 
     def _retitle_if_generation_locked(self, tab_id: str, title: str, generation: int) -> bool:
         """Under ``_lock``: the body of :meth:`retitle_if_generation`."""
@@ -1350,7 +1580,7 @@ class TabRegistry:
         changed, _, _ = self._update_tab_locked(tab_id, None, title, None, None, None, False)
         return changed
 
-    def unpin_task(self, tab_id: str, task_id: str) -> bool:
+    def unpin_task(self, tab_id: str, task_id: str, save: bool = True) -> bool:
         """Clear *tab_id*'s task pin only if it still names *task_id*.
 
         The conditional twin of a pin-clearing :meth:`update_tab` for
@@ -1364,13 +1594,15 @@ class TabRegistry:
         Args:
             tab_id: The shared tab identifier.
             task_id: The task the pin is expected to name.
+            save: ``False`` leaves the write of the file to the caller's
+                :meth:`flush` (see :meth:`pick`).
 
         Returns:
             ``True`` when the tab was pinned to *task_id* and no longer
             is.
         """
-        return locked_call(
-            self._lock, self._unpin_task_locked, _clean_str(tab_id), _clean_str(task_id),
+        return self._change(
+            save, self._unpin_task_locked, _clean_str(tab_id), _clean_str(task_id),
         )
 
     def _unpin_task_locked(self, tab_id: str, task_id: str) -> bool:
@@ -1392,6 +1624,9 @@ class TabRegistry:
         task_id: str | None = None,
         create: bool = False,
         by_run: bool = False,
+        if_generation: int | None = None,
+        displaced: list[tuple[str, int]] | None = None,
+        published: list[int] | None = None,
     ) -> tuple[bool, list[tuple[str, int]], int]:
         """Update (or create) a tab's binding, title, work dir or task.
 
@@ -1410,6 +1645,13 @@ class TabRegistry:
         showed: a binding to another chat drops them.  Only the first
         task of a new chat keeps them (*by_run* binding a tab that
         showed no chat): they were picked for that task.
+
+        The rows change in one step a task's Stop cannot split (the
+        displaced tabs removed, the chat bound): a Stop injected
+        meanwhile is raised once they have, before the save.  The file
+        is then behind until the next save or :meth:`flush`, what was
+        displaced is in *displaced* and the publication's generation
+        in *published*.
 
         Args:
             tab_id: The shared tab identifier.  One that is no tab's
@@ -1435,6 +1677,19 @@ class TabRegistry:
                 may, nor under an id that is no tab's (:func:`_no_tab`).
             by_run: The binding is that of a task started in the tab
                 (``_cmd_run``), not of a chat opened in it.
+            if_generation: The publication the tab must still be at for
+                anything to be published (``None``: whichever).  For a
+                run that names its tab again after its start, with the
+                token of its own publication: a tab published again
+                since (another chat opened in it, the same chat
+                replayed, the tab closed and opened again), or closed,
+                is no longer its to name.
+            displaced: The list the displaced tabs are added to as the
+                rows change, for a caller a Stop can reach: it then
+                holds them even when this call raises.
+            published: The list this publication's generation is added
+                to as the rows change, for the same caller: nothing
+                is added when nothing is published.
 
         Returns:
             ``(changed, displaced, generation)``: whether the registry
@@ -1446,12 +1701,20 @@ class TabRegistry:
         tab_id = _clean_str(tab_id)
         if _no_tab(tab_id):
             return False, [], 0
-        return locked_call(
-            self._lock, self._update_tab_locked,
+        return self._change(
+            True, self._update_tab_locked,
             tab_id, chat_id, title, work_dir, scope_work_dir, task_id, create, by_run,
+            if_generation, displaced, published,
         )
 
-    def _update_tab_locked(
+    def _update_tab_locked(self, *update: Any) -> tuple[bool, list[tuple[str, int]], int]:
+        """Under ``_lock``: the body of :meth:`update_tab`, the rows first and then the file."""
+        changed, displaced, generation = call_without_injection(self._set_tab_locked, *update)
+        if changed:
+            self._save_locked()
+        return changed, displaced, generation
+
+    def _set_tab_locked(
         self,
         tab_id: str,
         chat_id: str | None,
@@ -1461,15 +1724,23 @@ class TabRegistry:
         task_id: str | None,
         create: bool,
         by_run: bool = False,
+        if_generation: int | None = None,
+        displaced: list[tuple[str, int]] | None = None,
+        published: list[int] | None = None,
     ) -> tuple[bool, list[tuple[str, int]], int]:
-        """Under ``_lock``: the body of :meth:`update_tab`."""
+        """Under ``_lock``, no Stop injected meanwhile: what :meth:`update_tab` does to the rows."""
         entry = self._find_locked(tab_id)
         changed = False
-        displaced: list[tuple[str, int]] = []
+        if displaced is None:
+            displaced = []
+        if if_generation is not None and (
+            entry is None or self._generations.get(tab_id, 0) != if_generation
+        ):
+            return False, displaced, 0
         if entry is None:
             user = self._whose_locked(tab_id) or ""
             if not create or self._full_locked(user):
-                return False, [], 0
+                return False, displaced, 0
             entry = _entry(tab_id, user=user)
             self._add_locked(entry)
             changed = True
@@ -1479,6 +1750,8 @@ class TabRegistry:
         # still invalidate any older caller's pending
         # ``close_tab_if_generation`` undo.
         generation = self._bump_generation_locked(tab_id)
+        if published is not None:
+            published.append(generation)
         if chat_id is not None:
             chat_id = _clean_str(chat_id)
             if chat_id:
@@ -1514,8 +1787,6 @@ class TabRegistry:
         if new_scope and entry["scopeWorkDir"] != new_scope:
             entry["scopeWorkDir"] = new_scope
             changed = True
-        if changed:
-            self._save_locked()
         return changed, displaced, generation
 
     def merge_if_empty(self, entries: list[dict[str, str]], user: str = "") -> bool:
@@ -1544,7 +1815,7 @@ class TabRegistry:
         Returns:
             ``True`` when the registry adopted the entries.
         """
-        return locked_call(self._lock, self._merge_if_empty_locked, entries, user)
+        return self._change(True, self._merge_if_empty_locked, entries, user)
 
     def _merge_if_empty_locked(self, entries: list[dict[str, str]], user: str) -> bool:
         """Under ``_lock``: the body of :meth:`merge_if_empty`."""

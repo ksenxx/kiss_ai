@@ -56,6 +56,7 @@ from pathlib import Path
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
+from kiss.agents.sorcar import machine_channel
 from kiss.agents.sorcar import machines as mach
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.conftest import find_free_port
@@ -66,6 +67,10 @@ from kiss.tests.remote_daemon import start_remote_daemon
 def _register_silent_machine(name: str, certfile: Path) -> socket.socket:
     """Register machine *name* at a loopback listener that never completes the TLS handshake.
 
+    The entry holds a key, as that of every machine that was added does
+    (this one is no daemon's): an entry without a key is an older
+    version's, which a link enrols before it dials.
+
     Returns:
         The listener, for the caller to close.
     """
@@ -73,7 +78,8 @@ def _register_silent_machine(name: str, certfile: Path) -> socket.socket:
     hole.bind(("127.0.0.1", 0))
     hole.listen(4)  # never accepted: the TLS handshake waits for good
     machine = mach.Machine(
-        name=name, url=f"https://127.0.0.1:{hole.getsockname()[1]}", password="pw",
+        name=name, url=f"https://127.0.0.1:{hole.getsockname()[1]}",
+        key=machine_channel.encoded(b"the key of no daemon"),
     )
     machine.cert_file().parent.mkdir(parents=True, exist_ok=True)
     shutil.copy(certfile, machine.cert_file())

@@ -64,7 +64,6 @@ from kiss.agents.sorcar.persistence import (
     _load_history,
     _load_input_texts,
     _load_latest_chat_events_by_chat_id,
-    _load_model_last_used,
     _load_model_usage,
     _load_subagent_rows_by_parent_task_id,
     _load_task_events_by_seq,
@@ -309,11 +308,12 @@ def _lazy_replay_images(evs: list[dict[str, Any]], task_id: str) -> list[dict[st
     """Return *evs* with every embedded picture replaced by a handle fetched on demand.
 
     A ``tool_result``'s ``images`` carry base64 PNGs (a screenshot, a
-    plot: ``JsonPrinter._collect_result_images``), which are most of
-    a replayed transcript's bytes on the wire since base64 does not
-    compress, while the page shows them only when their panel is open
-    and scrolled to.  Each picture keeps its ``mime`` and ``path`` and
-    loses its ``b64`` for ``lazy: {taskId, index}``, *index* being
+    plot: ``JsonPrinter._collect_result_images``) and a sent message's
+    the pictures it was sent with (``JsonPrinter.sent_file_previews``),
+    which are most of a replayed transcript's bytes on the wire since
+    base64 does not compress, while the page shows them only when their
+    panel is open and scrolled to.  Each picture keeps its ``mime`` and
+    ``path`` and loses its ``b64`` for ``lazy: {taskId, index}``, *index* being
     its ordinal among the pictures of the whole transcript in event
     order; ``media/main.js`` asks for the picture (``getReplayImage``)
     when it comes into view and :func:`_replay_image` finds it by the
@@ -997,8 +997,16 @@ class AgentServer(
         self._autocommit_tabs: set[str] = set()
         self._pr_tabs: set[str] = set()
         # The model of a task whose command, tab and project name none
-        # (``_refresh_default_model`` re-reads it).
+        # (``_refresh_default_model`` re-reads it).  The machine's: a
+        # guest's is read each time it is asked for, for the models
+        # that guest is offered (``_guest_default_model``).
         self._default_model = _load_default_model()
+        # Counts, under ``_save_config_lock``, the saves of what the
+        # model list is built from (the settings, the API keys, the
+        # custom models): a list that one was saved under is built
+        # again before a default is read for it
+        # (``_refresh_default_model``).
+        self._models_revision = 0
         self._state_lock = agent_state.STATE_LOCK
         # ``_cmd_run`` waits here while ``_history_deletes`` is non-zero
         # (see ``_CommandsMixin``).
@@ -1010,6 +1018,11 @@ class AgentServer(
         # can start AFTER the sweep and execute untrusted setup with
         # no watchdog (audit0903 F1).
         self._shutdown_stopping: bool = False
+        # What a run this server admits is labelled with
+        # (``AgentState.admitted_by``).  Not the server itself: the
+        # registry of the runs is the process's, and a tab's state in
+        # it would keep a stopped server in memory.
+        self._admission = object()
         self._complete_seq: int = 0
         self._complete_seq_latest: dict[str, int] = {}
         self._complete_queue: (
@@ -1053,6 +1066,22 @@ class AgentServer(
         """
         self.tab_registry = TabRegistry(path)
         self._tab_chat_views = self.tab_registry.bindings()
+
+    def take_over_tabs(self, timeout: float) -> None:
+        """Serve the tabs the last daemon left, as the one writer of their file.
+
+        For the daemon that has just bound its port and has taken no
+        command yet, see :meth:`TabRegistry.take_over`.  The chat views
+        rebound in the constructor are rebound from the tabs read now
+        when those are others.
+
+        Args:
+            timeout: The most seconds to wait for the daemon this one
+                replaces to have written the file a last time.
+        """
+        if self.tab_registry.take_over(timeout):
+            with self._state_lock:
+                self._tab_chat_views = self.tab_registry.bindings()
 
     @staticmethod
     def _run_orphan_sweep(still_running: set[str], boot_ts: float) -> None:
@@ -1344,6 +1373,8 @@ class AgentServer(
         task_id: str | None = None,
         create: bool = False,
         by_run: bool = False,
+        if_generation: int | None = None,
+        published: list[int] | None = None,
     ) -> int:
         """Update the shared registry and broadcast when it changed.
 
@@ -1380,21 +1411,37 @@ class AgentServer(
             by_run: The binding is that of a task started in the tab,
                 which keeps the picks made for a new chat's first task
                 (:meth:`TabRegistry.update_tab`).
+            if_generation: The publication the tab must still be at for
+                anything to be published (:meth:`TabRegistry.update_tab`).
+            published: The list the returned token is added to as the
+                rows change (:meth:`TabRegistry.update_tab`), for the
+                caller a Stop keeps from reading what is returned.
         """
-        changed, displaced, generation = self.tab_registry.update_tab(
-            tab_id,
-            chat_id=chat_id,
-            title=title,
-            work_dir=work_dir,
-            scope_work_dir=scope_work_dir,
-            task_id=task_id,
-            create=create,
-            by_run=by_run,
-        )
-        for old_tab_id, removal_token in displaced:
-            self._drop_tab_state(old_tab_id, removal_token=removal_token)
-        if changed:
-            self._publish_tabs_state()
+        # Filled as the rows change: a task's Stop (a script's override is
+        # published on the task's thread) is raised once they have, and the
+        # tabs displaced by then are released and told all the same.
+        displaced: list[tuple[str, int]] = []
+        # Until the registry answers: a call that raises may have changed the rows.
+        changed = True
+        try:
+            changed, _, generation = self.tab_registry.update_tab(
+                tab_id,
+                chat_id=chat_id,
+                title=title,
+                work_dir=work_dir,
+                scope_work_dir=scope_work_dir,
+                task_id=task_id,
+                create=create,
+                by_run=by_run,
+                if_generation=if_generation,
+                displaced=displaced,
+                published=published,
+            )
+        finally:
+            for old_tab_id, removal_token in displaced:
+                self._drop_tab_state(old_tab_id, removal_token=removal_token)
+            if changed or displaced:
+                self._publish_tabs_state()
         return generation
 
     def ready_tab_sync(
@@ -1518,50 +1565,28 @@ class AgentServer(
         with self._state_lock:
             if self._tab_opened_task_ids.get(tab_id) == task_id:
                 del self._tab_opened_task_ids[tab_id]
-            unpinned = self.tab_registry.unpin_task(tab_id, task_id)
+            unpinned = self.tab_registry.unpin_task(tab_id, task_id, save=False)
         if unpinned:
+            self.tab_registry.flush()  # with the lock free (:meth:`TabRegistry.pick`)
             self._publish_tabs_state()
 
     def revoke(self, grantee: str | None = None) -> None:
         """Show the tabs of *grantee* what they may see now.
 
         Called after something stopped being shared with *grantee* or
-        is shared in another mode: a tab of theirs stops following a
-        run they may no longer read (a sub-agent's tab is ended), and
-        each of their tabs on a chat of somebody else is replayed
-        again, with the tasks they may still read and what they may do
-        in it, or closed when nothing of its chat is left to them
-        (:meth:`_replay_session`).
+        is shared in another mode.  This daemon serves one user, the
+        owner, with whom nothing is shared and whose tabs lose nothing:
+        nothing is done.  A daemon that serves several users has the
+        tabs of *grantee* follow the change.
 
         Args:
             grantee: The address the share was with; ``None`` for
                 everybody, after a change that is about no one user (a
                 chat left a project that is shared).
         """
-        if grantee is not None:
-            grantee = grantee.strip().lower()
-        with self._state_lock:
-            for task_id, tab_id in self.printer.subscriptions():
-                state = agent_state.get(task_id)
-                if (
-                    state is None
-                    or grantee not in (None, self._tab_viewer(tab_id).user)
-                    or self._may_follow(tab_id, state)
-                ):
-                    continue
-                if not self._end_subagent_view_locked(tab_id, task_id, {}):
-                    self._printer_cleanup_tab(tab_id)
-        for tab_id, chat_id, task_id in self.tab_registry.bound_tabs():
-            viewer = self._tab_viewer(tab_id)
-            # A chat of their own shows what it showed.
-            if (
-                grantee in (None, viewer.user)
-                and access.chat_mode(viewer, chat_id) != access.OWNER
-            ):
-                self._replay_session(chat_id, tab_id, task_id=task_id or None)
 
     def _tab_model(self, tab_id: str) -> str:
-        """Return the model picked in *tab_id*, else the default model.
+        """Return the model picked in *tab_id*, else the default model of the tab's user.
 
         The pick is the tab registry's, asked without ``_state_lock``:
         the registry writes ``tabs.json`` under its own lock, and a
@@ -1574,7 +1599,31 @@ class AgentServer(
         Returns:
             The model name.
         """
-        return self.tab_registry.picks(tab_id)[1] or self._default_model
+        return self.tab_registry.picks(tab_id)[1] or self._tab_default_model(tab_id)
+
+    def _tab_default_model(self, tab_id: str) -> str:
+        """Return the default model of the user of *tab_id*; of whoever is current for no tab.
+
+        The machine's for its owner, a guest's own for a guest
+        (:meth:`_guest_default_model`, which says where it may be
+        called).
+        """
+        return self._guest_default_model(tab_id) or self._default_model
+
+    def _guest_default_model(self, tab_id: str) -> str:
+        """Return the default model of the guest *tab_id* is a tab of; ``""`` for the owner's.
+
+        For no tab, of whoever is current (:mod:`kiss.core.user_context`).
+        This daemon serves one user, the owner, whose default is the
+        machine's (``_default_model``): ``""`` for every tab.  A daemon
+        that serves several users answers a guest's own default here.
+
+        Call it with neither ``_save_config_lock`` nor ``_state_lock``
+        held (a guest's default takes a read of the settings).  It
+        does not raise: the end of a run asks it for the tab's picker
+        and must go on to release the run.
+        """
+        return ""
 
     def _tab_chat_id_locked(self, tab_id: str) -> str:
         """Under ``_state_lock``: the chat *tab_id* shows, or ``""``.
@@ -1604,8 +1653,8 @@ class AgentServer(
                 event["tabId"] = tab_id
             self._broadcast_to_conn(event, cmd.get("connId", ""))
 
-    def _refresh_default_model(self, offered: list[dict[str, Any]]) -> None:
-        """Re-read the default model from ``config.json`` and adopt it.
+    def _refresh_default_model(self) -> tuple[list[dict[str, Any]], str]:
+        """List the models offered now and re-read their default model; adopt the machine's.
 
         The default is the Settings sheet's "Default model", else its
         stand-ins (:func:`~kiss.agents.sorcar.persistence._load_default_model`);
@@ -1625,7 +1674,13 @@ class AgentServer(
 
         Read and adopted under ``_save_config_lock``, the lock a
         ``saveConfig`` writes the file under, so a value read before a
-        save is never adopted after the one read after it.  That lock
+        save is never adopted after the one read after it.  The list is
+        built outside that lock (a SEA may be slow to say whether it is
+        a model) and is built again when what it is built from was
+        saved meanwhile (``_models_revision``): checked against the
+        older list, a default the save removed (the model of the custom
+        endpoint it replaced) would be adopted again after the save's
+        own list passed it over.  That lock
         comes before ``_state_lock`` (the lock on the path of every
         tab's commands, which no file read is made under): call this
         with neither held.  While the file cannot be read, the default
@@ -1634,24 +1689,50 @@ class AgentServer(
         again.  Only a default that is no longer offered (the model of
         an endpoint that file names) gives way to the catalog's.
 
-        Args:
-            offered: The models this daemon offers (:meth:`_offered_models`).
+        The default is the one of whoever is current, the one the list
+        was built for (:mod:`kiss.core.user_context`), and only a list
+        built for the owner adopts it as the machine's.  A guest is
+        offered no model-routing SEA off the guests' list
+        (``sea_commands.model_seas``): when the machine's default is
+        such a SEA, the guest's is the next source's, and the machine's
+        stays what its owner set.  Adopted as the machine's, every list
+        built for a guest moved the owner's tasks that name no model to
+        the guest's default until the owner's next list.  While the
+        file cannot be read, a guest's default is the machine's last
+        too, when the guest is offered it.
+
+        Returns:
+            The models this daemon offers whoever is current
+            (:meth:`_offered_models`) and the default model of whoever
+            is current: what a ``models`` reply lists and names as
+            ``selected``, and the model a new chat shows.
         """
-        names = [str(entry["name"]) for entry in offered]
-        with self._save_config_lock:
-            try:
-                model = _load_default_model(strict=True, offered=names)
-            except OSError:
-                logger.debug("Default model not re-read: config.json unreadable", exc_info=True)
-                model = self._default_model
-            if model not in names:
-                model = get_default_model()
+        from kiss.core import user_context
+
+        for_owner = user_context.current() is None
+        while True:
+            with self._save_config_lock:
+                revision = self._models_revision
+            offered = self._offered_models()
+            names = [str(entry["name"]) for entry in offered]
+            with self._save_config_lock:
+                if revision != self._models_revision:
+                    continue
+                try:
+                    model = _load_default_model(strict=True, offered=names)
+                except OSError:
+                    logger.debug("Default model not re-read: config.json unreadable", exc_info=True)
+                    model = self._default_model
                 if model not in names:
-                    model = next(
-                        (str(e["name"]) for e in offered if e["vendor"] != "Router"), model,
-                    )
-            with self._state_lock:
-                self._default_model = model
+                    model = get_default_model()
+                    if model not in names:
+                        model = next(
+                            (str(e["name"]) for e in offered if e["vendor"] != "Router"), model,
+                        )
+                if for_owner:
+                    with self._state_lock:
+                        self._default_model = model
+                return offered, model
 
     def _printer_cleanup_tab(
         self, tab_id: str, keep_task_id: str = "", headless: bool = False,
@@ -1829,15 +1910,10 @@ class AgentServer(
             generation: The ``getModels`` command's generation, echoed
                 by the reply when non-zero.
         """
-        models_list = self._offered_models()
-        self._refresh_default_model(models_list)
-        with self._state_lock:
-            selected = self._default_model
+        models_list, selected = self._refresh_default_model()
         usage = _load_model_usage()
-        last_used = _load_model_last_used()
         for entry in models_list:
-            entry["uses"] = usage.get(entry["name"], 0)
-            entry["last"] = last_used.get(entry["name"], 0)
+            entry["uses"], entry["last"] = usage.get(entry["name"], (0, 0))
 
         event: dict[str, Any] = {
             "type": "models",
@@ -2100,12 +2176,6 @@ class AgentServer(
             }
             extra_obj = _extra_dict(entry.get("extra"))
             if extra_obj:
-                sub = extra_obj.get("subagent")
-                if isinstance(sub, dict):
-                    session["is_subagent"] = True
-                    pid = _coerce_id(sub.get("parent_task_id"))
-                    if pid is not None:
-                        session["parent_task_id"] = pid
                 # ``OverflowError`` must be caught alongside the
                 # usual coercion errors: Python's JSON parser
                 # accepts ``Infinity``/huge numbers in hand-edited
@@ -2268,7 +2338,7 @@ class AgentServer(
             ran_in = _history_work_dirs(access.visible_tasks_sql(viewer, scope))
             if scope == "shared" or not viewer.user:
                 return ran_in
-            work = str(user_store.default().context(viewer.user).home / "work")
+            work = str(user_store.context(viewer.user).home / "work")
             return list(dict.fromkeys([work, *ran_in]))
         paths = [str(entry["path"]) for entry in recent_work_dirs()]
         current = self.work_dir
@@ -2331,7 +2401,7 @@ class AgentServer(
             event["since"] = since
         self._broadcast_to_conn(event, conn_id)
 
-    def _close_tab(self, tab_id: str, ack: str = "") -> None:
+    def _close_tab(self, tab_id: str, ack: str = "", run_token: str = "") -> None:
         """Close a tab: remove it from the registry and drop its state.
 
         A page sends ``closeTab`` for a chat's own tab only.  A
@@ -2351,6 +2421,12 @@ class AgentServer(
         showing a tab whose backend state the deferred disposal later
         retired (gpt-5.6-sol review, finding 4).
 
+        A command with an ``ack`` is decided once, by the registry and
+        with the removal (:meth:`TabRegistry.close_tab_once`): one a
+        page sent before and never saw the answer of (its connection
+        was lost) is answered again and closes nothing, marks nothing,
+        as another surface may have opened the tab again since.
+
         Args:
             tab_id: The frontend tab identifier to close.
             ack: The ``ack`` token of the ``closeTab`` command this
@@ -2358,14 +2434,46 @@ class AgentServer(
                 that omits the tab; a close that found the tab absent
                 publishes nothing, and the client's shield lifts on
                 the next snapshot's omission anyway.
+            run_token: When non-empty, the close is an API client's own
+                (``daemon_client.run`` closes its ``api-…`` tab once its
+                run is over) and names that run by its token
+                (``AgentState.client_run_token``): it closes nothing
+                once another run was started in the tab, whose tab it
+                is now, as a late ``stop`` stops no newer run
+                (:meth:`_signal_stop`).  Checked in the lock section
+                that marks the state and removes the tab: a run is
+                admitted under that lock, so one started in the tab
+                after the check publishes the tab anew, inherits no
+                mark (``AgentState.closed_by_run``) and is left alone
+                by the cleanup.  A page's close names no run: it
+                asks the registry with the lock free, as every tab's
+                commands take the lock, a Stop included, and none of
+                them waits for the registry's file.  A run's close
+                leaves the write of the file for after the lock
+                section (:meth:`TabRegistry.flush`).
         """
+        removal_token: int | None = None
+        replayed = bool(ack) and self.tab_registry.close_decided(tab_id, ack)
         with self._state_lock:
             state = agent_state.find_by_tab(tab_id)
-            if state is not None:
+            if run_token and state is not None and state.client_run_token != run_token:
+                return
+            if state is not None and not replayed:
                 state.frontend_closed = True
-        removal_token = self.tab_registry.close_tab(tab_id)
-        if removal_token:
+                state.closed_by_run = bool(run_token)
+            if run_token:
+                removal_token = self.tab_registry.close_tab(tab_id, save=False)
+        if run_token:
+            self.tab_registry.flush()
+        elif not ack:
+            removal_token = self.tab_registry.close_tab(tab_id)
+        elif not replayed:
+            # None too when the same command, delivered twice, got there first.
+            removal_token = self.tab_registry.close_tab_once(tab_id, ack)
+        if removal_token is None or removal_token:
             self._broadcast_tabs_state(ack)
+        if removal_token is None:
+            return
         # The removal token lets the cleanup tail stand down when a
         # later publication (a concurrent ``resumeSession`` reopen)
         # has legitimately taken the tab over.  A close that found the
@@ -2385,6 +2493,7 @@ class AgentServer(
         self._drop_tab_state(
             tab_id,
             removal_token=removal_token or self.tab_registry.clock(),
+            run_token=run_token,
         )
 
     def _close_tab_if_generation(self, tab_id: str, generation: int) -> None:
@@ -2409,11 +2518,12 @@ class AgentServer(
                 registry entry's generation when the close was decided.
         """
         with self._state_lock:
-            if not self.tab_registry.close_tab_if_generation(tab_id, generation):
+            if not self.tab_registry.close_tab_if_generation(tab_id, generation, save=False):
                 return
             state = agent_state.find_by_tab(tab_id)
             if state is not None:
                 state.frontend_closed = True
+        self.tab_registry.flush()  # with the lock free (:meth:`TabRegistry.pick`)
         self._broadcast_tabs_state()
         self._drop_tab_state(tab_id, removal_token=generation)
 
@@ -2761,6 +2871,7 @@ class AgentServer(
         self,
         tab_id: str,
         removal_token: int | None = None,
+        run_token: str = "",
     ) -> None:
         """Clean up all backend state for a tab no longer shown.
 
@@ -2811,6 +2922,9 @@ class AgentServer(
         Args:
             tab_id: The frontend tab identifier being dropped.
             removal_token: See above.
+            run_token: The run a close named (:meth:`_close_tab`), ``""``
+                for none: the state of another run, admitted in the
+                tab since that close checked its run, is not dropped.
         """
         # Reached from the task thread too (``_registry_update_tab``
         # displacing an older tab at task startup), so the locked
@@ -2820,6 +2934,7 @@ class AgentServer(
             self._drop_tab_state_locked,
             tab_id,
             removal_token,
+            run_token,
         )
         if teardown:
             self._teardown_tab_resources(tab_id, state, removal_token=removal_token)
@@ -2828,6 +2943,7 @@ class AgentServer(
         self,
         tab_id: str,
         removal_token: int | None,
+        run_token: str = "",
     ) -> tuple[bool, AgentState | None]:
         """Under ``_state_lock``: the close's linearization point of :meth:`_drop_tab_state`.
 
@@ -2848,8 +2964,13 @@ class AgentServer(
             # the state now (its own rebind runs under this same lock).
             return False, None
         state = agent_state.find_by_tab(tab_id)
+        if run_token and state is not None and state.client_run_token != run_token:
+            # Admitted since the close checked its run, not published
+            # yet: the tab is this run's, as when it is published.
+            return False, None
         if state is not None:
             state.frontend_closed = True
+            state.closed_by_run = bool(run_token)
             if state.busy():
                 # Retire any rowless capacity-replay stamp HERE, at
                 # the close's linearization point: the busy path
@@ -3145,17 +3266,25 @@ class AgentServer(
     def _new_chat(self, tab_id: str) -> None:
         """Start a new chat session for the given tab.
 
-        The ``newChat`` command is only issued by the frontend's
-        ``createNewTab`` flow, which always allocates a fresh tab id
-        that the backend has never seen before, so there is no prior
-        run state (no active task, no in-progress merge, no pending
-        worktree, no carried-over warnings) to guard against here.
+        The frontend's ``createNewTab`` flow issues ``newChat`` for a
+        tab id it just minted, right after the ``openTab`` that shows
+        the tab on every page.  Another page may start a task in the
+        tab from then on, so the tab is put back to a blank chat as the
+        command arrives, before the default model is read (a model
+        listing can take seconds), and not at all while a task of the
+        tab's own runs, decided in the ``_state_lock`` section that
+        drops the tab's view, subscriptions and picks (a run is
+        admitted under that lock): put back then, or in part after it,
+        the tab lost the stream, the chat or the picks of the task
+        running in it.
 
         The tab starts with no folder and no model of its own (picks
         made in it before are dropped, on every page): its tasks run in
         the folder and on the model of their project, else on the
         defaults, of which ``showWelcome`` names the model (re-read
-        from ``config.json`` first).
+        from ``config.json`` first).  The welcome is of the blank chat:
+        it is not sent once a task runs in the tab, or the tab shows
+        another chat, by the time the model is read.
 
         Args:
             tab_id: The frontend tab identifier (a freshly-minted uuid).
@@ -3163,21 +3292,31 @@ class AgentServer(
         if not tab_id:
             logger.debug("newChat ignored: empty tabId")
             return
-        self._refresh_default_model(self._offered_models())
-        if self.tab_registry.pick(tab_id, work_dir="", model=""):
-            self._publish_tabs_state()
         with self._state_lock:
+            state = agent_state.find_by_tab(tab_id)
+            if state is not None and state.running():
+                logger.debug("newChat ignored: a task runs in tab %s", tab_id)
+                return
             self._tab_chat_views.pop(tab_id, None)
             self._tab_opened_task_ids.pop(tab_id, None)
-            welcome_model = self._default_model
-        self._printer_cleanup_tab(tab_id)
-        self.printer.broadcast(
-            {
-                "type": "showWelcome",
-                "tabId": tab_id,
-                "model": welcome_model,
-            }
-        )
+            self._printer_cleanup_tab(tab_id)
+            unpicked = self.tab_registry.pick(tab_id, work_dir="", model="", save=False)
+            shown = self._shown_view_locked(tab_id)
+        if unpicked:
+            # Written with the lock free: no tab's command waits for the disk.
+            self.tab_registry.flush()
+            self._publish_tabs_state()
+        model = self._refresh_default_model()[1]
+        with self._state_lock:
+            state = agent_state.find_by_tab(tab_id)
+            taken = (
+                state is not None and state.running()
+                or self._shown_view_locked(tab_id) != shown
+            )
+        if taken:
+            logger.debug("showWelcome dropped: tab %s was taken since its new chat", tab_id)
+            return
+        self.printer.broadcast({"type": "showWelcome", "tabId": tab_id, "model": model})
 
     def _defer_replay(
         self,
@@ -3274,7 +3413,7 @@ class AgentServer(
             self._broadcast_viewer_running(
                 tab_id,
                 source,
-                int(getattr(source.agent, "_task_start_ms", 0) or 0),
+                source.run_start_ms,
                 chat_id=chat_id,
                 task_id=pinned,
             )
@@ -3307,7 +3446,7 @@ class AgentServer(
         parent_task_id = pinned
         if not pinned:
             row = _load_latest_chat_events_by_chat_id(
-                chat_id, with_events=False, visible=access.visible_tasks_sql(viewer),
+                chat_id, visible=access.visible_tasks_sql(viewer),
             )
             parent_task_id = (_coerce_id(row.get("task_id")) or "") if row else ""
             offer["latestTaskId"] = parent_task_id
@@ -3359,8 +3498,9 @@ class AgentServer(
                 return False
             if self._tab_opened_task_ids.get(tab_id) == task_id:
                 del self._tab_opened_task_ids[tab_id]
-            unpinned = self.tab_registry.unpin_task(tab_id, task_id)
+            unpinned = self.tab_registry.unpin_task(tab_id, task_id, save=False)
         if unpinned:
+            self.tab_registry.flush()  # with the lock free (:meth:`TabRegistry.pick`)
             self._publish_tabs_state()
         return True
 
@@ -3388,6 +3528,7 @@ class AgentServer(
         replay_id: str = "",
         recovery: bool = False,
         lazy: bool = False,
+        marker: dict[str, Any] | None = None,
     ) -> None:
         """Replay recorded chat events for a previous chat session.
 
@@ -3469,6 +3610,12 @@ class AgentServer(
                 a finished one beside a ``trajectory`` stub, and the
                 page asks for the rest as its panels are opened
                 (:meth:`task_events_piece`).
+            marker: The ``replayDone`` the asker is sent once the replay
+                is over (``None``: none), told here as ``attached``
+                whether the tab was attached to a running task.  A
+                recovering client takes what its tab is sent meanwhile
+                for its run's only then: once its run is over, the
+                tab's events are those of a run started in it since.
         """
         if not tab_id:
             logger.debug("_replay_session called without tab_id; ignoring")
@@ -3523,7 +3670,7 @@ class AgentServer(
             # daemon lost the run (a restart), and its result would
             # pass for the run's.
             row = _load_latest_chat_events_by_chat_id(
-                chat_id, with_events=False, visible=access.visible_tasks_sql(viewer),
+                chat_id, visible=access.visible_tasks_sql(viewer),
             )
         tab_access = access.tab_access(viewer, chat_id)
         marks = _access_marks(tab_access)
@@ -3620,7 +3767,16 @@ class AgentServer(
                     # view (``_subagent_view_kept_locked``,
                     # ``_tab_bound_to``; audit V4 F1).
                     self._tab_chat_views.pop(tab_id, None)
-                self._pin_opened_task(tab_id, task_id)
+                if not publish_tab and not recovery:
+                    # A publishing replay's pin is committed with its
+                    # chat view (``_commit_replay_publication``): until
+                    # then the tab shows the chat it had, and a run
+                    # admitted in that chat takes the tab's pin for the
+                    # task it continues (``_take_opened_task_pin_locked``).
+                    # A recovery describes no view: the pin stays that
+                    # of the task the tab shows, another run's once one
+                    # was started in the tab after the client's ended.
+                    self._pin_opened_task(tab_id, task_id)
                 if run_name:
                     # The client's own run, whatever row of it the
                     # client names: attached to while it runs, under
@@ -3638,6 +3794,8 @@ class AgentServer(
                     recovery=recovery,
                     staged=publish_tab,
                 )
+        if marker is not None:
+            marker["attached"] = rebound_state is not None
         if stale:
             # Rebound since the client's snapshot: the view the tab has
             # now is what the other surfaces show, so that is what the
@@ -3645,7 +3803,7 @@ class AgentServer(
             # same view, judged again.
             self._replay_session(
                 shown[0], tab_id, task_id=shown[1] or None, conn_id=conn_id,
-                replay_id=replay_id, lazy=lazy,
+                replay_id=replay_id, lazy=lazy, marker=marker,
             )
             return
         _race_delay()  # test hook: widens the attach-to-commit window
@@ -3765,15 +3923,12 @@ class AgentServer(
             return
 
         if rebound_state is not None:
-            # The live agent's stamp (``_cmd_run``'s start, stamped by
-            # ``_run_task_inner``) is what the originating client's
-            # ``status running:true`` carried, so a viewer attaching
-            # mid-run counts from the same instant; the row's
-            # ``startTs`` covers a live state without a stamp (a
-            # sub-agent).
-            start_ts_for_resume = int(
-                getattr(rebound_state.agent, "_task_start_ms", 0) or 0,
-            ) or _start_ts_from_extra(extra_raw)
+            # The live run's stamp (``AgentState.run_start_ms``) is
+            # what the originating client's ``status running:true``
+            # carried, so a viewer attaching mid-run counts from the
+            # same instant; the row's ``startTs`` covers a live state
+            # without a stamp (a sub-agent).
+            start_ts_for_resume = rebound_state.run_start_ms or _start_ts_from_extra(extra_raw)
             self._broadcast_viewer_running(
                 tab_id,
                 rebound_state,
@@ -3783,7 +3938,7 @@ class AgentServer(
             )
         elif subagent_info is None:
             self._broadcast_replay_status(
-                tab_id, replay_scope, chat_id=bound_chat, task_id=bound_task,
+                tab_id, replay_scope, chat_id=bound_chat, task_id=bound_task, recovery=recovery,
             )
         # A recovering run's rows, oldest block first: the newest is the
         # last one the client folds, and the run's result and identity
@@ -3845,6 +4000,11 @@ class AgentServer(
                 self._state_lock, self._tab_bound_to, tab_id, bound_chat, bound_task,
             ):
                 return
+            # Read behind the send reservation above, so that the frame
+            # lists what waits where it is sent.  (Read before it, the
+            # list put back a message that was answered meanwhile, which
+            # the tab had been told.)
+            waiting = self._waiting_marks(viewer, chat_id)
             if live_events:
                 # The run may have ended, and been charged, since the attach.
                 replayed_events = _ending_with_row_totals(
@@ -3870,7 +4030,7 @@ class AgentServer(
                 # recorded nothing under its key) would cost it the
                 # result its rows' frames above hold.
                 self.printer.broadcast(
-                    {**replay_payload, "events": replayed_events},
+                    {**replay_payload, **waiting, "events": replayed_events},
                 )
         if rebound_state is not None:
             self._finalize_viewer_attach(
@@ -3906,7 +4066,9 @@ class AgentServer(
             # same key at both readings means every event of a later
             # block follows the frames above.  A run whose row was
             # deleted meanwhile is replayed once more too, without it.)
-            self._replay_session(chat_id, tab_id, task_id, conn_id, replay_id, recovery, lazy)
+            self._replay_session(
+                chat_id, tab_id, task_id, conn_id, replay_id, recovery, lazy, marker,
+            )
             return
         self._emit_pending_ask(tab_id)
         if subagent_info is not None and not recovery:
@@ -4567,7 +4729,7 @@ class AgentServer(
         if replay_id:
             scope["replayId"] = replay_id
         ancestors = ancestors | {parent_task_id}
-        sub_rows = _load_subagent_rows_by_parent_task_id(parent_task_id, with_events=False)
+        sub_rows = _load_subagent_rows_by_parent_task_id(parent_task_id)
         for idx, row in enumerate(sub_rows):
             sub_task_id = str(row["task_id"])
             if sub_task_id in ancestors:
@@ -4773,6 +4935,10 @@ class AgentServer(
                 run it names (*live*, *task_id*) or to none: the
                 chat-id pass would hand it another run of its chat,
                 whose result the client would return as its own.
+                Attached to none (its run is over), it leaves the
+                tab's subscriptions alone: they are those of a run
+                started in the tab since, which *replace_subscriptions*
+                would cut off from every surface.
             staged: The caller publishes and commits a new view of
                 *new_tab_id* after this attach (``_replay_session``):
                 the subscription is headless until the commit makes
@@ -4861,7 +5027,7 @@ class AgentServer(
                 and source.tab_id == new_tab_id
                 and source.frontend_closed
             )
-            if replace_subscriptions:
+            if replace_subscriptions and not (recovery and source is None):
                 self._printer_cleanup_tab(new_tab_id, source_task_id, headless=headless)
             if source is not None:
                 recording = self.printer.subscribe_tab(
@@ -5005,6 +5171,7 @@ class AgentServer(
         replay_scope: dict[str, Any],
         chat_id: str = "",
         task_id: str = "",
+        recovery: bool = False,
     ) -> None:
         """Settle *tab_id*'s running flag when its replay attached to nothing live.
 
@@ -5050,11 +5217,17 @@ class AgentServer(
                 nothing is checked when *task_id* is empty too.
             task_id: The task the replay pinned (``""``: the chat's
                 latest), part of the view checked.
+            recovery: The replay answers a ``daemon_client`` run back
+                from a dropped connection, whose run is over: the
+                status is idle whatever the tab's owner does.  A run
+                another client started in the tab since is not the
+                recovering client's, which took ``running:true`` for
+                its own run and waited for the other's end.
         """
         with self._state_lock:
             if (chat_id or task_id) and not self._tab_bound_to(tab_id, chat_id, task_id):
                 return
-            owner = agent_state.find_by_tab(tab_id)
+            owner = None if recovery else agent_state.find_by_tab(tab_id)
             status: dict[str, Any] = {
                 "type": "status",
                 "running": False,
@@ -5063,7 +5236,7 @@ class AgentServer(
             }
             if owner is not None and owner.running():
                 status["running"] = True
-                status["startTs"] = int(getattr(owner.agent, "_task_start_ms", 0) or 0)
+                status["startTs"] = owner.run_start_ms
                 status["attached"] = True
             self.printer.broadcast(status)
 
@@ -5122,9 +5295,9 @@ class AgentServer(
             source: The state the viewer attached to.
             replayed_events: The events the replay just delivered.
             events_payload: The replay's ``task_events`` payload minus
-                ``events`` — reused verbatim for the corrective
-                terminal snapshot so both broadcasts describe the same
-                task/chat/tab and reach the same connections (a
+                ``events`` and what waits in the chat — reused for the
+                corrective terminal snapshot so both broadcasts describe
+                the same task/chat/tab and reach the same connections (a
                 ``connId``-scoped replay stays scoped).
             session: The session row the replayed transcript came
                 from; ``None`` for a deferred replay
@@ -5185,24 +5358,48 @@ class AgentServer(
         the tab had been sent with the ones the run ended with.)  The
         row is that of *source*'s key, which *terminal* was recorded
         under: the replay names none for a run it attached to before
-        the run had its row.
+        the run had its row.  The transcript's frame says what waits in
+        its chat, as the replay's did (:meth:`_waiting_marks`): read
+        behind a place of the frame's own in the send queues, it is what
+        waits where the frame is sent.  (Sent with the replay's list,
+        the frame put back a message that was answered since.)
         """
-        if terminal:
-            terminal = _ending_with_row_totals(terminal, _task_row(source.task_id))
-        with self._state_lock:
-            if (chat_id or task_id) and not self._tab_bound_to(tab_id, chat_id, task_id):
-                return
-            if source.running() or self._viewer_owns_other_busy_run(tab_id, source):
-                return
+        with ExitStack() as place:
             if terminal:
-                self.printer.broadcast({**events_payload, "events": terminal})
-            self.printer.broadcast(
-                {
-                    "type": "status",
-                    "running": False,
-                    "tabId": tab_id,
+                terminal = _ending_with_row_totals(terminal, _task_row(source.task_id))
+                place.enter_context(
+                    self.printer.replay_snapshot(
+                        "", events_payload.get("connId", ""), tab_id=tab_id,
+                    ),
+                )
+                events_payload = {
+                    **events_payload,
+                    **self._waiting_marks(self._tab_viewer(tab_id), events_payload["chat_id"]),
                 }
-            )
+            with self._state_lock:
+                if (chat_id or task_id) and not self._tab_bound_to(tab_id, chat_id, task_id):
+                    return
+                if source.running() or self._viewer_owns_other_busy_run(tab_id, source):
+                    return
+                if terminal:
+                    self.printer.broadcast({**events_payload, "events": terminal})
+                self.printer.broadcast(
+                    {
+                        "type": "status",
+                        "running": False,
+                        "tabId": tab_id,
+                    }
+                )
+
+    def _waiting_marks(self, viewer: access.Viewer, chat_id: str) -> dict[str, Any]:
+        """Return what a ``task_events`` frame says waits in chat *chat_id* for *viewer*.
+
+        The messages written with ask that wait in the chat, as far as
+        they are *viewer*'s to see (``writeRequests``): a frame without
+        them says that none waits.  Blocking, as :meth:`_waiting_writes` is.
+        """
+        waiting = self._waiting_writes(viewer, chat_id)
+        return {"writeRequests": waiting} if waiting else {}
 
     def _get_adjacent_task(
         self,

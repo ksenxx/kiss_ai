@@ -70,14 +70,15 @@ if sys.platform != "win32":
     import termios
 
 from kiss.core import guest, user_context
-from kiss.core.processes import find_bash
+from kiss.core.processes import child_environ, find_bash
 from kiss.server.terminal_rc import with_persistent_history
 
 logger = logging.getLogger(__name__)
 
 # A shell whose connection dropped is kept this long for a re-attach.
 GRACE_SECONDS = 60.0
-# After a hang-up the shell gets this long to exit before SIGKILL.
+# After a hang-up the shell gets this long to exit before SIGKILL, and
+# after the SIGKILL as long again to be collected before it is given up on.
 _HANGUP_TIMEOUT = 2.0
 _READ_CHUNK = 65536
 _MAX_DIM = 1000
@@ -112,6 +113,22 @@ def _winsize(rows: int, cols: int) -> bytes:
     return struct.pack("HHHH", rows, cols, 0, 0)
 
 
+def _wait_out(pid: int) -> None:
+    """Collect the exit of the given-up shell *pid* whenever it comes (a thread of its own)."""
+    try:
+        os.waitpid(pid, 0)
+    except ChildProcessError:  # collected by someone else
+        pass
+
+
+def _exited(pid: int) -> bool:
+    """Collect the exit of the given-up shell *pid* if it has come; say whether it had."""
+    try:
+        return os.waitpid(pid, os.WNOHANG)[0] != 0
+    except ChildProcessError:  # collected by someone else
+        return True
+
+
 @dataclass
 class _Session:
     """One shell: its pty master, its process and the connection watching it."""
@@ -132,9 +149,12 @@ class _Session:
     grace_timer: threading.Timer | None = None
     hung_up: bool = False
     # Set under the service lock in the same step as the ``waitpid``
-    # that collected the shell, so no signal is ever sent to a pid the
-    # kernel may already have handed to another process.
+    # that collected the shell (or as giving the shell up, which leaves
+    # that ``waitpid`` to another thread), so no signal is ever sent to
+    # a pid the kernel may already have handed to another process.
     reaped: bool = False
+    # When the shell was sent its SIGKILL (``time.monotonic()``).
+    killed_at: float | None = None
 
 
 @dataclass(eq=False)
@@ -171,8 +191,12 @@ class TerminalService:
         """Create an idle service that emits events through *printer*."""
         self._printer = printer
         self._sessions: dict[str, _Session] = {}
-        # Guards ``_sessions`` and ``_openings``; never held across a fork.
+        # Guards ``_sessions``, ``_openings`` and ``_lingering``; never
+        # held across a fork.
         self._lock = threading.Lock()
+        # Shells given up on that no thread could be started to wait
+        # for: every reap looks for their exit (``_reap``).
+        self._lingering: list[int] = []
         # One spawn at a time: a fork must not run while another spawn
         # is between its fork and its session's registration.
         self._spawn_lock = threading.Lock()
@@ -436,12 +460,10 @@ class TerminalService:
 
     def _discard(self, session: _Session) -> None:
         """Kill and reap a freshly forked shell whose open was cancelled meanwhile."""
-        try:
-            os.kill(session.pid, signal.SIGKILL)
-        except OSError:
-            pass
+        with self._lock:
+            self._kill_locked(session)
+        self._reap(session, _HANGUP_TIMEOUT)
         os.close(session.fd)
-        os.waitpid(session.pid, 0)
 
     def _spawn(
         self, tab_id: str, conn_id: str, work_dir: str, cols: int, rows: int,
@@ -468,7 +490,7 @@ class TerminalService:
             env = launcher_env or {}
         else:
             cwd = work_dir if work_dir and os.path.isdir(work_dir) else os.path.expanduser("~")
-            env = {**os.environ, **extra_env}
+            env = {**child_environ(), **extra_env}
         # The fork is the daemon's own, and so is what its child executes:
         # for a guest the launcher's command made above.  The spawn guard
         # is asked about neither: checking that command's seal is no work
@@ -559,6 +581,8 @@ class TerminalService:
             os.kill(session.pid, signal.SIGKILL)
         except OSError:
             pass
+        if session.killed_at is None:
+            session.killed_at = time.monotonic()
 
     def _cancel_grace(self, session: _Session) -> None:
         """Stop *session*'s grace timer, if any (caller holds the lock)."""
@@ -675,6 +699,7 @@ class TerminalService:
                 )
             session.ended.set()
             session.writes.put(None)
+            self._wait_out_lingering(session.pid)
 
     def _read(self, session: _Session) -> bytes:
         try:
@@ -691,10 +716,24 @@ class TerminalService:
         together with the ``reaped`` flag it sets, so the hang-up and
         kill paths (which check that flag under the same lock) never
         signal a pid the kernel has recycled.
+
+        A shell still not collected ``_HANGUP_TIMEOUT`` after its kill
+        (it is stuck in the kernel, or the signal could not be sent) is
+        given up on, whatever *timeout*: it is reported as killed, so
+        its session ends and its tab and pty master are free, and a
+        thread that only waits collects its exit whenever it comes.
+        Where no such thread can be started the shell is kept in
+        ``_lingering``: its own reader waits for it once its session is
+        over (``_wait_out_lingering``), and for a shell that has no
+        reader (``_discard``) every reap of any shell from then on
+        (each reader makes one twice a second) looks for its exit.
+        ``reaped`` is set for it too: nothing signals its pid any more.
         """
         deadline = time.monotonic() + timeout
         while True:
             with self._lock:
+                if self._lingering:
+                    self._lingering = [pid for pid in self._lingering if not _exited(pid)]
                 try:
                     wpid, status = os.waitpid(session.pid, os.WNOHANG)
                 except ChildProcessError:
@@ -702,12 +741,38 @@ class TerminalService:
                 if wpid:
                     session.reaped = True
                     return os.waitstatus_to_exitcode(status)
-                if timeout and time.monotonic() >= deadline:
-                    self._kill_locked(session)
-                    deadline = time.monotonic() + _HANGUP_TIMEOUT
+                now = time.monotonic()
+                if session.killed_at is None:
+                    if timeout and now >= deadline:
+                        self._kill_locked(session)
+                elif now >= session.killed_at + _HANGUP_TIMEOUT:
+                    session.reaped = True
+                    try:
+                        threading.Thread(
+                            target=_wait_out, args=(session.pid,), daemon=True,
+                            name=f"terminal-wait-{session.tab_id[:8]}",
+                        ).start()
+                    except RuntimeError:
+                        logger.warning("no thread to wait for terminal shell %d", session.pid)
+                        self._lingering.append(session.pid)
+                    return -signal.SIGKILL
             if not timeout:
                 return None
             time.sleep(0.02)
+
+    def _wait_out_lingering(self, pid: int) -> None:
+        """Wait for the given-up shell *pid* that no thread could be started to wait for.
+
+        The last act of the shell's own reader, with its session over
+        and its tab free: no later reap is needed for it, so the shell
+        is collected though no other terminal is ever opened.  The pid
+        leaves ``_lingering`` first: this thread alone waits for it.
+        """
+        with self._lock:
+            if pid not in self._lingering:
+                return
+            self._lingering.remove(pid)
+        _wait_out(pid)
 
     def _emit_data(self, session: _Session, data: bytes, *, final: bool = False) -> None:
         text = session.decoder.decode(data, final=final)

@@ -35,6 +35,10 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     ChannelConfig,
     ToolMethodBackend,
     channel_main,
+    clear_enrollment,
+    config_file_lock,
+    dump_bounded,
+    enroll_credential,
 )
 from kiss.core.browser_handoff import portal_handoff
 from kiss.core.config import kiss_home
@@ -282,7 +286,10 @@ class NotionChannelBackend(ToolMethodBackend):
         In Muse-auth mode (the default) the real integration
         token lives in the Muse vault (auto-enrolled from the legacy
         config on first connect); this process only holds a surrogate
-        and every API call is executed at the daemon boundary.
+        and every API call is executed at the daemon boundary.  The
+        config lock is held from the mint to the scrub of the legacy
+        token, so an enrollment in another backend or process lands
+        whole before or whole after this migration.
 
         Returns:
             True if a valid config with a ``token`` was loaded.
@@ -292,29 +299,29 @@ class NotionChannelBackend(ToolMethodBackend):
         if muse_auth_enabled():
             from kiss.agents.third_party_agents.muse_auth.client import (
                 MuseBoundarySession,
+                bearer_surrogate,
                 mint_surrogate,
             )
 
-            handle = mint_surrogate("notion")
-            if handle is None:
-                # Vault-first: the legacy config token is only read when
-                # the vault has no enrollment yet (one-time migration).
-                from kiss.agents.third_party_agents.muse_auth.client import bearer_surrogate
-
-                cfg = _config.load()
-                surrogate = bearer_surrogate("notion", (cfg or {}).get("token", ""))
-            else:
-                surrogate = handle.token
-            if not surrogate:
-                self._connection_info = "No Notion credential in the Muse vault or config."
-                return False
+            with config_file_lock(_config.path):
+                handle = mint_surrogate("notion")
+                if handle is None:
+                    # Vault-first: the legacy config token is only read when
+                    # the vault has no enrollment yet (one-time migration).
+                    cfg = _config.load()
+                    surrogate = bearer_surrogate("notion", (cfg or {}).get("token", ""))
+                else:
+                    surrogate = handle.token
+                if not surrogate:
+                    self._connection_info = "No Notion credential in the Muse vault or config."
+                    return False
+                # The credential lives in the vault now; scrub any plaintext
+                # copy left in the legacy config so the agent process never
+                # holds the real token again.
+                _config.scrub_secrets_locked(("token",))
             self._token = surrogate
             self._http = MuseBoundarySession("notion")
             self._muse = True
-            # The credential lives in the vault now; scrub any plaintext
-            # copy left in the legacy config so the agent process never
-            # holds the real token again.
-            _config.scrub_secrets(("token",))
             self._connection_info = "Notion API configured (Muse-auth)."
             return True
         cfg = _config.load()
@@ -404,7 +411,7 @@ class NotionChannelBackend(ToolMethodBackend):
                 "next_cursor": data.get("next_cursor"),
                 "has_more": data.get("has_more", False),
             }
-            return json.dumps(out)[:_MAX_OUTPUT]
+            return dump_bounded(out, _MAX_OUTPUT, indent=None)
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -468,7 +475,7 @@ class NotionChannelBackend(ToolMethodBackend):
                 "next_cursor": data.get("next_cursor"),
                 "has_more": data.get("has_more", False),
             }
-            return json.dumps(out)[:_MAX_OUTPUT]
+            return dump_bounded(out, _MAX_OUTPUT, indent=None)
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -538,7 +545,7 @@ class NotionChannelBackend(ToolMethodBackend):
             return err
         assert data is not None
         out = {"ok": True, "appended": [_condense_block(b) for b in data.get("results", [])]}
-        return json.dumps(out)[:_MAX_OUTPUT]
+        return dump_bounded(out, _MAX_OUTPUT, indent=None)
 
     def notion_create_page(
         self, parent_id: str, title: str, parent_type: str = "page", properties_json: str = ""
@@ -571,9 +578,7 @@ class NotionChannelBackend(ToolMethodBackend):
                 if parse_err:
                     return parse_err
                 properties.update(extra)
-            parent = (
-                {"page_id": parent_id} if parent_type == "page" else {"database_id": parent_id}
-            )
+            parent = {"page_id": parent_id} if parent_type == "page" else {"database_id": parent_id}
             data, err = self._request(
                 "POST", "/pages", {"parent": parent, "properties": properties}
             )
@@ -606,9 +611,7 @@ class NotionChannelBackend(ToolMethodBackend):
                 return err
             body: dict[str, Any] = {}
             if properties_json:
-                properties, parse_err = _parse_json_param(
-                    properties_json, "properties_json", dict
-                )
+                properties, parse_err = _parse_json_param(properties_json, "properties_json", dict)
                 if parse_err:
                     return parse_err
                 body["properties"] = properties
@@ -617,16 +620,12 @@ class NotionChannelBackend(ToolMethodBackend):
             elif archived == "false":
                 body["archived"] = False
             elif archived:
-                return json.dumps(
-                    {"ok": False, "error": "archived must be '', 'true', or 'false'"}
-                )
+                return json.dumps({"ok": False, "error": "archived must be '', 'true', or 'false'"})
             if not body:
                 return json.dumps(
                     {"ok": False, "error": "nothing to update: pass properties_json or archived"}
                 )
-            data, req_err = self._request(
-                "PATCH", f"/pages/{quote(page_id, safe='')}", body
-            )
+            data, req_err = self._request("PATCH", f"/pages/{quote(page_id, safe='')}", body)
             if req_err:
                 return req_err
             assert data is not None
@@ -661,7 +660,7 @@ class NotionChannelBackend(ToolMethodBackend):
                     for name, prop in (data.get("properties") or {}).items()
                 },
             }
-            return json.dumps({"ok": True, "database": db})[:_MAX_OUTPUT]
+            return dump_bounded({"ok": True, "database": db}, _MAX_OUTPUT, indent=None)
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -716,7 +715,7 @@ class NotionChannelBackend(ToolMethodBackend):
                 "next_cursor": data.get("next_cursor"),
                 "has_more": data.get("has_more", False),
             }
-            return json.dumps(out)[:_MAX_OUTPUT]
+            return dump_bounded(out, _MAX_OUTPUT, indent=None)
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -748,7 +747,7 @@ class NotionChannelBackend(ToolMethodBackend):
                 "next_cursor": data.get("next_cursor"),
                 "has_more": data.get("has_more", False),
             }
-            return json.dumps(out)[:_MAX_OUTPUT]
+            return dump_bounded(out, _MAX_OUTPUT, indent=None)
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -816,7 +815,7 @@ class NotionChannelBackend(ToolMethodBackend):
                 "next_cursor": data.get("next_cursor"),
                 "has_more": data.get("has_more", False),
             }
-            return json.dumps(out)[:_MAX_OUTPUT]
+            return dump_bounded(out, _MAX_OUTPUT, indent=None)
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -903,19 +902,18 @@ class NotionAgent(BaseChannelAgent):
             from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
 
             try:
-                _config.save({"token": token.strip()})
                 if muse_auth_enabled():
-                    # Re-enroll straight into the Muse vault: clear any
-                    # existing entry first so a rotated token replaces
-                    # the old one (connect() is vault-first and would
-                    # otherwise keep minting the stale credential).
-                    from kiss.agents.third_party_agents.muse_auth.client import (
-                        clear_credentials,
+                    # The token replaces the vault entry in one step and never
+                    # touches config.json: a backend that connects meanwhile
+                    # finds the old or the new credential, never neither,
+                    # and a store the vault refuses leaves the old one.
+                    enroll_credential(
+                        _config.path, None, "notion", {"kind": "bearer", "token": token.strip()}
                     )
-
-                    clear_credentials("notion")
-                    agent._backend.connect()
+                    if not agent._backend.connect():  # pragma: no cover - just enrolled
+                        return json.dumps({"ok": False, "error": agent._backend._connection_info})
                 else:
+                    _config.save({"token": token.strip()})
                     agent._backend._token = token.strip()
             except Exception as e:
                 return json.dumps({"ok": False, "error": f"could not save config: {e}"})
@@ -927,14 +925,8 @@ class NotionAgent(BaseChannelAgent):
             Returns:
                 Status message.
             """
-            _config.clear()
             agent._backend._token = ""
-            from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
-
-            if muse_auth_enabled():
-                from kiss.agents.third_party_agents.muse_auth.client import clear_credentials
-
-                clear_credentials("notion")
+            clear_enrollment(_config.path, "notion")
             return "Notion configuration cleared."
 
         return [check_notion_auth, authenticate_notion, clear_notion_auth]

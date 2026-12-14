@@ -196,7 +196,6 @@ class TestRemoteReplayCorrelation(IsolatedAsyncioTestCase):
                     "tabId": TAB,
                     "prompt": "never runs",
                     "seaCommand": "no-such-command",
-                    "password": self.remote.password,
                 }
             )
         )

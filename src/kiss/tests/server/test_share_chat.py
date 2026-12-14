@@ -159,9 +159,12 @@ class TestShareChatOverLocal(_LocalServerTestCase):
             html=self.BODY,
             title="My chat",
             tabId="tab-1",
+            token="export-1",
         )
         self.assertTrue(event["ok"], event)
         self.assertEqual(event["tabId"], "tab-1")
+        # The page tells this reply from an earlier export's by the token.
+        self.assertEqual(event["token"], "export-1")
         out = Path(self.work_dir) / "reports" / "chat-my-chat-chat-42.html"
         self.assertEqual(event["path"], str(out))
         page = out.read_text(encoding="utf-8")
@@ -269,9 +272,11 @@ class TestShareChatOverLocal(_LocalServerTestCase):
         self.assertEqual(event["tabId"], "tab-9")
 
     def test_blank_html_reports_an_empty_chat(self) -> None:
-        event = self._share(chatId="c1", html="   ")
+        event = self._share(chatId="c1", html="   ", token="export-2")
         self.assertFalse(event["ok"])
         self.assertEqual(event["error"], "Nothing to share: the chat is empty")
+        # A failure names its export too.
+        self.assertEqual(event["token"], "export-2")
         self.assertFalse((Path(self.work_dir) / "reports").exists())
 
     def test_non_string_chat_id_reports_missing_chat_id(self) -> None:
@@ -884,7 +889,7 @@ class TestShareChatTasksOfAMachine(IsolatedAsyncioTestCase):
             ],
         )
         self.addCleanup(self.remote.stop)
-        await asyncio.to_thread(mach.add_machine, "box", self.remote.url, "pw-remote")
+        await asyncio.to_thread(mach.add_and_introduce, "box", self.remote.url, "pw-remote")
         certfile = Path(self.tmpdir) / "cert.pem"
         keyfile = Path(self.tmpdir) / "key.pem"
         _generate_self_signed_cert(certfile, keyfile)

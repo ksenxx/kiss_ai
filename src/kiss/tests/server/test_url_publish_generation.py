@@ -22,19 +22,24 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from websockets.asyncio.client import connect
 
-from kiss.server.web_server import _cancel_task
-from kiss.tests.conftest import posix_only
+from kiss.server.web_server import _cancel_task, _read_url_from_file
 from kiss.tests.server.conftest import no_verify_ssl
+from kiss.tests.server.pause import Pause
 from kiss.tests.server.test_local_lan_urls import _LiveServerCase
 
 OLD = "https://old.example.test"
 NEW = "https://new.example.test"
+
+
+def _reads(url_file: Path, held: dict[str, Any]) -> bool:
+    """Match the read of *url_file*: a *matching* of :class:`Pause`, bound with ``partial``."""
+    return bool(held["url_file"] == url_file)
 
 
 class TestUrlPublishGeneration(_LiveServerCase):
@@ -75,28 +80,30 @@ class TestUrlPublishGeneration(_LiveServerCase):
             urls = await self._remote_urls_within(ws, 1.0)
         self.assertEqual(urls, [NEW])
 
-    @posix_only("the URL-file read is paused with a FIFO")
     async def test_welcome_revalidates_url_file_result_after_the_read(self) -> None:
         """A URL published during the welcome's file read wins over the file.
 
-        The URL file is a FIFO, so the executor's read blocks until the
-        test writes it; meanwhile the active URL becomes NEW.  The
-        welcome broadcast must carry NEW, not the OLD URL the file held.
+        The executor's read of the URL file is held where it starts;
+        meanwhile the active URL becomes NEW.  The welcome broadcast
+        must carry NEW, not the OLD URL the file holds.  (The file used
+        to be a FIFO nobody had written to yet; the reader now refuses
+        to open one, which would hold its thread for good.)
         """
-        fifo = Path(self.server.work_dir) / "remote-url.fifo"
-        os.mkfifo(fifo)
+        url_file = Path(self.server.work_dir) / "remote-url.json"
+        url_file.write_text(json.dumps({"tunnel": OLD}))
         self.server.use_tunnel = False
-        self.server._url_file = fifo
+        self.server._url_file = url_file
         async with connect(
             f"wss://127.0.0.1:{self.port}/ws", ssl=no_verify_ssl()
         ) as ws:
             await self._auth_ws(ws)
             self.server._active_url = None
-            welcome = asyncio.create_task(self.server._send_welcome_info())
-            await asyncio.sleep(0.3)
-            self.assertFalse(welcome.done(), "the URL-file read did not block on the FIFO")
-            self.server._active_url = NEW
-            await asyncio.to_thread(fifo.write_text, json.dumps({"tunnel": OLD}))
+            with Pause(_read_url_from_file.__code__, partial(_reads, url_file)) as read:
+                welcome = asyncio.create_task(self.server._send_welcome_info())
+                held = await asyncio.to_thread(read.paused.wait, 10)
+                self.assertTrue(held, "the welcome never read the URL file")
+                self.assertFalse(welcome.done(), "the welcome did not wait for the read")
+                self.server._active_url = NEW
             await asyncio.wait_for(welcome, timeout=10)
             urls = await self._remote_urls_within(ws, 1.0)
         self.assertEqual(urls, [NEW])

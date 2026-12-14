@@ -60,6 +60,7 @@ from pathlib import Path
 import pytest
 
 import kiss.core.user_config as user_config
+from kiss.core import key_store
 from kiss.core.user_config import (
     API_KEY_ENV_VARS,
     api_keys_env_path,
@@ -188,7 +189,7 @@ def test_concurrent_save_survives_load_api_keys() -> None:
                 loader.join(timeout=30)
             assert not loader.is_alive()
             assert not loader_errors, f"load_api_keys raised: {loader_errors!r}"
-            assert f"export {_KEY}={new_value}" in api_keys_env_path().read_text()
+            assert f"export {_KEY}={new_value}" in key_store.read(api_keys_env_path().parent)
 
             env_value = os.environ.get(_KEY)
             cfg_value = getattr(config_module.DEFAULT_CONFIG, _KEY)

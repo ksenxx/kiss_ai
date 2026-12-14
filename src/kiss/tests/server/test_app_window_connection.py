@@ -16,7 +16,22 @@ connection closing with the page gone (close code 1001) also arms the
 quit check for the brand browser under HOME, which the quit test here
 exercises with a stand-in browser under a temp HOME; a connection
 closing any other way (the daemon's keepalive timed out) does not arm
-it, as the page is still there.
+it, as the page is still there.  A popup that names its window's bounds
+(``&bounds=...``) has that window found on the window server's list,
+here a stub ``osascript``; once it is off that list the browser is quit
+at once, however the connection ended.  The browser a popup runs in is
+the one that holds the app's profile as the popup connects (Chromium's
+``SingletonLock``, which the stand-in is given here): only that one is
+quit for the popup's close, not one started since, whether that one's
+own popup has connected or not.  While one popup of a browser is still
+being looked up, the windows found for the others are not all it has:
+nothing is made of their being closed.
+
+Not exercised: a thread the daemon cannot start for the lookup or the
+quit (``standalone_app._start``).  Only macOS starts them, and there
+``RLIMIT_NPROC`` does not starve ``Thread.start``
+(``thread_start_can_be_starved``), so no test could bring it about
+without a test double.
 """
 
 from __future__ import annotations
@@ -25,6 +40,7 @@ import asyncio
 import json
 import os
 import platform
+import shlex
 import shutil
 import signal
 import subprocess
@@ -42,12 +58,14 @@ import pytest
 from websockets.asyncio.client import ClientConnection, connect
 
 import kiss.core.user_config as vc
+from kiss.core.config import machine_home
 from kiss.server import standalone_app, web_server
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.conftest import (
     nproc_limit_lowered_to_one,
     posix_only,
     thread_start_can_be_starved,
+    write_sh_stub,
 )
 from kiss.tests.local_ws import _generate_self_signed_cert
 from kiss.tests.server.conftest import (
@@ -212,40 +230,173 @@ class TestAppWindowConnection(IsolatedAsyncioTestCase):
         this test's HOME (it has no window, like a real one whose popup
         closed).  The popup's connection closing with any other code
         (the daemon's keepalive timed out) leaves it alone: the page is
-        still there, maybe minimized, and connects again.
+        still there, maybe minimized, and connects again.  A page gone
+        gets a grace period, by when a reloaded one has connected again.
+        """
+        grace = standalone_app.APP_WINDOW_QUIT_GRACE_SECS
+        browser = await self._standin_browser()
+        popup = await self._popup()
+        await popup.close(code=1000)
+        await asyncio.sleep(grace + 1)
+        self.assertIsNone(browser.poll(), "a dropped connection quits nothing")
+        self.assertIs(await self._open(), False)
+        popup = await self._popup()
+        await popup.close(code=standalone_app.APP_WINDOW_GONE_CLOSE_CODE)
+        await asyncio.sleep(grace - 0.5)
+        self.assertIsNone(browser.poll(), "the page that went away got no grace period")
+        self.assertEqual(await self._quit(browser, 5), -signal.SIGTERM)
+
+    @unittest.skipUnless(platform.system() == "Darwin", "the daemon quits the browser on macOS")
+    async def test_a_closed_window_quits_the_browser_however_its_connection_ended(self) -> None:
+        """The popup's window, found by the bounds it named, is seen to close: no grace, no sweeps.
+
+        A window closed while the daemon was sending to it leaves a
+        broken connection, not a page's "going away" (the browser resets
+        the connection): a click on the app's icon would open an empty
+        browser window for as long as the browser then lived on.  The
+        window server is a stub ``osascript`` listing what the test
+        writes; the browser a stand-in.  A connection that breaks while
+        the window is still listed (minimized: off screen) quits nothing,
+        though a second popup was closed before it: one that opened
+        while the first, its connection broken, was connecting again,
+        both windows being looked up at once (the window server held
+        back) and found in whatever order.  Nor is the browser quit
+        when the windows found so far are closed, the last one with its
+        page going away, while another popup, minimized with its
+        connection broken, is still being looked up.
+        """
+        grace = standalone_app.APP_WINDOW_QUIT_GRACE_SECS
+        listing = _stub_window_server(Path(self.tmpdir))
+        hold = Path(self.tmpdir) / "hold"
+        self.addCleanup(os.environ.__setitem__, "PATH", os.environ["PATH"])
+        os.environ["PATH"] = f"{self.tmpdir}{os.pathsep}{os.environ['PATH']}"
+        browser = await self._standin_browser()
+        minimized = {"11": [0, 0, 1920, 38, 0], "12": [123, 77, 640, 480, 0]}
+        listing.write_text(json.dumps(minimized))
+        popup = await self._popup(query="&bounds=123,77,640,480")
+        await self._found(browser.pid, 12)
+        hold.touch()
+        popup.transport.abort()
+        await self._popups(0)
+        listing.write_text(json.dumps(minimized | {"13": [200, 100, 800, 600, 0]}))
+        popup = await self._popup(query="&bounds=123,77,640,480")
+        second = await self._popup(query="&bounds=200,100,800,600", count=2)
+        self.assertEqual(standalone_app._app_browser, (browser.pid, frozenset({12}), 2))
+        hold.unlink()
+        await self._found(browser.pid, 12, 13)
+        listing.write_text(json.dumps(minimized))
+        await second.close(code=standalone_app.APP_WINDOW_GONE_CLOSE_CODE)
+        await self._popups(1)
+        popup.transport.abort()
+        await asyncio.sleep(grace + 1)
+        self.assertIsNone(browser.poll(), "the first window is still there, minimized")
+        popup = await self._popup(query="&bounds=123,77,640,480")
+        await self._found(browser.pid, 12, 13)
+        third = {"11": minimized["11"], "14": [200, 100, 800, 600, 0]}
+        listing.write_text(json.dumps(minimized | third))
+        (Path(self.tmpdir) / f"hold-{browser.pid}").touch()
+        second = await self._popup(query="&bounds=200,100,800,600", count=2)
+        held = await asyncio.to_thread(_held, Path(self.tmpdir))
+        self.assertEqual(standalone_app._app_browser, (browser.pid, frozenset({12, 13}), 1))
+        second.transport.abort()
+        await self._popups(1)
+        listing.write_text(json.dumps(third))
+        await popup.close(code=standalone_app.APP_WINDOW_GONE_CLOSE_CODE)
+        await asyncio.sleep(grace + 1)
+        self.assertIsNone(browser.poll(), "a minimized popup was still being looked up")
+        held.unlink()
+        await self._found(browser.pid, 12, 13, 14)
+        popup = await self._popup(query="&bounds=200,100,800,600")
+        await self._found(browser.pid, 12, 13, 14)
+        listing.write_text(json.dumps({"11": minimized["11"]}))
+        closed = time.monotonic()
+        popup.transport.abort()
+        self.assertEqual(await self._quit(browser, grace), -signal.SIGTERM)
+        self.assertLess(time.monotonic() - closed, grace)
+
+    @unittest.skipUnless(platform.system() == "Darwin", "the daemon quits the browser on macOS")
+    async def test_a_browser_started_since_the_popup_connected_is_not_quit_for_its_close(
+        self,
+    ) -> None:
+        """The close of a popup quits the browser that popup ran in, never one started since.
+
+        The user quits the app and starts it again.  By the time the
+        daemon gets to the old popup's close, the new browser runs from
+        the bundle and holds the profile, with no window on screen and
+        its popup not connected yet: it is not the one whose window
+        closed, and lives on.  So does one whose popup has connected
+        by then and is minimized, its connection broken.  The close of
+        its own popup quits it.
+        """
+        grace = standalone_app.APP_WINDOW_QUIT_GRACE_SECS
+        first = await self._standin_browser()
+        popup = await self._popup()
+        _end(first)
+        second = await self._standin_browser()
+        await popup.close(code=standalone_app.APP_WINDOW_GONE_CLOSE_CODE)
+        await asyncio.sleep(grace + 1.5)
+        self.assertIsNone(second.poll(), "quit for the close of another browser's popup")
+        old = await self._popup()
+        _end(second)
+        third = await self._standin_browser()
+        popup = await self._popup(count=2)
+        popup.transport.abort()
+        await self._popups(1)
+        await old.close(code=standalone_app.APP_WINDOW_GONE_CLOSE_CODE)
+        await asyncio.sleep(grace + 1.5)
+        self.assertIsNone(third.poll(), "quit for the close of the popup of the browser before it")
+        popup = await self._popup()
+        await popup.close(code=standalone_app.APP_WINDOW_GONE_CLOSE_CODE)
+        self.assertEqual(await self._quit(third, grace + 5), -signal.SIGTERM)
+
+    async def _found(self, pid: int, *numbers: int) -> None:
+        """Wait, at most ten seconds, until the daemon found the popups of *pid* in *numbers*."""
+        known = (pid, frozenset(numbers), 0)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 10
+        while standalone_app._app_browser != known and loop.time() < deadline:
+            await asyncio.sleep(0.02)
+        self.assertEqual(standalone_app._app_browser, known)
+
+    async def _popup(self, path: str = "/ws", query: str = "", count: int = 1) -> ClientConnection:
+        """Connect as the app's popup window at *path*, for the test to close.
+
+        The daemon has counted it (*count* popups by now), and so taken
+        its window for not found until it has looked it up.
+        """
+        popup = await self._connect("?appWindow=1" + query, path)
+        self._sockets.remove(popup)
+        await self._popups(count)
+        return popup
+
+    async def _standin_browser(self) -> subprocess.Popen[bytes]:
+        """Start a stand-in browser from the brand bundle under this test's HOME, without window.
+
+        It holds the app's profile, as a browser does that ``kiss-app`` started.
         """
         bundle = standalone_app.macos_bundle_path()
         exe = bundle / "Contents" / "MacOS" / "Chromium"
-        exe.parent.mkdir(parents=True)
-        # argv[0] is the executable's path, as for a real browser (ps
-        # shows it, which is how the daemon finds the browser's pid).
-        exe.write_text('#!/bin/bash\nexec -a "$0" sleep 300\n')
-        exe.chmod(0o755)
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        _write_standin_browser(exe)
         browser = subprocess.Popen([str(exe)])
-        try:
-            for _ in range(50):
-                if standalone_app.macos_bundle_pid(bundle) == browser.pid:
-                    break
-                await asyncio.sleep(0.1)
-            self.assertEqual(standalone_app.macos_bundle_pid(bundle), browser.pid)
-            popup = await self._connect("?appWindow=1")
-            self._sockets.remove(popup)
-            await popup.close(code=1000)
-            await asyncio.sleep(standalone_app.APP_WINDOW_QUIT_GRACE_SECS + 1)
-            self.assertIsNone(browser.poll(), "a dropped connection quits nothing")
-            self.assertIs(await self._open(), False)
-            popup = await self._connect("?appWindow=1")
-            self._sockets.remove(popup)
-            await popup.close(code=standalone_app.APP_WINDOW_GONE_CLOSE_CODE)
-            loop = asyncio.get_running_loop()
-            deadline = loop.time() + standalone_app.APP_WINDOW_QUIT_GRACE_SECS + 5
-            while browser.poll() is None and loop.time() < deadline:
-                await asyncio.sleep(0.2)
-            self.assertEqual(browser.returncode, -signal.SIGTERM)
-        finally:
-            if browser.poll() is None:
-                browser.kill()
-            browser.wait()
+        self.addCleanup(_end, browser)
+        # First: only the holder of the profile is this home's browser to ``macos_bundle_pid``.
+        self.addCleanup(_hold_profile(browser.pid).unlink, missing_ok=True)
+        for _ in range(50):
+            if standalone_app.macos_bundle_pid(bundle) == browser.pid:
+                break
+            await asyncio.sleep(0.1)
+        self.assertEqual(standalone_app.macos_bundle_pid(bundle), browser.pid)
+        self.addCleanup(setattr, standalone_app, "_app_browser", None)
+        return browser
+
+    async def _quit(self, browser: subprocess.Popen[bytes], within: float) -> int | None:
+        """Wait up to *within* seconds for *browser* to exit; its return code (None: alive)."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + within
+        while browser.poll() is None and loop.time() < deadline:
+            await asyncio.sleep(0.05)
+        return browser.returncode
 
     async def test_a_daemon_that_does_not_answer_gives_no_verdict(self) -> None:
         """kiss-app gets None (not False) from a URL that serves no JSON state."""
@@ -257,6 +408,71 @@ class TestAppWindowConnection(IsolatedAsyncioTestCase):
         )
 
 
+def _end(browser: subprocess.Popen[bytes]) -> None:
+    """Kill *browser* if it still runs, and reap it."""
+    if browser.poll() is None:
+        browser.kill()
+    browser.wait()
+
+
+def _app_browser_command(exe: Path | str) -> str:
+    """The command line ``ps`` lists for the app's browser run from *exe*.
+
+    The executable's path, then the profile it runs on as ``kiss-app``
+    names it, which is how the daemon tells its own browser from the
+    one another home started from the same bundle.
+    """
+    profile = machine_home() / standalone_app.PROFILE_DIR_NAME
+    return f"{exe} --user-data-dir={profile} --profile-directory=app"
+
+
+def _write_standin_browser(exe: Path) -> None:
+    """Write a script to *exe* that sleeps under the command line of the app's browser."""
+    exe.write_text(f'#!/bin/bash\nexec -a "{_app_browser_command("$0")}" sleep 300\n')
+    exe.chmod(0o755)
+
+
+def _hold_profile(pid: int) -> Path:
+    """Make *pid* the browser of the app's profile; return the ``SingletonLock`` that names it."""
+    lock = machine_home() / standalone_app.PROFILE_DIR_NAME / "SingletonLock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    lock.unlink(missing_ok=True)
+    lock.symlink_to(f"testhost-{pid}")
+    return lock
+
+
+def _stub_window_server(bin_dir: Path) -> Path:
+    """Put a stub ``osascript`` into *bin_dir*; return the file it lists a browser's windows from.
+
+    The stub answers :func:`standalone_app.macos_windows` with the
+    file's content (JSON: window number to bounds and on-screen flag),
+    once no file ``hold`` is in *bin_dir*, and the count of windows on
+    screen with 0.  A file ``hold-<pid>`` there holds back one listing
+    alone, the next of that browser's windows (not one still under
+    way for another browser): that one renames the file ``held`` and
+    answers once it is gone (:func:`_held`).
+    """
+    listing = bin_dir / "windows.json"
+    hold, held = (shlex.quote(str(bin_dir / name)) for name in ("hold", "held"))
+    answer = (
+        f'case "$4" in *OptionAll*) while [ -e {hold} ]; do sleep 0.05; done; '
+        f'if mv {hold}-"$5" {held} 2>/dev/null; then while [ -e {held} ]; do sleep 0.05; done; fi; '
+        f"cat {shlex.quote(str(listing))} ;; *) echo 0 ;; esac\n"
+    )
+    write_sh_stub(bin_dir / "osascript", answer)
+    return listing
+
+
+def _held(bin_dir: Path) -> Path:
+    """Wait, at most ten seconds, until the stub in *bin_dir* holds a listing back; its file."""
+    held = bin_dir / "held"
+    deadline = time.monotonic() + 10
+    while not held.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert held.exists(), "no listing took the hold"
+    return held
+
+
 @pytest.fixture
 def windowless_browser(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -265,19 +481,23 @@ def windowless_browser(
 
     Its argv[0] is the bundle's executable, as ``ps`` shows a real
     one; a stub ``osascript`` first on ``PATH`` answers the window
-    count with 0.  The popup count is left at 0 afterwards.
+    count with 0.  It holds the app's profile.  The popup count is
+    left at 0 afterwards, and no browser known.  HOME is the test's:
+    what a popup's event arms on macOS looks for the brand bundle
+    there, not for the user's app.
     """
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     (bin_dir / "osascript").write_text("#!/bin/sh\necho 0\n")
     (bin_dir / "osascript").chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("HOME", str(tmp_path))
     bundle = tmp_path / "Brand.app"
     exe = bundle / "Contents" / "MacOS" / "Chromium"
     exe.parent.mkdir(parents=True)
-    exe.write_text('#!/bin/bash\nexec -a "$0" sleep 300\n')
-    exe.chmod(0o755)
+    _write_standin_browser(exe)
     browser = subprocess.Popen([str(exe)])
+    lock = _hold_profile(browser.pid)
     try:
         deadline = time.monotonic() + 10
         while standalone_app.macos_bundle_pid(bundle) != browser.pid:
@@ -288,7 +508,9 @@ def windowless_browser(
         if browser.poll() is None:
             browser.kill()
         browser.wait()
+        lock.unlink(missing_ok=True)
         standalone_app._app_windows = 0
+        standalone_app._app_browser = None
 
 
 @_WINDOWLESS_QUIT
@@ -354,5 +576,136 @@ def test_a_quit_timer_armed_before_a_later_close_does_not_act(
     assert not standalone_app.quit_closed_app(bundle, armed=first)
     assert browser.poll() is None, "the first timer quit the browser inside the second grace"
     assert standalone_app.quit_closed_app(bundle, armed=standalone_app._quit_armings)
+    browser.wait(10)
+    assert browser.returncode == -signal.SIGTERM
+
+
+def _popup_connects(bounds: tuple[int, int, int, int] | None) -> None:
+    """The ``open`` event of a popup of the browser that holds the app's profile now.
+
+    What macOS alone adds to the event is done here on other systems.
+    """
+    browser = standalone_app.app_browser_pid()
+    assert standalone_app.app_window_event("open", bounds, browser)
+    if platform.system() != "Darwin" and browser is not None:
+        with standalone_app._app_lock:
+            standalone_app._note_popup(browser, bounds)
+
+
+def _known(pid: int, numbers: frozenset[int] | None) -> None:
+    """Wait, at most ten seconds, until every popup of *pid* is looked up, with *numbers* known."""
+    deadline = time.monotonic() + 10
+    while standalone_app._app_browser != (pid, numbers, 0) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert standalone_app._app_browser == (pid, numbers, 0)
+
+
+@_WINDOWLESS_QUIT
+def test_the_windows_found_for_the_popups_keep_the_browser_until_they_are_closed(
+    windowless_browser: tuple[Path, subprocess.Popen[bytes]], tmp_path: Path
+) -> None:
+    """A popup's window is known by its number: found by its bounds, closed once not listed.
+
+    The window server (a stub) lists one of Chromium's helper windows
+    and whatever else the test writes.  No window is found by bounds
+    that none or two have, nor in a list that is not one.  A popup
+    connecting while no browser holds the app's profile tells nothing.
+    One popup of the profile's browser that is not found, or named no
+    bounds, leaves that browser's windows unknown, whatever was or is
+    found for its other popups: nothing is seen to close.  The windows
+    of the next browser (here the same one, after this test's own
+    process held the profile) add up over its popups, and a lookup for
+    the browser before it changes nothing.  The browser lives on while
+    a popup is connected or being looked up (though the windows found
+    for its others are closed, the last with its page going away),
+    while a window found is listed (minimized: off screen; neither its
+    page going away nor any number of sweeps counts against it), while
+    another window is on screen and while the window server gives no
+    list; then the first sweep quits it, but not a quit armed for
+    another browser.
+    """
+    bundle, browser = windowless_browser
+    listing = _stub_window_server(tmp_path / "bin")
+    hold = tmp_path / "bin" / "hold"
+    helper = {"11": [0, 0, 1920, 38, 0]}
+    bounds, other = (123, 77, 640, 480), (200, 100, 800, 600)
+    minimized = json.dumps(helper | {"12": [*bounds, 0]})
+    second = helper | {"13": [*other, 0]}
+    twice = helper | {"12": [*bounds, 1], "13": [*bounds, 0]}
+    for listed in ("", "0", '{"12": 5}', '{"12": []}', json.dumps(helper), json.dumps(twice)):
+        listing.write_text(listed)
+        assert standalone_app.find_app_window(browser.pid, bounds) is None, listed
+    listing.write_text(json.dumps(helper | {"12": [123.5, 77, 640, 480, 0]}))  # on a half point
+    assert standalone_app.find_app_window(browser.pid, bounds) == 12
+    _hold_profile(browser.pid).unlink()
+    _popup_connects(bounds)
+    assert standalone_app._app_browser is None, "the popup of some other browser"
+    assert not standalone_app.quit_closed_window(bundle), "no browser known"
+    assert standalone_app.app_window_event("dropped")
+    # A popup that is not found: the window server answers once its window has moved.
+    _hold_profile(browser.pid)
+    hold.touch()
+    _popup_connects(bounds)
+    assert standalone_app._app_browser == (browser.pid, frozenset(), 1)
+    listing.write_text(json.dumps(helper | {"12": [*other, 0]}))
+    hold.unlink()
+    _known(browser.pid, None)
+    listing.write_text(minimized)
+    _popup_connects(bounds)
+    _known(browser.pid, None)  # found, but the first popup's window is not known
+    assert standalone_app.app_window_event("dropped")
+    assert standalone_app.app_window_event("dropped")
+    listing.write_text(json.dumps(helper))
+    assert not standalone_app.quit_closed_window(bundle), "its windows are not known"
+    # Another browser held the profile (this test's own process stands in for it).  The window
+    # found for its popup was not all it had once another one connected that named no bounds.
+    # A third popup of its is still being looked up as this browser's connects.
+    listing.write_text(json.dumps(second | {"12": [*bounds, 0]}))
+    _hold_profile(os.getpid())
+    _popup_connects(other)
+    _known(os.getpid(), frozenset({13}))
+    _popup_connects(None)
+    assert standalone_app._app_browser == (os.getpid(), None, 0), "it named no bounds"
+    hold.touch()
+    _popup_connects(other)
+    assert standalone_app._app_browser == (os.getpid(), None, 1)
+    _hold_profile(browser.pid)
+    _popup_connects(bounds)
+    assert standalone_app._app_browser == (browser.pid, frozenset(), 1)
+    for _ in range(3):  # the popups of the browser before
+        assert standalone_app.app_window_event("dropped")
+    hold.unlink()
+    _known(browser.pid, frozenset({12}))
+    # Its second popup, opened while the first was minimized, is still being looked up (the
+    # window server slow to answer) when its connection breaks and the first one closes with
+    # its page: the first one's window is gone, but the windows found are not all there are.
+    (tmp_path / "bin" / f"hold-{browser.pid}").touch()
+    _popup_connects(other)
+    held = _held(tmp_path / "bin")
+    assert standalone_app._app_browser == (browser.pid, frozenset({12}), 1)
+    listing.write_text(json.dumps(second))
+    assert not standalone_app.quit_closed_window(bundle), "the popups are connected"
+    assert standalone_app.app_window_event("dropped")
+    assert standalone_app.app_window_event("closing")
+    assert not standalone_app.quit_closed_window(bundle), "a popup is still being looked up"
+    assert not standalone_app.quit_closed_app(bundle), "a popup is still being looked up"
+    held.unlink()
+    _known(browser.pid, frozenset({12, 13}))
+    on_screen = json.dumps(helper | {"14": [0, 0, 800, 600, 1]})
+    for listed in (minimized, on_screen, ""):
+        listing.write_text(listed)
+        assert not standalone_app.quit_closed_window(bundle), listed
+    listing.write_text(minimized)
+    assert not standalone_app.quit_closed_app(bundle), "its page gone, slow to connect again"
+    for _ in range(standalone_app.APP_WINDOW_SWEEP_STRIKES + 1):
+        assert not standalone_app.sweep_windowless_app(bundle), "the window is there"
+    listing.write_text(json.dumps(helper))
+    assert not standalone_app.quit_closed_window(tmp_path / "Other.app"), "not that browser's"
+    earlier = standalone_app._quit_armings - 1
+    assert not standalone_app.quit_closed_window(bundle, earlier), "an earlier arming"
+    assert not standalone_app.quit_closed_window(bundle, pid=browser.pid + 1), "started since"
+    assert not standalone_app.quit_closed_app(bundle, pid=browser.pid + 1), "started since"
+    assert browser.poll() is None
+    assert standalone_app.sweep_windowless_app(bundle)
     browser.wait(10)
     assert browser.returncode == -signal.SIGTERM

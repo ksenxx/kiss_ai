@@ -20,7 +20,10 @@ ssh stub into the real ``scripts/install-ssh-identity.sh``: the deploy must
 not need rsync on the remote (a fresh Debian image has none).  The same run
 also feeds the real ``scripts/install-remote-prereqs.sh`` to the stub's
 ``bash -s`` before the git sync, and checks that a remote where git cannot be
-installed stops the deploy there.
+installed stops the deploy there.  It seals the fake home's API keys with the
+real ``kiss.core.key_store`` (run by this test's interpreter, handed over as
+``KISS_TEST_PYTHON``) and checks that the deploy ships what is sealed, and
+stops when the sealed store cannot be printed.
 
 Runs ``scripts/test_install_ssh_identity.sh``, which exercises that remote
 half on its own: files land under their relative paths, replaced files with
@@ -46,7 +49,9 @@ cache flushed, not a failed deploy) and ``scripts/test_move_home_to_disk.sh``
 ``debian:13`` container; the suite skips itself where docker is unusable).
 """
 
+import os
 import subprocess
+import sys
 from pathlib import Path
 
 from kiss.tests.conftest import posix_only
@@ -65,6 +70,7 @@ def run_suite(script_name: str) -> None:
         cwd=REPO_ROOT,
         timeout=600,
         check=False,
+        env={**os.environ, "KISS_TEST_PYTHON": sys.executable},
     )
     assert result.returncode == 0, f"{script_name} failed:\n{result.stdout}\n{result.stderr}"
     # A suite that needs docker says "SKIP:" and exits 0 where there is none.

@@ -99,9 +99,10 @@ class ModelInfo:
         # Long-prompt price tiers (OpenRouter ``pricing.overrides``); see
         # _parse_prompt_tiers and calculate_cost.
         self.prompt_tiers = prompt_tiers
-        # Loaded from ``MY_MODELS.json`` alone, a name the catalog does not
-        # list (set by _load_catalog_file; see _loaded_model_info).
-        self.registry_only = False
+        # The ``MY_MODELS.json`` entry a custom model (a name the catalog
+        # does not list) was loaded from; ``None`` for a catalog model (set
+        # by _load_catalog_file; see _loaded_model_info).
+        self.registry_entry: dict[str, Any] | None = None
 
 
 PACKAGE_MODEL_INFO_PATH = Path(__file__).parent / "MODEL_INFO.json"
@@ -627,7 +628,7 @@ def custom_model_config(model_name: str) -> dict[str, Any] | None:
     my_models = _read_my_models()
     entry = my_models.get(model_name)
     if entry is None:
-        base = _strip_thinking_alias(model_name)
+        base = _strip_thinking_alias(model_name, my_models)
         if base == model_name:
             return None
         entry = my_models.get(base)
@@ -759,10 +760,8 @@ def _build_model_info_entry(entry: dict[str, Any]) -> ModelInfo:
         ValueError: When one is negative, infinite, ``NaN`` or outside
             the price range.
     """
-    for key in _CUSTOM_MODEL_DEFAULTS:
-        _require_number(key, entry[key])
-    for key in _PER_1M_PRICE_FIELDS:
-        if entry.get(key) is not None:
+    for key in ("context_length", *_PER_1M_PRICE_FIELDS):
+        if key in _CUSTOM_MODEL_DEFAULTS or entry.get(key) is not None:  # required, or given
             _require_number(key, entry[key])
     for key in ("alias_of", "fallback", "openrouter_fallback", "thinking"):
         if entry.get(key) is not None and not isinstance(entry[key], str):
@@ -1047,7 +1046,8 @@ def _load_catalog_file(catalog_path: Path) -> dict[str, ModelInfo]:
             logger.warning("Ignoring malformed MY_MODELS.json entry %r", name, exc_info=True)
             del user_entries[name]
         else:
-            built[name].registry_only = name not in raw
+            if name not in raw:
+                built[name].registry_entry = user_entries[name]
     raw.update(user_entries)
     # Mutates only non-user aliases, so the user entries built above stay current.
     _sync_alias_transport_flags(raw, set(user_entries))
@@ -1414,6 +1414,7 @@ def _openai_compatible(
     token_callback: TokenCallback | None,
     thinking_callback: ThinkingCallback | None = None,
     use_responses_api: bool = False,
+    registered: dict[str, Any] | None = None,
 ) -> Model:
     """Build the OpenAI-compatible adapter for one factory-routed model.
 
@@ -1427,6 +1428,8 @@ def _openai_compatible(
         use_responses_api: When True, build ``OpenAICompatibleModel2`` — the
             v2 transport that sends every request to ``/v1/responses`` —
             instead of the Chat Completions v1 adapter.
+        registered: The registry as :func:`model` read it: the adapter
+            takes the id it sends and its default effort from that reading.
 
     Returns:
         The constructed model adapter.
@@ -1445,6 +1448,7 @@ def _openai_compatible(
         model_config=model_config,
         token_callback=token_callback,
         thinking_callback=thinking_callback,
+        registered=registered,
     )
 
 
@@ -1524,22 +1528,17 @@ _ANTHROPIC_CACHE_READ_MULTIPLIERS = (
 # ($0.10/$0.50 -> $0.50/$2.50; 5m write $0.125 -> $0.625; 1h write $0.20 ->
 # $1; read $0.01 -> $0.05):
 # https://platform.claude.com/docs/en/models/haiku-5-5/overview
+# Every other Claude model bills long prompts at its standard rates.  Claude
+# Sonnet 4.5 had a tier above 200K tokens (2x input and cache, 1.5x output)
+# while OpenRouter's ``anthropic/claude-sonnet-4.5`` listing published it
+# (``min_prompt_tokens: 200000`` override); on 2026-12-12 the listing is flat,
+# AWS lists no "Long Context" row for the model and Amazon Bedrock, the one
+# endpoint OpenRouter serves it from, rejects a prompt over 200K tokens.  A
+# listing that publishes such a tier states it in the entry's ``prompt_tiers``.
 _ANTHROPIC_LONG_CONTEXT_FAMILIES = (
     "claude-haiku-5-5",
     "claude-haiku-5.5",
     "claude-haiku-latest",
-)
-# Claude Sonnet 4.5 bills a prompt over 200K tokens (input + cache read +
-# cache write) at 2x the input and cache rates and 1.5x the output rate for
-# the whole request ($3/$15 -> $6/$22.50; read $0.30 -> $0.60; 5m write
-# $3.75 -> $7.50; 1h write $6 -> $12), as OpenRouter's
-# ``anthropic/claude-sonnet-4.5`` listing publishes (``min_prompt_tokens:
-# 200000`` override; the 500K OpenRouter entry is the catalog route that can
-# reach it, the direct and Bedrock entries stop at 200K).  Every other
-# 1M-context Claude model bills long prompts at standard rates.
-_ANTHROPIC_SONNET_LONG_CONTEXT_FAMILIES = (
-    "claude-sonnet-4-5",
-    "claude-sonnet-4.5",
 )
 _OPENAI_OPENROUTER_PREFIXES = ("openrouter/openai/", "openrouter/~openai/")
 _GOOGLE_OPENROUTER_PREFIXES = ("openrouter/google/", "openrouter/~google/")
@@ -1549,13 +1548,14 @@ _XHIGH_SUFFIX = "-xhigh"
 _LEVEL_ALIAS_SUFFIXES = ("-max", "-high", "-medium", "-low")
 
 
-def _strip_thinking_alias(bare: str) -> str:
+def _strip_thinking_alias(bare: str, registered: dict[str, Any] | None = None) -> str:
     """Strip a synthetic ``-{thinking_level}`` alias suffix from a model name.
 
     ``-xhigh`` / ``-max`` / ``-high`` / ``-medium`` / ``-low`` are
     KISS-internal alias suffixes (see ``update_models.py``) that map onto
     the same provider model id as their base entry (``-max`` is the top of
-    the Moonshot/Kimi scale, ``-xhigh`` the top of the OpenAI scale).
+    the OpenAI, Anthropic and Moonshot/Kimi scales, ``-xhigh`` the level
+    below it on the first two).
     Provider pricing tables and endpoints only know the base names, so
     every pricing lookup and outbound request must consult the base name.
 
@@ -1573,10 +1573,18 @@ def _strip_thinking_alias(bare: str) -> str:
     ``openrouter/`` prefix) BEFORE removing routing prefixes — fuzzy
     suffix-tail matching is deliberately avoided so an unrelated catalog
     alias can never rewrite a similarly-named custom model. Returning the
-    input unchanged when no alias matches keeps callers simple.
+    input unchanged when no alias matches keeps callers simple.  Only a
+    bundled catalog entry is judged by the entry that was loaded: a name
+    of ``MY_MODELS.json`` alone, or of no loaded entry at all, is an
+    alias while the registry, as it is now, holds the marker under it
+    (a custom alias may have been added or deleted since the start, or
+    its name given to another model, or a literal's name to an alias).
 
     Args:
         bare: A model name, possibly ending in a thinking-level suffix.
+        registered: The registry as read by a caller that takes several
+            answers from one reading (:func:`model`); read here, when a
+            custom model's name needs it, if omitted.
 
     Returns:
         The alias's recorded base catalog key when ``bare`` is a generated
@@ -1584,40 +1592,48 @@ def _strip_thinking_alias(bare: str) -> str:
         of a name that is not a registered model id).
     """
     if bare.endswith(_XHIGH_SUFFIX):
-        if _is_registered_model_id(bare):
+        if _is_registered_model_id(bare, registered):
             return bare
         return bare[: -len(_XHIGH_SUFFIX)]
     for suffix in _LEVEL_ALIAS_SUFFIXES:
         if not bare.endswith(suffix):
             continue
         info = MODEL_INFO.get(bare)
-        if info is not None and info.alias_of:
-            return info.alias_of
-        return bare
+        if info is not None and info.registry_entry is None:
+            return info.alias_of or bare
+        if registered is None:
+            registered = _read_my_models()
+        alias_of = (registered.get(bare) or {}).get("alias_of")
+        return alias_of if alias_of and isinstance(alias_of, str) else bare
     return bare
 
 
-def _is_registered_model_id(name: str) -> bool:
+def _is_registered_model_id(name: str, registered: dict[str, Any] | None = None) -> bool:
     """Return whether *name* is registered as a model id of its own, not as an alias.
 
     True for a loaded catalog entry without the ``alias_of`` marker and
     for a ``MY_MODELS.json`` entry registered under *name* itself (read
     live, as :func:`_lookup_model_info` does, so a model added after the
-    daemon started is seen before the next restart).  Only the raw entry
-    is consulted, never built: the catalog normalization that runs at
-    import and on a hot-added entry reaches this through
-    :func:`_strip_thinking_alias`.
+    daemon started is seen before the next restart, and one deleted or
+    replaced since is no longer answered for by the entry loaded for the
+    name).  Only the raw entry is consulted, never built: the catalog
+    normalization that runs at import and on a hot-added entry reaches
+    this through :func:`_strip_thinking_alias`.
 
     Args:
         name: The full catalog key.
+        registered: The registry as the caller read it; read here, for a
+            name the catalog does not list, when omitted.
 
     Returns:
         ``True`` when the name itself is what the model's endpoint expects.
     """
     info = MODEL_INFO.get(name)
-    if info is not None:
+    if info is not None and info.registry_entry is None:
         return not info.alias_of
-    entry = _read_my_models().get(name)
+    if registered is None:
+        registered = _read_my_models()
+    entry = registered.get(name)
     return entry is not None and not entry.get("alias_of")
 
 
@@ -1779,8 +1795,9 @@ BEDROCK_PREFIX = "bedrock/"
 _BEDROCK_VENDOR_SEGMENT = "anthropic."
 # The vendor segment of a Bedrock OpenAI id (``us.openai.gpt-6-astra``).
 _BEDROCK_OPENAI_SEGMENT = "openai."
-# The effort alias suffixes of an OpenAI id: OpenAI's scale tops out at
-# ``-xhigh``, and ``-max`` ends real OpenAI model names (``gpt-5.1-codex-max``).
+# The effort alias suffixes of an OpenAI id: the catalog's Bedrock ladder
+# stops at ``-xhigh`` (``max`` is unverified on Bedrock), and ``-max`` ends
+# real OpenAI model names (``gpt-5.1-codex-max``).
 _BEDROCK_OPENAI_LEVEL_SUFFIXES = (_XHIGH_SUFFIX, "-high", "-medium", "-low")
 # Bedrock version suffixes: ``-v1:0`` (dated ids) or ``-v1`` (undated ids).
 _BEDROCK_VERSION_SUFFIX_RE = re.compile(r"-v\d+(?::\d+)?$")
@@ -1923,7 +1940,9 @@ def bedrock_catalog_name(model_name: str) -> str | None:
     """Return the catalog key a ``bedrock/`` name is priced as.
 
     For an OpenAI GPT id, the ``gpt-*`` key (see
-    :func:`bedrock_openai_name`).  For a Claude id, the ``claude-*`` key
+    :func:`bedrock_openai_name`), an effort alias only for a level suffix
+    of the Bedrock ladder: ``bedrock/us.openai.gpt-6-astra-max`` is not
+    ``gpt-6-astra-max``.  For a Claude id, the ``claude-*`` key
     when the catalog has one (see
     :func:`bedrock_claude_name`); otherwise the OpenRouter twin of the
     undated name, which lists Claude models the direct catalog has
@@ -1939,9 +1958,13 @@ def bedrock_catalog_name(model_name: str) -> str | None:
         The catalog key, or None when *model_name* is not a ``bedrock/``
         name or names a model no catalog entry describes.
     """
-    gpt = bedrock_openai_name(model_name)
-    if gpt is not None:
-        return gpt if gpt in MODEL_INFO else None
+    openai = _split_bedrock_openai_name(model_name)
+    if openai is not None:
+        gpt = openai[1] + openai[2]
+        info = MODEL_INFO.get(gpt)
+        # ``-max`` is no level suffix here (_BEDROCK_OPENAI_LEVEL_SUFFIXES), so
+        # an id that ends in it would reach the ``gpt-*`` alias by its name.
+        return None if info is None or (info.alias_of and not openai[2]) else gpt
     split = _split_bedrock_name(model_name)
     if split is None:
         return None
@@ -2410,7 +2433,9 @@ def _strip_provider_prefix(model_name: str) -> str:
     return model_name
 
 
-def _loaded_model_info(name: str, registered: dict[str, Any] | None = None) -> ModelInfo | None:
+def _loaded_model_info(
+    name: str, registered: dict[str, Any] | None = None, unchanged: bool = False
+) -> ModelInfo | None:
     """Return the entry *name* was loaded with, unless its registration is gone.
 
     An entry loaded from ``MY_MODELS.json`` alone is a custom model, which
@@ -2421,20 +2446,33 @@ def _loaded_model_info(name: str, registered: dict[str, Any] | None = None) -> M
     An entry of the catalog, overridden by the registry or not, is the
     one loaded at start.
 
+    The panel can also edit the model, or give its name to another one (a
+    delete, then a rename onto it).  What the name is registered as is
+    then the new entry, so a caller that answers by the entry (its
+    prices, context length, transport) asks for an *unchanged* one and
+    reads a changed one from the registry, as it does a model added
+    after start (:func:`_lookup_model_info`): the loaded entry paired
+    the new model's endpoint with the old one's prices.
+
     Args:
         name: A model name.
         registered: The registry as read by a caller that walks the table
             (:func:`_read_my_models`); read here when omitted.
+        unchanged: Count a custom model only while the registry holds
+            the very entry it was loaded from.
 
     Returns:
         The loaded :class:`ModelInfo`, or ``None``.
     """
     info = MODEL_INFO.get(name)
-    if info is None or not info.registry_only:
+    if info is None or info.registry_entry is None:
         return info
     if registered is None:
         registered = _read_my_models()
-    return info if name in registered else None
+    entry = registered.get(name)
+    if entry is None or (unchanged and entry != info.registry_entry):
+        return None
+    return info
 
 
 def is_known_model(model_name: str) -> bool:
@@ -2472,7 +2510,7 @@ def get_model_prices(model_name: str) -> tuple[float, float]:
     return info.input_price_per_1M or 0.0, info.output_price_per_1M or 0.0
 
 
-def _unlisted_alias_base(model_name: str) -> str:
+def _unlisted_alias_base(model_name: str, registered: dict[str, Any] | None = None) -> str:
     """Return the name an effort alias the catalog does not list is sent as.
 
     ``-xhigh`` comes off any name that is not a model id of its own
@@ -2485,11 +2523,13 @@ def _unlisted_alias_base(model_name: str) -> str:
 
     Args:
         model_name: A name with no entry of its own.
+        registered: The registry as the caller read it; read by
+            :func:`_strip_thinking_alias` when omitted.
 
     Returns:
         The base name, or *model_name* itself when it is no such alias.
     """
-    base = _strip_thinking_alias(model_name)
+    base = _strip_thinking_alias(model_name, registered)
     if base != model_name:
         return base
     split = _split_bedrock_name(model_name) or _split_bedrock_openai_name(model_name)
@@ -2518,9 +2558,10 @@ def _lookup_model_info(
     daemon (no pricing, no context length) until a restart.  Bundled
     entries are never shadowed this way; a registry edit of a bundled
     name takes effect on the next start, as before.  A custom model
-    loaded at import is unknown again once the registry drops its name
-    (:func:`_loaded_model_info`); a model built on it keeps the entry it
-    was built with (:func:`_name_and_info`).  A prefixed name
+    loaded at import is unknown again once the registry drops its name,
+    and is the registry's entry once that is no longer the one it was
+    loaded from (:func:`_loaded_model_info`); a model built on it keeps
+    the entry it was built with (:func:`_name_and_info`).  A prefixed name
     registered under itself (``openai/gpt-6-astra`` for a gateway that
     uses that id) is priced by its own entry, hot-added or loaded, not
     by the bundled entry of its stripped form, as the :func:`model`
@@ -2549,11 +2590,11 @@ def _lookup_model_info(
     Returns:
         The matching :class:`ModelInfo`, or ``None``.
     """
-    info = _loaded_model_info(model_name, registered)
+    info = _loaded_model_info(model_name, registered, unchanged=True)
     if info is not None:
         return info
     bare = bedrock_catalog_name(model_name) or _strip_provider_prefix(model_name)
-    info = _loaded_model_info(bare, registered)
+    info = _loaded_model_info(bare, registered, unchanged=True)
     my_models = _read_my_models() if registered is None else registered
     key = model_name if model_name in my_models else bare
     entry = my_models.get(key) if info is None or key == model_name else None
@@ -2576,10 +2617,10 @@ def _lookup_model_info(
             info = built
     if info is None:
         # A registered entry that cannot be built stays unknown.
-        base = model_name if entry is not None else _unlisted_alias_base(model_name)
+        base = model_name if entry is not None else _unlisted_alias_base(model_name, my_models)
         if base == model_name:
             return None
-        info = _lookup_model_info(base, registered, aws_region)
+        info = _lookup_model_info(base, my_models, aws_region)
         if info is not None and (info.thinking is not None or info.openrouter_fallback):
             info = copy.copy(info)
             info.thinking = None
@@ -2879,11 +2920,11 @@ def share_client(source: Model, target: Model) -> None:
     """Have *target* send through the SDK client *source* holds, in whatever state that is.
 
     The client fixes what no request names again: the endpoint's URL,
-    the key or token, the default headers (an Anthropic workspace, a
-    gateway's own), the proxies.  No client is shared as well: an
-    OpenAI-compatible adapter that aborted a request has closed its
-    client, and the model handed that state builds a new one from its
-    own fields, as after an abort of its own.
+    the key or token, the default headers (a gateway's own), the
+    proxies.  No client is shared as well: an OpenAI-compatible adapter
+    that aborted a request has closed its client, and the model handed
+    that state builds a new one from its own fields, as after an abort
+    of its own.
 
     Args:
         source: The model whose client is used from now on.
@@ -3001,6 +3042,7 @@ def _build_model(
             token_callback,
             thinking_callback,
             use_responses_api=bool(use_v2),
+            registered=registered,
         )
     keys = config_module.DEFAULT_CONFIG
     provider = _match_openai_compatible_provider(model_name)
@@ -3013,6 +3055,7 @@ def _build_model(
             token_callback,
             thinking_callback,
             use_responses_api=_wants_responses_api(info, model_config),
+            registered=registered,
         )
     native = _native_provider(model_name)
     if native == "Gemini":
@@ -3345,16 +3388,14 @@ def _long_context_uplift(model_name: str) -> tuple[int, float, float] | None:
     ``gpt-mini-latest`` tracks gpt-5.4-mini, which has no long-context
     tier.
 
-    Two Claude models are priced by prompt length.  Claude Haiku 5.5
+    One Claude model is priced by prompt length, Claude Haiku 5.5
     (:data:`_ANTHROPIC_LONG_CONTEXT_FAMILIES`): prompts over 100K tokens
     bill at 5x every rate, $0.10/$0.50 -> $0.50/$2.50 with cache
     read/write scaled the same way (OpenRouter publishes the same
-    ``min_prompt_tokens: 100000`` override).  Claude Sonnet 4.5
-    (:data:`_ANTHROPIC_SONNET_LONG_CONTEXT_FAMILIES`): prompts over 200K
-    tokens bill at 2x the input and cache rates and 1.5x the output
-    rate, $3/$15 -> $6/$22.50 (OpenRouter's ``min_prompt_tokens:
-    200000`` override).  Every other 1M-context Claude model bills long
-    prompts at its standard rates.
+    ``min_prompt_tokens: 100000`` override).  Every other Claude model
+    bills long prompts at its standard rates, Claude Sonnet 4.5 included
+    since OpenRouter's listing dropped its ``min_prompt_tokens: 200000``
+    override (2026-12-12).
 
     Multipliers (not absolute prices) are returned so OpenRouter
     passthrough entries, whose base prices follow OpenRouter's own
@@ -3381,8 +3422,6 @@ def _long_context_uplift(model_name: str) -> tuple[int, float, float] | None:
         bare = bare.split("/", 2)[2]
     if bare.startswith(_ANTHROPIC_LONG_CONTEXT_FAMILIES):
         return 100_000, 5.0, 5.0
-    if bare.startswith(_ANTHROPIC_SONNET_LONG_CONTEXT_FAMILIES):
-        return 200_000, 2.0, 1.5
     if (
         bare.startswith(
             ("gpt-6-", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5")

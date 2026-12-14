@@ -83,6 +83,15 @@ test('the iframe copy (the bootstrap markup) opens, clamps and navigates by keyb
   assert.strictEqual(win.document.activeElement, items[0]);
   key(win, win.document, 'Escape');
   assert.strictEqual(win.document.getElementById('sorcar-content-context-menu'), null);
+  // The focus moved to a control of the previewed page closes the menu
+  // there too: Home is that control's, not the menu's.
+  const field = win.document.body.appendChild(win.document.createElement('textarea'));
+  link.dispatchEvent(new win.MouseEvent('contextmenu', {bubbles: true, cancelable: true}));
+  assert.ok(win.document.getElementById('sorcar-content-context-menu'), 'the menu reopened');
+  field.focus();
+  assert.strictEqual(win.document.getElementById('sorcar-content-context-menu'), null);
+  assert.ok(key(win, field, 'Home'), 'Home was taken from the focused field');
+  assert.strictEqual(win.document.activeElement, field);
 });
 
 test('the tree menu clamps and navigates with the shared helpers', () => {

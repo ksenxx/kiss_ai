@@ -13,7 +13,9 @@ the real store file.  Nothing is mocked.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import re
 import threading
 import time
@@ -26,7 +28,7 @@ import pytest
 from kiss.agents.sorcar.docker_manager import ATTACH_PREFIX, DockerManager
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 from kiss.agents.sorcar.useful_tools import _READ_CHARS, UsefulTools
-from kiss.core import secret_redaction
+from kiss.core import key_store, secret_redaction
 from kiss.core.config import DEFAULT_CONFIG
 from kiss.core.printer import Printer
 from kiss.core.secret_redaction import StreamRedactor, redact_secrets
@@ -35,6 +37,7 @@ from kiss.core.user_config import api_keys_env_path
 from kiss.tests.agents.sorcar.docker_test_containers import IMAGE, is_docker_available
 from kiss.tests.conftest import posix_only
 from kiss.tests.core import local_anthropic_server as anthropic_server
+from kiss.tests.core.test_key_store import writing_end
 
 pytestmark = posix_only("the commands are bash")
 
@@ -108,6 +111,107 @@ def test_a_store_never_read_holds_no_secrets_and_what_was_read_stays_secret(stor
     for unreadable in (store.unlink, store.mkdir):
         unreadable()
         assert redact_secrets(f"{text} {LATER}") == both
+
+
+def test_a_key_of_the_sealed_store_is_replaced_as_a_plain_one_is(store: Path) -> None:
+    """A key that only the sealed store holds goes by the name of its variable.  One sealed
+    later, and one written by hand under the loader, are known from the next call on."""
+    key_store.seal_plain(store.parent)
+    assert KEY not in store.read_text()
+    assert redact_secrets(f"key={KEY} region=us-east-1") == "key=ANTHROPIC_API_KEY region=us-east-1"
+    key_store.write(store.parent, STORE + f"export LATER_TOKEN={LATER}\n")
+    assert redact_secrets(f"old={KEY} new={LATER}") == "old=ANTHROPIC_API_KEY new=LATER_TOKEN"
+    with store.open("a") as file:
+        file.write("export BY_HAND=written-under-the-loader\n")
+    assert redact_secrets("written-under-the-loader") == "BY_HAND"
+    # A sealed file that does not open keeps no line of the plain file from a command.
+    store.with_name(key_store.SEALED_FILE).write_bytes(b"not what this machine sealed")
+    with store.open("a") as file:
+        file.write("export SHIPPED=beside-a-seal-that-does-not-open\n")
+    assert redact_secrets("beside-a-seal-that-does-not-open") == "SHIPPED"
+
+
+def test_a_key_sealed_in_the_home_a_store_is_linked_to_is_replaced_too(
+    store: Path, tmp_path: Path
+) -> None:
+    """A store that is a link to the ``api_keys.env`` of a home whose keys are sealed has
+    that home's keys, and learns one saved there from the next call on: also beside a
+    sealed file of its own, which is not read behind the link, whatever it holds."""
+    other = tmp_path / "other"
+    key_store.write(other, STORE)
+    store.unlink()
+    store.symlink_to(other / key_store.PLAIN_FILE)
+    assert redact_secrets(f"key={KEY}") == "key=ANTHROPIC_API_KEY"
+    key_store.write(other, STORE + f"export LATER_TOKEN={LATER}\n")
+    assert redact_secrets(f"new={LATER}") == "new=LATER_TOKEN"
+    store.with_name(key_store.SEALED_FILE).write_bytes(b"not what this machine sealed")
+    key_store.write(other, STORE + "export NEWEST_TOKEN=sealed-beside-the-link\n")
+    assert redact_secrets("sealed-beside-the-link") == "NEWEST_TOKEN"
+
+
+def test_a_key_saved_twice_between_two_calls_is_known_though_the_file_looks_as_before(
+    store: Path,
+) -> None:
+    """Two saves of values as long as each other can leave a sealed file with the size, the
+    inode number and, by a clock that ticks slowly, the time of the one before them.  The
+    new value is known all the same: by what the file holds, not by what it looks like."""
+    home, sealed = store.parent, store.with_name(key_store.SEALED_FILE)
+    key_store.write(home, STORE + "export ROTATED_TOKEN=value-number-one\n")
+    before = sealed.stat()
+    assert redact_secrets("value-number-one") == "ROTATED_TOKEN"
+    key_store.write(home, STORE + "export ROTATED_TOKEN=value-number-two\n")
+    key_store.write(home, STORE + "export ROTATED_TOKEN=value-number-333\n")
+    os.utime(sealed, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert redact_secrets("value-number-333") == "ROTATED_TOKEN"
+
+
+def test_the_secrets_kept_for_what_a_store_held_are_those_it_held_then(store: Path) -> None:
+    """What is kept for a state of the store is read from that state and not from the files
+    again: a save between the look at the files and a second reading of them would leave
+    the keys of one state kept for another, and a save that puts the first state back
+    would show its key from then on.
+
+    The store is a named pipe when the redactor looks at it and a file with another key
+    once the pipe is read: the save in between.  Then a save puts back what the pipe held.
+    """
+    first = b"export FIRST_TOKEN=value-of-the-first\n"
+    other = b"export OTHER_TOKEN=value-of-another\n"
+    staged = store.with_name("staged")
+    os.mkfifo(staged)
+    os.replace(staged, store)
+    redactor = threading.Thread(target=redact_secrets, args=("anything",), daemon=True)
+    redactor.start()
+    end = writing_end(store, redactor)
+    os.write(end, first)
+    staged.write_bytes(other)
+    os.replace(staged, store)
+    os.close(end)
+    redactor.join(60)
+    staged.write_bytes(first)
+    os.replace(staged, store)
+    assert redact_secrets("value-of-the-first value-of-another") == "FIRST_TOKEN OTHER_TOKEN"
+
+
+def test_a_link_to_what_is_no_file_is_no_part_of_the_store_and_is_not_opened(
+    store: Path, tmp_path: Path
+) -> None:
+    """A link in the place of ``api_keys.env`` that names a pipe names no file.  The store is
+    what is sealed, for the redactor as for the reader of the keys, and nobody opens the
+    pipe: the redactor of every tool result would wait there for a writer."""
+    key_store.seal_plain(store.parent)
+    pipe = tmp_path / "pipe"
+    os.mkfifo(pipe)
+    store.unlink()
+    store.symlink_to(pipe)
+    redactor = threading.Thread(target=redact_secrets, args=("anything",), daemon=True)
+    redactor.start()
+    redactor.join(10)
+    waits = redactor.is_alive()
+    with contextlib.suppress(OSError):  # a writer, for a redactor that waits for one
+        os.close(os.open(pipe, os.O_WRONLY | os.O_NONBLOCK))
+    assert not waits
+    assert redact_secrets(f"key={KEY}") == "key=ANTHROPIC_API_KEY"
+    assert key_store.read(store.parent) == STORE
 
 
 def _redact_until(done: threading.Event) -> None:

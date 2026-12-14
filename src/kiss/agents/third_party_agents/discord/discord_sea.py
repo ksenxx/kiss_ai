@@ -45,11 +45,16 @@ Usage::
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sys
 import threading
 import time
+import uuid
+from collections.abc import Iterator
+from operator import itemgetter
+from pathlib import Path
 from typing import Any
 
 import requests
@@ -60,9 +65,13 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     ChannelConfig,
     ToolMethodBackend,
     channel_main,
+    clear_enrollment,
+    config_file_lock,
+    dump_bounded,
     enroll_credential,
     probe_credential,
-    save_json_config,
+    save_refreshed_tokens,
+    write_private_file,
 )
 from kiss.agents.third_party_agents._device_auth import (
     FOLLOW_ITS_INSTRUCTIONS,
@@ -85,7 +94,7 @@ _DISCORD_DIR = kiss_home() / "third_party_agents" / "discord"
 _API_BASE = "https://discord.com/api/v10"
 _OAUTH_SCOPES = "identify guilds webhook.incoming"
 _config = ChannelConfig(_DISCORD_DIR, ("bot_token",))
-_webhook_config = ChannelConfig(_DISCORD_DIR / "webhook", ("url",))
+_webhook_config = ChannelConfig(_DISCORD_DIR, ("url",), subdir="webhook")
 # Config keys holding real secrets (scrubbed once the vault has them).
 _SECRET_KEYS = ("bot_token", "access_token", "refresh_token")
 
@@ -108,7 +117,7 @@ class DiscordSea(ChannelSea):
             "Channel agent for Discord that signs in with click-Allow OAuth (or a bot token for "
             "reading, polling and managing messages), posts to the authorized channel through its "
             "webhook and lists servers and channels via the REST API v10; use "
-            "`run_agent(agent=\"discord\", task=...)` or the `kiss-discord` CLI."
+            '`run_agent(agent="discord", task=...)` or the `kiss-discord` CLI.'
         )
 
     def tools(self, tools: list[Any]) -> list[Any]:
@@ -166,8 +175,13 @@ def _refresh_legacy_user_token(cfg: dict[str, str]) -> dict[str, str]:
 
     Returns:
         *cfg* itself when no refresh is due or possible, else the
-        updated dict (unchanged when Discord refuses the refresh; the
-        old token is then reported as expired by the next API call).
+        config as it is stored after the refresh (unchanged when
+        Discord refuses the refresh; the old token is then reported as
+        expired by the next API call).  *cfg* itself too when the
+        account was signed out or deleted before Discord answered: the
+        new token is saved only over the one it was rotated from
+        (:func:`~kiss.agents.third_party_agents._channel_agent_utils.save_refreshed_tokens`),
+        so it does not bring the account back.
     """
     expires_at = float(cfg.get("expires_at") or 0)
     if not cfg.get("refresh_token") or expires_at - _REFRESH_MARGIN > time.time():
@@ -184,38 +198,131 @@ def _refresh_legacy_user_token(cfg: dict[str, str]) -> dict[str, str]:
     if not isinstance(data, dict) or not data.get("access_token"):
         return cfg
     grant = TokenGrant.from_response(data)
-    new_cfg = {
-        **cfg,
+    tokens = {
         "access_token": grant.access_token,
         "refresh_token": grant.refresh_token or cfg["refresh_token"],
         "expires_at": str(grant.acquired_at + (grant.expires_in or 3600.0)),
     }
-    _config.save(new_cfg)
-    return new_cfg
+    return save_refreshed_tokens(_config.path, cfg["refresh_token"], tokens) or cfg
 
 
-def _scrub_config_token() -> None:
-    """Remove vault-migrated secrets (``bot_token``/``access_token``) from config.json.
+class _SignIn(LoopbackPkceSession):
+    """A browser sign-in and the generation of the account's sign-in that it started."""
 
-    Finishes the Muse migration automatically: the non-secret metadata
-    (``application_id``, ``guild_ids``, ``auth_mode``) is kept and the
-    file is deleted when nothing but the token was stored.
+    generation = ""
+
+
+def _generation_path() -> Path:
+    """Return the file that names the latest change of the account's stored sign-in."""
+    return _webhook_config.path.with_name("generation")
+
+
+def _new_generation() -> str:
+    """Start a new generation of the account's sign-in; the caller holds the account lock.
+
+    The generation is a file of the account, so every process reads the
+    same one.  A browser sign-in starts a new one, and so does every
+    change of the stored sign-in, a clear too (the file stays).  A
+    browser sign-in is stored only while the generation it started is
+    the current one (:func:`_account_change`).
     """
+    generation = uuid.uuid4().hex
+    write_private_file(_generation_path(), generation)
+    return generation
+
+
+def _generation(locked: bool = True) -> str:
+    """Return the generation of the account's sign-in (``""`` before the first one).
+
+    Args:
+        locked: Whether the caller holds the account lock; without it the
+            lock is taken here, so no change of the account is under way.
+    """
+    if not locked:
+        with config_file_lock(_webhook_config.path):
+            return _generation()
     try:
-        cfg = json.loads(_config.path.read_text())
-    except (OSError, ValueError):
-        return
-    if not isinstance(cfg, dict) or not any(k in cfg for k in _SECRET_KEYS):
-        return
-    # A migrated bot token supersedes an older user sign-in marker.
-    drop: tuple[str, ...] = _SECRET_KEYS + ("expires_at", "client_id")
-    if "bot_token" in cfg:
-        drop += ("auth_mode",)
-    kept = {k: str(v) for k, v in cfg.items() if k not in drop and v}
-    if kept:
-        save_json_config(_config.path, kept)
+        return _generation_path().read_text()
+    except FileNotFoundError:
+        return ""
+
+
+@contextlib.contextmanager
+def _account_change(
+    webhook: dict[str, str] | None = None, started: str | None = None
+) -> Iterator[str]:
+    """Serialize one change of the account's stored sign-in and store its webhook.
+
+    A sign-in is a profile (``config.json`` and the vault entry) and a
+    webhook file.  The webhook file's lock is the account's outer lock,
+    taken before the lock of ``config.json`` that the profile writers
+    take themselves, so two changes never interleave.  The block stores
+    or removes the profile and wires or resets the agent's backend under
+    that lock: a clear and a sign-in follow each other whole.
+
+    The webhook file is written first (removed for a sign-in that has no
+    webhook: a bot, a user who chose no channel, a clear) and names its
+    sign-in, as the profile of a user sign-in does (``sign_in``).  If
+    the block fails, the previous file is put back, unless the profile
+    was stored all the same (a vault store that landed without its
+    answer, a Stop after the save): that sign-in keeps its own webhook.
+
+    Args:
+        webhook: The webhook of the sign-in being stored, if it has one.
+        started: The generation a browser sign-in started
+            (:func:`_new_generation`); ``None`` for a change that needs
+            no such check.
+
+    Yields:
+        The new generation, which names the sign-in in its two files.
+
+    Raises:
+        RuntimeError: When the sign-in was cleared or replaced, or a
+            newer browser sign-in started, since *started*: storing the
+            late one would bring back what the user cleared or replaced.
+    """
+    with config_file_lock(_webhook_config.path):
+        if started is not None and _generation() != started:
+            raise RuntimeError("the Discord sign-in was cleared or replaced meanwhile")
+        sign_in = _new_generation()
+        try:
+            previous: str | None = _webhook_config.path.read_text()
+        except FileNotFoundError:
+            previous = None
+        _write_webhook(json.dumps({**webhook, "sign_in": sign_in}, indent=2) if webhook else None)
+        try:
+            yield sign_in
+        except BaseException:
+            if (_config.load_metadata() or {}).get("sign_in") != sign_in:
+                _write_webhook(previous)
+            raise
+
+
+def _stored_webhook() -> dict[str, str] | None:
+    """Return the webhook of the account's stored user sign-in, or ``None`` when it has none.
+
+    The two files are read under the account lock and must name one
+    sign-in: the webhook of a sign-in that is being stored, was refused
+    or was replaced (by a bot token too) is not the account's.
+
+    Raises:
+        OSError: When the account's files cannot be locked.
+        ValueError: When the account's files cannot be named.
+    """
+    with config_file_lock(_webhook_config.path):
+        webhook = _webhook_config.load()
+        profile = _config.load_metadata() or {}
+    if profile.get("auth_mode") != "user" or not webhook:
+        return None
+    return webhook if webhook.get("sign_in") == profile.get("sign_in") else None
+
+
+def _write_webhook(text: str | None) -> None:
+    """Write the webhook file, or delete it when *text* is ``None``; the caller holds its lock."""
+    if text is None:
+        _webhook_config.path.unlink(missing_ok=True)
     else:
-        _config.clear()
+        write_private_file(_webhook_config.path, text)
 
 
 def _snowflake_key(msg: dict) -> int:  # type: ignore[type-arg]
@@ -224,6 +331,76 @@ def _snowflake_key(msg: dict) -> int:  # type: ignore[type-arg]
         return int(msg.get("id", "0"))
     except ValueError:
         return 0
+
+
+# What one run of ``recent_messages`` reads at most: the channel lists of this many
+# servers and the newest messages of this many channels (one request each).
+_MAX_RECENT_GUILDS = 10
+_MAX_RECENT_CHANNELS = 40
+# Messages asked of each of these channels, the most Discord serves per call: the joins,
+# pins and blanked messages that are left out must not use up the page.
+_RECENT_CHANNEL_PAGE = 100
+# Types of the server channels that hold messages: text, voice, announcement, stage.
+_MESSAGE_CHANNEL_TYPES = (0, 2, 5, 13)
+# Types of the messages somebody wrote: default, reply, slash command, context-menu command.
+_WRITTEN_MESSAGE_TYPES = (0, 19, 20, 23)
+# Error codes that concern one channel: Unknown Channel, Missing Access, Missing Permissions.
+_CHANNEL_REFUSAL_CODES = (10003, 50001, 50013)
+
+
+def _snowflake_time(snowflake: Any) -> float:
+    """Return when a Discord id (a snowflake) was made, in epoch seconds.
+
+    The bits above an id's low 22 count the milliseconds since the
+    start of 2015.
+
+    Args:
+        snowflake: A message id or a channel's ``last_message_id``
+            (``None`` for a channel nobody wrote in).
+
+    Returns:
+        The time; ``0.0`` without an id.
+    """
+    return ((int(snowflake) >> 22) + 1420070400000) / 1000 if snowflake else 0.0
+
+
+def _listing(answer: Any) -> list[dict[str, Any]]:
+    """Return *answer*, the body of a GET that lists servers, channels or messages.
+
+    Args:
+        answer: The decoded JSON body.
+
+    Returns:
+        *answer*, a JSON array.
+
+    Raises:
+        RuntimeError: Discord answered with an error object instead.
+    """
+    if not isinstance(answer, list):
+        raise RuntimeError(f"Discord refused a listing: {answer}")
+    return answer
+
+
+def _recent_message(msg: dict[str, Any], where: str, me: str) -> dict[str, Any]:
+    """Map a Discord message object to an entry of ``recent_messages``.
+
+    Args:
+        msg: A message of ``GET /channels/{id}/messages``.
+        where: The name of its channel and server.
+        me: The user id of the signed-in bot.
+
+    Returns:
+        ``{"time", "sender", "where", "text", "mine"}``; the sender is
+        the author's display name, else the handle.
+    """
+    author = msg.get("author", {})
+    return {
+        "time": _snowflake_time(msg["id"]),
+        "sender": author.get("global_name") or author.get("username", ""),
+        "where": where,
+        "text": msg["content"],
+        "mine": author.get("id") == me,
+    }
 
 
 def _probe_user(api_base: str, access_token: str) -> dict[str, Any]:
@@ -271,8 +448,10 @@ class DiscordChannelBackend(ToolMethodBackend):
         self._muse: bool = False
         self._lazy_muse: bool = False
         self._wire_lock = threading.Lock()
+        # Set by :func:`_make_backend`, which loads the identity itself:
+        # the connect that follows validates it without loading it again.
+        self._prepared: bool = False
         self._connection_info: str = ""
-        self._last_message_id: str = ""
 
     def _wire_deferred(self) -> None:
         """Run the Muse wiring :class:`DiscordAgent` deferred, once, before the first request.
@@ -339,7 +518,10 @@ class DiscordChannelBackend(ToolMethodBackend):
         (``Authorization: Bot <token>``), an ``access_token`` from a
         legacy user sign-in as a bearer; either replaces any vault
         entry and is scrubbed from ``config.json`` only after the vault
-        holds it.  No network round trip happens here.
+        holds it.  The config lock is held from the read to the scrub,
+        so a sign-in or save in another backend or process lands whole
+        before the read or whole after the scrub.  No network round trip
+        happens here.
 
         Returns:
             True when the backend holds a surrogate and boundary session.
@@ -350,24 +532,38 @@ class DiscordChannelBackend(ToolMethodBackend):
             store_credentials,
         )
 
-        cfg = _config.load_metadata() or {}
-        if cfg.get("bot_token"):
-            store_credentials(
-                "discord",
-                {"kind": "header", "header": "Authorization", "token": f"Bot {cfg['bot_token']}"},
-                [],
-            )
-        elif cfg.get("access_token"):
-            store_credentials("discord", _legacy_vault_credential(cfg), [])
-        handle = mint_surrogate("discord")
-        if handle is None:
-            self._connection_info = "No Discord credential in the Muse vault or config."
-            return False
-        _scrub_config_token()
-        self._token = handle.token
-        self._user_auth = not cfg.get("bot_token") and cfg.get("auth_mode") == "user"
-        self._http = MuseBoundarySession("discord")
-        self._muse = True
+        with config_file_lock(_config.path):
+            cfg = _config.load_metadata() or {}
+            if cfg.get("bot_token"):
+                store_credentials(
+                    "discord",
+                    {
+                        "kind": "header",
+                        "header": "Authorization",
+                        "token": f"Bot {cfg['bot_token']}",
+                    },
+                    [],
+                )
+            elif cfg.get("access_token"):
+                store_credentials("discord", _legacy_vault_credential(cfg), [])
+            handle = mint_surrogate("discord")
+            if handle is None:
+                self._connection_info = "No Discord credential in the Muse vault or config."
+                return False
+            if any(k in cfg for k in _SECRET_KEYS):
+                # The non-secret metadata (``application_id``, ``guild_ids``,
+                # ``auth_mode``) stays; a migrated bot token supersedes an
+                # older user sign-in marker.
+                drop: tuple[str, ...] = _SECRET_KEYS + ("expires_at", "client_id")
+                if "bot_token" in cfg:
+                    drop += ("auth_mode",)
+                _config.scrub_secrets_locked(drop)
+            # Wired under the lock a clear removes the credential under, and the
+            # clear resets the backend afterwards: a cleared one never stays wired.
+            self._token = handle.token
+            self._user_auth = not cfg.get("bot_token") and cfg.get("auth_mode") == "user"
+            self._http = MuseBoundarySession("discord")
+            self._muse = True
         return True
 
     def _get(self, path: str, params: dict | None = None) -> Any:  # type: ignore[type-arg]
@@ -416,7 +612,9 @@ class DiscordChannelBackend(ToolMethodBackend):
         """Authenticate with Discord using the stored bot or user token."""
         from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
 
-        if muse_auth_enabled():
+        if self._prepared:
+            self._prepared = False
+        elif muse_auth_enabled():
             # Vault-first surrogate wiring; validation below runs the
             # /users/@me read through the daemon boundary (audited).
             if not self._wire_muse():
@@ -475,20 +673,27 @@ class DiscordChannelBackend(ToolMethodBackend):
     def poll_messages(
         self, channel_id: str, oldest: str, limit: int = 10
     ) -> tuple[list[dict[str, Any]], str]:
-        """Poll for new Discord messages using REST API."""
+        """Poll for new Discord messages using REST API.
+
+        Without a cursor (``""``/``"0"``) the poll starts one second
+        ago, and that starting snowflake is the cursor an empty answer
+        returns: the next poll continues from it instead of from its own
+        "one second ago", which would skip what was posted in between.
+        A failed request returns the cursor it was given.
+        """
         if not channel_id:  # pragma: no branch
             return [], oldest
         try:
-            params: dict[str, Any] = {"limit": limit}
-            if oldest and oldest != "0":
-                params["after"] = oldest
-            else:
-                params["after"] = str((int((time.time() - 1) * 1000) - 1420070400000) << 22)
-            result = self._get(f"/channels/{channel_id}/messages", params=params)
+            after = oldest
+            if not oldest or oldest == "0":
+                after = str((int((time.time() - 1) * 1000) - 1420070400000) << 22)
+            result = self._get(
+                f"/channels/{channel_id}/messages", params={"limit": limit, "after": after}
+            )
             if not isinstance(result, list):  # pragma: no branch
                 return [], oldest
             msgs: list[dict[str, Any]] = sorted(result, key=_snowflake_key)
-            new_oldest = oldest
+            new_oldest = after
             messages = []
             for m in msgs:  # pragma: no branch
                 new_oldest = m["id"]
@@ -564,9 +769,71 @@ class DiscordChannelBackend(ToolMethodBackend):
         """
         return bool(self._bot_user_id) and msg.get("user") == self._bot_user_id
 
-    def disconnect(self) -> None:
-        """Release Discord backend state before stop or reconnect."""
-        self._last_message_id = ""
+    def recent_messages(self, since: float, limit: int) -> list[dict[str, Any]]:
+        """List the newest messages of the server channels the bot can read.
+
+        Reads only, with GET requests: the bot's identity, its servers
+        (the first :data:`_MAX_RECENT_GUILDS`), their channel lists and,
+        for each channel whose last message is newer than *since* (the
+        :data:`_MAX_RECENT_CHANNELS` most recently active), its newest
+        :data:`_RECENT_CHANNEL_PAGE` messages, whatever *limit* is.
+        Nothing is marked as read, and the cursor of
+        :meth:`poll_messages` belongs to its caller.
+
+        Left out: system messages (joins, pins, boosts), messages
+        without text (for a bot without the Message Content intent
+        Discord blanks what other people wrote, unless it mentions the
+        bot), channels whose history the bot may not read, threads, and
+        direct messages, which no GET lists for a bot.
+
+        Args:
+            since: Epoch seconds from which messages are wanted.
+            limit: Most messages to return.
+
+        Returns:
+            ``{"time", "sender", "where", "text", "mine"}`` dicts, newest
+            first (see :mod:`kiss.agents.third_party_agents.recent_messages`);
+            ``where`` is ``#channel (server)``.
+
+        Raises:
+            RuntimeError: The sign-in is a user's, which Discord lets
+                read no channel messages; no credential is stored;
+                Discord rejected the credential or refused a listing.
+            requests.RequestException: Discord could not be reached.
+        """
+        if self._user_auth:
+            raise RuntimeError(
+                "a Discord user sign-in cannot read channel messages: that needs a bot "
+                "token (authenticate_discord(bot_token=...))"
+            )
+        me = self._get("/users/@me")
+        if "id" not in me:
+            raise RuntimeError(f"Discord rejected the credential: {me}")
+        active: list[tuple[float, str, str]] = []
+        guilds = _listing(self._get("/users/@me/guilds", params={"limit": _MAX_RECENT_GUILDS}))
+        for guild in guilds:
+            for channel in _listing(self._get(f"/guilds/{guild['id']}/channels")):
+                last = _snowflake_time(channel.get("last_message_id"))
+                if channel.get("type") in _MESSAGE_CHANNEL_TYPES and last >= since:
+                    where = f"#{channel.get('name', '')} ({guild.get('name', '')})"
+                    active.append((last, channel["id"], where))
+        active.sort(reverse=True)
+        found: list[dict[str, Any]] = []
+        for _, channel_id, where in active[:_MAX_RECENT_CHANNELS]:
+            history = self._get(
+                f"/channels/{channel_id}/messages", params={"limit": _RECENT_CHANNEL_PAGE}
+            )
+            if isinstance(history, dict) and history.get("code") in _CHANNEL_REFUSAL_CODES:
+                continue
+            for msg in _listing(history):
+                if (
+                    msg.get("type", 0) in _WRITTEN_MESSAGE_TYPES
+                    and (msg.get("content") or "").strip()
+                    and _snowflake_time(msg["id"]) >= since
+                ):
+                    found.append(_recent_message(msg, where, me["id"]))
+        found.sort(key=itemgetter("time"), reverse=True)
+        return found[:limit]
 
     def list_guilds(self, limit: int = 100) -> str:
         """List guilds (servers) the bot or signed-in user is a member of.
@@ -581,7 +848,7 @@ class DiscordChannelBackend(ToolMethodBackend):
             result = self._get("/users/@me/guilds", params={"limit": min(limit, 200)})
             if isinstance(result, list):  # pragma: no branch
                 guilds = [{"id": g["id"], "name": g.get("name", "")} for g in result]
-                return json.dumps({"ok": True, "guilds": guilds}, indent=2)[:8000]
+                return dump_bounded({"ok": True, "guilds": guilds})
             return json.dumps({"ok": False, "error": str(result)})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
@@ -613,8 +880,7 @@ class DiscordChannelBackend(ToolMethodBackend):
                 for c in result
                 if not channel_type or str(c.get("type", "")) == channel_type
             ]
-            payload = {"ok": True, "channels": channels}
-            return json.dumps(payload, indent=2)[:8000]
+            return dump_bounded({"ok": True, "channels": channels})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -633,7 +899,7 @@ class DiscordChannelBackend(ToolMethodBackend):
             result = self._get(f"/channels/{channel_id}")
             if "id" not in result:  # pragma: no branch
                 return json.dumps({"ok": False, "error": str(result)})
-            return json.dumps({"ok": True, **result}, indent=2)[:8000]
+            return dump_bounded({"ok": True, **result})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -675,7 +941,7 @@ class DiscordChannelBackend(ToolMethodBackend):
                 }
                 for m in result
             ]
-            return json.dumps({"ok": True, "messages": messages}, indent=2)[:8000]
+            return dump_bounded({"ok": True, "messages": messages})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -841,7 +1107,7 @@ class DiscordChannelBackend(ToolMethodBackend):
                 }
                 for m in result
             ]
-            return json.dumps({"ok": True, "members": members}, indent=2)[:8000]
+            return dump_bounded({"ok": True, "members": members})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -889,7 +1155,11 @@ def _post_webhook(channel_id: str, content: str, tts: bool, reply_to: str) -> st
         JSON string with ok status and message id, or an error that
         never contains the webhook URL.
     """
-    webhook = _webhook_config.load()
+    try:
+        webhook = _stored_webhook()
+    except (OSError, ValueError) as e:
+        error = f"The Discord webhook cannot be read: {type(e).__name__}"
+        return json.dumps({"ok": False, "error": error})
     if not webhook:
         return json.dumps(
             {
@@ -961,17 +1231,18 @@ def _muse_authenticate(
     try:
         # Never persist the token; replacing the whole file also drops any
         # stale plaintext copy a pre-Muse config may still hold.
-        enroll_credential(
-            _config.path,
-            meta or None,
-            "discord",
-            {"kind": "header", "header": "Authorization", "token": f"Bot {bot_token}"},
-        )
-        handle = mint_surrogate("discord")
-        backend._token = handle.token if handle else ""
-        backend._http = MuseBoundarySession("discord")
-        backend._muse = True
-        backend._user_auth = False
+        with _account_change():
+            enroll_credential(
+                _config.path,
+                meta or None,
+                "discord",
+                {"kind": "header", "header": "Authorization", "token": f"Bot {bot_token}"},
+            )
+            handle = mint_surrogate("discord")
+            backend._token = handle.token if handle else ""
+            backend._http = MuseBoundarySession("discord")
+            backend._muse = True
+            backend._user_auth = False
     except Exception as e:
         return json.dumps({"ok": False, "error": str(e)})
     return json.dumps(
@@ -985,8 +1256,8 @@ def _muse_authenticate(
 
 
 def _store_user_grant(
-    backend: DiscordChannelBackend, session: LoopbackPkceSession, grant: TokenGrant
-) -> None:
+    backend: DiscordChannelBackend, session: _SignIn, grant: TokenGrant
+) -> dict[str, str]:
     """Persist a validated user sign-in and wire *backend* to use it.
 
     Muse mode enrolls the grant in the vault under ``discord`` (the
@@ -995,55 +1266,68 @@ def _store_user_grant(
     :func:`enroll_credential`, so the grant and the marker never
     disagree; legacy mode writes the access token to ``config.json``.
     Either way this replaces a stored bot token.  The webhook Discord
-    created for the chosen channel is saved to its own 0600 file.
+    created for the chosen channel is saved to its own 0600 file, as one
+    change of the account with the profile (:func:`_account_change`),
+    so a stored profile always has its own sign-in's webhook, or none
+    when that sign-in chose no channel.
 
     Args:
         backend: The agent's backend to (re)wire.
-        session: The finished PKCE session (token URL and client ID).
+        session: The finished sign-in (token URL, client ID and the
+            generation it started).
         grant: The validated token grant.
+
+    Returns:
+        The stored webhook (``url``, ``channel_id``, ``guild_id``), or
+        ``{}`` when the sign-in has none.
+
+    Raises:
+        RuntimeError: When the account's sign-in was cleared or replaced
+            since this one started.
     """
     from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
 
-    if muse_auth_enabled():
-        from kiss.agents.third_party_agents.muse_auth.client import (
-            MuseBoundarySession,
-            mint_surrogate,
-        )
-
-        enroll_credential(
-            _config.path,
-            {"auth_mode": "user"},
-            "discord",
-            grant.vault_credential(session.provider.token_url, session.client_id),
-        )
-        handle = mint_surrogate("discord")
-        backend._token = handle.token if handle else ""
-        backend._http = MuseBoundarySession("discord")
-        backend._muse = True
-    else:
-        cfg = {"auth_mode": "user", "access_token": grant.access_token}
+    chosen = grant.raw.get("webhook")
+    webhook: dict[str, str] = {}
+    if isinstance(chosen, dict) and chosen.get("url") and chosen.get("channel_id"):
+        webhook = {
+            "url": str(chosen["url"]),
+            "channel_id": str(chosen["channel_id"]),
+            "guild_id": str(chosen.get("guild_id") or ""),
+        }
+    muse = muse_auth_enabled()
+    cfg = {"auth_mode": "user"}
+    if not muse:
+        cfg["access_token"] = grant.access_token
         if grant.refresh_token:
             cfg.update(
                 refresh_token=grant.refresh_token,
                 expires_at=str(grant.acquired_at + (grant.expires_in or 3600.0)),
                 client_id=session.client_id,
             )
-        _config.save(cfg)
-        backend._token = grant.access_token
-    backend._user_auth = True
-    webhook = grant.raw.get("webhook")
-    if isinstance(webhook, dict) and webhook.get("url") and webhook.get("channel_id"):
-        _webhook_config.save(
-            {
-                "url": str(webhook["url"]),
-                "channel_id": str(webhook["channel_id"]),
-                "guild_id": str(webhook.get("guild_id") or ""),
-            }
-        )
-    else:
-        # A new sign-in without a channel choice must not keep posting
-        # through the previous account's webhook.
-        _webhook_config.clear()
+    with _account_change(webhook, session.generation) as sign_in:
+        cfg["sign_in"] = sign_in
+        if muse:
+            from kiss.agents.third_party_agents.muse_auth.client import (
+                MuseBoundarySession,
+                mint_surrogate,
+            )
+
+            enroll_credential(
+                _config.path,
+                cfg,
+                "discord",
+                grant.vault_credential(session.provider.token_url, session.client_id),
+            )
+            handle = mint_surrogate("discord")
+            backend._token = handle.token if handle else ""
+            backend._http = MuseBoundarySession("discord")
+            backend._muse = True
+        else:
+            _config.save(cfg)
+            backend._token = grant.access_token
+        backend._user_auth = True
+    return webhook
 
 
 class DiscordAgent(BaseChannelAgent):
@@ -1124,6 +1408,7 @@ class DiscordAgent(BaseChannelAgent):
                     "password or 2FA code."
                 )
             try:
+                generation = _generation(locked=False)
                 result = agent._backend._get("/users/@me")
                 if "id" not in result:  # pragma: no branch
                     return json.dumps({"ok": False, "error": str(result)})
@@ -1133,7 +1418,11 @@ class DiscordAgent(BaseChannelAgent):
                     "username": result.get("username", ""),
                     "id": result.get("id", ""),
                 }
-                webhook = _webhook_config.load()
+                webhook = _stored_webhook()
+                if _generation(locked=False) != generation:
+                    # The account read is another sign-in's than the one looked up.
+                    error = "The Discord sign-in changed during this check; check it again."
+                    return json.dumps({"ok": False, "error": error})
                 if webhook:
                     answer["webhook_channel_id"] = webhook.get("channel_id", "")
                 if agent._backend._user_auth:
@@ -1181,18 +1470,28 @@ class DiscordAgent(BaseChannelAgent):
                         {"ok": False, "error": missing_client_id_error("discord", "Discord")}
                     )
                 try:
-                    session = LoopbackPkceSession(
-                        "discord",
-                        _pkce_provider(),
-                        client_id,
-                        LOOPBACK_REDIRECT_URI,
-                        {"scope": _OAUTH_SCOPES},
-                    )
-                except OSError as e:
+                    # One start at a time names the generation, takes the redirect
+                    # port and becomes the active sign-in: of two starts, the later
+                    # one is all three, so it is the one that can be stored.
+                    with config_file_lock(_webhook_config.path):
+                        generation = _new_generation()
+                        try:
+                            session = _SignIn(
+                                "discord",
+                                _pkce_provider(),
+                                client_id,
+                                LOOPBACK_REDIRECT_URI,
+                                {"scope": _OAUTH_SCOPES},
+                            )
+                        except OSError as e:
+                            error = f"cannot listen on {LOOPBACK_REDIRECT_URI}: {e}"
+                            return json.dumps({"ok": False, "error": error})
+                        session.generation = generation
+                        session.register()
+                except (OSError, ValueError) as e:
                     return json.dumps(
-                        {"ok": False, "error": f"cannot listen on {LOOPBACK_REDIRECT_URI}: {e}"}
+                        {"ok": False, "error": f"cannot start the Discord sign-in: {e}"}
                     )
-                session.register()
                 return json.dumps(consent_required("discord", "Discord", session))
             # A bot token supersedes any browser sign-in still pending.
             ConsentSession.cancel_active("discord")
@@ -1200,11 +1499,16 @@ class DiscordAgent(BaseChannelAgent):
                 return _muse_authenticate(
                     agent._backend, bot_token, application_id.strip(), guild_ids.strip()
                 )
-            agent._backend._token = bot_token
-            agent._backend._user_auth = False
+            # The token is checked on a backend of its own and saved before
+            # the agent's backend takes it: a rejected token or a failed
+            # save leaves the previous sign-in (bot or user) in use.
+            candidate = DiscordChannelBackend(agent._backend._api_base)
+            candidate._token = bot_token
             try:
-                result = agent._backend._get("/users/@me")
-                if "id" in result:  # pragma: no branch
+                result = candidate._get("/users/@me")
+                if "id" not in result:  # pragma: no branch
+                    return json.dumps({"ok": False, "error": str(result)})
+                with _account_change():
                     _config.save(
                         {
                             "bot_token": bot_token,
@@ -1212,19 +1516,18 @@ class DiscordAgent(BaseChannelAgent):
                             "guild_ids": guild_ids.strip(),
                         }
                     )
-                    return json.dumps(
-                        {
-                            "ok": True,
-                            "message": "Discord token saved and validated.",
-                            "username": result.get("username", ""),
-                            "id": result.get("id", ""),
-                        }
-                    )
-                agent._backend._token = ""
-                return json.dumps({"ok": False, "error": str(result)})
+                    agent._backend._token = bot_token
+                    agent._backend._user_auth = False
             except Exception as e:
-                agent._backend._token = ""
                 return json.dumps({"ok": False, "error": str(e)})
+            return json.dumps(
+                {
+                    "ok": True,
+                    "message": "Discord token saved and validated.",
+                    "username": result.get("username", ""),
+                    "id": result.get("id", ""),
+                }
+            )
 
         def finish_discord_auth() -> str:
             """Complete a browser sign-in started by authenticate_discord().
@@ -1245,11 +1548,13 @@ class DiscordAgent(BaseChannelAgent):
             session, status = ConsentSession.finish("discord")
             if status == "pending":
                 return json.dumps(consent_pending())
-            if not isinstance(session, LoopbackPkceSession) or session.result is None:
+            if not isinstance(session, _SignIn) or session.result is None:
                 return json.dumps({"ok": False, "error": f"Discord sign-in failed: {status}"})
             grant = TokenGrant.from_session(session)
             # Validate first: a rejected token must not disturb the
-            # credential that is currently in use.
+            # credential that is currently in use.  A clear or a bot token
+            # that lands meanwhile finds no session to cancel: the store
+            # notices it by the generation this sign-in started.
             try:
                 user = _probe_user(agent._backend._api_base, grant.access_token)
             except requests.RequestException as e:
@@ -1257,10 +1562,9 @@ class DiscordAgent(BaseChannelAgent):
             if "id" not in user:
                 return json.dumps({"ok": False, "error": f"Discord rejected the new token: {user}"})
             try:
-                _store_user_grant(agent._backend, session, grant)
+                webhook = _store_user_grant(agent._backend, session, grant)
             except Exception as e:
                 return json.dumps({"ok": False, "error": f"storing the sign-in failed: {e}"})
-            webhook = _webhook_config.load() or {}
             return json.dumps(
                 {
                     "ok": True,
@@ -1279,18 +1583,12 @@ class DiscordAgent(BaseChannelAgent):
                 Status message.
             """
             ConsentSession.cancel_active("discord")
-            _config.clear()
-            _webhook_config.clear()
-            agent._backend._token = ""
-            agent._backend._user_auth = False
-            agent._backend._http = requests
-            agent._backend._muse = False
-            from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
-
-            if muse_auth_enabled():
-                from kiss.agents.third_party_agents.muse_auth.client import clear_credentials
-
-                clear_credentials("discord")
+            with _account_change():
+                clear_enrollment(_config.path, "discord")
+                agent._backend._token = ""
+                agent._backend._user_auth = False
+                agent._backend._http = requests
+                agent._backend._muse = False
             return "Discord authentication cleared."
 
         return [
@@ -1316,6 +1614,7 @@ def _make_backend() -> DiscordChannelBackend:
             "messages). Run: kiss-discord -t 'authenticate with my bot token'"
         )
         sys.exit(1)
+    backend._prepared = True
     return backend
 
 

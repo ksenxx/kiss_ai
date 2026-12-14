@@ -19,6 +19,8 @@ const {
   installFakeWebSocket,
   installFakeTimers,
   pendingTimers,
+  fireTimer,
+  openNextSocket,
   runTicks,
   retryButton,
   newAuthDom,
@@ -86,7 +88,44 @@ function main() {
   retryButton(window).click();
   assert.strictEqual(sockets.length, 3, 'a closed socket is retried');
   assert.strictEqual(sockets[2].readyState, window.WebSocket.CONNECTING);
-  console.log('transportRetryNowConnecting: ok');
+}
+
+// A WebSocket upgrade that stalls fires no `open` and no `close`, and
+// the wake-up listeners and "Retry now" leave a CONNECTING socket
+// alone: nothing ever retried it.  The stale check runs from the
+// socket's creation, so 45 s without an `open` drop it and the regular
+// backoff reconnects; a handshake younger than that is still kept.
+function stalledUpgrade() {
+  const {window, sockets, timers, clock} = page();
+  const staleCheck = () => {
+    const pending = pendingTimers(timers);
+    assert.deepStrictEqual(
+      pending.map(t => t.ms),
+      [15000],
+      'only the stale check is pending',
+    );
+    return pending[0];
+  };
+  clock.now += 30000;
+  window.dispatchEvent(new window.Event('online'));
+  fireTimer(staleCheck());
+  assert.strictEqual(sockets.length, 1, 'a wake-up starts no second socket');
+  assert.strictEqual(sockets[0].closed, false, 'a young handshake is kept');
+
+  clock.now += 15000;
+  fireTimer(staleCheck());
+  assert.strictEqual(sockets[0].closed, true, 'the stalled upgrade is dropped');
+  const next = openNextSocket(sockets, timers, 0);
+
+  // An `open` in time is a sign of life: the 45 s count from it.
+  clock.now += 44000;
+  next.fireOpen();
+  clock.now += 44000;
+  fireTimer(staleCheck());
+  assert.strictEqual(next.closed, false, 'an opened socket is kept');
+  assert.strictEqual(sockets.length, 2);
 }
 
 main();
+stalledUpgrade();
+console.log('transportRetryNowConnecting: ok');

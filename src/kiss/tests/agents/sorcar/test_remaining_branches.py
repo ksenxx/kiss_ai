@@ -109,8 +109,8 @@ class TestPersistenceBranches:
         """_load_chat_context_text returns '' for empty chat_id."""
         assert th._load_chat_context_text("") == ""
 
-    def test_load_latest_chat_events_bad_json(self) -> None:
-        """_load_latest_chat_events_by_chat_id handles corrupt event_json gracefully."""
+    def test_load_chat_events_bad_json(self) -> None:
+        """_load_chat_events_by_task_id handles corrupt event_json gracefully."""
         db = th._get_db()
         task_id, _ = th._add_task("corrupt-event-test", chat_id="corrupt_test")
         import time as _time
@@ -124,7 +124,7 @@ class TestPersistenceBranches:
             (task_id, 1, json.dumps({"type": "ok"}), now),
         )
         db.commit()
-        result = th._load_latest_chat_events_by_chat_id("corrupt_test")
+        result = th._load_chat_events_by_task_id(task_id)
         assert result is not None
         events = result["events"]
         assert isinstance(events, list)

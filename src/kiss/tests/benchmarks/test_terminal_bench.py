@@ -31,10 +31,13 @@ import pytest
 from websockets.asyncio.server import ServerConnection
 
 from kiss.agents.seas.coding import coding_sea
+from kiss.agents.sorcar import cron_agent
 from kiss.agents.sorcar.sea_apply import SETTING_FIELDS
 from kiss.benchmarks.terminal_bench import daemon, run, summarize, trial
+from kiss.core import key_store
 from kiss.tests.agents.sorcar.test_dispatch_stop_cascade import _RecordingDaemon
 from kiss.tests.conftest import IS_WINDOWS, posix_only
+from kiss.tests.persistence_helpers import use_home
 
 
 def write_trial(job_dir: Path, task: str, suffix: str, reward: float | None, cost: float | None,
@@ -194,13 +197,20 @@ def test_prepare_home_copies_keys_and_writes_config(tmp_path: Path,
                                                     monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))  # what Path.home() reads on Windows
-    (tmp_path / ".kiss").mkdir()
-    (tmp_path / ".kiss" / "api_keys.env").write_text("X=1\n")
+    # Without keys in ~/.kiss the private home gets none.
+    daemon.prepare_home(tmp_path / "keyless")
+    assert not (tmp_path / "keyless" / "api_keys.env").exists()
+    # The keys of ~/.kiss are sealed there, with a line added by hand: both are copied,
+    # as the plain text that the private daemon seals with keys of its own.
+    key_store.write(tmp_path / ".kiss", "export X=1\n")
+    with (tmp_path / ".kiss" / "api_keys.env").open("a") as plain:
+        plain.write("Y=2\n")
     (tmp_path / ".kiss" / "MODEL_INFO.json").write_text("{}")
     home = tmp_path / "bench-home"
     work_dir = daemon.prepare_home(home)
     assert work_dir == home / "scratch" and (work_dir / ".git").is_dir()
-    assert (home / "api_keys.env").read_text() == "X=1\n"
+    assert (home / "api_keys.env").read_text() == "export X=1\nY=2\n"
+    assert IS_WINDOWS or (home / "api_keys.env").stat().st_mode & 0o777 == 0o600
     assert (home / "MODEL_INFO.json").read_text() == "{}"
     assert not (home / "MY_MODELS.json").exists()
     config = json.loads((home / "config.json").read_text())
@@ -226,7 +236,7 @@ def _parent_pid(pid: int) -> int:
     return int(out)
 
 
-def test_daemon_runs_no_cron_scheduler(tmp_path: Path) -> None:
+def test_daemon_runs_no_cron_scheduler(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The benchmark daemon neither adopts the user's cron jobs nor seeds the defaults.
 
     The user's daemon home (``~/.kiss``) holds a scheduled job and is named
@@ -239,13 +249,13 @@ def test_daemon_runs_no_cron_scheduler(tmp_path: Path) -> None:
     import socket
 
     user_home = tmp_path / ".kiss"
-    (user_home / "cron").mkdir(parents=True)
     job = {"id": "abcd1234", "name": "Run the tests", "prompt": "", "command": "pytest -q",
            "schedule": "every 2h", "deliver": "none", "model_name": "", "max_budget": "",
            "work_dir": "", "timeout": "", "enabled": True, "one_shot": False,
            "until_delivered": False, "in_chat": False, "created_at": 1.0,
            "next_run_at": 4e9, "failure_streak": 0}
-    (user_home / "cron" / "jobs.json").write_text(json.dumps([job]))
+    use_home(monkeypatch, user_home)
+    cron_agent.save_jobs([job])
     marker = tmp_path / ".kiss-web-home"
     marker.write_text(f"{user_home}\n")
     home = tmp_path / ".kiss-tb"
@@ -275,8 +285,9 @@ def test_daemon_runs_no_cron_scheduler(tmp_path: Path) -> None:
         assert daemon_pid == proc.pid or (IS_WINDOWS and _parent_pid(daemon_pid) == proc.pid), (
             f"endpoint pid {daemon_pid} is not the daemon started as pid {proc.pid}")
         assert not (home / "cron").exists()
+        assert cron_agent.load_jobs(strict=True, home=home) == []
         assert marker.read_text() == f"{user_home}\n"
-        assert json.loads((user_home / "cron" / "jobs.json").read_text()) == [job]
+        assert cron_agent.load_jobs() == [job]
     finally:
         proc.terminate()
         proc.wait(timeout=60)

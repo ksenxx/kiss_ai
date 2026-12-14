@@ -482,7 +482,10 @@ async function main() {
       s => s.id,
     );
     assert.strictEqual(ids[ids.indexOf('meta-skills') + 1], 'meta-apps');
-    assert.strictEqual(ids[ids.indexOf('meta-skills') - 1], 'meta-users');
+    // Users stands under Task Info, so the workspace's section is the
+    // one before this.
+    assert.strictEqual(ids[ids.indexOf('meta-skills') - 1], 'meta-explorer');
+    assert.strictEqual(ids[ids.indexOf('meta-users') - 1], 'meta-section-info');
     assert.strictEqual(
       section.querySelector('.meta-section-toggle').textContent,
       'Skills · Extensions · Plugins',
@@ -873,6 +876,29 @@ async function main() {
       ['pdf'],
     );
     assert.strictEqual(foundShape(row).state, 'Added');
+    // W3 audit 2026-12-13: the check's "Added" outlived the skill.  A
+    // search made after it says what is there now (the skill deleted
+    // on another surface since): its + is back.  A search already on
+    // its way when a check added a skill looked before that: what it
+    // says of that skill changes nothing.
+    search(win, 'pdf');
+    send(win, {
+      type: 'skillInstall',
+      id: 'solo/kit/pdf-ocr',
+      status: 'installed',
+      name: 'pdf-ocr',
+      message: 'pdf-ocr was added.',
+      findings: [],
+    });
+    answerSearch(win, posted, {results: FOUND});
+    eq(
+      foundShapes(win).map(r => [r.name, r.state, r.add]),
+      [
+        ['pdf', null, 'enabled'],
+        ['pdf-forms', 'Added', null],
+        ['pdf-ocr', 'Added', null],
+      ],
+    );
   });
 
   await test('a skill that needs a review shows the findings, "Add anyway", which forces the install, and "Cancel", which forgets the verdict', () => {
@@ -956,12 +982,20 @@ async function main() {
       name: 'pdf',
       message: 'Look first.',
       findings: [],
+      review: 'd1ce',
     });
     row = foundRow(win, 'acme/skills/pdf');
     from = posted.length;
     click(win, row.querySelector('.skill-add-anyway'));
+    // The answer names the review it was shown: the daemon adds those
+    // files, not the ones a later check of the skill came to.
     eq(skillPosts(posted, from), [
-      {type: 'installSkill', id: 'acme/skills/pdf', force: true},
+      {
+        type: 'installSkill',
+        id: 'acme/skills/pdf',
+        force: true,
+        review: 'd1ce',
+      },
     ]);
     row = foundRow(win, 'acme/skills/pdf');
     assert.strictEqual(foundShape(row).state, 'Checking\u2026');
@@ -2587,6 +2621,7 @@ async function main() {
     );
     from = posted.length;
     click(win, row().querySelector('.skill-add-anyway'));
+    // A review that names nothing (an older daemon's) is answered as before.
     eq(panelPosts(posted, from), [Object.assign({}, command, {force: true})]);
     reply({status: 'installed', message: 'hookify was added.'});
     assert.strictEqual(foundShape(row()).state, 'Added');

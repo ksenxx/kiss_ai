@@ -283,7 +283,9 @@ class TestNoSelectApiInvolved:
     code under test is patched — and drives a real slow-reading child
     with a prompt far larger than the pipe buffer.  On the ``select.poll``
     regression the writer thread died with ``AttributeError``, stdin
-    closed after zero bytes, and the child reported ``0``.
+    closed after zero bytes, and the child reported ``0``.  Both are back
+    before the process is closed: on Linux ``Popen.wait(timeout)`` of
+    Python 3.15 itself waits on a pidfd with ``select.poll``.
     """
 
     def test_big_prompt_delivered_without_select_poll_or_select(
@@ -295,13 +297,13 @@ class TestNoSelectApiInvolved:
             for name in ("poll", "select")
             if hasattr(select, name)
         }
-        try:
-            for name in saved:
-                delattr(select, name)
-            with _CLIProcess([cli], "Fake CLI", _TURN_TIMEOUT) as proc:
+        with _CLIProcess([cli], "Fake CLI", _TURN_TIMEOUT) as proc:
+            try:
+                for name in saved:
+                    delattr(select, name)
                 proc.send_prompt(_BIG_PROMPT)
                 received = [line.strip() for line in proc.lines()]
-        finally:
-            for name, value in saved.items():
-                setattr(select, name, value)
+            finally:
+                for name, value in saved.items():
+                    setattr(select, name, value)
         assert received == [str(len(_BIG_PROMPT))]

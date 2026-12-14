@@ -27,13 +27,14 @@ import tempfile
 import threading
 import time
 import unittest
+from functools import partial
 from pathlib import Path
 
 from kiss.agents.sorcar import commit_message, git_worktree
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.git_worktree import GitWorktreeOps, repo_lock
 from kiss.core import config as config_module
-from kiss.server import agent_state
+from kiss.server import agent_state, merge_flow
 from kiss.server.server import AgentServer
 from kiss.tests.conftest import is_root, posix_only
 from kiss.tests.server.conftest import redirect_persistence, restore_persistence
@@ -90,6 +91,15 @@ def _wait_for(events: list[dict], kind: str, timeout: float = 60.0) -> dict:
     raise AssertionError(f"no {kind} event: {[e.get('type') for e in events]}")
 
 
+def _stage_elsewhere_in_the_private_pass(repo: Path, frame_locals: dict) -> bool:
+    """Stage another ``f.txt`` as the press stages privately: a *matching* of :class:`Pause`."""
+    if frame_locals["env"] is not None:
+        (repo / "f.txt").write_text("staged elsewhere\n")
+        _git(repo, "add", "f.txt")
+        (repo / "f.txt").write_text("two\n")
+    return False
+
+
 class _CommitHarness(unittest.TestCase):
     """A repository with one modified file and a server whose commits run unlocked."""
 
@@ -136,16 +146,59 @@ class TestCommitDoesNotHoldRepoLockDuringMessageGeneration(_CommitHarness):
         assert done["committed"] is True, done
         assert _git(self.repo, "status", "--porcelain") == ""
 
-    def test_tree_changed_during_generation_is_refused_not_committed(self) -> None:
+    def _refused_for_a_file_written_during_generation(self, name: str, status: str) -> None:
+        """The press is refused, and what it did not commit it has not staged either."""
         head = _git(self.repo, "rev-parse", "HEAD")
         thread, pause = self._commit_held_at_generator()
-        (self.repo / "f.txt").write_text("three\n")
+        (self.repo / name).write_text("three\n")
         pause.release()
         thread.join(120)
         done = _wait_for(self.events, "autocommit_done")
         assert done["success"] is False and done["committed"] is False, done
         assert "changed while the commit message" in done["message"], done
         assert _git(self.repo, "rev-parse", "HEAD") == head
+        assert _git(self.repo, "show", ":f.txt") == "two\n"
+        assert _git(self.repo, "status", "--porcelain") == status
+
+    def test_tree_changed_during_generation_is_refused_not_committed(self) -> None:
+        self._refused_for_a_file_written_during_generation("f.txt", "MM f.txt\n")
+
+    def test_file_created_during_generation_is_refused_not_staged(self) -> None:
+        self._refused_for_a_file_written_during_generation("new.txt", "M  f.txt\n?? new.txt\n")
+
+    def test_staging_by_someone_else_during_generation_is_refused_and_kept(self) -> None:
+        """What another git user staged meanwhile is not staged over, the disk as it was or not.
+
+        With the file on disk as at the press, staging everything again
+        made the index the one the message describes: it was committed,
+        and the content that was only in the index was gone.
+        """
+        head = _git(self.repo, "rev-parse", "HEAD")
+        thread, pause = self._commit_held_at_generator()
+        (self.repo / "f.txt").write_text("staged elsewhere\n")
+        _git(self.repo, "add", "f.txt")
+        (self.repo / "f.txt").write_text("two\n")
+        pause.release()
+        thread.join(120)
+        done = _wait_for(self.events, "autocommit_done")
+        assert done["success"] is False and done["committed"] is False, done
+        assert "changed while the commit message" in done["message"], done
+        assert _git(self.repo, "rev-parse", "HEAD") == head
+        assert _git(self.repo, "show", ":f.txt") == "staged elsewhere\n"
+
+    def test_staging_by_someone_else_as_the_press_stages_privately_is_refused_and_kept(
+        self,
+    ) -> None:
+        """The real index is read last, right before the commit that reads it again."""
+        head = _git(self.repo, "rev-parse", "HEAD")
+        stage = partial(_stage_elsewhere_in_the_private_pass, self.repo)
+        with Pause(merge_flow._stage_all.__code__, stage):
+            self.server._commit_main_tree("tab-v6", str(self.repo))
+        done = _wait_for(self.events, "autocommit_done")
+        assert done["success"] is False and done["committed"] is False, done
+        assert "changed while the commit message" in done["message"], done
+        assert _git(self.repo, "rev-parse", "HEAD") == head
+        assert _git(self.repo, "show", ":f.txt") == "staged elsewhere\n"
 
     def _refused_after_checkout(self, *checkout: str) -> None:
         """A checkout at the same commit keeps parent and staged tree, and moves the destination."""
@@ -555,6 +608,63 @@ class TestPendingWorktreeIsListedOnce(unittest.TestCase):
         assert present == listing, (present, listing)
         assert self.events == []
         assert self.agent._wt_pending
+
+    def test_commit_whose_file_was_put_back_uncommitted_is_presented_not_discarded(self) -> None:
+        """A task's commit is its work, also with the file as the base has it in index and on disk.
+
+        The diffs of the base against the index and the disk list
+        nothing then; taken for "clean", the branch was deleted with
+        the commit.
+        """
+        wt = self.agent._wt
+        assert wt is not None
+        (wt.wt_dir / "new.txt").unlink()
+        _git(wt.wt_dir, "commit", "-qam", "task work")
+        (wt.wt_dir / "f.txt").write_text("one\n")
+        _git(wt.wt_dir, "add", "f.txt")
+        assert self.server._present_pending_worktree("tab-v6-present", discard_if_empty=True)
+        assert _wait_for(self.events, "worktree_done", timeout=1)["branch"] == wt.branch
+        assert worktree_changed_files(self.server, "tab-v6-present") == ["f.txt"]
+        assert self.agent._wt_pending and wt.wt_dir.is_dir()
+        assert _git(self.repo, "log", "--format=%s", f"main..{wt.branch}") == "task work\n"
+
+    def _commit_left_by_a_checkout_is_presented(self, *checkout: str) -> None:
+        """A discard deletes the task's branch, so its commit counts wherever the checkout is.
+
+        With the checkout moved off the branch to the base's commit,
+        disk, index and ``HEAD`` all equal the base; taken for "clean",
+        the branch was deleted with the only copy of the commit.
+        """
+        wt = self.agent._wt
+        assert wt is not None
+        (wt.wt_dir / "new.txt").unlink()
+        _git(wt.wt_dir, "commit", "-qam", "task work")
+        _git(wt.wt_dir, "checkout", "-q", *checkout)
+        assert _git(wt.wt_dir, "status", "--porcelain") == ""
+        assert _git(wt.wt_dir, "rev-parse", "HEAD") == _git(self.repo, "rev-parse", "main")
+        for _probe in ("the first listing", "the listing under the claim"):
+            assert self.server._present_pending_worktree("tab-v6-present", discard_if_empty=True)
+        assert worktree_changed_files(self.server, "tab-v6-present") == ["f.txt"]
+        assert self.agent._wt_pending and wt.wt_dir.is_dir()
+        assert _git(self.repo, "log", "--format=%s", f"main..{wt.branch}") == "task work\n"
+
+    def test_commit_left_by_a_detached_checkout_is_presented_not_discarded(self) -> None:
+        self._commit_left_by_a_checkout_is_presented("--detach", "main")
+
+    def test_commit_left_by_a_switch_of_branch_is_presented_not_discarded(self) -> None:
+        self._commit_left_by_a_checkout_is_presented("-b", "elsewhere", "main")
+
+    def test_worktree_whose_branch_is_gone_is_unknown_not_clean(self) -> None:
+        """A recorded branch that no longer resolves cannot be shown to hold no commit."""
+        wt = self.agent._wt
+        assert wt is not None
+        (wt.wt_dir / "f.txt").write_text("one\n")
+        (wt.wt_dir / "new.txt").unlink()
+        _git(wt.wt_dir, "branch", "-m", "renamed-by-the-user")
+        [(_, files)] = self.server._list_pending(self.agent)
+        assert files is None, files
+        assert self.server._present_pending_worktree("tab-v6-present", discard_if_empty=True)
+        assert self.agent._wt_pending and wt.wt_dir.is_dir()
 
     @posix_only("a FIFO that blocks git's read of a .gitignore")
     def test_failed_untracked_listing_is_unknown_not_clean(self) -> None:

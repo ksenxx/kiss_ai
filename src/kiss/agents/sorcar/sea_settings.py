@@ -70,7 +70,7 @@ import os
 import sys
 import threading
 import types
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -78,7 +78,7 @@ from typing import Any
 from kiss.agents.seas.base.base_sea import WORKER_DEFAULTS, BaseSea, ChannelSea, WorkerSea
 from kiss.core.locked import locked_call
 from kiss.core.stop_signal import stop_requested
-from kiss.core.tool_interrupt import ToolCallInterrupted
+from kiss.core.tool_interrupt import ToolCallInterrupted, call_without_injection
 from kiss.core.utils import read_bytes_waiting_for_writer
 
 logger = logging.getLogger(__name__)
@@ -442,7 +442,8 @@ its owner's ident): the map ``importlib``'s own deadlock detection follows."""
 
 _EXECUTING_RECHECK_SECONDS = 1.0
 """How often a thread waiting for a file re-checks that its record is still live
-(:func:`_executing_owner`)."""
+(:func:`_executing_owner`) and that the file still holds the text it waits to run
+(:func:`_source_execution`)."""
 
 
 def _executing_owner(module_name: str) -> tuple[threading.Thread, int, str] | None:
@@ -546,7 +547,7 @@ def _waits_on_thread(module_name: str, me: threading.Thread) -> bool:
 
 
 @contextlib.contextmanager
-def _executing(module_name: str, raw_path: str) -> Iterator[str]:
+def _executing(module_name: str, raw_path: str) -> Iterator[str | None]:
     """Serialise one source revision; yield its reserved module publication name.
 
     Per file, not global: a script's import-time code runs while it is
@@ -562,6 +563,8 @@ def _executing(module_name: str, raw_path: str) -> Iterator[str]:
     for the file, which re-checks every
     :data:`_EXECUTING_RECHECK_SECONDS`. Different revisions use separate
     gates and publication names, even while an earlier import is stuck.
+    No name is yielded, and nothing is held, when the revision still
+    executes on another thread after one such wait (:func:`_claim`).
     :data:`_EXECUTING` itself is
     taken through :func:`locked_call`: this runs on task threads, where
     a Stop injected right after a plain ``with _EXECUTING:`` acquired
@@ -576,26 +579,35 @@ def _executing(module_name: str, raw_path: str) -> Iterator[str]:
         locked_call(_EXECUTING, _release, module_name, me, depth)
 
 
-def _claim(module_name: str, raw_path: str, me: threading.Thread) -> tuple[int, str]:
+def _claim(module_name: str, raw_path: str, me: threading.Thread) -> tuple[int, str | None]:
     """Record *me* as the thread executing *module_name*; the caller holds :data:`_EXECUTING`.
 
-    Waits while another live thread executes the same revision.
+    Waits once, :data:`_EXECUTING_RECHECK_SECONDS` at most, while another live thread
+    executes the same revision.
 
     Returns:
         The previous re-entry depth and a publication name reserved until this claim ends.
         Re-entry uses the owner's name; a new revision takes a free name for the same file.
         Publication slots are reusable, but never determine the revision's gate identity.
+        No name (``None``) when the other thread still executes the revision after the
+        wait: nothing is claimed, and the caller reads the file again before it asks
+        again (:func:`_source_execution`); waiting on here would hold it to a text the
+        file no longer has for as long as that execution lasts, which may be for good.
 
     Raises:
         SeaError: When the thread executing the file is waiting on *me*.
     """
-    while (owner := _executing_owner(module_name)) is not None and owner[0] is not me:
+    owner = _executing_owner(module_name)
+    if owner is not None and owner[0] is not me:
         if _waits_on_thread(module_name, me):
             raise SeaError(
                 f"SEA {raw_path!r} is being imported by another thread that is "
                 "waiting for a SEA this thread is importing (circular SEA imports)"
             )
         _EXECUTING.wait(_EXECUTING_RECHECK_SECONDS)
+        owner = _executing_owner(module_name)
+        if owner is not None:
+            return 0, None
     depth = owner[1] if owner is not None else 0
     if owner is not None:
         name = owner[2]
@@ -639,6 +651,9 @@ def _source_execution(
 
     Yield its publication name, canonical path, bytes, and the stamp read BEFORE those
     bytes. A concurrent edit can make that stamp stale, never bless old bytes as current.
+    The file is read again at every recheck of a wait for another thread's execution of
+    the same text (:func:`_claim`): an edit moves this caller to the gate of the new
+    text, also when that execution never ends.
     """
     try:
         while True:
@@ -647,7 +662,7 @@ def _source_execution(
             source = read_bytes_waiting_for_writer(Path(real_path))
             key = f"{_module_name(Path(real_path))}__{source_revision(source)}"
             with _executing(key, str(path)) as name:
-                if os.path.realpath(path) != real_path or (
+                if name is None or os.path.realpath(path) != real_path or (
                     read_bytes_waiting_for_writer(Path(real_path)) != source
                 ):
                     continue
@@ -821,7 +836,8 @@ _IMPORT_CYCLE: Any = getattr(importlib._bootstrap, "_DeadlockError")
 module this thread is importing, by :func:`_lock_import` whatever that thread does."""
 
 _MID_IMPORT = (-1, -1, -1)
-"""The revision recorded for a module another thread was still importing: no file has it."""
+"""The revision recorded for a module another thread was still importing, or re-executing:
+no file has it."""
 
 
 def imported_revision(path: Path) -> tuple[int, int, int] | None:
@@ -836,8 +852,13 @@ def imported_revision(path: Path) -> tuple[int, int, int] | None:
     return _IMPORTED_STAMPS.get(str(path))
 
 
-def _lock_import(lock: Any) -> None:
+def _lock_import(lock: Any, taken: list[Any]) -> None:
     """Take a module's import *lock* unless another thread holds it; the caller holds its guard.
+
+    The lock is recorded in *taken*, in a call an injected Stop waits for (the caller's
+    :func:`~kiss.core.tool_interrupt.call_without_injection`): *taken* holds the takes of this
+    refresh and no other, so a Stop before one never releases the hold its thread had from
+    an ``import`` of the module it is running.
 
     Never waits for that thread: it is importing the module, for minutes or for good, and
     ``lock.acquire()`` would park this one in a C-level wait no Stop reaches.  Every change of
@@ -850,6 +871,7 @@ def _lock_import(lock: Any) -> None:
     if lock.count and lock.owner != threading.get_ident():
         raise _IMPORT_CYCLE(f"{lock.name!r} is being imported by another thread")
     lock.acquire()
+    taken.append(lock)
 
 
 def _run_imported(
@@ -860,38 +882,126 @@ def _run_imported(
     ``sys.modules`` names *module* while its source runs: ``@dataclass``
     under ``from __future__ import annotations`` reads a string
     annotation (``ClassVar``) through ``sys.modules[cls.__module__]``,
-    and *old* lacks what the new source imports.  The module's import
-    lock is held and its spec marked initializing meanwhile, so an
-    ``import`` in another thread waits for the run to end instead of
-    reading a half-run module; a run that raises puts *old* back and
-    gives *module*, which that thread may hold by then, the namespace
-    of *old*.  The lock is taken inside the ``try``: a Stop injected
-    right after a plain ``with`` acquired it would leak it (gh-74174)
-    and hang every later import of the module.  It is taken before
-    anything is touched and only when no other thread holds it
-    (:func:`_lock_import`): a module another thread is importing is
-    left to that import.
-
-    Raises:
-        _IMPORT_CYCLE: Another thread holds the module's import lock.
+    and *old* lacks what the new source imports.  The caller holds the
+    module's import lock (:func:`refresh_imported_module`) and the spec
+    is marked initializing meanwhile, so an ``import`` in another
+    thread waits for that lock instead of reading a half-run module; a
+    run that raises puts *old* back and gives *module*, which that
+    thread may hold by then, the namespace of *old*.  The mark is
+    cleared under the lock: every re-execution of the module shares the
+    spec, and cleared after the release it took the mark of the next
+    thread's run, whose half-run module an ``import`` then read.
     """
-    lock = _IMPORT_LOCK(module.__name__)
     spec: Any = module.__spec__ or types.SimpleNamespace()  # a script's ``__main__`` has none
     try:
-        locked_call(lock.lock, _lock_import, lock)
-        try:
-            spec._initializing = True
-            sys.modules[module.__name__] = module
-            _run_source(path, module, real_path, source)
-        except BaseException:
-            sys.modules[module.__name__] = old
-            vars(module).clear()
-            vars(module).update(vars(old))
-            raise
+        spec._initializing = True
+        sys.modules[module.__name__] = module
+        _run_source(path, module, real_path, source)
+    except BaseException:
+        sys.modules[module.__name__] = old
+        vars(module).clear()
+        vars(module).update(vars(old))
+        raise
     finally:
-        with contextlib.suppress(RuntimeError):  # not ours: another thread's, or never taken
-            lock.release()
-            spec._initializing = False
+        spec._initializing = False
+
+
+def _replace_imported(path: Path, names: list[str], real_path: str, source: bytes) -> bool:
+    """Re-execute from *source* the modules *names* that ``sys.modules`` holds from *path*.
+
+    The caller holds their import locks (:func:`refresh_imported_module`),
+    so the modules read here are still the current ones when a run that
+    raises puts them back.  Each runs in a fresh module (``import``'s
+    attributes carried over, :func:`_run_imported`), and is named on
+    its package once all ran through (:func:`_rebind_in_package`); a
+    raise before the last is named puts the old ones back there too.
+
+    Returns:
+        Whether a module was re-executed: none is when every name has left ``sys.modules``.
+    """
+    replaced = []
+    for name in names:
+        old = sys.modules.get(name)
+        if old is not None and _loaded_from(old, path):
+            module = types.ModuleType(name)
+            for attr in _IMPORT_ATTRS:
+                if hasattr(old, attr):
+                    setattr(module, attr, getattr(old, attr))
+            replaced.append((old, module))
+    try:
+        for old, module in replaced:
+            _run_imported(path, old, module, real_path, source)
+        for old, module in replaced:
+            _rebind_in_package(old, module)
+    except BaseException:
+        # Both publications are undone, where they are this call's: a
+        # Stop between them left ``sys.modules`` on the new module and
+        # the package on the old one, which the next refresh, replacing
+        # a module the package did not name, never repaired.  A Stop
+        # in this undo of an ordinary error left the same split.
+        try:
+            _drain(_put_back_first, replaced)
+        finally:  # a Stop raised as the call above was entered: it undid nothing
+            _drain(_put_back_first, replaced)
+        raise
+    return bool(replaced)
+
+
+def _put_back_first(replaced: list[tuple[types.ModuleType, types.ModuleType]]) -> None:
+    """Drop the first (old, new) pair of *replaced* and name the old module where the new is."""
+    old, module = replaced.pop(0)
+    if sys.modules.get(old.__name__) is module:  # ran through before the raise
+        sys.modules[old.__name__] = old
+    _rebind_in_package(module, old)
+
+
+def _rebind_in_package(current: types.ModuleType, new: types.ModuleType) -> None:
+    """Name *new* on the package of submodule *current* where the package names *current*.
+
+    ``import`` also binds a submodule as an attribute of its package,
+    and ``from package import parent`` reads that attribute, not
+    ``sys.modules``: it is rebound when it still names the replaced
+    module (a reader between the two publications sees the old module,
+    which ``sys.modules`` then no longer holds, so its class is
+    re-read).
+    """
+    package, _, submodule = current.__name__.rpartition(".")
+    if package and getattr(sys.modules.get(package), submodule, None) is current:
+        setattr(sys.modules[package], submodule, new)
+
+
+def _drain(step: Callable[[list[Any]], None], items: list[Any]) -> None:
+    """Take *step* on *items* until none is left, whatever a Stop does meanwhile.
+
+    For an undo that must not end halfway: the import locks a refresh
+    holds (:func:`_release_first`), the modules a failed one published
+    (:func:`_put_back_first`).  A Stop injected between two releases
+    unwound a plain loop of them, and the locks left belonged to a
+    thread that had ended: every later ``import`` of those modules
+    waited for good.  *step* drops one item and undoes it, in one call
+    an injected Stop waits for
+    (:func:`~kiss.core.tool_interrupt.call_without_injection`); one that
+    was pending when that call began is raised before it, so the step is
+    taken again, and the Stop is raised once *items* is empty.  A Stop
+    raised as this function is entered undoes nothing, so the caller
+    calls it a second time from a ``finally``: that call undoes what
+    the first left.
+    """
+    stop: BaseException | None = None
+    while items:
+        try:
+            call_without_injection(step, items)
+        except BaseException as exc:  # noqa: BLE001 — a Stop: the items left are undone first
+            stop = exc
+    if stop is not None:
+        raise stop
+
+
+def _release_first(taken: list[Any]) -> None:
+    """Drop the first import lock of *taken* and release it."""
+    lock = taken.pop(0)
+    with contextlib.suppress(RuntimeError):  # another thread's, or never taken
+        lock.release()
 
 
 def refresh_imported_module(path: Path, stale: bool = False) -> bool:
@@ -927,8 +1037,20 @@ def refresh_imported_module(path: Path, stale: bool = False) -> bool:
     and a re-execution would make unrelated new ones.  Serialised per
     file like :func:`execute_python_file` (:func:`_executing`), so two
     threads refreshing one base run one re-execution and the second
-    finds the finished module.  A module another thread is still
-    importing is not waited for (:data:`_IMPORT_CYCLE`: that import
+    finds the finished module.  That gate is one per revision, so the
+    import locks of the file's modules are held as well, from before
+    the modules to replace are read until the revision is recorded:
+    two refreshes of different revisions ran beside each other, and
+    the older one put back, or bound on the package, a module the
+    newer one had replaced, under the newer one's revision.  The file
+    is read again under those locks, and a text it no longer holds is
+    not run: the call starts over with the current one.  The locks are
+    released inside a ``try`` that also takes them (a Stop injected
+    right after a plain ``with`` acquired one would leak it, gh-74174,
+    and hang every later import of the module), and each is taken only
+    when no other thread holds it (:func:`_lock_import`).  A module
+    another thread is still importing, or re-executing, is not waited
+    for (:data:`_IMPORT_CYCLE`: that import
     may never end, and no Stop reaches a thread parked on an import
     lock): it stays as that import leaves it, under a revision no file
     has (:data:`_MID_IMPORT`), so the next call, and whoever stamped a
@@ -949,49 +1071,41 @@ def refresh_imported_module(path: Path, stale: bool = False) -> bool:
     raw_path = str(path)
     if parsed_sea(path).stamp is None:
         return False
-    execution = _source_execution(path)
-    with execution as (_, real_path, source, stamp):
-        if stamp is None or (_IMPORTED_STAMPS.get(raw_path) == stamp and not stale):
-            return False
-        modules = [
-            module for module in list(sys.modules.values())
-            if _loaded_from(module, path)
-            and not module.__name__.startswith(("kiss.", "_kiss_sea_"))
-        ]
-        if not modules:
-            return False
-        fresh = []
-        for module in modules:
-            fresh.append(types.ModuleType(module.__name__))
-            for attr in _IMPORT_ATTRS:
-                if hasattr(module, attr):
-                    setattr(fresh[-1], attr, getattr(module, attr))
-        try:
-            for old, module in zip(modules, fresh, strict=True):
-                _run_imported(path, old, module, real_path, source)
-        except BaseException as exc:  # noqa: BLE001 — untrusted module code may raise anything
-            for old, module in zip(modules, fresh, strict=True):
-                if sys.modules.get(old.__name__) is module:  # ran through before the raise
-                    sys.modules[old.__name__] = old
-            if is_stop(exc):
-                raise
-            if isinstance(exc, _IMPORT_CYCLE):  # still being imported: not the file's failure
-                _IMPORTED_STAMPS[raw_path] = _MID_IMPORT
+    while True:
+        execution = _source_execution(path)
+        with execution as (_, real_path, source, stamp):
+            if stamp is None or (_IMPORTED_STAMPS.get(raw_path) == stamp and not stale):
                 return False
-            logger.warning("Failed to re-import SEA %r", raw_path, exc_info=True)
-            raise SeaError(f"SEA {raw_path!r} failed to import: {safe_message(exc)}") from exc
-        for old, module in zip(modules, fresh, strict=True):
-            # ``import`` also binds a submodule as an attribute of its
-            # package, and ``from package import parent`` reads that
-            # attribute, not ``sys.modules``: rebind it when it still
-            # names the replaced module (a reader between the two
-            # publications sees the old module, which ``sys.modules``
-            # then no longer holds, so its class is re-read).
-            package, _, submodule = module.__name__.rpartition(".")
-            if package and getattr(sys.modules.get(package), submodule, None) is old:
-                setattr(sys.modules[package], submodule, module)
-        _IMPORTED_STAMPS[raw_path] = stamp
-    return True
+            locks = [
+                _IMPORT_LOCK(module.__name__) for module in list(sys.modules.values())
+                if _loaded_from(module, path)
+                and not module.__name__.startswith(("kiss.", "_kiss_sea_"))
+            ]
+            if not locks:
+                return False
+            taken: list[Any] = []  # the import locks this call holds
+            try:
+                for lock in locks:
+                    call_without_injection(locked_call, lock.lock, _lock_import, lock, taken)
+                if read_bytes_waiting_for_writer(Path(real_path)) != source:
+                    continue  # edited since it was read: the text of another refresh, or none's
+                if not _replace_imported(path, [lock.name for lock in locks], real_path, source):
+                    return False
+                _IMPORTED_STAMPS[raw_path] = stamp
+                return True
+            except BaseException as exc:  # noqa: BLE001 — untrusted module code may raise anything
+                if is_stop(exc):
+                    raise
+                if isinstance(exc, _IMPORT_CYCLE):  # still being imported: not the file's failure
+                    _IMPORTED_STAMPS[raw_path] = _MID_IMPORT
+                    return False
+                logger.warning("Failed to re-import SEA %r", raw_path, exc_info=True)
+                raise SeaError(f"SEA {raw_path!r} failed to import: {safe_message(exc)}") from exc
+            finally:
+                try:
+                    _drain(_release_first, taken)
+                finally:  # a Stop raised as the call above was entered: it released nothing
+                    _drain(_release_first, taken)
 
 
 def _loaded_from(module: Any, path: Path) -> bool:
@@ -1111,7 +1225,8 @@ class ParsedSea:
             ChannelSea as C``) counts under its imported name; a dotted
             base (``base_sea.BaseSea``) under its last attribute; a
             computed base (``sea_class('picker')``) under its source
-            text.  Empty for an unreadable or unparsable file.
+            text, ``<computed>`` when it is nested too deep to render.
+            Empty for an unreadable or unparsable file.
         literals: ``{settings key: literal value}`` of the settings
             dicts in the file's own ``settings`` method
             (:func:`settings_dicts`).
@@ -1204,7 +1319,10 @@ def _class_bases(tree: ast.Module) -> set[str]:
                 elif isinstance(base, ast.Attribute):
                     names.add(base.attr)
                 else:
-                    names.add(ast.unparse(base))
+                    try:
+                        names.add(ast.unparse(base))
+                    except RecursionError:  # the parser read it, the renderer nests deeper
+                        names.add("<computed>")
     return names
 
 

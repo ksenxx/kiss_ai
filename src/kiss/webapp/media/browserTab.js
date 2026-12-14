@@ -170,12 +170,31 @@
       send({type: 'browserOpen', url: ''});
     });
     urlInput.addEventListener('focus', () => {
+      // Back from its context menu the address is as it was left.
+      if (urlEditing) return;
       urlEditing = true;
       urlInput.select();
     });
-    urlInput.addEventListener('blur', () => {
+    function endUrlEdit() {
       urlEditing = false;
       urlInput.value = view.url;
+    }
+    urlInput.addEventListener('blur', e => {
+      // The address's context menu (contentContextMenu.js) takes the
+      // focus while it is open and hands it back as it closes: the
+      // address is edited still, its draft and selection what Paste and
+      // Copy are about.  Focus that goes on from the menu to another
+      // control ends the edit.
+      const menu =
+        e.relatedTarget && e.relatedTarget.closest('[data-sorcar-ctx]');
+      if (!menu) {
+        endUrlEdit();
+        return;
+      }
+      menu.addEventListener('focusout', left => {
+        const to = left.relatedTarget;
+        if (to && to !== urlInput && !menu.contains(to)) endUrlEdit();
+      });
     });
     urlInput.addEventListener('keydown', e => {
       // An IME's Enter / Escape commits or cancels the composition, not
@@ -230,8 +249,11 @@
       };
     }
 
+    // A disposed view's screen still hears the gesture that was going
+    // on (a button or a finger let go later): that is no input of the
+    // remote page any more.
     function inputEvent(event) {
-      send({type: 'browserInput', tab_id: tabId, event});
+      if (!view.disposed) send({type: 'browserInput', tab_id: tabId, event});
     }
 
     // The pointer event forwarded last and the page point it mapped to:
@@ -277,7 +299,7 @@
       }
       const move = pendingMove;
       pendingMove = null;
-      if (move && !view.disposed) mouse('mouseMoved', move);
+      if (move) mouse('mouseMoved', move);
     }
     let lastPress = {t: 0, x: 0, y: 0, button: -1, count: 0};
     function clickCountFor(e) {
@@ -296,14 +318,24 @@
       };
       return lastPress.count;
     }
-    // The buttons down on the remote page, a `buttons` bitmask.
+    // The buttons down on the remote page, a `buttons` bitmask, and
+    // the pointer that pressed them (its `pointerId`, of meaning while
+    // one is down).
     let held = 0;
+    let holder = null;
     // The screen lost focus with a button down and no pointer event
     // has come since.
     let heldAtBlur = false;
-    // The view was hidden with a button down: that press ended on the
-    // remote page then, and its pointer is ignored until it lets go.
-    let heldAtHide = false;
+    /**
+     * Whether *e* is the event of another pointer than the one whose
+     * press the remote page holds.  That page has one mouse: what a
+     * second pointer does during a press (a pen that hovers while a
+     * mouse button is down, its own press, its cancel) is neither a
+     * release nor a chord of that press, nor a move of its drag.
+     */
+    function ofAnotherPointer(e) {
+      return held !== 0 && e.pointerId !== holder;
+    }
     /**
      * Forward the button transitions from *held* to *e*'s `buttons`: a
      * press or a release per changed button, in button order.  Pointer
@@ -325,11 +357,22 @@
         });
       }
       held = buttons;
+      holder = e.pointerId;
     }
     screen.addEventListener('pointerdown', e => {
       if (e.pointerType === 'touch') return;
+      e.preventDefault();
+      // A press held when the screen lost focus is in doubt (its
+      // button may have been let go in another window): the press of
+      // another pointer ends it, as the pointer's own does.
+      if (ofAnotherPointer(e) && !heldAtBlur) return;
       heldAtBlur = false;
-      heldAtHide = false;
+      // No button is down before a pointerdown: one the remote page
+      // still holds was let go where the screen did not hear of it.
+      cancelPress();
+      // The remote page's one mouse is this press's from here: a finger
+      // already on the screen neither taps nor drags with it.
+      touchStart = null;
       screen.focus();
       if (screen.setPointerCapture && e.pointerId !== undefined) {
         try {
@@ -338,15 +381,14 @@
       }
       flushMove();
       syncButtons(e);
-      e.preventDefault();
     });
     screen.addEventListener('pointerup', e => {
       if (e.pointerType === 'touch') return;
+      e.preventDefault();
+      if (ofAnotherPointer(e)) return;
       heldAtBlur = false;
-      heldAtHide = false;
       flushMove();
       syncButtons(e);
-      e.preventDefault();
     });
     // A pointer the browser cancels after a press (the OS took the
     // device, a native drag began) gets no pointerup.  A release sent
@@ -355,20 +397,23 @@
     // and a cancelled gesture must activate nothing: a move with no
     // buttons down ends the press on the remote page (its pressed
     // state, :active) without mouseup or click, as the cancel ended it
-    // here.
+    // here.  Nor is it the first click of a double click.
     function cancelPress() {
       if (!held) return;
       flushMove();
       held = 0;
+      lastPress.count = 0;
       mouse('mouseMoved', lastPointer, {buttons: 0}, lastPoint);
     }
     screen.addEventListener('pointercancel', e => {
-      if (e.pointerType !== 'touch') cancelPress();
+      if (e.pointerType !== 'touch' && !ofAnotherPointer(e)) cancelPress();
     });
     screen.addEventListener('pointermove', e => {
       if (e.pointerType === 'touch') return;
-      if (heldAtHide && e.buttons) return;
-      heldAtHide = false;
+      // The moves of another pointer are none of a press, save that
+      // its hover ends a press in doubt (see pointerdown), as the hover
+      // of the pointer that pressed does below.
+      if (ofAnotherPointer(e) && (!heldAtBlur || e.buttons)) return;
       // A button let go in another window or tab gets no pointerup
       // either: the screen lost focus with it down, and the first move
       // back shows none.  That press ends as a cancelled one does.  A
@@ -376,6 +421,11 @@
       // came back holding it) keeps its press.
       if (heldAtBlur && !e.buttons) cancelPress();
       heldAtBlur = false;
+      // A button down that the remote page holds none of was not
+      // pressed on the screen (it was dragged onto it from elsewhere on
+      // the page), or its press ended here (a cancel, the view hidden):
+      // its pointer is ignored until it lets go.
+      if (!held && e.buttons & BUTTONS_MASK) return;
       if ((e.buttons & BUTTONS_MASK) !== held) {
         flushMove();
         syncButtons(e);
@@ -402,6 +452,16 @@
     // A second finger (a pinch) or a cancelled touch ends the gesture:
     // its final touchend must not click where the first finger landed.
     let touchStart = null;
+    // A second finger that lands beside the screen is no event of the
+    // screen's (a touch event goes to the element its finger went down
+    // on): the document hears of every finger.
+    function fingerJoined(e) {
+      if (e.touches.length > 1) touchStart = null;
+    }
+    document.addEventListener('touchstart', fingerJoined, {
+      capture: true,
+      passive: true,
+    });
     // What the finger last put down asked the daemon: a drag scrolls
     // the remote page, and only the daemon can tell whether a drag to
     // the right from that point has anything to scroll there (the
@@ -419,7 +479,13 @@
       'touchstart',
       e => {
         forgetAsked();
-        if (e.touches.length !== 1) {
+        // A press in doubt ends at a finger as at the press of another
+        // pointer (see pointerdown).  A press that is held keeps the
+        // remote page's mouse: a finger's tap would let its button go
+        // (a click), and its drag would drag what the press holds.
+        if (heldAtBlur) cancelPress();
+        heldAtBlur = false;
+        if (e.touches.length !== 1 || held) {
           touchStart = null;
           return;
         }
@@ -617,7 +683,6 @@
         // waiting for its frame nor what a pointer or finger that is
         // down does next can be mapped to the page.  Their gestures end.
         pendingMove = null;
-        if (held) heldAtHide = true;
         cancelPress();
         touchStart = null;
         forgetAsked();
@@ -704,6 +769,8 @@
       if (view.disposed) return;
       releaseKeys();
       forgetAsked();
+      touchStart = null;
+      document.removeEventListener('touchstart', fingerJoined, true);
       view.disposed = true;
       clearTimeout(resizeTimer);
       if (moveFrame !== null) cancelAnimationFrame(moveFrame);

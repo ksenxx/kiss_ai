@@ -23,10 +23,14 @@ from __future__ import annotations
 
 import base64
 import json
+import time
+from calendar import timegm
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from urllib.parse import urlparse
 
 import pytest
+import requests
 
 from kiss.agents.third_party_agents._oauth_apps import missing_client_id_error
 from kiss.agents.third_party_agents.github.github_sea import (
@@ -34,11 +38,15 @@ from kiss.agents.third_party_agents.github.github_sea import (
     GitHubChannelBackend,
     _config,
 )
-from kiss.tests.agents.third_party_agents.muse_test_utils import tools_by_name
+from kiss.tests.agents.third_party_agents.muse_test_utils import loopback_policy, tools_by_name
 from kiss.tests.agents.third_party_agents.recording_http import (
     RecordingHandler,
     serve_recording,
 )
+from kiss.tests.server.pause import Pause
+
+# Policy of the ``muse_env`` fixture: the daemon may reach the emulator on loopback.
+MUSE_POLICY = loopback_policy("github")
 
 _TOKEN = "test-gh-token"
 _DIFF_ACCEPT = "application/vnd.github.v3.diff"
@@ -101,6 +109,14 @@ _FILE_OBJ = {
     "size": len(_FILE_TEXT),
     "content": base64.b64encode(_FILE_TEXT.encode()).decode(),
 }
+_LONG_TEXT = "".join(f'line {n} says "hi"\n' for n in range(500))
+_LONG_OBJ = {
+    **_FILE_OBJ,
+    "path": "long.txt",
+    "size": len(_LONG_TEXT),
+    "content": base64.b64encode(_LONG_TEXT.encode()).decode(),
+}
+_READ_ONLY_REFUSAL = {"ok": False, "error": "GitHub agent is in read-only mode"}
 _DIR_LISTING = [
     {"name": "main.py", "path": "src/main.py", "type": "file", "size": 12},
     {"name": "lib", "path": "src/lib", "type": "dir", "size": 0},
@@ -127,6 +143,18 @@ _BIGFAIL_OBJ = {
 }
 _DIFF_7 = "diff --git a/x.py b/x.py\n+print(1)\n"
 _DIFF_99 = "d" * 9000
+_NOTIFICATIONS = [
+    {
+        "id": "2",
+        "unread": False,
+        "reason": "review_requested",
+        "updated_at": "2026-12-07T10:30:00Z",
+        "subject": {"title": "Fix the parser", "type": "PullRequest"},
+        "repository": {"full_name": "octo/hello"},
+    },
+    # GitHub sends a subject and a repository with every thread; this one has neither.
+    {"id": "1", "reason": "subscribed", "updated_at": "2026-12-05T23:59:59Z", "subject": None},
+]
 
 
 class _GHRequestHandler(RecordingHandler):
@@ -160,6 +188,8 @@ class _GHRequestHandler(RecordingHandler):
                     }
                 ),
             )
+        elif key == ("GET", "/notifications"):
+            self._reply(200, json.dumps(_NOTIFICATIONS))
         elif key == ("GET", "/search/repositories"):
             self._reply(200, json.dumps({"total_count": 1, "items": [_REPO]}))
         elif key == ("GET", "/search/issues"):
@@ -185,6 +215,8 @@ class _GHRequestHandler(RecordingHandler):
             self._reply(200, _DIFF_99, content_type="application/vnd.github.v3.diff")
         elif key == ("GET", "/repos/octo/hello/contents/README.md"):
             self._reply(200, json.dumps(_FILE_OBJ))
+        elif key == ("GET", "/repos/octo/hello/contents/long.txt"):
+            self._reply(200, json.dumps(_LONG_OBJ))
         elif key == ("GET", "/repos/octo/hello/contents/src"):
             self._reply(200, json.dumps(_DIR_LISTING))
         elif key == ("GET", "/repos/octo/hello/contents/link.txt"):
@@ -264,6 +296,22 @@ def backend(gh_server):
     b._base_url = gh_server.base_url
     b._token = _TOKEN
     return b, gh_server
+
+
+@pytest.fixture()
+def zone_ahead_of_utc():
+    """Put the process 5:30 ahead of UTC, where a conversion through local time would show.
+
+    Windows cannot (it has no ``time.tzset``): there the test runs in the machine's own zone.
+    """
+    if not hasattr(time, "tzset"):
+        yield
+        return
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("TZ", "IST-5:30")
+        time.tzset()
+        yield
+    time.tzset()
 
 
 pytestmark = pytest.mark.usefixtures("isolated_kiss_home")
@@ -557,6 +605,16 @@ def test_gh_get_file_contents_file(backend) -> None:
     assert server.requests[-1]["query"] == {}
 
 
+def test_a_result_over_the_size_limit_is_cut_inside_its_values(backend) -> None:
+    """A result too long to return is still JSON: its text is shortened, not its encoding."""
+    b, _ = backend
+    assert len(json.dumps(_LONG_TEXT)) > 8000
+    result = json.loads(b.gh_get_file_contents("octo", "hello", "long.txt"))
+    assert result["ok"] is True and result["truncated"] is True
+    assert (result["path"], result["size"]) == ("long.txt", len(_LONG_TEXT))
+    assert result["content"] and _LONG_TEXT.startswith(result["content"])
+
+
 def test_gh_get_file_contents_with_ref(backend) -> None:
     """gh_get_file_contents forwards a non-empty ref as a query param."""
     b, server = backend
@@ -785,19 +843,66 @@ def test_read_only_mode_blocks_every_write_tool(backend) -> None:
     """In read-only mode every write tool refuses before any HTTP call."""
     b, server = backend
     b._read_only = True
-    for call in (
-        lambda: b.gh_create_issue("octo", "hello", "t"),
-        lambda: b.gh_comment_on_issue("octo", "hello", 5, "hi"),
-        lambda: b.gh_update_issue("octo", "hello", 5, state="closed"),
-        lambda: b.gh_create_pull_request("octo", "hello", "t", "feature", "main"),
-        lambda: b.gh_merge_pull_request("octo", "hello", 7),
-    ):
-        result = json.loads(call())
-        assert result == {"ok": False, "error": "GitHub agent is in read-only mode"}
+    assert _call_every_write_tool(b) == [_READ_ONLY_REFUSAL] * 5
     assert server.requests == []  # nothing ever reached the server
 
     result = json.loads(b.gh_get_repository("octo", "hello"))  # reads still work
     assert result["ok"] is True
+
+
+def test_a_read_only_sign_in_made_after_a_write_tools_check_refuses_its_request(gh_server) -> None:
+    """The request is checked on the sign-in it is sent with, not on the one the tool saw.
+
+    The tool is held at its request, past its own look at the mode,
+    while the backend connects again from a read-only configuration.
+    """
+    _config.save({"token": _TOKEN})
+    b = GitHubChannelBackend()
+    b._base_url = gh_server.base_url
+    assert b.connect() is True and "read-write" in b.connection_info
+    request = GitHubChannelBackend._api.__code__
+    with ThreadPoolExecutor(max_workers=1) as pool, Pause(request, lambda _locals: True) as held:
+        writing = pool.submit(b.gh_create_issue, "octo", "hello", "t")
+        assert held.paused.wait(10)
+        _config.save({"token": _TOKEN, "read_only": "true"})
+        assert b.connect() is True and "read-only" in b.connection_info
+        held.release()
+        assert json.loads(writing.result(timeout=10)) == _READ_ONLY_REFUSAL
+    assert gh_server.requests == []
+
+
+def test_read_only_mode_chosen_before_the_first_request_blocks_every_write_tool(
+    muse_env, gh_server
+) -> None:
+    """A write tool checks the mode its first request is wired with, not the one it was built in."""
+    _config.save({"token": _TOKEN})
+    b = GitHubAgent()._backend  # writes are allowed; the first request wires the vault
+    b._base_url = gh_server.base_url
+    _config.save({"token": _TOKEN, "read_only": "true"})
+    assert _call_every_write_tool(b) == [_READ_ONLY_REFUSAL] * 5
+    assert gh_server.requests == []
+
+
+def test_a_write_tool_that_cannot_be_wired_says_so(muse_env) -> None:
+    """Without a credential a write tool reports that, not the mode it was built in."""
+    _config.path.parent.mkdir(parents=True, exist_ok=True)
+    _config.path.write_text(json.dumps({"read_only": "true"}))
+    refusal = {"ok": False, "error": "No GitHub credential in the Muse vault or config."}
+    assert _call_every_write_tool(GitHubAgent()._backend) == [refusal] * 5
+
+
+def _call_every_write_tool(b: GitHubChannelBackend) -> list[dict[str, Any]]:
+    """Call each tool that changes something on GitHub; return the decoded results."""
+    return [
+        json.loads(result)
+        for result in (
+            b.gh_create_issue("octo", "hello", "t"),
+            b.gh_comment_on_issue("octo", "hello", 5, "hi"),
+            b.gh_update_issue("octo", "hello", 5, state="closed"),
+            b.gh_create_pull_request("octo", "hello", "t", "feature", "main"),
+            b.gh_merge_pull_request("octo", "hello", 7),
+        )
+    ]
 
 
 # ----------------------------------------------------------------------
@@ -888,3 +993,65 @@ def test_connection_refused_returns_ok_false_for_every_tool(refusing_port: int) 
         result = json.loads(result_str)
         assert result["ok"] is False
         assert result["error"]
+
+
+# ----------------------------------------------------------------------
+# recent_messages: the read-only notifications reader
+# ----------------------------------------------------------------------
+
+
+def test_recent_messages_reads_notifications(backend, zone_ahead_of_utc) -> None:
+    """recent_messages maps every thread (no text without a subject) and sends only its GET."""
+    b, server = backend
+    since = timegm((2026, 12, 5, 4, 43, 39)) + 0.5
+    assert b.recent_messages(since, 30) == [
+        {
+            "time": timegm((2026, 12, 7, 10, 30, 0)),
+            "sender": "",
+            "where": "octo/hello",
+            "text": "PullRequest: Fix the parser (review_requested)",
+            "mine": False,
+        },
+        {
+            "time": timegm((2026, 12, 5, 23, 59, 59)),
+            "sender": "",
+            "where": "",
+            "text": "",
+            "mine": False,
+        },
+    ]
+    b.recent_messages(since, 80)
+    assert [(r["method"], r["path"]) for r in server.requests] == [("GET", "/notifications")] * 2
+    assert server.requests[0]["query"] == {
+        "all": ["true"],
+        "since": ["2026-12-05T04:43:39Z"],
+        "per_page": ["30"],
+    }
+    assert server.requests[1]["query"]["per_page"] == ["50"]  # GitHub serves 50 per call
+
+
+def test_recent_messages_raises_when_github_cannot_be_read(backend, refusing_port: int) -> None:
+    """A rejected token and an unreachable server make recent_messages raise, unlike the tools."""
+    b, _ = backend
+    b._token = "revoked-token"
+    with pytest.raises(RuntimeError, match="HTTP 401: .*Bad credentials"):
+        b.recent_messages(0.0, 30)
+    b._base_url = f"http://127.0.0.1:{refusing_port}"
+    with pytest.raises(requests.ConnectionError):
+        b.recent_messages(0.0, 30)
+
+
+def test_recent_messages_under_muse_auth(muse_env, gh_server) -> None:
+    """Under Muse-auth it refuses without a credential, then reads through the daemon with one."""
+    b = GitHubAgent()._backend
+    b._base_url = gh_server.base_url
+    with pytest.raises(RuntimeError, match="No GitHub credential"):
+        b.recent_messages(0.0, 30)
+    assert gh_server.requests == []
+
+    _config.save({"token": _TOKEN})  # enrolled in the vault by the next request
+    assert len(b.recent_messages(0.0, 30)) == len(_NOTIFICATIONS)
+    # The policy passes reads and asks for writes: the daemon sent the GET with the real token.
+    assert [(r["method"], r["authorization"]) for r in gh_server.requests] == [
+        ("GET", f"Bearer {_TOKEN}")
+    ]

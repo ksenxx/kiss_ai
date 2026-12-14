@@ -13,10 +13,12 @@
 // pinned chat or task) must have run, so an untaken arm of a `?:`, `||`
 // or `&&` fails the gate as an untested line does.
 //
-// The three functional jsdom suites are run in turn and their coverage
-// is added up: test/projectsPage.test.js (the page and the header),
-// test/historyProjects.test.js (the Chats list) and
-// test/settingsWorkDirField.test.js (the Settings sheet's button).
+// The functional jsdom suites are run in turn and their coverage is
+// added up: test/projectsPage.test.js and
+// test/projectsPageNewProject.test.js (the page and the header),
+// test/historyProjects.test.js and test/historyProjectsMoreRows.test.js
+// (the Chats list) and test/settingsWorkDirField.test.js (the Settings
+// sheet's button).
 
 'use strict';
 
@@ -25,7 +27,9 @@ const {gateRegions} = require('./coverage_gate');
 gateRegions({
   testFile: [
     'projectsPage.test.js',
+    'projectsPageNewProject.test.js',
     'historyProjects.test.js',
+    'historyProjectsMoreRows.test.js',
     'settingsWorkDirField.test.js',
   ],
   mark: 'projects',

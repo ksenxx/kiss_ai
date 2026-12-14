@@ -279,7 +279,7 @@ def _regular(fd: int, path: Path) -> int:
     """Return *fd*, open on *path*, when that is a regular file; close it otherwise.
 
     Raises:
-        OSError: *path* is something else: a FIFO a program of the guest put there.
+        OSError: *path* is something else: a FIFO a program put there.
     """
     if stat.S_ISREG(os.fstat(fd).st_mode):
         return fd
@@ -325,15 +325,20 @@ def _write(path: Path, text: str) -> None:
     """Write *text* to *path* unless it is there already.
 
     A file that cannot be read, or is not UTF-8 (truncated, edited by
-    hand), is simply rewritten.  A guest's file is written by
-    :func:`_write_for_guest`.
+    hand), is simply rewritten, and so is whatever else is in its
+    place: the open does not wait for the writer of a FIFO, which held
+    the caller, and with it every tab's shell, for good.  A guest's
+    file is written by :func:`_write_for_guest`.
     """
     if guest.active():
         _write_for_guest(path, text)
         return
     try:
-        if path.read_text(encoding="utf-8") == text:
-            return
+        fd = _regular(os.open(path, os.O_RDONLY | os.O_NONBLOCK), path)
+        with open(fd, encoding="utf-8") as file:
+            # One character more than *text*: a longer file differs.
+            if file.read(len(text) + 1) == text:
+                return
     except (OSError, UnicodeDecodeError):
         pass
     # Staged and renamed into place (unique temp name, so two daemons

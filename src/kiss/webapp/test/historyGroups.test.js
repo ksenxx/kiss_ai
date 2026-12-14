@@ -924,9 +924,8 @@ async function main() {
       session('B', 'b1', todayNoon - 600),
     ]);
     const rowBefore = firstRow(win);
-    // Fold the Source Control section: its own task-news debounce
-    // timer is not the one under test.
-    click(win, byId(win, 'meta-scm').querySelector('.meta-section-toggle'));
+    // Source Control is behind the Explorer's tab, so it arms no
+    // task-news debounce timer of its own among the ones under test.
     const {timers, restore} = interceptTimers(win, 250, 5500);
     const realNow = win.Date.now;
     const T = realNow();

@@ -25,6 +25,8 @@ from __future__ import annotations
 
 import contextlib
 import json
+import subprocess
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -41,6 +43,10 @@ from kiss.tests.agents.seas.test_coding_sea_evidence_gate import (
     LocalEnvironment,
     _Loop,
     _no_reaper_thread,
+)
+from kiss.tests.agents.sorcar.test_docker_parity_2026_10_31 import (
+    GROWING_LOG,
+    fetch_while_it_grows,
 )
 from kiss.tests.agents.sorcar.test_exec_bridge_stop_and_guards import _bridge
 from kiss.tests.conftest import host_sed_is_gnu, posix_only, wait_for
@@ -140,6 +146,14 @@ def test_bash_refuses_the_rewrites_a_docker_task_refuses(
         bridge.read_bytes(str(data), max_bytes=1)
     with pytest.raises(OSError, match="cannot read "):
         bridge.read_bytes(str(workdir / "missing.txt"))
+    log = workdir / "growing.log"
+    grower = subprocess.Popen([sys.executable, "-c", GROWING_LOG, str(log)])
+    try:
+        assert wait_for(log.exists, 10)
+        fetch_while_it_grows(bridge.read_bytes, str(log))
+    finally:
+        grower.kill()
+        grower.wait()
 
 
 @local_shell

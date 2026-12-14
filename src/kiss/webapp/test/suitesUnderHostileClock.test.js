@@ -15,21 +15,20 @@
 // expired the launch window.  Each now freezes its pages' clock at the
 // instant its fixtures are dated from; here each runs in a child process
 // whose pages would otherwise read a hostile clock
-// (hostile_clock_preload.js).
+// (hostile_clock_suites.js, hostile_clock_preload.js).
 
 'use strict';
 
-const assert = require('assert');
-const path = require('path');
-const {spawn} = require('child_process');
+const {runUnderHostileClock} = require('./hostile_clock_suites');
 
-const PRELOAD = path.join(__dirname, 'hostile_clock_preload.js');
 const SUITES = [
   'historyGroups.test.js',
   'historyProjects.test.js',
+  'historyProjectsMoreRows.test.js',
   'audit1012_media_mobile_swipe.test.js',
   'historyTaskLaunchedAgo.test.js',
   'historyTagsChatLaunched.test.js',
+  'historyTagsChatLaunchedLine.test.js',
   'launchTabSwitch.test.js',
   'mainJsDaemonReconnectRaces.test.js',
   'historyRefreshSingleFlight.test.js',
@@ -40,37 +39,8 @@ const SUITES = [
   'remotePasswordBypass.test.js',
   'subagentPanelElapsed.test.js',
 ];
-// Under run-all.js's own ten minutes for this suite.
-const CHILD_TIMEOUT_MS = 9.5 * 60 * 1000;
 
-/** Run `suite` under the hostile clock; resolves with `{suite, code, out}`. */
-function run(suite) {
-  return new Promise(resolve => {
-    const child = spawn(
-      process.execPath,
-      [...process.execArgv, '-r', PRELOAD, path.join(__dirname, suite)],
-      {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: CHILD_TIMEOUT_MS,
-        killSignal: 'SIGKILL',
-      },
-    );
-    let out = '';
-    child.stdout.on('data', chunk => (out += chunk));
-    child.stderr.on('data', chunk => (out += chunk));
-    child.on('close', code => resolve({suite, code, out}));
-  });
-}
-
-async function main() {
-  for (const {suite, code, out} of await Promise.all(SUITES.map(run))) {
-    assert.strictEqual(code, 0, `${suite} depends on the host clock:\n${out}`);
-    console.log(`ok - ${suite} passes under a hostile clock`);
-  }
-  console.log('suitesUnderHostileClock: all passed');
-}
-
-main().catch(err => {
+runUnderHostileClock(SUITES, 'suitesUnderHostileClock').catch(err => {
   console.error(err);
   process.exit(1);
 });

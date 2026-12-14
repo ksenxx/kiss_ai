@@ -291,36 +291,39 @@ class TestApiKeySetupAndDeletion:
 
     def test_save_api_key_sets_env_and_store(self) -> None:
         """Saving a key writes the canonical store AND sets os.environ."""
+        from kiss.core import key_store
         from kiss.core.user_config import api_keys_env_path
 
         save_api_key("GEMINI_API_KEY", "gem-test-123")
         assert os.environ["GEMINI_API_KEY"] == "gem-test-123"
         assert (
             f"export GEMINI_API_KEY={shlex.quote('gem-test-123')}"
-            in api_keys_env_path().read_text()
+            in key_store.read(api_keys_env_path().parent)
         )
 
     def test_overwrite_key_replaces_in_store(self) -> None:
         """Saving a new value for an existing key replaces the old one."""
+        from kiss.core import key_store
         from kiss.core.user_config import api_keys_env_path
 
         save_api_key("OPENAI_API_KEY", "old-val")
         save_api_key("OPENAI_API_KEY", "new-val")
-        content = api_keys_env_path().read_text()
+        content = key_store.read(api_keys_env_path().parent)
         assert "old-val" not in content
         assert f"export OPENAI_API_KEY={shlex.quote('new-val')}" in content
         assert os.environ["OPENAI_API_KEY"] == "new-val"
 
     def test_multiple_keys_independent(self) -> None:
         """Saving/deleting one key doesn't affect others."""
+        from kiss.core import key_store
         from kiss.core.user_config import api_keys_env_path
 
         save_api_key("GEMINI_API_KEY", "gem-val")
         save_api_key("OPENAI_API_KEY", "oai-val")
-        content = api_keys_env_path().read_text()
+        content = key_store.read(api_keys_env_path().parent)
         assert "gem-val" in content
         assert "oai-val" in content
         save_api_key("GEMINI_API_KEY", "gem-new")
-        content = api_keys_env_path().read_text()
+        content = key_store.read(api_keys_env_path().parent)
         assert "gem-new" in content
         assert "oai-val" in content

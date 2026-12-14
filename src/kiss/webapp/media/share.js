@@ -175,6 +175,17 @@
   // The selected tab: a sub-agent task id, or null for the root tab.
   let activeSubTab = null;
 
+  // The sub-agents' sections by task id.  The exported transcript is
+  // static, so the page is searched for them once, not at every
+  // lookup (a collapse looks up the section of each tab it closes and
+  // of its parents).  Backwards, so that the first section of an id
+  // stays.
+  const subagentSections = Object.create(null);
+  const exported = document.querySelectorAll('.share-subagent');
+  for (let i = exported.length - 1; i >= 0; i--) {
+    subagentSections[exported[i].getAttribute('data-task-id')] = exported[i];
+  }
+
   /**
    * The section holding *taskId*'s exported transcript, or null.
    *
@@ -182,12 +193,7 @@
    * @returns {Element|null} Its .share-subagent section.
    */
   function subagentSection(taskId) {
-    const sections = document.querySelectorAll('.share-subagent');
-    for (let i = 0; i < sections.length; i++) {
-      if (sections[i].getAttribute('data-task-id') === taskId)
-        return sections[i];
-    }
-    return null;
+    return subagentSections[taskId] || null;
   }
 
   /**
@@ -317,7 +323,10 @@
   /**
    * Open the tab of sub-agent *taskId* (a no-op when it has no
    * exported section or is open already), then open the tabs of the
-   * expanded fan-outs INSIDE its transcript.
+   * expanded fan-outs INSIDE its transcript.  The strip is not
+   * rebuilt here: the caller does that once, after every tab it
+   * opens (rebuilt per tab, the strip of a fan-out of thirty
+   * sub-agents was built thirty times over, a tab longer each time).
    *
    * @param {string} taskId The sub-agent to open.
    */
@@ -325,15 +334,28 @@
     const section = subagentSection(taskId);
     if (!section || openSubTabs.indexOf(taskId) !== -1) return;
     openSubTabs.push(taskId);
-    renderShareTabBar();
     const nested = section.querySelectorAll(
       '.tc-run-parallel[data-rp-subagents]',
     );
     for (let i = 0; i < nested.length; i++) {
-      if (!nested[i].classList.contains('collapsed'))
-        syncSubagentTabs(nested[i]);
+      if (!nested[i].classList.contains('collapsed')) openPanelTabs(nested[i]);
     }
     openOrphanChildTabs(taskId);
+  }
+
+  /**
+   * Open a tab per sub-agent of an expanded fan-out panel that the
+   * user has not closed by hand, and what opens with each
+   * (openSubagentTab).  The caller rebuilds the strip.
+   *
+   * @param {Element} panelEl The expanded .tc-run-parallel panel.
+   */
+  function openPanelTabs(panelEl) {
+    const ids = panelSubagentIds(panelEl);
+    const closed = panelEl._shareClosedSubs || {};
+    for (let i = 0; i < ids.length; i++) {
+      if (!closed[ids[i]]) openSubagentTab(ids[i]);
+    }
   }
 
   /**
@@ -356,23 +378,30 @@
   }
 
   /**
-   * True when *taskId* is *ancestorId* or a descendant of it, walked
-   * over the sections' data-parent-task-id chain (cycle-guarded).
+   * True when *taskId* is one of the sub-agents marked in *under* or
+   * a descendant of one, walked over the sections'
+   * data-parent-task-id chain.  Every sub-agent on the way is marked
+   * with the answer: a chain is walked once, however many tabs hang
+   * from it, and one that loops ends where it began.
    *
    * @param {string} taskId The candidate descendant.
-   * @param {string} ancestorId The candidate ancestor.
-   * @returns {boolean} Whether the chain passes through *ancestorId*.
+   * @param {Object<string, boolean>} under By task id, whether a
+   *     sub-agent is one of the ancestors looked for or a descendant
+   *     of one: the ancestors (true) to begin with.
+   * @returns {boolean} Whether the chain passes through an ancestor.
    */
-  function isSubagentDescendant(taskId, ancestorId) {
+  function isSubagentDescendant(taskId, under) {
+    const chain = [];
     let cur = taskId;
-    const seen = {};
-    while (cur && !seen[cur]) {
-      if (cur === ancestorId) return true;
-      seen[cur] = true;
+    while (cur && under[cur] === undefined) {
+      under[cur] = false;
+      chain.push(cur);
       const section = subagentSection(cur);
       cur = section ? section.getAttribute('data-parent-task-id') : '';
     }
-    return false;
+    const found = !!cur && under[cur];
+    for (let i = 0; i < chain.length; i++) under[chain[i]] = found;
+    return found;
   }
 
   /**
@@ -391,7 +420,7 @@
     // adjacency (whatever now sits where the tab was).
     const before = [null].concat(openSubTabs);
     const activeAt = before.indexOf(activeSubTab);
-    const activeClosed = dropSubagentTabs(taskId);
+    const activeClosed = dropSubagentTabs([taskId]);
     const panels = document.querySelectorAll(
       '.tc-run-parallel[data-rp-subagents]',
     );
@@ -411,19 +440,25 @@
   }
 
   /**
-   * Take *taskId*'s tab and its descendants' out of the open list and
-   * hide their transcripts.  The strip is not rebuilt here: the caller
-   * does that once, after every tab it closes.
+   * Take the tabs of the sub-agents *taskIds* and of their descendants
+   * out of the open list, in one pass over it, and hide their
+   * transcripts.  The strip is not rebuilt here: the caller does that
+   * once.
    *
-   * @param {string} taskId The sub-agent whose tabs go.
+   * @param {Array<string>} taskIds The sub-agents whose tabs go.
    * @returns {boolean} Whether the selected tab was among them.
    */
-  function dropSubagentTabs(taskId) {
+  function dropSubagentTabs(taskIds) {
+    const under = Object.create(null);
+    for (let i = 0; i < taskIds.length; i++) under[taskIds[i]] = true;
     let activeClosed = false;
-    for (let i = openSubTabs.length - 1; i >= 0; i--) {
+    let kept = 0;
+    for (let i = 0; i < openSubTabs.length; i++) {
       const open = openSubTabs[i];
-      if (!isSubagentDescendant(open, taskId)) continue;
-      openSubTabs.splice(i, 1);
+      if (!isSubagentDescendant(open, under)) {
+        openSubTabs[kept++] = open;
+        continue;
+      }
       if (activeSubTab === open) activeClosed = true;
       const section = subagentSection(open);
       if (!section) continue;
@@ -440,6 +475,7 @@
         panels[j]._shareClosedSubs = {};
       }
     }
+    openSubTabs.length = kept;
     return activeClosed;
   }
 
@@ -448,7 +484,7 @@
    * state. A collapsed panel takes its sub-agents' tabs with it and
    * forgives every hand-close (so expanding reopens them all); an
    * expanded one opens a tab per sub-agent the user has not closed by
-   * hand.
+   * hand.  Either way the strip is rebuilt once.
    *
    * @param {Element} panelEl The .tc-run-parallel panel.
    */
@@ -459,19 +495,15 @@
     if (collapsed) {
       // Every child goes, then the strip is rebuilt once; a close done
       // by the collapsing panel returns to the root chat.
-      let activeClosed = false;
-      for (let i = 0; i < ids.length; i++) {
-        if (dropSubagentTabs(ids[i])) activeClosed = true;
-      }
+      const activeClosed = dropSubagentTabs(ids);
       panelEl._shareClosedSubs = {};
       if (activeClosed) selectSubTab(null);
       else renderShareTabBar();
       return;
     }
-    const closed = panelEl._shareClosedSubs || {};
-    for (let i = 0; i < ids.length; i++) {
-      if (!closed[ids[i]]) openSubagentTab(ids[i]);
-    }
+    const open = openSubTabs.length;
+    openPanelTabs(panelEl);
+    if (openSubTabs.length > open) renderShareTabBar();
   }
 
   /**
@@ -568,7 +600,7 @@
       '.share-task:not(.share-subagent) .tc-run-parallel[data-rp-subagents]',
     );
     for (let i = 0; i < roots.length; i++) {
-      if (!roots[i].classList.contains('collapsed')) syncSubagentTabs(roots[i]);
+      if (!roots[i].classList.contains('collapsed')) openPanelTabs(roots[i]);
     }
     const orphans = document.querySelectorAll(
       '.share-subagent[data-sub-orphan]',
@@ -578,6 +610,7 @@
       if (subagentSection(pid)) continue; // opens with its parent's tab
       openSubagentTab(orphans[i].getAttribute('data-task-id'));
     }
+    if (openSubTabs.length > 0) renderShareTabBar();
   })();
 
   // Light / dark mode for the shared page.  The page ships dark (the

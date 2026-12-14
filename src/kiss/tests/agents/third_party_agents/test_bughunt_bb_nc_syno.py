@@ -15,21 +15,33 @@ under an isolated ``KISS_HOME``.
 from __future__ import annotations
 
 import json
-import time
+import sys
+import urllib.error
 import urllib.request
 from collections.abc import Callable
+from operator import itemgetter
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import parse_qs, urlencode
 
 import pytest
 
-from kiss.agents.third_party_agents.bluebubbles.bluebubbles_sea import BlueBubblesChannelBackend
+from kiss.agents.third_party_agents._account_inbox import INBOX_FILE
+from kiss.agents.third_party_agents.bluebubbles.bluebubbles_sea import (
+    BlueBubblesAgent,
+    BlueBubblesChannelBackend,
+)
+from kiss.agents.third_party_agents.bluebubbles.bluebubbles_sea import _config as bb_config
 from kiss.agents.third_party_agents.nextcloud import nextcloud_sea as nc_mod
 from kiss.agents.third_party_agents.nextcloud.nextcloud_sea import NextcloudTalkChannelBackend
 from kiss.agents.third_party_agents.synology import synology_sea as syno_mod
 from kiss.agents.third_party_agents.synology.synology_sea import SynologyChatChannelBackend
-from kiss.tests.agents.third_party_agents.muse_test_utils import auth_tools
+from kiss.core.file_lock import unlock
+from kiss.tests.agents.third_party_agents.muse_test_utils import (
+    HoldAt,
+    auth_tools,
+    traced_worker,
+)
 from kiss.tests.agents.third_party_agents.recording_http import (
     RecordingHandler,
     RecordingServer,
@@ -99,6 +111,44 @@ def _bb_responder(messages: list[dict[str, Any]], send_status: int = 200) -> Res
     return respond
 
 
+def _bb_query_responder(messages: list[dict[str, Any]]) -> Responder:
+    """Answer a message query as the server does: after-filter, sort, then offset and page limit.
+
+    A page longer than 1000 messages is refused.
+    """
+
+    def respond(
+        method: str, path: str, query: dict[str, list[str]], body: bytes
+    ) -> tuple[int, dict[str, Any]]:
+        ask = json.loads(body)
+        if ask["limit"] > 1000:
+            return 400, {"status": 400, "error": {"message": "limit must be at most 1000"}}
+        rows = [m for m in messages if m["dateCreated"] > ask.get("after", 0)]
+        rows.sort(key=itemgetter("dateCreated"), reverse=ask["sort"] == "DESC")
+        return 200, {"status": 200, "data": rows[ask.get("offset", 0) :][: ask["limit"]]}
+
+    return respond
+
+
+def _fixed_responder(status: int, payload: dict[str, Any]) -> Responder:
+    """Answer every request with *status* and *payload*."""
+
+    def respond(
+        method: str, path: str, query: dict[str, list[str]], body: bytes
+    ) -> tuple[int, dict[str, Any]]:
+        return status, payload
+
+    return respond
+
+
+# The BlueBubbles tools, ``connect()`` and ``authenticate_bluebubbles`` answer
+# with a platform error anywhere but on macOS, so the tests of what they do
+# with a server's reply cannot run elsewhere without replacing ``sys.platform``.
+_macos_only = pytest.mark.skipif(
+    sys.platform != "darwin", reason="the BlueBubbles tools answer on macOS only"
+)
+
+
 class _EmulatorCase:
     """Every test gets a clean config dir and a fresh recording server (``self._server``)."""
 
@@ -124,14 +174,11 @@ class TestBlueBubbles(_EmulatorCase):
         pending message the server serves (no after-NOW filter), via the
         documented POST /api/v1/message/query endpoint filtered by chatGuid.
 
-        ``connect()`` itself is macOS-only (pinned as failing elsewhere by
-        ``test_auth_flow.py``), so the test seeds what it leaves behind on
-        every platform: ``_last_ts`` at NOW.  The regression was a zero
-        cursor falling back to that NOW stamp as an ``after`` filter, which
-        hid the message pending at 1700000000123."""
+        The regression was a zero cursor falling back to the time of
+        ``connect()`` as an ``after`` filter, which hid the message
+        pending at 1700000000123."""
         self._server.responder = _bb_responder([_BB_MSG_PENDING])
         backend = self._make_backend()
-        backend._last_ts = time.time() * 1000  # as connect() sets it
         messages, cursor = backend.poll_messages("iMessage;-;+15550001111", "0", limit=50)
         assert len(messages) == 1
         assert messages[0]["text"] == "hello agent"
@@ -155,6 +202,105 @@ class TestBlueBubbles(_EmulatorCase):
         req = [r for r in self._server.requests if r["path"] == "/api/v1/message/query"][0]
         req_body = json.loads(req["body"])
         assert req_body["after"] == 1600000000000
+
+    def test_poll_after_cursor_serves_a_burst_page_by_page(self) -> None:
+        """A burst longer than the page arrives whole, oldest first, over the next polls.
+
+        The query after a cursor used to ask for the NEWEST page and commit
+        its newest timestamp, so the oldest messages of the burst were never
+        fetched.  Two of the 52 messages were created in the same
+        millisecond (150) and the first full page ends between them: that
+        pair is left whole to the second poll instead of being split by the
+        cursor.
+        """
+        stamps = sorted([*range(101, 151), 150, 151])
+        burst = [
+            {**_BB_MSG_PENDING, "guid": f"g{i}", "dateCreated": ts} for i, ts in enumerate(stamps)
+        ]
+        self._server.responder = _bb_query_responder(burst)
+        backend = self._make_backend()
+        delivered: list[str] = []
+        cursors = ["100"]
+        for _ in range(3):
+            page, cursor = backend.poll_messages("iMessage;-;+15550001111", cursors[-1], limit=50)
+            delivered += [m["guid"] for m in page]
+            cursors.append(cursor)
+        assert delivered == [m["guid"] for m in burst]
+        assert cursors == ["100", "149", "151", "151"]
+
+    def test_poll_returns_whole_a_millisecond_group_longer_than_the_page(self) -> None:
+        """Messages of one millisecond that fill the page are fetched whole, none is skipped.
+
+        The cursor is a millisecond and the query asks for what is strictly
+        after it: a full page of one millisecond used to move the cursor to
+        that millisecond, and the rest of its messages was never served.
+        So was the rest of a group longer than the longest page (1000).
+        """
+        for stamps, limit in (
+            ([101, 101, 101], 2),
+            ([101, 101], 1),
+            ([101, 101, 101, 102], 2),
+            ([101] * 1300, 10),
+        ):
+            burst = [
+                {**_BB_MSG_PENDING, "guid": f"g{i}", "dateCreated": ts}
+                for i, ts in enumerate(stamps)
+            ]
+            self._server.responder = _bb_query_responder(burst)
+            backend = self._make_backend()
+            delivered: list[str] = []
+            cursor = "100"
+            for _ in stamps[:4]:
+                page, cursor = backend.poll_messages("iMessage;-;+15550001111", cursor, limit)
+                delivered += [m["guid"] for m in page]
+            assert delivered == [m["guid"] for m in burst], (len(stamps), limit)
+            assert cursor == str(stamps[-1])
+
+    @_macos_only
+    def test_refused_reads_are_errors_not_empty_results(self) -> None:
+        """Only an HTTP 200 reply with a 200 envelope is a result, however empty."""
+        backend = self._make_backend()
+        for status, envelope in ((401, 401), (200, 500)):
+            self._server.responder = _fixed_responder(status, {"status": envelope})
+            reads = (backend.list_chats(), backend.get_chat("g"), backend.get_chat_messages("g"))
+            assert [json.loads(raw)["ok"] for raw in reads] == [False, False, False], reads
+        self._server.responder = _fixed_responder(200, {"status": 200, "data": []})
+        assert json.loads(backend.list_chats()) == {"ok": True, "chats": []}
+        assert json.loads(backend.get_chat_messages("g")) == {"ok": True, "messages": []}
+
+    @_macos_only
+    def test_rejected_sign_in_keeps_the_previous_one(self) -> None:
+        """A sign-in the server refuses changes neither the agent's backend nor the config."""
+        agent = BlueBubblesAgent()
+        authenticate = auth_tools(agent)["authenticate_bluebubbles"]
+        self._server.responder = _bb_responder([])
+        assert json.loads(authenticate(self._url, "pw"))["ok"] is True
+        self._server.responder = _fixed_responder(401, {"status": 401})
+        assert json.loads(authenticate(self._url + "/other", "bad"))["ok"] is False
+        assert (agent._backend._server_url, agent._backend._password) == (self._url, "pw")
+        assert bb_config.load() == {"server_url": self._url, "password": "pw"}
+
+    @_macos_only
+    def test_clear_that_follows_a_sign_in_being_saved_is_not_undone(self) -> None:
+        """A clear that arrives while a sign-in is being saved leaves the agent signed out.
+
+        The sign-in is held where it releases the lock of ``config.json``,
+        its file written (the hold ends after a second).  It used to give
+        its backend the URL and password after the save, and the clear
+        reset the backend before it took that lock: the sign-in configured
+        the cleared agent again.
+        """
+        agent = BlueBubblesAgent()
+        tools = auth_tools(agent)
+        self._server.responder = _bb_responder([])
+        hold = HoldAt(unlock.__code__, timeout=1.0)
+        with traced_worker(hold) as pool:
+            signing_in = pool.submit(tools["authenticate_bluebubbles"], self._url, "pw")
+            assert hold.held.wait(10)
+            assert tools["clear_bluebubbles_auth"]() == "BlueBubbles configuration cleared."
+            assert json.loads(signing_in.result(timeout=20))["ok"] is True
+        assert (agent._backend._server_url, agent._backend._password) == ("", "")
+        assert not bb_config.path.exists()
 
     def test_poll_captures_is_from_me_and_is_from_bot(self) -> None:
         """isFromMe must be captured and is_from_bot must flag the bot's own
@@ -205,6 +351,27 @@ def _nc_responder(chat_messages: list[dict[str, Any]], post_statuscode: int = 20
                 return post_statuscode, _nc_ocs(post_statuscode, {})
             return 201, _nc_ocs(post_statuscode, {"id": 99})
         return 404, _nc_ocs(404, {})
+
+    return respond
+
+
+def _nc_backlog_responder(ids: list[int]) -> Responder:
+    """Answer a chat read as Talk does: the newest page, or what follows ``lastKnownMessageId``."""
+
+    def respond(
+        method: str, path: str, query: dict[str, list[str]], body: bytes
+    ) -> tuple[int, dict[str, Any]]:
+        if path != f"{_NC_API_PREFIX}/chat/roomtok":
+            return 200, _nc_ocs(200, [{"token": "roomtok"}])
+        limit = int(query["limit"][0])
+        if query["lookIntoFuture"] == ["1"]:
+            known = int(query["lastKnownMessageId"][0])
+            page = [i for i in ids if i > known][:limit]
+            if not page:
+                return 304, {}  # nothing newer: no envelope
+        else:
+            page = ids[::-1][:limit]
+        return 200, _nc_ocs(200, [{"id": i, "actorId": "alice", "message": f"m{i}"} for i in page])
 
     return respond
 
@@ -313,6 +480,75 @@ class TestNextcloudTalk(_EmulatorCase):
         assert join_reqs[0]["path"].endswith("/room/roomtok/participants/active")
         assert join_reqs[0]["method"] == "POST"
 
+    def test_poll_delivers_a_backlog_longer_than_a_page_once(self) -> None:
+        """Every message after the cursor is delivered once, oldest first, over several ticks."""
+        self._save_config_with_trailing_slash()
+        ids = list(range(3, 400, 3))  # sparse ids, 123 of them after the cursor
+        self._server.responder = _nc_backlog_responder(ids)
+        backend = NextcloudTalkChannelBackend()
+        assert backend.connect() is True
+        seen: list[int] = []
+        cursor = "30"
+        for _ in range(3):
+            messages, cursor = backend.poll_messages("roomtok", cursor, limit=50)
+            seen += [int(m["ts"]) for m in messages]
+        assert seen == [i for i in ids if i > 30]
+        # Nothing newer: Talk answers 304 without a body, and the cursor stays.
+        assert backend.poll_messages("roomtok", cursor, limit=50) == ([], "399")
+
+    def test_tools_report_refused_operations(self) -> None:
+        """A refusal inside an OCS envelope, under HTTP 403 or HTTP 200, is no success."""
+        self._save_config_with_trailing_slash()
+        agent = nc_mod.NextcloudTalkAgent()
+        backend = agent._backend
+        check = auth_tools(agent)["check_nextcloud_auth"]
+        calls: tuple[tuple[Callable[..., str], tuple[Any, ...]], ...] = (
+            (backend.post_message, ("roomtok", "hi")),
+            (backend.create_room, (3, "", "Ops")),
+            (backend.list_rooms, ()),
+            (backend.get_room, ("roomtok",)),
+            (backend.list_participants, ("roomtok",)),
+            (backend.list_messages, ("roomtok",)),
+            (backend.set_room_name, ("roomtok", "New")),
+            (backend.delete_message, ("roomtok", 7)),
+        )
+        for http_status, data in ((403, {}), (200, [])):
+            self._server.responder = _fixed_responder(http_status, _nc_ocs(403, data))
+            refusal = f"HTTP {http_status}, OCS statuscode 403"
+            for tool, args in calls:
+                assert json.loads(tool(*args)) == {"ok": False, "error": refusal}
+            failed = {"ok": False, "error": f"Authentication failed: {refusal}"}
+            assert json.loads(check()) == failed
+        # 304 says "nothing to read" to a chat read; any other request it answers is refused.
+        self._server.responder = _fixed_responder(304, {})
+        refused = {"ok": False, "error": "HTTP 304, OCS statuscode None"}
+        for tool, args in calls:
+            nothing_read = {"ok": True, "messages": []}
+            assert json.loads(tool(*args)) == (
+                nothing_read if tool == backend.list_messages else refused
+            )
+        assert json.loads(check())["error"] == f"Authentication failed: {refused['error']}"
+        # Accepted operations keep their results; the check counts the rooms of its one read.
+        self._server.responder = _nc_responder(_NC_MESSAGES)
+        assert json.loads(backend.post_message("roomtok", "hi")) == {"ok": True, "id": 99}
+        assert [r["token"] for r in json.loads(backend.list_rooms())["rooms"]] == ["roomtok"]
+        self._server.requests.clear()
+        assert json.loads(check()) == {"ok": True, "room_count": 1}
+        assert len(self._server.requests) == 1
+
+    def test_long_room_list_stays_valid_json(self) -> None:
+        """A room list longer than the result cap is shortened, not cut inside a token."""
+        self._save_config_with_trailing_slash()
+        rooms = [{"token": f"tok{i}", "displayName": "Room " * 20 + str(i)} for i in range(100)]
+        self._server.responder = _fixed_responder(200, _nc_ocs(200, rooms))
+        agent = nc_mod.NextcloudTalkAgent()
+        text = agent._backend.list_rooms()
+        assert len(text) <= 8000
+        listed = json.loads(text)
+        assert listed["ok"] is True and listed["truncated"] is True
+        counted = json.loads(auth_tools(agent)["check_nextcloud_auth"]())
+        assert counted == {"ok": True, "room_count": 100}
+
 
 class TestSynologyChat(_EmulatorCase):
     """Synology Chat backend: webhook form parsing, send body, poll drain."""
@@ -409,18 +645,86 @@ class TestSynologyChat(_EmulatorCase):
         with pytest.raises(RuntimeError):
             backend.send_message("", "hi")
 
-    def test_poll_messages_uses_shared_queue_drain(self) -> None:
-        """poll_messages must drain via drain_queue_messages semantics:
-        matching messages returned up to limit."""
-        backend = SynologyChatChannelBackend()
+    def _listening(self) -> None:
+        """Configure a webhook on a free port and start the backend's server."""
+        syno_mod._config.save({"webhook_url": self._url + "/webhook", "webhook_port": "0"})
+        self._backend = SynologyChatChannelBackend()
+        assert self._backend.connect() is True
+
+    def test_messages_wait_in_the_inbox_for_a_later_tick(self) -> None:
+        """What a tick's poll does not take is delivered by the next tick's backend.
+
+        Three messages arrive and the first tick's poll takes two.  A
+        fourth is acknowledged after that poll, while the tick still
+        handles its batch.  The backend of the next tick (a new process)
+        gets both, also after the ticks of another channel's gateway,
+        which take that channel's message and leave these.
+        """
+        self._listening()
+        assert self._backend is not None
+        self._post_webhook({"channel_id": "chanB", "text": "elsewhere"})
         for i in range(3):
-            backend._message_queue.put(
-                {"ts": str(i), "user": "u", "text": f"m{i}", "channel_id": "chanA"}
-            )
-        messages, _ = backend.poll_messages("chanA", "0", limit=2)
+            self._post_webhook({"channel_id": "chanA", "text": f"m{i}"})
+        messages, _ = self._backend.poll_messages("chanA", "0", limit=2)
         assert [m["text"] for m in messages] == ["m0", "m1"]
-        messages, _ = backend.poll_messages("chanA", "0", limit=10)
-        assert [m["text"] for m in messages] == ["m2"]
+        self._post_webhook({"channel_id": "chanA", "text": "late"})
+        self._backend.disconnect()
+        for expected in (["elsewhere"], []):
+            messages, _ = SynologyChatChannelBackend().poll_messages("chanB", "0", limit=1)
+            assert [m["text"] for m in messages] == expected
+        messages, _ = SynologyChatChannelBackend().poll_messages("chanA", "0", limit=10)
+        assert [m["text"] for m in messages] == ["m2", "late"]
+
+    def test_a_stopped_tick_is_given_its_batch_again(self) -> None:
+        """The batch a tick did not settle is returned first by the next tick's poll.
+
+        The runner parks what a poll returned in the gateway's state and
+        takes each message out once it is settled
+        (``ChannelRunner._run_tick``): the saved state of a tick that
+        was stopped during the first of two messages holds both.  The
+        tick here ended right after that save, with the batch still in
+        the inbox too: the state names it, and the next poll takes it
+        out there first.
+        """
+        self._listening()
+        assert self._backend is not None
+        for text in ("one", "two", "three"):
+            self._post_webhook({"channel_id": "chanA", "text": text})
+        state: dict[str, Any] = {}
+        self._backend.bind_channel_state(state)
+        batch, _ = self._backend.poll_messages("chanA", "0", limit=2)
+        state["pending_envelopes"] = [*batch, *state["pending_envelopes"]]
+        saved = json.dumps(state)  # the runner's save
+        self._backend.disconnect()
+        polled = []
+        for state in (json.loads(saved), {}):  # the stopped tick's state, then a settled one
+            restarted = SynologyChatChannelBackend()
+            restarted.bind_channel_state(state)
+            polled.append([m["text"] for m in restarted.poll_messages("chanA", "0", limit=2)[0]])
+        assert polled == [["one", "two"], ["three"]]
+
+    def test_a_message_that_cannot_be_kept_is_not_acknowledged(self) -> None:
+        """A webhook call is answered 503 unless its message is in the inbox file."""
+        self._listening()
+        inbox = syno_mod._config.account_path(INBOX_FILE)
+        inbox.write_text(json.dumps([{"text": "kept"}] * syno_mod._MAX_INBOX_MESSAGES))
+        with pytest.raises(urllib.error.HTTPError, match="503"):  # the inbox is full
+            self._post_webhook({"text": "one too many"})
+        inbox.unlink()
+        inbox.mkdir()
+        with pytest.raises(urllib.error.HTTPError, match="503"):  # the file cannot be written
+            self._post_webhook({"text": "nowhere to go"})
+        inbox.rmdir()
+        inbox.write_text("[{damaged")
+        with pytest.raises(urllib.error.HTTPError, match="503"):  # the file cannot be read
+            self._post_webhook({"text": "would replace what it holds"})
+        assert inbox.read_text() == "[{damaged"
+        inbox.unlink()
+        self._post_webhook({"text": "kept until the sign-in is cleared"})
+        auth_tools(syno_mod.SynologyChatAgent())["clear_synology_auth"]()
+        with pytest.raises(urllib.error.HTTPError, match="503"):  # nobody is signed in
+            self._post_webhook({"text": "for nobody"})
+        assert SynologyChatChannelBackend().poll_messages("", "0") == ([], "0")
 
 
 def test_synology_webhook_port_from_config() -> None:

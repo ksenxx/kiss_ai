@@ -6,7 +6,10 @@
 
 A real local daemon, a real remote daemon registered as ``box``, and a
 "black hole" machine ``hole`` whose port accepts the connection and
-never answers (a host that drops packets):
+never answers (a host that drops packets; its entry holds a key, as
+that of every machine that was added does, which is no daemon's: an
+entry without a key is an older version's, which a link enrols before
+it dials):
 
 * a subpanel poll repeated while its predecessor is still waiting on
   the machine is dropped -- one reply per in-flight poll, so the
@@ -26,6 +29,7 @@ import socket
 import threading
 import time
 
+from kiss.agents.sorcar import machine_channel
 from kiss.agents.sorcar import machines as mach
 from kiss.tests.server.test_remote_machine_settings import RemoteMachineCase
 
@@ -45,7 +49,7 @@ class TestPanelForwardDedup(RemoteMachineCase):
         self.acceptor.start()
         hole = mach.Machine(
             name="hole", url=f"https://127.0.0.1:{self.listener.getsockname()[1]}",
-            password="pw",
+            key=machine_channel.encoded(b"the key of no daemon"),
         )
         self.hole_cert = hole.cert_file()
         self.hole_cert.parent.mkdir(parents=True, exist_ok=True)

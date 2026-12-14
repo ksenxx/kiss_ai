@@ -88,6 +88,7 @@ carries to the owning user, so no password is involved.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import ipaddress
 import json
@@ -95,15 +96,22 @@ import logging
 import math
 import secrets
 import time
+import weakref
 from collections import Counter
-from collections.abc import AsyncIterator, Callable, Coroutine
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, NamedTuple, Protocol, TypeVar
 from urllib.parse import urlsplit
 
-from kiss.agents.sorcar import cron_agent, package_install, skill_install
+from kiss.agents.sorcar import (
+    cron_agent,
+    machine_channel,
+    machines,
+    package_install,
+    skill_install,
+)
 
 # The synchronous client half of this API lives in the sorcar layer
 # (``kiss.agents.sorcar.daemon_client``) so sorcar-layer code — the
@@ -118,33 +126,29 @@ from kiss.agents.sorcar.daemon_client import (
 from kiss.agents.sorcar.daemon_client import (
     run as run,
 )
-from kiss.agents.sorcar.machines import LOCAL_MACHINE, default_name, local_machine_name
-from kiss.agents.sorcar.persistence import _task_user
-from kiss.core import pqc, sandbox, user_context
+from kiss.agents.sorcar.machines import default_name, local_machine_name
+from kiss.agents.sorcar.persistence import _rename_remote_subtasks_machine
+from kiss.agents.sorcar.sea_settings import file_stamp
 from kiss.core.brand import PRODUCT_NAME
 from kiss.core.config import machine_home
 from kiss.core.remote_password import password_accepted
 from kiss.core.user_config import load_config
 from kiss.core.utils import is_root_dir
-from kiss.server import access, machine_brand, sidebar_panels, user_store, users
+from kiss.server import access, machine_brand, machine_reboot, sidebar_panels, users
 from kiss.server.commands import (
     PROMPT_COMMANDS,
     broadcast_to_conn,
     mode_of,
     refusal_event,
     request_generation,
-    sender_of,
     str_field,
 )
 from kiss.server.remote_tabs import ROUTED_COMMANDS, RemoteTabs
-from kiss.server.remote_views import VIEW_COMMANDS, RemoteViews
-from kiss.server.sandbox_limits import NOTICE_ID as SANDBOX_LIMITS_NOTICE_ID
-from kiss.server.sandbox_limits import dismiss_sandbox_limits_notice
+from kiss.server.remote_views import VIEW_COMMANDS, RemoteViews, registered_machine
 from kiss.server.signin import SigninLogin
 from kiss.server.tab_registry import peer_user
 from kiss.server.tips import TIPS_OPT_OUT_MARKER
 from kiss.server.user_browser import UserBrowser
-from kiss.server.user_chat import UserChat
 from kiss.server.vscode_retired import NOTICE_ID as VSCODE_RETIRED_NOTICE_ID
 from kiss.server.vscode_retired import dismiss_vscode_retired_notice
 
@@ -225,7 +229,8 @@ class Need(NamedTuple):
             keeps the ones the sender may use.
         kind: ``"task"``, ``"chat"`` or ``"project"``.
         mode: What the sender needs on it: ``access.READ``,
-            ``access.FULL`` or ``access.OWNER``.
+            ``access.FULL`` or ``access.OWNER``.  Somebody who has
+            ``access.ASK`` is refused what takes ``access.FULL``.
     """
 
     field: str
@@ -288,6 +293,7 @@ API: dict[str, ApiCommand] = {c.name: c for c in (
     ApiCommand("stop", guest=True),
     ApiCommand("interruptTool", required=("tabId",), guest=True),
     ApiCommand("deleteSteerMessage", required=("tabId", "promptIds"), guest=True),
+    ApiCommand("editSteerMessage", required=("tabId", "promptIds", "text"), guest=True),
     ApiCommand("forceSteerMessage", required=("tabId", "promptIds"), guest=True),
     ApiCommand("userAnswer", required=("answer",), guest=True),
     ApiCommand("newChat", guest=True),
@@ -320,7 +326,6 @@ API: dict[str, ApiCommand] = {c.name: c for c in (
     ),
     ApiCommand("getTaskTags", required=("taskId",), guest=True, needs=(_TASK_READ,)),
     ApiCommand("setTaskTags", required=("taskId", "tags"), guest=True, needs=(_TASK_OWNER,)),
-    ApiCommand("getTaskResult", required=("taskId",), guest=True, needs=(_TASK_READ,)),
     ApiCommand("deleteTask", required=("taskId",), guest=True, needs=(_TASK_OWNER,)),
     ApiCommand("deleteChat", required=("chatId",), guest=True, needs=(_CHAT_OWNER,)),
     ApiCommand("getProjects", guest=True),
@@ -355,55 +360,16 @@ API: dict[str, ApiCommand] = {c.name: c for c in (
     ApiCommand("getTunnelStatus", handler="get_tunnel_status", guest=True),
     ApiCommand("setTunnelMode", required=("mode",), handler="set_tunnel_mode"),
     ApiCommand("startTunnelLogin", required=("provider",), handler="start_tunnel_login"),
+    ApiCommand("cancelTunnelLogin", handler="cancel_tunnel_login"),
     ApiCommand("tunnelLogout", handler="tunnel_logout"),
-    ApiCommand("getUsers", handler="get_users", guest=True),
-    ApiCommand("setAllowedUsers", required=("emails",), handler="set_allowed_users"),
-    ApiCommand("addAllowedUser", required=("email",), handler="add_allowed_user"),
-    # The chat between the users of this machine, kept on the KISS
-    # tunnel server; see ``kiss.server.user_chat``.
-    ApiCommand("userChatList", handler="user_chat", guest=True),
-    ApiCommand("userChatOpen", required=("peer",), handler="user_chat", guest=True),
-    ApiCommand(
-        "userChatHistory", required=("conversation",), handler="user_chat", guest=True,
-    ),
-    ApiCommand("userChatSend", required=("conversation",), handler="user_chat", guest=True),
-    ApiCommand(
-        "userChatEdit", required=("conversation", "message"), handler="user_chat", guest=True,
-    ),
-    ApiCommand(
-        "userChatDelete", required=("conversation", "message"), handler="user_chat",
-        guest=True,
-    ),
-    ApiCommand(
-        "userChatReact",
-        required=("conversation", "message", "emoji", "on"),
-        handler="user_chat",
-        guest=True,
-    ),
-    ApiCommand(
-        "userChatRead", required=("conversation", "message"), handler="user_chat", guest=True,
-    ),
-    ApiCommand(
-        "userChatTyping", required=("conversation",), handler="user_chat", guest=True,
-    ),
-    ApiCommand(
-        "userChatUpload",
-        required=("conversation", "uploadId", "name", "mime", "size", "seq", "data", "last"),
-        handler="user_chat",
-        guest=True,
-    ),
-    ApiCommand(
-        "userChatUploadCancel", required=("uploadId",), handler="user_chat", guest=True,
-    ),
-    ApiCommand(
-        "userChatDownload", required=("conversation", "file"), handler="user_chat", guest=True,
-    ),
     ApiCommand("saveMyModel", required=("name",)),
     ApiCommand("deleteMyModel", required=("name",)),
     # A guest's own, in the guest's store (``MY_INJECTION.md``).
     ApiCommand("addTrick", required=("text",), guest=True, store=True),
     ApiCommand("deleteTrick", required=("text",), guest=True, store=True),
     ApiCommand("editTrick", required=("text", "newText"), guest=True, store=True),
+    # The link that shows KISS Office to the sender (``kiss.server.office``).
+    ApiCommand("officeOpen", guest=True),
     ApiCommand("browserOpen"),
     ApiCommand("browserClose", required=("tab_id",)),
     ApiCommand("browserNavigate", required=("tab_id", "action")),
@@ -459,12 +425,20 @@ API: dict[str, ApiCommand] = {c.name: c for c in (
         "getTaskEvents", required=("taskId",), handler="get_task_events", guest=True,
         needs=(_TASK_READ,),
     ),
+    ApiCommand(
+        "getTaskTimeline", required=("taskId",), handler="get_task_timeline", guest=True,
+        needs=(_TASK_READ,),
+    ),
     # Its handler checks the chat its tab shows.
     ApiCommand("getTaskUpdate", handler="get_task_update", guest=True),
     ApiCommand("getCronJobs", handler="get_cron_jobs"),
     ApiCommand("cronAction", required=("action",), handler="cron_action"),
     ApiCommand("getMachines", handler="get_machines"),
     ApiCommand("machineAction", required=("action", "name"), handler="machine_action"),
+    # Sent by a machine over its link, never by a page: the machines it
+    # has added since, and the end of the link.
+    ApiCommand("machineIntroduce", required=("cards",), handler="machine_introduce"),
+    ApiCommand("machineForget", handler="machine_forget"),
     # A guest's own sign-ins, in the guest's store.
     ApiCommand("getAppsStatus", handler="get_apps_status", guest=True, store=True),
     ApiCommand(
@@ -483,6 +457,10 @@ API: dict[str, ApiCommand] = {c.name: c for c in (
     ApiCommand("deletePackage", required=("kind", "name"), handler="delete_package"),
     ApiCommand("getSpendReport", handler="get_spend_report", guest=True),
     ApiCommand("getRecommendations", handler="get_recommendations"),
+    ApiCommand(
+        "recommendationClicked", required=("task", "position", "shown"),
+        handler="recommendation_clicked",
+    ),
     ApiCommand("listDir", handler="list_dir", guest=True, store=True),
     ApiCommand("gitStatus", handler="git_status", guest=True, store=True),
     ApiCommand("gitLog", handler="git_log", guest=True, store=True),
@@ -504,13 +482,6 @@ API: dict[str, ApiCommand] = {c.name: c for c in (
         "shareChatTasks", required=("chatId",), handler="share_chat_tasks", guest=True,
         needs=(_CHAT_READ, _TASK_READ),
     ),
-    # Sharing with a user of this machine: ``access.set_share`` and
-    # ``access.shares`` let only the owner of the object.
-    ApiCommand(
-        "setShare", required=("kind", "id", "grantee", "mode"), handler="set_share",
-        guest=True,
-    ),
-    ApiCommand("getShares", required=("kind", "id"), handler="get_shares", guest=True),
     ApiCommand("complete", required=("query",), guest=True, store=True),
     # The git buttons of a tab: their handlers let only the owner of
     # the chat the tab shows.
@@ -558,13 +529,20 @@ table for the server's code API.  ``auth`` is serviced by
 per-connection dispatch loop starts; an ``auth`` frame that leaks
 into an already-authenticated connection's dispatch is accepted and
 discarded.
+
+This is the catalog of a daemon that serves one user
+(:attr:`ServerApi.commands`).  The commands of the private features
+are no part of it: the catalog of a daemon that has them is that of
+its own :class:`ServerApi` subclass.
 """
 
-def validate_command(cmd: Any) -> str | None:
-    """Validate one client command against the server API catalog.
+def validate_command(cmd: Any, commands: Mapping[str, ApiCommand] = API) -> str | None:
+    """Validate one client command against a server API catalog.
 
     Args:
         cmd: The parsed JSON value received from a client.
+        commands: The catalog of the daemon that received it
+            (:attr:`ServerApi.commands`).
 
     Returns:
         ``None`` when *cmd* is a valid API command, otherwise a
@@ -576,7 +554,7 @@ def validate_command(cmd: Any) -> str | None:
     name = cmd.get("type")
     if not isinstance(name, str) or not name:
         return "Invalid command: missing 'type'"
-    spec = API.get(name)
+    spec = commands.get(name)
     if spec is None:
         return f"Unknown command: {name}"
     missing = [
@@ -671,18 +649,24 @@ class Auth:
     """The outcome of a successful ``auth`` handshake.
 
     Attributes:
-        kind: ``"local"`` for a token-authenticated loopback client,
-            ``"loopback"`` for a browser on this machine itself
-            (admitted without a password, with no local privileges),
-            ``"remote"`` for a password-authenticated one.
+        kind: ``"local"`` for a token-authenticated loopback client or
+            key-authenticated machine connection, ``"loopback"`` for a
+            direct loopback peer admitted on a non-``local_only`` daemon
+            without a password and with no local privileges (either a
+            loopback browser, or a direct non-browser loopback peer when
+            no ``remote_password`` is configured),
+            ``"remote"`` for a password- or guest-token-authenticated
+            one.
         link: The peer is another daemon's
             :class:`~kiss.agents.sorcar.machines.MachineLink` request
-            socket (``"link": true`` in its ``auth`` frame): it is
-            answered, and told global events, but left out of the
-            task-event fan-out (see
+            socket (``"link": true`` in its sealed finish frame for a
+            machine connection, or in its ``auth`` frame for other
+            clients): it is answered, and told global events, but left
+            out of the task-event fan-out (see
             :meth:`~kiss.server.web_server.WebPrinter.add_client`).
         parts: The peer joins the parts of a big frame
-            (``"parts": true`` in its ``auth`` frame: the webapp's
+            (``"parts": true`` in its ``auth`` frame, or in its sealed
+            finish frame for a machine connection: the webapp's
             ``transport.js``, a ``MachineLink``, ``daemon_client``):
             a frame above :data:`~kiss.agents.sorcar.local_endpoint.PART_CHARS`
             is sent to it as separate ``part`` frames
@@ -699,8 +683,17 @@ class Auth:
         user_browser: The id of the daemon that dialled the connection
             as a stream and serves this daemon's requests for the
             browser of its machine on it (a string ``"userBrowser"``
-            in its ``auth`` frame, see :mod:`kiss.server.user_browser`);
-            ``""`` for every other peer.
+            in its sealed finish frame for a machine connection, or in
+            its ``auth`` frame for other clients, see
+            :mod:`kiss.server.user_browser`); ``""`` for every other
+            peer.
+        machine: The public signing key of the registered machine whose
+            link or stream the connection is, admitted by the handshake
+            of :mod:`kiss.agents.sorcar.machine_channel` (a ``"local"``
+            client); empty for every other peer.  Such a connection's
+            ``link``, ``parts`` and ``user_browser`` are those of the
+            machine's sealed finish, not of its ``auth`` frame, which
+            anybody between the two machines may have written.
     """
 
     kind: AuthKind
@@ -709,21 +702,25 @@ class Auth:
     password: str = ""
     user_browser: str = ""
     token: str = ""
+    machine: bytes = b""
 
 
-def _auth_result(kind: AuthKind, msg: Any, password: str = "", token: str = "") -> Auth:
-    """Return the :class:`Auth` of an accepted ``auth`` frame *msg*."""
+def _auth_result(
+    kind: AuthKind, msg: Any, password: str = "", token: str = "", machine: bytes = b"",
+) -> Auth:
+    """Return the :class:`Auth` of an accepted ``auth`` frame *msg* (a machine's: its finish)."""
     fields = msg if isinstance(msg, dict) else {}
     link = fields.get("link") is True
     daemon = fields.get("userBrowser")
     return Auth(
         kind, link=link, parts=fields.get("parts") is True, password=password,
         user_browser=daemon if isinstance(daemon, str) and not link else "", token=token,
+        machine=machine,
     )
 
 
-def _auth_ok(local: bool) -> str:
-    """Return the ``auth_ok`` frame admitting a client (*local*: one with the local token).
+def _auth_ok(local: bool, proof: str = "") -> str:
+    """Return the ``auth_ok`` frame for an accepted auth or password-enrolment proof.
 
     ``echoesGeneration`` tells a machine link (``machines.MachineLink``)
     that this daemon echoes a request's ``generation`` on the replies it
@@ -731,8 +728,141 @@ def _auth_ok(local: bool) -> str:
     :func:`~kiss.server.commands.request_generation`), so the link may
     take only the echoing frame for its answer.  A link to an older
     daemon, told nothing, keeps taking the first frame of the type.
+
+    Args:
+        local: ``True`` for a local-token client, a registered machine
+            link, or an enrolling machine whose password proof just
+            succeeded (in the enrolment case the server then reads the
+            enrolment request and closes the one-shot socket without
+            returning a persistent :class:`Auth`); ``False`` otherwise.
+        proof: This daemon's proof that it knows the remote password,
+            for a machine that enrols with it (:meth:`Session.proof
+            <kiss.agents.sorcar.machine_channel.Session.proof>`).
     """
-    return json.dumps({"type": "auth_ok", "local": local, "echoesGeneration": True})
+    frame: dict[str, Any] = {"type": "auth_ok", "local": local, "echoesGeneration": True}
+    if proof:
+        frame["proof"] = proof
+    return json.dumps(frame)
+
+
+def _carries_hello(msg: Any) -> bool:
+    """Whether *msg* is the ``auth`` frame of another machine's link: one that carries a hello."""
+    return isinstance(msg, dict) and msg.get("type") == "auth" and "machine" in msg
+
+
+def _machine_refused(reason: str, code: str = "") -> dict[str, Any]:
+    """Return the frame that refuses another machine's link.
+
+    Args:
+        reason: Why, in words for the user of that machine.
+        code: ``"password"`` when the machine did not prove that it
+            knows the remote password; empty otherwise.
+    """
+    refusal = {"type": machine_channel.REFUSAL_TYPE, "reason": reason}
+    if code:
+        refusal["code"] = code
+    return refusal
+
+
+def _answered_hello(
+    hello: machine_channel.Hello,
+) -> tuple[dict[str, Any], machine_channel.Session]:
+    """Answer *hello* with this machine's signing key (blocking: the key files, the signature).
+
+    Returns:
+        The answer to send in the clear and the session it starts
+        (:func:`machine_channel.answer
+        <kiss.agents.sorcar.machine_channel.answer>`).
+
+    Raises:
+        machines.MachineError: This machine has no usable key.
+        machine_channel.ChannelError: Nothing can be sealed to the hello's key.
+    """
+    return machine_channel.answer(hello, machines.own_key())
+
+
+def _enrolment_reply(
+    backend: ServerBackend, session: machine_channel.Session, proof: object, key: bytes,
+    request: object,
+) -> dict[str, Any]:
+    """Carry out the enrolment *request* of a machine that showed *proof*; return the reply.
+
+    The remote password is read again, as stored now: the machine
+    proved it up to 30 s ago, before it sent the request, and one
+    changed since then enrols nobody who knew the old one.  Blocking
+    (``config.json``, the registry).
+
+    Args:
+        backend: The daemon (``RemoteAccessServer``).
+        session: The session of the machine's handshake.
+        proof: Its proof of the password, from its first sealed message.
+        key: The public key that signed the handshake: the request must
+            be that machine's own.
+        request: The ``request`` of its ``machineEnrol``.
+
+    Returns:
+        The reply of
+        :meth:`~kiss.server.web_server.RemoteAccessServer._admit_enrolment`,
+        or ``{"error": text}`` when the proof is none of the password
+        any more: nothing changed then.
+    """
+    password = load_config().get("remote_password", "")
+    if not password or not session.proves(password, True, proof):
+        logger.warning("Refusing an enrolment: the remote password changed since it was proved")
+        return {"error": _WRONG_ENROL_PASSWORD}
+    return backend._admit_enrolment(request, machine_channel.encoded(key))
+
+
+def _names_by_identity(registry: list[machines.Machine]) -> dict[str, str]:
+    """Return the name of each machine of *registry*, by what a rename leaves it.
+
+    Its key, or the address it is dialled at for an entry that has no
+    key yet (one an older version wrote, not reached since).
+    """
+    return {machine.key or machine.address(): machine.name for machine in registry}
+
+
+def _introduced(key: str, cards: object) -> dict[str, Any]:
+    """Register the machines of *cards* for the linked machine with the key *key*.
+
+    Args:
+        key: The key the sender's link was admitted with; empty for a
+            sender that is no linked machine, which is refused.
+        cards: The ``cards`` of its ``machineIntroduce`` command.
+
+    Returns:
+        The ``machineIntroduced`` reply (:meth:`ServerApi.machine_introduce`).
+    """
+    reply: dict[str, Any] = {"type": "machineIntroduced", "added": [], "error": ""}
+    try:
+        if not key:
+            raise machines.MachineError(_LINKS_ONLY)
+        if not isinstance(cards, list) or len(cards) > machines.MAX_CARDS:
+            raise machines.MachineError("an introduction is a list of not too many cards")
+        reply["added"] = machines.register_cards(cards)
+    except machines.MachineError as exc:
+        reply["error"] = str(exc)
+    return reply
+
+
+def _forgotten(key: str) -> dict[str, Any]:
+    """Remove the registered machine with the key *key*, the one its link was admitted with.
+
+    Args:
+        key: The key; empty for a sender that is no linked machine,
+            which is refused.
+
+    Returns:
+        The ``machineForgotten`` reply (:meth:`ServerApi.machine_forget`).
+    """
+    reply = {"type": "machineForgotten", "name": "", "error": ""}
+    try:
+        if not key:
+            raise machines.MachineError(_LINKS_ONLY)
+        reply["name"] = machines.forget_key(key)
+    except machines.MachineError as exc:
+        reply["error"] = str(exc)
+    return reply
 
 
 def _frame_token(msg: Any) -> str:
@@ -793,11 +923,17 @@ _LOCAL_ONLY_REFUSAL: dict[str, Any] = {
     "code": "auth_failed",
     "text": "This daemon accepts local clients only.",
 }
-_NOT_AUTH_REFUSAL: dict[str, Any] = {
-    "type": "error",
-    "code": "auth_failed",
-    "text": "The first frame must be an auth frame.",
-}
+_UNREGISTERED_KEY = (
+    "this machine is not registered there: add that machine here again, or this one there"
+)
+_NO_ENROL_PASSWORD = (
+    "no remote password is set there, so no machine can be added with one: add it over ssh "
+    "(user@host) or set a remote password in its settings"
+)
+_WRONG_ENROL_PASSWORD = "that is not the remote password of the machine"
+_UNSIGNED_HANDSHAKE = "the handshake was not signed with the key it named"
+_NO_OWN_KEY = "the daemon there has no usable key for machine links: its log says why"
+_LINKS_ONLY = "Only a linked machine may send this."
 
 
 def _auth_locked(lock_remaining: float) -> dict[str, Any]:
@@ -810,66 +946,6 @@ def _auth_locked(lock_remaining: float) -> dict[str, Any]:
         The event, with ``retry_after`` rounded up to whole seconds.
     """
     return {"type": "auth_locked", "retry_after": math.ceil(lock_remaining)}
-
-
-def _owner_only(cmd: dict[str, Any]) -> bool:
-    """Whether *cmd* is one that only the owner of this machine may send.
-
-    A command the catalog does not let a guest send
-    (:attr:`ApiCommand.guest`), one that names another machine (the
-    registered machines are the owner's; the ``getHistory`` of
-    :data:`~kiss.agents.sorcar.machines.LOCAL_MACHINE` names this one:
-    a daemon this machine is registered with asks so for the rows of
-    its user, who is a guest here), and a ``saveConfig`` that
-    sets who gets in or how the machine is reached: one whose
-    ``config`` carries a key of :data:`users.OWNER_SETTINGS
-    <kiss.server.users.OWNER_SETTINGS>`.  A page sends the settings its
-    user edited and no others, so a guest's save carries none of them.
-
-    A guest, who signed in as an allowed user (:mod:`kiss.server.users`),
-    is answered with the ``error`` event :data:`users.OWNER_ONLY
-    <kiss.server.users.OWNER_ONLY>` instead.  A guest's
-    ``addAllowedUser`` is answered as the command always is, with the
-    ``users`` event, which then carries that text as its ``error``: the
-    Users subpanel shows it where the address was typed.
-
-    Args:
-        cmd: The validated command.
-    """
-    this_machine = cmd["type"] == "getHistory" and cmd.get("machine") == LOCAL_MACHINE
-    if not API[cmd["type"]].guest or (cmd.get("machine") and not this_machine):
-        return True
-    config = cmd.get("config")
-    return (
-        cmd["type"] == "saveConfig"
-        and isinstance(config, dict)
-        and not users.OWNER_SETTINGS.isdisjoint(config)
-    )
-
-
-def _held(stores: user_store.UserStores, user: str) -> str:
-    """Hold the store of the guest *user* for one command, or say why this machine cannot.
-
-    Blocking (a sealed store is opened first): runs on a worker thread.
-
-    Args:
-        stores: The stores of this machine.
-        user: The guest's address.
-
-    Returns:
-        ``""`` when the store is held (the caller releases it), else
-        the sentence the guest is refused with: this machine cannot
-        seal stores, or cannot confine a guest's programs, or the store
-        could not be opened.
-    """
-    unavailable = stores.available() or sandbox.available()
-    if unavailable:
-        return unavailable
-    try:
-        stores.acquire(user)
-    except (pqc.Unavailable, pqc.Tampered, TimeoutError, OSError) as error:
-        return str(error) or "Your files on this machine could not be opened."
-    return ""
 
 
 def _sent_by_nobody(cmd: dict[str, Any], ctx: ApiContext) -> bool:
@@ -893,42 +969,6 @@ def _sent_by_nobody(cmd: dict[str, Any], ctx: ApiContext) -> bool:
     return bool(cmd.get("noUser") or cmd.get("cronJob")) or cron_agent.is_unattended_text(
         str(cmd.get("prompt", "")) + str(cmd.get("appendToPrompt") or "")
     )
-
-
-def _for_guest(reply: dict[str, Any]) -> dict[str, Any]:
-    """Return the settings *reply* of a registered machine as a guest of this daemon gets it.
-
-    A ``tunnelStatus`` and a ``users`` say that their receiver is not the
-    owner (the owner-only commands it would send are refused here), and a
-    ``configData`` carries no remote password, as this daemon's own does
-    not (``WebPrinter.broadcast``).
-    """
-    if reply.get("type") in ("tunnelStatus", "users"):
-        return {**reply, "isOwner": False}
-    config = reply.get("config")
-    if reply.get("type") == "configData" and isinstance(config, dict):
-        return {**reply, "config": {**config, "remote_password": ""}}
-    return reply
-
-
-def _auth_required() -> dict[str, Any]:
-    """Return the ``auth_required`` event: the client is to send the remote password.
-
-    While somebody is signed in on this machine the event also names the
-    providers a visitor may sign in with instead of typing the password
-    (:mod:`kiss.server.visitor_login`), as ``signInProviders``
-    (:func:`users.sign_in_providers <kiss.server.users.sign_in_providers>`:
-    ``google``, ``okta``): the first is the one of the owner's account,
-    which ``signIn`` names too, and the others are there once the owner
-    allowed other users in.
-    Blocking (reads the settings); runs on a worker thread.
-    """
-    event: dict[str, Any] = {"type": "auth_required"}
-    providers = users.sign_in_providers()
-    if providers:
-        event["signIn"] = providers[0]
-        event["signInProviders"] = providers
-    return event
 
 
 @dataclass(frozen=True)
@@ -970,11 +1010,9 @@ class ServerBackend(Protocol):
 
     _printer: Any
     _agent_server: Any
-    _users: users.Users
     _shutdown_initiated: bool
     port: int
     user_browser: UserBrowser
-    user_chat: UserChat
 
     def _lan_urls(self) -> list[str]: ...
 
@@ -1026,6 +1064,10 @@ class ServerBackend(Protocol):
         self, cmd: dict[str, Any], endpoint: Any,
     ) -> None: ...
 
+    async def _handle_get_task_timeline(
+        self, cmd: dict[str, Any], endpoint: Any,
+    ) -> None: ...
+
     async def _handle_list_dir(
         self, cmd: dict[str, Any], endpoint: Any,
     ) -> None: ...
@@ -1058,7 +1100,7 @@ class ServerBackend(Protocol):
 
     def _handle_voice_stream(self, cmd: dict[str, Any], endpoint: Any) -> None: ...
 
-    async def _handle_active_tasks_query(self, endpoint: Any) -> None: ...
+    async def _handle_active_tasks_query(self, endpoint: Any, hold: object = None) -> None: ...
 
     def _sanitized_restored_tabs(
         self, cmd: dict[str, Any],
@@ -1088,17 +1130,11 @@ class ServerBackend(Protocol):
 
     def _start_tunnel_login(self, provider: str, server: str, name: str) -> dict[str, Any]: ...
 
+    def _cancel_tunnel_login(self) -> dict[str, Any]: ...
+
     def _tunnel_logout(self) -> dict[str, Any]: ...
 
     def _user_session(self, credential: str) -> str: ...
-
-    def _users_event(
-        self, user: str, is_owner: bool, roster: list[dict[str, Any]] | None = None,
-    ) -> dict[str, Any]: ...
-
-    def _set_allowed_users(self, emails: object) -> dict[str, Any]: ...
-
-    def _add_allowed_user(self, email: object, user: str, is_owner: bool) -> dict[str, Any]: ...
 
     async def _handle_server_reset(self, conn_id: str = "") -> None: ...
 
@@ -1106,7 +1142,11 @@ class ServerBackend(Protocol):
 
     def _peer_is_loopback(self, connection: Any) -> bool: ...
 
-    async def _peer_client_ca(self, connection: Any) -> str: ...
+    def _machine_keys(self) -> dict[bytes, str]: ...
+
+    def _register_link(self, websocket: Any, key: bytes) -> bool: ...
+
+    def _admit_enrolment(self, request: object, signer: str = "") -> dict[str, Any]: ...
 
     def _auth_lock_remaining(self, ip: str) -> float: ...
 
@@ -1148,7 +1188,61 @@ class ServerApi:
     dispatched, and the webapp's trajectory-viewer HTTP data endpoints
     are serviced by :meth:`trajectory_jobs` /
     :meth:`job_trajectories`.
+
+    Attributes:
+        commands: The catalog this API validates and routes by: every
+            command it accepts, keyed by wire name.  :data:`API`, the
+            commands of a daemon that serves one user.  A subclass that
+            adds commands names its own catalog here and implements
+            their handlers.
+        notice_dismissals: What the "Do not show this again" box of a
+            notice does, by the notification's id
+            (:meth:`dismiss_notice`).
+        routed: The commands of a tab that are looked at for a tab
+            bound to a remote machine, which sends them there
+            (:meth:`RemoteTabs.route
+            <kiss.server.remote_tabs.RemoteTabs.route>`).
+        forwarders: The commands a registered machine answers when
+            they carry ``machine``, by what forwards each.  How the
+            reply of one is produced the next four say; a command that
+            none of them names, and no branch of :meth:`_dispatch_now`,
+            is answered in order with its sender's later commands.
+        history_writes: The forwarded commands that write the
+            machine's history: every page refetches the merged history
+            after one.
+        own_actions: The forwarded commands that are a user's own
+            action: answered in the background, never dropped.
+        polls: The forwarded commands a page repeats: one that is on
+            its way is not asked again.
+        ordered_actions: The forwarded commands answered in the
+            background, one after another per connection and machine
+            in the order sent, as the :attr:`history_writes` are.
     """
+
+    commands: Mapping[str, ApiCommand] = API
+    notice_dismissals: Mapping[str, Callable[[], None]] = {
+        VSCODE_RETIRED_NOTICE_ID: dismiss_vscode_retired_notice,
+    }
+    routed: frozenset[str] = ROUTED_COMMANDS
+    forwarders: Mapping[str, Callable[[str, dict[str, Any]], dict[str, Any] | None]] = (
+        sidebar_panels.MACHINE_FORWARDERS
+    )
+    history_writes: frozenset[str] = frozenset(
+        {*sidebar_panels.MACHINE_HISTORY_WRITES, "setTaskTags"},
+    )
+    own_actions: frozenset[str] = frozenset({
+        "cronAction", "machineAction", "appAction",
+        "startCodexLogin", "recordFileUsage", "recommendationClicked",
+        "shareChatTasks", "searchSkills", "installSkill", "deleteSkill",
+        "searchPackages", "installPackage", "deletePackage",
+        "startTunnelLogin", "cancelTunnelLogin", "tunnelLogout",
+    })
+    polls: frozenset[str] = frozenset({
+        *sidebar_panels.MACHINE_PANEL_REPLIES,
+        "getModels", "getClaudeCodeStatus", "getClaudeCodeUsage", "getCodexStatus",
+        "getTunnelStatus",
+    })
+    ordered_actions: frozenset[str] = frozenset({"gitAction", "fsAction"})
 
     def __init__(self, backend: ServerBackend) -> None:
         """Bind the API to its daemon backend.
@@ -1183,6 +1277,12 @@ class ServerApi:
         # (``_machine_lock``) instead of living for the daemon's life.
         self._machine_locks: dict[str, asyncio.Lock] = {}
         self._machine_lock_users: Counter[str] = Counter()
+        # The name each registered machine had when the registry was
+        # last looked at, by the machine's key (its address while it
+        # has none): one found under another name is a machine that
+        # was renamed (:meth:`follow_renames`, one call at a time).
+        self._machine_names = _names_by_identity(machines.load_machines())
+        self._renames_lock = asyncio.Lock()
         # The subpanel forward in flight per (connection, command,
         # machine): a poll repeated while its predecessor is still
         # waiting on the machine is dropped (see ``_spawn_panel_reply``).
@@ -1191,6 +1291,11 @@ class ServerApi:
         # ``_dispatch_detached``): the tab's next command from that
         # connection queues behind it.
         self._pending_routes: dict[tuple[str, str], asyncio.Task[None]] = {}
+        # The turn of each ``closeTab`` being done, per (tab, ack) (see
+        # ``_close_turn``); one goes with its last delivery.
+        self._close_turns: weakref.WeakValueDictionary[tuple[str, str], asyncio.Lock] = (
+            weakref.WeakValueDictionary()
+        )
         # The latest dictation per connection (see ``voice_transcribe``):
         # the connection's next one is answered after it.
         self._pending_voice: dict[str, asyncio.Task[None]] = {}
@@ -1211,6 +1316,10 @@ class ServerApi:
         # or that of one list of the Skills subpanel (the skills of a
         # folder, the extensions, the plugins).
         self._pending_reads: dict[tuple[str, str, str], asyncio.Task[None]] = {}
+        # The latest tunneling mode picked per (connection, machine;
+        # empty for this daemon; see ``set_tunnel_mode``): the next
+        # one with the same key is stored after it.
+        self._pending_modes: dict[tuple[str, str], asyncio.Task[None]] = {}
         # The brand's running ``signin login`` (see ``signin_login``).
         self.signin = SigninLogin()
         # The ids of the notices this daemon was told to retire (see
@@ -1221,7 +1330,7 @@ class ServerApi:
         # is spawned (a frame can still arrive while the cancelled
         # tasks are awaited, before the listeners close).
         self._closing = False
-        for spec in API.values():
+        for spec in self.commands.values():
             if not callable(
                 getattr(self, spec.handler, None)
             ):
@@ -1252,11 +1361,13 @@ class ServerApi:
            every check below and every handler reads these two.
         5. Refuses, to the sender alone (:meth:`_turn_down`) and
            before a handler or another machine sees the command:
-           a guest's command that the catalog does not mark for
-           guests (:attr:`ApiCommand.guest`, deny by default:
-           :meth:`_guest_refusal`; a guest's ``addAllowedUser`` is
-           answered by its handler, with the event the Users subpanel
-           reads); a command that names the tab of another user
+           a command that is not the owner's (:meth:`_guest_refusal`:
+           this daemon serves one user; one that serves several lets
+           a guest send what the catalog marks for guests,
+           :attr:`ApiCommand.guest`); a command that names the
+           tab of another user, as ``tabId`` or, in a command of a
+           terminal tab (one a guest may send that requires it), as
+           ``tab_id``
            (:meth:`TabRegistry.claim
            <kiss.server.tab_registry.TabRegistry.claim>`; a program on
            this machine that acts for the owner is taken at its word,
@@ -1270,13 +1381,9 @@ class ServerApi:
            (:mod:`kiss.server.commands`).
         6. Records the command's ``tabId`` in the connection's
            bookkeeping (:meth:`_record_tab`).
-        7. Runs a guest's command as that guest
-           (:func:`kiss.core.user_context.use`): the files its handler
-           and the threads and tasks it starts keep under the KISS
-           home are the guest's own.  A command marked
-           :attr:`ApiCommand.store` holds the guest's store open
-           meanwhile (:func:`_held`) and is refused when the store
-           cannot be opened.
+        7. Hands the command to :meth:`_route`, which does the rest.
+           (A daemon that serves several users runs a guest's command
+           as that guest there, with the guest's files.)
         8. Blanks a ``workDir`` naming a filesystem root (``/``,
            ``C:\\`` — see :func:`kiss.core.utils.is_root_dir`) so it is
            treated exactly like an absent one: a client whose cwd
@@ -1330,7 +1437,7 @@ class ServerApi:
             cmd["tabId"] = tab_id
         else:
             tab_id = ""
-        error = validate_command(cmd)
+        error = validate_command(cmd, self.commands)
         if error:
             reply: dict[str, Any] = {"type": "error", "text": error}
             if tab_id:
@@ -1345,11 +1452,6 @@ class ServerApi:
             cmd.pop("tabUser", None)
         cmd["connId"] = ctx.conn_state["conn_id"]
         await self._stamp_sender(cmd, ctx)
-        if ctx.conn_state.get("token") and cmd["type"] == "addAllowedUser":
-            # A guest's: its handler refuses it, with the event that the
-            # Users subpanel reads.
-            await self.add_allowed_user(cmd, ctx)
-            return
         # Refused before the command is forwarded anywhere, the settings
         # of a registered machine included.
         refusal = self._guest_refusal(cmd)
@@ -1367,22 +1469,31 @@ class ServerApi:
         # owner's whatever tabs the owner's pages show.  A command that
         # is refused anyway makes no tab its sender's: it is answered
         # in the tab it names only when that is its sender's already.
+        # The commands of a terminal tab, a guest's to send as they
+        # are the owner's, name their tab ``tab_id``: one tab more,
+        # its sender's as well, whatever ``tabId`` they carry beside.
+        named_tabs = [tab_id]
+        entry = self.commands[cmd["type"]]
+        if entry.guest and "tab_id" in entry.required:
+            named_tabs.append(str(cmd["tab_id"]).strip())
         foreign_tab = False
-        if tab_id:
+        for named_tab in filter(None, named_tabs):
             registry = self._backend._agent_server.tab_registry
             tab_user = self._tab_user(cmd, ctx)
             program = ctx.is_local and cmd["isOwner"]
             if refusal:
-                foreign_tab = registry.user_of(tab_id) != tab_user
+                foreign_tab = registry.user_of(named_tab) != tab_user
             else:
                 # Another daemon's link shows no tab, and lasts.
                 foreign_tab = not registry.claim(
-                    tab_id, tab_user, ctx.conn_state["conn_id"],
+                    named_tab, tab_user, ctx.conn_state["conn_id"],
                     shows=not ctx.conn_state.get("link"), spare=program,
                 )
             if program:
                 sub_agent = cmd["type"] == "run" and str_field(cmd, "parentTaskId").strip()
-                foreign_tab = bool(sub_agent) and registry.user_of(tab_id) != tab_user
+                foreign_tab = bool(sub_agent) and registry.user_of(named_tab) != tab_user
+            if foreign_tab:
+                break
         if not refusal and foreign_tab:
             refusal = access.NO_ACCESS
         if not refusal and self._names_history(cmd):
@@ -1392,59 +1503,31 @@ class ServerApi:
             return
         if tab_id:
             self._record_tab(tab_id, ctx)
-        if cmd["isOwner"]:
-            await self._route(cmd, tab_id, ctx)
-            return
-        # A guest's command runs for that guest: the files its handler
-        # and the threads and tasks it starts keep under the KISS home
-        # are the guest's own, never the owner's.
-        stores = user_store.default()
-        with user_context.use(stores.context(cmd["user"])):
-            if not API[cmd["type"]].store:
-                await self._route(cmd, tab_id, ctx)
-                return
-            # Opening a sealed store takes a while: on a worker thread.
-            loop = asyncio.get_running_loop()
-            unavailable = await loop.run_in_executor(None, _held, stores, cmd["user"])
-            if unavailable:
-                await self._turn_down(cmd, ctx, unavailable)
-                return
-            try:
-                await self._route(cmd, tab_id, ctx)
-            finally:
-                stores.release(cmd["user"])
+        await self._route(cmd, tab_id, ctx)
 
     async def _stamp_sender(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
         """Stamp *cmd* with whose it is (``user``, ``isOwner``), whatever the client wrote there.
 
-        ``user`` is the user of the connection.  Another daemon's link
-        or stream (``peer``) forwards the commands of its own users,
-        each stamped by that daemon.  Nobody's (``""``) when the
-        scheduler, not a person, started the task.
+        ``user`` is the user of the connection.  Another daemon's
+        connection (``peer``: every one that a machine's key admitted,
+        whatever it said it is for) forwards the commands of its own
+        users, each stamped by that daemon.  Nobody's (``""``) when
+        the scheduler, not a person, started the task.
 
         ``isOwner`` says whether the command is the owner's of this
-        machine.  A guest's connection: never.  A peer's stamped
-        command: when it names this machine's owner; on a machine that
-        is signed in nowhere, which has no address to compare with,
-        when it names no guest of this machine and no tab of a guest of
-        that daemon (``tabUser``), so that a machine registered with a
-        daemon keeps serving that daemon's owner.  Every other
-        connection: always.
+        machine.  A peer's stamped command: when the address it is
+        stamped with is the owner's (:meth:`_names_owner`).  Every
+        other connection of a daemon that serves one user: always.
 
-        A program on this machine acts for a guest in two cases, and is
-        then stamped as that guest: the ``run`` of a sub-agent whose
-        parent task (``parentTaskId``) is a guest's, and any other
-        command that names a guest's tab (the ``stop`` or ``closeTab``
-        a guest's task sends for its sub-agent).  The parent alone
-        says whose a sub-agent's run is: were it the tab the run
-        names, a run under one user's task would be another user's,
-        in that user's tab (:meth:`dispatch` refuses it there).  Only
-        a program and another daemon, which dispatch sub-agents, are
-        believed about a parent.
-        A page never names one: a guest's that did would have its task
-        run as the user of that task, the owner's would have a task
-        that ran as the owner recorded for that user, so what a page
-        wrote there is dropped.
+        Only a program on this machine and another daemon, which
+        dispatch sub-agents, are believed about a parent task
+        (``parentTaskId``, ``parentTabId``).  A page never names one:
+        what a page wrote there is dropped.
+
+        ``userEpoch`` is the server's to write and nobody else's: what
+        a client wrote there is dropped.  A server that tells one stay
+        of a user from the next stamps it; the daemon of one user
+        stamps none.
 
         Args:
             cmd: The validated command.
@@ -1452,47 +1535,43 @@ class ServerApi:
         """
         state = ctx.conn_state
         peer = bool(state.get("peer"))
+        cmd.pop("userEpoch", None)
         stamped = str_field(cmd, "user").strip().lower() if peer else ""
         if not stamped:
             cmd["user"] = "" if _sent_by_nobody(cmd, ctx) else state.get("user", "")
-        if state.get("token"):
-            cmd["isOwner"] = False
-        elif stamped:
-            roster = self._backend._users
-            owner = roster.owner()
-            cmd["isOwner"] = stamped == owner or not (
-                owner or str_field(cmd, "tabUser") or stamped in roster.guests_ever()
-            )
-        else:
-            cmd["isOwner"] = True
+        cmd["isOwner"] = not stamped or self._names_owner(stamped, cmd)
         if not (cmd["isOwner"] and (ctx.is_local or peer)):
             cmd.pop("parentTaskId", None)
             cmd.pop("parentTabId", None)
-        elif ctx.is_local:
-            tab_id = str_field(cmd, "tabId")
-            parent = str_field(cmd, "parentTaskId").strip() if cmd["type"] == "run" else ""
-            if parent:
-                sender = await asyncio.to_thread(_task_user, parent)
-            else:
-                sender = self._backend._agent_server.tab_registry.user_of(tab_id) if tab_id else ""
-            if sender and sender in self._backend._users.guests_ever():
-                cmd["user"], cmd["isOwner"] = sender, False
+
+    def _names_owner(self, stamped: str, cmd: dict[str, Any]) -> bool:
+        """Whether *stamped*, the address another daemon stamped *cmd* with, is the owner's here.
+
+        It is when it is the address of this machine's owner.  On a
+        machine that is signed in nowhere, which has no address to
+        compare with, it is when the command names no tab of a guest
+        of that daemon (``tabUser``), so that a machine registered
+        with a daemon keeps serving that daemon's owner.  Costs three
+        ``stat`` (:func:`users.owner_now <kiss.server.users.owner_now>`).
+
+        Args:
+            stamped: The address, lower-cased and not empty.
+            cmd: The validated command.
+        """
+        owner = users.owner_now()
+        return stamped == owner or not (owner or str_field(cmd, "tabUser"))
 
     def _guest_refusal(self, cmd: dict[str, Any]) -> str:
-        """Return why a guest may not send *cmd*; ``""`` for the owner's and for one a guest may.
+        """Return why the sender of *cmd* may send nothing here; ``""`` for the owner's.
 
-        Deny by default: a guest sends only what the catalog marks
-        (:func:`_owner_only`).  A guest whose session ended meanwhile
-        has no address any more and may send nothing.
+        This daemon serves one user: a command that is not the owner's
+        (another daemon stamped it with somebody else's address,
+        :meth:`_names_owner`) is refused, whatever it asks for.
 
         Args:
             cmd: The validated, stamped command.
         """
-        if cmd["isOwner"]:
-            return ""
-        if not cmd["user"]:
-            return users.NOT_ALLOWED
-        return users.OWNER_ONLY if _owner_only(cmd) else ""
+        return "" if cmd["isOwner"] else users.OWNER_ONLY
 
     @staticmethod
     def _tab_user(cmd: dict[str, Any], ctx: ApiContext) -> str:
@@ -1525,8 +1604,7 @@ class ServerApi:
             return str(cmd["user"])
         return str(ctx.conn_state.get("tabUser", ""))
 
-    @staticmethod
-    def _names_history(cmd: dict[str, Any]) -> bool:
+    def _names_history(self, cmd: dict[str, Any]) -> bool:
         """Whether *cmd* names a task, a chat or a project of this machine that is to be checked.
 
         The ids of a command that goes to a registered machine are that
@@ -1536,14 +1614,13 @@ class ServerApi:
             cmd: The validated, stamped command.
         """
         name = cmd["type"]
-        if cmd.get("machine") and (
-            name in sidebar_panels.MACHINE_FORWARDERS or name in ROUTED_COMMANDS
-        ):
+        if cmd.get("machine") and (name in self.forwarders or name in self.routed):
             return False
-        return any(cmd.get(need.field) not in (None, "") for need in API[name].needs)
+        return any(
+            cmd.get(need.field) not in (None, "") for need in self.commands[name].needs
+        )
 
-    @staticmethod
-    def _access_refusal(cmd: dict[str, Any]) -> str:
+    def _access_refusal(self, cmd: dict[str, Any]) -> str:
         """Return why the sender of *cmd* may not do it to what it names; ``""`` when they may.
 
         Checks the command's :attr:`ApiCommand.needs` with the rules of
@@ -1560,7 +1637,7 @@ class ServerApi:
             <kiss.server.access.refusal>` for the first need not met.
         """
         viewer = access.viewer_of(cmd)
-        for need in API[cmd["type"]].needs:
+        for need in self.commands[cmd["type"]].needs:
             named = cmd.get(need.field)
             if isinstance(named, list):
                 cmd[need.field] = [
@@ -1641,10 +1718,39 @@ class ServerApi:
             cmd: The command, validated and stamped by :meth:`dispatch`.
             ctx: The transport context of the current call.
         """
+        async with self._close_turn(cmd):
+            await self._dispatch_in_turn(cmd, ctx)
+
+    def _close_turn(self, cmd: dict[str, Any]) -> AbstractAsyncContextManager[Any]:
+        """Return what *cmd* is done under: the turn of its ``closeTab``, else nothing.
+
+        A page sends a ``closeTab`` again, with the same ``ack`` and on
+        its new connection, when the first was not answered, and the
+        commands of two connections are dispatched side by side.  The
+        close is decided once, by the registry and with the removal of
+        the tab (:meth:`TabRegistry.close_tab_once`), but what it does
+        before that (it ends the tab's binding to a machine,
+        :meth:`RemoteTabs.route`, and marks the tab's state closed,
+        ``AgentServer._close_tab``) asked whether the close was decided
+        and then acted: a second delivery that asked while the first
+        was between those steps and its decision ended a binding
+        another surface had made meanwhile, and marked the state of a
+        tab opened again.  So the deliveries of one close take turns:
+        the second starts once the first has decided, and does nothing.
+        One that failed before it decided leaves the close to the next.
+        """
+        ack = cmd.get("ack")
+        if cmd["type"] != "closeTab" or not isinstance(ack, str) or not ack:
+            return contextlib.nullcontext()
+        key = (str(cmd.get("tabId") or ""), ack)
+        return self._close_turns.setdefault(key, asyncio.Lock())
+
+    async def _dispatch_in_turn(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
+        """Do what :meth:`_dispatch_now` does, in the command's turn (:meth:`_close_turn`)."""
         name = cmd["type"]
         # A tab bound to a remote machine (chat header drop-down) sends
         # its task commands there; see ``kiss.server.remote_tabs``.
-        if name in ROUTED_COMMANDS and await asyncio.to_thread(self.remote_tabs.route, cmd):
+        if name in self.routed and await asyncio.to_thread(self.remote_tabs.route, cmd):
             return
         # The Terminal and Browser buttons of such a tab open a shell,
         # or a page, on the machine; see ``kiss.server.remote_views``.
@@ -1658,8 +1764,7 @@ class ServerApi:
         # its config, API keys and custom models, the model picker
         # lists and sets its models, and the Schedule, Skills,
         # Connectors, Spend and Recommendations subpanels show
-        # the machine the chat header has picked, the Users subpanel
-        # lists the users of every machine, and the task-info
+        # the machine the chat header has picked, and the task-info
         # panel's task progress and Tags row report on the task
         # the tab runs there: a workspace, settings, model, subpanel,
         # task-update or task-tags command
@@ -1674,7 +1779,7 @@ class ServerApi:
         # so a ``submit`` or ``stop`` sent right after them is not held
         # up behind them, on this connection or on the machine's link.
         machine = str(cmd.get("machine") or "")
-        forwarder = sidebar_panels.MACHINE_FORWARDERS.get(name) if machine else None
+        forwarder = self.forwarders.get(name) if machine else None
         if forwarder is not None:
             if name == "selectModel":
                 # The model picked for the machine is the tab's on every
@@ -1682,21 +1787,11 @@ class ServerApi:
                 # (``_cmd_select_model``).  The machine's daemon, sent
                 # the command below, counts the pick.
                 await self._backend._run_cmd(cmd)
-            history_writes = (
-                *sidebar_panels.MACHINE_HISTORY_WRITES, "setTaskTags", "setShare",
-            )
             forwarded = self._forwarded_reply(
                 ctx.endpoint, forwarder, machine, cmd,
-                refetch_history=name in history_writes,
-                guest=bool(ctx.conn_state.get("token")),
+                refetch_history=name in self.history_writes,
             )
-            if name in (
-                "cronAction", "machineAction", "appAction", "addAllowedUser",
-                "startCodexLogin", "recordFileUsage",
-                "shareChatTasks", "searchSkills", "installSkill", "deleteSkill",
-                "searchPackages", "installPackage", "deletePackage",
-                "setTunnelMode", "startTunnelLogin", "tunnelLogout",
-            ) or (name == "getTaskUpdate" and cmd.get("refresh")):
+            if name in self.own_actions or (name == "getTaskUpdate" and cmd.get("refresh")):
                 # A user's own action (the Task update's refresh button
                 # and the share button's history fetch included), never
                 # dropped; slow (the device login's CLI and the tunnel
@@ -1707,6 +1802,12 @@ class ServerApi:
                 # background, so it holds up none of the sender's later
                 # commands.
                 self._spawn_reply(forwarded)
+            elif name == "setTunnelMode":
+                # A tunneling mode picked in the machine's settings
+                # sheet: in the background too, and one after another
+                # per connection and machine in the order picked, as
+                # on this daemon (``set_tunnel_mode``).
+                self._spawn_after(self._pending_modes, (cmd["connId"], machine), forwarded)
             elif name == "getTaskUpdate":
                 # The Task update's 5 s poll, deduplicated per tab: a
                 # switch to another tab running on the same machine
@@ -1740,30 +1841,28 @@ class ServerApi:
                 scope = cmd.get("workDir" if name == "getSkills" else "kind") or ""
                 key = (cmd["connId"], machine, f"{name}:{scope}")
                 self._spawn_after(self._pending_reads, key, forwarded, newest_only=True)
-            elif name in sidebar_panels.MACHINE_PANEL_REPLIES or name in (
-                "getModels", "getClaudeCodeStatus", "getClaudeCodeUsage", "getCodexStatus",
-                "getTunnelStatus", "activeTasksQuery",
-            ):
+            elif name in self.polls:
                 # A poll, the model picker's list asked anew at every
                 # switch to the machine, its tooltip's read of the Claude
                 # plan's usage, the settings sheet's CLI
                 # status probe (up to the machine's 20 s / 30 s CLI
-                # bound; the Codex login polls it every 5 s), its
+                # bound; the Codex login polls it every 5 s) or its
                 # tunnel status (polled every 2 s while a tunnel
-                # starts) or the Baby TV's ask for the tasks running
-                # there (every machine's at once): a repeat
-                # while one is on its way is not asked again.
-                self._spawn_panel_reply((cmd["connId"], name, machine), forwarded)
-            elif name in ("gitAction", "fsAction", "getShares") or name in history_writes:
+                # starts): a repeat while one is on its way is not
+                # asked again.  A poll that asks for a fresh reading
+                # (``refresh``: the Connectors subpanel's refresh
+                # button) is no repeat of one the machine may answer
+                # from its cache, only of another such.
+                kind = f"{name}:refresh" if cmd.get("refresh") else name
+                self._spawn_panel_reply((cmd["connId"], kind, machine), forwarded)
+            elif name in self.ordered_actions or name in self.history_writes:
                 # A Source Control or Explorer action, waited for up to
                 # MACHINE_COMMIT_TIMEOUT (the machine may wait minutes
                 # for the repository's lock, or copy a whole folder),
-                # or a write of the CHATS panel, of the Task Info
-                # panel's Tags row or of the share dialog to the
-                # machine's history.db (every page then refetches the
-                # merged history, see ``refetch_history``), or the
-                # dialog's read of who a row is shared with, which is
-                # to see the share sent before it: in the background,
+                # or a write of the CHATS panel or of the Task Info
+                # panel's Tags row to the machine's history.db (every
+                # page then refetches the merged history, see
+                # ``refetch_history``): in the background,
                 # so none of the sender's later commands (a stop, a
                 # submit, a tab switch) is held up behind it, and one
                 # after another per connection and machine in the order
@@ -1783,10 +1882,13 @@ class ServerApi:
                 # A settings command, a model pick or a file save
                 # (REQUEST_TIMEOUT at most): in order with the sender's
                 # later commands, so two quick picks land in the order
-                # made and a list asked after a pick shows it.
+                # made.  A model list asked right after a pick may not
+                # count it yet: the list is a poll on a link lane of
+                # its own (above), which the machine answers on another
+                # connection than the one the pick came in on.
                 await forwarded
             return
-        await getattr(self, API[name].handler)(cmd, ctx)
+        await getattr(self, self.commands[name].handler)(cmd, ctx)
         if name == "ready":
             # The client has the tabs now: replay the one it shows among
             # those running on remote machines to it, offer the others.
@@ -2030,10 +2132,12 @@ class ServerApi:
         dispatched from here on (one received while the cancelled
         tasks are awaited) spawns no reply, so none outlives this.
         The brand's running sign-in hook, a child process, is ended
-        too: it must not finish a login after the daemon is gone.
+        too, and none is started from here on (a click may still be
+        on its way to one, on a thread): it must not finish a login
+        after the daemon is gone.
         """
         self._closing = True
-        self.signin.cancel()
+        self.signin.close()
         tasks = list(self._background_replies)
         for task in tasks:
             task.cancel()
@@ -2042,7 +2146,6 @@ class ServerApi:
     async def _forwarded_reply(
         self, endpoint: Any, forwarder: Callable[[str, dict[str, Any]], dict[str, Any] | None],
         machine: str, cmd: dict[str, Any], refetch_history: bool = False,
-        guest: bool = False,
     ) -> None:
         """Answer *cmd*, stamped *machine*, with the reply of *forwarder* (run in a thread).
 
@@ -2053,23 +2156,16 @@ class ServerApi:
 
         Args:
             endpoint: The requesting client's transport endpoint.
-            forwarder: The command's :data:`~kiss.server.sidebar_panels.MACHINE_FORWARDERS` entry.
+            forwarder: The command's entry of :attr:`forwarders`.
             machine: The registered machine the command names.
             cmd: The command.
             refetch_history: Whether *cmd* writes the machine's history
-                (a :data:`~kiss.server.sidebar_panels.MACHINE_HISTORY_WRITES`
-                command, a ``setTaskTags`` or a ``setShare``): every page is then nudged
+                (one of :attr:`history_writes`): every page is then nudged
                 to refetch the merged history, as after a write here.
-            guest: Whether the sender is a guest of this daemon (an
-                allowed user, not the owner): the machine answered
-                this daemon, which it takes for its owner, so the
-                reply is made the one a guest gets (:func:`_for_guest`).
         """
         try:
             reply = await asyncio.to_thread(forwarder, machine, cmd)
             if reply is not None:
-                if guest:
-                    reply = _for_guest(reply)
                 await self._backend._reply_direct(endpoint, reply, str(cmd["type"]))
                 if reply.get("type") == "skillInstall" and reply.get("status") == "installed":
                     # The machine's skills changed: its new list
@@ -2184,8 +2280,11 @@ class ServerApi:
         backend derives for it (:meth:`_client_ip`) is loopback too:
         the upgrade request carried no ``Cf-Connecting-Ip``,
         ``X-Forwarded-For``, ``X-Forwarded-Host`` or
-        ``X-Forwarded-Proto``, so no tunnel or proxy relayed it.  These
-        are the only peers served while no remote password is set.
+        ``X-Forwarded-Proto``, so no tunnel or proxy relayed it.
+        With no remote password set, :meth:`authenticate` admits direct
+        loopback peers without a password on a non-``local_only`` daemon
+        (excluding foreign browser pages), alongside local-token clients
+        (step 0a) and registered machine-key links (step 0b).
 
         Args:
             websocket: The connection to classify.
@@ -2308,6 +2407,196 @@ class ServerApi:
         except Exception:
             pass
 
+    async def _admit_machine(self, websocket: Any, msg: dict[str, Any], ip: str) -> Auth | None:
+        """Run this daemon's end of the handshake of another machine's link.
+
+        *msg* is an ``auth`` frame that carries a hello
+        (:mod:`kiss.agents.sorcar.machine_channel`).  The steps; a peer
+        refused at a validation or authorization step is told why
+        (``machine_refused``, or ``auth_locked``) and the connection is
+        closed, whereas a missing, timed-out, or non-JSON finish closes
+        the connection without a refusal frame and a sealed-channel
+        error aborts the transport:
+
+        1. The hello is well formed and of a known version, and this
+           daemon is not a private one (``local_only``).
+        2. Its key is that of a registered machine
+           (:meth:`~kiss.server.web_server.RemoteAccessServer._machine_keys`),
+           or it asks to be enrolled and this daemon has a remote
+           password.  While the peer's address is locked out, only a
+           non-enrolment hello from a registered key is answered
+           (anything else receives ``auth_locked`` without counting
+           another failure): the lockout guards the password, which a
+           registered machine is not guessing.  When the peer is not
+           locked out, an unregistered key on a non-enrolment hello
+           counts as a failed sign-in (an enrolment hello with a new
+           key does not record a failure by itself; an invalid finish
+           type, a bad signature, or a wrong password proof does).
+        3. The hello is answered in the clear, signed with this
+           machine's key.  From here every message of the connection
+           is sealed (the connection's ``channel``), this daemon's
+           refusals included.
+        4. The peer's first sealed message (its finish) carries its
+           signature over what both ends said.  One that does not
+           verify counts as a failed sign-in.  The message may hold no
+           more than a handshake needs
+           (:data:`machine_channel.HANDSHAKE_MAX_BYTES
+           <kiss.agents.sorcar.machine_channel.HANDSHAKE_MAX_BYTES>`):
+           nothing larger is opened, or inflated, for a peer that has
+           proved nothing.
+        5. The registry is looked at again, the wait for the finish
+           having been up to 30 s, and with that look, nothing awaited
+           in between, the connection is registered as the machine's
+           (:meth:`~kiss.server.web_server.RemoteAccessServer._register_link`):
+           a machine removed before the look is refused as in step 2,
+           and one removed after it has its connection closed by
+           whoever watches the registry.
+        6. The machine is admitted with ``auth_ok`` (``"local": true``),
+           as a client with the local token is.  One that asked to be
+           enrolled is served by :meth:`_enrol_machine` instead of
+           steps 5 and 6 and not admitted: the link it dials next is a
+           registered machine's.
+
+        What the connection is for (``link``, ``parts``,
+        ``userBrowser`` of :class:`Auth`) is read from the sealed
+        finish and never from *msg*: the ``auth`` frame came in the
+        clear, so a TLS-terminating intermediary (such as a tunnel)
+        could otherwise tamper with how the connection is registered in
+        :class:`~kiss.server.web_server.WebPrinter` (turning a request
+        link into a task-event fan-out client by stripping ``link``,
+        breaking ``part`` framing via ``parts``, or forging or
+        suppressing ``userBrowser`` stream registration).
+
+        Args:
+            websocket: The connection *msg* arrived on.
+            msg: The ``auth`` frame; only its hello is read.
+            ip: The peer's address, for the lockout.
+
+        Returns:
+            The ``"local"`` :class:`Auth` of a registered machine, with
+            its key; ``None`` for a peer that was refused or enrolled
+            (the socket is then closed).
+        """
+        backend = self._backend
+        try:
+            hello = machine_channel.Hello.parse(msg["machine"])
+        except machine_channel.ChannelError as error:
+            await self._refuse(websocket, _machine_refused(str(error)))
+            return None
+        if backend.local_only:
+            await self._refuse(websocket, _machine_refused(_LOCAL_ONLY_REFUSAL["text"]))
+            return None
+        registered = not hello.enrol and hello.key in backend._machine_keys()
+        lock_remaining = backend._auth_lock_remaining(ip)
+        if lock_remaining > 0.0 and not registered:
+            await self._refuse(websocket, _auth_locked(lock_remaining))
+            return None
+        if hello.enrol:
+            if not (await asyncio.to_thread(load_config)).get("remote_password", ""):
+                await self._refuse(websocket, _machine_refused(_NO_ENROL_PASSWORD))
+                return None
+        elif not registered:
+            await self._refuse_unregistered(websocket, hello.name, ip)
+            return None
+        try:
+            answer, session = await asyncio.to_thread(_answered_hello, hello)
+        except machine_channel.ChannelError as error:
+            await self._refuse(websocket, _machine_refused(str(error)))
+            return None
+        except machines.MachineError as error:
+            # Why stays in this daemon's log: the peer has proved nothing yet.
+            logger.warning("Refusing the link of %r from %s: %s", hello.name, ip, error)
+            await self._refuse(websocket, _machine_refused(_NO_OWN_KEY))
+            return None
+        await websocket.send(json.dumps(answer))
+        websocket.channel = session.channel(client=False)
+        finish = await self._recv_auth_frame(websocket, 30)
+        if finish is None:
+            await websocket.close()
+            return None
+        if finish.get("type") != machine_channel.FINISH_TYPE or not session.finished(
+            hello.key, finish.get("signature"),
+        ):
+            backend._record_auth_failure(ip)
+            logger.warning("Refusing the link of %r from %s: not signed", hello.name, ip)
+            await self._refuse(websocket, _machine_refused(_UNSIGNED_HANDSHAKE))
+            return None
+        if hello.enrol:
+            await self._enrol_machine(websocket, session, finish.get("proof"), hello.key, ip)
+            return None
+        if not backend._register_link(websocket, hello.key):
+            await self._refuse_unregistered(websocket, hello.name, ip)
+            return None
+        websocket.channel.limit = machine_channel.MESSAGE_MAX_BYTES
+        await websocket.send(_auth_ok(local=True))
+        logger.info("The link of the machine %r from %s is admitted", hello.name, ip)
+        return _auth_result("local", finish, machine=hello.key)
+
+    async def _refuse_unregistered(self, websocket: Any, name: str, ip: str) -> None:
+        """Refuse the link of the machine *name* at *ip*, whose key is not registered here.
+
+        It counts as a failed sign-in.
+        """
+        self._backend._record_auth_failure(ip)
+        logger.warning("Refusing the link of %r from %s: no such key here", name, ip)
+        await self._refuse(websocket, _machine_refused(_UNREGISTERED_KEY))
+
+    async def _enrol_machine(
+        self, websocket: Any, session: machine_channel.Session, proof: object, key: bytes,
+        ip: str,
+    ) -> None:
+        """Enrol the machine on *websocket*, which showed *proof* of the remote password; close it.
+
+        The password is read as stored now and the lockout looked at
+        once more, with no wait between that look and the compare:
+        sockets that got this far together must not each try a
+        password after the lockout engaged.  A wrong proof counts as a
+        failed sign-in.  A machine that proved the password is sent
+        ``auth_ok`` with this daemon's proof of it, and may from then
+        on send a message of the size an admitted machine may.  Its one
+        request (``machineEnrol``) is carried out only while its proof
+        still proves the password, as stored when the request has
+        come, and answered (:func:`_enrolment_reply`).
+
+        Args:
+            websocket: The connection, sealed by now.
+            session: The session of its handshake.
+            proof: What the machine showed in its first sealed message.
+            key: The public key that signed the handshake.
+            ip: The peer's address, for the lockout.
+        """
+        backend = self._backend
+        password = (await asyncio.to_thread(load_config)).get("remote_password", "")
+        lock_remaining = backend._auth_lock_remaining(ip)
+        if lock_remaining > 0.0:
+            await self._refuse(websocket, _auth_locked(lock_remaining))
+            return
+        if not password or not session.proves(password, True, proof):
+            backend._record_auth_failure(ip)
+            logger.warning("Refusing to enrol the machine at %s: wrong password", ip)
+            await self._refuse(websocket, _machine_refused(_WRONG_ENROL_PASSWORD, "password"))
+            return
+        websocket.channel.limit = machine_channel.MESSAGE_MAX_BYTES
+        await websocket.send(_auth_ok(local=True, proof=session.proof(password, False)))
+        msg = await self._recv_auth_frame(websocket, 30)
+        if msg is None or msg.get("type") != "machineEnrol":
+            await websocket.close()
+            return
+        reply = await asyncio.to_thread(
+            _enrolment_reply, backend, session, proof, key, msg.get("request"),
+        )
+        await websocket.send(json.dumps(reply))
+        await websocket.close()
+
+    def _auth_required(self) -> dict[str, Any]:
+        """Return the ``auth_required`` event: the client is to send the remote password.
+
+        The password is the one way in to a daemon that serves one
+        user.  Called on a worker thread: a subclass that offers other
+        ways in may read files to name them.
+        """
+        return {"type": "auth_required"}
+
     async def authenticate(self, websocket: Any) -> Auth | None:
         """Authenticate a WSS client with the ``auth`` handshake.
 
@@ -2323,24 +2612,33 @@ class ServerApi:
 
         Protocol serviced here, in order:
 
-        -1. A peer that presented a client certificate issued by an
-           enrolled CA (``tls/trusted-clients/*.pem``, see
-           :meth:`~kiss.server.web_server.RemoteAccessServer._peer_client_ca`)
-           is another daemon's machine link: its first frame must be an
-           ``auth`` frame (its content is irrelevant), answered with
-           ``auth_ok`` (``"local": true``); it returns ``"local"``
-           whatever the password setting or the lockout.
-        0. An ``auth`` frame carrying a ``token`` equal to the
+        0a. An ``auth`` frame carrying a ``token`` equal to the
            backend's ``local_token`` (constant-time compare) from a
            LOOPBACK peer is answered with ``auth_ok`` (``"local":
-           true``) and returns ``"local"``.  A token from a
+           true``) and returns ``"local"`` (checked before a machine
+           hello if a loopback frame carries both).  A token from a
            non-loopback peer is never honoured, whatever the password
-           setting; a wrong token counts as a wrong guess.  A token
+           setting; a wrong token on an ``auth`` frame counts as a
+           wrong guess once it reaches the password check (not when the
+           frame is routed to machine authentication in step 0b, nor
+           when an earlier gate such as ``local_only``, the no-password
+           check, or an active lockout refuses it first).  A token
            client that looks like the retired VS Code extension (no
            ``User-Agent`` and no ``Origin`` upgrade header, see
            :func:`_is_legacy_vscode_client`) is then also sent a
            ``notice`` event pointing it at the web app.
-        0b. On a daemon that is not ``local_only``, an ``auth`` frame
+        0b. An ``auth`` frame that carries a hello (``machine``) is
+           another daemon's machine link, wherever it comes from: on a
+           daemon that is not ``local_only``, the handshake of
+           :meth:`_admit_machine` admits a registered machine's key on
+           a non-enrolment hello as ``"local"``, whatever the password
+           setting or the lockout, and enrols a machine that proves the
+           remote password when the peer IP is not locked out (even a
+           previously registered key asking to enrol is subject to
+           lockout before and during enrolment); a ``local_only``
+           daemon refuses machine handshakes even for registered keys.
+           Nothing below is tried for such a frame.
+        0c. On a daemon that is not ``local_only``, an ``auth`` frame
            without a token from a LOOPBACK BROWSER
            (:meth:`_is_loopback_browser`: the raw TCP peer is loopback,
            :meth:`_client_ip` is loopback too, so the upgrade request
@@ -2353,8 +2651,11 @@ class ServerApi:
            privileges.  Visitors relayed by cloudflared also arrive
            from loopback but carry ``Cf-Connecting-Ip`` /
            ``X-Forwarded-For``; programs on this machine (machine
-           links, the Python client) send no ``Origin``; both still
-           need their password or token.  Any OTHER reverse proxy on
+           links, the Python client) send no ``Origin``.  Neither is
+           admitted by step 0c, so they remain subject to the daemon's
+           other auth rules (local token in step 0a, machine-key
+           handshake in step 0b, or the password / guest-token /
+           empty-password rules below).  Any OTHER reverse proxy on
            loopback that neither sets a forwarded-IP header nor
            changes the page's origin would expose the daemon to
            everyone it relays.
@@ -2363,13 +2664,17 @@ class ServerApi:
            failed logins is answered with ``auth_locked`` (carrying
            ``retry_after`` seconds) and closed — telling the client
            WHY instead of leaving its loading overlay spinning.  The
-           local token (0a) and the loopback browser (0b) are still
-           admitted: the lockout guards the password, which neither
-           is guessing.
-        2. When no ``remote_password`` is configured, a
-           non-loopback TCP peer is refused (``error`` + close) before
-           any credential is examined: with no password set, only
-           localhost may connect.  The check runs before the handshake
+           local token (0a), a registered machine key on a
+           non-enrolment hello to a non-``local_only`` daemon (0b), and
+           the loopback browser (0c) are still admitted: the lockout
+           guards the password, which none of them is guessing.
+        2. When no ``remote_password`` is configured, a peer that is not
+           direct loopback is refused (``error`` + close) before any
+           credential is examined unless a machine key is registered
+           here; while a machine key is registered, the peer's first
+           frame is read first so a local-token client (0a) or a
+           registered machine link (0b) can authenticate, and anything
+           else is refused.  The check runs before the handshake
            AND again for every attempt (against a freshly re-loaded
            config), so it mirrors the transport's 403 gate
            (``RemoteAccessServer._process_request``) and also covers a
@@ -2401,39 +2706,33 @@ class ServerApi:
 
         Returns:
             The :class:`Auth` of the admitted client (``kind``
-            ``"local"`` for a token-authenticated loopback client,
-            ``"loopback"`` for a direct loopback peer admitted without
-            a password, ``"remote"`` for a password-authenticated one;
-            ``link`` when
-            its ``auth`` frame declared it a daemon link), ``None`` when
-            authentication failed (the socket is then already closed).
+            ``"local"`` for a token-authenticated loopback client or
+            key-authenticated machine connection, ``"loopback"`` for a
+            direct loopback peer admitted without a password,
+            ``"remote"`` for a password- or guest-token-authenticated
+            one; ``link`` when its ``auth`` frame, or its sealed finish
+            for a machine connection, declared it a daemon link),
+            ``None`` when authentication failed or when a one-shot
+            password enrolment completed without admitting a persistent
+            client (the socket is already closed in either case).
         """
         backend = self._backend
         ip = backend._client_ip(websocket)
-        trusted_ca = await backend._peer_client_ca(websocket)
-        if trusted_ca:
-            # Another daemon's machine link, enrolled with its CA: the
-            # client certificate it presented in the TLS handshake is
-            # its credential, whatever the password setting or the
-            # lockout (a 256-bit key, like the local token).
-            msg = await self._recv_auth_frame(websocket, 30)
-            if msg is None or msg.get("type") != "auth":
-                await self._refuse(websocket, _NOT_AUTH_REFUSAL)
-                return None
-            logger.info("Machine link from %s admitted with a certificate of %s", ip, trusted_ca)
-            return await self._admit_local(websocket, msg)
         lock_remaining = backend._auth_lock_remaining(ip)
         if lock_remaining > 0.0:
             # The lockout is per IP, and every peer reaching loopback
             # without a forwarded client IP shares 127.0.0.1 with the
             # machine's own clients: read one frame so a valid local
-            # token or the password-free loopback browser page still
-            # gets through, then refuse everything else.
+            # token, the password-free loopback browser page or a
+            # registered machine still gets through, then refuse
+            # everything else.
             logger.warning("Auth rate-limit hit for %s; closing socket", ip)
             msg = await self._recv_auth_frame(websocket, 30)
             try:
                 if msg is not None and self._is_local_auth(msg, websocket):
                     return await self._admit_local(websocket, msg)
+                if msg is not None and _carries_hello(msg):
+                    return await self._admit_machine(websocket, msg, ip)
                 auth = await self._admit_loopback_browser(msg, websocket, _frame_token(msg))
                 if auth is not None:
                     return auth
@@ -2443,8 +2742,10 @@ class ServerApi:
             return None
         # A direct loopback peer passes this gate whatever is stored and
         # skips the read: a job of the shared executor, it would make the
-        # machine's own clients wait while every worker is busy.
-        if not self._is_direct_loopback(websocket) and not (
+        # machine's own clients wait while every worker is busy.  While a
+        # machine is registered the gate is the one in the loop below,
+        # behind the frame that may be that machine's hello.
+        if not self._is_direct_loopback(websocket) and not backend._machine_keys() and not (
             await asyncio.to_thread(load_config)
         ).get("remote_password", ""):
             # Defense in depth for the empty-password localhost-only
@@ -2475,6 +2776,8 @@ class ServerApi:
                 # clients out (see the pre-recv check above).
                 if self._is_local_auth(msg, websocket):
                     return await self._admit_local(websocket, msg)
+                if _carries_hello(msg):
+                    return await self._admit_machine(websocket, msg, ip)
                 if backend.local_only:
                     # The private daemon admits no password at all.
                     await self._refuse(websocket, _LOCAL_ONLY_REFUSAL)
@@ -2565,7 +2868,9 @@ class ServerApi:
                     await self._refuse(websocket, _auth_locked(lock_remaining))
                     return None
                 if not is_retry:
-                    await websocket.send(json.dumps(await asyncio.to_thread(_auth_required)))
+                    await websocket.send(
+                        json.dumps(await asyncio.to_thread(self._auth_required)),
+                    )
             # ``code`` lets the webapp shim tell this apart from other
             # pre-auth errors (it shows the text inside the password
             # dialog and keeps the dialog open across the close below).
@@ -2871,19 +3176,38 @@ class ServerApi:
         """
         await self._backend._handle_get_task_events(cmd, ctx.endpoint)
 
+    async def get_task_timeline(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
+        """Serve the timeline of a task's sub-agents as an SVG chart, to the asking client.
+
+        The Timeline line of compact mode asks for the chart of the
+        task its tab runs when the reader opens the line, and again
+        while it stays open.  A request stamped ``machine`` (the tab
+        is bound to a registered machine, whose history holds the
+        task) never reaches this handler: :meth:`dispatch` forwards it
+        to the machine's daemon and relays its reply
+        (:func:`~kiss.server.sidebar_panels.machine_task_timeline_reply`).
+
+        Args:
+            cmd: The ``getTaskTimeline`` command (``taskId``, optional
+                ``token`` and ``machine``).
+            ctx: The transport context of the current call.
+        """
+        await self._backend._handle_get_task_timeline(cmd, ctx.endpoint)
+
     async def get_task_update(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
-        """Report the ``/ask`` agent's task update to a task-info panel.
+        """Report the ``/eta`` agent's task update to a task-info panel.
 
         The remote webapp's task-info panel (docked on desktop, a
         drawer on mobile) polls this command while the visible tab's
         task runs: the top of its Task Info section shows the
-        :mod:`~kiss.agents.seas.ask.ask_sea` agent's short answer to
-        what that task has done so far and its partial results.  The
-        first poll once the task is a minute old runs the agent (as a
+        :mod:`~kiss.agents.seas.eta.eta_sea` agent's short answer to
+        what that task has done so far, its partial results and the
+        time it has left.  The task's first poll runs the agent (as a
         sub-agent of the task, in the task's chat; its cost counts
-        towards the task), later polls re-run it every 10 minutes, and
-        a poll with ``refresh: true`` (the panel's refresh button)
-        re-runs it at once.  The direct ``taskUpdate`` reply goes back
+        towards the task), later polls re-run it every 5 minutes
+        (sooner after an estimate of the time left), and a poll with
+        ``refresh: true`` (the panel's refresh button) re-runs it at
+        once.  The direct ``taskUpdate`` reply goes back
         to the asking endpoint, local or remote.  A poll stamped
         ``machine`` (the tab is bound to a registered machine, where
         its task runs) never reaches this handler: :meth:`dispatch`
@@ -2915,7 +3239,7 @@ class ServerApi:
         )
 
     async def get_apps_status(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
-        """Send a client every third-party agent's authentication status.
+        """Send a client every third-party agent's authentication status and accounts.
 
         Feeds the right sidebar's "Connectors" subpanel.  The direct
         reply is that of :func:`kiss.server.sidebar_panels.apps_reply`:
@@ -2934,45 +3258,40 @@ class ServerApi:
             cmd: The ``getAppsStatus`` command (optional ``refresh``).
             ctx: The transport context of the current call.
         """
-        self._spawn_reply(self._reply_apps_status(ctx.endpoint, bool(cmd.get("refresh"))))
-
-    async def _reply_apps_status(self, endpoint: Any, refresh: bool) -> None:
-        """Probe (or read the cache) and send the ``appsStatus`` reply.
-
-        Args:
-            endpoint: The requesting client's transport endpoint.
-            refresh: Probe again even when the cache is fresh.
-        """
-        try:
-            reply = await asyncio.to_thread(sidebar_panels.apps_reply, refresh)
-            await self._backend._reply_direct(endpoint, reply, "getAppsStatus")
-        except Exception:  # noqa: BLE001 - a background task must not die silently
-            logger.warning("getAppsStatus reply failed", exc_info=True)
+        self._spawn_reply(self._reply_from_thread(
+            ctx.endpoint, "getAppsStatus", {}, sidebar_panels.apps_reply,
+            bool(cmd.get("refresh")),
+        ))
 
     async def app_action(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
-        """Apply a button of a connected app's popup and send the fresh status.
+        """Apply a button of an account in an app's accounts window and send the fresh status.
 
-        A click on a connected tile of the "Connectors" subpanel opens a
-        popup.  Its ``stopChannel`` ends the app's task channel (the
-        always-on gateway that runs the messages of one of its chats as
-        tasks); its ``disconnect`` also forgets the app's sign-in on
-        this machine (:func:`kiss.server.sidebar_panels.app_action`).
+        A click on a tile of the "Connectors" subpanel opens the window
+        of the app's accounts.  An account's ``stopChannel`` ends its
+        task channel (the always-on gateway that runs the messages of
+        one of its chats as tasks); its ``disconnect`` also forgets the
+        account's sign-in on this machine
+        (:func:`kiss.server.sidebar_panels.app_action`).
         The direct reply is an ``appsStatus`` message (as for
-        ``getAppsStatus``) carrying the ``action``, the ``app`` it
-        named and an ``error`` text when it did not go through; after
-        an action that raised it carries those and no ``apps``.  The
-        page shows the action as under way until this reply.  A
-        disconnect probes the apps again, which takes seconds, so the
-        reply is produced by a background task like that of
+        ``getAppsStatus``) carrying the ``action``, the ``app`` and the
+        ``account`` it named and an ``error`` text when it did not go
+        through; after an action that raised it carries those and no
+        ``apps``.  The page shows the action as under way until this
+        reply.  A disconnect probes the apps again, which takes seconds,
+        so the reply is produced by a background task like that of
         ``getAppsStatus``.
 
         Args:
-            cmd: The ``appAction`` command (``action``, ``app``).
+            cmd: The ``appAction`` command (``action``, ``app`` and the
+                ``account``, without which it is on the account
+                ``default``; an ``account`` that is no string names
+                none, and the action is refused:
+                :func:`kiss.server.sidebar_panels.action_account`).
             ctx: The transport context of the current call.
         """
         self._spawn_reply(self._reply_from_thread(
             ctx.endpoint, "appAction", {}, sidebar_panels.app_action,
-            str_field(cmd, "action"), str_field(cmd, "app"),
+            str_field(cmd, "action"), str_field(cmd, "app"), sidebar_panels.action_account(cmd),
         ))
 
     async def get_skills(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
@@ -3015,28 +3334,11 @@ class ServerApi:
                 ``workDir`` and ``generation``).
             ctx: The transport context of the current call.
         """
-        self._spawn_reply(self._reply_skill_search(
-            ctx.endpoint, str_field(cmd, "query"), self._backend._cmd_work_dir(cmd),
-            request_generation(cmd),
+        self._spawn_reply(self._reply_from_thread(
+            ctx.endpoint, "searchSkills", {"generation": request_generation(cmd)},
+            skill_install.search_reply,
+            str_field(cmd, "query"), self._backend._cmd_work_dir(cmd),
         ))
-
-    async def _reply_skill_search(
-        self, endpoint: Any, query: str, work_dir: str, generation: int,
-    ) -> None:
-        """Ask the registry in a thread and send the ``skillSearch`` reply.
-
-        Args:
-            endpoint: The requesting client's transport endpoint.
-            query: What the user typed.
-            work_dir: The folder whose skills count as installed.
-            generation: The command's ``generation``, echoed on the reply.
-        """
-        try:
-            reply = await asyncio.to_thread(skill_install.search_reply, query, work_dir)
-            reply["generation"] = generation
-            await self._backend._reply_direct(endpoint, reply, "searchSkills")
-        except Exception:  # noqa: BLE001 - a background task must not die silently
-            logger.warning("searchSkills reply failed", exc_info=True)
 
     async def install_skill(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
         """Check a registry skill for vulnerabilities and install it.
@@ -3046,8 +3348,9 @@ class ServerApi:
         :func:`kiss.agents.sorcar.skill_install.install_reply`, which
         downloads the skill, checks it (rules, the registry's audits
         and a model's reading) and installs it only when the check
-        allows; ``force: true`` is the user's answer to a ``review``
-        reply and installs the files that reply was about.  A fresh
+        allows; ``review`` is the user's answer to a ``review`` reply,
+        that reply's ``review``, and installs the files the reply was
+        about.  A fresh
         ``skills`` event follows an install, naming the command's
         ``workDir`` as a ``getSkills`` reply does.  The download and
         the model call take from seconds to minutes, so all of it runs
@@ -3055,23 +3358,24 @@ class ServerApi:
 
         Args:
             cmd: The ``installSkill`` command (``id``, optional
-                ``force`` and ``workDir``).
+                ``review`` and ``workDir``).
             ctx: The transport context of the current call.
         """
         self._spawn_reply(self._reply_skill_install(
-            ctx.endpoint, str_field(cmd, "id"), cmd.get("force") is True,
+            ctx.endpoint, str_field(cmd, "id"), str_field(cmd, "review"),
             self._backend._cmd_work_dir(cmd), str_field(cmd, "workDir"),
         ))
 
     async def _reply_skill_install(
-        self, endpoint: Any, skill: str, force: bool, work_dir: str, named_dir: str,
+        self, endpoint: Any, skill: str, review: str, work_dir: str, named_dir: str,
     ) -> None:
         """Install in a thread; send the ``skillInstall`` reply and, after an install, ``skills``.
 
         Args:
             endpoint: The requesting client's transport endpoint.
             skill: The registry id of the skill.
-            force: Install the files the user reviewed.
+            review: The ``review`` of the reply the user answered:
+                install the files it was about (``""``: none).
             work_dir: The folder whose project skills count as
                 installed and which the ``skills`` event lists.
             named_dir: The command's ``workDir`` ("" for none), which
@@ -3079,7 +3383,7 @@ class ServerApi:
         """
         try:
             reply = await asyncio.to_thread(
-                skill_install.install_reply, skill, force, work_dir,
+                skill_install.install_reply, skill, review, work_dir,
             )
             await self._backend._reply_direct(endpoint, reply, "installSkill")
             if reply["status"] == "installed":
@@ -3185,8 +3489,9 @@ class ServerApi:
         which downloads the folder ``path`` of the GitHub repository
         ``repo`` at ``ref`` (the fields of the row), checks it (rules,
         what its MCP servers would run, a model's reading) and installs
-        it only when the check allows; ``force: true`` is the user's
-        answer to a ``review`` reply and installs the files that reply
+        it only when the check allows; ``review`` is the user's
+        answer to a ``review`` reply, that reply's ``review``, and
+        installs the files the reply
         was about.  No list follows: the page asks for it.  The
         download and the model call take from seconds to minutes, so
         all of it runs in a background task.
@@ -3194,14 +3499,14 @@ class ServerApi:
         Args:
             cmd: The ``installPackage`` command (``kind``, ``id``,
                 ``repo``, ``ref``, ``path``, ``name``, optional
-                ``force``).
+                ``review``).
             ctx: The transport context of the current call.
         """
         self._spawn_reply(self._reply_from_thread(
             ctx.endpoint, "installPackage", {}, package_install.install_reply,
             str_field(cmd, "kind"), str_field(cmd, "id"), str_field(cmd, "repo"),
             str_field(cmd, "ref"), str_field(cmd, "path"), str_field(cmd, "name"),
-            cmd.get("force") is True,
+            str_field(cmd, "review"),
         ))
 
     async def delete_package(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
@@ -3309,7 +3614,7 @@ class ServerApi:
 
     async def _reply_machines(
         self, endpoint: Any, refresh: bool, action: str, error: str, command: str,
-        name: str = "", generation: int = 0,
+        name: str = "", generation: int = 0, info: str = "", ping: bool = True,
     ) -> None:
         """Ping (or read the cache) and send the ``machines`` reply.
 
@@ -3322,10 +3627,15 @@ class ServerApi:
             name: The machine that action named (``""`` for a poll).
             generation: The command's, echoed when not 0
                 (:func:`~kiss.server.commands.request_generation`).
+            info: Plain-text summary of a successful ``add``, or the
+                warning text for a ``remove`` whose peer did not
+                confirm removal (``""`` otherwise).
+            ping: False sends the registry as it is, without a ping
+                (:meth:`_machines_event`): the reply leaves at once.
         """
         try:
-            event = await asyncio.to_thread(
-                self._machines_event, refresh, action, error, name, generation,
+            event = await self._listed_event(
+                refresh, action, error, name, generation, info, ping,
             )
             await self._backend._reply_direct(endpoint, event, command)
         except Exception:  # noqa: BLE001 - a background task must not die silently
@@ -3333,6 +3643,7 @@ class ServerApi:
 
     def _machines_event(
         self, refresh: bool, action: str, error: str, name: str = "", generation: int = 0,
+        info: str = "", ping: bool = True, renamed: tuple[str, str] | None = None,
     ) -> dict[str, Any]:
         """Return the ``machines`` event (blocking: pings when asked to or the cache is stale).
 
@@ -3346,50 +3657,200 @@ class ServerApi:
             generation: The answered command's, echoed when not 0; a
                 push (:meth:`broadcast_machines`) carries none, so a
                 machine link never takes one for its answer.
+            info: Plain-text summary of a successful ``add``, or the
+                warning text for a ``remove`` whose peer did not
+                confirm removal (``""`` for a confirmed or keyless
+                removal); the event includes ``info`` only when
+                non-empty and omits it otherwise.
+            ping: False lists the registry as it is, with what the last
+                ping said of each machine and no new one
+                (:func:`~kiss.server.sidebar_panels.machines_listing`):
+                the event is there at once.
+            renamed: The old and the new name of a machine renamed just
+                now, sent as ``renamed: {name, newName}``: a page moves
+                what it keeps under the old name (the machine a tab is
+                headed to) to the new one.
         """
-        ip, port = self._local_machine_address()
-        rows = sidebar_panels.machines_report(ip, port, refresh)
+        if ping:
+            rows = sidebar_panels.machines_report(*self._local_machine_address(), refresh)
+        else:
+            rows = self._listing()
         event: dict[str, Any] = {
             "type": "machines", "machines": rows,
             "action": action, "name": name, "error": error,
         }
         if generation:
             event["generation"] = generation
+        if info:
+            event["info"] = info
+        if renamed:
+            event["renamed"] = {"name": renamed[0], "newName": renamed[1]}
+        return event
+
+    def _listing(self) -> list[dict[str, Any]]:
+        """Return the rows of the registry as it is, without a ping (blocking)."""
+        return sidebar_panels.machines_listing(*self._local_machine_address())
+
+    async def _listed_event(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        """Return the event of :meth:`_machines_event`, listing the registry as it is right now.
+
+        For the caller to send at once, with nothing awaited in
+        between.  The registry file is looked at (its stamp) before
+        the event is made and again, on the event loop, when it is
+        there; one written meanwhile (the pings of a machine that does
+        not answer last seconds) is listed again, without a ping.  An
+        event made before a change is therefore never sent after one
+        made after it (the registry watch's push), which would take
+        the change off a page again.
+        """
+        stamp = file_stamp(machines.machines_file())
+        event = await asyncio.to_thread(self._machines_event, *args, **kwargs)
+        while (now := file_stamp(machines.machines_file())) != stamp:
+            stamp = now
+            event["machines"] = await asyncio.to_thread(self._listing)
         return event
 
     async def broadcast_machines(self) -> None:
-        """Send a fresh ``machines`` reply (pinged anew) to every connection.
+        """Push a fresh ``machines`` reply (pinged anew) to owner, local, and link peers.
 
         Called by the backend when ``machines.json`` changed under the
         daemon (a ``/machine add`` task or the CLI registered or removed
-        a machine), so every surface's machine drop-down has the new
-        list at once instead of at its next poll.  The reply's
-        ``action`` is ``""`` as for a poll.
+        a machine), so the owner's browsers, local clients, owner-level
+        daemon links, and daemon streams get the new list at once
+        instead of at their next poll (guest browsers do not receive
+        ``machines`` broadcasts).  The reply's ``action`` is ``""`` as
+        for a poll.
+        """
+        self._backend._printer.broadcast(await self._listed_event(True, "", ""))
+
+    async def broadcast_machine_listing(self, renamed: tuple[str, str] | None = None) -> None:
+        """Push the registry as it is, without a ping, to those :meth:`broadcast_machines` tells.
+
+        Sent by the backend when the pings of a changed registry take
+        longer than ``web_server.MACHINES_LISTING_GRACE_SECONDS``
+        (a machine that does not answer keeps its ping for the link's
+        whole budget): the drop-down of every page lists a machine that
+        was added, and drops one that was removed, without waiting for
+        them.  A machine not pinged yet has the status ``checking``;
+        the pinged list follows.  Sent too when a machine was renamed
+        (*renamed*: its old and its new name, :meth:`_machines_event`),
+        so every page learns the new name of what it shows under the
+        old one.
         """
         self._backend._printer.broadcast(
-            await asyncio.to_thread(self._machines_event, True, "", ""),
+            await self._listed_event(False, "", "", ping=False, renamed=renamed),
         )
 
     async def machine_action(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
-        """Add or remove a registered machine and send the fresh list.
+        """Add, remove, rename or reboot a machine and send the fresh list.
 
-        Applied by :func:`kiss.server.sidebar_panels.machine_action`; the
-        direct reply is a ``machines`` message (as for ``getMachines``,
+        ``add``, ``remove`` and ``rename`` are applied by
+        :func:`kiss.server.sidebar_panels.machine_action`; the direct
+        reply is a ``machines`` message (as for ``getMachines``,
         pinged anew) carrying the ``action`` and an ``error`` text when
         it was refused.  Produced by a background task like
         ``getMachines``: an ``add`` of an unreachable host runs its
         handshakes to their timeouts, which must not hold up the
         connection's ``submit``, ``stop`` or ``ping``.
 
+        A ``rename`` gives the registered machine ``name`` the name
+        ``newName`` on this machine alone (the machine is not told);
+        what this daemon files under the name follows
+        (:meth:`_follow_rename`), and every page is first sent a
+        ``machines`` message with ``renamed: {name, newName}``.
+
+        A ``reboot`` restarts the operating system of the machine
+        ``name``: a registered machine's daemon is asked over its
+        link, and ``""`` or this machine's own name mean this machine
+        (:meth:`_reply_reboot`).  It is answered with a ``machines``
+        message whose ``info`` says the machine is rebooting, before
+        the command runs, and with a second one when the command
+        failed, whose ``error`` is what the command wrote (the daemon
+        that reboots sends the second one whenever its command
+        ended).  These carry the registry without a new ping.
+
         Args:
-            cmd: The ``machineAction`` command (``action``: ``add`` or
-                ``remove``, ``name``, optional ``address`` and
-                ``machinePassword`` for ``add``; the machine's own
-                password travels under that name because the frame's
-                ``password`` is this daemon's credential).
+            cmd: The ``machineAction`` command (``action``: ``add``,
+                ``remove``, ``rename`` or ``reboot``; ``name``;
+                optional ``address`` and ``machinePassword`` for
+                ``add``, the machine's own password travelling under
+                that name because the frame's ``password`` is this
+                daemon's credential; ``newName`` for ``rename``;
+                optional ``fingerprint`` and ``address`` for
+                ``remove``, ``rename`` and ``reboot``, those the page
+                listed for ``name``: the action is refused when
+                another machine has the name by now,
+                :func:`~kiss.agents.sorcar.machines.not_the_machine`).  The
+                reply includes ``info`` on a successful ``add`` (what
+                it did), on a ``rename`` (the two names), on a
+                ``reboot`` (that the machine is rebooting) and on a
+                ``remove`` whose peer did not confirm removal (no URL,
+                unreachable, lost reply, or peer error, warning that
+                it may still have this machine registered and to
+                remove this machine there too); a confirmed or keyless
+                ``remove`` omits ``info`` from the reply.
             ctx: The transport context of the current call.
         """
         self._spawn_reply(self._reply_machine_action(ctx.endpoint, cmd))
+
+    async def machine_introduce(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
+        """Register the machines that a linked machine introduces to this one.
+
+        When a machine adds another one
+        (:func:`kiss.agents.sorcar.machines.add_and_introduce`), it
+        sends the new machine's card to its other surviving keyed peers
+        that have a URL (excluding replaced entries of the same name or
+        key, and queuing offline or URL-less peers), so each admits the
+        new one's links and can dial it when its card has a reachable
+        URL.  Taken from the link of a registered
+        machine only, and only as the owner's command
+        (:meth:`_guest_refusal`): a page cannot register a machine this
+        way.  The direct reply is ``{"type": "machineIntroduced",
+        "added": [the names the new machines got here], "error": "",
+        "generation": <command generation or 0>}``.
+        When a card is malformed or the registry has no room for the new
+        machines, ``error`` is set, nothing is written, and no list is
+        broadcast; whenever ``machines.json`` actually changes, the
+        registry watcher pushes the fresh ``machines`` list to the
+        owner's browsers, local clients, owner-level daemon links, and
+        daemon streams (excluding guest browsers).
+
+        Args:
+            cmd: The ``machineIntroduce`` command (``cards``: a list of
+                card objects requiring ``"key"`` with optional
+                ``"name"``, ``"url"``, and ``"cert"``; missing
+                ``"name"`` defaults to ``"machine"`` and missing
+                ``"url"`` or ``"cert"`` defaults to ``""``, see
+                :func:`~kiss.agents.sorcar.machines.checked_card`).
+            ctx: The transport context of the current call.
+        """
+        self._spawn_reply(self._reply_from_thread(
+            ctx.endpoint, "machineIntroduce", {"generation": request_generation(cmd)},
+            _introduced, ctx.conn_state.get("machineKey", ""), cmd["cards"],
+        ))
+
+    async def machine_forget(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
+        """Remove the registered machine whose link sent the command: it removed this one.
+
+        The other half of a removal
+        (:func:`kiss.agents.sorcar.machines.remove_and_tell`): the entry
+        of the key the link was admitted with goes, so neither machine
+        admits the other any more.  The direct reply is ``{"type":
+        "machineForgotten", "name": <removed machine's name, or "" if
+        the key was already absent or refused>, "error": <"" on success
+        or already-absent key, else the refusal/error message>,
+        "generation": <command generation or 0>}``; when a registered
+        machine was removed, its connections are closed once the
+        registry is read again.
+
+        Args:
+            cmd: The ``machineForget`` command.
+            ctx: The transport context of the current call.
+        """
+        self._spawn_reply(self._reply_from_thread(
+            ctx.endpoint, "machineForget", {"generation": request_generation(cmd)},
+            _forgotten, ctx.conn_state.get("machineKey", ""),
+        ))
 
     @asynccontextmanager
     async def _machine_lock(self, machine: str) -> AsyncIterator[None]:
@@ -3425,20 +3886,202 @@ class ServerApi:
         action = str(cmd["action"])
         name = str(cmd["name"])
         address = str(cmd.get("address") or "")
+        fingerprint = str(cmd.get("fingerprint") or "")
+        if action == "reboot":
+            await self._reply_reboot(
+                endpoint, name, request_generation(cmd), fingerprint, address,
+            )
+            return
         # An ``add`` without a name registers the address's host.
         machine = name.strip() or default_name(address)
+        new_name = str(cmd.get("newName") or "").strip()
         async with self._machine_lock(machine):
             try:
-                error = await asyncio.to_thread(
+                if action == "rename":
+                    # The registry as it is before the rename: the look
+                    # after it then finds the rename, also of a machine
+                    # registered since the registry was last looked at.
+                    await self.follow_renames()
+                error, info = await asyncio.to_thread(
                     sidebar_panels.machine_action,
-                    action, name, address, str(cmd.get("machinePassword") or ""),
+                    action, name, address, str(cmd.get("machinePassword") or ""), new_name,
+                    fingerprint,
                 )
+                if action == "rename":
+                    # Before the answer: the page that asked reads the new
+                    # name of its tabs first, as every other page does.
+                    await self.follow_renames()
             except Exception as exc:  # noqa: BLE001 - a background task must not die silently
                 logger.warning("machineAction %s failed", action, exc_info=True)
-                error = str(exc) or type(exc).__name__
+                error, info = str(exc) or type(exc).__name__, ""
             await self._reply_machines(
                 endpoint, True, action, error, "machineAction", name, request_generation(cmd),
+                info,
             )
+
+    async def _reply_reboot(
+        self, endpoint: Any, name: str, generation: int, fingerprint: str, address: str,
+    ) -> None:
+        """Restart the machine *name* and answer *endpoint* with ``machines`` events as it goes.
+
+        A registered machine is asked over its link
+        (:func:`~kiss.server.machine_reboot.reboot_registered_machine`):
+        the page is told that it is rebooting, or why not, and then
+        only of a command that failed there.  One that is not the
+        machine the page listed under the name is not asked
+        (:func:`~kiss.agents.sorcar.machines.not_the_machine`).
+        Nothing (``""``) and this machine's own name mean this machine
+        (:meth:`_reboot_this_machine`).  The name this machine shares
+        with a registered one (``add`` takes such a name) restarts
+        neither: it is this machine's by the contract and the other's
+        in the list of the page, and a restart is not guessed.  The
+        Machines pane names this machine by nothing, so its row of
+        this machine restarts it all the same.  Nor does this machine
+        restart for its own name said with what a page listed under
+        it (a fingerprint or an address): that names the registered
+        machine, and when that one is gone by now, the restart
+        confirmed for it is no other machine's.  A machine is asked
+        only for one who is still connected once it is reached: a page
+        that hung up meanwhile said that its request was lost, and
+        could not be told of the restart.  The answers carry the
+        registry as it is, without a ping: they are not held up by a
+        machine that does not answer.
+
+        Args:
+            endpoint: The requesting client's transport endpoint.
+            name: The machine the ``machineAction`` named.
+            generation: The command's, echoed in every answer.
+            fingerprint: The one the page listed for a registered
+                machine *name*; empty when the command has none.
+            address: The address the page listed for it, likewise.
+        """
+        named = name.strip()
+        host = local_machine_name()
+        machine = await asyncio.to_thread(registered_machine, named)
+        if machine is None:
+            if not named or (named == host and not fingerprint and not address):
+                await self._reboot_this_machine(endpoint, name, generation)
+                return
+            answers = iter([(f"no machine named {named!r}", "")])
+        elif named == host:
+            answers = iter([(machine_reboot.TWO_MACHINES.format(name=named), "")])
+        elif refusal := machines.not_the_machine(machine, fingerprint, address):
+            answers = iter([(refusal, "")])
+        else:
+            answers = machine_reboot.reboot_registered_machine(
+                machine, functools.partial(self._backend._printer.is_connected, endpoint),
+            )
+        while (answer := await asyncio.to_thread(next, answers, None)) is not None:
+            await self._reply_machines(
+                endpoint, False, "reboot", answer[0], "machineAction", name, generation,
+                answer[1], ping=False,
+            )
+
+    async def _reboot_this_machine(self, endpoint: Any, name: str, generation: int) -> None:
+        """Answer that this machine is rebooting, restart it, and answer how the command ended.
+
+        The first answer leaves before the command runs
+        (:data:`~kiss.server.machine_reboot.REBOOT_DELAY_SECONDS`
+        earlier): the command takes this daemon down with the machine.
+        The machine restarts only for one it could tell: when the
+        answer cannot be made (the exception is this task's end) or
+        whoever asked is gone once it was written
+        (:meth:`~kiss.server.web_server.WebPrinter.is_connected`),
+        nothing is run, since that page said its request was lost and
+        would ask again.  One who hangs up after the answer was told,
+        and the machine restarts.  The second answer says how the
+        command ended: its ``error`` is what a command that failed
+        wrote (no permission to restart).  A daemon that asked for
+        another machine's user
+        (:func:`~kiss.server.machine_reboot.reboot_registered_machine`)
+        stops listening at it.
+        """
+        rebooting = f"{local_machine_name()} is rebooting."
+        event = await self._listed_event(
+            False, "reboot", "", name, generation, rebooting, False,
+        )
+        await self._backend._reply_direct(endpoint, event, "machineAction")
+        if not self._backend._printer.is_connected(endpoint):
+            logger.warning("Not rebooting: whoever asked hung up before the answer")
+            return
+        await asyncio.sleep(machine_reboot.REBOOT_DELAY_SECONDS)
+        error = await asyncio.to_thread(machine_reboot.reboot)
+        if error:
+            error, rebooting = f"The reboot command failed: {error}", ""
+        await self._reply_machines(
+            endpoint, False, "reboot", error, "machineAction", name, generation, rebooting,
+            ping=False,
+        )
+
+    async def follow_renames(self) -> None:
+        """Follow the machines the registry shows renamed since the last look; tell every page.
+
+        A machine is known by its key, or by its address while it has
+        none (:func:`_names_by_identity`).  One the registry has under
+        another name than before is a machine that was renamed: by
+        this daemon's ``machineAction``, by a ``/machine rename`` task
+        or the CLI (another process), or by registering the machine
+        again under a new name.  What this daemon files under the old
+        name moves to the new one (:meth:`_follow_rename`), and every
+        page is sent the registry with ``renamed: {name, newName}``
+        (:meth:`broadcast_machine_listing`).  Called by the ``rename``
+        command, before its write and after it, and by the backend's
+        registry watch, one call at a time: whichever looks first
+        after a rename follows it and the other finds none, so a
+        rename is told once, and the command's answer waits for a
+        follow the watch began.
+        """
+        async with self._renames_lock:
+            for renamed in await asyncio.to_thread(self._renamed_machines):
+                await asyncio.to_thread(self._follow_rename, *renamed)
+                await self.broadcast_machine_listing(renamed)
+
+    def _renamed_machines(self) -> list[tuple[str, str]]:
+        """Return the old and the new name of each machine renamed since the last call (blocking).
+
+        Not one whose old name is a registered machine's again (the
+        name went to another machine in the same change): what is
+        filed under that name is that machine's now.  A machine that
+        was known by its address is looked for at that address among
+        all entries: the one there may have its key by now (another
+        process renamed it and reached it for the first time since
+        the last call).
+        """
+        registry = machines.load_machines()
+        now = {machine.address(): machine.name for machine in registry}
+        now.update(_names_by_identity(registry))
+        taken = {machine.name for machine in registry}
+        renamed = [
+            (name, now[known]) for known, name in self._machine_names.items()
+            if now.get(known, name) != name and name not in taken
+        ]
+        self._machine_names = _names_by_identity(registry)
+        return renamed
+
+    def _follow_rename(self, name: str, new_name: str) -> None:
+        """Move what this daemon files under the machine name *name* to *new_name* (blocking).
+
+        The registry has the machine under its new name already, with
+        its pin, its host name and no cached link of the old name
+        (:func:`~kiss.agents.sorcar.machines.rename_machine`).  What
+        follows here leaves nothing headed for a name that is no
+        machine any more: the tabs bound to the machine and the views
+        shown from it (:meth:`RemoteTabs.rename_machine
+        <kiss.server.remote_tabs.RemoteTabs.rename_machine>`), the
+        models picked for it in the tabs (every page gets the
+        ``tabs_state``), the machine new chats are headed to when it is
+        this one (``last_machine``: every surface gets the
+        ``machineChanged``), and the records of the sub-agents run on
+        it, whose late spend is asked of the machine by its name.  The
+        history rows name the host a task ran on, not the name the
+        machine has here: they need nothing.
+        """
+        server = self._backend._agent_server
+        self.remote_tabs.rename_machine(name, new_name)
+        if server.tab_registry.rename_machine(name, new_name):
+            server._publish_tabs_state()
+        server._cmd_set_machine({"machine": new_name}, renamed_from=name)
+        _rename_remote_subtasks_machine(name, new_name)
 
     async def get_machine_work_dirs(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
         """Send a client the working directories of a registered machine.
@@ -3466,6 +4109,7 @@ class ServerApi:
 
     async def _reply_machine_work_dirs(
         self, endpoint: Any, machine: str, work_dir: str | None, command: str,
+        token: Any = None,
     ) -> None:
         """Send *endpoint* the ``machineWorkDirs`` of *machine* (after adopting *work_dir* there).
 
@@ -3476,6 +4120,9 @@ class ServerApi:
                 or ``None`` to only read; the reply is then stamped
                 ``set: true``.
             command: The command being answered (for the reply log).
+            token: The ``token`` of a ``setWorkDir``, echoed in its
+                reply so that the client can tell it from the reply to
+                another pick or to a read.
         """
         try:
             async with self._machine_lock(machine):
@@ -3486,6 +4133,7 @@ class ServerApi:
                         sidebar_panels.machine_work_dirs, machine, work_dir,
                     )
                     reply["set"] = True
+                    reply["token"] = token
                 await self._backend._reply_direct(
                     endpoint, {"type": "machineWorkDirs", **reply}, command,
                 )
@@ -3501,12 +4149,13 @@ class ServerApi:
         bound to that machine) the directory is one of the machine's:
         its daemon adopts it, and the direct reply is the machine's
         fresh ``machineWorkDirs`` (as for ``getMachineWorkDirs``, with
-        ``set: true``; ``error`` names a machine that could not be
-        reached) -- this daemon's own working directory is untouched.
+        ``set: true`` and the command's ``token``; ``error`` names a
+        machine that could not be reached) -- this daemon's own working
+        directory is untouched.
 
         Args:
             cmd: The ``setWorkDir`` command (``workDir``; optional
-                ``machine``).
+                ``machine`` and ``token``).
             ctx: The transport context of the current call.
         """
         machine = str(cmd.get("machine") or "")
@@ -3514,7 +4163,7 @@ class ServerApi:
             await self.forward(cmd, ctx)
             return
         self._spawn_reply(self._reply_machine_work_dirs(
-            ctx.endpoint, machine, str(cmd["workDir"]), "setWorkDir",
+            ctx.endpoint, machine, str(cmd["workDir"]), "setWorkDir", cmd.get("token"),
         ))
 
     async def get_spend_report(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
@@ -3557,10 +4206,11 @@ class ServerApi:
         """Send a client the suggested tasks for its Recommendations subpanel.
 
         The right sidebar's "Recommendations" subpanel polls this
-        command for the five tasks the last
-        ``/recommendations`` run suggested.  The direct reply is
-        ``{"type": "recommendations", "generatedAt": ms, "tasks":
-        [...]}`` from :func:`kiss.server.sidebar_panels.recommendations_report`.
+        command for the tasks the last ``/recommendations`` run
+        suggested that the user has not run.  The
+        direct reply is ``{"type": "recommendations", "generatedAt":
+        ms, "tasks": [...]}`` from
+        :func:`kiss.server.sidebar_panels.recommendations_report`.
 
         Args:
             cmd: The ``getRecommendations`` command (no fields).
@@ -3570,6 +4220,23 @@ class ServerApi:
         await self._backend._reply_direct(
             ctx.endpoint, {"type": "recommendations", **report}, "getRecommendations"
         )
+
+    async def recommendation_clicked(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
+        """Record that the user opened a suggestion of the Recommendations subpanel.
+
+        The page sends the command when a row is clicked; the next
+        ``/recommendations`` run reads the recorded clicks and suggests
+        more of what the user opens
+        (:func:`kiss.server.sidebar_panels.recommendation_clicked`).
+        There is no reply.
+
+        Args:
+            cmd: The ``recommendationClicked`` command: ``task`` (the
+                sentence), ``position`` (its place in the list on
+                show, from 1) and ``shown`` (that list's length).
+            ctx: The transport context of the current call.
+        """
+        await asyncio.to_thread(sidebar_panels.recommendation_clicked, cmd)
 
     async def list_dir(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
         """List a directory for the remote webapp's Explorer view.
@@ -3743,7 +4410,8 @@ class ServerApi:
 
         Args:
             cmd: The ``shareChat`` command (``chatId``, ``html``,
-                optional ``title``, ``workDir``, ``tabId``).
+                optional ``title``, ``workDir``, ``tabId`` and
+                ``token``, echoed in the reply).
             ctx: The transport context of the current call.
         """
         await self._backend._handle_share_chat(cmd, ctx.endpoint)
@@ -3774,92 +4442,6 @@ class ServerApi:
             ctx: The transport context of the current call.
         """
         await self._backend._handle_share_chat_tasks(cmd, ctx.endpoint)
-
-    async def set_share(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
-        """Share a task, a chat or a project with a user of this machine, change how, or stop.
-
-        Only the owner of what is shared may
-        (:func:`access.set_share <kiss.server.access.set_share>`).  The
-        direct reply is the ``shares`` event of :meth:`_shares_reply`,
-        with an ``error`` when the change was refused.  After a change
-        every page lists its history again, a project's change sends
-        each connected user their projects, and the tabs of the user it
-        was shared with show what that user may see now
-        (:meth:`_CommandsMixin._set_share
-        <kiss.server.commands._CommandsMixin._set_share>`).
-
-        Args:
-            cmd: The ``setShare`` command (``kind``: ``"task"``,
-                ``"chat"`` or ``"project"``; ``id``; ``grantee``: the
-                address of the user; ``mode``: ``"read"``, ``"full"``
-                or ``""`` to stop sharing; optional ``tabId`` and
-                ``token``, echoed in the reply).
-            ctx: The transport context of the current call.
-        """
-        reply = await asyncio.to_thread(self._shares_reply, cmd)
-        await self._backend._reply_direct(ctx.endpoint, reply, "setShare")
-
-    async def get_shares(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
-        """Tell the sender who a task, a chat or a project is shared with: the share dialog's data.
-
-        The direct reply is the ``shares`` event of
-        :meth:`_shares_reply`; anybody but the owner of what is named
-        gets an empty list and the ``error`` that says why.
-
-        Args:
-            cmd: The ``getShares`` command (``kind``, ``id``; optional
-                ``tabId`` and ``token``, echoed in the reply).
-            ctx: The transport context of the current call.
-        """
-        reply = await asyncio.to_thread(self._shares_reply, cmd)
-        await self._backend._reply_direct(ctx.endpoint, reply, "getShares")
-
-    def _shares_reply(self, cmd: dict[str, Any]) -> dict[str, Any]:
-        """Do what a ``setShare`` asks and build the ``shares`` reply of it or of a ``getShares``.
-
-        Blocking (reads and writes the history).
-
-        Args:
-            cmd: The stamped ``setShare`` or ``getShares`` command.
-
-        Returns:
-            ``{"type": "shares", "kind", "id", "shares", "users"}``:
-            ``shares`` lists ``{"grantee", "mode"}`` by address, for
-            the owner of what is named alone; ``users`` is every
-            address the sender may share with (the owner of this
-            machine and the users the owner allows, the sender left
-            out), sorted.  With ``error`` when the sender may not do
-            what was asked, and the command's ``tabId`` and ``token``.
-            The ``generation`` of a machine link's command is echoed
-            (:func:`~kiss.server.commands.request_generation`): the
-            link then takes no answer to an earlier request for it.
-        """
-        viewer = sender_of(cmd)
-        kind, object_id = str_field(cmd, "kind"), str_field(cmd, "id")
-        roster = self._backend._users
-        people = {roster.owner(), *roster.allowed()} - {""}
-        if cmd["type"] == "setShare":
-            error = self._backend._agent_server._set_share(
-                viewer, kind, object_id, str_field(cmd, "grantee"), str_field(cmd, "mode"),
-                people,
-            )
-        elif kind not in access.KINDS:
-            error = access.NOT_SHAREABLE
-        else:
-            error = access.refusal(mode_of(viewer, kind, object_id), access.OWNER)
-        reply: dict[str, Any] = {
-            "type": "shares", "kind": kind, "id": object_id,
-            "shares": access.shares(viewer, kind, object_id),
-            "users": sorted(people - {viewer.user}),
-        }
-        if error:
-            reply["error"] = error
-        for field in ("tabId", "token"):
-            if field in cmd:
-                reply[field] = cmd[field]
-        if generation := request_generation(cmd):
-            reply["generation"] = generation
-        return reply
 
     async def get_history(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
         """Answer a CHATS panel page in the background, in the connection's order.
@@ -3936,10 +4518,12 @@ class ServerApi:
         """Report in-flight agent tasks back to the requesting client.
 
         Args:
-            cmd: The ``activeTasksQuery`` command (unused).
+            cmd: The ``activeTasksQuery`` command; its ``holdSeconds``
+                has an idle daemon admit no new task for that long, for
+                the restart the asking installer makes next.
             ctx: The transport context of the current call.
         """
-        await self._backend._handle_active_tasks_query(ctx.endpoint)
+        await self._backend._handle_active_tasks_query(ctx.endpoint, cmd.get("holdSeconds"))
 
     async def get_welcome_info(
         self, cmd: dict[str, Any], ctx: ApiContext,
@@ -3983,119 +4567,22 @@ class ServerApi:
         tunneling modes on offer, the one in force, its public URL and,
         where the installation has one, the tunnel server's sign-in.
         The sheet polls it while a tunnel starts or a sign-in waits, so
-        the reply is produced by a background task.
+        the reply is produced by a background task.  Like every
+        ``tunnelStatus``, it repeats the command's ``generation`` (0
+        when it carries none): the sheet stamps its poll's questions,
+        and takes only the answer to one of them for the outcome of a
+        sign-in, not a status that was on its way before.
 
         Args:
-            cmd: The ``getTunnelStatus`` command (no fields are used).
+            cmd: The ``getTunnelStatus`` command (optional
+                ``generation``).
             ctx: The transport context of the current call; the reply
                 goes to this sender only.
         """
         self._spawn_reply(self._reply_from_thread(
-            ctx.endpoint, "getTunnelStatus",
-            {"isOwner": False} if ctx.conn_state.get("token") else {},
+            ctx.endpoint, "getTunnelStatus", {"generation": request_generation(cmd)},
             self._backend._tunnel_status,
         ))
-
-    async def get_users(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
-        """Tell the sender who uses this machine and who the sender is here: its ``users`` event.
-
-        The event of :meth:`RemoteAccessServer._users_event
-        <kiss.server.web_server.RemoteAccessServer._users_event>`: the
-        sender's own user (``me``), whether that is the owner
-        (``isOwner``), whether it can chat with other users (``chat``)
-        and the ``users`` of the machine with who is online.  Every
-        page is also sent it unasked when that list changes.
-
-        The sender is whom :meth:`_stamp_sender` stamped the command
-        for, not the connection it came over: another daemon's link is
-        admitted as the owner, and forwards the commands of that
-        daemon's users, each of whom is the owner here or a guest.
-        Told that they are the link's, a guest would be offered the
-        answer box of the owner's question, whose answer is refused.
-
-        A command that names a registered ``machine`` never gets here:
-        that machine's daemon answers it with its own users
-        (:func:`~kiss.server.sidebar_panels.machine_panel_reply`).
-
-        Args:
-            cmd: The ``getUsers`` command, stamped (``user``, ``isOwner``).
-            ctx: The transport context of the current call; the reply
-                goes to this sender only.
-        """
-        self._spawn_reply(self._reply_from_thread(
-            ctx.endpoint, "getUsers", {},
-            self._backend._users_event, cmd["user"], cmd["isOwner"],
-        ))
-
-    async def set_allowed_users(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
-        """Set who may sign in to this machine besides its owner.
-
-        Only the owner's connections get here (:func:`_owner_only`).
-        The direct reply is the ``tunnelStatus`` after the change
-        (:meth:`RemoteAccessServer._set_allowed_users
-        <kiss.server.web_server.RemoteAccessServer._set_allowed_users>`),
-        or an ``error`` event when the list was refused; every page
-        is sent its ``users`` event, and the users no longer listed are
-        signed out.
-
-        Args:
-            cmd: The ``setAllowedUsers`` command (``emails``: the list
-                of e-mail addresses, at most
-                :data:`users.MAX_ALLOWED_USERS
-                <kiss.server.users.MAX_ALLOWED_USERS>`).
-            ctx: The transport context of the current call.
-        """
-        self._spawn_reply(self._reply_from_thread(
-            ctx.endpoint, "setAllowedUsers", {},
-            self._backend._set_allowed_users, cmd["emails"],
-        ))
-
-    async def add_allowed_user(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
-        """Let one more person sign in to this machine: the ``+`` of the Users subpanel.
-
-        The direct reply is the sender's ``users`` event after the
-        change (:meth:`RemoteAccessServer._add_allowed_user
-        <kiss.server.web_server.RemoteAccessServer._add_allowed_user>`),
-        which names the command's ``email`` and lists the new user at
-        once; every page is sent its ``users`` event as well.  A
-        refusal is that event with an ``error``: the address is not
-        one, nobody is signed in to the tunnel server, or the sender is
-        a guest, whose command :meth:`dispatch` hands over here instead
-        of forwarding it anywhere.  The sender is whom
-        :meth:`_stamp_sender` stamped the command for, as for
-        :meth:`get_users`: the event says who they are here.  The
-        owner's command that names a registered ``machine`` never gets
-        here: that machine's daemon adds the user to its own
-        (:func:`~kiss.server.sidebar_panels.machine_panel_reply`).
-
-        Args:
-            cmd: The ``addAllowedUser`` command (``email``: the
-                address), stamped (``user``, ``isOwner``).
-            ctx: The transport context of the current call.
-        """
-        self._spawn_reply(self._reply_from_thread(
-            ctx.endpoint, "addAllowedUser", {},
-            self._backend._add_allowed_user, cmd["email"], cmd["user"], cmd["isOwner"],
-        ))
-
-    async def user_chat(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
-        """Hand a ``userChat*`` command to the chat between the users of this machine.
-
-        The twelve commands of a chat tab (:class:`~kiss.server.user_chat.UserChat`):
-        ``userChatList``, ``userChatOpen``, ``userChatHistory``,
-        ``userChatSend``, ``userChatEdit``, ``userChatDelete``,
-        ``userChatReact``, ``userChatRead``, ``userChatTyping``,
-        ``userChatUpload``, ``userChatUploadCancel`` and
-        ``userChatDownload``.  Each is carried out against the KISS
-        tunnel server as the ``user`` of the sender's connection, off
-        the event loop; what it answers, and a failure
-        (``userChatError``), goes to the sender as an event.
-
-        Args:
-            cmd: The command, stamped with ``user`` and ``connId``.
-            ctx: The transport context of the current call.
-        """
-        self._backend.user_chat.handle(cmd)
 
     async def set_tunnel_mode(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
         """Switch this machine to the tunneling mode picked in the Settings sheet.
@@ -4105,7 +4592,12 @@ class ServerApi:
         <kiss.server.web_server.RemoteAccessServer._set_tunnel_mode>`);
         every page then receives the ``remote_url`` events of the new
         tunnel.  The direct reply is the ``tunnelStatus`` after the
-        change, with the ``error`` when the mode was refused.
+        change, with the ``error`` when the mode was refused.  The
+        change is made in the background, so it holds up none of the
+        sender's later commands, and after the connection's earlier
+        one: of two modes picked in quick succession the second is
+        the one kept (each on a thread of its own, the first could be
+        stored last).
 
         Args:
             cmd: The ``setTunnelMode`` command (``mode``: the id of one
@@ -4114,8 +4606,9 @@ class ServerApi:
                 public address, each optional once one is stored).
             ctx: The transport context of the current call.
         """
-        self._spawn_reply(self._reply_from_thread(
-            ctx.endpoint, "setTunnelMode", {}, self._backend._set_tunnel_mode,
+        self._spawn_after(self._pending_modes, (cmd["connId"], ""), self._reply_from_thread(
+            ctx.endpoint, "setTunnelMode", {"generation": request_generation(cmd)},
+            self._backend._set_tunnel_mode,
             str_field(cmd, "mode"), str_field(cmd, "token"), str_field(cmd, "url"),
         ))
 
@@ -4134,7 +4627,27 @@ class ServerApi:
             ctx: The transport context of the current call.
         """
         self._spawn_reply(self._reply_from_thread(
-            ctx.endpoint, "tunnelLogout", {}, self._backend._tunnel_logout,
+            ctx.endpoint, "tunnelLogout", {"generation": request_generation(cmd)},
+            self._backend._tunnel_logout,
+        ))
+
+    async def cancel_tunnel_login(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
+        """Abandon the sign-in to the tunnel server that waits for the Settings sheet's user.
+
+        The Cancel of the card that shows the sign-in's page and code:
+        the client that waits for the approval is stopped
+        (:meth:`RemoteAccessServer._cancel_tunnel_login
+        <kiss.server.web_server.RemoteAccessServer._cancel_tunnel_login>`),
+        so the code signs nobody in any more.  The direct reply is the
+        ``tunnelStatus`` after that, in which no sign-in waits.
+
+        Args:
+            cmd: The ``cancelTunnelLogin`` command (no fields are used).
+            ctx: The transport context of the current call.
+        """
+        self._spawn_reply(self._reply_from_thread(
+            ctx.endpoint, "cancelTunnelLogin", {"generation": request_generation(cmd)},
+            self._backend._cancel_tunnel_login,
         ))
 
     async def start_tunnel_login(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
@@ -4226,12 +4739,12 @@ class ServerApi:
     async def dismiss_notice(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
         """Service a toast's "Do not show this again" checkbox.
 
-        Two notices offer the box: "VS Code extension removed" and the
-        owner's notice of what the sandbox of the guests' programs
-        cannot promise.  The dismissal of each is a marker file under
-        ``$KISS_HOME``, so the choice holds in every browser of this
-        daemon.  Every window then gets a ``close`` for the toast.  An
-        unknown id is ignored.
+        The notices that offer the box are those of
+        :attr:`notice_dismissals` ("VS Code extension removed").  The
+        dismissal of each is a marker file under ``$KISS_HOME``, so
+        the choice holds in every browser of this daemon.  Every
+        window then gets a ``close`` for the toast.  An unknown id is
+        ignored.
 
         The id joins :attr:`dismissed_notices` before the marker is
         written.  A ``ready`` reads the marker on a worker thread and
@@ -4245,12 +4758,9 @@ class ServerApi:
             ctx: The transport context of the current call (unused —
                 the close must reach every window).
         """
-        notice_id = cmd.get("id")
-        if notice_id == VSCODE_RETIRED_NOTICE_ID:
-            dismiss = dismiss_vscode_retired_notice
-        elif notice_id == SANDBOX_LIMITS_NOTICE_ID:
-            dismiss = dismiss_sandbox_limits_notice
-        else:
+        notice_id = str_field(cmd, "id")
+        dismiss = self.notice_dismissals.get(notice_id)
+        if dismiss is None:
             return
         self.dismissed_notices.add(notice_id)
         await asyncio.to_thread(dismiss)
@@ -4279,12 +4789,6 @@ class ServerApi:
 
         return reply
 
-    @staticmethod
-    def _signin_attempt(cmd: dict[str, Any]) -> str:
-        """The ``attempt`` token of a sign-in command, ``""`` when it sent none."""
-        attempt = cmd.get("attempt")
-        return attempt if isinstance(attempt, str) else ""
-
     async def signin_login(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
         """Service a click on a provider button of the sign-in window.
 
@@ -4302,7 +4806,7 @@ class ServerApi:
                 the ``conn_id`` the URL and errors are stamped with.
         """
         conn_id = ctx.conn_state["conn_id"]
-        attempt = self._signin_attempt(cmd)
+        attempt = str_field(cmd, "attempt")
         ctx.conn_state["signin_clicked"] = True  # see signin_paste
         reply = self._signin_reply(conn_id, attempt)
         await asyncio.to_thread(
@@ -4325,7 +4829,7 @@ class ServerApi:
             ctx: The transport context of the current call.
         """
         conn_id = ctx.conn_state["conn_id"]
-        attempt = self._signin_attempt(cmd)
+        attempt = str_field(cmd, "attempt")
         owner = conn_id if ctx.conn_state.get("signin_clicked") else ""
         if not await asyncio.to_thread(self.signin.paste, str(cmd["text"]), owner, attempt):
             error = "No sign-in is in progress: click a button to start one."

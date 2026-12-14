@@ -66,11 +66,14 @@ def kiss_tmp_dir() -> Path:
     decide that under a file lock, so none deletes what another has made
     since.  A directory without a marker (a new one, or one the system
     emptied) and a machine with no boot id to read lose nothing, and
-    neither does a directory that takes no lock or marker.  The one
-    exception is a directory an earlier boot's marker stays in (the lock
-    cannot be taken, or the marker can be neither replaced nor deleted):
-    the call fails rather than hand out a directory that the next call
-    would empty of what is made now.
+    neither does a directory that takes no lock or marker.  A process
+    that could not read the boot id cannot tell which boot a marker
+    names: it deletes the marker, under the same lock, and keeps the
+    content.  The one exception is a directory an earlier boot's marker
+    stays in (the lock cannot be taken, or the marker can be neither
+    replaced nor deleted): the call fails rather than hand out a
+    directory that the next call would empty of what is made now.  A
+    marker that cannot be read counts as an earlier boot's.
 
     In a guest context the directory is the guest's own
     (:func:`_guest_tmp_dir`).
@@ -78,7 +81,8 @@ def kiss_tmp_dir() -> Path:
     Raises:
         PermissionError: When the directory belongs to another user (see
             :func:`_own_dir`), or a guest's cannot be made in the guest's home.
-        OSError: When an earlier boot's marker stays in the directory.
+        OSError: When a marker that is, or may be, an earlier boot's
+            stays in the directory.
     """
     ctx = user_context.current()
     if ctx is not None:
@@ -86,7 +90,7 @@ def kiss_tmp_dir() -> Path:
     path = _own_dir(_os_temp_dir())
     boot = _boot_id()
     marker = path / _BOOT_MARKER
-    if boot and _recorded_boot(marker) != boot:
+    if _recorded_boot(marker) != boot:
         try:
             with exclusive_file_lock(path / _BOOT_LOCK):
                 _enter_boot(path, marker, boot)
@@ -131,20 +135,28 @@ def _enter_boot(path: Path, marker: Path, boot: str) -> None:
     Called with the marker's lock held.  An earlier boot's marker that
     cannot be replaced is deleted, still under the lock: one that stayed
     would have the next call empty the directory again, of what this
-    boot has made since.
+    boot has made since.  With an empty *boot* (this process could not
+    read the boot id) nothing is emptied and the marker is deleted: it
+    may be an earlier boot's, and a process that reads the boot id would
+    empty the directory of what this one makes next.  A marker that
+    cannot be read may be one too: nothing is emptied for it, and it is
+    replaced or deleted alike.
 
     Raises:
-        OSError: When the marker could not be written.
+        OSError: When the marker could be neither written nor deleted.
     """
     recorded = _recorded_boot(marker)
     if recorded == boot:
+        return
+    if not boot:
+        marker.unlink()
         return
     if recorded:
         _empty(path)
     try:
         marker.write_text(boot, encoding="utf-8")
     except OSError:
-        if recorded:
+        if recorded != "":
             marker.unlink(missing_ok=True)
         raise
 
@@ -240,12 +252,19 @@ def _boot_id() -> str:
         return ""
 
 
-def _recorded_boot(marker: Path) -> str:
-    """Return the boot name *marker* holds, ``""`` when there is no marker to read."""
+def _recorded_boot(marker: Path) -> str | None:
+    """Return the boot name *marker* holds.
+
+    ``""`` when no file there holds one (nothing is there, or what is
+    there is no text or a directory), ``None`` when a file is there and
+    could not be read: it may name an earlier boot.
+    """
     try:
         return marker.read_text(encoding="utf-8").strip()
-    except (OSError, ValueError):
+    except (FileNotFoundError, ValueError):
         return ""
+    except OSError:
+        return "" if marker.is_dir() else None
 
 
 def _empty(path: Path) -> None:

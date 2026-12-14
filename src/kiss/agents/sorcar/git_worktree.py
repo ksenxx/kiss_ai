@@ -32,6 +32,7 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from stat import S_ISREG
 from typing import IO, Any
 
 from kiss.core import guest
@@ -42,6 +43,7 @@ from kiss.core.locked import _race_delay, locked_call
 from kiss.core.processes import (
     _STOP_POLL_SECONDS,
     IS_WINDOWS,
+    child_environ,
     pid_alive,
     process_identity,
     run_capped,
@@ -59,7 +61,9 @@ logger = logging.getLogger(__name__)
 PROCESS_LOCK_TIMEOUT_SECONDS = 300.0
 
 
-def _lock_across_processes(handle: IO[Any]) -> None:
+def _lock_across_processes(
+    handle: IO[Any], between_probes: Callable[[], None] | None = None
+) -> None:
     """Take the flock on *handle*, waiting at most :data:`PROCESS_LOCK_TIMEOUT_SECONDS`.
 
     The bounded wait polls (see :func:`kiss.core.file_lock.lock_exclusive`),
@@ -67,13 +71,15 @@ def _lock_across_processes(handle: IO[Any]) -> None:
 
     Args:
         handle: The open lock file.
+        between_probes: Called between two probes of the wait, or
+            ``None``; what it raises ends the wait.
 
     Raises:
         KISSError: When another process still holds the lock after the
             bound.
     """
     try:
-        lock_exclusive(handle, timeout=PROCESS_LOCK_TIMEOUT_SECONDS)
+        lock_exclusive(handle, timeout=PROCESS_LOCK_TIMEOUT_SECONDS, between_probes=between_probes)
     except TimeoutError as exc:
         raise KISSError(
             f"{handle.name}: {exc}; another Sorcar process (a daemon or a CLI run)"
@@ -164,8 +170,88 @@ def _reclaim_lock_held(held: dict[str, weakref.ref[_ReclaimLockToken]], key: str
     return prior is not None and prior() is not None
 
 
+class GitDirUnwritableError(KISSError):
+    """A repository's git dir holds no lock file and takes none: nothing is run on it."""
+
+
+def _open_lock_fd(path: str, flags: int, *, work_dir: str) -> int:
+    """The opener of :func:`_open_lock_file`: an open that does not wait.
+
+    A FIFO put where the lock file goes would hold a plain open until
+    its other end is opened, before the bounded wait for the lock starts.
+
+    Raises:
+        guest.Refused: As :func:`kiss.core.guest.open_file`.
+        OSError: As ``os.open``.
+    """
+    return guest.open_file(path, flags | getattr(os, "O_NONBLOCK", 0), work_dir)
+
+
+def _open_lock_file(lock_path: str, mode: str, git_common: Path) -> IO[str]:
+    """Open *lock_path*, a regular file, in *mode* for :func:`_open_reclaim_lock`.
+
+    The file object owns the descriptor before the file is looked at:
+    whatever ends the look (a Stop included) closes it.
+
+    Raises:
+        guest.Refused: As :func:`kiss.core.guest.open_file`.
+        OSError: As ``open``, or *lock_path* is no regular file.
+    """
+    opener = functools.partial(_open_lock_fd, work_dir=str(git_common))
+    handle = open(lock_path, mode, encoding="utf-8", opener=opener)
+    try:
+        if not S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise OSError(f"{lock_path} is not a regular file")
+    except BaseException:
+        handle.close()
+        raise
+    return handle
+
+
+def _open_reclaim_lock(lock_path: str, git_common: Path) -> IO[str] | None:
+    """Open the lock file of :func:`_reclaim_process_lock`.
+
+    A lock file that cannot be appended to (another user created it, or
+    its mode changed) is opened for reading instead: ``flock`` locks the
+    file however it was opened, so every process still waits for the
+    one holder.
+
+    Args:
+        lock_path: The lock file, inside *git_common*.
+        git_common: The repository's common git dir.
+
+    Returns:
+        The open file, or ``None`` when the git dir is not the guest's.
+
+    Raises:
+        GitDirUnwritableError: No lock file is there and none can be
+            made.  The git dir's own folders may be writable all the
+            same, so that is no leave to go on unlocked.
+        KISSError: The lock file is there and cannot be opened: going on
+            without it would run beside a process that holds it.
+    """
+    try:
+        return _open_lock_file(lock_path, "a+", git_common)
+    except guest.Refused:
+        return None
+    except OSError as exc:
+        unwritable = exc
+    try:
+        return _open_lock_file(lock_path, "r", git_common)
+    except guest.Refused:
+        return None
+    except FileNotFoundError:
+        raise GitDirUnwritableError(
+            f"cannot create the repository lock {lock_path}: {unwritable}"
+        ) from None
+    except OSError as exc:
+        raise KISSError(f"cannot open the repository lock {lock_path}: {exc}") from None
+
+
 @contextmanager
-def _reclaim_process_lock(repo: Path) -> Iterator[None]:
+def _reclaim_process_lock(
+    repo: Path, between_probes: Callable[[], None] | None = None
+) -> Iterator[None]:
     """Hold the cross-process orphan-reclaim lock for *repo*.
 
     ``repo_lock`` is a ``threading.RLock`` — it serialises reclaim
@@ -196,9 +282,9 @@ def _reclaim_process_lock(repo: Path) -> Iterator[None]:
     dirty-state copy) while still calling the reclaim / sweep / create
     helpers that take the flock internally.
 
-    Degrades to the previous in-process-only behaviour when the common
-    dir cannot be resolved or the lock file cannot be opened.  For a
-    guest of the machine (:mod:`kiss.core.guest`) it cannot wherever the
+    Degrades to the in-process-only behaviour only where there is no
+    lock to take: *repo* is no checkout.  Nor is there
+    one for a guest of the machine (:mod:`kiss.core.guest`) wherever the
     guest may not write: a guest's repository says itself where its
     common dir is, and the daemon makes no file, and takes no lock, in a
     folder of somebody else, nor through a symbolic link put where the
@@ -206,13 +292,20 @@ def _reclaim_process_lock(repo: Path) -> Iterator[None]:
 
     Args:
         repo: Git repo root path.
+        between_probes: Called between two probes of the wait for
+            another process, or ``None``; what it raises ends the wait
+            (a caller's look at a Stop that is an event).
 
     Yields:
         Nothing; the lock is held for the duration of the block.
 
     Raises:
         KISSError: When another process keeps the lock past
-            :data:`PROCESS_LOCK_TIMEOUT_SECONDS`.
+            :data:`PROCESS_LOCK_TIMEOUT_SECONDS`, when the lock file
+            does not open (:class:`GitDirUnwritableError` when it cannot
+            be made), or when git fails to name the git dir of a
+            checkout: going on unlocked would run beside a process that
+            holds the lock.
     """
     # The outer hold is registered under the repo path as well as the
     # lock path, so the nested takes of a setup (reclaim, sweep, create)
@@ -225,19 +318,17 @@ def _reclaim_process_lock(repo: Path) -> Iterator[None]:
         yield
         return
     git_common = _git_common_dir(repo)
-    if git_common is None:  # pragma: no cover — not a git repo
-        yield
+    if git_common is None:
+        if (repo / ".git").exists():
+            raise KISSError(f"{repo}: git did not name its git dir, so it cannot be locked; retry")
+        yield  # pragma: no cover — not a git repo
         return
     lock_path = str(git_common / "kiss-reclaim.lock")
     if _reclaim_lock_held(held, lock_path):
         yield
         return
-    try:
-        handle = open(
-            lock_path, "a+", encoding="utf-8",
-            opener=functools.partial(guest.open_file, work_dir=str(git_common)),
-        )
-    except (OSError, guest.Refused):  # an unwritable git dir, or one that is not the guest's
+    handle = _open_reclaim_lock(lock_path, git_common)
+    if handle is None:
         yield
         return
     # Marker registration and flock lifetime are fused into ONE frame:
@@ -249,7 +340,7 @@ def _reclaim_process_lock(repo: Path) -> Iterator[None]:
     # both together; running the finally withdraws both in order.
     token = _ReclaimLockToken(handle)
     try:
-        _lock_across_processes(handle)
+        _lock_across_processes(handle, between_probes)
         held[lock_path] = held[repo_key] = weakref.ref(token)
         yield
     finally:
@@ -542,7 +633,7 @@ def _git_command(
         ``(argv, env)`` ready for ``Popen``.
     """
     cmd = ["git", "-c", "core.quotepath=false", "-C", str(cwd), *args]
-    env = {k: v for k, v in os.environ.items() if k not in _REPO_SCOPED_GIT_ENV}
+    env = {k: v for k, v in child_environ().items() if k not in _REPO_SCOPED_GIT_ENV}
     return cmd, env
 
 
@@ -745,7 +836,10 @@ def _git(
 
 
 class _GitStepError(Exception):
-    """A step of several that only count together failed; what failed is logged."""
+    """A step of several that only count together failed; what git said of it is logged.
+
+    That is also the error's text.
+    """
 
 
 def _git_step(repo: Path, env: dict[str, str], *args: str, input: str | None = None) -> str:
@@ -758,7 +852,7 @@ def _git_step(repo: Path, env: dict[str, str], *args: str, input: str | None = N
     result = _git(*no_hooks, *args, cwd=repo, env=env, input=input)
     if result.returncode != 0:
         logger.warning("git %s failed in %s: %s", " ".join(args), repo, result.stderr.strip())
-        raise _GitStepError
+        raise _GitStepError(result.stderr)
     return result.stdout
 
 
@@ -1089,6 +1183,19 @@ def _under_symlink(root: Path, rel: str) -> bool:
     return False
 
 
+def _file_id(path: Path) -> tuple[int, int] | None:
+    """Return the device and inode of the file at *path* itself, ``None`` where no file is.
+
+    They tell a file from another one put in its place, the same
+    bytes, size and dates included.  A link is not followed.
+    """
+    try:
+        status = os.lstat(path)
+    except OSError:
+        return None
+    return status.st_dev, status.st_ino
+
+
 #: The message of the stash entry a repository's merge pushed
 #: (:meth:`GitWorktreeOps.stash_if_dirty`), while that entry is the merge's
 #: to give back: what tells it from the user's entries, wherever their own
@@ -1102,11 +1209,13 @@ _merge_index_stages: dict[Path, str] = {}
 
 #: What the conflicted merge of a repository wrote, from
 #: :meth:`GitWorktreeOps.begin_conflicted_merge` until it is committed or
-#: taken back: the tree, conflict markers included, and the paths left
-#: unmerged.  Kept here because any git command of the merge agent may
-#: drop ``AUTO_MERGE``.  One merge runs per repository at a time
-#: (``repo_lock``), and each access is one dict operation.
-_conflicted_merges: dict[Path, tuple[str, list[str]]] = {}
+#: taken back: the tree, conflict markers included, the paths left
+#: unmerged and the branch the checkout was on (``None``: detached).
+#: Kept here because any git command of the merge agent may drop
+#: ``AUTO_MERGE``, and a ``git switch`` of the user's may leave the
+#: branch.  One merge runs per repository at a time (``repo_lock``), and
+#: each access is one dict operation.
+_conflicted_merges: dict[Path, tuple[str, list[str], str | None]] = {}
 
 #: How often :meth:`GitWorktreeOps._drop_stash` goes for an entry that the
 #: user's stash commands keep moving.
@@ -1293,10 +1402,11 @@ class GitWorktreeOps:
     def remove(repo: Path, wt_dir: Path) -> None:
         """Remove a worktree directory (best-effort, force).
 
-        Every caller (``discard``, ``cleanup_partial``,
-        ``_finalize_worktree``) intends permanent removal of an
-        agent-owned directory, so failures of ``git worktree remove``
-        are escalated rather than abandoned:
+        Every caller (``discard``, ``cleanup_partial``) intends
+        permanent removal of an agent-owned directory, so failures of
+        ``git worktree remove`` are escalated rather than abandoned (a
+        finished task's worktree goes through :meth:`remove_clean`,
+        which forces nothing):
 
         1. Plain ``--force`` (handles dirty/untracked content).
         2. ``--force --force`` (git requires force twice for worktrees
@@ -1342,12 +1452,91 @@ class GitWorktreeOps:
                 cwd=repo,
             )
         if result.returncode != 0:
+            if not GitWorktreeOps._is_linked_worktree(repo, wt_dir):
+                logger.error(
+                    "worktree remove failed: %s; not deleting %s, which git "
+                    "does not list as a linked worktree of %s",
+                    result.stderr.strip(), wt_dir, repo,
+                )
+                return
             logger.warning(
                 "worktree remove failed: %s; deleting directory directly",
                 result.stderr.strip(),
             )
             GitWorktreeOps._rmtree_reporting_leftovers(wt_dir)
             GitWorktreeOps.prune(repo)
+
+    @staticmethod
+    def remove_clean(repo: Path, wt_dir: Path) -> str:
+        """Remove a worktree that holds no uncommitted work; nothing is forced.
+
+        How the worktree of a finished task goes (``_finalize_worktree``).
+        Unlike :meth:`remove`, a modified or untracked file keeps the
+        worktree: ``git worktree remove`` looks for one itself right
+        before it deletes (untracked ones whatever the user's
+        ``status.showUntrackedFiles`` says), so a file written after the
+        caller's own ``git status`` is not deleted with the rest; Bash
+        and the editors take no lock.  Git also refuses a clean worktree
+        with submodules checked out, and ``--force`` would skip that
+        look for late files with the submodule rule, so such a worktree
+        goes through :meth:`_remove_moved_aside`; a worktree git
+        refuses for another reason (a locked one) is left alone.
+
+        Args:
+            repo: Git repo root path.
+            wt_dir: Worktree directory to remove.
+
+        Returns:
+            ``""`` once the directory is gone, else why it is still
+            there, in git's words.
+        """
+        if not wt_dir.exists():
+            GitWorktreeOps.prune(repo)
+            return ""
+        lock = repo_lock(repo)
+        remove = ("-c", "status.showUntrackedFiles=normal", "worktree", "remove", str(wt_dir))
+        # LC_ALL=C: the refusal is told apart by its text below.
+        result = locked_call(lock, _git, *remove, cwd=repo, env={"LC_ALL": "C"})
+        if not wt_dir.exists():
+            return ""
+        if "containing submodules" in result.stderr:
+            return locked_call(lock, GitWorktreeOps._remove_moved_aside, repo, wt_dir)
+        return f"git worktree remove failed: {result.stderr.strip()}"
+
+    @staticmethod
+    def _remove_moved_aside(repo: Path, wt_dir: Path) -> str:
+        """Remove a clean worktree git keeps only for its checked-out submodules.
+
+        The directory is found clean, moved aside in one step, looked
+        at once more there, where no path leads to it any longer, and
+        only then deleted: a file written after the first look is found
+        by the second one, which puts the worktree back.
+
+        Returns:
+            ``""`` once the worktree is gone, else what keeps it.
+        """
+        leftover = GitWorktreeOps.status_porcelain(wt_dir)
+        if leftover:
+            return leftover
+        aside = wt_dir.with_name(f"{wt_dir.name}.removing")
+        try:
+            wt_dir.rename(aside)
+        except OSError as exc:
+            return f"git worktree remove failed: {exc}"
+        # The submodules were found clean above and their git
+        # directories name the old path, so only the worktree's own
+        # files are looked at here.
+        late = _git(
+            "-c", "status.showUntrackedFiles=normal",
+            "status", "--porcelain", "--ignore-submodules=all",
+            cwd=aside,
+        )
+        if late.returncode != 0 or late.stdout.strip():
+            aside.rename(wt_dir)
+            return late.stdout.strip() or f"git status failed: {late.stderr.strip()}"
+        GitWorktreeOps._rmtree_reporting_leftovers(aside)
+        GitWorktreeOps.prune(repo)
+        return ""
 
     @staticmethod
     def _rmtree_reporting_leftovers(path: Path) -> None:
@@ -1615,14 +1804,19 @@ class GitWorktreeOps:
             The stderr string describes why the checkout failed (e.g.
             dirty working tree, missing branch, an ignored file where
             *branch* tracks one: ``--no-overwrite-ignore`` keeps git
-            from silently replacing it).  No checkout is attempted
+            from silently replacing it).  Only a local branch is
+            checked out (``git switch --no-guess``): once *branch* is
+            deleted, ``git checkout`` took a tracked file of that name
+            for a path to restore, a tag for a commit to detach
+            ``HEAD`` on and a remote's branch for one to create, and
+            reported success each time.  No checkout is attempted
             while a git operation of the user's is under way (see
             :meth:`operation_in_progress`): it would take ``HEAD`` off
             a rebase they paused.
         """
         if GitWorktreeOps.operation_in_progress(repo):
             return (False, "a merge, rebase, cherry-pick or revert is under way")
-        result = _git("checkout", "--no-overwrite-ignore", branch, cwd=repo)
+        result = _git("switch", "--no-overwrite-ignore", "--no-guess", branch, cwd=repo)
         if result.returncode == 0:
             return (True, "")
         return (False, result.stderr.strip())
@@ -1989,6 +2183,8 @@ class GitWorktreeOps:
         user_prompt: str | None = None,
         task_result: str | None = None,
         expected_head: str | None = None,
+        *,
+        on_branch: str | None,
     ) -> MergeResult:
         """Commit the staged result of a squash merge, if any.
 
@@ -2023,10 +2219,12 @@ class GitWorktreeOps:
         """
         if tree is None or GitWorktreeOps._commit_merge(
             repo, branch, tree, user_prompt=user_prompt, task_result=task_result,
-            expected_head=expected_head,
+            expected_head=expected_head, on_branch=on_branch,
         ):
             return MergeResult.SUCCESS
-        if GitWorktreeOps._undo_merge(repo, branch):
+        # Back to the commit the merge was computed onto: ``HEAD`` may name
+        # a commit of the user's by now (:meth:`_merge_commit_in_place`).
+        if GitWorktreeOps._undo_merge(repo, branch, expected_head or "HEAD", tree):
             return MergeResult.MERGE_FAILED
         return MergeResult.CONFLICT
 
@@ -2038,6 +2236,8 @@ class GitWorktreeOps:
         user_prompt: str | None = None,
         task_result: str | None = None,
         expected_head: str | None = None,
+        *,
+        on_branch: str | None,
     ) -> bool:
         """Commit *tree*, the tree a merge staged, which the caller has verified changes something.
 
@@ -2054,6 +2254,12 @@ class GitWorktreeOps:
         a hook added to the commit, where it still holds the entry of
         *tree* (``read-tree -i -m``).
 
+        *tree* was computed onto *expected_head*, on *on_branch*
+        (``None``: a detached ``HEAD``): nothing is committed once
+        ``HEAD`` names another commit or branch, and a commit that
+        still landed elsewhere is taken off again
+        (:meth:`_merge_commit_in_place`).
+
         Returns:
             Whether the merge was committed; not when git cannot read
             *tree* (``""``: it could not write the index as one).
@@ -2063,13 +2269,76 @@ class GitWorktreeOps:
         )
         committed = False
         with contextlib.suppress(_GitStepError), _own_index(repo, tree) as env:
-            if expected_head is not None and GitWorktreeOps.head_sha(repo) != expected_head:
+            if expected_head is not None and (
+                GitWorktreeOps.head_sha(repo) != expected_head
+                or GitWorktreeOps.current_branch(repo) != on_branch
+            ):
                 return False
             committed = GitWorktreeOps._git_commit(repo, msg, env=env)
+            if committed and expected_head is not None:
+                committed = GitWorktreeOps._merge_commit_in_place(
+                    repo, env, expected_head, on_branch, msg,
+                )
         if committed:
             _merge_index_stages.pop(repo, None)
             _git("read-tree", "-i", "-m", tree, "HEAD", cwd=repo)
         return committed
+
+    @staticmethod
+    def _merge_commit_in_place(
+        repo: Path, env: dict[str, str], parent: str, on_branch: str | None, message: str,
+    ) -> bool:
+        """Whether the commit git just made from the index of *env* follows *parent* on *on_branch*.
+
+        ``git commit`` commits onto whatever ``HEAD`` names as it
+        starts, and a ``git commit`` or ``git switch`` of the user's
+        takes none of the merge's locks: one that landed after the
+        caller's look at ``HEAD`` gives the merge's commit another
+        parent (its tree, computed onto *parent*, then undoes that
+        commit) or another branch.  Where the merge's commit is in
+        place is asked of *on_branch* itself, not of ``HEAD``: a hook
+        of the commit may have left it since, or made commits of its
+        own on top of it, however many.  A commit that is not in place
+        is taken off again, by its old value, only where it is the tip
+        of the ref it sits on, holds the merge's tree under *message*
+        (nothing but what the merge asked git to commit) and the log of
+        that ref says that git just made it there: a commit a hook made
+        on top of the merge's, or one with the same tree that a branch
+        held before, is not the merge's, and without that proof every
+        ref stays as it is.
+
+        Returns:
+            Whether the merge is committed where it was computed.
+
+        Raises:
+            _GitStepError: git cannot write the index of *env* as a tree.
+        """
+        made = _git_step(repo, env, "write-tree").strip()
+        target = f"refs/heads/{on_branch}" if on_branch else "HEAD"
+        placed = _git(
+            "log", "--first-parent", "--format=%T %P", f"{parent}..{target}", "--", cwd=repo,
+        )
+        if f"{made} {parent}" in placed.stdout.splitlines():
+            return True  # the tip, or the commit later ones were made on top of
+        asked = _git("stripspace", cwd=repo, input=message).stdout.strip()
+        for ref in dict.fromkeys((target, "HEAD")):
+            tip = _git(
+                "rev-parse", ref, f"{ref}^", f"{ref}^{{tree}}", f"{ref}@{{1}}", cwd=repo,
+            ).stdout.split()
+            if len(tip) == 4 and tip[2] == made and tip[3] == tip[1] and asked == _git(
+                "log", "-1", "--format=%B", tip[0], "--", cwd=repo,
+            ).stdout.strip():
+                logger.warning(
+                    "the merge was committed onto %s of %s, not onto %s of '%s'; "
+                    "taking the commit %s off again", tip[1], repo, parent, on_branch, tip[0],
+                )
+                _git("update-ref", ref, tip[1], tip[0], cwd=repo)
+                return False
+        logger.warning(
+            "the merge is not committed onto %s of '%s' in %s, and no ref says where "
+            "it is; every ref is left as it is", parent, on_branch, repo,
+        )
+        return False
 
     @staticmethod
     def squash_merge_branch(
@@ -2077,6 +2346,8 @@ class GitWorktreeOps:
         branch: str,
         user_prompt: str | None = None,
         task_result: str | None = None,
+        *,
+        onto: str | None = None,
     ) -> MergeResult:
         """Squash-merge a branch and commit the result.
 
@@ -2097,12 +2368,16 @@ class GitWorktreeOps:
                 message, or ``None``.
             task_result: The task's result summary for the merge
                 commit message, or ``None``.
+            onto: See :meth:`squash_merge`.
 
         Returns:
-            :attr:`MergeResult.SUCCESS`, :attr:`MergeResult.CONFLICT`, or
-            :attr:`MergeResult.MERGE_FAILED` when the commit failed.
+            :attr:`MergeResult.SUCCESS`, :attr:`MergeResult.CONFLICT`,
+            :attr:`MergeResult.MERGE_FAILED` when the commit failed, or
+            :attr:`MergeResult.CHECKOUT_FAILED` off *onto*.
         """
-        return GitWorktreeOps._apply_and_commit(repo, branch, None, user_prompt, task_result)
+        return GitWorktreeOps._apply_and_commit(
+            repo, branch, None, user_prompt, task_result, onto,
+        )
 
     @staticmethod
     def _apply_and_commit(
@@ -2111,12 +2386,20 @@ class GitWorktreeOps:
         baseline: str | None,
         user_prompt: str | None,
         task_result: str | None,
+        onto: str | None,
     ) -> MergeResult:
         """Apply *branch* onto HEAD (see :meth:`_apply_branch`) and commit what that staged.
 
+        *onto* is the branch the merge is for (``None``: whatever
+        ``HEAD`` is on): a checkout that is on another one, whatever
+        the ``git switch`` before said (a hook of it, or the user, may
+        have switched again), is not merged into.
+
         Returns:
             :attr:`MergeResult.SUCCESS`, :attr:`MergeResult.MERGE_FAILED`
-            when the commit failed, or :attr:`MergeResult.CONFLICT`
+            when the commit failed, :attr:`MergeResult.CHECKOUT_FAILED`
+            when the checkout is not on *onto*, or
+            :attr:`MergeResult.CONFLICT`
             with what the merge applied taken back (see
             :meth:`_undo_merge`; :meth:`_commit_merge` for a commit
             that failed and could not be reset); a merge the main
@@ -2131,15 +2414,36 @@ class GitWorktreeOps:
             logger.warning("the index of %s holds no tree; not merging %s", repo, branch)
             return MergeResult.CONFLICT
         expected_head = GitWorktreeOps.head_sha(repo)
+        on_branch = GitWorktreeOps.current_branch(repo)
+        if onto is not None and on_branch != onto:
+            logger.warning(
+                "%s is on %s, not on '%s'; not merging %s",
+                repo, f"'{on_branch}'" if on_branch else "no branch", onto, branch,
+            )
+            return MergeResult.CHECKOUT_FAILED
         try:
-            conflicted, tree = GitWorktreeOps._apply_branch(repo, branch, baseline)
+            conflicted, tree = GitWorktreeOps._apply_branch(repo, branch, baseline, expected_head)
+            if tree is None and (
+                GitWorktreeOps.current_branch(repo) != on_branch
+                or (conflicted == [] and GitWorktreeOps.head_sha(repo) != expected_head)
+            ):
+                # Nothing was applied.  A checkout that left *on_branch* (a
+                # ``git switch`` of the user's) takes no merge, and "nothing
+                # to merge" was found for *expected_head* alone.  A merge git
+                # refused on the same branch (a commit of the user's landed)
+                # stays a conflict: its retry merges onto the new commit.
+                logger.warning(
+                    "%s left %s of '%s' as %s was merged; nothing is merged",
+                    repo, expected_head, on_branch, branch,
+                )
+                return MergeResult.CHECKOUT_FAILED
             if conflicted == []:
                 return GitWorktreeOps._commit_staged_merge(
                     repo, branch, tree, user_prompt=user_prompt, task_result=task_result,
-                    expected_head=expected_head,
+                    expected_head=expected_head, on_branch=on_branch,
                 )
             if conflicted:  # operational refusals are handled at their publication boundary
-                GitWorktreeOps._undo_merge(repo, branch)
+                GitWorktreeOps._undo_merge(repo, branch, written=tree)
             return MergeResult.CONFLICT
         except BaseException:
             GitWorktreeOps._undo_if_applied(repo, branch, index_before)
@@ -2169,12 +2473,15 @@ class GitWorktreeOps:
         return result.stdout.strip() if result.returncode == 0 else None
 
     @staticmethod
-    def _undo_merge(repo: Path, branch: str) -> bool:
+    def _undo_merge(
+        repo: Path, branch: str, head: str = "HEAD", written: str | None = None,
+    ) -> bool:
         """Take back a ``merge --squash`` / ``cherry-pick --no-commit`` that ended in no commit.
 
-        The files the merge wrote go back to ``HEAD`` by git's own
+        The files the merge wrote go back to *head* by git's own
         check of each (:meth:`_move_written_files`), from the tree the
-        merge wrote: ``AUTO_MERGE``, conflict markers included, or the
+        merge wrote: *written*, or for a merge that was interrupted
+        ``AUTO_MERGE``, conflict markers included, or the
         tree of *branch* where git recorded none. Only the task's index
         entries follow: unrelated user staging stays staged. A file that no
         longer is what the merge wrote
@@ -2189,12 +2496,18 @@ class GitWorktreeOps:
         Args:
             repo: Git repo root path, with the merge applied.
             branch: The branch that was merged.
+            head: The commit the merge was applied onto.
+            written: The tree :meth:`_apply_branch` said it wrote; any
+                git command of the user's since may have dropped
+                ``AUTO_MERGE``.
 
         Returns:
             Whether the merge was taken back; when not, a warning says
             what the checkout holds.
         """
-        if GitWorktreeOps._take_back(repo, GitWorktreeOps._written_tree(repo, branch), "HEAD"):
+        if GitWorktreeOps._take_back(
+            repo, written or GitWorktreeOps._written_tree(repo, branch), head,
+        ):
             return True
         logger.warning(
             "the merge applied to %s is not taken back, or not wholly:\n%s",
@@ -2223,14 +2536,20 @@ class GitWorktreeOps:
         Returns:
             Whether files and index hold *head*.
         """
-        if GitWorktreeOps._move_written_files(repo, written, head):
-            if GitWorktreeOps._publish_index(
-                repo, written, head, source_stages=_merge_index_stages.get(repo, ""),
-            ):
-                _merge_index_stages.pop(repo, None)
-                _git("update-ref", "-d", "AUTO_MERGE", cwd=repo)
-                return True
-            GitWorktreeOps._move_written_files(repo, head, written)
+        return GitWorktreeOps._move_written_files(
+            repo, written, head,
+        ) and GitWorktreeOps._index_taken_back(repo, written, head)
+
+    @staticmethod
+    def _index_taken_back(repo: Path, written: str, head: str) -> bool:
+        """The index half of :meth:`_take_back`, run once the files hold *head* again."""
+        if GitWorktreeOps._publish_index(
+            repo, written, head, source_stages=_merge_index_stages.get(repo, ""),
+        ):
+            _merge_index_stages.pop(repo, None)
+            _git("update-ref", "-d", "AUTO_MERGE", cwd=repo)
+            return True
+        GitWorktreeOps._move_written_files(repo, head, written)
         return False
 
     @staticmethod
@@ -2266,8 +2585,16 @@ class GitWorktreeOps:
         New paths are created separately with non-forcing ``checkout-index``: an
         occupied path (including a directory populated during checkout) refuses
         creation, whether ignored or not. Unchanged paths and the live index
-        are untouched. On partial creation, take back only copies still matching
-        the prepared content, using this same non-clobbering move in reverse.
+        are untouched. Each path is created by a git of its own, whose exit
+        status alone says that it made the file, and which notes the file it
+        made in the private index (``-u``): on partial creation only those
+        copies are taken back, where the file is still the one git made (a
+        file put in its place since, with the same bytes even, is another),
+        using this same non-clobbering move in reverse. The inode of each
+        file is noted here too, as its git returns: git's stat data holds
+        none on Windows or under ``core.checkStat=minimal``, where a file of
+        the same size put in place within the same second is git's own to it
+        (one put in place before that git returned still is, there).
 
         Like git itself, modifying/deleting an existing tracked file still has
         a check-to-write window against an editor saving that same file. A failed
@@ -2292,24 +2619,33 @@ class GitWorktreeOps:
                 _git_step(repo, env, "read-tree", "-m", "-u", written, intermediate)
                 if not created:
                     return True
-                _git_step(repo, env, "read-tree", "-m", intermediate, target)
+                made: dict[str, tuple[int, int] | None] = {}
                 try:
-                    _git_step(
-                        repo, env, "checkout-index", "-u", "-z", "--stdin",
-                        input="".join(f"{path}\0" for path in created),
-                    )
+                    _git_step(repo, env, "read-tree", "-m", intermediate, target)
+                    for path in created:
+                        _git_step(repo, env, "checkout-index", "-u", "--", path)
+                        made[path] = _file_id(repo / path)
                 except BaseException:
-                    # checkout-index can create earlier paths before refusing a later
-                    # one. Take back only copies it demonstrably wrote, never the
-                    # occupied path that refused it. A changed copy stays too.
+                    # The changed files are written by now, and the caller takes nothing
+                    # back before this returns (:meth:`_apply_branch`): they go back here.
+                    # Take back only the copies git is known to have made, never the
+                    # path that refused (occupied) or was under way as a Stop landed:
+                    # the file there may hold the very bytes of the merge's and be
+                    # somebody else's. A changed or replaced copy stays too: the index
+                    # is not refreshed, so that it still describes the files git made,
+                    # and a file with another inode than the one noted, or one whose
+                    # inode could not be read, is not known to be git's.
                     if rollback:
-                        _git_step(repo, env, "update-index", "-q", "--refresh")
                         different = _git_step(
                             repo, env, "diff-files", "--name-only", "-z",
                         ).split("\0")
-                        partial = GitWorktreeOps._tree_without(
-                            repo, target, [p for p in created if p in different],
-                        )
+                        kept = [
+                            p for p in created
+                            if made.get(p) is None
+                            or p in different
+                            or _file_id(repo / p) != made[p]
+                        ]
+                        partial = GitWorktreeOps._tree_without(repo, target, kept)
                         GitWorktreeOps._move_written_files(repo, partial, written, rollback=False)
                     raise
         except _GitStepError:
@@ -2652,10 +2988,14 @@ class GitWorktreeOps:
         run and 43 helpers ran on Python 3.14.7 while the fixers ran on
         the project's 3.13.5.  uv refuses a project environment path
         that is a file ("cannot be used because expected directory but
-        found a file") in every form and never replaces it, so one
-        Python per worktree holds without reading any command; a call
-        that names the main environment (``UV_PROJECT_ENVIRONMENT``, as
-        the ``check`` script does) is unaffected.  A link to the main
+        found a file"; uv 0.13 reads such a file as a redirect, the
+        path of the environment to use, finds none at the path this
+        text makes and quotes the text: "cannot be used because no
+        `pyvenv.cfg` file was found") in every form and never replaces
+        it, so one Python per worktree holds without reading any
+        command; a call that names the main environment
+        (``UV_PROJECT_ENVIRONMENT``, as the ``check`` script does) is
+        unaffected.  A link to the main
         environment would not do: every such ``uv run`` syncs first and
         re-points the environment's editable install at the worktree.
 
@@ -2837,7 +3177,9 @@ class GitWorktreeOps:
         )
 
     @staticmethod
-    def _load_branch_config(repo: Path, branch: str, key: str) -> str | None:
+    def _load_branch_config(
+        repo: Path, branch: str, key: str, claims: dict[str, str] | None = None,
+    ) -> str | None:
         """Read ``branch.<branch>.<key>`` from git config (best-effort).
 
         Args:
@@ -2846,11 +3188,17 @@ class GitWorktreeOps:
             key: The config key set previously by
                 :meth:`_save_branch_config` (e.g. ``"kiss-original"``,
                 ``"kiss-baseline"``).
+            claims: The ``kiss-*`` settings of *branch*, for a caller
+                that has read them and must tell a failed read from a
+                missing key (:meth:`_task_settings`): the value is
+                taken from them.
 
         Returns:
             The stored value, or ``None`` when the key is absent or
             git itself failed.
         """
+        if claims is not None:
+            return claims.get(key)
         result = _git("config", "--get", f"branch.{branch}.{key}", cwd=repo)
         if result.returncode != 0:
             return None
@@ -2858,27 +3206,60 @@ class GitWorktreeOps:
         return value or None
 
     @staticmethod
-    def load_original_branch(repo: Path, branch: str) -> str | None:
+    def _task_settings(repo: Path) -> dict[str, dict[str, str]] | None:
+        """Return the ``kiss-*`` settings of every branch of *repo*, read in one git call.
+
+        What the branch of a worktree records of its task: its owner,
+        the branch and the baseline it merges onto, what it is kept
+        for.  Unlike :meth:`_load_branch_config`, a read that failed
+        (git could not start, timed out, could not parse the config) is
+        told from a setting that is not there: the reclaim of an orphan
+        acts on what is missing (no owner: nobody's; no baseline: the
+        whole branch is merged), and must not on what it could not read.
+
+        Returns:
+            ``{branch: {key: value}}``, the keys without their
+            ``branch.<branch>.`` prefix and without the empty values;
+            ``None`` when git failed (logged).
+        """
+        result = _git("config", "-z", "--get-regexp", r"^branch\..*\.kiss-[a-z-]*$", cwd=repo)
+        if result.returncode not in (0, 1):  # 1: no such setting
+            logger.warning("cannot read the settings of %s: %s", repo, result.stderr.strip())
+            return None
+        settings: dict[str, dict[str, str]] = {}
+        for record in result.stdout.split("\0"):  # ``<key>\n<value>``
+            key, _, value = record.partition("\n")
+            branch, _, name = key.removeprefix("branch.").rpartition(".")
+            if value.strip():
+                settings.setdefault(branch, {})[name] = value.strip()
+        return settings
+
+    @staticmethod
+    def load_original_branch(
+        repo: Path, branch: str, claims: dict[str, str] | None = None,
+    ) -> str | None:
         """Return the original branch stored for *branch*, or ``None``.
 
         Reciprocal of :meth:`save_original_branch`.  Used by
         :meth:`reclaim_orphaned_worktrees` to rehydrate a worktree
         whose owning agent process died before it could publish or
-        release its work.
+        release its work.  *claims*: see :meth:`_load_branch_config`.
         """
-        return GitWorktreeOps._load_branch_config(repo, branch, "kiss-original")
+        return GitWorktreeOps._load_branch_config(repo, branch, "kiss-original", claims)
 
     @staticmethod
-    def load_baseline_commit(repo: Path, branch: str) -> str | None:
+    def load_baseline_commit(
+        repo: Path, branch: str, claims: dict[str, str] | None = None,
+    ) -> str | None:
         """Return the baseline commit SHA stored for *branch*, or ``None``.
 
         Reciprocal of :meth:`save_baseline_commit`.  Used by
         :meth:`reclaim_orphaned_worktrees` to decide between
         :meth:`squash_merge_from_baseline` (baseline present) and
         :meth:`squash_merge_branch` (legacy worktree without a
-        baseline).
+        baseline).  *claims*: see :meth:`_load_branch_config`.
         """
-        return GitWorktreeOps._load_branch_config(repo, branch, "kiss-baseline")
+        return GitWorktreeOps._load_branch_config(repo, branch, "kiss-baseline", claims)
 
     @staticmethod
     def save_preserve_marker(repo: Path, branch: str) -> bool:
@@ -2936,32 +3317,51 @@ class GitWorktreeOps:
         return saved
 
     @staticmethod
-    def load_preserve_marker(repo: Path, branch: str) -> bool:
+    def load_preserve_marker(
+        repo: Path, branch: str, claims: dict[str, str] | None = None,
+    ) -> bool | None:
         """Return True when *branch* is preserved for manual review.
 
         Either the durable marker is on disk, or this process holds a
         volatile claim for *branch* because its marker write failed
-        (see :meth:`save_preserve_marker`).
+        (see :meth:`save_preserve_marker`).  ``None`` when the durable
+        marker cannot be told (:meth:`_preserve_marker_on_disk`).
+        *claims*: see :meth:`_load_branch_config`.
         """
-        if GitWorktreeOps._preserve_marker_on_disk(repo, branch):
+        if (str(repo.resolve()), branch) in _volatile_preserve_claims:
             return True
-        return (str(repo.resolve()), branch) in _volatile_preserve_claims
+        return GitWorktreeOps._preserve_marker_on_disk(repo, branch, claims)
 
     @staticmethod
-    def _preserve_marker_on_disk(repo: Path, branch: str) -> bool:
+    def _preserve_marker_on_disk(
+        repo: Path, branch: str, claims: dict[str, str] | None = None,
+    ) -> bool | None:
         """Return True when *branch*'s durable preserve marker exists.
 
         The marker file, or the ``branch.<name>.kiss-preserve`` git
-        config key earlier versions wrote.
+        config key earlier versions wrote.  False only for a marker
+        file that is verified missing: one that cannot be looked at (a
+        git dir git did not name, a ``kiss-preserve/`` this user may
+        not search) is ``None``, which the reclaim of an orphan must
+        not take for "not preserved".
 
         Args:
             repo: Git repo root path.
             branch: The worktree branch name.
+            claims: See :meth:`_load_branch_config`.
         """
-        path = GitWorktreeOps._preserve_marker_path(repo, branch)
-        if path is not None and path.exists():
+        if GitWorktreeOps._load_branch_config(repo, branch, "kiss-preserve", claims) == "1":
             return True
-        return GitWorktreeOps._load_branch_config(repo, branch, "kiss-preserve") == "1"
+        path = GitWorktreeOps._preserve_marker_path(repo, branch)
+        if path is None:
+            return None
+        try:
+            path.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError:
+            return None
+        return True
 
     @staticmethod
     def _preserve_marker_path(repo: Path, branch: str) -> Path | None:
@@ -3046,6 +3446,11 @@ class GitWorktreeOps:
         are recycled within seconds), so the owner's
         :func:`process_identity` (start time + executable) is stored
         beside it when available and :meth:`_live_peer_owner` compares both.
+        The start time is the UTC one, under ``kiss-owner-process``: the
+        ``kiss-owner-identity`` of earlier versions held it in the time
+        zone of the stamping process, which a reader in another zone
+        took for a recycled pid.  Neither version reads the other's
+        key, so each takes the other's live pid for the owner.
 
         Args:
             repo: Git repo root path.
@@ -3054,9 +3459,9 @@ class GitWorktreeOps:
         Returns:
             True if the config was saved successfully.
         """
-        identity = process_identity(os.getpid())
+        identity = process_identity(os.getpid(), utc=True)
         if identity is not None and not GitWorktreeOps._save_branch_config(
-            repo, branch, "kiss-owner-identity",
+            repo, branch, "kiss-owner-process",
             f"{os.getpid()}:{GitWorktreeOps._bounded_identity(identity)}",
             "owner identity",
         ):
@@ -3066,14 +3471,17 @@ class GitWorktreeOps:
         )
 
     @staticmethod
-    def load_owner_pid(repo: Path, branch: str) -> int | None:
+    def load_owner_pid(
+        repo: Path, branch: str, claims: dict[str, str] | None = None,
+    ) -> int | None:
         """Return the owner pid stored for *branch*, or ``None``.
 
         Reciprocal of :meth:`save_owner_pid`.  ``None`` for legacy
         worktrees created before owner tracking, or when git failed.
+        *claims*: see :meth:`_load_branch_config`.
         """
         raw = GitWorktreeOps._load_branch_config(
-            repo, branch, "kiss-owner-pid",
+            repo, branch, "kiss-owner-pid", claims,
         )
         if raw is None:
             return None
@@ -3083,7 +3491,9 @@ class GitWorktreeOps:
             return None
 
     @staticmethod
-    def _live_peer_owner(repo: Path, branch: str) -> int | None:
+    def _live_peer_owner(
+        repo: Path, branch: str, claims: dict[str, str] | None = None,
+    ) -> int | None:
         """Return the pid of another live process that stamped *branch*, else ``None``.
 
         The stamp is :meth:`save_owner_pid`'s.  This process's own pid
@@ -3102,33 +3512,39 @@ class GitWorktreeOps:
         Args:
             repo: Git repo root path.
             branch: The worktree branch name.
+            claims: See :meth:`_load_branch_config`.
 
         Returns:
             The owner's pid while that other process still runs;
             ``None`` for no stamp, this process's stamp, or a gone owner.
         """
-        owner_pid = GitWorktreeOps.load_owner_pid(repo, branch)
+        owner_pid = GitWorktreeOps.load_owner_pid(repo, branch, claims)
         if owner_pid is None or owner_pid == os.getpid() or not pid_alive(owner_pid):
             return None
-        stamped = GitWorktreeOps._load_branch_config(repo, branch, "kiss-owner-identity")
+        stamped = GitWorktreeOps._load_branch_config(
+            repo, branch, "kiss-owner-process", claims,
+        )
         prefix = f"{owner_pid}:"
         if stamped is None or not stamped.startswith(prefix):
             return owner_pid
-        current = process_identity(owner_pid)
+        current = process_identity(owner_pid, utc=True)
         bounded = GitWorktreeOps._bounded_identity
         same = current is None or bounded(current) == bounded(stamped[len(prefix):])
         return owner_pid if same else None
 
     @staticmethod
-    def load_spare_marker(repo: Path, branch: str) -> bool:
+    def load_spare_marker(
+        repo: Path, branch: str, claims: dict[str, str] | None = None,
+    ) -> bool:
         """Return True when *branch* carries a spare-worktree marker.
 
         Older releases pre-created spare worktrees (a pool) and marked
         their branches ``kiss-spare``; the orphan reclaim still
         recognises a leftover spare so it is discarded, never merged.
+        *claims*: see :meth:`_load_branch_config`.
         """
         return GitWorktreeOps._load_branch_config(
-            repo, branch, "kiss-spare",
+            repo, branch, "kiss-spare", claims,
         ) == "1"
 
     @staticmethod
@@ -3497,6 +3913,8 @@ class GitWorktreeOps:
         baseline: str | None,
         user_prompt: str | None = None,
         task_result: str | None = None,
+        *,
+        onto: str | None = None,
     ) -> MergeResult:
         """Squash-merge *branch* into HEAD, from *baseline* when one is known.
 
@@ -3511,16 +3929,23 @@ class GitWorktreeOps:
                 message, or ``None``.
             task_result: The task's result summary for the merge
                 commit message, or ``None``.
+            onto: The branch the merge is for, which the caller checked
+                out; ``None`` merges into whatever ``HEAD`` is on.  A
+                checkout found on another branch (a hook of the
+                ``git switch``, or the user, switched again) is not
+                merged into.
 
         Returns:
-            The merge outcome.
+            The merge outcome; :attr:`MergeResult.CHECKOUT_FAILED` when
+            the checkout is not on *onto*.
         """
         if baseline:
             return GitWorktreeOps.squash_merge_from_baseline(
                 repo, branch, baseline, user_prompt=user_prompt, task_result=task_result,
+                onto=onto,
             )
         return GitWorktreeOps.squash_merge_branch(
-            repo, branch, user_prompt=user_prompt, task_result=task_result,
+            repo, branch, user_prompt=user_prompt, task_result=task_result, onto=onto,
         )
 
     @staticmethod
@@ -3530,6 +3955,8 @@ class GitWorktreeOps:
         baseline: str,
         user_prompt: str | None = None,
         task_result: str | None = None,
+        *,
+        onto: str | None = None,
     ) -> MergeResult:
         """Squash-merge only the agent's changes (after baseline) into HEAD.
 
@@ -3591,10 +4018,12 @@ class GitWorktreeOps:
                 ``None``.
             task_result: The task's result summary for the merge
                 commit message, or ``None``.
+            onto: See :meth:`squash_merge`.
 
         Returns:
-            :attr:`MergeResult.SUCCESS`, :attr:`MergeResult.CONFLICT`, or
-            :attr:`MergeResult.MERGE_FAILED` when the commit failed.
+            :attr:`MergeResult.SUCCESS`, :attr:`MergeResult.CONFLICT`,
+            :attr:`MergeResult.MERGE_FAILED` when the commit failed, or
+            :attr:`MergeResult.CHECKOUT_FAILED` off *onto*.
         """
         log_result = _git(
             "rev-list",
@@ -3613,7 +4042,9 @@ class GitWorktreeOps:
         count = log_result.stdout.strip()
         if count == "0":
             return MergeResult.SUCCESS
-        return GitWorktreeOps._apply_and_commit(repo, branch, baseline, user_prompt, task_result)
+        return GitWorktreeOps._apply_and_commit(
+            repo, branch, baseline, user_prompt, task_result, onto,
+        )
 
     @staticmethod
     def merge_has_content_conflict(
@@ -3624,9 +4055,10 @@ class GitWorktreeOps:
         :meth:`squash_merge_branch` and :meth:`squash_merge_from_baseline`
         report every failed git command as :attr:`MergeResult.CONFLICT`,
         including operational failures such as a held ``index.lock``.
-        This re-checks with ``git merge-tree --write-tree``, which
-        merges in memory without touching the index or the working
-        tree, using the same merge base (*baseline* when given, as the
+        This re-checks with the merge those compute apart
+        (:meth:`_merged_tree`, an older git's fallback included), which
+        touches neither the index nor the working tree, using the same
+        merge base (*baseline* when given, as the
         cherry-pick of ``baseline..branch`` does), the same
         ``-X theirs`` choice as :meth:`squash_merge_from_baseline` and
         its rule for what that leaves (:meth:`_baseline_induced`).
@@ -3638,22 +4070,20 @@ class GitWorktreeOps:
                 the regular merge base.
 
         Returns:
-            True only when git exits 1 (merge completed with
-            conflicts) over a path the merge would not settle; False
-            when the merge is clean or git failed.
+            True only when the merge completes with conflicts over a
+            path it would not settle; False when the merge is clean or
+            git failed.
         """
-        args = ["merge-tree", "--write-tree", "--name-only", "-z"]
-        theirs: list[str] = []
-        if baseline:
-            theirs = GitWorktreeOps._theirs_option(repo, baseline)
-            args += [f"--merge-base={baseline}", *theirs]
-        result = _git(*args, "HEAD", branch, cwd=repo)
-        if result.returncode != 1:
+        head = GitWorktreeOps.head_sha(repo)
+        if head is None:
             return False
-        # ``<tree>\0<conflicted path>\0...\0\0<messages>``
-        conflicted = result.stdout.split("\0\0", 1)[0].split("\0")[1:]
-        return not (
-            baseline and theirs and conflicted
+        theirs = GitWorktreeOps._theirs_option(repo, baseline) if baseline else []
+        prepared = GitWorktreeOps._merged_tree(repo, head, branch, baseline, theirs)
+        if prepared is None:
+            return False
+        conflicted = sorted(GitWorktreeOps._index_entries(prepared[1]))
+        return bool(conflicted) and not (
+            baseline and theirs
             and GitWorktreeOps._baseline_induced(repo, branch, baseline, conflicted)
         )
 
@@ -3722,9 +4152,13 @@ class GitWorktreeOps:
 
     @staticmethod
     def _apply_branch(
-        repo: Path, branch: str, baseline: str | None,
+        repo: Path, branch: str, baseline: str | None, commit: str | None,
     ) -> tuple[list[str] | None, str | None]:
-        """Apply *branch* onto HEAD without committing.
+        """Apply *branch* onto *commit*, the ``HEAD`` the caller read, without committing.
+
+        The merge is computed onto *commit*, not onto a ``HEAD`` read
+        again here: after a ``git switch`` of the user's that one is
+        another branch's, which may hold the task's work already.
 
         Every merge, clean or conflicted, is computed apart by
         :meth:`_merged_tree`. Only its changed files are published, through
@@ -3738,13 +4172,16 @@ class GitWorktreeOps:
             branch: The task branch to merge in.
             baseline: The worktree's baseline commit SHA, or ``None`` for
                 a legacy worktree.
+            commit: The commit ``HEAD`` named as the caller looked at
+                the branch it is on, or ``None`` when it named none.
 
         Returns:
             The repository-relative paths left unmerged, and the tree
-            the merge staged for its commit.  The paths are an empty
-            list when the change applied cleanly, and the tree is then
-            ``None`` when it changes nothing; the paths are ``None``
-            on operational refusal. A filesystem/filter failure may leave
+            the merge wrote: the one it staged for its commit, or the
+            one that holds the markers of those paths.  The paths are
+            an empty list when the change applied cleanly, and the tree
+            is then ``None`` when it changes nothing; the paths are
+            ``None`` on operational refusal. A filesystem/filter failure may leave
             partially applied files (:meth:`_move_written_files`); it is
             never success. An existing git operation or unborn HEAD also
             refuses the merge without running it.
@@ -3752,11 +4189,11 @@ class GitWorktreeOps:
         if GitWorktreeOps.operation_in_progress(repo):
             logger.warning("a git operation is under way in %s; not merging %s", repo, branch)
             return None, None
-        head = _git("rev-parse", "HEAD", "HEAD^{tree}", cwd=repo)
-        if head.returncode != 0:
+        head = _git("rev-parse", f"{commit}^{{tree}}", cwd=repo)
+        if commit is None or head.returncode != 0:
             logger.warning("HEAD of %s names no commit; not merging %s", repo, branch)
             return None, None
-        commit, tree = head.stdout.split()
+        tree = head.stdout.strip()
         theirs = GitWorktreeOps._theirs_option(repo, baseline) if baseline else []
         prepared = GitWorktreeOps._merged_tree(repo, commit, branch, baseline, theirs)
         if prepared is None:
@@ -3769,10 +4206,12 @@ class GitWorktreeOps:
         if GitWorktreeOps.head_sha(repo) != commit:
             return None, None
         _merge_index_stages[repo] = stages
+        published = False
         try:
             if not GitWorktreeOps._move_written_files(repo, tree, merged):
                 _merge_index_stages.pop(repo, None)
                 return None, None
+            published = True
             if GitWorktreeOps.head_sha(repo) != commit:
                 _merge_index_stages.pop(repo, None)
                 GitWorktreeOps._move_written_files(repo, merged, tree)
@@ -3800,11 +4239,17 @@ class GitWorktreeOps:
                     "hook", "run", "--ignore-missing", "post-merge", "--", "1",
                     cwd=repo, env=hook_env,
                 )
-            return conflicted, merged if not conflicted else None
+            return conflicted, merged
         except BaseException:
             # Files can be published before either AUTO_MERGE or the live index
             # changes. The outer index-only Stop check cannot see this window.
-            GitWorktreeOps._take_back(repo, merged, commit)
+            # A publication that was cut short took back what it made itself
+            # (:meth:`_move_written_files`): a file at a path it did not create,
+            # with the task's very bytes, is not the merge's to remove.
+            if published:
+                GitWorktreeOps._take_back(repo, merged, commit)
+            else:
+                _merge_index_stages.pop(repo, None)
             raise
 
     @staticmethod
@@ -3972,7 +4417,7 @@ class GitWorktreeOps:
 
     @staticmethod
     def begin_conflicted_merge(
-        repo: Path, branch: str, baseline: str | None,
+        repo: Path, branch: str, baseline: str | None, *, onto: str | None = None,
     ) -> list[str] | None:
         """Apply *branch* onto HEAD, leaving conflicts in the tree to resolve.
 
@@ -3993,11 +4438,16 @@ class GitWorktreeOps:
             branch: The task branch to merge in.
             baseline: The worktree's baseline commit SHA, or ``None`` for
                 a legacy worktree.
+            onto: The branch the merge is for (see :meth:`squash_merge`);
+                ``None`` merges into whatever ``HEAD`` is on.
 
         Returns:
             The repository-relative paths left unmerged (the resolver's
             work list); an empty list when the merge applied cleanly
-            and is staged; ``None`` when nothing was applied: git
+            and is staged; ``None`` when nothing was applied: the
+            checkout is not on *onto* (the user switched since the
+            merge conflicted: on another branch the same merge may
+            apply cleanly, and would be committed there), git
             failed for a reason other than conflicts, the merge would
             overwrite ignored files (see :meth:`ignored_collisions`),
             the index holds unmerged entries (the user's own, or a
@@ -4010,9 +4460,19 @@ class GitWorktreeOps:
         if index_before is None:
             return None
         try:
-            conflicted = GitWorktreeOps._apply_branch(repo, branch, baseline)[0]
-            if conflicted is not None:
-                _conflicted_merges[repo] = GitWorktreeOps._written_tree(repo, branch), conflicted
+            head = GitWorktreeOps.head_sha(repo)
+            on_branch = GitWorktreeOps.current_branch(repo)
+            if onto is not None and on_branch != onto:
+                logger.warning(
+                    "%s is on %s, not on '%s'; not merging %s",
+                    repo, f"'{on_branch}'" if on_branch else "no branch", onto, branch,
+                )
+                return None
+            # The tree git computed, not the one ``AUTO_MERGE`` names: that
+            # name stays on an older merge when its lock is held.
+            conflicted, written = GitWorktreeOps._apply_branch(repo, branch, baseline, head)
+            if written is not None:
+                _conflicted_merges[repo] = written, conflicted or [], on_branch
             return conflicted
         except BaseException:
             # No resolver has worked on the merge: a file that is no longer
@@ -4027,7 +4487,9 @@ class GitWorktreeOps:
         return GitWorktreeOps._diff_name_only(repo, "--diff-filter=U")
 
     @staticmethod
-    def paths_with_conflict_markers(repo: Path, paths: list[str]) -> list[str]:
+    def paths_with_conflict_markers(
+        repo: Path, paths: list[str], tree: str | None = None,
+    ) -> list[str]:
         """Return those of *paths* whose staged content still has conflict markers.
 
         Only the ``<<<<<<<`` and ``>>>>>>>`` marker lines are checked,
@@ -4044,6 +4506,8 @@ class GitWorktreeOps:
             repo: Git repo root path.
             paths: Repository-relative paths to inspect (the files that
                 were conflicted).
+            tree: The tree to inspect instead of the index: the
+                resolution :meth:`finish_conflicted_merge` commits.
 
         Returns:
             The subset of *paths* with markers left; empty when *paths*
@@ -4052,6 +4516,7 @@ class GitWorktreeOps:
         if not paths:
             return []
         found: list[str] = []
+        prefix = f"{tree}:" if tree else ""  # git names a tree's file ``<tree>:<path>``
         try:
             sizes = GitWorktreeOps._marker_sizes(repo, paths)
             by_size: dict[int, list[str]] = {}
@@ -4059,10 +4524,10 @@ class GitWorktreeOps:
                 by_size.setdefault(sizes.get(path, 7), []).append(path)
             for size, sized in by_size.items():
                 marked = GitWorktreeOps._grep(
-                    repo, "-l", "--cached", "-e", f"^(<{{{size},}}|>{{{size},}})( |$)",
+                    repo, "-l", "-e", f"^(<{{{size},}}|>{{{size},}})( |$)", tree or "--cached",
                     "--", *(f":(literal){p}" for p in sized),
                 )
-                found += [f for f in marked.split("\0") if f]
+                found += [f.removeprefix(prefix) for f in marked.split("\0") if f]
         except _GitStepError:
             logger.warning(
                 "the check for conflict markers failed; treating %s as unresolved", paths,
@@ -4138,8 +4603,9 @@ class GitWorktreeOps:
         """Verify a resolved conflicted merge and commit it.
 
         Accepts the resolution only when HEAD is still *head_before*,
-        every path is merged, none of the originally *conflicted* files
-        still carries a marker, and the index is non-empty.  Anything
+        on the branch the merge began on, every path is merged, none of
+        the originally *conflicted* files still carries a marker in the
+        tree that is committed, and the index is non-empty.  Anything
         else is refused: an empty index means the resolver discarded the
         merge, and a moved HEAD means it committed on its own — the
         commit may hold anything (a ``git reset --hard`` followed by an
@@ -4164,15 +4630,20 @@ class GitWorktreeOps:
             still applied: the caller takes it back
             (:meth:`abort_conflicted_merge`).
         """
-        if GitWorktreeOps.head_sha(repo) != head_before:
+        info = _conflicted_merges.get(repo)
+        if info is None:
+            return MergeResult.CONFLICT
+        written, owned, on_branch = info
+        if (
+            GitWorktreeOps.head_sha(repo) != head_before
+            or GitWorktreeOps.current_branch(repo) != on_branch
+        ):
             logger.warning(
                 "conflict resolver moved HEAD of %s away from %s; refusing "
                 "the merge", repo, head_before,
             )
             return MergeResult.CONFLICT
         if GitWorktreeOps.unresolved_paths(repo):
-            return MergeResult.CONFLICT
-        if GitWorktreeOps.paths_with_conflict_markers(repo, conflicted):
             return MergeResult.CONFLICT
         if not GitWorktreeOps.has_staged_changes(repo):
             return MergeResult.CONFLICT
@@ -4181,10 +4652,6 @@ class GitWorktreeOps:
         # one found now is the resolver's (a ``git cherry-pick
         # --continue`` half-way), and ``--quit`` keeps the index.
         _git("cherry-pick", "--quit", cwd=repo)
-        info = _conflicted_merges.get(repo)
-        if info is None:
-            return MergeResult.CONFLICT
-        written, owned = info
         try:
             # Resolution owns only the paths the prepared merge changed. A user
             # can independently stage another file while the resolver works.
@@ -4201,9 +4668,13 @@ class GitWorktreeOps:
                 return MergeResult.CONFLICT
         except _GitStepError:
             return MergeResult.MERGE_FAILED
+        # Looked for in the tree that is committed, not in the index: a
+        # ``git add`` of the user's may have landed there since it was read.
+        if GitWorktreeOps.paths_with_conflict_markers(repo, conflicted, tree):
+            return MergeResult.CONFLICT
         if GitWorktreeOps._commit_merge(
             repo, branch, tree, user_prompt=user_prompt, task_result=task_result,
-            expected_head=head_before,
+            expected_head=head_before, on_branch=on_branch,
         ):
             _conflicted_merges.pop(repo, None)
             return MergeResult.SUCCESS
@@ -4217,13 +4688,21 @@ class GitWorktreeOps:
         when the merge began, see :meth:`operation_in_progress`) and
         puts the branch back on *head_before* (undoing any commit the
         resolver made on its own — see :meth:`finish_conflicted_merge`).
-        The paths the merge wrote (:meth:`begin_conflicted_merge` took
-        note of them) then go back to *head_before* whatever they hold
-        by now, since the resolver worked there, and the index with
-        them.  Every other file stays as it is, tracked or not: the
+        The paths the merge left unmerged (:meth:`begin_conflicted_merge`
+        took note of them) then go back to *head_before* whatever they
+        hold by now, since the resolver worked there, the paths it
+        wrote without a conflict where they still hold what it wrote,
+        and the index with them.  Every other file stays as it is,
+        tracked or not, and so does a cleanly written path that was
+        edited or staged since (:meth:`_head_keeping_changes`): the
         user's editor takes none of the merge's locks, and a file it
         saved during the resolution cannot be told from one the
-        resolver left behind.  What stays is logged.
+        resolver left behind.  What stays is logged.  Nothing at all is
+        touched once the checkout has left the branch the merge began
+        on (a ``git switch`` of the user's), and that branch is put
+        back by its own name and the value it was read with, not by a
+        reset of ``HEAD``: a switch that lands meanwhile would have
+        that reset rewind the other branch.
 
         Args:
             repo: Git repo root path.
@@ -4238,21 +4717,53 @@ class GitWorktreeOps:
             took its own merge back).  When not, the merge stays in
             the files and the index for the user to settle: git
             refused to write (a file changed as it looked, or one
-            appeared where the merge had deleted one).
+            appeared where the merge had deleted one), or the checkout
+            is on another branch.
         """
-        _git("cherry-pick", "--quit", cwd=repo)
         merge = _conflicted_merges.pop(repo, None)
+        if merge is not None and GitWorktreeOps.current_branch(repo) != merge[2]:
+            logger.warning(
+                "%s has left the branch its conflicted merge began on; "
+                "nothing is taken back", repo,
+            )
+            return False
+        _git("cherry-pick", "--quit", cwd=repo)
         taken_back = True
         if merge is not None:
-            written, conflicted = merge
+            written, conflicted, on_branch = merge
             head = head_before or "HEAD"
-            _git("reset", "--soft", head, cwd=repo)
-            # A path the merge deleted is none of these: a file there is not the merge's.
-            paths = GitWorktreeOps._diff_name_only(
-                repo, "--no-renames", "--diff-filter=d", head, written, "--",
+            ref = f"refs/heads/{on_branch}" if on_branch else "HEAD"
+            tip = _git("rev-parse", "--verify", "-q", ref, cwd=repo).stdout.strip()
+            put_back = not head_before or tip == head_before or (
+                tip and not _git(
+                    "update-ref", "--no-deref", ref, head_before, tip, cwd=repo,
+                ).returncode
             )
-            now = GitWorktreeOps._tree_with_files(repo, written, paths + conflicted)
-            taken_back = now is not None and GitWorktreeOps._take_back(repo, now, head)
+            if not put_back or GitWorktreeOps.current_branch(repo) != on_branch:
+                logger.warning(
+                    "%s moved as its conflicted merge was taken back; "
+                    "nothing more is taken back", repo,
+                )
+                return False
+            moved: tuple[str, str] | None = None
+            try:
+                # ``git switch`` takes the index lock before it moves ``HEAD``:
+                # held from the look at the branch until the files are back, it
+                # keeps another checkout's files from being read, and reset, as
+                # the resolver's.
+                with _locked_index(repo):
+                    if GitWorktreeOps.current_branch(repo) == on_branch:
+                        now = GitWorktreeOps._tree_with_files(repo, written, conflicted)
+                        target = GitWorktreeOps._head_keeping_changes(
+                            repo, written, head, conflicted,
+                        )
+                        if now is not None and target is not None and (
+                            GitWorktreeOps._move_written_files(repo, now, target)
+                        ):
+                            moved = now, target
+            except (OSError, _GitStepError) as exc:
+                logger.warning("cannot lock the index of %s: %s", repo, exc)
+            taken_back = moved is not None and GitWorktreeOps._index_taken_back(repo, *moved)
         kept = GitWorktreeOps.status_porcelain(repo)
         if kept != before:
             logger.warning(
@@ -4260,6 +4771,39 @@ class GitWorktreeOps:
                 "nothing more is removed, it may be the user's:\n%s", repo, kept,
             )
         return taken_back
+
+    @staticmethod
+    def _head_keeping_changes(
+        repo: Path, written: str, head: str, conflicted: list[str],
+    ) -> str | None:
+        """Return the tree a conflicted merge is taken back to: *head*, but for what changed since.
+
+        Only a path of *conflicted* was the resolver's to settle.  A
+        path the merge wrote without a conflict (tree *written*) whose
+        file or index entry is no longer what the merge wrote was
+        edited or staged since, by the user for all git can tell: it
+        keeps the merge's entry in the tree returned, so that a move
+        from the merge to that tree leaves the file and its entry alone.
+
+        Returns:
+            The id of that tree, or ``None`` when git failed (logged).
+        """
+        merged = GitWorktreeOps._diff_name_only(repo, "--no-renames", head, written, "--")
+        changed = {
+            *GitWorktreeOps._diff_name_only(repo, "--no-renames", written, "--"),
+            *GitWorktreeOps._diff_name_only(repo, "--cached", "--no-renames", written, "--"),
+        }
+        kept = [path for path in merged if path in changed and path not in conflicted]
+        try:
+            with _own_index(repo, head) as env:
+                if kept:
+                    _git_step(
+                        repo, env, "--literal-pathspecs", "reset", "-q", written,
+                        "--pathspec-from-file=-", "--pathspec-file-nul", input="\0".join(kept),
+                    )
+                return _git_step(repo, env, "write-tree").strip()
+        except _GitStepError:
+            return None
 
     @staticmethod
     def cleanup_partial(repo: Path, branch: str, wt_dir: Path) -> None:
@@ -4502,23 +5046,89 @@ class GitWorktreeOps:
             List of ``(wt_dir, branch)`` pairs in the order git
             reports them, empty on git failure.
         """
+        return [
+            (wt_dir, branch)
+            for wt_dir, branch in GitWorktreeOps._worktree_records(repo)
+            if branch is not None
+        ]
+
+    @staticmethod
+    def _worktree_records(repo: Path) -> list[tuple[Path, str | None]]:
+        """Return ``(wt_dir, branch)`` for every record of ``git worktree list``.
+
+        The first record is the main working tree (the git dir itself
+        when the repository keeps it apart from the checkout), every
+        later one a linked worktree; *branch* is ``None`` for a
+        detached or bare one.  Empty when git cannot list.
+        """
         result = _git("worktree", "list", "--porcelain", "-z", cwd=repo)
-        if result.returncode != 0:  # pragma: no cover — git failure
+        if result.returncode != 0:
             return []
-        pairs: list[tuple[Path, str]] = []
-        cur_dir: Path | None = None
-        cur_branch: str | None = None
+        records: list[tuple[Path, str | None]] = []
         for line in result.stdout.split("\0"):
             if line.startswith("worktree "):
-                if cur_dir is not None and cur_branch is not None:
-                    pairs.append((cur_dir, cur_branch))
-                cur_dir = Path(line[len("worktree "):])
-                cur_branch = None
-            elif line.startswith("branch refs/heads/"):
-                cur_branch = line[len("branch refs/heads/"):]
-        if cur_dir is not None and cur_branch is not None:
-            pairs.append((cur_dir, cur_branch))
-        return pairs
+                records.append((Path(line[len("worktree "):]), None))
+            elif line.startswith("branch refs/heads/") and records:
+                records[-1] = records[-1][0], line[len("branch refs/heads/"):]
+        return records
+
+    @staticmethod
+    def _is_linked_worktree(repo: Path, wt_dir: Path) -> bool:
+        """Whether *wt_dir* may be deleted by hand as a worktree of *repo*.
+
+        Git lists it as a linked worktree of *repo* and nothing else
+        is checked out there (:meth:`_holds_no_other_checkout`; a
+        corrupt one too: its registration outlives its ``.git`` link),
+        or lists it nowhere and it is the husk of one
+        (:meth:`_remove_husk_dirs`):
+        a ``kiss_wt-*`` directory directly under *repo*'s
+        ``.kiss-worktrees/`` that has no ``.git``.  Never the main
+        working tree, which holds the user's project or its git dir,
+        nor a checkout git does not list (a project nested in a
+        worktree, whose git dir may be kept apart), nor any directory
+        while git cannot list.
+        """
+        records = GitWorktreeOps._worktree_records(repo)
+        for index, (listed, _branch) in enumerate(records):
+            if _same_path(wt_dir, listed):
+                return index > 0 and GitWorktreeOps._holds_no_other_checkout(repo, wt_dir)
+        return (
+            bool(records)
+            and wt_dir.name.startswith(_WORKTREE_SLUG_PREFIX)
+            and _same_path(wt_dir.parent, repo / _WORKTREE_SUBDIR)
+            and not os.path.lexists(wt_dir / ".git")
+        )
+
+    @staticmethod
+    def _holds_no_other_checkout(repo: Path, wt_dir: Path) -> bool:
+        """Whether the ``.git`` of *wt_dir*, a linked worktree git lists for *repo*, is its own.
+
+        A registration outlives its directory: a worktree moved aside by
+        hand leaves its path, still listed, to another project.  No
+        ``.git`` or an empty directory is the corrupt worktree; a file
+        is its link when it names an entry of *repo*'s ``worktrees/``
+        whose ``gitdir`` names the file back.  A git dir, the link of
+        another repository and one that cannot be read are not.
+        """
+        dot_git = wt_dir / ".git"
+        if not os.path.lexists(dot_git):
+            return True
+        try:
+            if dot_git.is_dir():
+                return not dot_git.is_symlink() and not any(dot_git.iterdir())
+        except OSError:  # a directory that cannot be listed
+            return False
+        pointer = _path_in(dot_git) or ""
+        common = _git("rev-parse", "--git-common-dir", cwd=repo)
+        if not pointer.startswith("gitdir: ") or common.returncode != 0:
+            return False
+        admin = wt_dir / pointer.removeprefix("gitdir: ")
+        back = _path_in(admin / "gitdir")
+        return (
+            back is not None
+            and _same_path(admin.parent, repo / common.stdout.removesuffix("\n") / "worktrees")
+            and _same_path(admin / back, dot_git)
+        )
 
     @staticmethod
     def reclaim_orphaned_worktrees(
@@ -4613,16 +5223,22 @@ class GitWorktreeOps:
                     repo,
                 )
                 return 0
-            for wt_dir, branch in GitWorktreeOps.registered_worktrees(repo):
-                if not branch.startswith(_WORKTREE_BRANCH_PREFIX):
+            # Read once, before anything is committed or merged: a setting
+            # that could not be read is not one that is missing.
+            settings = GitWorktreeOps._task_settings(repo)
+            if settings is None:
+                return 0
+            # ``git worktree list`` reports the main working tree first:
+            # never an agent worktree, whatever its branch is called.
+            for wt_dir, branch in GitWorktreeOps._worktree_records(repo)[1:]:
+                if branch is None or not branch.startswith(_WORKTREE_BRANCH_PREFIX):
                     continue
                 if _same_path(wt_dir, repo):
-                    # ``git worktree list`` reports the main working
-                    # tree too.  A user checkout that merely sits on a
-                    # branch carrying the agent prefix (e.g. a machine
-                    # provisioned by ./sorcar-cloud from a worktree) is
-                    # not an orphan: reclaiming it would delete the
-                    # project directory.
+                    # Nor is the checkout this runs in, a linked one
+                    # that merely sits on a branch carrying the agent
+                    # prefix (e.g. a machine provisioned by
+                    # ./sorcar-cloud from a worktree): reclaiming it
+                    # would delete the project directory.
                     continue
                 if branch in excluded:
                     continue
@@ -4632,7 +5248,8 @@ class GitWorktreeOps:
                     # so this branch is only reachable on an rm-vs-
                     # iteration race with an external process.
                     continue
-                owner_pid = GitWorktreeOps._live_peer_owner(repo, branch)
+                claims = settings.get(branch, {})
+                owner_pid = GitWorktreeOps._live_peer_owner(repo, branch, claims)
                 if owner_pid is not None:
                     # Another Sorcar process (daemon vs. CLI) owns this
                     # worktree and is still alive: its task may be
@@ -4654,7 +5271,24 @@ class GitWorktreeOps:
                         wt_dir, owner_pid,
                     )
                     continue
-                if GitWorktreeOps.load_spare_marker(repo, branch):
+                preserved = GitWorktreeOps.load_preserve_marker(repo, branch, claims)
+                if preserved is not False:
+                    # The user (or the failed-task preserve path)
+                    # deliberately parked this worktree for manual
+                    # review; publishing its work here would violate
+                    # the "never silently merge unverified work"
+                    # contract.  A marker that cannot be looked at is
+                    # not one that is missing.  Checked before the
+                    # spare-marker branch, which deletes: a stale
+                    # spare flag does not outrank the marker.
+                    logger.info(
+                        "Skipping orphan-worktree reclaim of %s: branch '%s' %s",
+                        wt_dir, branch,
+                        "is marked preserve-for-review" if preserved
+                        else "may be marked preserve-for-review: its marker cannot be read",
+                    )
+                    continue
+                if GitWorktreeOps.load_spare_marker(repo, branch, claims):
                     # A pool spare of an older release (never given
                     # to a task) is contentless plumbing:
                     # discard it, never merge.  Its branch snapshots
@@ -4675,20 +5309,8 @@ class GitWorktreeOps:
                     GitWorktreeOps.cleanup_partial(repo, branch, wt_dir)
                     reclaimed += 1
                     continue
-                if GitWorktreeOps.load_preserve_marker(repo, branch):
-                    # The user (or the failed-task preserve path)
-                    # deliberately parked this worktree for manual
-                    # review; publishing its work here would violate
-                    # the "never silently merge unverified work"
-                    # contract.
-                    logger.info(
-                        "Skipping orphan-worktree reclaim of %s: "
-                        "branch '%s' is marked preserve-for-review",
-                        wt_dir, branch,
-                    )
-                    continue
                 original_branch = GitWorktreeOps.load_original_branch(
-                    repo, branch,
+                    repo, branch, claims,
                 )
                 if not original_branch:
                     # Legacy worktree without the kiss-original
@@ -4742,10 +5364,10 @@ class GitWorktreeOps:
                             wt_dir,
                         )
                         continue
-                baseline = GitWorktreeOps.load_baseline_commit(repo, branch)
+                baseline = GitWorktreeOps.load_baseline_commit(repo, branch, claims)
                 result = GitWorktreeOps.squash_merge(
                     repo, branch, baseline,
-                    task_result="Auto-merged by orphan-worktree reclaim",
+                    task_result="Auto-merged by orphan-worktree reclaim", onto=original_branch,
                 )
                 if result != MergeResult.SUCCESS:
                     logger.warning(
@@ -4788,6 +5410,9 @@ class _WorktreeCleanupOutcome(enum.Enum):
 
     COMMITTED_AND_REMOVED = "committed_and_removed"
     PRESERVED_COMMIT_FAILED = "preserved_commit_failed"
+    # Everything is committed, but git refused to remove the directory
+    # (a locked worktree).
+    PRESERVED_REMOVAL_REFUSED = "preserved_removal_refused"
 
 
 _PRECOMMIT_FIX_LINES = (

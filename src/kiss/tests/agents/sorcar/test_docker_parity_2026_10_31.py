@@ -28,10 +28,11 @@ import base64
 import functools
 import json
 import os
+import re
 import shlex
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import docker
@@ -83,6 +84,31 @@ STARTUP_FILE = (
     "unset BASH_ENV SSH_CLIENT\n"
     'case $BASH_EXECUTION_STRING in "sleep 31"*) sleep() { return 7; } ;; esac\n'
 )
+#: A program that appends to the file it is given for a few seconds, a kilobyte at a time.
+GROWING_LOG = (
+    "import sys, time\n"
+    "log = open(sys.argv[1], 'ab', 0)\n"
+    "while log.tell() < 8 << 20:\n"
+    "    log.write(bytes(1024))\n"
+    "    time.sleep(0.0002)\n"
+)
+
+
+def fetch_while_it_grows(read_bytes: Callable[[str], bytes], path: str) -> None:
+    """Fetch *path* five times while :data:`GROWING_LOG` appends to it: never past its size.
+
+    The fetch prints the file's size and opens it again for its bytes.
+    It encoded all it found then, however much had been appended
+    meanwhile and whatever the limit (audit S3-4).  A fetch no append
+    falls into returns the file; any other is refused for the one byte
+    it took too many.
+    """
+    for _ in range(5):
+        try:
+            read_bytes(path)
+        except OSError as error:
+            refused = re.search(r"fetched (\d+) of its (\d+) bytes$", str(error))
+            assert refused is not None and int(refused[1]) == int(refused[2]) + 1, error
 
 
 @pytest.fixture(scope="module")
@@ -416,6 +442,11 @@ def test_container_read_attaches_images_and_pdfs(env: DockerManager) -> None:
     )
     with pytest.raises(OSError, match="cannot read /tmp: "):
         env.read_bytes("/tmp")
+    env.Bash(
+        f"touch /tmp/growing.log; python3 -c {shlex.quote(GROWING_LOG)} /tmp/growing.log"
+        " > /dev/null 2>&1 &", "grow a log",
+    )
+    fetch_while_it_grows(env.read_bytes, "/tmp/growing.log")
 
 
 def test_fetched_bytes_reports_every_way_a_fetch_fails() -> None:

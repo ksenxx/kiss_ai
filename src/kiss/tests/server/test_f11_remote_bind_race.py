@@ -16,15 +16,19 @@ the race finds the winner's stream and joins it.  Nor does the winner's
 taking the tab over stand down a bind the daemon expects but whose
 thread has not run (``expect_bind``): only a command's unbind does.
 
-Two real daemons (``box`` and ``box2`` name the same remote daemon) and
-the local daemon's real ``RemoteTabs``; which thread takes the lock
-first is the scheduler's call, so the race is repeated on fresh tabs.
+Three real daemons (the remote ones are registered as ``box`` and
+``box2``: a machine has one entry in the registry, so a second name
+needs a second daemon) and the local daemon's real ``RemoteTabs``;
+which thread takes the lock first is the scheduler's call, so the race
+is repeated on fresh tabs.
 """
 
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
+from kiss.tests.remote_daemon import start_remote_daemon
 from kiss.tests.server.remote_tabs_probe import machine_of
 from kiss.tests.server.test_remote_tabs import RemoteTabsHarness
 
@@ -35,9 +39,13 @@ class TestConcurrentRebindsToOneMachine(RemoteTabsHarness):
     """Both binds end with the tab bound to the new machine; neither stands down."""
 
     async def test_both_binds_return_the_new_machines_stream(self) -> None:
+        other = await asyncio.to_thread(
+            start_remote_daemon, Path(self.tmpdir) / "remote2-home", password="pw-remote2",
+        )
+        self.addCleanup(other.stop)
         added = await self._ask({
             "type": "machineAction", "action": "add", "name": "box2",
-            "address": self.remote.url, "machinePassword": "pw-remote",
+            "address": other.url, "machinePassword": "pw-remote2",
         }, "machines")
         self.assertEqual(added["error"], "")
         remote_tabs = self.server._server_api.remote_tabs

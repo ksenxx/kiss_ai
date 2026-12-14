@@ -28,6 +28,28 @@ from kiss.agents.third_party_agents._google_oauth import (
 )
 
 
+def bad_segment(value: str, name: str) -> str | None:
+    """Reject *value* if it cannot safely form a single URL path segment.
+
+    Values containing a path separator or a ``..`` sequence could
+    traverse out of the intended API endpoint, so they are refused up
+    front (defense in depth on top of ``quote(value, safe="")``).
+
+    Args:
+        value: Caller-supplied identifier destined for a URL path segment.
+        name: Parameter name used in the error message.
+
+    Returns:
+        An ``{"ok": false, "error": ...}`` JSON string if *value* is
+        unsafe, otherwise None.
+    """
+    if "/" in value or "\\" in value or ".." in value:
+        return json.dumps(
+            {"ok": False, "error": f"invalid {name}: must not contain path separators or '..'"}
+        )
+    return None
+
+
 def google_auth_prompt(service: str, label: str) -> str:
     """Build the Authentication section of a Google agent's system prompt.
 

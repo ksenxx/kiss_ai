@@ -58,16 +58,15 @@ class TestSyncOnMachines(TwoDaemonsCase):
         self.addCleanup(env.undo)
         hermetic_git_env(env)
         await super().asyncSetUp()
-        # The box has a machine of its own: the sub-task must not sync it.
-        (self.remote.home / "machines.json").write_text(
-            json.dumps(
-                {
-                    "machines": [
-                        {"name": "back", "url": "https://127.0.0.1:1", "password": "", "ssh": ""},
-                    ]
-                }
-            )
+        # The box has a machine of its own besides this one, whose key adding the
+        # box registered there (without it the box refuses this machine's link):
+        # the sub-task must sync neither.
+        registry = self.remote.home / "machines.json"
+        entries = json.loads(registry.read_text())
+        entries["machines"].append(
+            {"name": "back", "url": "https://127.0.0.1:1", "password": "", "ssh": ""},
         )
+        registry.write_text(json.dumps(entries))
 
     def _clones(self) -> tuple[Path, Path, str, str]:
         """A bare origin with ``main``, clones ``mine``/``theirs``/``colleague``.

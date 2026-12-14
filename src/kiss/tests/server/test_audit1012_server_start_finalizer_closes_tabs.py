@@ -40,7 +40,7 @@ def test_stopped_start_shuts_browser_and_remote_tabs(tmp_path: Path) -> None:
     mach.save_machines([])
     remote = start_remote_daemon(tmp_path / "remote-home", password="pw-remote")
     try:
-        machine = mach.add_machine("box", remote.url, "pw-remote")
+        machine = mach.add_and_introduce("box", remote.url, "pw-remote").machine
         server = _make_server(tmp_path, "finalized", find_free_port())
         thread = _start_on_thread(server)
         browser_tabs = server._agent_server.browser_tabs

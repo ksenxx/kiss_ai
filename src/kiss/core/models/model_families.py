@@ -26,22 +26,30 @@ import os
 from collections.abc import Iterator
 from typing import Any
 
+from kiss.core.config import DEFAULT_CONFIG
 from kiss.core.context_compaction import CHARS_PER_TOKEN, OTHER_CHARS_PER_TOKEN
 from kiss.core.models.model_info import (
     BEDROCK_PREFIX,
     MODEL_INFO,
     _configured_providers,
     _is_registered_endpoint_model,
+    _loaded_model_info,
     _lookup_model_info,
     _match_openai_compatible_provider,
     _native_provider,
+    _output_price,
+    _read_my_models,
     _strip_provider_prefix,
     _strip_thinking_alias,
     _twin_key,
+    bedrock_catalog_name,
     bedrock_claude_name,
+    bedrock_model_id,
     bedrock_openai_name,
+    custom_model_config,
     get_fallback_model,
     get_model_provider,
+    is_known_model,
     registered_bedrock_model,
 )
 
@@ -79,7 +87,8 @@ SECOND_OPINION_MODELS: tuple[str, ...] = (
 """Strong models of each family, in the order a second opinion prefers them.
 
 The bare :data:`BEDROCK_PREFIX` stands for the strongest ``bedrock/``
-model the catalog registers, whose id depends on the AWS region.  It
+models the catalog registers, one of each family Bedrock serves, whose
+ids depend on the AWS region (:func:`_strong_bedrock_models`).  It
 and the two native routes before it come last: they answer only an
 installation the earlier candidates leave without a second opinion.
 """
@@ -188,8 +197,17 @@ def _asked_effort(route: str, config: dict[str, Any]) -> str | None:
     return "" if route == _OPENAI_COMPATIBLE and null_key else None
 
 
+_OWN_ENDPOINT = "MY_MODELS.json/"
+"""What the id of a model with an endpoint of its own starts with (:func:`_model_and_effort`).
+
+An id without its route holds no ``/``, so such a model equals only itself.
+"""
+
+
 def _model_and_effort(
-    model_name: str, model_config: dict[str, Any] | None = None,
+    model_name: str,
+    model_config: dict[str, Any] | None = None,
+    registered: dict[str, Any] | None = None,
 ) -> tuple[str, str]:
     """Return *model_name* as its model id without the route, and its reasoning effort.
 
@@ -202,9 +220,18 @@ def _model_and_effort(
     ``claude-opus-4-6`` and ``bedrock/us.openai.gpt-6-astra`` is
     ``gpt-6-astra``; never the catalog key it is merely priced as,
     which for a model the catalog lists under Bedrock alone is another
-    Bedrock id).  A ``MY_MODELS.json`` model with an endpoint of
-    its own keeps the whole name it is registered under: that name is
-    what its gateway serves, whatever bundled model it resembles.
+    Bedrock id).  That model is the one of the id Bedrock is sent,
+    which carries no effort suffix, an alias the catalog lists or not:
+    ``bedrock/us.openai.gpt-5.4-high`` is ``gpt-5.4``, unless
+    *model_config* names a gateway (``base_url``): that is sent the
+    name as written, less only an alias the catalog lists for that
+    very name, and is asked for that entry's effort, so a regional id
+    the catalog does not list takes neither from the ``gpt-*`` or
+    ``claude-*`` name behind it.  A
+    ``MY_MODELS.json`` model with an endpoint of its own keeps the
+    whole name it is registered under, letter for letter and behind
+    :data:`_OWN_ENDPOINT`: that name is what its gateway serves,
+    whatever bundled model or other registered name it resembles.
 
     The effort is the one the pair asks its provider for, read as the
     adapter the model factory builds for the name reads it: the one
@@ -215,28 +242,58 @@ def _model_and_effort(
     (``codex/gpt-6-astra-xhigh``): no other adapter reads the suffix, so
     ``cc/opus-xhigh`` is ``cc/opus``.  Gemini has no level above
     ``high`` and runs ``xhigh`` and ``max`` at it.
+
+    Args:
+        model_name: A model name as the catalog spells it.
+        model_config: The model configuration it runs with, if any.
+        registered: The registry as read by a caller that compares two
+            models (:func:`~kiss.core.models.model_info._read_my_models`):
+            one reading answers every question about both, so a Settings
+            edit that lands meanwhile cannot make a model differ from
+            itself.  Read here when omitted.
     """
     name = model_name.strip()
     config = model_config or {}
-    registered = _is_registered_endpoint_model(name)
-    if not registered:
+    if registered is None:
+        registered = _read_my_models()
+    own_endpoint = _is_registered_endpoint_model(name, registered)
+    if not own_endpoint:
         name = _strip_provider_prefix(name)
-        name = bedrock_claude_name(name) or bedrock_openai_name(name) or name
-    base = _strip_thinking_alias(name)
-    info = _lookup_model_info(name)
+    alias = name  # the name the catalog lists the effort under
+    bedrock = not own_endpoint and name.startswith(BEDROCK_PREFIX)
+    gateway = bedrock and "base_url" in config
+    if bedrock and not gateway:
+        # Bedrock is sent the id, which carries no effort suffix.
+        sent = BEDROCK_PREFIX + bedrock_model_id(name)
+        alias = bedrock_claude_name(name) or bedrock_openai_name(name) or name
+        name = bedrock_claude_name(sent) or bedrock_openai_name(sent) or alias
+    base = _strip_thinking_alias(name, registered)
+    if gateway:
+        # The gateway's adapter reads the alias and the level off the name as written.
+        # Its module loads the OpenAI SDK: imported on this route only, under the lock.
+        from kiss.core.models.model import import_provider_module
+
+        adapter = import_provider_module("kiss.core.models.openai_compatible_model")
+        thinking = adapter._model_thinking_level(name, registered)
+        base = bedrock_claude_name(base) or bedrock_openai_name(base) or base
+    else:
+        info = _lookup_model_info(alias, registered)
+        thinking = info.thinking if info else None
     # The factory's order: an endpoint of its own, an OpenAI-compatible vendor, a native route.
-    if registered or "base_url" in config or _match_openai_compatible_provider(name):
+    if own_endpoint or "base_url" in config or _match_openai_compatible_provider(name):
         route = _OPENAI_COMPATIBLE
     else:
         route = _native_provider(name) or ""
     effort = _asked_effort(route, config)
     if effort is None:
         suffix = name[len(base):].lstrip("-") if route == "Codex CLI" else ""
-        effort = (info.thinking if info else None) or suffix
+        effort = thinking or suffix
     effort = effort.lower()
     if route == "Gemini" and effort in ("xhigh", "max"):
         effort = "high"
-    return _twin_key(base if registered else base.rsplit("/", 1)[-1]), effort
+    if own_endpoint:
+        return _OWN_ENDPOINT + base, effort
+    return _twin_key(base.rsplit("/", 1)[-1]), effort
 
 
 def same_model_and_effort(
@@ -265,14 +322,21 @@ def same_model_and_effort(
         config_a: The model configuration *model_a* runs with, if any.
         config_b: The one *model_b* runs with, if any.
     """
-    return _model_and_effort(model_a, config_a) == _model_and_effort(model_b, config_b)
+    registered = _read_my_models()
+    return _model_and_effort(model_a, config_a, registered) == _model_and_effort(
+        model_b, config_b, registered
+    )
 
 
 EFFORT_LEVELS: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 """The reasoning efforts the catalog names (``thinking``), in ascending order."""
 
 
-def other_effort_model(model_name: str, model_config: dict[str, Any] | None = None) -> str | None:
+def other_effort_model(
+    model_name: str,
+    model_config: dict[str, Any] | None = None,
+    configured: dict[str, bool] | None = None,
+) -> str | None:
     """Return the catalog's name for *model_name*'s model at another reasoning effort.
 
     The pin left to a caller with no other family configured
@@ -288,6 +352,8 @@ def other_effort_model(model_name: str, model_config: dict[str, Any] | None = No
         model_name: The caller's model.
         model_config: The model configuration it runs with, whose
             effort outranks the catalog's.
+        configured: The providers' credentials as the caller's decision
+            read them (:func:`_available`).
 
     Returns:
         The alias, or ``None`` when the catalog lists no other effort of
@@ -303,20 +369,31 @@ def other_effort_model(model_name: str, model_config: dict[str, Any] | None = No
     }
     rank = (*EFFORT_LEVELS, effort).index(effort)
     for level in (*reversed(EFFORT_LEVELS[:rank]), *EFFORT_LEVELS[rank + 1:]):
-        if level in aliases and _available(aliases[level]):
+        if level in aliases and _available(aliases[level], configured):
             return aliases[level]
     return None
 
 
-def _available(model_name: str) -> bool:
-    """Whether *model_name* is in the catalog and its provider has a credential."""
+def _available(model_name: str, configured: dict[str, bool] | None = None) -> bool:
+    """Whether *model_name* is in the catalog and its provider has a credential.
+
+    Args:
+        model_name: A model name as the catalog spells it.
+        configured: The providers' credentials as read once by a caller
+            that decides among several models
+            (:func:`~kiss.core.models.model_info._configured_providers`,
+            which searches for both CLIs and the AWS credentials on every
+            call); read here when omitted.
+    """
     if _lookup_model_info(model_name) is None:
         return False
     try:
         provider = get_model_provider(model_name)
     except Exception:
         return False
-    return bool(_configured_providers().get(provider))
+    if configured is None:
+        configured = _configured_providers()
+    return bool(configured.get(provider))
 
 
 def other_family_model(model_name: str) -> str | None:
@@ -334,13 +411,55 @@ def other_family_model(model_name: str) -> str | None:
     return next((model for model in _strong_models() if family_of(model) != family), None)
 
 
-def _strong_models() -> Iterator[str]:
-    """Yield the :data:`SECOND_OPINION_MODELS` whose provider is configured, in their order."""
+def _strong_models(configured: dict[str, bool] | None = None) -> Iterator[str]:
+    """Yield the :data:`SECOND_OPINION_MODELS` whose provider is configured, in their order.
+
+    Args:
+        configured: The providers' credentials as the caller's decision
+            read them (:func:`_available`); read here, once, when omitted.
+    """
+    if configured is None:
+        configured = _configured_providers()
     for candidate in SECOND_OPINION_MODELS:
-        if candidate == BEDROCK_PREFIX:
-            candidate = registered_bedrock_model(cheapest=False) or candidate
-        if _available(candidate):
-            yield candidate
+        models = _strong_bedrock_models() if candidate == BEDROCK_PREFIX else (candidate,)
+        for model in models:
+            if _available(model, configured):
+                yield model
+
+
+def _strong_bedrock_models() -> Iterator[str]:
+    """Yield the ``bedrock/`` models :data:`BEDROCK_PREFIX` stands for, the default one first.
+
+    The default (:func:`~kiss.core.models.model_info.registered_bedrock_model`)
+    is a Claude model wherever the registry has one, and Bedrock serves
+    GPT models as well: a caller of the default's family is left the
+    strongest registered model of the other one (:func:`_bedrock_rank`;
+    an effort alias is no model of its own).  A registry without a
+    ``bedrock/`` model yields the bare prefix, which is no model.
+    """
+    default = registered_bedrock_model(cheapest=False) or BEDROCK_PREFIX
+    yield default
+    registered = _read_my_models()
+    others = [
+        name
+        for name, info in MODEL_INFO.items()
+        if name.startswith(BEDROCK_PREFIX)
+        and info.is_generation_supported
+        and not info.alias_of
+        and not same_family(name, default)
+        and _loaded_model_info(name, registered) is not None
+    ]
+    yield from sorted(others, key=_bedrock_rank)[-1:]
+
+
+def _bedrock_rank(name: str) -> tuple[float, float]:
+    """Return what ranks the ``bedrock/`` id *name* among the ids of its family.
+
+    The model of the highest list price is the strongest, as for a
+    default the registry lacks the preferred model of, and the cheapest
+    id of a model (its ``global.`` profile) is the one to call.
+    """
+    return _output_price(bedrock_catalog_name(name) or name), -_output_price(name)
 
 
 def other_worker_model(
@@ -373,17 +492,34 @@ def other_worker_model(
     Returns:
         The model name, or ``None`` when nothing configured differs.
     """
-    family = family_of(model_name)
-    candidates = (
-        other_family_model(model_name),
-        other_effort_model(model_name, model_config),
-        *(model for model in _strong_models() if family_of(model) == family),
-    )
-    for candidate in candidates:
+    for candidate in _other_workers(model_name, model_config):
         config = model_config if pin_config is None and candidate == model_name else pin_config
-        if candidate and not same_model_and_effort(model_name, candidate, model_config, config):
+        if not same_model_and_effort(model_name, candidate, model_config, config):
             return candidate
     return None
+
+
+def _other_workers(model_name: str, model_config: dict[str, Any] | None) -> Iterator[str]:
+    """Yield the pins :func:`other_worker_model` chooses among, the preferred one first.
+
+    One reading of the providers' credentials and one pass over the
+    strong models serve the whole choice, and each pin is worked out
+    only when the ones before it were turned down.
+    """
+    family = family_of(model_name)
+    configured = _configured_providers()
+    strong = _strong_models(configured)
+    own_family = []
+    for model in strong:
+        if family_of(model) != family:
+            yield model
+            break
+        own_family.append(model)
+    other_effort = other_effort_model(model_name, model_config, configured)
+    if other_effort:
+        yield other_effort
+    yield from own_family
+    yield from (model for model in strong if family_of(model) == family)
 
 
 def fallback_of_another_family(model_name: str) -> str | None:
@@ -406,6 +542,78 @@ def fallback_of_another_family(model_name: str) -> str | None:
     if declared and not same_family(declared, model_name):
         return declared
     return other_family_model(model_name) or declared
+
+
+def _names_of_the_model(model_name: str) -> set[str]:
+    """Return the names *model_name*'s model goes by, route and effort aside.
+
+    Its own, and the one of the OpenRouter route the catalog names for
+    it (``openrouter_fallback``), which may be spelled otherwise:
+    ``gpt-4.1-2025-04-14`` is ``openrouter/openai/gpt-4.1``.
+    """
+    info = _lookup_model_info(_strip_thinking_alias(model_name))
+    twin = info.openrouter_fallback if info is not None else None
+    return {_model_and_effort(name)[0] for name in (model_name, twin) if name}
+
+
+def own_endpoint(model_name: str) -> dict[str, Any] | None:
+    """Return the endpoint configuration *model_name* has of its own, if any.
+
+    That is what the task runner gives a task started on the model: the
+    ``base_url``, key and headers of its ``MY_MODELS.json`` entry
+    (:func:`custom_model_config`), else those of the settings' custom
+    endpoint when *model_name* is that endpoint's model (the picker's
+    ``custom/...`` row, which the registry prices).
+
+    Args:
+        model_name: A model name as the picker lists it.
+
+    Returns:
+        The ``model_config`` keys of the endpoint, or ``None`` when the
+        model runs at its catalog provider.
+    """
+    own = custom_model_config(model_name)
+    if own is not None:
+        return own
+    from kiss.core.user_config import build_model_config, get_custom_model_entry, load_config
+
+    cfg = load_config()
+    entry = get_custom_model_entry(cfg)
+    if entry is not None and entry["name"] == model_name and is_known_model(model_name):
+        return build_model_config(cfg)
+    return None
+
+
+def refusal_fallback_model(model_name: str) -> str | None:
+    """Return the model the settings name for a request *model_name* refused, when it can run.
+
+    A content filter, a safety refusal or a request the provider rejects
+    as flagged is the vendor's policy, so the run continues on the model
+    the user chose for that case: ``Config.refusal_fallback_model``, the
+    Settings sheet's "Fallback model on a content-policy refusal" or, in
+    a run of a project's chat, the project's own (read through the run's
+    ``Config`` overlay).  It is no way out when it is the refusing model
+    itself, by whatever route and at whatever effort, or when it cannot
+    run an agent: its catalog or registry entry says it calls no tools,
+    or it has neither an endpoint of its own (:func:`own_endpoint`) nor
+    a provider with a credential (the picker lists neither kind).
+
+    Args:
+        model_name: The model that refused.
+
+    Returns:
+        The configured model, or ``None`` when the caller is left with
+        the fail-over of every failure a family shares
+        (:func:`fallback_of_another_family`).
+    """
+    configured = DEFAULT_CONFIG.refusal_fallback_model.strip()
+    if not configured or _names_of_the_model(configured) & _names_of_the_model(model_name):
+        return None
+    info = _lookup_model_info(configured)
+    if info is not None and not info.is_function_calling_supported:
+        return None
+    runs = _available(_strip_provider_prefix(configured)) or own_endpoint(configured) is not None
+    return configured if runs else None
 
 
 PIN_TASK_MODEL_ENV = "KISS_PIN_TASK_MODEL"

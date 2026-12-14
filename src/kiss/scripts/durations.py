@@ -23,6 +23,10 @@ from pathlib import Path
 
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.kiss_tmp import kiss_tmp_dir
+from kiss.core.utils import atomic_write_text, read_bytes_waiting_for_writer
+
+LOCK_TIMEOUT = 5.0
+"""Seconds :func:`record_durations` waits for another session's merge (milliseconds of work)."""
 
 
 def durations_path() -> Path:
@@ -46,10 +50,12 @@ def load_durations(path: Path) -> dict[str, float]:
     The file is shared by every checkout on the machine, so what is not a
     duration there is left out rather than raised: a file that is no JSON
     object, and a value that is no finite, non-negative number (every JSON
-    number is read as a float).
+    number is read as a float).  Nor is it waited for: a named pipe at
+    *path*, which a plain ``open`` never returns from, reads as no file.
     """
     try:
-        data = json.loads(path.read_text(encoding="utf-8"), parse_int=float)
+        text = read_bytes_waiting_for_writer(path, regular_only=True).decode("utf-8")
+        data = json.loads(text, parse_int=float)
     except (OSError, ValueError):
         return {}
     if not isinstance(data, dict):
@@ -68,18 +74,22 @@ def record_durations(path: Path, durations: dict[str, float]) -> None:
     (:func:`~kiss.core.file_lock.exclusive_file_lock`, which works on
     every platform), since the splits of one ``run_commands_parallel``
     call finish together; the latest run of a file replaces its earlier
-    figure.
+    figure.  The figures only balance later splits, so a lock that a
+    stalled session still holds after :data:`LOCK_TIMEOUT` seconds is
+    not waited for any longer.
 
     Args:
         path: The JSON file (:func:`durations_path`); created with its directory.
         durations: What a session measured, by ``src/kiss/tests/...`` path.
+
+    Raises:
+        TimeoutError: Another session held the lock for :data:`LOCK_TIMEOUT`
+            seconds; nothing was written.
     """
     if not durations:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    with exclusive_file_lock(path.with_suffix(".lock")):
+    with exclusive_file_lock(path.with_suffix(".lock"), timeout=LOCK_TIMEOUT):
         known = load_durations(path)
         known.update({key: round(seconds, 3) for key, seconds in durations.items()})
-        staged = path.with_suffix(".tmp")
-        staged.write_text(json.dumps(known, sort_keys=True, indent=0), encoding="utf-8")
-        os.replace(staged, path)
+        atomic_write_text(path, json.dumps(known, sort_keys=True, indent=0), create_mode=0o666)

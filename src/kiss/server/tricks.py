@@ -56,6 +56,10 @@ _MARKDOWN_ESCAPE = re.compile(r"\\([\\`*_{}\[\]()#+\-.!<>|~\"'$%&,/:;=?@^])")
 _MARKDOWN_ESCAPABLE_BACKSLASH = re.compile(
     r"\\(?=[\\`*_{}\[\]()#+\-.!<>|~\"'$%&,/:;=?@^])"
 )
+# A bare ``##`` that ends the file without a newline is text to the reader
+# (``^##\s+`` needs the whitespace) but a heading once a rewrite puts a
+# newline behind it; spelled ``\##`` it stays the text it was.
+_UNTERMINATED_BARE_HEADING = re.compile(r"^##\Z", re.MULTILINE)
 # The most seconds an add, edit or delete waits for the lock on the
 # sidecar ``MY_INJECTION.lock`` that serialises their read-check-rewrite.
 # The daemon runs client commands on a thread pool and every process
@@ -246,6 +250,21 @@ def _read_my_injection(verb: str, held: ExitStack | None = None) -> tuple[Path, 
         raise _TrickError(f"~/{HOME_DIR}/MY_INJECTION.md is not UTF-8 text") from None
 
 
+def _keep_last_body(text: str) -> str:
+    """Return *text* as a rewrite may put a newline behind it.
+
+    A bare ``##`` that ends *text* without a newline is the last line of
+    its last section, and a heading once a newline follows it.  In a
+    ``## Trick`` section it is spelled ``\\##``
+    (:data:`_UNTERMINATED_BARE_HEADING`): the promptlet stays the one the
+    panel shows.  Any other text comes back as it is.
+    """
+    sections = _split_sections(text)[1]
+    if not sections or not _parse_trick_sections(sections[-1]):
+        return text
+    return _UNTERMINATED_BARE_HEADING.sub(r"\\##", text)
+
+
 def delete_my_injection_trick(text: str) -> str | None:
     """Remove the ``## Trick`` section(s) whose body is *text* from ``$KISS_HOME/MY_INJECTION.md``.
 
@@ -291,7 +310,7 @@ def delete_my_injection_trick(text: str) -> str | None:
             return f"That promptlet is not in ~/{HOME_DIR}/MY_INJECTION.md"
         # Trailing blank lines belonged to the dropped section's spacing;
         # one newline keeps add/delete cycles from growing the file.
-        rest = "".join(kept)
+        rest = _keep_last_body("".join(kept))
         rest = rest.rstrip("\n") + "\n" if rest.strip() else ""
         # Atomic: readers (panel, completions, bootstrap) take no lock
         # and must never observe a truncated file.
@@ -422,7 +441,8 @@ def append_my_injection_trick(text: str) -> str | None:
         # Atomic like the delete and edit rewrites: readers (panel,
         # completions, bootstrap) take no lock and must never observe
         # a cut body.
-        atomic_write_text(user_path, existing + separator + "\n" + _section_text(body) + "\n")
+        kept = _keep_last_body(existing)
+        atomic_write_text(user_path, kept + separator + "\n" + _section_text(body) + "\n")
     return None
 
 

@@ -12,20 +12,30 @@ supported ``KISS_SLACK_BASE_URL`` setting.
 
 from __future__ import annotations
 
+import json
 import sys
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs
 
 import pytest
 
-from kiss.agents.third_party_agents._channel_agent_utils import ChannelRunner
+from kiss.agents.third_party_agents import _kiss_web_launcher
+from kiss.agents.third_party_agents._channel_agent_utils import (
+    ChannelRunner,
+    default_channel_state,
+    save_channel_state,
+)
 from kiss.agents.third_party_agents.irc.irc_sea import IRCChannelBackend
 from kiss.agents.third_party_agents.slack.slack_sea import (
     SlackChannelBackend,
     _save_token,
     main,
 )
+from kiss.tests.agents.third_party_agents.recording_daemon import serve_recording_daemon
 from kiss.tests.agents.third_party_agents.recording_http import RecordingServer, recording_server
 from kiss.tests.agents.third_party_agents.slack_invalid_auth import (
     InvalidAuthHandler,
@@ -34,6 +44,7 @@ from kiss.tests.agents.third_party_agents.slack_invalid_auth import (
 
 BOT_USER_ID = "U_BOT"
 PARENT_TS = "1234.5678"
+CHANNEL_ID = "C0AKYSNLB7W"
 
 
 class _SlackThreadApiHandler(InvalidAuthHandler):
@@ -80,6 +91,50 @@ def _connected_slack_runner(
 def _replies_paths(server: RecordingServer) -> list[str]:
     """Return the recorded request paths other than the connect-time ``auth.test``."""
     return [r["path"] for r in server.requests if r["path"] != "/api/auth.test"]
+
+
+class _ShortPageSlack(_SlackThreadApiHandler):
+    """Slack for one channel whose thread pages are cut short of the limit asked for.
+
+    ``conversations.history`` serves ``history``.  ``conversations.replies``
+    serves the parent and, of its replies in ``threads`` (oldest first), at
+    most ``page_cap`` from ``oldest`` on that come after ``cursor``; while more
+    are left, ``next_cursor`` is the ``ts`` of the last one served, the way
+    Slack documents a page it cut short.  Every other call but ``auth.test``
+    is answered ``ok``, and the arguments of each (a form, or the JSON of
+    ``chat.postMessage``) are recorded as its ``body``.
+    """
+
+    history: list[dict[str, Any]] = []
+    threads: dict[str, list[dict[str, Any]]] = {}
+    page_cap = 15
+
+    def _respond(self) -> None:
+        method = slack_method(self.path)
+        if method == "auth.test":
+            super()._respond()
+            return
+        raw = self._read_raw().decode()
+        args = {key: values[0] for key, values in parse_qs(raw).items()}
+        if raw.startswith("{"):
+            args = json.loads(raw)
+        self.record_request(args)
+        body: dict[str, Any] = {"ok": True}
+        if method == "conversations.history":
+            body["messages"] = self.history
+        elif method == "conversations.replies":
+            oldest, after = float(args["oldest"]), float(args.get("cursor") or 0)
+            unread = [
+                reply
+                for reply in self.threads[args["ts"]]
+                if float(reply["ts"]) >= oldest and float(reply["ts"]) > after
+            ]
+            page = unread[: self.page_cap]
+            more = len(unread) > len(page)
+            body["messages"] = [{"user": "U_HUMAN", "ts": args["ts"], "text": "parent"}, *page]
+            body["has_more"] = more
+            body["response_metadata"] = {"next_cursor": page[-1]["ts"] if more else ""}
+        self._json(200, body)
 
 
 class TestRunOnceConnectFailure:
@@ -160,6 +215,61 @@ class TestHasBotReply:
             msg = {"ts": PARENT_TS, "reply_count": 1, "user": "U_HUMAN"}
             assert poller._has_bot_reply("C_TEST", msg) is False
             assert _replies_paths(server) == ["/api/conversations.replies"]
+
+
+class TestThreadPagesCutShort:
+    """A tick against a Slack that cuts its ``conversations.replies`` pages short."""
+
+    def test_replies_past_a_short_page_are_read(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """A page of fewer replies than asked for that names a next page is not the thread's end.
+
+        One tick through the real Slack backend: a message whose thread has
+        the bot's answer on its second page is not answered again, and a
+        follow-up behind a first page of nothing but bot posts is answered.
+        """
+        progress = [
+            {"user": BOT_USER_ID, "ts": f"{at}.000000", "text": "working"} for at in range(102, 117)
+        ]
+        chatter = [{"user": "U_ANN", "ts": f"{at}.000000", "text": "+1"} for at in range(201, 216)]
+        question = {"user": "U_HUMAN", "ts": "200.000000", "text": "question", "reply_count": 16}
+        served: dict[str, Any] = {
+            "history": [question],
+            "threads": {
+                "100.000000": [*progress, {"user": "U_HUMAN", "ts": "150.000000", "text": "more"}],
+                "200.000000": [*chatter, {"user": BOT_USER_ID, "ts": "216.000000", "text": "done"}],
+            },
+        }
+        state_path = tmp_path / "state.json"
+        state = default_channel_state()
+        state["cursor"] = "151.000000"
+        state["threads"]["100.000000"] = {
+            "chat_id": "c1",
+            "last_reply_ts": "101.000000",
+            "updated_at": time.time(),
+        }
+        save_channel_state(state_path, state)
+        with (
+            recording_server(type("_Handler", (_ShortPageSlack,), served)) as server,
+            serve_recording_daemon(
+                _kiss_web_launcher, "_ENDPOINT_FILE_OVERRIDE", text="continued", chat_id="c1"
+            ) as daemon,
+        ):
+            monkeypatch.setenv("KISS_SLACK_BASE_URL", server.base_url)
+            _save_token("xoxb-thread-test")
+            runner = ChannelRunner(
+                backend=SlackChannelBackend(),
+                channel_name=CHANNEL_ID,
+                agent_name="test",
+                state_path=state_path,
+            )
+            assert runner.run_once() == 1
+            assert daemon.launched_prompts == ["more"]
+        posted = [r["body"] for r in server.requests if r["path"] == "/api/chat.postMessage"]
+        assert [(post["thread_ts"], post["text"]) for post in posted] == [
+            ("100.000000", "continued")
+        ]
 
 
 class TestCLIOneShotMode:

@@ -13,7 +13,9 @@
 // * a pick of one of the machine's directories is checked by a listDir
 //   carrying `machine` and then sent as setWorkDir with `machine`: this
 //   client's own working directory is untouched and the drop-down
-//   follows the daemon's `set` reply (or reports its error);
+//   follows the daemon's `set` reply (or reports its error); a task
+//   sent meanwhile waits for that reply, and goes to the folder the
+//   machine took;
 // * "Choose ..." for a machine opens the in-page folder picker on the
 //   machine's folders; the pick goes to the machine;
 // * the daemon's tabMachine binding (a chat of the machine opened from
@@ -40,7 +42,13 @@ const {
   pick,
   errorNotifications,
 } = require('./workdir_helpers');
-const {pickMachine} = require('./simplify2_harness');
+const {
+  pickMachine,
+  typeInto,
+  click,
+  recordTimers,
+  fireTimers,
+} = require('./simplify2_harness');
 
 const NOW = Date.now() / 1000;
 const LOCAL_RECENTS = [
@@ -83,6 +91,30 @@ function boot() {
   send(made.win, {type: 'machines', machines: MACHINES, checkedAt: 1});
   made.posted.length = 0;
   return made;
+}
+
+/** Type *text* in the composer and press Send. */
+function pressSend(win, text) {
+  typeInto(win, byId(win, 'task-input'), text);
+  click(win, byId(win, 'send-btn'));
+}
+
+/** Where each task sent so far runs: its machine and its folder there. */
+function submits(posted) {
+  return msgs(posted, 'submit').map(m => [m.machine, m.machineWorkDir]);
+}
+
+/**
+ * The daemon's answer to the last setWorkDir sent: gpu-box works in
+ * *dir* now (the folder it was asked to take, or the one it kept).
+ */
+function answerSet(win, posted, dir) {
+  send(win, {
+    ...BOX_DIRS,
+    workDir: dir,
+    set: true,
+    token: msgs(posted, 'setWorkDir').pop().token,
+  });
 }
 
 function testAMachinePickListsTheMachinesDirectories() {
@@ -176,7 +208,12 @@ function testAPickOnTheMachineGoesToTheMachine() {
     entries: [],
   });
   assertJsonEqual(msgs(posted, 'setWorkDir'), [
-    {workDir: '/srv/other', machine: 'gpu-box', type: 'setWorkDir'},
+    {
+      workDir: '/srv/other',
+      machine: 'gpu-box',
+      token: 'workdir:2',
+      type: 'setWorkDir',
+    },
   ]);
   assert.strictEqual(
     currentDir(win),
@@ -191,6 +228,7 @@ function testAPickOnTheMachineGoesToTheMachine() {
       {path: '/srv/proj', ts: NOW},
     ],
     set: true,
+    token: 'workdir:2',
   });
   assert.deepStrictEqual(optionLabels(win), [
     '/srv/other',
@@ -284,9 +322,25 @@ function testChooseOnTheMachineBrowsesItsFolders() {
     .dispatchEvent(new win.MouseEvent('click', {bubbles: true}));
   // A listed folder needs no second check: the pick goes to the machine.
   assertJsonEqual(msgs(posted, 'setWorkDir'), [
-    {workDir: '/srv/proj/sub', machine: 'gpu-box', type: 'setWorkDir'},
+    {
+      workDir: '/srv/proj/sub',
+      machine: 'gpu-box',
+      token: 'workdir:1',
+      type: 'setWorkDir',
+    },
   ]);
   assert.ok(picker.hidden, 'the picker closed on the pick');
+  // Audit 2026-12-13 (W4-1): a task sent now waits for the machine's
+  // word on the folder, as one sent behind a pick of the drop-down.
+  pressSend(win, 'train');
+  assert.deepStrictEqual(
+    submits(posted),
+    [],
+    'BUG - the task left for the folder the machine is leaving',
+  );
+  answerSet(win, posted, '/srv/proj/sub');
+  assert.deepStrictEqual(submits(posted), [['gpu-box', '/srv/proj/sub']]);
+  send(win, {type: 'task_done', tabId: win._testApi.getActiveTabId()});
   // A typed folder is listed on the machine first, then picked.
   pick(win, CHOOSE);
   const input = picker.querySelector('.folder-picker-input');
@@ -541,6 +595,112 @@ function testAFolderCheckInFlightIsItsMachinesOwn() {
   assert.strictEqual(currentDir(win), '/work/ws');
 }
 
+// Audit 2026-12-13 (W4-1): a folder picked on a machine is the
+// machine's once its daemon says so (the `set` answer to the
+// setWorkDir).  A task sent before that went out when the folder was
+// listed, naming the folder the machine was leaving.
+function testATaskWaitsForTheMachineToTakeTheFolder() {
+  const left = 'BUG - the task left for the folder the machine is leaving';
+  // Sent while the machine lists the folder.
+  let {win, posted} = boot();
+  const check = pickOnTheBox(win, posted);
+  pressSend(win, 'train');
+  listed(win, check, '/srv/other');
+  assert.deepStrictEqual(submits(posted), [], left);
+  // What the machine says of its folders when asked is not its word
+  // on the pick.
+  send(win, BOX_DIRS);
+  assert.deepStrictEqual(submits(posted), []);
+  answerSet(win, posted, '/srv/other');
+  assert.deepStrictEqual(submits(posted), [['gpu-box', '/srv/other']]);
+  assert.strictEqual(byId(win, 'task-input').value, '');
+
+  // Sent once the folder is listed, before the machine took it.
+  ({win, posted} = boot());
+  listed(win, pickOnTheBox(win, posted), '/srv/other');
+  pressSend(win, 'train');
+  assert.deepStrictEqual(submits(posted), [], left);
+  answerSet(win, posted, '/srv/other');
+  assert.deepStrictEqual(submits(posted), [['gpu-box', '/srv/other']]);
+
+  // The machine kept its folder (it could not record the new one):
+  // that is said, and the prompt stays in the box, the user's to send.
+  ({win, posted} = boot());
+  listed(win, pickOnTheBox(win, posted), '/srv/other');
+  pressSend(win, 'train');
+  answerSet(win, posted, '/srv/proj');
+  assert.deepStrictEqual(submits(posted), [], left);
+  assert.deepStrictEqual(
+    errorNotifications(win).map(t =>
+      t.includes(
+        "gpu-box did not take the folder '/srv/other': the working directory is unchanged.",
+      ),
+    ),
+    [true],
+  );
+  assert.strictEqual(byId(win, 'task-input').value, 'train');
+  click(win, byId(win, 'send-btn'));
+  assert.deepStrictEqual(submits(posted), [['gpu-box', '/srv/proj']]);
+
+  // So it does when the machine could not be asked.
+  ({win, posted} = boot());
+  listed(win, pickOnTheBox(win, posted), '/srv/other');
+  pressSend(win, 'train');
+  send(win, {
+    ...BOX_DIRS,
+    workDir: '',
+    recentWorkDirs: [],
+    set: true,
+    token: msgs(posted, 'setWorkDir').pop().token,
+    error: 'gpu-box: down',
+  });
+  assert.deepStrictEqual(submits(posted), [], left);
+  assert.strictEqual(errorNotifications(win).length, 1);
+  assert.strictEqual(byId(win, 'task-input').value, 'train');
+
+  // A newer pick supersedes the one the machine is taking: the answer
+  // to the older one sends nothing, the answer to the newer one does.
+  ({win, posted} = boot());
+  pickMachine(win, 'gpu-box');
+  send(win, {
+    ...BOX_DIRS,
+    recentWorkDirs: BOX_DIRS.recentWorkDirs.concat([
+      {path: '/srv/third', ts: NOW - 80},
+    ]),
+  });
+  pick(win, '/srv/other');
+  listed(win, msgs(posted, 'listDir').pop(), '/srv/other');
+  const older = msgs(posted, 'setWorkDir').pop().token;
+  pick(win, '/srv/third');
+  pressSend(win, 'train');
+  send(win, {...BOX_DIRS, workDir: '/srv/other', set: true, token: older});
+  listed(win, msgs(posted, 'listDir').pop(), '/srv/third');
+  assert.deepStrictEqual(submits(posted), [], left);
+  answerSet(win, posted, '/srv/third');
+  assert.deepStrictEqual(submits(posted), [['gpu-box', '/srv/third']]);
+
+  // The machine's word does not come: the wait is given up after ten
+  // seconds, which is said; the answer that comes late moves the
+  // drop-down and sends nothing.
+  ({win, posted} = boot());
+  const timers = recordTimers(win, 10000);
+  listed(win, pickOnTheBox(win, posted), '/srv/other');
+  pressSend(win, 'train');
+  fireTimers(timers);
+  assert.deepStrictEqual(
+    errorNotifications(win).map(t =>
+      t.includes(
+        "No answer about the folder '/srv/other': the working directory is unchanged.",
+      ),
+    ),
+    [true],
+  );
+  answerSet(win, posted, '/srv/other');
+  assert.strictEqual(currentDir(win), '/srv/other');
+  assert.deepStrictEqual(submits(posted), [], left);
+  assert.strictEqual(byId(win, 'task-input').value, 'train');
+}
+
 const tests = [
   [
     "a machine pick lists the machine's directories",
@@ -573,6 +733,10 @@ const tests = [
   [
     "a folder check in flight is its machine's own: a project the chat joins, and a pick for the chat here once it has left that project, leave the machine's pick alone, and a pick there this chat's",
     testAFolderCheckInFlightIsItsMachinesOwn,
+  ],
+  [
+    'a task sent while a machine takes a folder waits for its word, and goes to that folder',
+    testATaskWaitsForTheMachineToTakeTheFolder,
   ],
 ];
 

@@ -471,6 +471,7 @@ class TestConcurrentApiKeySave(unittest.TestCase):
 
     def test_all_keys_persist_under_the_lock(self) -> None:
         """Twenty threads saving distinct keys must all persist."""
+        from kiss.core import key_store
         from kiss.core.user_config import api_keys_env_path, save_api_key
         from kiss.server.commands import _CommandsMixin
 
@@ -491,7 +492,7 @@ class TestConcurrentApiKeySave(unittest.TestCase):
             t.join(20)
             self.assertFalse(t.is_alive())
 
-        store_text = api_keys_env_path().read_text()
+        store_text = key_store.read(api_keys_env_path().parent)
         for name in key_names:
             self.assertIn(
                 f"export {name}=", store_text,

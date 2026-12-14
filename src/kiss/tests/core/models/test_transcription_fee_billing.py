@@ -22,18 +22,20 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
 import threading
 import time
 import uuid
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import FrameType
 from typing import Any
 
 import pytest
 
 from kiss.core.config import DEFAULT_CONFIG
 from kiss.core.kiss_agent import KISSAgent
-from kiss.core.kiss_error import KISSError, ModelRefusalError
+from kiss.core.kiss_error import BudgetExceededError, KISSError, ModelRefusalError
 from kiss.core.models import model_families
 from kiss.core.models.model import (
     Attachment,
@@ -42,7 +44,9 @@ from kiss.core.models.model import (
     transcribe_audio,
 )
 from kiss.core.models.model_info import calculate_cost
+from kiss.core.models.stream_abort import RequestAbortWatchdog
 from kiss.core.prompt_cache_keepalive import PromptCacheKeepAlive
+from kiss.core.tool_interrupt import inject_async_exception
 from kiss.tests.core import local_anthropic_server as anthropic_server
 from kiss.tests.core.models.anthropic_sse_harness import ScriptedAnthropicServer, sse
 from kiss.tests.core.models.test_anthropic_refusal_billing import _refusal, _request
@@ -74,13 +78,14 @@ class _Whisper(BaseHTTPRequestHandler):
     """
 
     reply: dict[str, Any] | str = _VERBOSE_REPLY
+    status = 200
     bodies: list[bytes] = []
 
     def do_POST(self) -> None:  # noqa: N802 - http.server API
         self.bodies.append(self.rfile.read(int(self.headers.get("Content-Length", 0) or 0)))
         plain = isinstance(self.reply, str)
         body = (self.reply if isinstance(self.reply, str) else json.dumps(self.reply)).encode()
-        self.send_response(200)
+        self.send_response(self.status)
         self.send_header("Content-Type", "text/plain" if plain else "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -126,6 +131,8 @@ def _run(
     script: list[dict[str, Any]],
     clip: bytes,
     error: type[Exception] | None = None,
+    max_budget: float = 1.0,
+    task_budget: Callable[[], tuple[float, float]] | None = None,
 ) -> tuple[KISSAgent, list[dict[str, Any]], list[dict[str, Any]]]:
     """Run a real agent on *script* with *clip* attached to its prompt.
 
@@ -133,6 +140,8 @@ def _run(
         script: The scripted Messages turns; ``{"error": ...}`` is a 400.
         clip: The audio attached to the prompt.
         error: What the run is expected to raise, if anything.
+        max_budget: The run's budget (USD).
+        task_budget: The agent's ``budget_status_hook``: the run is a session of that task.
 
     Returns:
         The agent, the ``llm_call`` events it emitted and the Messages requests.
@@ -142,6 +151,7 @@ def _run(
     monkeypatch.setenv(model_families.PIN_TASK_MODEL_ENV, "1")
     printer = _RecordingPrinter()
     agent = KISSAgent("transcription-fee")
+    agent.budget_status_hook = task_budget
     with anthropic_server.serve(script) as (url, requests):
         monkeypatch.setenv("ANTHROPIC_BASE_URL", url)
         try:
@@ -151,7 +161,7 @@ def _run(
                 attachments=[Attachment(clip, "audio/wav")],
                 tools=[note],
                 max_steps=5,
-                max_budget=1.0,
+                max_budget=max_budget,
                 verbose=False,
                 printer=printer,
             )
@@ -196,6 +206,36 @@ def test_transcribe_audio_returns_the_text_and_records_the_fee_for_the_open_coll
     assert outer == [pytest.approx(12.5 * _RATE)]
     assert len(whisper.bodies) == 3
     assert all(b"verbose_json" in body and b"whisper-1" in body for body in whisper.bodies)
+
+
+def test_a_stop_as_the_answered_request_is_torn_down_keeps_its_fee(
+    whisper: type[_Whisper],
+) -> None:
+    """A Stop landing once Whisper has answered still records the fee; a refused request has none.
+
+    The fee was recorded after the request's watchdog and client were
+    left, so a Stop raised in that teardown dropped a call OpenAI billed.
+    """
+
+    def stop_as_the_watchdog_is_left(frame: FrameType, event: str, arg: Any) -> None:
+        """Deliver the Stop as the answered request's watchdog has been disarmed."""
+        if event == "return" and frame.f_code is RequestAbortWatchdog.__exit__.__code__:
+            sys.setprofile(None)
+            inject_async_exception(threading.get_ident(), KeyboardInterrupt)
+
+    with collect_transcription_fees() as fees:
+        sys.setprofile(stop_as_the_watchdog_is_left)
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                transcribe_audio(_clip(), "audio/wav")
+        finally:
+            sys.setprofile(None)
+        assert fees == [pytest.approx(_FEE)]
+
+        whisper.status = 400
+        with pytest.raises(RuntimeError, match="Audio transcription failed"):
+            transcribe_audio(_clip(), "audio/wav")
+    assert fees == [pytest.approx(_FEE)]
 
 
 def test_the_fee_joins_the_first_call_once_and_a_remembered_clip_costs_nothing(
@@ -257,6 +297,42 @@ def test_a_call_that_failed_unbilled_leaves_the_fee_to_the_next_billed_call(
     assert len(requests) == 2 and len(whisper.bodies) == 1
     assert [call.get("transcription_cost") for call in calls] == [pytest.approx(_FEE)]
     _check_books(agent, calls, anthropic_server.MODEL)
+
+
+def _a_task_half_a_fee_from_its_cap() -> tuple[float, float]:
+    """The ``(spent, max)`` of a task whose other sessions left half a fee of its budget."""
+    return 5.0 - _FEE / 2, 5.0
+
+
+@pytest.mark.parametrize("spent", ["session", "task"])
+def test_a_fee_that_spends_the_budget_admits_no_call(
+    monkeypatch: pytest.MonkeyPatch, whisper: type[_Whisper], spent: str
+) -> None:
+    """The prompt's transcript is paid for before the first request: with the fee the budget
+    of the session, or of its task, is spent, and no request is sent, first try or retry."""
+    agent, calls, requests = _run(
+        monkeypatch,
+        [{"error": "scripted failure"}, _FINISH],
+        _clip(),
+        BudgetExceededError,
+        max_budget=_FEE / 2 if spent == "session" else 1.0,
+        task_budget=_a_task_half_a_fee_from_its_cap if spent == "task" else None,
+    )
+
+    assert requests == [] and len(whisper.bodies) == 1
+    assert len(calls) == 1
+    assert calls[0]["cost"] == calls[0]["transcription_cost"] == pytest.approx(_FEE)
+    assert agent.total_tokens_used == 0
+    _check_books(agent, calls, anthropic_server.MODEL)
+    # Nor does the keep-alive ping once fees no call is billed for yet have spent a budget:
+    # the session's holds one more fee, the task's does not.
+    agent.max_budget = _FEE * 2.5
+    with collect_transcription_fees() as agent._transcription_fees:
+        assert agent._budget_allows_ping([])
+        transcribe_audio(_clip(), "audio/wav")
+        assert agent._budget_allows_ping([]) is (spent == "session")
+        transcribe_audio(_clip(), "audio/wav")
+        assert not agent._budget_allows_ping([])
 
 
 def test_a_run_that_ends_without_a_billed_call_still_pays_the_fee(

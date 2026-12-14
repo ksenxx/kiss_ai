@@ -893,30 +893,39 @@ class TestParsers:
     """The pure parsers, fed exact git output shapes."""
 
     def test_porcelain_rename_copy_and_conflicts(self) -> None:
+        """``git status --porcelain=v2 --branch -z``: the branch headers,
+        the changed paths, then the conflicts, then the untracked."""
+        modes = "N... 100644 100644 100644 " + "1" * 40 + " " + "2" * 40
         text = (
-            "R  new.txt\0old.txt\0"
-            " C copy.txt\0src.txt\0"
-            "UU conflict.txt\0"
-            "?? fresh.txt\0"
-            "MM both.txt\0"
-            "A  added.txt\0"
-            "abc\0"  # too short: skipped
+            "# branch.oid " + "a" * 40 + "\0"
+            "# branch.head topic one\0"
+            "# branch.upstream origin/topic\0"
+            f"1 A. {modes} added.txt\0"
+            f"1 MM {modes} both.txt\0"
+            f"2 .C {modes} C100 copy.txt\0src.txt\0"
+            f"2 R. {modes} R100 new name.txt\0old.txt\0"
+            f"u UU N... 100644 100644 100644 100644 {'1' * 40} {'2' * 40} {'3' * 40} conflict.txt\0"
+            "? fresh.txt\0"
+            "! ignored.txt\0"  # not a kind the view shows: skipped
         )
-        rows = parse_porcelain_status(text, "/repo")
+        state = parse_porcelain_status(text, "/repo")
+        rows = state.pop("changes")
+        assert state == {"head": "a" * 40, "branch": "topic one", "detached": False}
         as_tuples = [(r["path"], r["group"], r["status"], r.get("origPath")) for r in rows]
         assert as_tuples == [
-            ("new.txt", "staged", "R", "old.txt"),
-            ("copy.txt", "changes", "C", "src.txt"),
-            ("conflict.txt", "merge", "!", None),
-            ("fresh.txt", "changes", "U", None),
+            ("added.txt", "staged", "A", None),
             ("both.txt", "staged", "M", None),
             ("both.txt", "changes", "M", None),
-            ("added.txt", "staged", "A", None),
+            ("conflict.txt", "merge", "!", None),
+            ("copy.txt", "changes", "C", "src.txt"),
+            ("new name.txt", "staged", "R", "old.txt"),
+            ("fresh.txt", "changes", "U", None),
         ]
-        assert rows[0]["absPath"] == str(Path("/repo") / "new.txt")
+        assert rows[0]["absPath"] == str(Path("/repo") / "added.txt")
 
     def test_porcelain_rename_missing_orig_token_at_end(self) -> None:
-        rows = parse_porcelain_status("R  new.txt", "/repo")
+        rename = "2 R. N... 100644 100644 100644 " + "1" * 40 + " " + "2" * 40 + " R100 new.txt"
+        rows = parse_porcelain_status(rename, "/repo")["changes"]
         assert rows == [
             {"path": "new.txt", "absPath": str(Path("/repo") / "new.txt"), "status": "R",
              "group": "staged"},

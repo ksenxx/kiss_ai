@@ -16,8 +16,11 @@ Usage::
 from __future__ import annotations
 
 import json
+import logging
 import sys
+from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from kiss.agents.seas.base.base_sea import ChannelSea
 from kiss.agents.third_party_agents._channel_agent_utils import (
@@ -25,6 +28,7 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     ChannelConfig,
     ToolMethodBackend,
     channel_main,
+    dump_bounded,
 )
 from kiss.core.brand import HOME_DIR
 from kiss.core.browser_handoff import portal_handoff
@@ -39,6 +43,58 @@ _config = ChannelConfig(
         "from_number",
     ),
 )
+
+
+logger = logging.getLogger(__name__)
+
+# Most unread messages a poll lists to reach its cursor: the next polls read on in a larger backlog.
+_MAX_UNREAD = 5000
+
+
+def _split_cursor(cursor: str) -> tuple[float, set[str] | None]:
+    """Return the timestamp of a poll cursor and the SIDs handed on at that second.
+
+    Twilio's timestamps are whole seconds, so a message can arrive with
+    the timestamp of one a poll has handed on.  A cursor is therefore
+    ``"<timestamp>:<sid>,<sid>"``: the last second handed on and its
+    messages.  The cursor of an older version is the timestamp alone:
+    every message of that second counts as handed on.
+
+    Args:
+        cursor: A cursor :meth:`SMSChannelBackend.poll_messages`
+            returned, or ``"0"``.
+
+    Returns:
+        ``(timestamp, SIDs)``; the SIDs are ``None`` for a bare
+        timestamp, and the timestamp is 0 when *cursor* holds none.
+    """
+    stamp, colon, sids = cursor.partition(":")
+    try:
+        return float(stamp), set(sids.split(",")) if colon else None
+    except ValueError:
+        return 0.0, None
+
+
+def _advance_cursor(messages: list[dict[str, Any]], oldest: str) -> str:
+    """Return the poll cursor after *messages*, the batch polled from the cursor *oldest*."""
+    if not messages:
+        return oldest
+    after, seen = _split_cursor(oldest)
+    last = messages[-1]["ts"]
+    sids = [m["sid"] for m in messages if m["ts"] == last]
+    if float(last) == after and seen:
+        sids = sorted(seen) + sids
+    return f"{last}:{','.join(sids)}"
+
+
+def _timestamp(message: dict[str, Any]) -> float:
+    """Return the timestamp of a polled *message* as a number."""
+    return float(message["ts"])
+
+
+def _next_page_token(url: str | None) -> str:
+    """Return the ``PageToken`` of the next-page *url* of a Twilio list (``""`` for none)."""
+    return parse_qs(urlsplit(url or "").query).get("PageToken", [""])[0]
 
 
 class SmsSea(ChannelSea):
@@ -95,42 +151,79 @@ class SMSChannelBackend(ToolMethodBackend):
     def poll_messages(
         self, channel_id: str, oldest: str, limit: int = 10
     ) -> tuple[list[dict[str, Any]], str]:
-        """Poll Twilio for recent inbound messages.
+        """Poll Twilio for inbound messages.
 
-        Twilio lists messages newest-first, so the returned cursor is the
-        numeric maximum timestamp of the new messages. When ``channel_id`` is
-        non-empty, only messages from that sender are fetched.
+        Twilio lists messages newest first.  From the initial cursor
+        ``"0"`` the newest ``limit`` are the answer: the recent
+        messages.  From a later cursor every message since it is listed
+        and the *oldest* ``limit`` are returned with a cursor just past
+        them, so a backlog of more than one batch is handed on in order
+        by the next polls instead of being skipped.  When ``channel_id``
+        is non-empty, only messages from that sender are fetched.
+
+        A list of ``_MAX_UNREAD`` messages was cut: older unread
+        messages are not in it.  That poll returns no message and the
+        cursor ``"<cursor>/<timestamp>"``, the second after the oldest
+        one listed.  The next polls list what was sent up to that
+        second, hand it on oldest first, and then start again from the
+        cursor they have reached, so nothing is skipped.  When the last
+        two seconds listed fill a list by themselves, what was sent
+        before them is listed and handed on first.
+
+        Args:
+            channel_id: The sender's number, or ``""`` for every sender.
+            oldest: A cursor this method returned (:func:`_split_cursor`,
+                with the timestamp after ``/`` when a list was cut), or ``"0"``.
+            limit: Maximum number of messages to return.
+
+        Returns:
+            Tuple of (messages oldest first, updated cursor); ``([],
+            oldest)`` when Twilio could not be asked.
         """
         if not self._client:  # pragma: no branch
             return [], oldest
         try:
+            cursor, _, before = oldest.partition("/")
+            after, seen = _split_cursor(cursor)
             kwargs: dict[str, Any] = {"to": self._from_number, "limit": limit}
             if channel_id:
                 kwargs["from_"] = channel_id
-            messages_list = self._client.messages.list(**kwargs)
+            if after:
+                kwargs["limit"] = _MAX_UNREAD
+                kwargs["date_sent_after"] = datetime.fromtimestamp(after, UTC)
+            if before:
+                kwargs["date_sent_before"] = datetime.fromtimestamp(float(before), UTC)
+            listed = self._client.messages.list(**kwargs)
             messages: list[dict[str, Any]] = []
-            try:
-                oldest_ts = float(oldest)
-            except ValueError:
-                oldest_ts = 0.0
-            new_oldest_ts = oldest_ts
-            for msg in messages_list:  # pragma: no branch
+            for msg in reversed(listed):
                 if msg.date_sent is None:
                     continue
                 ts = msg.date_sent.timestamp()
-                if oldest_ts and ts <= oldest_ts:  # pragma: no branch
-                    continue
-                new_oldest_ts = max(new_oldest_ts, ts)
-                messages.append(
-                    {
-                        "ts": str(ts),
-                        "user": msg.from_,
-                        "text": msg.body,
-                        "sid": msg.sid,
-                    }
+                if ts > after or (ts == after and seen is not None and msg.sid not in seen):
+                    messages.append(
+                        {"ts": str(ts), "user": msg.from_, "text": msg.body, "sid": msg.sid}
+                    )
+            messages.sort(key=_timestamp)
+            if after and messages and len(listed) >= _MAX_UNREAD:
+                # The second after the oldest one listed: that second may have been cut too.
+                stopped = _timestamp(messages[0]) + 1
+                if not before or stopped < float(before):
+                    return [], f"{cursor}/{stopped}"
+                if stopped - 2 > after:
+                    # These seconds fill the list by themselves: what was sent before them first.
+                    return [], f"{cursor}/{stopped - 2}"
+                logger.warning(
+                    "More than %d unread messages were sent within two seconds: "
+                    "those of these seconds that the list leaves out are skipped",
+                    _MAX_UNREAD,
                 )
-            new_oldest = str(new_oldest_ts) if new_oldest_ts > oldest_ts else oldest
-            return messages, new_oldest
+            batch = messages[:limit]
+            if before and len(messages) > limit:
+                return batch, f"{_advance_cursor(batch, cursor)}/{before}"
+            if before and not batch:
+                # Nothing is left up to that second: the next poll starts from it.
+                return batch, f"{before}:"
+            return batch, _advance_cursor(batch, cursor)
         except Exception:
             return [], oldest
 
@@ -192,20 +285,24 @@ class SMSChannelBackend(ToolMethodBackend):
         Args:
             to: Filter by recipient phone number. Optional.
             from_: Filter by sender phone number. Optional.
-            limit: Maximum messages to return. Default: 20.
-            page_token: Pagination token. Optional.
+            limit: Maximum messages to return (at most 1000). Default: 20.
+            page_token: The ``next_page_token`` of the previous result,
+                for the page after it. Optional.
 
         Returns:
-            JSON string with message list.
+            JSON string with message list and, when there are more
+            messages, ``next_page_token``.
         """
         assert self._client is not None
         try:
-            kwargs: dict[str, Any] = {"limit": limit}
+            kwargs: dict[str, Any] = {"page_size": min(limit, 1000)}
             if to:  # pragma: no branch
                 kwargs["to"] = to
             if from_:  # pragma: no branch
                 kwargs["from_"] = from_
-            messages = self._client.messages.list(**kwargs)
+            if page_token:
+                kwargs["page_token"] = page_token
+            messages = self._client.messages.page(**kwargs)
             result = [
                 {
                     "sid": m.sid,
@@ -218,7 +315,11 @@ class SMSChannelBackend(ToolMethodBackend):
                 }
                 for m in messages
             ]
-            return json.dumps({"ok": True, "messages": result}, indent=2)[:8000]
+            listing: dict[str, Any] = {"ok": True, "messages": result}
+            next_page_token = _next_page_token(messages.next_page_url)
+            if next_page_token:
+                listing["next_page_token"] = next_page_token
+            return dump_bounded(listing)
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -272,7 +373,7 @@ class SMSChannelBackend(ToolMethodBackend):
                 }
                 for n in numbers
             ]
-            return json.dumps({"ok": True, "numbers": result}, indent=2)[:8000]
+            return dump_bounded({"ok": True, "numbers": result})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -365,7 +466,7 @@ class SMSChannelBackend(ToolMethodBackend):
                 }
                 for c in calls
             ]
-            return json.dumps({"ok": True, "calls": result}, indent=2)[:8000]
+            return dump_bounded({"ok": True, "calls": result})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 

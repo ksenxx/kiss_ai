@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import threading
 import time
 import uuid
@@ -32,7 +33,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from playwright.sync_api import Browser, BrowserContext, sync_playwright
+from playwright.sync_api import Browser, BrowserContext, expect, sync_playwright
 from websockets.asyncio.client import connect
 
 from kiss.agents.sorcar import local_endpoint
@@ -44,6 +45,12 @@ from kiss.tests.server.test_explorer_scm_commands import (
 )
 
 PROMPT = "long running task for the remote-connect spinner check"
+# The row of the task that runs on screen, in its chat's panel: the
+# Chats list marks both (the highlight and the running bar).
+ON_SCREEN_RUNNING_ROW = (
+    "#history-list .history-chat-group.history-active-chat.history-active-running"
+    " .sidebar-item.running-item.history-active-task.history-active-running"
+)
 
 
 @pytest.fixture(scope="module")
@@ -266,14 +273,17 @@ def test_remote_client_opened_mid_run_gets_status_replay_and_spinner(
         assert PROMPT.startswith(label.rstrip("\u2026")), label
         row = page.locator("#history-list .sidebar-item.running-item", has_text=PROMPT)
         group = row.locator("xpath=ancestor::*[contains(@class, 'history-chat-group')]")
-        # The chat's panel starts folded (only the user unfolds it): its
-        # header carries the running spinner; the fold button on its
-        # line reveals the task row with its own.
+        # The chat's task runs on screen, so the list unfolds the chat's
+        # panel for it, still without a click: the header carries the
+        # running spinner and the task's row underneath its own, and
+        # both are marked as the running task on screen.
         group.locator(".history-chat-header .history-chat-status.status-spinner").wait_for(
             timeout=15000,
         )
-        group.locator(".history-chat-header > .history-chat-collapse").click()
         row.locator("> .sidebar-item-running.status-spinner").wait_for(timeout=15000)
+        fold = group.locator(".history-chat-header > .history-chat-collapse")
+        assert fold.get_attribute("aria-expanded") == "true"
+        expect(page.locator(ON_SCREEN_RUNNING_ROW)).to_have_count(1)
         assert row.count() == 1
         assert row.get_attribute("data-category") == "running"
         assert row.locator("> .sidebar-item-running.status-spinner").is_visible()
@@ -311,6 +321,10 @@ def test_remote_client_opened_mid_run_gets_status_replay_and_spinner(
         assert done_row.get_attribute("data-category") == "completed"
         assert done_row.locator(".status-spinner").count() == 0
         assert page.locator("#history-list .status-spinner").count() == 0
+        # The finished task is still the one on screen: its row keeps
+        # the highlight, and nothing says "running" any more.
+        expect(done_row).to_have_class(re.compile(r"\bhistory-active-task\b"))
+        expect(page.locator("#history-list .history-active-running")).to_have_count(0)
     finally:
         executor.restore()
         if local is not None:

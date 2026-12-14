@@ -141,7 +141,7 @@ class TestSlowMachineForwards(RemoteMachineCase):
             "type": "machineAction", "action": "add", "name": "typo", "machine": "box",
             "address": f"https://127.0.0.1:{silent.getsockname()[1]}", "machinePassword": "pw",
         })
-        # The machine is fetching the address's certificate, which never
+        # The machine is dialling the address, whose TLS handshake never
         # comes: its ``machines`` reply holds its ``panels`` lane from here.
         held, _ = await asyncio.to_thread(silent.accept)
         self.addCleanup(held.close)
@@ -158,10 +158,10 @@ class TestSlowMachineForwards(RemoteMachineCase):
         self.assertEqual(
             (piece["machine"], piece["token"], piece["events"]), ("box", "lazy-1", []),
         )
-        held.close()  # the machine's fetch fails now
+        held.close()  # the machine's dial fails now
         added = await self._next("machines", forwarded=True)
         self.assertEqual((added["action"], added["name"]), ("add", "typo"))
-        self.assertIn("Cannot reach", added["error"])
+        self.assertIn("is unreachable", added["error"])
 
     async def test_cli_status_probes_are_the_machines_answers(self) -> None:
         for cmd_type, reply_type in (

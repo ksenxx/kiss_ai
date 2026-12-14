@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import socket
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler
@@ -69,6 +70,32 @@ def raw_post(port: int, headers: str, path: str = "/", body: bytes = b"") -> tup
     return int(head.split(b" ", 2)[1]), payload[:length]
 
 
+def send_pieces(port: int, pieces: list[bytes], gap: float = 0.0) -> bytes:
+    """Send *pieces* to a loopback server, one every *gap* seconds, then end the upload.
+
+    Args:
+        port: Loopback port of the server under test.
+        pieces: The raw bytes of one request, cut where the sender pauses.
+        gap: Seconds waited after each piece.
+
+    Returns:
+        What the server answered until it closed the connection; ``b""``
+        when it closed it with no answer, also while pieces were still sent.
+    """
+    answer = b""
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+        try:
+            for piece in pieces:
+                sock.sendall(piece)
+                time.sleep(gap)
+            sock.shutdown(socket.SHUT_WR)
+            while chunk := sock.recv(4096):
+                answer += chunk
+        except OSError:  # the server closed the connection while it was written to
+            pass
+    return answer
+
+
 def _response_content_length(head: bytes) -> int:
     """Return the ``Content-Length`` announced in a response header block (0 when absent)."""
     for line in head.split(b"\r\n")[1:]:
@@ -81,6 +108,22 @@ def _response_content_length(head: bytes) -> int:
 def raw_post_status(port: int, headers: str, path: str = "/", body: bytes = b"") -> int:
     """:func:`raw_post` returning only the HTTP status code."""
     return raw_post(port, headers, path, body)[0]
+
+
+def half_closed_post_status(port: int, headers: str, body: bytes, path: str = "/") -> int:
+    """POST *body* announcing one byte more, end the upload there, and return the HTTP status.
+
+    Args:
+        port: Loopback port of the server under test.
+        headers: Extra header lines, each terminated by ``\\r\\n``.
+        body: What is sent of the body before the sending side is closed.
+        path: Request path.
+    """
+    head = f"POST {path} HTTP/1.1\r\nHost: test\r\n{headers}Content-Length: {len(body) + 1}\r\n\r\n"
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as conn:
+        conn.sendall(head.encode() + body)
+        conn.shutdown(socket.SHUT_WR)
+        return int(conn.makefile("rb").readline().split()[1])
 
 
 def start_serving(server: ThreadedHTTPServer) -> threading.Thread:
@@ -122,22 +165,14 @@ def serving[S: ThreadedHTTPServer](server: S) -> Iterator[S]:
 class RecordingServer(ThreadedHTTPServer):
     """HTTP server that records every request it handles.
 
-    Every accepted connection gets a socket timeout, so a client that
-    stalls mid-request cannot keep a handler thread blocked after the
-    server is shut down.
+    The socket timeout ``ThreadedHTTPServer`` gives every accepted
+    connection keeps a client that stalls mid-request from holding a
+    handler thread after the server is shut down.
     """
-
-    connection_timeout = 60.0
 
     def __init__(self, address: tuple[str, int], handler: type) -> None:
         super().__init__(address, handler)
         self.requests: list[dict[str, Any]] = []
-
-    def get_request(self) -> tuple[Any, Any]:
-        """Accept a connection and bound every read/write on it."""
-        conn, addr = super().get_request()
-        conn.settimeout(self.connection_timeout)
-        return conn, addr
 
     @property
     def base_url(self) -> str:

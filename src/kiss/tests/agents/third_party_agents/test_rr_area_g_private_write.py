@@ -172,3 +172,19 @@ class TestSaveJsonConfig:
         config.clear()
         assert config.load() is None
         assert not config.path.exists()
+
+    @pytest.mark.parametrize(
+        "raw",
+        [b"\xff", b'{"api_key": ' + b"9" * 5000 + b"}", b"[" * 200_000],
+        ids=["not-utf8", "long-integer", "deep-nesting"],
+    )
+    def test_file_no_json_can_be_read_from_is_no_config(self, tmp_path: Path, raw: bytes) -> None:
+        """Every reader of a config file takes bytes that are no JSON for a missing config."""
+        config = ChannelConfig(tmp_path / "chan", ("api_key",))
+        config.path.parent.mkdir(parents=True)
+        config.path.write_bytes(raw)
+        assert config.load() is None
+        assert config.load_metadata() is None
+        assert config.load_secret("api_key") == ""
+        config.scrub_secrets(("api_key",))
+        assert config.path.read_bytes() == raw  # nothing to scrub: the file is left as it is

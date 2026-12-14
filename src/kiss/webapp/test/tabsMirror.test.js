@@ -21,10 +21,17 @@ const {
   stubDesktop,
   typeInto,
   plain,
+  persistedDrafts,
   tabIds: tabBarIds,
 } = require('./simplify2_harness');
 const {trackWindow, runTests} = require('./workdir_helpers');
 const {activeTabId} = require('./subagent_tab_helpers');
+const {
+  paste,
+  settle,
+  chipPending,
+  typeAndEnter,
+} = require('./attachment_helpers');
 
 // The runner closes every window once its test returns: a `daemonStatus
 // connected:true` arms main.js's SCM badge poll (`setInterval`), which
@@ -548,6 +555,184 @@ function testRemoteCloseOfAnOrdinaryChatKeepsTheSuccessorsDraft() {
   );
 }
 
+function testClosingSubagentsTextStaysOutOfTheSuccessorsDraft() {
+  // A sub-agent's tab is no registry tab either, yet no placeholder:
+  // closed with its parent on another surface while the user typed in
+  // it (an answer to its question, or a prompt), its text replaced the
+  // draft of the chat taking the screen.
+  for (const asked of [true, false]) {
+    const {win, getState} = makePage(undefined);
+    const inp = win.document.getElementById('task-input');
+    send(win, {
+      type: 'tabs_state',
+      tabs: [snapshotEntry('t1', 'one', 'chat-1'), snapshotEntry('t2', 'two')],
+    });
+    win._testApi.switchToTab('t2');
+    typeInto(win, inp, 'draft of the other chat');
+    send(win, {
+      type: 'openSubagentTab',
+      tab_id: 'sub-1',
+      parent_tab_id: 't1',
+      description: 'sub work',
+      task_id: 'task-9',
+      isSubagentTab: true,
+    });
+    win._testApi.switchToTab('sub-1');
+    if (asked) send(win, {type: 'askUser', tabId: 'sub-1', question: 'Which?'});
+    typeInto(win, inp, 'meant for the sub-agent');
+    send(win, {type: 'tabs_state', tabs: [snapshotEntry('t2', 'two')]});
+    assert.strictEqual(activeTabId(win), 't2');
+    assert.strictEqual(inp.value, 'draft of the other chat');
+    assert.deepStrictEqual(plain(persistedDrafts(win, getState)), {
+      t2: 'draft of the other chat',
+    });
+  }
+}
+
+function testReloadBeforeTheFirstSnapshotKeepsEveryDraft() {
+  // Until the daemon lists the tabs, the boot placeholder stands for
+  // the chat selected before the reload.  A reload inside that window
+  // persisted the placeholder alone, under an id no page sees again:
+  // the other chats' drafts were gone, and the selected chat's went to
+  // whichever chat the next snapshot listed first.
+  const persisted = {
+    chatId: 't2',
+    inputDrafts: {t1: 'draft one', t2: 'draft two'},
+  };
+  const cases = [
+    [null, persisted.inputDrafts],
+    ['draft two, edited', {t1: 'draft one', t2: 'draft two, edited'}],
+    ['', {t1: 'draft one'}],
+  ];
+  for (const [typed, drafts] of cases) {
+    const first = makePage(persisted);
+    const inp = first.win.document.getElementById('task-input');
+    if (typed !== null) typeInto(first.win, inp, typed);
+    // A sub-agent's tab persists under its own id, as ever.
+    send(first.win, {
+      type: 'openSubagentTab',
+      tab_id: 'sub-1',
+      parent_tab_id: activeTabId(first.win),
+      description: 'sub work',
+      task_id: 'task-9',
+      isSubagentTab: true,
+    });
+    first.win.dispatchEvent(new first.win.Event('pagehide'));
+    const state = plain(first.getState());
+    assert.strictEqual(state.chatId, 't2', 'the selection is kept');
+    assert.deepStrictEqual(state.inputDrafts, drafts);
+
+    const second = makePage(state);
+    send(second.win, {
+      type: 'tabs_state',
+      tabs: [snapshotEntry('t1', 'one', 'chat-1'), snapshotEntry('t2', 'two')],
+    });
+    assert.strictEqual(activeTabId(second.win), 't2');
+    assert.strictEqual(
+      second.win.document.getElementById('task-input').value,
+      drafts.t2 || '',
+    );
+    assert.deepStrictEqual(
+      plain(persistedDrafts(second.win, second.getState)),
+      drafts,
+    );
+  }
+}
+
+/** Paste a small PNG named *name* into the composer. */
+function pastePng(win, name) {
+  const bytes = new Uint8Array([137, 80, 78, 71]);
+  paste(win, new win.File([bytes], name, {type: 'image/png'}));
+}
+
+/** The names on the composer's attachment chips. */
+function chipNames(win) {
+  return Array.from(
+    win.document.querySelectorAll('#file-chips .file-chip'),
+    c => c.textContent.replace(/\u00d7$/, '').trim(),
+  );
+}
+
+async function testFirstSnapshotCarriesTheBootDraftsFiles() {
+  // The boot draft is its text and the files attached to it.  The
+  // snapshot that retired the placeholder took the text along and left
+  // the files: the chips vanished, and a file still being read landed
+  // in a list no composer showed.  Here the draft is files alone.
+  const {win, posted} = makePage(undefined);
+  pastePng(win, 'ready.png');
+  await settle(() => !chipPending(win, 'ready.png'));
+  pastePng(win, 'late.png');
+  assert.ok(chipPending(win, 'late.png'), 'still being read');
+  send(win, {type: 'tabs_state', tabs: [snapshotEntry('t9', 'other chat')]});
+  assert.strictEqual(activeTabId(win), 't9');
+  await settle(() => !chipPending(win, 'late.png'));
+  assert.deepStrictEqual(chipNames(win), ['ready.png', 'late.png']);
+  typeAndEnter(win, 'with my pictures');
+  await settle(() => msgsOf(posted, 'submit').length > 0);
+  const [sent] = msgsOf(posted, 'submit');
+  assert.strictEqual(sent.tabId, 't9');
+  assert.deepStrictEqual(
+    plain(sent.attachments).map(a => a.name),
+    ['ready.png', 'late.png'],
+  );
+
+  // A chat that holds files of its own keeps its whole draft: neither
+  // the placeholder's files nor its text, edited since, joins them.
+  const own = makePage(undefined);
+  const ownInp = own.win.document.getElementById('task-input');
+  const boot = activeTabId(own.win);
+  own.win._testApi.createNewTab();
+  const chat = activeTabId(own.win);
+  typeInto(own.win, ownInp, 'own text');
+  pastePng(own.win, 'own.png');
+  await settle(() => !chipPending(own.win, 'own.png'));
+  own.win._testApi.switchToTab(boot);
+  pastePng(own.win, 'boot.png');
+  await settle(() => !chipPending(own.win, 'boot.png'));
+  typeInto(own.win, ownInp, 'boot text');
+  send(own.win, {type: 'tabs_state', tabs: [snapshotEntry(chat, 'new chat')]});
+  assert.strictEqual(activeTabId(own.win), chat);
+  assert.deepStrictEqual(
+    [ownInp.value, chipNames(own.win)],
+    ['own text', ['own.png']],
+  );
+  own.win.close();
+  win.close();
+
+  // The files go where the draft's text goes.  The chat the placeholder
+  // stood for is gone and the chat taking the screen keeps a draft of
+  // its own: the files attached to the other text, read or still being
+  // read, are no part of its prompt.  They are once the user's edit of
+  // the text on screen replaces that draft, and in the chat the
+  // placeholder stood for.
+  const drafts = {chatId: 't1', inputDrafts: {t1: 'd1', t2: 'd2'}};
+  for (const [edit, tabId, text, names] of [
+    [null, 't2', 'd2', []],
+    ['d1 and more', 't2', 'd1 and more', ['ready.png', 'late.png']],
+    [null, 't1', 'd1', ['ready.png', 'late.png']],
+  ]) {
+    const page = makePage(drafts);
+    const inp = page.win.document.getElementById('task-input');
+    pastePng(page.win, 'ready.png');
+    await settle(() => !chipPending(page.win, 'ready.png'));
+    pastePng(page.win, 'late.png');
+    if (edit !== null) typeInto(page.win, inp, edit);
+    send(page.win, {type: 'tabs_state', tabs: [snapshotEntry(tabId, 'chat')]});
+    // A file left behind has no chip to wait on: the wait is the
+    // grace period alone, and its file is in no prompt read or unread.
+    await settle(() => !names.length || !chipPending(page.win, 'late.png'));
+    assert.deepStrictEqual([inp.value, chipNames(page.win)], [text, names]);
+    typeAndEnter(page.win, text);
+    await settle(() => msgsOf(page.posted, 'submit').length > 0);
+    const [prompt] = msgsOf(page.posted, 'submit');
+    assert.deepStrictEqual(
+      [prompt.tabId, plain(prompt.attachments || []).map(a => a.name)],
+      [tabId, names],
+    );
+    page.win.close();
+  }
+}
+
 // --- a chat closing under the content tab it opened --------------------------
 
 function openRunningChatFile(win) {
@@ -621,8 +806,21 @@ const tests = [
   testCloseTabStillAnnouncedToDaemon,
   testFirstSnapshotCarriesTheLiveBootDraft,
   testRemoteCloseOfAnOrdinaryChatKeepsTheSuccessorsDraft,
+  testClosingSubagentsTextStaysOutOfTheSuccessorsDraft,
+  testReloadBeforeTheFirstSnapshotKeepsEveryDraft,
   testChatClosedElsewhereUnderItsFileClearsTheRun,
   testChatClosedLocallyUnderItsFileClearsTheRun,
 ];
 
 runTests(tests.map(fn => [fn.name, fn]));
+
+// The one test that waits for files to be read runs after the
+// synchronous ones (runTests awaits nothing).
+testFirstSnapshotCarriesTheBootDraftsFiles().then(
+  () => console.log('ok - testFirstSnapshotCarriesTheBootDraftsFiles'),
+  err => {
+    console.log('not ok - testFirstSnapshotCarriesTheBootDraftsFiles');
+    console.log(err && err.stack ? err.stack : String(err));
+    process.exit(1);
+  },
+);

@@ -5,46 +5,65 @@
 """Remote Sorcar machines: the registry and the cross-machine task history.
 
 A *machine* is another ``kiss-web`` daemon the local daemon may query.
-The registry lives in ``$KISS_HOME/machines.json`` (mode 0600, as it may
-hold a remote password) and every machine's TLS certificate is pinned at
-registration time under ``$KISS_HOME/machines/<name>.pem``: the daemon's
-local CA when it serves one (``/ca.crt``), otherwise its leaf certificate.
-Later connections verify the chain against that file only (hostname
-verification is off: a daemon's auto-generated certificate names its
-LAN addresses, not necessarily the public one the user typed).
+The registry lives in ``$KISS_HOME/machines.json`` (mode 0600): each
+entry is a name, the ``https://`` URL the machine's daemon is dialled
+at, the machine's public signing key and, for a machine that was added
+over ssh, its login.  No password is kept there.
 
-A machine registered as ``user@host`` (an *SSH machine*) needs no
-password: it is enrolled once over ssh and reached through an ssh
-port-forward afterwards with a client certificate (mutual TLS).
-:func:`enroll_over_ssh` runs one ``ssh user@host sh -c ...`` login
-(:data:`ENROLL_COMMAND`) that copies this daemon's local CA
-(``$KISS_HOME/tls/ca.pem``) into the remote daemon's
-``tls/trusted-clients/`` directory (found under ``~/<brand home>``
-whatever the remote's brand) and prints back the remote's endpoint
-file (its daemon port) and its own CA.  The machine is then registered
-at ``https://host:port`` (what the user sees) with that CA pinned.
-Every connection goes through one ``ssh -N -L`` forward per login and
-daemon port (:class:`SshTunnel`, kept while a machine is registered
-there and reopened when it dies) from a local loopback port to
-``127.0.0.1:port`` on the machine, so its daemon port need not be
-reachable from here (cloud firewalls rarely open it; the ssh port is),
-and presents this daemon's
-client certificate (``$KISS_HOME/tls/client.pem``, issued by its CA,
-see :func:`client_cert_pair`), which the remote daemon admits like its
-own local token whatever its remote password: the daemon sniffs the
-first byte of every connection, so TLS through the forward is served
-like a direct TLS connection.  The ``ssh`` client's own configuration
-applies (``~/.ssh/config`` aliases, keys, agent), or the file named by
-``$KISS_SSH_CONFIG``; the login must work non-interactively
-(``BatchMode``), allow TCP forwarding, land in a POSIX shell (a
-Windows host whose OpenSSH logs in to PowerShell cannot be an SSH
-machine) and an unknown host key is accepted on first use.  The remote
-daemon must understand enrollment (it has a ``trusted-clients``
-directory).  The ssh login is the credential that matters: a link
-arrives on the machine as a loopback peer, admitted like a local
-browser whatever its certificate, so revoking a machine is removing
-its ssh access there; deleting its ``trusted-clients`` file only
-refuses the certificate on direct (non-loopback) connections.
+A machine is who its key says (:func:`own_key`: one signing key pair
+per KISS home).  Adding a machine (:func:`add_and_introduce`) enrols
+this one there with a single request: this machine's card (name, URL,
+key), the cards of the machines registered here and the e-mail
+addresses of this machine's users, which the caller names
+(:func:`enrol_request`).  The other daemon registers the cards, lets
+those users sign in and answers with its own card
+(:func:`kiss.server.machine_enrolment.admit`).  The request reaches it
+in one of two ways:
+
+- ``user@host`` (an *SSH machine*): one ``ssh`` login puts the request
+  into the inbox directory of the daemon's home and prints the reply
+  the daemon writes there (:mod:`kiss.agents.sorcar.machine_inbox`).
+  The login is the credential: only that account can write there.
+  ssh is used for nothing else, and no port is forwarded.  The ``ssh``
+  client's own configuration applies (``~/.ssh/config`` aliases, keys,
+  agent), or the file named by ``$KISS_SSH_CONFIG``; the login must
+  work non-interactively (``BatchMode``) and land in a POSIX shell (a
+  Windows host whose OpenSSH logs in to PowerShell cannot be an SSH
+  machine), and an unknown host key is accepted on first use.
+- an ``https://`` URL and the daemon's remote password: both ends
+  prove inside the handshake below that they know the password, which
+  is neither sent nor stored.
+
+Every later connection (:class:`MachineLink`, and the streams opened
+through it) is a WebSocket to the machine's URL: its tunnel URL when
+its daemon has one, verified by the system's trust store, else
+``https://host:port`` with the daemon's certificate pinned under
+``$KISS_HOME/machines/<name>.pem`` (hostname verification is off for a
+pin: a daemon's own certificate names its LAN addresses, not
+necessarily the one that is dialled).  Inside that WebSocket the two
+daemons run the handshake of :mod:`kiss.agents.sorcar.machine_channel`
+(a post-quantum key exchange that both machines sign, built from
+:mod:`kiss.core.pqc`) and seal every later message with its keys.
+What a tunnel's provider or anyone else on the path sees after the
+handshake is ciphertext, and a daemon admits a link by the registered
+key that signed it, whatever its remote password.
+
+The machines form a mesh: a new machine is given the cards of the ones
+registered before it, and each of those is told the new machine's card
+over its link (:func:`_meet`; a machine that cannot be reached or has
+no address is told after the next handshake with it,
+:func:`queued_introductions`).  The registry holds
+:data:`MAX_MACHINES` machines at most, and a machine that another one
+introduces gets no name that means this machine (:func:`_free_name`).
+:func:`remove_and_tell` ends one pair only: the machine is asked to
+forget this one, and the entry, its pin and its queued introductions
+go; the other machines keep their own links to it, and a machine that
+could not be asked keeps this one registered until it is removed
+there.  An entry written by an older version (no key) enrols itself
+the first time it is dialled (:func:`_enrol_entry`): over ssh when it
+has a login, with its stored password otherwise, which is then dropped
+from the file; it and the other machines are then told of each other
+as an added machine and the others are.
 
 :func:`merged_history` is what the daemon's ``getHistory`` handler uses
 to show the tasks of every machine in the CHATS panel: it asks each
@@ -55,7 +74,7 @@ one copy per task id (a database copied between machines yields the
 same ids on both) and re-sorts the union the way the local list is
 sorted: running tasks first, then newest first.  The ``/machine`` SEA
 (:mod:`kiss.agents.seas.machine.machine_sea`) is the user-facing way to
-edit the registry through :func:`add_machine` and :func:`remove_machine`.
+edit the registry through :func:`add_and_introduce` and :func:`remove_and_tell`.
 """
 
 from __future__ import annotations
@@ -69,25 +88,27 @@ import operator
 import os
 import re
 import secrets
+import shlex
 import socket
 import ssl
 import subprocess
 import threading
 import time
 import urllib.request
-from collections.abc import Buffer, Callable, Iterable, Iterator
+from collections.abc import Buffer, Callable, Iterable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from contextlib import ExitStack, contextmanager, nullcontext, suppress
-from dataclasses import asdict, dataclass, field
+from contextlib import ExitStack, contextmanager, suppress
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, cast
 from urllib.parse import urlsplit
 
 from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketException
 from websockets.sync.client import ClientConnection
 from websockets.sync.client import connect as _ws_connect
 
+from kiss.agents.sorcar import machine_channel, machine_inbox
 from kiss.agents.sorcar.history_columns import host_name
 from kiss.agents.sorcar.local_endpoint import (
     LOCAL_ENDPOINT_FILE,
@@ -95,21 +116,15 @@ from kiss.agents.sorcar.local_endpoint import (
     call_off_thread,
     dial_off_thread,
     hang_up,
+    read_endpoint,
     recv_auth_reply,
     send,
 )
-from kiss.core import tls_certs
-from kiss.core.brand import HOME_DIR
-from kiss.core.config import machine_home
+from kiss.core import machine_keys, pqc, tls_certs
+from kiss.core.config import machine_home, read_remote_urls, remote_url_file
 from kiss.core.file_lock import exclusive_file_lock
-from kiss.core.locked import LockTimeoutError, _race_delay, locked_call
-from kiss.core.processes import (
-    IS_WINDOWS,
-    kill_process_tree,
-    popen_process_group,
-    waitid_exited,
-)
-from kiss.core.tool_interrupt import call_without_injection
+from kiss.core.locked import LockTimeoutError, locked, locked_call
+from kiss.core.processes import kill_process_tree, popen_process_group
 from kiss.core.utils import atomic_write_text, read_bytes_waiting_for_writer
 
 logger = logging.getLogger(__name__)
@@ -128,9 +143,10 @@ REQUEST_TIMEOUT = 8.0
 DAEMON_ID = secrets.token_hex(8)
 """This process, as its streams name it to the daemons they dial.
 
-The ``userBrowser`` field of a stream's ``auth`` frame: the daemon at
-the other end may then ask this one to open a sign-in page in the
-browser of this machine (:mod:`kiss.server.user_browser`).
+The ``userBrowser`` field of a stream's sealed finish
+(:func:`_open_channel`): the daemon at the other end may then ask this
+one to open a sign-in page in the browser of this machine
+(:mod:`kiss.server.user_browser`).
 """
 DIAL_GRACE = 5.0
 """Seconds past its handshake's deadline a link's dial may take to report.
@@ -187,92 +203,53 @@ LINK_PING_INTERVAL = 20.0
 LINK_PING_TIMEOUT = 20.0
 """Seconds a keepalive ping may go unanswered before the socket counts as dead."""
 SSH_TIMEOUT = 30.0
-"""Seconds an ``ssh`` login (the enrollment, opening a port-forward) may take."""
-FORWARD_UP = "kiss-forward-up"
-"""What a port-forward's ``LocalCommand`` prints: ssh runs it once the local port is bound."""
-FORWARD_ATTEMPTS = 3
-"""Local ports :meth:`SshTunnel.open` tries when another program binds the one it picked."""
+"""Seconds an ``ssh`` login may take before the command it runs starts."""
 REGISTRY_LOCK_TIMEOUT = 60.0
 """Seconds :func:`registry_lock` waits for another holder before giving up.
 
-A holder rewrites the registry and closes the cached links and ssh
-tunnels; a tunnel being opened keeps its lock for up to
-:data:`SSH_TIMEOUT`, so a waiter gives up only after twice that.
+A holder rewrites the registry and closes the cached links, which may
+wait for a dial in flight.
 """
-ENROLL_TIMEOUT = 30.0
-"""Seconds :func:`add_machine` waits for the enrolled machine's first handshake.
+REGISTRY_LOCK_SLICE = 0.2
+"""Seconds a dial waits for the registry lock in one piece (:meth:`MachineLink._with_key`).
 
-The remote daemon admits the new CA within a few seconds of the file
-landing (it polls its ``trusted-clients`` directory); the first
-handshakes are refused until then and tried again."""
+All that a card that was told waits to leave the queue (:func:`_took`)."""
+ENROLL_TIMEOUT = SSH_TIMEOUT + machine_inbox.WAIT_SECONDS
+"""Seconds an enrolment over ssh may take: the login, and the daemon's reply in its inbox."""
+FORGET_TIMEOUT = 3.0
+"""Seconds :func:`remove_and_tell` waits for the machine to forget this one."""
 SSH_CONFIG_ENV = "KISS_SSH_CONFIG"
 """Environment variable naming an ``ssh`` config file to use instead of the user's."""
-TLS_LOCK_TIMEOUT = 10.0
-"""Seconds to wait for the TLS directory's lock when issuing the client certificate."""
-_TRUSTED = f"tls/{tls_certs.TRUSTED_CLIENTS_DIR}"
-ENROLL_COMMAND = (
-    "sh -c '"
-    "for s in 1 0; do "
-    f'for d in "$KISS_HOME" "$HOME/{HOME_DIR}" "$HOME"/.*; do '
-    'case "$d" in ""|*/.|*/..) continue;; esac; '
-    f'if [ -f "$d/{LOCAL_ENDPOINT_FILE}" ]; then '
-    f'p=$(sed -n "s/^ *\\"pid\\": *\\([0-9]*\\),*$/\\1/p" "$d/{LOCAL_ENDPOINT_FILE}"); '
-    '[ -n "$p" ] && kill -0 "$p" 2>/dev/null || continue; '
-    '[ $s = 1 ] && m=$(ps -p "$p" -o etime= 2>/dev/null | awk -F"[-:]" "{ '
-    'm = \\$(NF-1) + 1; if (NF > 2) m += 60 * \\$(NF-2); if (NF > 3) m += 1440 * \\$(NF-3); '
-    'print m }" 2>/dev/null) && [ -n "$m" ] && '
-    f'[ -n "$(find "$d/{LOCAL_ENDPOINT_FILE}" -mmin "+$m" 2>/dev/null)" ] && continue; '
-    f'[ -d "$d/{_TRUSTED}" ] || {{ '
-    'echo "its daemon predates certificate enrollment: upgrade it" >&2; exit 3; }; '
-    f't=$(mktemp -u "$d/{_TRUSTED}/.NAME.XXXXXXXXXX") && (set -C; cat > "$t") && '
-    f'mv -f "$t" "$d/{_TRUSTED}/NAME.pem" || exit 2; '
-    f'cat "$d/{LOCAL_ENDPOINT_FILE}"; echo; '
-    f'c=$(sed -n "s/^ *\\"ca\\": *\\"\\(.*\\)\\",*$/\\1/p" "$d/{LOCAL_ENDPOINT_FILE}"); '
-    f'cat "${{c:-$d/tls/{tls_certs.CA_CERT_FILE}}}"; exit 0; '
-    "fi; done; done; "
-    f'echo "no $HOME/.*/{LOCAL_ENDPOINT_FILE}" >&2; exit 1\''
-)
-"""Remote command enrolling the CA on stdin as ``trusted-clients/NAME.pem``.
+KEY_MAX_CHARS = 1 << 14
+"""The most characters a card's ``key`` may have (a signing key is a few thousand)."""
 
-``NAME`` is replaced by :func:`enroll_over_ssh`.  The daemon's home is
-the first directory holding the endpoint file of a running daemon
-among ``$KISS_HOME``, the local brand's home (``~/.kiss``) and every
-other ``~/.*``: the remote daemon's brand (hence its state directory)
-may differ from the local one and may change when it is re-installed.
-A stopped daemon removes its endpoint file, but one that crashed or
-was killed leaves it behind, and so does the brand home of an earlier
-install (``~/.kiss`` beside a live ``~/.s10s``): an endpoint file
-whose ``pid`` is not alive (or missing: no daemon wrote it) is passed
-over.  A live pid alone proves little: that of a daemon killed with
-its machine is another process's after the reboot.  So the homes are
-searched twice, and the first search also passes over an endpoint
-file written before the process that has its pid was born, which
-therefore did not write it (``ps``'s ``etime`` in whole minutes,
-rounded up, against ``find -mmin``; a machine where the two give no
-answer passes nothing over).  The second search, made when the first
-found no home, takes the live pid alone: a wall clock stepped forward
-since a daemon started (a resumed virtual machine, a board without a
-clock) makes its own file look older than it.  A daemon without a
-``trusted-clients`` directory
-predates enrollment (exit 3).  The CA is staged and renamed so the
-daemon never reads a half-written file, under a random name the
-shell must create (``mktemp -u`` names it, the noclobber ``>`` opens
-it with ``O_EXCL``): two enrollments at once do not share a staging
-file, and nothing waiting at a name one could compute (the shell's
-pid; a symlink there was written through) is written.  Then the
-endpoint file (the daemon port) and the certificate to pin are
-printed, separated by a newline: the
-file named by the endpoint's ``ca`` (the daemon's local CA, or the
-certificate it was started with), else ``tls/ca.pem``.  The login
-shell only sees a single-quoted string, so the command avoids ``!``
-(csh expands history even in quotes); ``.`` and ``..`` are skipped by
-the ``case``."""
+URL_MAX_CHARS = 2048
+"""The most characters a card's ``name`` or ``url`` may have."""
+
+MAX_CARDS = 1000
+"""The most machines one enrolment request or one introduction may name."""
+
+MAX_MACHINES = 1000
+"""The most machines the registry holds: no add, enrolment or introduction makes it larger."""
 
 _NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
 
 
 class MachineError(Exception):
     """A registry or connection problem, with a message fit for the user."""
+
+    backoff = 0.0
+    """Seconds the link that failed leaves its machine alone for, when the
+    failure itself says so (:meth:`MachineLink._fail`): a refused key or
+    password.  0.0 otherwise: the usual ladder."""
+
+
+class AddedUnreachableError(MachineError):
+    """A machine was added and its daemon cannot be dialled; the message says both.
+
+    Raised by :func:`add_and_introduce` with the machine registered
+    and introduced all the same.
+    """
 
 
 @dataclass
@@ -281,20 +258,31 @@ class Machine:
 
     Attributes:
         name: Short label shown in the CHATS panel (``[A-Za-z0-9._-]``).
-        url: ``https://host:port`` of the remote ``kiss-web``: as
-            registered for a URL machine, the ssh host and the daemon
-            port learnt at enrollment for an SSH machine (empty for an
-            SSH machine registered before enrollment existed, which
-            must be registered again).
-        password: Its remote password; empty for an SSH machine
-            (its client certificate is its credential).
-        ssh: ``user@host[:port]`` of an SSH machine, empty otherwise.
+        url: The ``https://`` URL the daemon is dialled at: its tunnel
+            URL, or ``https://host:port`` for one reached directly.
+            Empty for a machine that gave no address when it enrolled
+            here (no daemon ran there): it may link to this machine,
+            and cannot be dialled.
+        password: The remote password an older version stored for a
+            URL machine.  Read from such an entry only, used once to
+            enrol it and dropped from the registry then; no password is
+            stored for any other machine.
+        ssh: ``user@host[:port]`` of a machine added over ssh, empty
+            otherwise.  Kept for what runs plain ``ssh`` commands on
+            the machine (``Bash(machine=)``, ``/install``,
+            ``/sync_history_and_memory``); no link uses it once the
+            machine is enrolled.
+        key: Its public signing key as base64 text: who the machine is
+            (:mod:`kiss.agents.sorcar.machine_channel`).  Empty only
+            for an entry an older version wrote, which enrols at its
+            first use (:meth:`MachineLink._with_key`).
     """
 
     name: str
     url: str = ""
     password: str = ""
     ssh: str = ""
+    key: str = ""
 
     def address(self) -> str:
         """Return the address the user registered (``ssh user@host`` or the URL)."""
@@ -304,10 +292,66 @@ class Machine:
         """Return the path of the certificate pinned for this machine."""
         return machine_home() / MACHINE_CERTS_DIR / f"{self.name}.pem"
 
+    def fingerprint(self) -> str:
+        """Return the short fingerprint of the machine's key, for a person to compare.
+
+        The first 16 hexadecimal characters of the digest of the key
+        (:func:`key_fingerprint`); empty for an entry without a key.
+        """
+        return key_fingerprint(self.key)
+
+
+def key_fingerprint(key: str) -> str:
+    """Return the short fingerprint of the public signing key *key* (base64 text).
+
+    Returns:
+        The first 16 hexadecimal characters of the key's digest in
+        groups of four (``1a2b-3c4d-5e6f-7a8b``); empty when *key* is
+        empty or no base64 text.
+    """
+    try:
+        digest = pqc.digest(machine_channel.decoded(key))[:16]
+    except machine_channel.ChannelError:
+        return ""
+    return "-".join(digest[i:i + 4] for i in range(0, 16, 4))
+
+
+def not_the_machine(machine: Machine, fingerprint: str, address: str) -> str:
+    """Return why a command for the machine a page listed is not for *machine*.
+
+    A page names a machine by the name its list showed.  Another
+    machine may have that name by the time the command is run (the
+    listed one was removed, and that one registered under the name
+    since), so the page says the fingerprint and the address it
+    listed too, and what its user confirmed for one machine is not
+    done to another.  The two are one machine by the fingerprint, or
+    by the address while either has no key (an entry of an older
+    version, not reached since).
+
+    Args:
+        machine: The machine registered under the name now.
+        fingerprint: The fingerprint the page listed
+            (:meth:`Machine.fingerprint`); empty for a machine it
+            listed without a key.
+        address: The address the page listed (:meth:`Machine.address`).
+            Empty, as *fingerprint* is, from a caller that means
+            whichever machine has the name.
+
+    Returns:
+        The refusal for the user; empty when *machine* is the one meant.
+    """
+    if not fingerprint and not address:
+        return ""
+    known = machine.fingerprint()
+    same = known == fingerprint if known and fingerprint else machine.address() == address
+    if same:
+        return ""
+    return f"{machine.name} is another machine now than the one listed: nothing was done to it"
+
 
 def ws_url(url: str) -> str:
-    """Return the WebSocket endpoint of the daemon at *url* (``wss://host:port/ws``)."""
-    return "wss://" + url[len("https://"):] + "/ws"
+    """Return the WebSocket endpoint of the daemon at *url* (``wss://host[:port]/ws``)."""
+    return "wss://" + url[len("https://"):].rstrip("/") + "/ws"
 
 
 @dataclass
@@ -337,22 +381,140 @@ def load_machines() -> list[Machine]:
     Windows denies the ``open`` for that moment, and the registry must
     not read as empty then.
     """
-    try:
-        raw = json.loads(read_bytes_waiting_for_writer(machines_file()).decode("utf-8"))
-    except (OSError, ValueError):
-        return []
-    listed = raw.get("machines") if isinstance(raw, dict) else None
+    return _machines(_registry_file())
+
+
+def _machines(registry: dict[str, Any]) -> list[Machine]:
+    """Return the machines that the document *registry* lists (:func:`_registry_file`)."""
+    listed = registry.get("machines")
     machines: list[Machine] = []
     for item in listed if isinstance(listed, list) else ():
         if not isinstance(item, dict) or not item.get("name"):
             continue
-        if not item.get("url") and not item.get("ssh"):
+        key = str(item.get("key", ""))
+        if not item.get("url") and not item.get("ssh") and not key:
             continue
         machines.append(Machine(
             name=str(item["name"]), url=str(item.get("url", "")),
-            password=str(item.get("password", "")), ssh=str(item.get("ssh", "")),
+            # Only an entry without a key (an older version's) still has
+            # the password it enrols with.
+            password="" if key else str(item.get("password", "")),
+            ssh=str(item.get("ssh", "")), key=key,
         ))
     return machines
+
+
+def _registry_file(strict: bool = False) -> dict[str, Any]:
+    """Return what ``machines.json`` holds: ``{}`` when it is missing or no JSON object.
+
+    ``machines`` is the list of the registered machines and
+    ``introductions`` the cards each of them has yet to be told
+    (:func:`queued_introductions`).
+
+    Args:
+        strict: Refuse a file that is there and cannot be read, or is
+            no JSON, instead of taking it for ``{}`` as a listing
+            does: for a caller that writes the registry back
+            (:func:`_registry`), whose write would replace every
+            machine and every card of that file.
+
+    Raises:
+        MachineError: *strict*, and the file cannot be read or is no JSON.
+    """
+    try:
+        raw = _registry_json()
+    except MachineError:
+        if strict:
+            raise
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _registry_json() -> Any:
+    """Return the JSON that ``machines.json`` holds: ``{}`` when there is no file.
+
+    Raises:
+        MachineError: The file is there and cannot be read or is no JSON.
+    """
+    try:
+        return json.loads(read_bytes_waiting_for_writer(machines_file()).decode("utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        raise MachineError(f"the machine registry cannot be read: {exc}") from exc
+
+
+def _checked_registry() -> dict[str, Any]:
+    """Return what ``machines.json`` holds, for a caller that takes it for all the file has.
+
+    A write of the registry replaces the file (:func:`save_machines`),
+    and a host name observed before records named an address is bound
+    to the address its name is registered at (:func:`_bound`).  A
+    listing takes JSON of another shape than a registry's for no
+    machine and no card, and so does an edit until it writes
+    (:func:`_registry`): the write would put that over whatever the
+    file holds, and the binding would find every name unregistered.
+
+    Raises:
+        MachineError: The file is there and cannot be read, is no
+            JSON, or is no object whose ``machines`` is a list and
+            whose ``introductions`` is an object.
+    """
+    raw = _registry_json()
+    if not (
+        isinstance(raw, dict)
+        and isinstance(raw.get("machines", []), list)
+        and isinstance(raw.get("introductions", {}), dict)
+    ):
+        raise MachineError(
+            f"the machine registry cannot be read: {machines_file()} holds JSON of "
+            "another shape; fix or remove it"
+        )
+    return raw
+
+
+def _registry() -> tuple[list[Machine], dict[str, list[dict[str, Any]]]]:
+    """Return the machines and the queued introductions, for a change of the registry.
+
+    Both from one read of the file: what a caller that holds the
+    registry lock (:func:`registry_lock`) writes back is that
+    registry with its change.  JSON of another shape than a
+    registry's reads as no machine and no card, as it lists: a change
+    that finds nothing to write leaves it alone, and one that writes
+    is refused then (:func:`save_machines`).
+
+    Raises:
+        MachineError: The file is there and cannot be read or is no
+            JSON (:func:`_registry_file`): nothing is written over it.
+    """
+    registry = _registry_file(strict=True)
+    return _machines(registry), _introductions(registry)
+
+
+def queued_introductions() -> dict[str, list[dict[str, Any]]]:
+    """Return the cards each registered machine has yet to be told, by the machine's key.
+
+    The write that registers a machine queues its card for every
+    other machine, and theirs for it (:func:`_replace`); a card
+    leaves the queue once its machine took it.  A machine that could
+    not be reached when another one was added (:func:`add_and_introduce`),
+    or that has no address to be dialled at, is told about it after
+    the next successful handshake with it
+    (:meth:`MachineLink.request`).  By its key, which is what a
+    machine is: its name and its address may change before it is
+    told.  Only the machines with something to be told are listed.
+    """
+    return _introductions(_registry_file())
+
+
+def _introductions(registry: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    """Return the cards that the document *registry* queues (:func:`_registry_file`)."""
+    queued = registry.get("introductions")
+    return {
+        str(key): [card for card in cards if isinstance(card, dict)]
+        for key, cards in (queued.items() if isinstance(queued, dict) else ())
+        if isinstance(cards, list) and cards
+    }
 
 
 def machine_host(machine: Machine) -> str:
@@ -458,16 +620,52 @@ def find_machine(name_or_host: str) -> Machine | None:
     return None
 
 
-def save_machines(machines: list[Machine]) -> None:
-    """Write the registry atomically (created 0600); drop the links of machines no longer in it."""
+def _entry(machine: Machine) -> dict[str, str]:
+    """Return *machine* as its entry of ``machines.json``: its name and the fields it has.
+
+    No password beside a key: only an entry that has yet to enrol keeps
+    the one an older version stored.
+    """
+    fields = {"url": machine.url, "ssh": machine.ssh, "key": machine.key}
+    if not machine.key:
+        fields["password"] = machine.password
+    return {"name": machine.name, **{name: value for name, value in fields.items() if value}}
+
+
+def save_machines(
+    machines: list[Machine], introductions: dict[str, list[dict[str, Any]]] | None = None,
+) -> None:
+    """Write the registry atomically (created 0600); drop the links of machines no longer in it.
+
+    Args:
+        machines: The registered machines, in registration order.
+        introductions: The cards each machine has yet to be told
+            (:func:`queued_introductions`); those the file holds by
+            default.  Either way only a machine of *machines* keeps its
+            cards: what was queued for a removed one goes with it.
+
+    Raises:
+        MachineError: Nothing was written: the file that the write
+            would replace is no registry (:func:`_checked_registry`),
+            or the hosts file is no JSON object (:func:`_observations`).
+        OSError: The registry was not written: the hosts file is
+            locked by another writer (a ``TimeoutError``) or cannot be
+            read, or the disk is full.
+    """
     path = machines_file()
     path.parent.mkdir(parents=True, exist_ok=True)
-    registry = {"machines": [asdict(m) for m in machines]}
     hosts_path = machine_home() / HOSTS_FILE
     with exclusive_file_lock(hosts_path.with_suffix(".lock"), timeout=HOSTS_LOCK_TIMEOUT):
+        replaced = _checked_registry()
+        queued = _introductions(replaced) if introductions is None else introductions
+        keys = {machine.key for machine in machines if machine.key}
+        registry: dict[str, Any] = {"machines": [_entry(machine) for machine in machines]}
+        kept = {key: cards for key, cards in queued.items() if key in keys and cards}
+        if kept:
+            registry["introductions"] = kept
         # Bind legacy observations while the old registry is still available.
         # With no known old address, discard them rather than authorise a new daemon.
-        records = _saved_records(locked=True)
+        records = _bound(_observations(hosts_path), _machines(replaced))
         atomic_write_text(hosts_path, json.dumps(records, indent=2))
         _remember_hosts(records)
         atomic_write_text(path, json.dumps(registry, indent=2), mode=0o600)
@@ -493,16 +691,19 @@ def registry_lock(timeout: float = REGISTRY_LOCK_TIMEOUT) -> Iterator[None]:
 
 
 def normalize_url(url: str) -> str:
-    """Return *url* as ``https://host:port``.
+    """Return *url* as ``https://host[:port]``.
 
     Accepts ``host``, ``host:port``, ``https://host[:port][/path]`` and
-    ``wss://host[:port][/ws]``; the port defaults to ``8787``.
+    ``wss://host[:port][/ws]``.  A bare ``host`` means the daemon's
+    own port, ``8787``; a URL that names no port keeps none (443: a
+    tunnel's URL).
 
     Raises:
         MachineError: When *url* is malformed (a port, a bracket) or names no host.
     """
     text = url.strip()
-    if "://" not in text:
+    bare = "://" not in text
+    if bare:
         text = "https://" + text
     try:
         parts = urlsplit(text)
@@ -511,7 +712,8 @@ def normalize_url(url: str) -> str:
         raise MachineError(f"'{url}' is not a machine address: {exc}") from exc
     if parts.scheme not in ("https", "wss", "http", "ws") or not host:
         raise MachineError(f"'{url}' is not a machine address; expected https://host:port")
-    return f"https://{_bracketed(host)}:{port or DEFAULT_PORT}"
+    port = port or (DEFAULT_PORT if bare else 0)
+    return f"https://{_bracketed(host)}" + (f":{port}" if port else "")
 
 
 def _bracketed(host: str) -> str:
@@ -666,170 +868,11 @@ def _fetch_certificate(url: str) -> str:
     assert parts.hostname is not None
     try:
         return ssl.get_server_certificate(
-            (parts.hostname, parts.port or DEFAULT_PORT), timeout=REQUEST_TIMEOUT,
+            (parts.hostname, parts.port or 443), timeout=REQUEST_TIMEOUT,
         )
     except OSError as exc:
         raise MachineError(f"Cannot read the TLS certificate of {url}: {exc}") from exc
 
-
-def add_machine(name: str, address: str, password: str = "") -> Machine:
-    """Register (or re-register) *name* at *address* after a successful handshake.
-
-    *address* is ``https://host:port`` (``host[:port]``) with the
-    daemon's *password*, or ``user@host[:port]`` for an SSH machine
-    (*password* unused): this daemon is then enrolled on the machine
-    over ssh (:func:`enroll_over_ssh`), which yields the machine's
-    URL (its host and daemon port, reached through an ssh port-forward
-    from then on, see :func:`tunnel_port`) and its CA.  An empty *name*
-    defaults to the host.  Pins the daemon's certificate to a staging
-    file, authenticates once through it (an SSH machine admits the
-    client certificate within a few seconds of enrollment, so its
-    handshake is retried for up to
-    :data:`ENROLL_TIMEOUT` seconds), and only then publishes the pin
-    and the registry entry, so a wrong address or password changes
-    nothing (an existing machine of that name keeps its pin and entry).
-    The pin is published first; a Stop or a registry-write error
-    before the entry follows puts the previous pin back (or removes
-    the new one, for a new name), so the entry the registry still
-    holds keeps the certificate it was registered with.
-    The staging file is removed however the call ends: a Stop's
-    injected ``KeyboardInterrupt`` (the ``/machine add`` tool runs on
-    the task thread) or a busy registry lock must not leave it behind.
-
-    Raises:
-        MachineError: On a bad name or address, an unreachable daemon,
-            a failed enrollment or a rejected password.
-    """
-    name = name or default_name(address)
-    if not _NAME_RE.fullmatch(name):
-        raise MachineError(
-            f"'{name}' is not a valid machine name: letters, digits, '.', '_' and '-' only"
-        )
-    if is_ssh_address(address):
-        ssh = normalize_ssh(address)
-        url, pem = enroll_over_ssh(ssh)
-        machine = Machine(name=name, url=url, ssh=ssh)
-        deadline = time.monotonic() + ENROLL_TIMEOUT
-    else:
-        machine = Machine(name=name, url=normalize_url(address), password=password)
-        pem = pin_certificate(machine.url)
-        deadline = time.monotonic()
-    cert = machine.cert_file()
-    cert.parent.mkdir(parents=True, exist_ok=True)
-    staged = cert.with_name(f".{cert.name}.{os.getpid()}.{secrets.token_hex(4)}.new")
-    try:
-        # Bytes as the PEM came: a text write would give the pin CRLF line ends on
-        # Windows, and the restore below (atomic_write_text) writes it back with LF.
-        staged.write_bytes(pem.encode("utf-8"))
-        _first_handshake(machine, staged, deadline)
-        with registry_lock():
-            machines = [m for m in load_machines() if m.name != name]
-            machines.append(machine)
-            try:
-                # Whatever bytes the pin holds: a broken one (no text at
-                # all) is mended by registering the machine again.
-                previous: str | None = cert.read_text(encoding="utf-8", errors="surrogateescape")
-            except FileNotFoundError:
-                previous = None
-            try:
-                os.replace(staged, cert)
-                save_machines(machines)
-            except BaseException:
-                # Unless the entry was published (the registry write
-                # went through; what failed came after it), the
-                # registry still names the daemon the previous pin
-                # verified, which must not be left unverifiable.
-                if machine not in load_machines():
-                    if previous is None:
-                        cert.unlink(missing_ok=True)
-                    else:
-                        atomic_write_text(cert, previous, errors="surrogateescape")
-                raise
-    finally:
-        staged.unlink(missing_ok=True)  # gone already once published
-    return machine
-
-
-def remove_machine(name: str) -> bool:
-    """Forget *name*; return False when no such machine is registered."""
-    with registry_lock():
-        machines = load_machines()
-        kept = [m for m in machines if m.name != name]
-        if len(kept) == len(machines):
-            return False
-        save_machines(kept)
-        for machine in machines:
-            if machine.name == name:
-                machine.cert_file().unlink(missing_ok=True)
-    return True
-
-
-def machine_status(machine: Machine) -> str:
-    """Return ``"reachable"`` or the reason the daemon cannot be used."""
-    link = MachineLink(machine)
-    try:
-        link.request({"type": "ping"}, "pong")
-        return "reachable"
-    except MachineError as exc:
-        return str(exc)
-    finally:
-        link.close()
-
-
-def _first_handshake(machine: Machine, cert_file: Path, deadline: float) -> None:
-    """Ping *machine* through *cert_file* until it answers or *deadline* passes.
-
-    A failed attempt is tried again a second later on a fresh link (a
-    link backs off for :data:`FIRST_BACKOFF` seconds at least after a
-    failure); the last error is raised once the monotonic *deadline*
-    has passed.
-
-    An SSH machine is pinged through a forward of these handshakes'
-    own, closed on return: the shared forward to its daemon
-    (:func:`tunnel_port`) may carry the links and streams of a machine
-    already registered there, which a failed registration must leave
-    as they are.
-
-    Raises:
-        MachineError: The last attempt's error.
-    """
-    tunnel = SshTunnel(*_endpoint(machine)) if machine.ssh else None
-    try:
-        while True:
-            link = MachineLink(machine, cert_file=cert_file, tunnel=tunnel)
-            try:
-                link.request({"type": "ping"}, "pong")
-                return
-            except MachineError:
-                if time.monotonic() >= deadline:
-                    raise
-            finally:
-                link.close()
-            time.sleep(1.0)
-    finally:
-        if tunnel is not None:
-            tunnel.close()
-
-
-def client_cert_pair() -> tuple[Path, Path]:
-    """Return this daemon's client certificate and key, issuing them when needed.
-
-    ``$KISS_HOME/tls/client.pem`` and ``client-key.pem``, signed by
-    the local CA (:func:`kiss.core.tls_certs.ensure_local_client_pair`,
-    which generates the CA too when the daemon never ran), under the
-    TLS directory's lock shared with the daemon's own certificate
-    renewals.
-
-    Raises:
-        MachineError: When the lock is not free within
-            :data:`TLS_LOCK_TIMEOUT` seconds.
-    """
-    tls_dir = machine_home() / "tls"
-    try:
-        with exclusive_file_lock(tls_dir / tls_certs.TLS_LOCK_FILE, timeout=TLS_LOCK_TIMEOUT):
-            return tls_certs.ensure_local_client_pair(tls_dir)
-    except OSError as exc:  # the lock's ``TimeoutError`` is one
-        raise MachineError(f"cannot issue the client certificate in {tls_dir}: {exc}") from exc
 
 
 def ssh_host(ssh: str) -> str:
@@ -854,70 +897,542 @@ def ssh_host(ssh: str) -> str:
     return typed
 
 
-def enroll_over_ssh(ssh: str, timeout: float = SSH_TIMEOUT) -> tuple[str, str]:
-    """Enroll this daemon's CA on the SSH machine *ssh*; return its URL and CA.
-
-    One ``ssh`` login runs :data:`ENROLL_COMMAND` with the local CA on
-    its stdin, which stores it under the daemon's
-    ``tls/trusted-clients/`` as ``<this host>-<CA fingerprint>.pem``
-    (:func:`kiss.core.tls_certs.ca_label`: enrolling again is
-    harmless, a regenerated CA lands as a new file) and prints the
-    daemon's endpoint file and its CA.
-
-    Args:
-        ssh: ``user@host[:port]``.
-        timeout: Seconds the login may take.
-
-    Returns:
-        ``(url, ca_pem)``: ``https://<host>:<daemon port>``, the host
-        being what ssh connects to (:func:`ssh_host`), and the PEM
-        certificate to pin for it.  The URL names the machine on
-        screen; connections reach the port through an ssh forward
-        (:func:`tunnel_port`), so the machine need not expose it.
+def own_key() -> pqc.SignKey:
+    """Return this machine's signing key pair: who it is to the machines it is linked with.
 
     Raises:
-        MachineError: When ``ssh`` is missing or fails, no daemon runs
-            on the machine, its daemon predates enrollment, or the
-            reply is not a daemon's.
+        MachineError: The machine home has no usable keys and none
+            can be made (the reason follows).
     """
-    ca_cert_path = client_cert_pair()[0].with_name(tls_certs.CA_CERT_FILE)
-    command = ENROLL_COMMAND.replace("NAME", tls_certs.ca_label(ca_cert_path))
     try:
-        proc = popen_process_group(
-            ssh_command(ssh, command=command), stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        return machine_keys.machine_sign_key()
+    except (OSError, pqc.Unavailable, pqc.Tampered) as exc:
+        raise MachineError(f"This machine has no usable key for machine links: {exc}") from exc
+
+
+def own_fingerprint() -> str:
+    """Return the short fingerprint of this machine's own key; empty while it has no usable one.
+
+    What a person compares with the fingerprint another machine shows
+    for this one (:func:`key_fingerprint`).
+    """
+    try:
+        return key_fingerprint(machine_channel.encoded(own_key().public))
+    except MachineError:
+        return ""
+
+
+def own_address() -> dict[str, Any]:
+    """Return where the daemon of this machine is dialled, as that daemon published it.
+
+    The daemon's two files are waited for while it publishes them again
+    (on Windows a file cannot be opened while it is being replaced): an
+    address read at that moment would name no URL, or no port and no
+    certificate, and the machine given it in a card would keep the
+    certificate it had pinned.
+
+    Returns:
+        ``tunnel``: its tunnel URL, empty without a tunnel.  ``direct``:
+        the ``https://host:port`` it is dialled at without one.
+        ``port``: its port.  ``cert``: the PEM of the certificate to
+        trust for the direct URL (its local CA, or the certificate it
+        was started with).  Empty, and 0 for the port, when no daemon
+        runs on this machine.
+    """
+    urls = read_remote_urls(remote_url_file(), wait=True)
+    tunnel, direct = urls.get("tunnel", ""), urls.get("direct", "")
+    endpoint = read_endpoint(wait=True)
+    port, cert = 0, ""
+    if endpoint is not None:
+        port = _port_of(endpoint.url)
+        try:
+            cert = Path(endpoint.ca).read_text(encoding="utf-8") if endpoint.ca else ""
+        except (OSError, UnicodeError):
+            logger.debug("the daemon's certificate %s cannot be read", endpoint.ca, exc_info=True)
+    return {
+        "tunnel": tunnel if isinstance(tunnel, str) else "",
+        "direct": direct if isinstance(direct, str) else "",
+        "port": port, "cert": cert,
+    }
+
+
+def _port_of(url: str) -> int:
+    """Return the port *url* names, 0 when it names none or is malformed."""
+    try:
+        return urlsplit(url).port or 0
+    except ValueError:
+        return 0
+
+
+def own_card() -> dict[str, str]:
+    """Return this machine's card: its name, where its daemon is dialled and its public key.
+
+    The URL is the daemon's tunnel URL while a tunnel runs, else its
+    direct one, which comes with the certificate to pin for it
+    (``cert``).  A machine whose daemon does not run gives no URL: the
+    machine that takes the card can be linked from here, and cannot
+    dial back.
+
+    Raises:
+        MachineError: This machine has no usable key (:func:`own_key`).
+    """
+    address = own_address()
+    card = {
+        "name": local_machine_name(), "url": address["tunnel"] or address["direct"],
+        "key": machine_channel.encoded(own_key().public),
+    }
+    if not address["tunnel"] and address["cert"]:
+        card["cert"] = address["cert"]
+    return card
+
+
+def card_of(machine: Machine) -> dict[str, str]:
+    """Return the card this machine gives of the registered *machine*.
+
+    Its name, URL and key as registered here, and as ``cert`` the
+    certificate pinned for it, when one is: what another machine needs
+    to dial it the way this one does.
+    """
+    return _card(machine, _pin_of(machine))
+
+
+def _card(machine: Machine, pin: str) -> dict[str, str]:
+    """Return the card of *machine* with the certificate *pin* (:func:`card_of`); empty: none."""
+    card = {"name": machine.name, "url": machine.url, "key": machine.key}
+    if pin:
+        card["cert"] = pin
+    return card
+
+
+def _pin_of(machine: Machine) -> str:
+    """Return the certificate pinned for *machine*; empty when none is, or it is no text."""
+    try:
+        return machine.cert_file().read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return ""  # no pin: the system's trust store verifies its URL
+
+
+def checked_card(card: object) -> dict[str, str]:
+    """Return *card* as a card with every field checked: ``name``, ``url``, ``key``, ``cert``.
+
+    The name is made a valid machine name, the URL normalised
+    (:func:`normalize_url`; it may be empty) and the key spelled the
+    one way keys are compared in; ``cert`` is empty or a PEM
+    certificate the TLS library loads.
+
+    Raises:
+        MachineError: *card* is no object, a field of it is no text or
+            too long, or it has no usable key, URL or certificate.
+    """
+    if not isinstance(card, dict):
+        raise MachineError("a machine's card is not an object")
+    name, url, key, cert = (card.get(part, "") for part in ("name", "url", "key", "cert"))
+    if not (
+        isinstance(name, str) and isinstance(url, str)
+        and isinstance(key, str) and isinstance(cert, str)
+    ):
+        raise MachineError("a machine's card holds something that is not text")
+    if len(name) > URL_MAX_CHARS or len(url) > URL_MAX_CHARS or len(cert) > CERT_MAX_BYTES:
+        raise MachineError("a field of a machine's card is too long")
+    try:
+        raw = machine_channel.decoded(key) if len(key) <= KEY_MAX_CHARS else b""
+    except machine_channel.ChannelError:
+        raw = b""
+    if not raw:
+        raise MachineError("a machine's card has no usable key")
+    if cert:
+        try:
+            ssl.create_default_context(cadata=cert)
+        except (ssl.SSLError, ValueError) as exc:
+            raise MachineError(f"a machine's card has no usable certificate: {exc}") from exc
+    return {
+        "name": _usable_name(name), "url": normalize_url(url) if url else "",
+        "key": machine_channel.encoded(raw), "cert": cert,
+    }
+
+
+def _usable_name(name: str) -> str:
+    """Return *name* made a valid machine name (``machine`` when nothing of it is usable)."""
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", name)[:63].strip("._-") or "machine"
+
+
+def _own_names() -> set[str]:
+    """Return, in lower case, the names that mean this machine (:func:`is_local_machine`).
+
+    :data:`LOCAL_MACHINE`, ``localhost`` and this host's name, short
+    and fully qualified; the latter when its lookup answers within
+    :data:`DNS_TIMEOUT` seconds.
+    """
+    names = {LOCAL_MACHINE, "localhost", local_machine_name().lower(), socket.gethostname().lower()}
+    try:
+        names.add(call_off_thread(socket.getfqdn, DNS_TIMEOUT).lower())
+    except (OSError, RuntimeError):  # no answer in time; out of threads
+        pass
+    return names
+
+
+def _is_own_address(text: str) -> bool:
+    """Whether *text* is an IP address of this host, a loopback one included."""
+    try:
+        ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    return is_local_machine(text)
+
+
+def _free_name(name: str, taken: set[str], own: set[str]) -> str:
+    """Return *name*, or the first of ``name-2``, ``name-3``, ... that a remote machine may have.
+
+    One that is not in *taken* (the names registered) and does not
+    mean this machine: none of *own* (:func:`_own_names`), whatever
+    its case, and no address of this host.  A remote machine of such
+    a name would be taken for this one (:func:`is_local_machine`),
+    and a task for it would run here.
+
+    A *name* that begins with this host's short name and a dot may be
+    this host's fully qualified name, whatever *own* holds: which
+    name that is takes a lookup (:func:`_own_names`) that may not
+    answer while a card is registered and answer once a task is sent.
+    It gets a number behind the host name (``node-2.lab`` for
+    ``node.lab``), so that no name tried here begins as this host's
+    does.
+    """
+    short = local_machine_name()
+    if name.lower().startswith(short.lower() + "."):
+        name = f"{name[:len(short)]}-2{name[len(short):]}"[:63]
+    candidate, number = name, 1
+    while candidate in taken or candidate.lower() in own or _is_own_address(candidate):
+        number += 1
+        suffix = f"-{number}"
+        candidate = name[:63 - len(suffix)] + suffix
+    return candidate
+
+
+def _checked_room(machines: list[Machine], more: int) -> None:
+    """Raise unless the registry *machines* has room for *more* machines (:data:`MAX_MACHINES`).
+
+    A change that makes the registry no larger (*more* is not
+    positive) always has room.
+
+    Raises:
+        MachineError: It has not.
+    """
+    if more > 0 and len(machines) + more > MAX_MACHINES:
+        raise MachineError(
+            f"the machine registry is full ({MAX_MACHINES} machines): "
+            "remove a machine that is no longer used"
         )
-    except OSError as exc:  # no ssh, or one that cannot be run
-        raise MachineError(f"ssh is not installed on this machine: {exc}") from exc
+
+
+def _put(
+    machines: list[Machine],
+    machine: Machine,
+    pem: str | None,
+    introductions: dict[str, list[dict[str, Any]]],
+) -> None:
+    """Write the registry *machines* and the pin of its *machine*; the registry lock is held.
+
+    The pin is published first; a Stop or a registry-write error
+    before the entry follows puts the previous pin back (or removes
+    the new one), so the entry the registry still holds keeps the
+    certificate it was registered with.
+
+    Args:
+        machines: The registry to write; it holds *machine*.
+        machine: The machine whose pin changes with this write.
+        pem: The certificate to pin for it; empty for none (the
+            system's trust store verifies its URL); ``None`` leaves
+            the pin as it is.
+        introductions: The cards each machine has yet to be told,
+            written with the registry (:func:`save_machines`).
+    """
+    cert = machine.cert_file()
     try:
-        stdout, stderr = proc.communicate(ca_cert_path.read_bytes(), timeout=timeout)
+        # Whatever bytes the pin holds: a broken one (no text at all) is
+        # mended by registering the machine again.
+        previous: str | None = cert.read_text(encoding="utf-8", errors="surrogateescape")
+    except FileNotFoundError:
+        previous = None
+    try:
+        if pem:
+            cert.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(cert, pem)
+        elif pem is not None:
+            cert.unlink(missing_ok=True)
+        save_machines(machines, introductions)
     except BaseException as exc:
-        # ssh's whole group, as ``SshTunnel._kill`` does: a ``ProxyCommand``
-        # of the user's ssh configuration is a child of ssh that a timeout
-        # (or a Stop) must take down with it, or it lives on, re-parented.
-        kill_process_tree(proc)
-        with suppress(subprocess.TimeoutExpired):
-            proc.wait(timeout=5.0)
-        if isinstance(exc, subprocess.TimeoutExpired):
-            raise MachineError(f"ssh {ssh} did not answer in time") from exc
+        # Unless the entry was published (the registry write went
+        # through; what failed came after it), the registry still names
+        # the daemon the previous pin verified.  A refused save wrote
+        # nothing (``MachineError``), whatever the registry lists: a
+        # renewal leaves the entry of its machine as it was.
+        if isinstance(exc, MachineError) or machine not in load_machines():
+            if previous is None:
+                cert.unlink(missing_ok=True)
+            else:
+                atomic_write_text(cert, previous, errors="surrogateescape")
         raise
-    if proc.returncode != 0:
-        message = {
-            1: f"no Sorcar daemon is running on {ssh} (cannot find its {LOCAL_ENDPOINT_FILE})",
-            2: f"cannot store this daemon's CA on {ssh}",
-            3: f"cannot enroll on {ssh}",
-        }.get(proc.returncode, f"ssh {ssh} failed")
-        raise MachineError(_with_last_line(message, stderr))
-    marker = "-----BEGIN CERTIFICATE-----"
-    endpoint_text, found, ca_rest = stdout.decode("utf-8", "replace").partition(marker)
+
+
+def _register(
+    machine: Machine, pem: str | None, told: set[str],
+    in_place_of: Machine | None = None, pinned: bytes | None = None,
+) -> list[Machine]:
+    """Register *machine* in place of every entry of its name or of its key.
+
+    A machine has one entry: the one of an older registration under
+    another name goes, with its pin.  *pem* is :func:`_put`'s and
+    *told* is :func:`_replace`'s.  With *in_place_of*, the entry
+    that is registered again, and *pinned*, what the caller found
+    its pin to hold (:func:`_pin_bytes`), only while the registry
+    still holds that registration: one that was removed or
+    registered anew meanwhile stays as it is (as an entry enrolled
+    by its dial does, :meth:`MachineLink._with_key`).
+
+    Returns:
+        The registry as it was written: the machines registered at
+        that moment, *machine* last.
+
+    Raises:
+        MachineError: The registry is busy, cannot be read
+            (:func:`_registry`), is full with a machine more
+            (:data:`MAX_MACHINES`), or no longer holds *in_place_of*
+            with the pin *pinned*.
+        OSError: The pin of *in_place_of* cannot be read (nothing is
+            written then), or a file of the registry cannot be
+            written (:func:`_put`).
+    """
+    with registry_lock():
+        current, queued = _registry()
+        if in_place_of is not None and (
+            in_place_of not in current or _pin_bytes(in_place_of.cert_file()) != pinned
+        ):
+            raise MachineError(
+                f"the registration of {in_place_of.name} was changed or removed meanwhile, "
+                "and is left as it is"
+            )
+        return _replace(current, queued, machine, pem, told)
+
+
+def _replace(
+    current: list[Machine],
+    queued: dict[str, list[dict[str, Any]]],
+    machine: Machine,
+    pem: str | None,
+    told: set[str],
+) -> list[Machine]:
+    """Write the registry *current* with *machine* in place of its entries (:func:`_register`).
+
+    The registry lock is held, and *current* and *queued* are what
+    the registry holds (:func:`_registry`).  The same write queues the
+    introductions that the registration owes
+    (:func:`queued_introductions`): the card of *machine* for every
+    other machine that has a key, and for *machine* the card of each
+    of those whose key is not in *told* (the machines its enrolment
+    named to it).  From the moment the registry names *machine*, each
+    of the two has a card of the other or has one queued, whatever
+    becomes of the caller, which delivers them (:func:`_meet`,
+    :func:`_tell_queued`).  A machine of *told* that was registered
+    at another address since is not named again: a machine takes a
+    new address of one it knows from that machine alone
+    (:func:`register_cards`).
+    """
+    same = [m for m in current if m.name != machine.name and m.key == machine.key]
+    kept = [m for m in current if m.name != machine.name and m.key != machine.key]
+    registry = [*kept, machine]
+    _checked_room(current, len(registry) - len(current))
+    others = [m for m in kept if m.key]
+    card = _card(machine, _pin_of(machine) if pem is None else pem)
+    owed = {other.key: [card] for other in others}
+    owed[machine.key] = [card_of(other) for other in others if other.key not in told]
+    for key, cards in owed.items():
+        # A card takes the place of one of the same key that is queued already.
+        named = {new["key"] for new in cards}
+        waiting = [old for old in queued.get(key, []) if old.get("key") not in named]
+        queued[key] = [*waiting, *cards]
+    _put(registry, machine, pem, queued)
+    for gone in same:
+        gone.cert_file().unlink(missing_ok=True)
+    return registry
+
+
+def register_cards(cards: Iterable[object], sender: object = None) -> list[str]:
+    """Register the machines of *cards* that are not registered here; return the names they got.
+
+    A machine is its key: a card whose key is registered already is
+    known whatever its name, and the card of this machine itself is
+    skipped.  A new machine gets the name of its card, or a variant
+    of it (``name-2``) when another machine has that name or the name
+    means this machine (:func:`_free_name`).  A machine that is known
+    and has no address takes the one of its card: it gave none when
+    it enrolled here.  An address that is registered is replaced by
+    the machine's own card alone (*sender*).  Every card is checked
+    before any is registered, and none is registered when the
+    registry has no room for all the new ones (:data:`MAX_MACHINES`).
+
+    Args:
+        cards: The cards (:func:`checked_card` says what one holds).
+        sender: The card that the machine these cards come from gives
+            of itself, from a caller that knows it to be that
+            machine's own
+            (:func:`kiss.server.machine_enrolment.admit`); registered
+            before *cards*.  Where it names a URL, a machine that is
+            known takes that URL and the certificate that comes with
+            it (without one the pin goes) when either is not what is
+            registered.
+
+    Raises:
+        MachineError: A card is no card or the registry is full
+            (nothing was registered either way), this machine has no
+            usable key, or the registry is busy or cannot be read.
+    """
+    checked = [checked_card(card) for card in ([] if sender is None else [sender]) + list(cards)]
+    own = machine_channel.encoded(own_key().public)
+    own_names = _own_names()
+    added: list[str] = []
+    known: list[Machine] = []
+    with registry_lock():
+        machines, queued = _registry()
+        by_key = {machine.key: machine for machine in machines if machine.key}
+        _checked_room(machines, len({card["key"] for card in checked} - by_key.keys() - {own}))
+        for index, card in enumerate(checked):
+            if card["key"] == own:
+                continue
+            machine = by_key.get(card["key"])
+            if machine is None:
+                name = _free_name(card["name"], {m.name for m in machines}, own_names)
+                machine = by_key[card["key"]] = Machine(name=name, url=card["url"], key=card["key"])
+                machines.append(machine)
+                added.append(name)
+            else:
+                known.append(machine)
+                renewed = sender is not None and index == 0 and (
+                    (card["url"], card["cert"]) != (machine.url, _pin_of(machine))
+                )
+                if not card["url"] or (machine.url and not renewed):
+                    continue
+                machine.url = card["url"]
+            _put(machines, machine, card["cert"], queued)
+    # Once for a machine that several cards of the batch name (:func:`_end_back_off`).
+    for registration in dict.fromkeys(_registration(machine) for machine in known):
+        locked_call(_links_lock, _dial_anew, registration)
+    return added
+
+
+def _dial_anew(registration: _Registration) -> None:
+    """Forget the back-off of the cached links to the machine *registration* (under the lock).
+
+    A linked machine named it once more (:func:`register_cards`), or
+    it was added again and answered (:func:`add_and_introduce`): it
+    knows this machine by now, whatever it refused a link with before.
+    """
+    _end_back_off(link for key, link in _links.items() if key[:4] == registration)
+
+
+def _end_back_off(links: Iterable[MachineLink]) -> None:
+    """End the back-off that *links* answer with: once for each record, which lanes share.
+
+    A reset for every lane of a machine ended, with the second one,
+    the back-off of a failure that the first one had made way for.
+    """
+    for health in {id(link._health): link._health for link in links}.values():
+        health.reset()
+
+
+def forget_key(key: str) -> str:
+    """Remove the registered machine whose key is *key*; return its name, empty when none is.
+
+    Its pin and what was queued for it go with it.
+
+    Raises:
+        MachineError: The registry is busy or cannot be read.
+    """
+    with registry_lock():
+        machines, queued = _registry()
+        gone = [m for m in machines if m.key == key]
+        if not gone:
+            return ""
+        save_machines([m for m in machines if m.key != key], queued)
+        for machine in gone:
+            machine.cert_file().unlink(missing_ok=True)
+    return gone[0].name
+
+
+def enrol_request(
+    peers: Iterable[Machine] = (), emails: Iterable[str] = (), owner: str = "",
+    providers: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Return what this machine sends to be enrolled on another one.
+
+    Who the users of this machine are is known to the server layer
+    alone (:mod:`kiss.server.users`): *emails*, *owner* and
+    *providers* are what the caller of :func:`add_and_introduce` gave
+    it.
+
+    Args:
+        peers: The machines registered here that the other machine is
+            to learn.
+        emails: The users of this machine that the other one is to
+            let sign in.
+        owner: Which of *emails* is this machine's owner; empty when
+            it has none or sends no users.
+        providers: Who vouches for each of *emails* here, by address
+            (``google``, ``okta``): the other machine lets that
+            provider's account in, not another one's that carries the
+            address.  An address it leaves out names none.
+
+    Returns:
+        ``card`` (:func:`own_card`), ``peers`` (the cards of *peers*,
+        :func:`card_of`), ``users`` (*emails*), ``owner`` and
+        ``providers``.  The users stay a list of addresses, which a
+        machine from before the providers were told apart reads as it
+        always did.
+
+    Raises:
+        MachineError: This machine has no usable key.
+    """
+    return {
+        "card": own_card(), "peers": [card_of(peer) for peer in peers],
+        "users": list(emails), "owner": owner, "providers": dict(providers or {}),
+    }
+
+
+def _checked_reply(reply: object, where: str) -> dict[str, Any]:
+    """Return the *reply* of the daemon at *where* to an enrolment request, checked.
+
+    Returns:
+        The reply of :func:`kiss.server.machine_enrolment.admit` with
+        its card checked (:func:`checked_card`), its port one that a
+        daemon listens on (0 for none) and its lists as lists of text.
+
+    Raises:
+        MachineError: The daemon refused the request (the reply's
+            ``error``), or what answered is no such reply.
+    """
+    if isinstance(reply, dict) and isinstance(reply.get("error"), str):
+        raise MachineError(f"{where} refused the enrolment: {reply['error']}")
+    not_a_daemon = f"{where} did not answer the enrolment as a Sorcar daemon"
+    if not isinstance(reply, dict):
+        raise MachineError(not_a_daemon)
     try:
-        endpoint = json.loads(endpoint_text)
-        port = urlsplit(endpoint["url"]).port
-    except (ValueError, KeyError, TypeError):
-        port = None
-    if not found or not port:
-        raise MachineError(f"{ssh} did not answer the enrollment as a Sorcar daemon")
-    return f"https://{_bracketed(ssh_host(ssh))}:{port}", marker + ca_rest
+        card = checked_card(reply.get("card"))
+    except MachineError as exc:
+        raise MachineError(f"{not_a_daemon}: {exc}") from exc
+    tunnel, port, cert = reply.get("tunnel", ""), reply.get("port", 0), reply.get("cert", "")
+    if not (
+        isinstance(tunnel, str) and type(port) is int and 0 <= port <= 65535
+        and isinstance(cert, str)
+    ):
+        raise MachineError(not_a_daemon)
+    return {
+        "card": card, "tunnel": tunnel, "port": port, "cert": cert,
+        **{part: _texts(reply.get(part)) for part in ("machines", "users", "refused")},
+    }
+
+
+def _texts(value: object) -> list[str]:
+    """Return the texts of the list *value* (none when it is no list)."""
+    return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
 
 
 def _with_last_line(message: str, stderr: bytes) -> str:
@@ -926,337 +1441,1043 @@ def _with_last_line(message: str, stderr: bytes) -> str:
     return f"{message}: {lines[-1]}" if lines else message
 
 
-class SshTunnel:
-    """An ``ssh -N -L`` port-forward from a local loopback port to an SSH machine's daemon.
+_KNOWN_HOSTS_RE = re.compile(r"^Offending \S+ key in (.+):\d+\r?$", re.MULTILINE)
+"""The line of ``ssh`` that names, after the type of the host key it expected, the
+known-hosts file holding that key and its line there."""
 
-    :meth:`open` starts ``ssh -N -L 127.0.0.1:<local>:127.0.0.1:<remote>
-    user@host`` (through :func:`ssh_command`) and waits until ssh says
-    the local port is bound; :meth:`alive` says whether the ssh process
-    still runs and the port still answers; :meth:`close` ends the
-    process.  :func:`tunnel_port` keeps one tunnel per ``ssh`` login
-    and daemon port and re-opens a dead one on the next connection.
+_HOST_KEY_CHANGED_RE = re.compile(
+    r"^Host key for (.+) has changed and you have requested strict checking\.\r?$", re.MULTILINE,
+)
+"""The line of ``ssh`` that names the host whose key changed, as the known-hosts file spells it."""
+
+
+def _host_key_advice(stderr: bytes) -> str:
+    """Return what to do when *stderr* of ``ssh`` says that the host's key changed, else nothing.
+
+    ``ssh`` refuses a host whose key is not the one it remembers
+    (``StrictHostKeyChecking=accept-new`` of :func:`ssh_command`), as
+    it must: a machine that was rebuilt has a new key, and so has
+    whatever answers in a machine's place.  Only the user knows which
+    of the two it is, so the old key is theirs to forget: with the
+    command whose parts ``ssh`` names, the known-hosts file that holds
+    the key and the host as that file spells it.
     """
-
-    def __init__(self, ssh: str, remote_port: int) -> None:
-        self.ssh = ssh
-        self.remote_port = remote_port
-        self.local_port = 0
-        self.process: subprocess.Popen[bytes] | None = None
-        # RLock: :func:`locked_call` needs the owner check on release.
-        # Every lock here is taken on task threads too (the ``/machine``
-        # SEA's tools), where the runner's Stop injects
-        # ``KeyboardInterrupt`` at any check point, including the one
-        # right after a ``with lock:``'s ``__enter__`` (gh-74174).
-        self._lock = threading.RLock()
-        self._last_line = ""
-        # Set by the ssh process's output once it said its forward is up.
-        self._up = threading.Event()
-        # Reads the ssh process's output to its end (:meth:`_read_output`).
-        self._reader: threading.Thread | None = None
-
-    def alive(self) -> bool:
-        """Return whether the ssh process runs, said its forward is up, and the port answers.
-
-        A process that never said so (its opening was interrupted) is
-        not alive even if the port answers: another program may hold it.
-        """
-        return (
-            self.process is not None and not _exited(self.process)
-            and self._up.is_set() and _port_accepts(self.local_port)
-        )
-
-    def open(self, timeout: float = SSH_TIMEOUT) -> int:
-        """Start the forward when it is not alive; return the local port.
-
-        Raises:
-            MachineError: When ``ssh`` is missing, no thread can be
-                started to read its output, it exits (its last
-                output line is quoted), cannot bind any of
-                :data:`FORWARD_ATTEMPTS` local ports or does not open
-                the forward within *timeout* seconds.
-        """
-        return locked_call(self._lock, self._open_locked, timeout)
-
-    def _open_locked(self, timeout: float) -> int:
-        """:meth:`open`'s body, under the lock."""
-        if self.alive():
-            return self.local_port
-        deadline = time.monotonic() + timeout
-        for _ in range(FORWARD_ATTEMPTS):
-            if self._forward(deadline):
-                return self.local_port
-            if time.monotonic() >= deadline:
-                break
-        raise self._forward_error()
-
-    def _forward(self, deadline: float) -> bool:
-        """Start ssh forwarding a newly picked local port; return whether the forward is up.
-
-        Up means ssh ran the ``LocalCommand`` that prints
-        :data:`FORWARD_UP`, which it does only once the local port is
-        bound.  The port answering would prove nothing: another program
-        may bind it after :func:`_free_port` let it go and before ssh
-        does, and would then get this daemon's connections.  ssh then
-        fails to bind it and False is returned, for the caller to pick
-        another port; ssh failing otherwise raises.
-        """
-        self._kill()
-        self.local_port = _free_port()
-        forward = f"127.0.0.1:{self.local_port}:127.0.0.1:{self.remote_port}"
-        # ClearAllForwardings in the user's ssh config would drop the -L
-        # and still run the LocalCommand.
-        cmd = ssh_command(
-            self.ssh, "-N", "-o", "ExitOnForwardFailure=yes", "-o", "ClearAllForwardings=no",
-            "-o", "ServerAliveInterval=15", "-o", "PermitLocalCommand=yes",
-            "-o", f"LocalCommand=echo {FORWARD_UP}", "-L", forward,
-        )
-        self._last_line = ""
-        try:
-            # In a group of its own: a ``ProxyCommand`` of the user's
-            # ssh configuration is a child of ssh that ``_kill`` must
-            # take down with it, or it keeps ssh's output pipe (and
-            # the thread reading it) open after ssh is gone.
-            self.process = popen_process_group(
-                cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-            )
-        except OSError as exc:
-            raise MachineError(f"ssh is not installed on this machine: {exc}") from exc
-        taken = threading.Event()
-        self._reader = threading.Thread(
-            target=self._read_output,
-            args=(self.process, f"bind [127.0.0.1]:{self.local_port}:", self._up, taken),
-            daemon=True, name=f"ssh-tunnel-output {self.ssh}",
-        )
-        # The start and each slice of the wait enter a ``threading.Condition``
-        # the reader takes too (to come up, to say the forward is up): a Stop
-        # raised as either had taken its lock left the reader blocked on it for
-        # good, so both are steps a Stop waits for.
-        try:
-            call_without_injection(self._reader.start)
-        except RuntimeError as exc:  # out of threads: nothing would read ssh's output
-            self._kill()
-            raise MachineError(f"ssh {self.ssh}: the port forward could not start: {exc}") from exc
-        while not call_without_injection(self._up.wait, 0.05):
-            if taken.is_set() or _exited(self.process):
-                # Windows' ssh stays up after a failed bind: a moment to
-                # exit by itself, unreaped (``_kill`` signals its group
-                # before reaping it).
-                grace = time.monotonic() + min(1.0, _remaining(deadline))
-                while not _exited(self.process) and time.monotonic() < grace:
-                    time.sleep(0.05)
-                self._kill()
-                if taken.is_set():
-                    return False
-                raise self._forward_error()
-            if time.monotonic() >= deadline:
-                self._kill()
-                raise MachineError(f"ssh {self.ssh} did not open the port forward in time")
-        return True
-
-    def _forward_error(self) -> MachineError:
-        """Return the error of a forward ssh gave up on, quoting ssh's last line."""
-        message = f"ssh {self.ssh} cannot forward its daemon port {self.remote_port}"
-        return MachineError(f"{message}: {self._last_line}" if self._last_line else message)
-
-    def _read_output(
-        self, process: subprocess.Popen[bytes], taken_prefix: str,
-        up: threading.Event, taken: threading.Event,
-    ) -> None:
-        """Read *process*'s output to its end (so its pipe never fills up).
-
-        :data:`FORWARD_UP` sets *up*; any other line is kept as the last
-        line, and one starting with *taken_prefix* (ssh's report that it
-        could not bind the local port) sets *taken*.
-        """
-        assert process.stdout is not None
-        for raw in process.stdout:
-            line = raw.decode("utf-8", "replace").strip()
-            if line == FORWARD_UP:
-                up.set()
-            elif line:
-                self._last_line = line
-                if line.startswith(taken_prefix):
-                    taken.set()
-
-    def close(self) -> None:
-        """Kill the ssh process, if any, and forget the port."""
-        locked_call(self._lock, self._kill)
-
-    def close_unless_opening(self) -> None:
-        """:meth:`close`, unless the forward is being opened right now.
-
-        For a host back from sleep (:func:`forget_connections`): the
-        ssh process kept from before the sleep sits on a connection
-        the network may have dropped, and notices only after its own
-        keepalives go unanswered (45 s), while every forwarded
-        connection hangs; a login in progress is fresh and is left
-        alone rather than waited for.
-        """
-        try:
-            locked_call(self._lock, self._kill, acquire_timeout=0)
-        except LockTimeoutError:
-            pass  # being opened: the login is fresh
-
-    def _kill(self) -> None:
-        """Kill ssh's group, if any, then reap ssh; forget port and readiness (under the lock).
-
-        The group is signalled while ssh is still ours to reap (nothing
-        here reaps it earlier: :func:`_exited` leaves an exited ssh a
-        zombie, which is still a member of its group), so the group id
-        names ssh's group and nobody else's, and a ``ProxyCommand``'s
-        helper that outlived an ssh which exited on its own goes down
-        with it.  Then the reader is joined (bounded) so a close leaves
-        no thread behind; a reader a Stop left unstarted (between its
-        creation and its start in :meth:`_forward`) cannot be joined
-        and is dropped with the process whose output it was to read.
-        """
-        if self.process is not None:
-            if IS_WINDOWS or self.process.returncode is None:
-                kill_process_tree(self.process)
-            with suppress(subprocess.TimeoutExpired):
-                self.process.wait(timeout=5.0)
-            if self._reader is not None and self._reader.is_alive():
-                self._reader.join(timeout=2.0)
-            self._reader = None
-            self.process = None
-        self.local_port = 0
-        self._up = threading.Event()
+    text = stderr.decode("utf-8", "replace")
+    known_hosts, host = _KNOWN_HOSTS_RE.search(text), _HOST_KEY_CHANGED_RE.search(text)
+    if not (known_hosts and host):
+        return ""
+    forget = f"ssh-keygen -f {shlex.quote(known_hosts[1])} -R {shlex.quote(host[1])}"
+    return (
+        f" This machine remembers another ssh host key for {host[1]}. A machine that was "
+        f"rebuilt has a new one: if this one was, forget the old key with `{forget}` and add "
+        "the machine again. If it was not, something else answers at that address."
+    )
 
 
-def _exited(process: subprocess.Popen[bytes]) -> bool:
-    """Return whether *process* has exited, without reaping it.
+def _enrol_over_ssh(
+    ssh: str, request: dict[str, Any], timeout: float = ENROLL_TIMEOUT,
+) -> dict[str, Any]:
+    """Hand *request* to the daemon of the SSH machine *ssh* through its inbox; return its reply.
 
-    ``Popen.poll`` reaps an exited child, and a reaped group leader no
-    longer reserves its group id (:func:`~kiss.core.processes.kill_process_group`),
-    while a zombie is still a member of its group: :meth:`SshTunnel._kill`
-    signals the group before it reaps, so the id still names ssh's group.
-    Windows has no zombies to keep: the process handle ``Popen`` holds
-    keeps the pid, polled or not.
-    """
-    if IS_WINDOWS or process.returncode is not None:
-        return process.poll() is not None
-    try:
-        return waitid_exited(process.pid) is not None
-    except ChildProcessError:  # reaped meanwhile by a ``wait`` on another thread
-        return True
+    One ``ssh`` login, no port forward: it runs
+    :data:`machine_inbox.REQUEST_COMMAND
+    <kiss.agents.sorcar.machine_inbox.REQUEST_COMMAND>` with the
+    request on its stdin, which puts it into the inbox of the daemon's
+    home and prints the reply the daemon writes there.  Whoever can
+    log in to that account may write there, which is what makes the
+    request the account's.
 
-
-def _free_port() -> int:
-    """Return a loopback port that is free right now."""
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
-def _port_accepts(port: int) -> bool:
-    """Return whether ``127.0.0.1:port`` accepts a TCP connection."""
-    if not port:
-        return False
-    try:
-        with socket.create_connection(("127.0.0.1", port), timeout=1.0):
-            return True
-    except OSError:
-        return False
-
-
-_Endpoint = tuple[str, int]
-"""What an ssh forward leads to: the ssh login and the daemon port on that machine."""
-
-
-def _endpoint(machine: Machine) -> _Endpoint:
-    """Return the :data:`_Endpoint` the SSH *machine* is reached through."""
-    return machine.ssh, urlsplit(machine.url).port or DEFAULT_PORT
-
-
-_tunnels: dict[_Endpoint, SshTunnel] = {}
-_tunnels_lock = threading.RLock()
-
-
-def _cached_tunnel(ssh: str, remote_port: int) -> SshTunnel | None:
-    """Return the cached tunnel to *remote_port* on *ssh*, made on first use (under the lock).
-
-    ``None`` when the registry does not hold *ssh* at *remote_port*:
-    read under the lock, so a dial of a registration the registry has
-    moved past (a stream handshake still in flight on the link a
-    re-registration retired, asking for the old daemon port) caches
-    and opens no forward that :func:`close_tunnels` has already swept.
-    """
-    endpoint = (ssh, remote_port)
-    if not any(m.ssh and _endpoint(m) == endpoint for m in load_machines()):
-        return None
-    tunnel = _tunnels.get(endpoint)
-    if tunnel is None:
-        tunnel = _tunnels[endpoint] = SshTunnel(ssh, remote_port)
-    return tunnel
-
-
-def _evict_tunnels(kept: set[_Endpoint]) -> list[SshTunnel]:
-    """Forget and return the tunnels of every endpoint not in *kept* (under the lock)."""
-    gone = [endpoint for endpoint in _tunnels if endpoint not in kept]
-    return [_tunnels.pop(endpoint) for endpoint in gone]
-
-
-def tunnel_port(ssh: str, remote_port: int) -> int:
-    """Return the local port forwarding to ``127.0.0.1:remote_port`` on *ssh*.
-
-    One :class:`SshTunnel` per login and daemon port is kept while the
-    registry holds a machine there: it is reused while alive and opened
-    again (on a fresh local port) once its ssh process died.  Two
-    daemons of one login (two registered ports) have a forward each:
-    the dial of one never closes the forward under the other's streams.
-    A machine registered again after its daemon moved gets the forward
-    to the new port, and the old one is closed with its registration
-    (:func:`close_tunnels`).
-
-    The forward is opened outside ``_tunnels_lock`` (an ``ssh`` login
-    takes seconds and must not hold up the other machines' tunnels), so
-    :func:`close_tunnels` may have dropped the tunnel meanwhile: a
-    forward opened on a tunnel the cache no longer holds would have no
-    one to close it, so it is closed here and the caller is told to
-    try again, as a retired :class:`MachineLink` tells it.
-
-    A forward the registry does not hold (*ssh* at *remote_port*) is
-    refused before anything is cached or opened: a :class:`Machine`
-    read before a ``/machine remove`` (a status check, a stream's dial)
-    would otherwise cache and open its forward after the removal's
-    :func:`close_tunnels` swept, and nothing would close it.  The
-    registry is read under the cache's lock and the sweep runs after
-    the registry is written, so a removal either shows in that read or
-    sweeps the tunnel.
+    Args:
+        ssh: ``user@host[:port]``.
+        request: The enrolment request (:func:`enrol_request`).
+        timeout: Seconds the login may take, the daemon's answer included.
 
     Raises:
-        MachineError: When the forward cannot be opened (see
-            :meth:`SshTunnel.open`), the registry does not hold *ssh*
-            at *remote_port*, or the registry changed while it was
-            opening.
+        MachineError: When ``ssh`` is missing or fails (with what to
+            do about a host key that changed, :func:`_host_key_advice`),
+            no daemon runs on the machine, its daemon is too old to
+            have an inbox or does not answer, or what it answers is no
+            reply.
     """
-    tunnel = locked_call(_tunnels_lock, _cached_tunnel, ssh, remote_port)
-    if tunnel is not None:
-        # Test hook (no-op in production): widens the window between the
-        # lookup and the open so the close_tunnels race is deterministic
-        # under KISS_RACE_DELAY.
-        _race_delay()
-        port = tunnel.open()
-        if locked_call(_tunnels_lock, _tunnels.get, (ssh, remote_port)) is tunnel:
-            return port
-        tunnel.close()
-    raise MachineError(f"ssh {ssh}: the machine registry changed, try again")
+    command = machine_inbox.request_command(secrets.token_hex(16))
+    try:
+        proc = popen_process_group(
+            ssh_command(ssh, command=command), stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+    except OSError as exc:  # no ssh, or one that cannot be run
+        raise MachineError(f"ssh is not installed on this machine: {exc}") from exc
+    try:
+        stdout, stderr = proc.communicate(json.dumps(request).encode("utf-8"), timeout=timeout)
+    except BaseException as exc:
+        # ssh's whole group: a ``ProxyCommand`` of the user's ssh
+        # configuration is a child of ssh that a timeout (or a Stop)
+        # must take down with it, or it lives on, re-parented.
+        kill_process_tree(proc)
+        with suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=5.0)
+        if isinstance(exc, subprocess.TimeoutExpired):
+            raise MachineError(f"ssh {ssh} did not answer in time") from exc
+        raise
+    if proc.returncode != 0:
+        older = "is older than machine links over a tunnel: update it"
+        message = {
+            1: f"no Sorcar daemon is running on {ssh} (cannot find its {LOCAL_ENDPOINT_FILE})",
+            2: f"cannot hand the request to the Sorcar daemon on {ssh}",
+            3: f"the Sorcar daemon on {ssh} {older}",
+            4: f"the Sorcar daemon on {ssh} did not answer: it is not running, or it {older}",
+        }.get(proc.returncode, f"ssh {ssh} failed")
+        raise MachineError(_with_last_line(message, stderr) + _host_key_advice(stderr))
+    try:
+        reply = json.loads(stdout)
+    except ValueError as exc:
+        raise MachineError(f"{ssh} did not answer the enrolment as a Sorcar daemon") from exc
+    return _checked_reply(reply, ssh)
 
 
-def close_tunnels(keep: Iterable[_Endpoint] = ()) -> None:
-    """Close and forget the ssh port-forward to every endpoint not in *keep*.
+def _enrol_by_password(
+    machine: Machine, password: str, request: dict[str, Any],
+) -> tuple[str, dict[str, Any]]:
+    """Enrol this machine with the daemon at *machine*'s URL, which knows *password* as it does.
 
-    Called with the endpoints (:func:`_endpoint`) of the registry just
-    written (a forward to a daemon still registered stays up, whatever
-    else changed for its login) and with none at exit.  The forwards
-    are closed outside the cache's lock: a ``close`` waits for a
-    forward that is mid-login, which must not hold up the other
-    machines' dials.
+    The link proves to the daemon that this machine knows its remote
+    password and takes the daemon's key only once the daemon proved
+    the same (:mod:`kiss.agents.sorcar.machine_channel`); the request
+    and the reply then travel inside the sealed link, and the reply's
+    card must carry the key that answered the handshake.
+
+    The URL's certificate is verified with the system's trust store,
+    as a tunnel's is; a daemon reached directly serves one that store
+    does not know, which is then fetched and pinned
+    (:func:`pin_certificate`).  The pin is staged in a file of this
+    call's own, removed however the call ends.
+
+    Args:
+        machine: The name and the URL the machine is being registered with.
+        password: The daemon's remote password.
+        request: The enrolment request (:func:`enrol_request`).
+
+    Returns:
+        The PEM to pin for the URL (empty when the system verifies it)
+        and the daemon's reply (:func:`_checked_reply`).
+
+    Raises:
+        MachineError: The daemon is unreachable, refuses the link (a
+            wrong password, no password set there, a daemon too old)
+            or the request, or answers as another machine.
     """
-    tunnels: list[SshTunnel] = locked_call(_tunnels_lock, _evict_tunnels, set(keep))
-    for tunnel in tunnels:
-        tunnel.close()
+    cert = machine.cert_file()
+    staged = cert.with_name(f".{cert.name}.{os.getpid()}.{secrets.token_hex(4)}.new")
+    try:
+        try:
+            return "", _enrol_through(MachineLink(machine, staged, password=password), request)
+        except MachineError as exc:
+            if not isinstance(exc.__cause__, ssl.SSLCertVerificationError):
+                raise
+        pem = pin_certificate(machine.url)
+        cert.parent.mkdir(parents=True, exist_ok=True)
+        # Bytes as the PEM came: a text write would give the pin CRLF
+        # line ends on Windows.
+        staged.write_bytes(pem.encode("utf-8"))
+        return pem, _enrol_through(MachineLink(machine, staged, password=password), request)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def _enrol_through(link: MachineLink, request: dict[str, Any]) -> dict[str, Any]:
+    """Send the enrolment *request* through *link*, a link made to enrol; return the reply.
+
+    The link's handshake has proved the password both ways by the time
+    the request goes out (:meth:`MachineLink.open_connection`).  The
+    daemon closes the connection behind its reply.
+
+    Raises:
+        MachineError: The link's handshake failed, the daemon did not
+            answer or refused the request, or its reply carries
+            another key than the one that answered the handshake.
+    """
+    where = link.machine.url
+    ws = link.open_connection()
+    try:
+        send(ws, json.dumps({"type": "machineEnrol", "request": request}))
+        answer = call_off_thread(
+            partial(recv_auth_reply, ws, timeout=machine_inbox.WAIT_SECONDS),
+            machine_inbox.WAIT_SECONDS + DIAL_GRACE,
+        )
+    except (ConnectionClosed, OSError, ValueError, RuntimeError) as exc:
+        # RuntimeError: out of threads, the request or the read could not start.
+        raise MachineError(f"{where} did not answer the enrolment: {exc}") from exc
+    finally:
+        hang_up(ws)
+    reply = _checked_reply(answer, where)
+    if machine_channel.decoded(reply["card"]["key"]) != link.presented:
+        raise MachineError(f"{where} answered the enrolment as another machine")
+    return reply
+
+
+def _dialled_after_ssh(ssh: str, reply: dict[str, Any]) -> tuple[str, str]:
+    """Return the URL the SSH machine *ssh* is dialled at after its *reply*, and the PEM to pin.
+
+    Its tunnel URL when the reply names one (the system's trust store
+    verifies it: no pin), else ``https://<ssh host>:<daemon port>``
+    with the certificate of the reply.
+
+    Raises:
+        MachineError: The reply names neither.
+    """
+    if reply["tunnel"]:
+        return normalize_url(reply["tunnel"]), ""
+    if not reply["port"]:
+        raise MachineError(f"{ssh} did not say where its Sorcar daemon is dialled")
+    return f"https://{_bracketed(ssh_host(ssh))}:{reply['port']}", reply["cert"]
+
+
+@dataclass
+class Added:
+    """What adding a machine did, for the user to read (:func:`add_and_introduce`).
+
+    Attributes:
+        machine: The machine as registered.
+        introduced: The other machines of the registry that were told
+            about it, by name.
+        queued: Those that could not be reached or have no address:
+            they are told after the next handshake with them.
+        users: The addresses the machine now lets sign in because this
+            machine's users were sent to it.
+        refused: ``"address: reason"`` for each user it did not add.
+        tunnel_error: Why the machine, added by a URL, is not dialled
+            at the tunnel URL it names; empty when it names none or
+            is dialled there.
+    """
+
+    machine: Machine
+    introduced: list[str] = field(default_factory=list)
+    queued: list[str] = field(default_factory=list)
+    users: list[str] = field(default_factory=list)
+    refused: list[str] = field(default_factory=list)
+    tunnel_error: str = ""
+
+
+def add_and_introduce(
+    name: str, address: str, password: str = "", users: Iterable[str] = (), owner: str = "",
+    providers: Mapping[str, str] | None = None, in_place_of: Machine | None = None,
+) -> Added:
+    """Add the machine at *address* as *name* and make it one of the machines linked here.
+
+    *address* is ``user@host[:port]`` (``ssh://...``) for a machine
+    this account can log in to over ssh, or the ``https://`` URL the
+    machine's daemon is dialled at (its tunnel URL, or
+    ``https://host:port``; a bare ``host[:port]`` means port 8787)
+    with the daemon's remote *password*.  An empty *name* defaults to
+    the host.
+
+    Either way this machine is enrolled on the other one with one
+    request (:func:`enrol_request`): its own card, the cards of every
+    machine registered here and *users*, the users of this machine.
+    The other machine registers them
+    (:func:`kiss.server.machine_enrolment.admit`) and answers with
+    its card.  Over ssh the request goes through the inbox of the
+    machine's daemon (:func:`_enrol_over_ssh`) and the machine is then
+    dialled at the tunnel URL its reply names, else at
+    ``https://<ssh host>:<daemon port>`` with the certificate of the
+    reply pinned; by URL it goes through a link that both ends proved
+    the password on (:func:`_enrol_by_password`), and the machine is
+    then dialled at the tunnel URL its reply names once it answered
+    there (:func:`_answering_tunnel`), else at the URL it was added
+    by.  The password is not kept.
+
+    The machine is registered then (in place of an entry of the same
+    name, or of the same key under another name), and the write that
+    registers it queues what it and every other machine the registry
+    holds at that moment have yet to be told of each other
+    (:func:`_replace`): a machine that was registered here while the
+    enrolment ran, by another add, was not in the request.  The
+    machine is dialled once and the introductions are delivered
+    (:func:`_meet`; ``machineIntroduce`` over each one's link, at the
+    same time): the ones that took the card can dial the new machine
+    and are admitted by it; one that could not be reached or has no
+    address is told after the next handshake with it
+    (:func:`queued_introductions`).
+
+    A wrong address or password changes nothing here, and neither
+    does an add that the registry has no room for
+    (:data:`MAX_MACHINES`; a machine that is registered under the
+    name or at the address takes no room).  Of two adds of one name
+    at the same time the registry keeps the one that registered
+    last, and the other is not failed by it: an add dials and
+    presents its machine with the certificate it registered
+    (:func:`_staged_pin`), whatever pin the name has by
+    then.  One that finds, after its dial, its name registered with
+    another key or its key under another name ends there, without an
+    error and without an introduction, and so does one whose dial
+    failed and whose entry is no longer as it wrote it.
+
+    With *in_place_of*, the registry entry that a caller registers
+    again on its own (``/kssync``), the machine is dialled at the
+    address it is to be registered with before the registry is
+    written.  It takes the entry's place only when it answers there:
+    the entry in place may work again (a machine whose tunnel
+    restarts names no tunnel URL meanwhile), and one that cannot be
+    dialled must not take its place.  And only while the registry
+    still holds that entry with the pin that this add found beside
+    it when it started (:func:`_register`): whoever removed the
+    machine or registered it anew meanwhile, were it with the same
+    entry and a new pin, is not undone.  The other machine has
+    registered this one by then all the same.
+
+    Args:
+        name: The name the machine is registered under; empty: its host.
+        address: The machine's ssh login, or the URL of its daemon.
+        password: The remote password of the daemon at a URL.
+        users: The e-mail addresses of this machine's users, which
+            the other machine is to let sign in.  The caller
+            supplies them: who they are is known to the server layer
+            (:func:`kiss.server.users.machine_users`), not to this
+            module.  None are sent when none are given.
+        owner: Which of *users* is this machine's owner
+            (:func:`kiss.server.users.owner`); empty when it has none
+            or sends no users.
+        providers: Who vouches for each of *users* here, by address
+            (:func:`kiss.server.users.machine_user_providers`): the
+            other machine lets that provider's account sign in.
+        in_place_of: The registry entry that is registered again:
+            the machine is registered only once its daemon answered
+            at the address it is to be dialled at, and only in place
+            of that entry and its pin as they are.
+
+    Raises:
+        MachineError: On a bad name or address, a registry that is
+            full or cannot be read, an unreachable daemon, a failed
+            enrolment or a rejected password, or, with *in_place_of*,
+            a daemon that answered the enrolment and cannot be dialled
+            or a registration that the registry no longer holds: the
+            machine is not registered.
+        OSError: The pin of *in_place_of* could not be read, or a
+            file of the registry could not be written or removed
+            (another writer holds the lock of its hosts file, the
+            disk is full, the pin of another entry of the machine
+            stays).  It says neither whether the machine is
+            registered by then nor with which pin: the registry and
+            a dial do.
+        AddedUnreachableError: With the machine registered and introduced
+            all the same, when its daemon answered the enrolment and
+            cannot be dialled at its URL.  The one error of an add
+            that registered its machine: a registry that is busy or
+            cannot be written from then on only keeps cards queued
+            that were told.
+    """
+    name = name or default_name(address)
+    if not _NAME_RE.fullmatch(name):
+        raise MachineError(
+            f"'{name}' is not a valid machine name: letters, digits, '.', '_' and '-' only"
+        )
+    over_ssh = is_ssh_address(address)
+    where = normalize_ssh(address) if over_ssh else normalize_url(address)
+    # The pin of the entry that is registered again, as this add finds it.
+    pinned = _pin_bytes(in_place_of.cert_file()) if in_place_of is not None else None
+    # As the write will find it: a registry that it could not write back
+    # refuses the machine before anything is asked of it.
+    machines = _machines(_checked_registry())
+    # Before the other machine registers this one; again when this one
+    # registers it, which knows by the key whether it is a machine more.
+    # One registered under the name or at the address takes no room.
+    if not any(m.name == name or (m.ssh if over_ssh else m.url) == where for m in machines):
+        _checked_room(machines, 1)
+    peers = [m for m in machines if m.name != name and m.key]
+    request = enrol_request(peers, users, owner, providers)
+    tunnel_error = ""
+    if over_ssh:
+        reply = _enrol_over_ssh(where, request)
+        url, pem = _dialled_after_ssh(where, reply)
+        machine = Machine(name=name, url=url, ssh=where, key=reply["card"]["key"])
+    else:
+        machine = Machine(name=name, url=where)
+        pem, reply = _enrol_by_password(machine, password, request)
+        machine.key = reply["card"]["key"]
+        tunnel, tunnel_error = _answering_tunnel(machine, reply["tunnel"])
+        if tunnel:
+            machine.url, pem = tunnel, ""
+    # A tunnel helps the machine that has none: the one added over
+    # ssh whose daemon is dialled at the ssh host.
+    advice = (
+        "Turn on a tunnel on that machine (in its Settings) and add it again."
+        if machine.ssh and not reply["tunnel"]
+        else "Make sure that this machine reaches that address, then add it again."
+    )
+    with _staged_pin(machine, pem) as pin:
+        if in_place_of is not None and (status := machine_status(machine, pin)) != "reachable":
+            raise MachineError(
+                f"the daemon of {name} answered the enrolment and cannot be dialled at "
+                f"{machine.url} ({status}). {advice}"
+            )
+        registered = _register(machine, pem, {m.key for m in peers}, in_place_of, pinned)
+        status = machine_status(machine, pin)
+        current = load_machines()
+        # Another add took the name or the key meanwhile, and the registration
+        # that won introduces its machine.  A new address of the machine itself,
+        # an entry that is gone or a registry that cannot be read is no such
+        # sign: the dial says how the machine answers.
+        taken = any((m.name == machine.name) != (m.key == machine.key) for m in current)
+        if taken or (status != "reachable" and machine not in current):
+            return Added(
+                machine, users=reply["users"], refused=reply["refused"],
+                tunnel_error=tunnel_error,
+            )
+        if status == "reachable":
+            # A link kept to the machine from before the add, when the add changed
+            # neither its address nor its key, was refused until now and waits.
+            locked_call(_links_lock, _dial_anew, _registration(machine))
+            # Left by the dial, which verified the machine with a pin of its own.
+            link = MachineLink(machine, pin)
+            try:
+                _deliver_queued(link, _card(machine, pem))
+            finally:
+                link.close()
+        introduced, queued = _meet(
+            machine, pem, pin, registered, request["card"], status == "reachable",
+        )
+    added = Added(machine, introduced, queued, reply["users"], reply["refused"], tunnel_error)
+    if status != "reachable":
+        raise AddedUnreachableError(
+            f"{name} is added, but its daemon answered the enrolment and cannot be dialled at "
+            f"{machine.url} ({status}). {advice} {added_summary(added)}"
+        )
+    return added
+
+
+@contextmanager
+def _staged_pin(machine: Machine, pem: str) -> Iterator[Path]:
+    """Stage *pem* in a file of the add's own, the pin its links to *machine* verify with.
+
+    Not the pin registered under the machine's name: another add
+    that takes the name publishes its pin there, before its entry and
+    whether its registration lasts or not, and a link checked against
+    that pin says nothing about this machine.  The file is staged
+    before the machine is registered, so that a directory it cannot
+    be written to registers nothing, and removed however the block
+    ends; an empty *pem* stages none (the system's trust store
+    verifies the URL).
+
+    Yields:
+        The path of the file.
+    """
+    cert = machine.cert_file()
+    own = cert.with_name(f".{cert.name}.{os.getpid()}.{secrets.token_hex(4)}.own")
+    try:
+        if pem:
+            cert.parent.mkdir(parents=True, exist_ok=True)
+            # Bytes, as the registered pin is written (_put).
+            own.write_bytes(pem.encode("utf-8"))
+        yield own
+    finally:
+        try:
+            own.unlink(missing_ok=True)
+        except OSError as exc:
+            # A file left over fails no add: once an add registered its
+            # machine, AddedUnreachableError is the one error it raises.
+            logger.info("The certificate staged for %s stays at %s: %s", machine.name, own, exc)
+
+
+def _answering_tunnel(machine: Machine, tunnel: str) -> tuple[str, str]:
+    """Return the *tunnel* URL the enrolled *machine* names, once the machine answered there.
+
+    A machine added by the URL of its daemon in a local network names
+    its tunnel in its reply.  The tunnel is where it is dialled from
+    then on, as a machine added over ssh is, and what the other
+    machines are told: they may not reach the URL it was added by.
+    It is dialled there first, with the system's trust store alone
+    (the pin of the URL it was added by says nothing about a
+    tunnel's certificate), and must answer with the key it enrolled
+    with.
+
+    Returns:
+        The tunnel URL and no error; or no URL and why the machine is
+        not dialled there (the URL names nothing, or the machine did
+        not answer there).  Neither when the machine names no tunnel,
+        or the URL it was added by.
+    """
+    if not tunnel:
+        return "", ""
+    try:
+        url = normalize_url(tunnel)
+    except MachineError as exc:
+        return "", str(exc)
+    if url == machine.url:
+        return "", ""
+    cert = machine.cert_file()
+    no_pin = cert.with_name(f".{cert.name}.{os.getpid()}.{secrets.token_hex(4)}.none")
+    status = machine_status(Machine(name=machine.name, url=url, key=machine.key), no_pin)
+    return (url, "") if status == "reachable" else ("", status)
+
+
+def _meet(
+    machine: Machine, pem: str, pin: Path, registered: list[Machine], own: dict[str, str],
+    reachable: bool,
+) -> tuple[list[str], list[str]]:
+    """Deliver the introductions that the registration of *machine* queued (:func:`_replace`).
+
+    Every other machine of *registered* that has a key is told the
+    card of *machine*, all at once (:func:`_present`); one that
+    cannot be reached or has no address keeps it queued.  The card
+    is the one that was queued, with the certificate *pem*: the pin
+    of the machine's name is another machine's once another add
+    takes the name (:func:`_staged_pin`).  *machine*,
+    when it answers, is then told this machine's card and the cards
+    of the others that took its own: it has known them since its
+    enrolment and may have dialled one before that one was told, and,
+    refused, would not dial it again for a while.  The cards that
+    its enrolment did not name (of a machine registered here while
+    the enrolment ran) it was told when it answered the dial that
+    found it reachable (:func:`_tell_queued`), or has queued.
+
+    Nothing here fails the addition: what is not delivered is queued.
+
+    Args:
+        machine: The machine that was registered.
+        pem: The certificate it was registered with; empty for none.
+        pin: The file the add staged *pem* in, which *machine* is
+            told over (:func:`_staged_pin`).
+        registered: The registry as that registration wrote it
+            (:func:`_register`).
+        own: This machine's card (:func:`own_card`).
+        reachable: Whether *machine* answers at its URL.
+
+    Returns:
+        The names of the other machines that took the card of
+        *machine*, and the names of those it stays queued for.
+    """
+    others = [m for m in registered if m.key and m.key != machine.key]
+    told = _present(_card(machine, pem), others)
+    if reachable:
+        _tell([own, *(card_of(m) for m in others if m.name in told)], machine, pin)
+    return (
+        [m.name for m in others if m.name in told],
+        [m.name for m in others if m.name not in told],
+    )
+
+
+def added_summary(added: Added) -> str:
+    """Return, in plain words, what :func:`add_and_introduce` did: the text the user reads."""
+    machine = added.machine
+    parts = [
+        f"Added {machine.name}: dialled at {machine.url}, key {machine.fingerprint()}.",
+    ]
+    if added.tunnel_error:
+        parts.append(f"Not dialled at its tunnel: {added.tunnel_error}.")
+    if added.introduced:
+        parts.append(f"Introduced to {', '.join(added.introduced)}.")
+    if added.queued:
+        parts.append(
+            f"Could not reach {', '.join(added.queued)}: "
+            "they are told the next time they answer."
+        )
+    count = len(added.users)
+    if count:
+        parts.append(
+            f"{count} user{'s' if count != 1 else ''} of this machine can now "
+            f"sign in there: {', '.join(added.users)}."
+        )
+    if added.refused:
+        parts.append(f"Not added there: {'; '.join(added.refused)}.")
+    return " ".join(parts)
+
+
+def _present(card: dict[str, str], others: list[Machine]) -> set[str]:
+    """Tell each of *others* that has an address the *card* of a machine, all at once.
+
+    The card leaves the queue of every machine that took it
+    (:func:`_took`).  A registry that is busy just then keeps it
+    queued: that machine is told it once more after the next
+    handshake with it, which changes nothing there.
+
+    Returns:
+        The names of the machines that took the card.
+    """
+    told = _tell_all([card], [m for m in others if m.url])
+    try:
+        _took({m.key: [card] for m in others if m.name in told})
+    except (MachineError, OSError) as exc:
+        logger.info("The card of %s stays queued where it was taken: %s", card["name"], exc)
+    return told
+
+
+def _took(cards: dict[str, list[dict[str, Any]]]) -> None:
+    """Take off the queue the *cards* that were told: by the key of the machine that took them.
+
+    The registry lock is waited for :data:`REGISTRY_LOCK_SLICE`
+    seconds and no longer: the cards are delivered, and one that
+    stays queued is only told once more.
+
+    Raises:
+        MachineError: The registry is busy or cannot be read.
+        OSError: The registry was not written (:func:`save_machines`).
+    """
+    if not any(cards.values()):
+        return
+    with registry_lock(REGISTRY_LOCK_SLICE):
+        machines, queued = _registry()
+        left = {
+            key: [card for card in waiting if card not in cards.get(key, [])]
+            for key, waiting in queued.items()
+        }
+        if left != queued:
+            save_machines(machines, left)
+
+
+def _tell_all(cards: list[dict[str, Any]], machines: list[Machine]) -> set[str]:
+    """Tell each of *machines* the *cards* (:func:`_tell`), all at once.
+
+    Returns:
+        The names of the machines that took them.
+    """
+    if not machines:
+        return set()
+    with ThreadPoolExecutor(max_workers=min(8, len(machines))) as pool:
+        took = list(pool.map(partial(_tell, cards), machines))
+    return {machine.name for machine, ok in zip(machines, took) if ok}
+
+
+def _tell(cards: list[dict[str, Any]], machine: Machine, pin: Path | None = None) -> bool:
+    """Introduce the machines of *cards* to *machine* over a link of this call's own.
+
+    Args:
+        cards: The cards to tell.
+        machine: The machine to tell them.
+        pin: The pin the link verifies the machine with, instead of
+            the one registered for it (:class:`MachineLink`).
+
+    Returns:
+        Whether the machine answered that it took them.
+    """
+    link = MachineLink(machine, pin)
+    try:
+        _send_cards(link, cards)
+    except MachineError as exc:
+        logger.info("%s was not told about a new machine: %s", machine.name, exc)
+        return False
+    finally:
+        link.close()
+    return True
+
+
+def _send_cards(link: MachineLink, cards: list[dict[str, Any]]) -> None:
+    """Introduce the machines of *cards* to the machine of *link* (``machineIntroduce``).
+
+    Raises:
+        MachineError: The machine did not answer, or answered that it
+            did not take the cards.
+    """
+    reply = link.request({"type": "machineIntroduce", "cards": cards}, "machineIntroduced")
+    if reply.get("error"):
+        raise MachineError(
+            f"{link.machine.name} did not take the cards: {str(reply['error'])[:200]}"
+        )
+
+
+def _tell_queued(link: MachineLink) -> None:
+    """Tell the machine of *link* the cards queued for it; forget the ones it took.
+
+    Called after a request on a socket the link just opened
+    (:meth:`MachineLink.request`): the machine answers now.  The
+    cards go out :data:`MAX_CARDS` at a time, the most that a machine
+    takes in one message, and each lot it took leaves the queue
+    (:func:`_took`).  Whatever fails here leaves the other cards
+    queued for the next handshake and is no failure of the request
+    that led here.
+
+    The machines of the cards it took are then told its card once
+    more (:func:`_present`), as a new machine is at the end of its
+    addition (:func:`add_and_introduce`): each has known it since its
+    own enrolment and may have dialled it while it was down or before
+    it was told, and would not dial it again for a while.  One that
+    had the card queued has it no longer.  The machine is then named
+    the ones that took its card once more in its turn: one of them
+    may not have known it until now, and have refused it meanwhile
+    (the machine of an older version's entry, which this dial
+    enrolled: :meth:`MachineLink._with_key`).
+
+    A link with a pin of its own, as the dial of an add
+    (:func:`_staged_pin`), leaves all of that to the add, which does
+    it once it knows that its registration holds, with the card it
+    registered (:func:`add_and_introduce`).
+    """
+    if link._cert_file == link.machine.cert_file():
+        _deliver_queued(link, card_of(link.machine))
+
+
+def _deliver_queued(link: MachineLink, card: dict[str, str]) -> None:
+    """Do what :func:`_tell_queued` says over *link*, with *card* the card of its machine."""
+    machine = link.machine
+    told: set[str] = set()
+    try:
+        while cards := queued_introductions().get(machine.key, [])[:MAX_CARDS]:
+            _send_cards(link, cards)
+            told.update(str(card.get("key")) for card in cards)
+            _took({machine.key: cards})
+    except (MachineError, OSError) as exc:
+        logger.info("%s was not told about the machines queued for it: %s", machine.name, exc)
+    if told:
+        others = [m for m in load_machines() if m.key in told]
+        took = _present(card, others)
+        if took:
+            _tell([card_of(m) for m in others if m.name in took], machine, link._cert_file)
+
+
+def _pin_bytes(pin: Path) -> bytes | None:
+    """Return what the pin file *pin* holds; ``None`` when there is no file."""
+    try:
+        return pin.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _set_pin(pin: Path, pem: bytes | None) -> None:
+    """Make the pin file *pin* hold *pem*; ``None`` leaves no file."""
+    if pem is None:
+        pin.unlink(missing_ok=True)
+    else:
+        pin.write_bytes(pem)
+
+
+def rename_machine(
+    name: str, new_name: str, fingerprint: str = "", address: str = "",
+) -> Machine:
+    """Call the registered machine *name* *new_name* from now on; return it as registered now.
+
+    The name is this machine's label for the other one: nothing is
+    told to that machine or to any other, which keep the names they
+    gave.  What is filed under the name goes with it: the place in
+    the registry and the pinned certificate (its file is named after
+    the machine) move, and the host name the machine's daemon gave of
+    itself is noted under the new name as well (:func:`note_host`,
+    best-effort; the note under the old name stays, as that of a
+    removed machine does: it names the address it was observed at
+    (:func:`_host_of`), so only a machine registered later under the
+    old name at that same address is labelled by it, until its own
+    host name is observed).  The pin is filed
+    under the new name before the registry names it and leaves the
+    old name after, so the entry the registry holds has its
+    certificate at every moment.  The link cached for the old name is
+    closed by the write (:func:`save_machines`); the next request
+    dials under the new name.
+
+    Raises:
+        MachineError: *new_name* is not a machine name, is another
+            machine's, or means this machine; no machine is called
+            *name*, or the one that is is not the machine a page
+            listed with *fingerprint* and *address*
+            (:func:`not_the_machine`); the registry is busy or cannot
+            be read.
+        OSError: The registry could not be written.  Like a
+            ``MachineError``, it leaves the registry and the pins as
+            they were, a file an earlier machine left under the new
+            name included.
+    """
+    if not _NAME_RE.fullmatch(new_name):
+        raise MachineError(
+            f"Invalid machine name {new_name!r} (use letters, digits, '.', '_' or '-')"
+        )
+    with registry_lock():
+        registry, queued = _registry()
+        machine = next((m for m in registry if m.name == name), None)
+        if machine is None:
+            raise MachineError(f"No machine named {name!r} is registered")
+        if refusal := not_the_machine(machine, fingerprint, address):
+            raise MachineError(refusal)
+        if new_name == name:
+            return machine
+        if any(m.name == new_name for m in registry):
+            raise MachineError(f"A machine named {new_name!r} is already registered")
+        if is_local_machine(new_name):
+            raise MachineError(f"{new_name!r} is a name of this machine")
+        renamed = replace(machine, name=new_name)
+        host = _host_of(machine)
+        pin, new_pin = machine.cert_file(), renamed.cert_file()
+        pem, before = _pin_bytes(pin), _pin_bytes(new_pin)
+        try:
+            _set_pin(new_pin, pem)
+            save_machines([renamed if m is machine else m for m in registry], queued)
+        except BaseException:
+            # Unless the registry names the machine by now (what failed
+            # came after its write), the new name has again what it had:
+            # nothing, or the file an earlier machine left there.
+            if renamed not in load_machines():
+                _set_pin(new_pin, before)
+            raise
+        # Where the pin is two files now, the old one goes with the old
+        # name.  A file system that ignores case keeps a name that
+        # changed its case only in the one file it had.
+        if pem is not None and not pin.samefile(new_pin):
+            pin.unlink(missing_ok=True)
+    note_host(renamed, host)
+    return renamed
+
+
+def remove_and_tell(name: str, fingerprint: str = "", address: str = "") -> str | None:
+    """Forget the machine *name* and ask it to forget this one; say whether it was told.
+
+    The entry goes first, with what was queued for it and with its
+    pin, which leaves its name while the registry lock is held: a
+    machine registered under that name from then on has a pin of its
+    own, which this removal never touches.  The machine is then
+    asked, for :data:`FORGET_TIMEOUT` seconds at most and with no
+    second try, to remove the entry of this machine's key
+    (``machineForget``), so neither end admits the other's links any
+    more; the request is verified with the pin that was taken away,
+    which is deleted then.  The other machines keep their own links
+    to the removed one.
+
+    A machine that was not told keeps this machine registered: it
+    still admits this machine's key and names this machine to the
+    machines added there.  Nothing tells it later; the person who
+    removed it has to remove this machine there (:func:`removed_summary`).
+
+    Returns:
+        ``None`` when no machine of that name is registered.  Else
+        why the machine was not told; empty when it answered that it
+        forgot this machine, or never knew it (an entry without a key).
+
+    Raises:
+        MachineError: The registry is busy or cannot be read; the
+            machine called *name* is not the one a page listed with
+            *fingerprint* and *address* (:func:`not_the_machine`), and
+            stays registered.
+    """
+    with registry_lock():
+        machines, queued = _registry()
+        gone = [m for m in machines if m.name == name]
+        if not gone:
+            return None
+        if refusal := not_the_machine(gone[0], fingerprint, address):
+            raise MachineError(refusal)
+        save_machines([m for m in machines if m.name != name], queued)
+        cert = gone[0].cert_file()
+        pin = cert.with_name(f".{cert.name}.{os.getpid()}.{secrets.token_hex(4)}.removed")
+        with suppress(FileNotFoundError):  # no pin: the system's trust store verifies its URL
+            os.replace(cert, pin)
+    try:
+        return _told_to_forget(gone[0], pin)
+    finally:
+        pin.unlink(missing_ok=True)
+
+
+def _told_to_forget(machine: Machine, pin: Path) -> str:
+    """Ask the removed *machine* to forget this one; return why it was not told, if so.
+
+    Args:
+        machine: The entry that was removed.
+        pin: Where the certificate pinned for it was moved to (a
+            file that is not there when it had none).
+
+    Returns:
+        Empty when the machine answered that it forgot this one, or
+        has no key: an older version's entry never enrolled this
+        machine there.  Else the reason: it has no address, did not
+        answer, or answered with an error.
+    """
+    if not machine.key:
+        return ""
+    if not machine.url:
+        return f"{machine.name} gave no address when it was added and cannot be dialled"
+    link = MachineLink(machine, pin)
+    try:
+        reply = link.request({"type": "machineForget"}, "machineForgotten", FORGET_TIMEOUT)
+    except MachineError as exc:
+        logger.info("%s was not asked to forget this machine: %s", machine.name, exc)
+        return str(exc)
+    finally:
+        link.close()
+    return str(reply.get("error") or "")
+
+
+def removed_summary(name: str, untold: str) -> str:
+    """Return, in plain words, what :func:`remove_and_tell` did: the text the user reads.
+
+    Args:
+        name: The machine that was removed.
+        untold: Why it was not told (what :func:`remove_and_tell` returned).
+    """
+    if not untold:
+        return f"Removed machine '{name}'."
+    return (
+        f"Removed machine '{name}' from this machine only. It could not be told ({untold}), so "
+        "it still has this machine registered: remove this machine there as well."
+    )
+
+
+def machine_status(machine: Machine, cert_file: Path | None = None) -> str:
+    """Return ``"reachable"`` or the reason the daemon cannot be used.
+
+    Args:
+        machine: The machine to dial.
+        cert_file: The pin to verify its TLS with, instead of the one
+            registered for it (:class:`MachineLink`).
+    """
+    link = MachineLink(machine, cert_file)
+    try:
+        link.request({"type": "ping"}, "pong")
+        return "reachable"
+    except MachineError as exc:
+        return str(exc)
+    finally:
+        link.close()
+
+
+def _enrol_entry(entry: Machine, peers: list[Machine]) -> tuple[Machine, str | None]:
+    """Enrol this machine with the machine of *entry*, a registry entry without a key.
+
+    An entry an older version wrote has no key.  It is enrolled with
+    what it has: over ssh when it has an ssh login
+    (:func:`_enrol_over_ssh`; it is dialled from then on as
+    :func:`add_and_introduce` says), else with the remote password
+    that version stored (:func:`_enrol_through`, through the pin the
+    entry was registered with).  The request names *peers*, the
+    machines registered here that have a key, as the request of an
+    added machine does.  It names no user: the entry is not being
+    added, and nobody asked for the users of its machine to change.
+
+    Returns:
+        The entry to register in its place, which has the key and no
+        password, and the PEM to pin for it (:func:`_put`: ``None``
+        keeps its pin).
+
+    Raises:
+        MachineError: The enrolment failed.
+    """
+    pem: str | None
+    request = enrol_request(peers)
+    if entry.ssh:
+        reply = _enrol_over_ssh(entry.ssh, request)
+        url, pem = _dialled_after_ssh(entry.ssh, reply)
+    else:
+        link = MachineLink(entry, password=entry.password)
+        url, pem, reply = entry.url, None, _enrol_through(link, request)
+    return Machine(name=entry.name, url=url, ssh=entry.ssh, key=reply["card"]["key"]), pem
+
+
+def _tls_context(cert_file: Path) -> ssl.SSLContext:
+    """Return the TLS context a link verifies a daemon's certificate with.
+
+    While *cert_file* is there, the certificate pinned in it is the
+    only one trusted, whatever name it carries (a daemon reached
+    directly); else the system's trust store verifies the name that
+    is dialled (a tunnel).  Either way under the daemon's TLS policy
+    (:func:`kiss.core.tls_certs.apply_tls_policy`).
+
+    Raises:
+        OSError: The pin cannot be read or is no certificate
+            (``ssl.SSLError`` included).
+    """
+    if cert_file.exists():
+        ctx = ssl.create_default_context(cafile=str(cert_file))
+        ctx.check_hostname = False
+    else:
+        ctx = ssl.create_default_context()
+    return tls_certs.apply_tls_policy(ctx)
+
+
+def _open_channel(
+    ws: machine_channel.SealedClientConnection, role: dict[str, Any], key: pqc.SignKey,
+    registered: bytes | None, password: str | None, deadline: float,
+) -> tuple[object, bytes]:
+    """Run the dialling end of a link's handshake on *ws*, until the monotonic *deadline*.
+
+    The steps of :mod:`kiss.agents.sorcar.machine_channel`: the hello
+    in the ``auth`` frame, the daemon's answer in the clear, and from
+    there every message sealed: this machine's finish, then the
+    daemon's ``auth_ok``.  The ``auth`` frame holds the hello and
+    nothing else; what the connection is for (*role*) is said in the
+    finish, where nobody between the two machines can change it.  Once
+    the daemon admitted this machine the channel takes messages of
+    :data:`machine_channel.MESSAGE_MAX_BYTES
+    <kiss.agents.sorcar.machine_channel.MESSAGE_MAX_BYTES>`; until
+    then only what a handshake needs.  The socket reads no answer to
+    the hello that is longer than that; it reads frames of the full
+    size from the moment the finish goes out (:meth:`MachineLink._dial`).
+
+    Args:
+        ws: The socket, just opened.
+        role: What the connection is for: the ``link``, ``parts`` and
+            ``userBrowser`` of :func:`machine_channel.finish
+            <kiss.agents.sorcar.machine_channel.finish>`.
+        key: This machine's signing key.
+        registered: The key registered for the daemon; ``None`` to
+            enrol, when the key it presents is taken once it proved
+            *password*.
+        password: The daemon's remote password to enrol with, which
+            is proved and never sent; ``None`` for a registered machine.
+        deadline: When the handshake gives up.
+
+    Returns:
+        The daemon's last answer and the key it presented.  The answer
+        is its sealed ``auth_ok`` when it admitted this machine (and,
+        while enrolling, proved the password), else the frame it
+        refused with.
+
+    Raises:
+        ChannelError: The daemon knows no such handshake (an older
+            version), answered it wrongly or with another key than
+            *registered*, or did not prove the password.
+        ConnectionClosed: The daemon closed the connection.
+        OSError: A frame was not written or read in time.
+        ValueError: A frame is not JSON.
+    """
+    hello, kem = machine_channel.new_hello(local_machine_name(), key.public, password is not None)
+    send(
+        ws, json.dumps({"type": "auth", "machine": hello.fields()}), timeout=_remaining(deadline),
+    )
+    answer = recv_auth_reply(ws, timeout=_remaining(deadline))
+    kind = answer.get("type") if isinstance(answer, dict) else None
+    if kind in ("auth_ok", "auth_required"):
+        # What a daemon that reads no hello answers an ``auth`` frame
+        # without a password with.
+        raise machine_channel.ChannelError(
+            "its kiss-web is older than machine links over a tunnel: update it"
+        )
+    if not isinstance(answer, dict) or kind != machine_channel.ANSWER_TYPE:
+        return answer, b""
+    session, presented = machine_channel.accept(hello, kem, answer, registered)
+    ws.channel = session.channel(client=True)
+    # Before the finish goes out: a frame's size is checked against the
+    # bound of the moment its first bytes come, and what a daemon sends
+    # right behind its ``auth_ok`` must not be cut.
+    ws.protocol.max_size = machine_channel.MESSAGE_MAX_BYTES + machine_channel.SEALED_EXTRA_BYTES
+    finish = machine_channel.finish(session, key, password, role)
+    send(ws, json.dumps(finish), timeout=_remaining(deadline))
+    answer = recv_auth_reply(ws, timeout=_remaining(deadline))
+    admitted = isinstance(answer, dict) and answer.get("type") == "auth_ok"
+    if admitted and password is not None and not session.proves(
+        password, False, cast(dict[str, Any], answer).get("proof"),
+    ):
+        raise machine_channel.ChannelError("the daemon did not prove that it knows the password")
+    if admitted:
+        ws.channel.limit = machine_channel.MESSAGE_MAX_BYTES
+    return answer, presented
+
+
+def _refusal(where: str, answer: object) -> tuple[str, float]:
+    """Return what a link reports for the frame *answer* a daemon refused it with.
+
+    Returns:
+        The message, and the seconds to back off for (0.0: the usual
+        ladder).  A refused key or password waits
+        :data:`DOWN_BACKOFF`: every one counts toward the daemon's
+        lockout of failed sign-ins.
+    """
+    kind = answer.get("type") if isinstance(answer, dict) else None
+    if kind == machine_channel.REFUSAL_TYPE:
+        refused = cast(dict[str, Any], answer)
+        if refused.get("code") == "password":
+            return f"{where} rejected the password", DOWN_BACKOFF
+        # The text is the peer's, and before the handshake anybody's who
+        # answers at that URL: a short quotation, nothing more.
+        return f"{where} refused the link: {str(refused.get('reason', ''))[:200]}", DOWN_BACKOFF
+    if kind == "auth_locked":
+        return f"{where} takes no sign-in for a while: too many failed ones", DOWN_BACKOFF
+    return f"{where} refused the connection: {repr(answer)[:200]}", 0.0
+
+
+_health_lock = threading.RLock()
 
 
 @dataclass
@@ -1265,13 +2486,41 @@ class LinkHealth:
 
     Shared by every lane's link to the machine (:func:`link_for`), so
     a machine found down on one lane is reported down on the others
-    without each dialling it in turn.
+    without each dialling it in turn.  The lanes have a lock each, so
+    the record changes under one of its own (:meth:`fail`,
+    :meth:`reset`): a failure on one lane and a failure or an answer
+    on another leave what one of them after the other does.
     """
 
     retry_at: float = 0.0
     last_error: str = ""
     failures: int = 0
     """Failures in a row; sets the next back-off (see :data:`DOWN_BACKOFF`)."""
+
+    @locked(_health_lock)
+    def fail(self, message: str, backoff: float) -> None:
+        """Count a failure and start its back-off (:meth:`MachineLink._fail`).
+
+        The message is stored before the back-off: the lanes read the
+        record without the lock, in the order
+        :meth:`MachineLink._check_available` reads it, so one that
+        sees the new back-off never reports the previous (on a first
+        failure, empty) message.
+        """
+        self.last_error = message
+        self.failures += 1
+        # The exponent is capped: the ladder tops out at DOWN_BACKOFF
+        # after a few steps, and a machine down for days must not
+        # overflow the power.
+        doublings = min(self.failures - 1, 8)
+        wait = backoff or min(DOWN_BACKOFF, FIRST_BACKOFF * 2**doublings)
+        self.retry_at = time.monotonic() + wait
+
+    @locked(_health_lock)
+    def reset(self) -> None:
+        """Start the ladder over and end the back-off under way."""
+        self.failures = 0
+        self.retry_at = 0.0
 
 
 class MachineLink:
@@ -1283,29 +2532,44 @@ class MachineLink:
     the machine down without trying again for a while
     (:data:`FIRST_BACKOFF` seconds, doubling with every failure in a
     row up to :data:`DOWN_BACKOFF`), so an offline machine does not add
-    a connection timeout to every CHATS refresh, and a rejected
+    a connection timeout to every CHATS refresh, and a refused key or
     password waits :data:`DOWN_BACKOFF` from the first failure so it is
     not retried often enough to trip the remote daemon's brute-force
     lockout.
     """
 
     def __init__(
-        self, machine: Machine, cert_file: Path | None = None, tunnel: SshTunnel | None = None,
-        health: LinkHealth | None = None,
+        self, machine: Machine, cert_file: Path | None = None,
+        health: LinkHealth | None = None, password: str | None = None,
     ) -> None:
-        """A link to *machine*, pinned to *cert_file* (its registered pin by default).
+        """A link to *machine*, whose TLS is verified with the pin *cert_file* when it exists.
 
-        *tunnel*, for an SSH machine, is a forward of the caller's own
-        to dial instead of the shared one (:func:`tunnel_port`);
-        the caller opens nothing and closes it when done.  *health* is
-        the back-off record to share with the machine's other lanes
-        (:func:`link_for`); a link of its own by default.
+        Args:
+            machine: The machine to dial.
+            cert_file: The certificate pinned for it; its registered
+                pin by default (:func:`_tls_context` tells what a
+                missing file means).
+            health: The back-off record to share with the machine's
+                other lanes (:func:`link_for`); a link of its own by
+                default.
+            password: The remote password of the machine's daemon, for
+                a link that enrols this machine there instead of being
+                registered (:func:`add_and_introduce`): both ends
+                prove it in the handshake, and :attr:`presented` is
+                the key the daemon is then known by.
         """
         self.machine = machine
         self._cert_file = cert_file if cert_file is not None else machine.cert_file()
-        self._tunnel = tunnel
+        self._password = password
+        self.presented = b""  # the key the daemon answered the last handshake with
         self._ws: ClientConnection | None = None
-        self._lock = threading.RLock()  # see SshTunnel: taken through locked_call
+        # RLock: :func:`locked_call` needs the owner check on release.
+        # Every lock here is taken on task threads too (the ``/machine``
+        # SEA's tools), where the runner's Stop injects
+        # ``KeyboardInterrupt`` at any check point, including the one
+        # right after a ``with lock:``'s ``__enter__`` (gh-74174).
+        self._lock = threading.RLock()
+        self._fresh = False  # the request socket has yet to answer its first request
         self._generation = 0
         self._echoes = False  # the daemon's ``echoesGeneration`` (see CORRELATED_REPLIES)
         self._health = health if health is not None else LinkHealth()
@@ -1344,26 +2608,15 @@ class MachineLink:
 
         The back-off is *backoff* seconds when given, else
         :data:`FIRST_BACKOFF` doubled for every failure in a row, up to
-        :data:`DOWN_BACKOFF`.  The message is stored before the back-off:
-        the machine's other
-        lanes read :class:`LinkHealth` without a lock, in the order
-        :meth:`_check_available` reads it, so one that sees the new
-        back-off never reports the previous (on a first failure, empty)
-        message.
+        :data:`DOWN_BACKOFF` (:meth:`LinkHealth.fail`).
         """
-        health = self._health
-        health.last_error = message
-        health.failures += 1
-        # The exponent is capped: the ladder tops out at DOWN_BACKOFF
-        # after a few steps, and a machine down for days must not
-        # overflow the power.
-        doublings = min(health.failures - 1, 8)
-        wait = backoff or min(DOWN_BACKOFF, FIRST_BACKOFF * 2**doublings)
-        health.retry_at = time.monotonic() + wait
-        return MachineError(message)
+        self._health.fail(message, backoff)
+        error = MachineError(message)
+        error.backoff = backoff
+        return error
 
     def abandon(self) -> None:
-        """Shut the socket's connection down and clear the back-off, without the lock.
+        """Shut the socket's connection down, without the lock.
 
         For a host back from sleep (:func:`forget_connections`): the
         daemon at the far end closed the socket while its pings went
@@ -1371,17 +2624,16 @@ class MachineLink:
         ``close_timeout`` on a dead connection.  The shutdown wakes a
         request in flight on the socket with ``ConnectionClosed``: it
         fails as a sleep of the host, not as a failure of the machine
-        (:meth:`_exchange` knows the socket), so the back-off cleared
-        here is not armed again; the next request finds the socket
-        closed and reconnects (:meth:`request`).  The socket is
-        forgotten by whoever holds the lock next.
+        (:meth:`_exchange` knows the socket), so the back-off that
+        :func:`forget_connections` then clears is not armed again; the
+        next request finds the socket closed and reconnects
+        (:meth:`request`).  The socket is forgotten by whoever holds
+        the lock next.
         """
         ws = self._ws
         if ws is not None:
             self._abandoned = ws
             hang_up(ws)
-        self._health.failures = 0
-        self._health.retry_at = 0.0
 
     def _connect(self, timeout: float) -> None:
         """Open, authenticate and keep the request socket (under the lock); see :meth:`_dial`.
@@ -1427,41 +2679,58 @@ class MachineLink:
         false) is kept as the link's here, not by the caller.  A
         stream's socket is its caller's once this method returns.
 
-        The socket is TLS with the machine's pinned certificate as the
-        only trust anchor.  An SSH machine is dialled at the local end
-        of its ssh port-forward (the shared one to its daemon,
-        :func:`tunnel_port`, or the *tunnel* given to the constructor;
-        opened here when it is not up, with the ssh login's own
-        :data:`SSH_TIMEOUT`;
-        *timeout* starts once the forward is up, so a slow login does
-        not leave the handshake no time and back the link off) and
-        authenticated by this daemon's client
-        certificate (:func:`client_cert_pair`), which the remote daemon
-        admits once this daemon's CA is enrolled there; any other
-        machine is dialled directly and authenticated by the registered
-        password sent in the ``auth`` frame.  The
-        shared request socket (*stream* false) announces itself as a
-        daemon link (``"link": true`` in its ``auth`` frame): the
-        daemon answers its requests but leaves it out of the task-event
-        fan-out, so another user's history click on the machine does
-        not push a whole transcript at a socket that only wants its
-        replies.  A stream socket (:meth:`open_connection`) relays a
-        tab's events and stays an ordinary peer.
+        The machine is dialled at its registered URL: its tunnel URL,
+        or the ``https://host:port`` of a daemon reached directly
+        (past ``$https_proxy`` when the machine was added over ssh,
+        through it otherwise).
+        The TLS of that URL is verified (:func:`_tls_context`: the
+        pinned certificate when the machine has one, else the system's
+        trust store), and proves little: behind a tunnel it ends at
+        the tunnel's provider.  Who the daemon is, and that nobody in
+        between reads or alters a frame, is the work of the channel
+        inside the WebSocket (:func:`_open_channel`,
+        :mod:`kiss.agents.sorcar.machine_channel`): the daemon must
+        answer with the key registered for the machine, this machine
+        signs with its own, which the daemon has registered, and
+        every frame after that is sealed.  No password is sent, in
+        the handshake or after it.  An entry without a key (an older
+        version's) is enrolled first (:meth:`_with_key`); a link made
+        to enrol (*password* of the constructor) takes the key the
+        daemon presents once both ends proved the password.
 
-        No frame-size limit is applied in either case (``max_size``
-        ``None``): the daemon is an authenticated, certificate-pinned
-        peer, and with the library default of 1 MiB a transcript
-        larger than that closed the socket with 1009 and reported the
-        machine unreachable for :data:`DOWN_BACKOFF` seconds.
+        The shared request socket (*stream* false) announces itself
+        as a daemon link (``"link": true`` in its sealed finish, see
+        :func:`_open_channel`): the
+        daemon answers its requests but leaves it out of the
+        task-event fan-out, so another user's history click on the
+        machine does not push a whole transcript at a socket that
+        only wants its replies.  A stream socket
+        (:meth:`open_connection`) relays a tab's events and stays an
+        ordinary peer.
 
-        Both sockets ask for permessage-deflate (``compression``
-        ``"deflate"``, which the daemon at the other end grants): the
+        The WebSocket reads no answer to the hello that is longer
+        than a handshake needs (``max_size``): whoever answers at the
+        URL has proved nothing yet, and that answer is read in the
+        clear.  Once it has come, the handshake raises the bound to
+        the longest sealed message an admitted daemon may send
+        (:func:`_open_channel`; 64 MiB, the daemon's own bound for a
+        message, and what sealing adds): with the library default of
+        1 MiB a transcript larger than that closed the socket with
+        1009 and reported the machine unreachable for
+        :data:`DOWN_BACKOFF` seconds.  The channel has the closer
+        limit from there (:attr:`machine_channel.Channel.limit
+        <kiss.agents.sorcar.machine_channel.Channel.limit>`): what a
+        handshake needs until the daemon admitted this machine (a
+        longer message is not decrypted), 64 MiB from then on.
+
+        The WebSocket itself compresses nothing (``compression``
+        ``None``): it would see sealed bytes only.  The channel
+        deflates a text before it seals it
+        (:class:`~kiss.agents.sorcar.machine_channel.Channel`): the
         frames a link carries are JSON, and a machine's CHATS page
         (``history``) or a relayed transcript (``task_events``) is
         three to six times smaller compressed, which is what a slow
-        network between the two daemons notices.  An ssh forward
-        does not compress on its own, and TLS hides the bytes from
-        it anyway.
+        network between the two daemons notices.
 
         The request socket's receive queue is unbounded (``max_queue``
         ``None``).  The daemon's watchdog pushes a ``heartbeat`` frame
@@ -1475,137 +2744,212 @@ class MachineLink:
         reads continuously and keeps the default.
         """
         machine = self.machine
+        if not machine.key and self._password is None:
+            try:
+                machine = self._with_key()
+            except MachineError as exc:
+                # The back-off of the link that enrolled, which had a
+                # record of its own: a password the daemon refused
+                # counts toward its lockout whoever sent it.
+                raise self._fail(
+                    f"{machine.name} ({machine.address()}) was added by an older version "
+                    f"and could not be enrolled: {exc}",
+                    exc.backoff,
+                ) from exc
         where = f"{machine.name} ({machine.address()})"
-        enroll_again = (
-            f"; run /machine add {machine.name} {machine.ssh} again" if machine.ssh else ""
-        )
         if not machine.url:
-            raise self._fail(f"{where} was registered before certificate enrollment{enroll_again}")
-        try:
-            ctx = tls_certs.apply_tls_policy(
-                ssl.create_default_context(cafile=str(self._cert_file)),
+            raise self._fail(
+                f"{where} gave no address when it was added: it can link to this machine, "
+                "and cannot be dialled from here"
             )
+        try:
+            key = own_key()
+        except MachineError as exc:
+            raise self._fail(f"{where}: {exc}") from exc
+        try:
+            registered = None if self._password is not None else machine_channel.decoded(
+                machine.key,
+            )
+        except machine_channel.ChannelError as exc:
+            raise self._fail(
+                f"{where} has no usable key in the registry: remove it and add it again"
+            ) from exc
+        try:
+            ctx = _tls_context(self._cert_file)
         except OSError as exc:  # ssl.SSLError included
             raise self._fail(f"{where} has no usable pinned certificate: {exc}") from exc
-        url, forward_refused = machine.url, ""
-        if machine.ssh:
-            try:
-                ctx.load_cert_chain(*map(str, client_cert_pair()))
-            except (OSError, MachineError) as exc:
-                raise self._fail(f"{where}: no usable client certificate: {exc}") from exc
-            remote_port = _endpoint(machine)[1]
-            try:
-                port = (
-                    self._tunnel.open() if self._tunnel is not None
-                    else tunnel_port(machine.ssh, remote_port)
-                )
-                url = f"https://127.0.0.1:{port}"
-            except MachineError as exc:
-                raise self._fail(f"{where} is unreachable: {exc}") from exc
-            # ssh drops a forwarded connection (EOF or reset) when
-            # nothing listens on the daemon port of the machine.
-            forward_refused = (
-                f"{where} is unreachable: port {remote_port} on the machine "
-                "refused the forwarded connection"
-            )
-        ctx.check_hostname = False
+        # The direct address of a machine added over ssh is dialled as
+        # the login was, past ``$https_proxy``: a proxy that serves the
+        # internet refuses a ``CONNECT`` to an internal host's daemon
+        # port.  A tunnel URL (no pin) and a machine added by its URL
+        # follow the environment.
+        proxy: Literal[True] | None = (
+            None if machine.ssh and self._cert_file.exists() else True
+        )
         # ``parts``: the link joins the parts of a big frame (a
         # transcript, a picture) the daemon sends in pieces, see
         # ``local_endpoint.frame_parts``.
-        auth = {"type": "auth", "link": not stream, "parts": True, "password": machine.password}
+        role: dict[str, Any] = {"link": not stream, "parts": True}
         if stream:
-            auth["userBrowser"] = DAEMON_ID
+            role["userBrowser"] = DAEMON_ID
         deadline = time.monotonic() + timeout
-        # No proxy for the local end of an ssh forward: the client's
-        # default sends 127.0.0.1 to ``$https_proxy`` unless
-        # ``no_proxy`` lists it, and the proxy has no such forward.
-        connect = partial(
-            _ws_connect, ws_url(url), ssl=ctx, open_timeout=_remaining(deadline),
-            close_timeout=2.0, compression="deflate", max_size=None,
+        connect = cast(Callable[[], machine_channel.SealedClientConnection], partial(
+            _ws_connect, ws_url(machine.url), ssl=ctx, proxy=proxy,
+            open_timeout=_remaining(deadline),
+            close_timeout=2.0, compression=None,
+            max_size=machine_channel.HANDSHAKE_MAX_BYTES + machine_channel.SEALED_EXTRA_BYTES,
             max_queue=16 if stream else None,
             ping_interval=LINK_PING_INTERVAL, ping_timeout=LINK_PING_TIMEOUT,
-            proxy=None if machine.ssh else True,
-        )
-        handed: list[tuple[ClientConnection, object]] = []
+            create_connection=machine_channel.SealedClientConnection,
+        ))
+        handed: list[tuple[ClientConnection, object, bytes]] = []
         try:
             try:
                 ws = dial_off_thread(
-                    partial(self._handshake, connect, json.dumps(auth), deadline, handed),
+                    partial(
+                        self._handshake, connect, role, key, registered, self._password,
+                        deadline, handed,
+                    ),
                     timeout + DIAL_GRACE,
                 )
             except ssl.SSLError as exc:
-                if forward_refused and isinstance(exc, ssl.SSLEOFError):
-                    raise self._fail(forward_refused) from exc
-                raise self._fail(
-                    f"{where} refused the TLS handshake: {exc}{enroll_again}"
-                ) from exc
-            except InvalidStatus as exc:  # 403: no password set there and no trusted certificate
-                raise self._fail(f"{where} refused the connection: {exc}{enroll_again}") from exc
+                raise self._fail(f"{where} refused the TLS handshake: {exc}") from exc
+            except InvalidStatus as exc:  # 403: no password set there, no machine registered
+                raise self._fail(f"{where} refused the connection: {exc}") from exc
             except (OSError, WebSocketException, ImportError) as exc:
                 # WebSocketException: a failed handshake, or a URL or ``$https_proxy``
                 # the client cannot use; ImportError: a SOCKS proxy without python-socks.
-                if forward_refused and isinstance(exc, ConnectionResetError):
-                    raise self._fail(forward_refused) from exc
                 raise self._fail(f"{where} is unreachable: {exc}") from exc
             except RuntimeError as exc:  # out of threads: the dial's did not start, or the client's
                 raise self._fail(f"{where}: the connection could not start: {exc}") from exc
-            answer = handed[0][1]
+            _, answer, presented = handed[0]
             if isinstance(answer, Exception):
                 raise self._fail(f"{where} did not complete the handshake: {answer}") from answer
-            if isinstance(answer, dict) and answer.get("type") == "auth_ok":
-                self._echoes = answer.get("echoesGeneration") is True
-                # The machine answered: the ladder starts over, and the
-                # back-off a handshake beside this one (a stream's)
-                # may have left goes with it.
-                self._health.failures = 0
-                self._health.retry_at = 0.0
-                if not stream:
-                    self._ws = ws
-                return ws
-            if machine.ssh:
-                raise self._fail(f"{where} does not trust this daemon's certificate{enroll_again}")
-            if isinstance(answer, dict) and answer.get("type") == "auth_required":
-                raise self._fail(f"{where} rejected the password", DOWN_BACKOFF)
-            raise self._fail(f"{where} refused the connection: {answer!r}")
+            if not (isinstance(answer, dict) and answer.get("type") == "auth_ok"):
+                raise self._fail(*_refusal(where, answer))
+            self._echoes = answer.get("echoesGeneration") is True
+            self.presented = presented
+            # The machine answered: the ladder starts over, and the
+            # back-off a handshake beside this one (a stream's) may
+            # have left goes with it.
+            self._health.reset()
+            if not stream:
+                self._ws = ws
+                self._fresh = True
+            return ws
         except BaseException:
             # Cut short with the socket open, by a Stop of the calling
             # task above all (a refusal's socket is closed already).
-            for opened, _ in handed:
+            for opened, _, _ in handed:
                 hang_up(opened)
             raise
 
+    def _with_key(self) -> Machine:
+        """Give the link its machine with a key: the registry's entry, enrolled when it has none.
+
+        For a link to an entry an older version wrote, at its first
+        dial (:func:`_enrol_entry`).  Another process may have
+        enrolled the entry meanwhile: the link takes the registry's
+        then.  The enrolled entry is registered in place of the one
+        that was enrolled, and only while the registry still holds
+        that one: an entry removed during its enrolment stays removed.
+        The link takes the enrolled machine before the registry is
+        written: the write retires the links of every entry that
+        changed (:func:`close_links`), and this link is the changed
+        entry's by then.
+
+        The enrolled machine and the other machines that have a key
+        are to meet as an added machine and the others do: the write
+        that registers it queues for each the other's card
+        (:func:`_replace`), the cards the enrolment named and those
+        of the machines registered here since.  They are told once
+        the request this dial is for has its answer, outside the
+        link's turn (:func:`_tell_queued`); a stream's dial leaves
+        that to the machine's next request.  Nothing is told from
+        inside the dial: a card that was taken leaves the queue under
+        the registry lock, and whoever holds that lock may be waiting
+        for this dial.
+
+        The registry lock is waited for :data:`REGISTRY_LOCK_SLICE`
+        seconds at a time, and not at all by a retired link.  Whoever
+        writes the registry retires the entry's links under that lock
+        (:func:`save_machines`), which waits for the dial this method
+        runs in (:meth:`retire`): a removal of the entry, or the
+        machine's other lane registering its own enrolment.  Waiting
+        for the lock in one piece, each waited for the other until
+        the lock's minute was up.
+
+        Raises:
+            MachineError: The registry no longer holds the entry (it
+                was removed, or registered again at another address),
+                the enrolment failed, or the registry is busy.
+        """
+        legacy = self.machine
+        entry = next((m for m in load_machines() if m.name == legacy.name), None)
+        if entry is None or (entry.ssh or entry.url) != (legacy.ssh or legacy.url):
+            raise self._retired_error()
+        if entry.key:
+            self.machine = entry
+            return entry
+        peers = [m for m in load_machines() if m.key]
+        fresh, pem = _enrol_entry(entry, peers)
+        deadline = time.monotonic() + REGISTRY_LOCK_TIMEOUT
+        with ExitStack() as held:
+            while True:
+                if self._retired:
+                    raise self._retired_error()
+                try:
+                    held.enter_context(registry_lock(REGISTRY_LOCK_SLICE))
+                    break
+                except MachineError:
+                    if time.monotonic() >= deadline:
+                        raise
+            current, queued = _registry()
+            if self._retired or entry not in current:
+                raise self._retired_error()
+            self.machine = fresh
+            # Told none: the machine is named every other one once more, and
+            # each of those that it takes is then told its card.
+            _replace(current, queued, fresh, pem, set())
+        return fresh
+
     @staticmethod
     def _handshake(
-        connect: Callable[[], ClientConnection], auth: str, deadline: float,
-        handed: list[tuple[ClientConnection, object]],
+        connect: Callable[[], machine_channel.SealedClientConnection], role: dict[str, Any],
+        key: pqc.SignKey, registered: bytes | None, password: str | None, deadline: float,
+        handed: list[tuple[ClientConnection, object, bytes]],
     ) -> ClientConnection:
-        """Open a socket with *connect* and send it the *auth* frame: :meth:`_dial`'s blocking part.
+        """Open a socket with *connect* and run the handshake on it: :meth:`_dial`'s blocking part.
 
         Runs on the dialling thread
         (:func:`~kiss.agents.sorcar.local_endpoint.dial_off_thread`)
         and touches nothing of the link, so a dial its requester gave
         up on leaves no trace.  The socket is appended to *handed*
-        with the daemon's answer to the frame, awaited until the
-        monotonic *deadline*, or with the error the exchange ended
-        with.  The socket is returned open for an ``auth_ok`` answer
-        only and closed otherwise (here, not on the requester's
-        thread, where a Stop could land in the close).
+        with the daemon's answer (:func:`_open_channel`, which the
+        other arguments are for), awaited until the monotonic
+        *deadline*, or with the error the exchange ended with, and
+        with the key the daemon presented.  The socket is returned
+        open for a sealed ``auth_ok`` only and closed otherwise (here,
+        not on the requester's thread, where a Stop could land in the
+        close).
 
         Raises:
             Exception: What *connect* raised: the socket did not open.
         """
         ws = connect()
         answer: object = None
+        presented = b""
         try:
-            send(ws, auth, timeout=_remaining(deadline))
-            answer = recv_auth_reply(ws, timeout=_remaining(deadline))
-        except (ConnectionClosed, OSError, ValueError, RuntimeError) as exc:
+            answer, presented = _open_channel(ws, role, key, registered, password, deadline)
+        except (
+            ConnectionClosed, OSError, ValueError, RuntimeError, machine_channel.ChannelError,
+        ) as exc:
             # RuntimeError: out of threads, ``send`` could not start its writer.
             answer = exc
         finally:
             if not (isinstance(answer, dict) and answer.get("type") == "auth_ok"):
                 ws.close()
-        handed.append((ws, answer))
+        handed.append((ws, answer, presented))
         return ws
 
     def request(
@@ -1628,14 +2972,12 @@ class MachineLink:
         into one.  With
         *errors*, an ``error`` frame answering the command (a refused
         custom-model name, say) comes back as a *reply_type* reply
-        carrying its text as ``error`` instead of being skipped; a
-        wrong-password refusal is a :class:`MachineError` either way.
+        carrying its text as ``error``, and whatever else it says as
+        it is, instead of being skipped.
         *timeout*
         bounds the wait for the reply, however many frames arrive or
         are already buffered; connecting first, when the socket is not
-        up, has a budget of *timeout* of its own for the handshake
-        (an SSH machine's port-forward, opened before it, has
-        :data:`SSH_TIMEOUT`).
+        up, has a budget of *timeout* of its own for the handshake.
 
         A socket kept from an earlier request may have died meanwhile
         (the daemon restarted, a network blip, its idle keepalive
@@ -1665,13 +3007,19 @@ class MachineLink:
         included, opens a connection of its own instead of waiting
         there for its whole budget.
 
+        The first request answered on a socket the link opened is
+        followed, outside the link's turn, by what was queued for the
+        machine while it could not be reached (:func:`_tell_queued`):
+        it answers now.  Not a ``machineIntroduce``, which tells the
+        machine cards itself: whoever sent it takes them off the queue.
+
         Raises:
-            MachineError: When the daemon is unreachable, rejects the
-                password, does not answer within *timeout* seconds,
+            MachineError: When the daemon is unreachable, refuses this
+                machine, does not answer within *timeout* seconds,
                 or the link's turn did not come within them.
         """
         try:
-            return locked_call(
+            reply, first = locked_call(
                 self._lock,
                 self._request_locked,
                 cmd,
@@ -1686,11 +3034,14 @@ class MachineLink:
                 f"{self.machine.name} ({self.machine.address()}) is busy: "
                 f"no {reply_type} within {timeout:g}s"
             ) from None
+        if first:
+            _tell_queued(self)
+        return reply
 
     def _request_locked(
         self, cmd: dict[str, Any], reply_type: str, timeout: float, errors: bool,
         close_after: bool,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], bool]:
         """:meth:`request`'s body, under the lock.
 
         The handshake, when the socket is not up, has
@@ -1720,11 +3071,19 @@ class MachineLink:
 
         With *close_after* the socket is closed before the lock is
         given up, so no other request is sent on it (:meth:`request`).
+
+        Returns:
+            The answer, and whether it is the first one on a socket
+            the link opened, a ``machineIntroduce`` aside
+            (:meth:`request` says what follows it).  One request is
+            told so, under the lock: two that were answered on the
+            socket one after the other both found it new once they
+            had given the lock up, and both told the machine what was
+            queued for it.
         """
-        # A dial runs the sleep check itself (``_check_available``)
-        # and opens the forward again; only a kept socket needs
-        # either check here.
-        if self._ws is not None and (forget_after_sleep() or self._forward_gone()):
+        # A dial runs the sleep check itself (``_check_available``);
+        # only a kept socket needs it here.
+        if self._ws is not None and forget_after_sleep():
             self._drop()
         kept = self._ws is not None
         if self._ws is None:
@@ -1732,7 +3091,7 @@ class MachineLink:
         deadline = time.monotonic() + timeout
         try:
             try:
-                return self._exchange(cmd, reply_type, deadline, timeout, errors)
+                reply = self._exchange(cmd, reply_type, deadline, timeout, errors)
             except ConnectionClosed as exc:
                 if not kept:
                     self._drop()
@@ -1743,7 +3102,7 @@ class MachineLink:
                 self._drop()
                 self._connect(min(_remaining(deadline), REQUEST_TIMEOUT))
                 try:
-                    return self._exchange(cmd, reply_type, deadline, timeout, errors)
+                    reply = self._exchange(cmd, reply_type, deadline, timeout, errors)
                 except ConnectionClosed as again:
                     self._drop()
                     raise self._fail(
@@ -1755,38 +3114,10 @@ class MachineLink:
         finally:
             if close_after:
                 self._drop()
-
-    def _forward_gone(self) -> bool:
-        """Return whether the kept socket's ssh forward is no longer the machine's live one.
-
-        Under the lock.  The forward's ssh process exiting closes the
-        local port the socket is connected to, but the socket learns
-        of it on its reader thread: a request that wins the race with
-        that thread sends on the dead socket, and a close after the
-        send is never retried (:meth:`_exchange`), so the machine is
-        reported down instead of dialled again, which re-opens the
-        forward (:func:`tunnel_port`).  So the forward is asked
-        instead: its process has exited or was closed, or another lane
-        opened it again on a fresh local port the socket is not
-        connected to.  Never for a machine dialled directly.
-        """
-        if not self.machine.ssh:
-            return False
-        tunnel = self._tunnel
-        if tunnel is None:
-            tunnel = locked_call(_tunnels_lock, _tunnels.get, _endpoint(self.machine))
-        if tunnel is None:
-            return True
-        # One read: a close on another thread sets the process to None
-        # at any point (the tunnel's lock is not taken here).
-        process = tunnel.process
-        if process is None or _exited(process):
-            return True
-        assert self._ws is not None
-        try:
-            return int(self._ws.socket.getpeername()[1]) != tunnel.local_port
-        except OSError:  # closed under the request (:meth:`retire`)
-            return True
+        first = self._fresh and cmd.get("type") != "machineIntroduce"
+        if first:
+            self._fresh = False
+        return reply, first
 
     def _exchange(
         self, cmd: dict[str, Any], reply_type: str, deadline: float, timeout: float,
@@ -1820,12 +3151,7 @@ class MachineLink:
             # deadline, and one stuck under this lock (the daemon
             # stopped reading) would wedge every later request to
             # the machine, and the link's close at exit.
-            # A password-authenticated link repeats the password in
-            # every frame: the daemon checks it on each command.  An
-            # SSH machine's link (client certificate) sends none.
             frame = cmd | {"generation": generation}
-            if self.machine.password:
-                frame["password"] = self.machine.password
             # Frames the daemon pushed since the last request (a
             # ``myModelsData`` broadcast for another client's edit,
             # say) are stale: drained first, they can neither pass for
@@ -1878,22 +3204,25 @@ class MachineLink:
                     return head
                 if msg.get("type") != "error":
                     continue
-                # The daemon rejects the frame's password (changed on
-                # the machine since the link was made): the link is
+                # The daemon no longer admits this machine (it was
+                # removed there since the link was made): the link is
                 # down, as at connect time.
                 if msg.get("code") == "auth_failed":
                     self._drop()
                     raise self._fail(
-                        f"{self.machine.name} ({self.machine.address()}) rejected the password",
+                        f"{self.machine.name} ({self.machine.address()}) no longer admits "
+                        "this machine: add it again",
                         DOWN_BACKOFF,
                     )
                 # The daemon refused the command (a rejected custom
                 # model name, say): for a caller that asked for it,
                 # that is the answer, as a reply of the expected type
-                # carrying the ``error``, not a timeout that would
-                # count the machine as down.
+                # carrying the ``error`` and whatever else the refusal
+                # says (what a question of it is about, say), not a
+                # timeout that would count the machine as down.
                 if errors:
-                    return {"type": reply_type, "error": str(msg.get("text") or "error")}
+                    error = str(msg.pop("text", "") or "error")
+                    return msg | {"type": reply_type, "error": error}
         except (ConnectionClosed, ValueError, OSError, RuntimeError) as exc:
             # OSError: a reply not read in time (``TimeoutError``) among others.
             # RuntimeError: out of threads, ``send`` could not start its writer.
@@ -1994,8 +3323,8 @@ class MachineLink:
         threads answering the daemon's pings and nobody to close it.
 
         Raises:
-            MachineError: When the daemon is unreachable or rejects the
-                password (the link backs off as after a failed request).
+            MachineError: When the daemon is unreachable or refuses the
+                link (the link backs off as after a failed request).
         """
         self._check_available()
         dial = object()
@@ -2052,10 +3381,10 @@ class MachineLink:
         cannot reach, is waited for (:data:`REQUEST_TIMEOUT` at most:
         it fails at the end of the handshake, :meth:`_connect`, and
         never sends its command), and so is a stream handshake
-        (:meth:`open_connection`, outside the lock; the ssh login's
-        :data:`SSH_TIMEOUT` more): the tunnel it opens must exist
-        before :func:`close_links` sweeps the tunnels, or a removed
-        machine's would be opened afresh after the sweep and kept.
+        (:meth:`open_connection`, outside the lock; the enrolment of
+        an older version's entry, :data:`ENROLL_TIMEOUT`, more): the
+        socket it opens is its caller's, who must not be handed one
+        after the caller of this method was told the link is closed.
         """
         self._retired = True
         ws = self._ws
@@ -2063,7 +3392,7 @@ class MachineLink:
             hang_up(ws)
         locked_call(self._lock, self._drop)
         locked_call(
-            self._idle, self._idle.wait_for, self._dials_done, SSH_TIMEOUT + REQUEST_TIMEOUT,
+            self._idle, self._idle.wait_for, self._dials_done, ENROLL_TIMEOUT + REQUEST_TIMEOUT,
         )
 
     def _dials_done(self) -> bool:
@@ -2106,15 +3435,15 @@ def _send_budget(deadline: float) -> float:
 
 
 _Registration = tuple[str, str, str, str]
-"""A machine as registered (name, URL, password, ssh login): what a link
+"""A machine as registered (name, URL, key, ssh login): what a link
 (with its lane), a fetch and a remembered page are keyed by, so a name
-registered again for another daemon or with other credentials shares
+registered again for another daemon or at another address shares
 none of them with the previous registration."""
 
 
 def _registration(machine: Machine) -> _Registration:
     """Return *machine*'s :data:`_Registration`."""
-    return (machine.name, machine.url, machine.password, machine.ssh)
+    return (machine.name, machine.url, machine.key, machine.ssh)
 
 
 _links: dict[tuple[str, str, str, str, str], MachineLink] = {}
@@ -2175,29 +3504,42 @@ def link_for(machine: Machine, lane: str = "") -> MachineLink:
 
 
 def _evict_links(kept: set[_Registration]) -> list[MachineLink]:
-    """Forget and return the cached links of every machine not in *kept* (under the lock)."""
-    gone = [key for key in _links if key[:4] not in kept]
-    return [_links.pop(key) for key in gone]
+    """Forget and return the cached links of every machine not in *kept* (under the lock).
+
+    A link is judged by what its machine is now, and cached under it
+    from here on: the link that enrolled an older version's entry
+    (:meth:`MachineLink._with_key`) is the enrolled entry's.  Of two
+    links that are the same machine's on the same lane now, the one
+    made later goes.
+    """
+    cached = list(_links.items())
+    _links.clear()
+    gone: list[MachineLink] = []
+    for key, link in cached:
+        now = (*_registration(link.machine), key[4])
+        if now[:4] in kept and now not in _links:
+            _links[now] = link
+        else:
+            gone.append(link)
+    return gone
 
 
 def close_links(keep: Iterable[Machine] = ()) -> None:
-    """Retire and forget the cached links and ssh tunnels of every machine not in *keep*.
+    """Retire and forget the cached links of every machine not in *keep*.
 
     :func:`save_machines` passes the registry it wrote, so only a
     machine whose entry changed or vanished loses its links (an open
     stream to any other machine survives the change); the ``atexit``
     call keeps nothing.  A machine registered again gets a fresh link
-    (its password may have changed) and, at another login or daemon
-    port, a fresh tunnel (:func:`close_tunnels`); a removed one leaves
-    no ssh process behind.  The history pages remembered for the
-    registrations not kept go too: they were kept for the daemon's
-    lifetime, one set per password or address a machine ever had.
+    (its key or its address may have changed).  The history pages
+    remembered for the registrations not kept go too: they were kept
+    for the daemon's lifetime, one set per key or address a machine
+    ever had.
     """
     kept = {_registration(m) for m in keep}
     links: list[MachineLink] = locked_call(_links_lock, _evict_links, kept)
     for link in links:
         link.retire()
-    close_tunnels({_endpoint(m) for m in keep if m.ssh})
     locked_call(_last_pages_lock, _forget_pages, kept)
 
 
@@ -2205,27 +3547,24 @@ atexit.register(close_links)
 
 
 def forget_connections() -> None:
-    """Abandon every cached link's socket and ssh tunnel and clear the back-offs.
+    """Abandon every cached link's socket and clear the back-offs.
 
     For a host back from sleep (:func:`forget_after_sleep`): every
     socket to a remote daemon is dead (the daemon closed it when its
-    pings went unanswered) and so may be the ssh forward under it, but
-    nothing here can tell until a request has hung on it for its whole
-    budget and backed the machine off.  The links and tunnels stay
-    cached and dial afresh on their next use
-    (:meth:`MachineLink.abandon`, :meth:`SshTunnel.close_unless_opening`);
-    a stream through a closed forward ends and its tab reports the
-    machine lost, as it would have once the stream's keepalive noticed.
+    pings went unanswered), but nothing here can tell until a request
+    has hung on it for its whole budget and backed the machine off.
+    The links stay cached and dial afresh on their next use
+    (:meth:`MachineLink.abandon`).  The back-offs go once every socket
+    is shut down: what a request failed with on a socket still to be
+    abandoned goes with them.
     """
     links: list[MachineLink] = locked_call(_links_lock, list, _links.values())
     for link in links:
         link.abandon()
-    tunnels: list[SshTunnel] = locked_call(_tunnels_lock, list, _tunnels.values())
-    for tunnel in tunnels:
-        tunnel.close_unless_opening()
+    _end_back_off(links)
 
 
-_clock_lock = threading.RLock()  # see SshTunnel: taken through locked_call
+_clock_lock = threading.RLock()  # see MachineLink: taken through locked_call
 _clocks = (time.time(), time.monotonic())
 """The wall and monotonic clocks at the last :func:`forget_after_sleep` check."""
 
@@ -2256,7 +3595,7 @@ def forget_after_sleep() -> float:
     slept = locked_call(_clock_lock, _slept, time.time(), time.monotonic())
     if slept < SLEEP_GAP:
         return 0.0
-    logger.info("the host slept for %.0fs: dropping the cached links and ssh tunnels", slept)
+    logger.info("the host slept for %.0fs: dropping the cached links", slept)
     forget_connections()
     return slept
 
@@ -2279,58 +3618,115 @@ and saved by a later observation.
 """
 
 
-def _saved_records(*, locked: bool = False) -> dict[str, tuple[str, str]]:
-    """Load saved hosts, permanently binding legacy observations to their registration.
+def _observations(path: Path) -> dict[str, tuple[str, str]]:
+    """Return what the hosts file *path* holds for each name: a host, and where it was observed.
 
-    Reading both files and persisting that first binding holds the same lock as
-    registry replacement: an old bare host cannot be paired with a new address
-    between reads. Unknown legacy registrations are discarded, not inherited.
-    Callers already holding the host lock pass ``locked=True``.
+    For a caller that holds the lock of the file.  The address is
+    empty in a legacy observation, a bare host name of before a
+    record named the address it was observed at (:func:`_bound`).
+    No file holds no observation.
+
+    Raises:
+        OSError: The file is there and cannot be read.
+        MachineError: It is no JSON object.
+    """
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except ValueError as exc:
+        raise MachineError(f"the host names saved in {path} cannot be read: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise MachineError(f"the host names saved in {path} cannot be read: no JSON object")
+    found: dict[str, tuple[str, str]] = {}
+    for name, saved in raw.items():
+        host, address = saved if isinstance(saved, list) and len(saved) == 2 else (saved, "")
+        if isinstance(host, str) and isinstance(address, str):
+            found[str(name)] = (host, address)
+    return found
+
+
+def _bound(
+    found: dict[str, tuple[str, str]], registry: list[Machine],
+) -> dict[str, tuple[str, str]]:
+    """Return the observations *found* as records: each host with the address it was observed at.
+
+    A legacy observation is bound to the address *registry* holds its
+    name at: the registry as it is, whole (:func:`_checked_registry`),
+    read under the lock of the hosts file, which a registry
+    replacement holds too, so that an old bare host is not paired
+    with a new address.  One of a name that is not registered is
+    dropped, not inherited by the next machine of that name.
+    """
+    registered = {machine.name: machine.address() for machine in registry}
+    bound = {
+        name: (host, address or registered.get(name, ""))
+        for name, (host, address) in found.items()
+    }
+    return {name: record for name, record in bound.items() if record[1]}
+
+
+def _saved_records() -> dict[str, tuple[str, str]]:
+    """Return the records that the hosts file holds, for a reader: none when it cannot be read.
+
+    The first reader of a legacy observation binds it for good
+    (:func:`_bound`): the binding is written back.  While the
+    registry cannot be read, the legacy observations stay in the file
+    as they are and are no record yet.
     """
     path = machine_home() / HOSTS_FILE
-    guard = nullcontext() if locked else exclusive_file_lock(
-        path.with_suffix(".lock"), timeout=HOSTS_LOCK_TIMEOUT,
-    )
     try:
-        with guard:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict):
-                return {}
-            registrations = {machine.name: machine.address() for machine in load_machines()}
-            records: dict[str, tuple[str, str]] = {}
-            legacy = False
-            for name, saved in raw.items():
-                host, address = (
-                    saved if isinstance(saved, list) and len(saved) == 2 else (saved, "")
-                )
-                if not isinstance(host, str) or not isinstance(address, str):
-                    continue
-                if not address:
-                    legacy = True
-                    address = registrations.get(str(name), "")
-                if address:
-                    records[str(name)] = (host, address)
-            if legacy:
-                atomic_write_text(path, json.dumps(records, indent=2))
+        with exclusive_file_lock(path.with_suffix(".lock"), timeout=HOSTS_LOCK_TIMEOUT):
+            found = _observations(path)
+            if all(address for _host, address in found.values()):
+                return found
+            try:
+                registry = _machines(_checked_registry())
+            except MachineError:
+                return _bound(found, [])
+            records = _bound(found, registry)
+            atomic_write_text(path, json.dumps(records, indent=2))
             return records
-    except (OSError, ValueError):
+    except (OSError, MachineError):
         return {}
-
-
-def _saved_hosts() -> dict[str, str]:
-    """Return the host names :func:`note_host` saved ({} when none or unreadable)."""
-    return {name: host for name, (host, _address) in _saved_records().items()}
 
 
 _hosts: dict[str, tuple[str, str]] = {}
 # Machines whose host name is known in memory only (its save failed): the
 # next observation of the same name saves it again.
 _unsaved_hosts: set[str] = set()
+_hosts_lock = threading.RLock()
 
 
-def _remember_hosts(records: dict[str, tuple[str, str]]) -> None:
-    """Take the (host, address) of every name of *records* into memory."""
-    _hosts.update(records)
+def _remember_hosts(records: dict[str, tuple[str, str]], written: str = "") -> None:
+    """Take into memory the *records* that the hosts file holds.
+
+    *written* is the name whose record the caller has just saved
+    there: it is unsaved no longer.  Any other name that is marked
+    unsaved keeps the record that memory has, which is newer than the
+    file's, and its mark: the save of another name does not stand
+    for the one it is still owed.
+    """
+    locked_call(_hosts_lock, _take_hosts, records, written)
+
+
+def _take_hosts(records: dict[str, tuple[str, str]], written: str) -> None:
+    """Do what :func:`_remember_hosts` says, under the lock of the remembered hosts."""
+    for name, record in records.items():
+        if name == written or name not in _unsaved_hosts:
+            _hosts[name] = record
+    _unsaved_hosts.discard(written)
+
+
+def _take_unsaved_host(name: str, record: tuple[str, str]) -> None:
+    """Take into memory a *record* that the hosts file did not take (under the lock)."""
+    _hosts[name] = record
+    _unsaved_hosts.add(name)
+
+
+def _host_is_saved(name: str, record: tuple[str, str]) -> bool:
+    """Whether memory holds *record* for *name* as saved (under the lock): one look at both."""
+    return _hosts.get(name) == record and name not in _unsaved_hosts
 
 
 _remember_hosts(_saved_records())
@@ -2347,11 +3743,11 @@ def _host_of(machine: Machine) -> str:
     return host if address and address == machine.address() else ""
 
 
-def _registered_elsewhere(machine: Machine) -> bool:
-    """Whether the registry holds *machine*'s name for another address than *machine*'s."""
+def _registered_elsewhere(machine: Machine, registry: list[Machine]) -> bool:
+    """Whether *registry* holds *machine*'s name for another address than *machine*'s."""
     address = machine.address()
     return bool(address) and any(
-        other.name == machine.name and other.address() != address for other in load_machines()
+        other.name == machine.name and other.address() != address for other in registry
     )
 
 
@@ -2374,25 +3770,30 @@ def note_host(machine: Machine, host: Any) -> None:
     for another address (the history reply of a registration replaced
     meanwhile) is dropped, under the same file lock: it would put the
     previous daemon's host name over the one the new daemon gave.
+
+    A hosts file or a registry that cannot be read, or holds
+    something else than what it is read for, is not taken for an
+    empty one: nothing is written over the names of the one, and no
+    name is bound to or dropped for the other (:func:`_bound`).  The
+    name waits in memory, as when the file is busy.
     """
     if not (isinstance(host, str) and host):
         return
     name, record = machine.name, (host, machine.address())
-    if _hosts.get(name) == record and name not in _unsaved_hosts:
+    if locked_call(_hosts_lock, _host_is_saved, name, record):
         return
     path = machine_home() / HOSTS_FILE
     try:
         with exclusive_file_lock(path.with_suffix(".lock"), timeout=HOSTS_LOCK_TIMEOUT):
-            if _registered_elsewhere(machine):
+            registry = _machines(_checked_registry())
+            if _registered_elsewhere(machine, registry):
                 return
-            records = {**_saved_records(locked=True), name: record}
+            records = {**_bound(_observations(path), registry), name: record}
             atomic_write_text(path, json.dumps(records, indent=2))
-            _remember_hosts(records)
-        _unsaved_hosts.discard(name)
-    except OSError:
+            _remember_hosts(records, name)
+    except (OSError, MachineError):
         # Known in memory, but the next identical observation retries the save.
-        _remember_hosts({name: record})
-        _unsaved_hosts.add(name)
+        locked_call(_hosts_lock, _take_unsaved_host, name, record)
 
 
 def machine_on_host(host: str, machines: list[Machine]) -> Machine | None:
@@ -2435,10 +3836,10 @@ def label_synced_rows(sessions: list[dict[str, Any]], machines: list[Machine]) -
     process has heard the new daemon), unless this process's own is
     the one not saved yet.
     """
-    for name, (host, address) in _saved_records().items():
+    for name, record in _saved_records().items():
         remembered = _hosts.get(name)
-        if remembered is None or (remembered[1] != address and name not in _unsaved_hosts):
-            _remember_hosts({name: (host, address)})
+        if remembered is None or remembered[1] != record[1]:
+            _remember_hosts({name: record})
     for session in sessions:
         machine = machine_on_host(str(session.pop("origin", "") or ""), machines)
         if machine is not None:
@@ -2552,9 +3953,9 @@ HISTORY_FANOUT_WAIT = 2.0
 """Seconds a history reply waits for the registered machines' pages.
 
 A machine that has not answered by then (its link is being dialled
-again after a failure, an SSH port-forward is opening, the network to
-it is slow) contributes the page it last answered with, as a machine
-that does not answer does (:func:`_fetch_quietly`), and the reply
+again after a failure, the network to it is slow) contributes the
+page it last answered with, as a machine that does not answer does
+(:func:`_fetch_quietly`), and the reply
 goes out: the CHATS rows of this daemon and of the machines that did
 answer are not held back for it.  Its fetch runs on, and when the
 page it brings differs from the one served in its place, the reply's

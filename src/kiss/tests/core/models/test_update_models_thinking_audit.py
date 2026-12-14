@@ -98,20 +98,25 @@ class TestCatalogAliasesFrozen:
                 assert data[alias].get("thinking") == level
                 assert data[alias].get("alias_of") == base
 
-    def test_no_stray_max_aliases_on_openai_models(self) -> None:
-        """The Moonshot-only ``-max`` suffix must never appear on OpenAI keys."""
+    def test_max_aliases_on_openai_models_top_the_openai_ladder(self) -> None:
+        """An OpenAI ``-max`` alias sits on ``low`` … ``xhigh``, never on the Moonshot ladder.
+
+        OpenAI's own API takes ``max`` over ``/v1/responses`` only, so a direct base
+        that has the alias is flagged for that route.
+        """
         data = _catalog()
-        for name in data:
-            if not name.endswith("-max"):
-                continue
-            base = name.removesuffix("-max")
-            # An OpenAI base would never carry a -max alias because the
-            # OpenAI ladder tops out at xhigh.
-            if base in data and base.startswith(("gpt-", "o1", "o3", "o4")):
-                pytest.fail(
-                    f"OpenAI-family base {base!r} has a -max alias; "
-                    "Moonshot scale mistakenly applied?"
-                )
+        openai = ("gpt-", "o1", "o3", "o4", "openrouter/openai/", "openrouter/~openai/")
+        bases = [
+            entry["alias_of"]
+            for name, entry in data.items()
+            if name.endswith("-max") and entry.get("alias_of", "").startswith(openai)
+        ]
+        assert "gpt-6.3-astra" in bases and "openrouter/openai/gpt-6.3-astra" in bases
+        for base in bases:
+            for level in ("low", "medium", "high", "xhigh"):
+                assert data.get(f"{base}-{level}", {}).get("alias_of") == base, (base, level)
+            if not base.startswith("openrouter/"):
+                assert data[base].get("use_responses_api") is True, base
 
     def test_no_stray_xhigh_aliases_on_moonshot_models(self) -> None:
         """The OpenAI-only ``-xhigh`` suffix must never appear on Moonshot keys."""

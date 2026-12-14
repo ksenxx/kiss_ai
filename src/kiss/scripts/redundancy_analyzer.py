@@ -28,6 +28,7 @@ Two sources of coverage are merged per test method:
 import os
 import re
 import sys
+from collections import Counter
 from collections.abc import Iterable
 
 import coverage
@@ -157,12 +158,13 @@ def analyze_redundancy(
 ) -> list[str]:
     """Return a sorted list of test method names safe to remove.
 
-    Uses a greedy algorithm: at each step, the method with the
-    smallest coverage-item set whose every item is still covered by
-    another remaining method is removed.  Iteration terminates when no
-    such method exists, guaranteeing that every coverage item
-    originally exercised by some test method is still exercised after
-    deletion.
+    Uses a greedy algorithm: the methods are visited smallest
+    coverage-item set first (then by name), and one whose every item
+    is still covered by another remaining method is removed.  A removal
+    only lowers how often an item is covered, so a method that is
+    needed when its turn comes stays needed and one pass decides them
+    all, guaranteeing that every coverage item originally exercised by
+    some test method is still exercised after deletion.
 
     Parameters
     ----------
@@ -178,33 +180,20 @@ def analyze_redundancy(
         for test, items in _load_lcov_method_items(lcov_files).items():
             method_items.setdefault(test, set()).update(items)
 
-    # The remaining methods that cover each item: a removed one is taken out.
-    item_to_methods: dict[CoverageItem, set[str]] = {}
-    for method, items in method_items.items():
-        for item in items:
-            item_to_methods.setdefault(item, set()).add(method)
-
-    remaining = set(method_items)
+    # How many of the remaining methods cover each item: a removed one is counted out.
+    covering = Counter(item for items in method_items.values() for item in items)
     redundant: list[str] = []
-    while True:
-        candidates = [
-            method
-            for method in sorted(remaining)
-            if all(len(item_to_methods[item]) >= 2 for item in method_items[method])
-        ]
-        if not candidates:
-            break
-        victim = min(candidates, key=lambda m: len(method_items[m]))
-        remaining.discard(victim)
-        redundant.append(victim)
-        for item in method_items[victim]:
-            item_to_methods[item].discard(victim)
+    for _, method in sorted((len(items), method) for method, items in method_items.items()):
+        if all(covering[item] >= 2 for item in method_items[method]):
+            redundant.append(method)
+            covering.subtract(method_items[method])
+    redundant.sort()
 
     print(f"Total test methods: {len(method_items)}")
     print(f"Redundant (safe to remove): {len(redundant)}")
-    for t in sorted(redundant):  # pragma: no branch
+    for t in redundant:  # pragma: no branch
         print(f"  REDUNDANT: {t}")
-    return sorted(redundant)
+    return redundant
 
 
 def _main(argv: list[str]) -> None:

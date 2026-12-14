@@ -39,7 +39,10 @@ class MachineStream:
     """One socket to the daemon of a remote machine and the thread relaying its frames.
 
     Attributes:
-        machine: The machine the stream talks to.
+        machine: The machine the stream talks to, as its link dialled
+            it: an entry that an older version wrote has its key (and
+            the URL it is dialled at from then on) once that dial has
+            enrolled it, as the registry has.
         lock: Guards the subclass's bookkeeping and ``retired``.  An
             ``RLock``: the relay thread takes it per frame, so a
             holder pauses relaying and can still route its own
@@ -47,6 +50,11 @@ class MachineStream:
             frame and a command).
         retired: Set (under ``lock``) once the owner took the stream
             out of service; frames still in flight are dropped.
+        registered: Set by the owner once it has decided whether the
+            stream is the one in service (``retired`` says so by then),
+            and by :meth:`close`.  No frame is relayed before: of two
+            streams dialled at once for one place the machine sends
+            both the same frames, and the one that loses it relays none.
     """
 
     def __init__(self, machine: Machine, owner: Any, name: str) -> None:
@@ -56,17 +64,20 @@ class MachineStream:
         subclass's attributes as soon as it starts.
 
         Raises:
-            MachineError: When the machine is unreachable or rejects the
-                password, or the relay thread cannot start (the socket
-                is closed then).
+            MachineError: When the machine is unreachable or refuses
+                this machine's link, or the relay thread cannot start
+                (the socket is closed then).
         """
         self.machine = machine
         self.lock = threading.RLock()
         self.retired = False
+        self.registered = threading.Event()
         self._owner = owner
         self._closed = False
         self._host = StreamHost(self.send)
-        self._ws: ClientConnection = link_for(machine).open_connection()
+        link = link_for(machine)
+        self._ws: ClientConnection = link.open_connection()
+        self.machine = link.machine
         self._thread = threading.Thread(target=self._relay, name=name, daemon=True)
         try:
             self._thread.start()
@@ -96,14 +107,8 @@ class MachineStream:
                 accept the command in time or the write could not start
                 (the socket is closed then: a failed send ends the stream).
         """
-        frame = self._frame(cmd)
-        # The machine's daemon checks the password on every frame of a
-        # password-authenticated peer (an SSH machine's stream is
-        # certificate-authenticated and sends none).
-        if self.machine.password:
-            frame["password"] = self.machine.password
         try:
-            local_endpoint.send(self._ws, json.dumps(frame), timeout=REQUEST_TIMEOUT)
+            local_endpoint.send(self._ws, json.dumps(self._frame(cmd)), timeout=REQUEST_TIMEOUT)
         except (ConnectionClosed, OSError) as exc:
             raise MachineError(f"{self.machine.name}: the connection is lost: {exc}") from exc
         except RuntimeError as exc:  # thread exhaustion: the write's helper thread did not start
@@ -113,6 +118,7 @@ class MachineStream:
     def close(self) -> None:
         """Close the socket; the relay thread then ends without an error."""
         self._closed = True
+        self.registered.set()
         self._close_socket()
 
     def _close_socket(self) -> None:
@@ -126,6 +132,8 @@ class MachineStream:
 
         Except a frame the stream's host takes: the machine's daemon
         asking for this machine's browser, which no page is to see.
+        The first frame waits for the owner's decision on the stream
+        (``registered``).
 
         The socket goes with the relay, whatever ended it: a stream
         reported lost because a frame's delivery raised must not keep
@@ -147,6 +155,7 @@ class MachineStream:
                     and isinstance(whole[0], dict)
                     and not self._host.handle(whole[0])
                 ):
+                    self.registered.wait()
                     self._relay_frame(whole[0], whole[1])
         except (ConnectionClosed, OSError) as exc:
             if not self._closed:

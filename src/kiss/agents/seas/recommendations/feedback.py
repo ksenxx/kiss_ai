@@ -1,0 +1,175 @@
+# Author: Koushik Sen (ksen@berkeley.edu)
+# Contributors:
+# Koushik Sen (ksen@berkeley.edu)
+# add your name here
+"""What the user did with the suggestions of ``/recommendations``.
+
+``<home>/recommendation_feedback.json`` keeps two records, the newest
+entry last in each:
+
+* ``lists``: the lists the agent stored lately, ``{"at": epoch seconds,
+  "tasks": [sentence, ...]}``;
+* ``clicks``: the suggestions the user clicked in the sidebar,
+  ``{"at": epoch seconds, "task": sentence, "position": 3, "shown": 18}``
+  (the row's place in the list on show and that list's length), one
+  entry per sentence.
+
+``save_recommendations`` records a list (:func:`record_list`) and the
+daemon's ``recommendationClicked`` command a click
+(:func:`record_click`); the next run reads both through the agent's
+``clicked_recommendations`` tool and suggests more of what the user
+picks.  The writers may be different processes (a scheduled run, the
+daemon), so every change is made under an inter-process lock.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from operator import itemgetter
+from pathlib import Path
+from typing import Any
+
+from kiss.core.config import kiss_home
+from kiss.core.file_lock import exclusive_file_lock
+from kiss.core.utils import atomic_write_text
+
+MAX_LISTS = 12
+"""Lists kept: three days of the 6-hourly runs."""
+
+MAX_CLICKS = 100
+"""Clicks kept (the newest)."""
+
+LOCK_TIMEOUT = 10.0
+"""Most seconds a writer waits for another one."""
+
+
+def feedback_file() -> Path:
+    """Path of the record: ``<home>/recommendation_feedback.json``."""
+    return kiss_home() / "recommendation_feedback.json"
+
+
+def load_feedback() -> dict[str, list[dict[str, Any]]]:
+    """Return the recorded lists and clicks.
+
+    Returns:
+        ``{"lists": [...], "clicks": [...]}`` as the module docstring
+        describes them, the newest entry last; both empty when nothing
+        is recorded yet or the file is unreadable.
+    """
+    feedback = _read()
+    feedback["lists"] = feedback["lists"][-MAX_LISTS:]
+    return feedback
+
+
+def _read() -> dict[str, list[dict[str, Any]]]:
+    """The record as the file holds it: :func:`load_feedback` with the list kept in
+    reserve (see :func:`_save`), for a writer to change and save."""
+    try:
+        data = json.loads(feedback_file().read_text(encoding="utf-8"))
+        return {
+            "lists": [
+                {"at": float(entry["at"]), "tasks": [str(task) for task in entry["tasks"]]}
+                for entry in data["lists"]
+            ],
+            "clicks": [
+                {
+                    "at": float(entry["at"]),
+                    "task": str(entry["task"]),
+                    "position": int(entry["position"]),
+                    "shown": int(entry["shown"]),
+                }
+                for entry in data["clicks"]
+            ],
+        }
+    except (OSError, ValueError, TypeError, KeyError):
+        return {"lists": [], "clicks": []}
+
+
+def _save(feedback: dict[str, list[dict[str, Any]]]) -> None:
+    """Write *feedback*, keeping the newest lists and clicks.
+
+    One list more than :data:`MAX_LISTS` is kept: the list that a newly recorded
+    one pushed out of what :func:`load_feedback` returns comes back when the new
+    one leaves the record again (:func:`forget_list`).
+    """
+    kept = {
+        "lists": feedback["lists"][-MAX_LISTS - 1 :],
+        "clicks": feedback["clicks"][-MAX_CLICKS:],
+    }
+    atomic_write_text(feedback_file(), json.dumps(kept, indent=2))
+
+
+def _lock() -> Any:
+    """The inter-process lock every change of the record is made under."""
+    return exclusive_file_lock(feedback_file().with_suffix(".lock"), timeout=LOCK_TIMEOUT)
+
+
+def record_list(tasks: list[str]) -> float:
+    """Record the suggestions *tasks* as the list the agent stores now.
+
+    Called before the list is published, so that a list on show is
+    always in the record.  The list is dated once the record is this
+    writer's: the lists are dated in the order they are recorded, and a
+    task the user started while this call waited for another writer is
+    older than the list, which was not on show yet.
+
+    Returns:
+        The time the list is recorded with (epoch seconds).
+    """
+    with _lock():
+        feedback = _read()
+        at = time.time()
+        feedback["lists"].append({"at": at, "tasks": tasks})
+        _save(feedback)
+    return at
+
+
+def forget_list(at: float) -> None:
+    """Drop the list recorded last, at *at*: it could not be published, so it was never on show.
+
+    Left in the record, it counted as shown, and the list before it as replaced.
+    The lists recorded before it are the record again, the oldest of them too:
+    dropped when the new list was recorded, it was lost for a list never shown.
+    """
+    with _lock():
+        feedback = _read()
+        if feedback["lists"] and feedback["lists"][-1]["at"] == at:
+            del feedback["lists"][-1]
+            _save(feedback)
+
+
+def record_click(task: str, position: int, shown: int, stored: list[str], at: float) -> bool:
+    """Record that the user clicked the suggestion *task*.
+
+    The record is read back to the model, so it only takes a sentence
+    the agent wrote: one of the list stored now or of a recorded list
+    (the panel may still show the list before the latest run).  A
+    sentence clicked again keeps one entry, the latest by the time of
+    the click, and the clicks stay in the order they were made in: a
+    click may wait for another writer behind clicks made after it.
+
+    Args:
+        task: The clicked sentence.
+        position: Its place in the list the panel showed, from 1.
+        shown: How many suggestions that list held.
+        stored: The suggestions stored now
+            (``load_recommendations()["tasks"]``).
+        at: When the user clicked (epoch seconds), as the caller read it
+            before this call waits for another writer: a task the user
+            sends meanwhile started after the click.
+
+    Returns:
+        Whether the click was recorded.
+    """
+    with _lock():
+        feedback = _read()
+        recorded = feedback["lists"][-MAX_LISTS:]
+        if task not in stored and not any(task in entry["tasks"] for entry in recorded):
+            return False
+        if not any(click["task"] == task and click["at"] > at for click in feedback["clicks"]):
+            clicks = [click for click in feedback["clicks"] if click["task"] != task]
+            clicks.append({"at": at, "task": task, "position": position, "shown": shown})
+            feedback["clicks"] = sorted(clicks, key=itemgetter("at"))
+            _save(feedback)
+    return True

@@ -48,7 +48,7 @@ from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
-from kiss.agents.sorcar.skills import _FRONTMATTER_RE
+from kiss.agents.sorcar.skills import _MAX_FRONTMATTER_CHARS, _frontmatter_block
 
 SEVERITIES = ("critical", "high", "medium", "low", "info")
 """Finding severities, most severe first."""
@@ -439,11 +439,6 @@ skill's own file names), ``oversized-frontmatter``, ``unicode-tags``,
 ``disguised-file``, ``archive-file``, ``unreadable-file`` and
 ``media-not-read``."""
 
-# The YAML between the ``---`` lines of a real SKILL.md is a few hundred
-# bytes; the skill loader parses it at every start of the agent, and
-# hostile YAML of this size already takes it about a second.
-_MAX_FRONTMATTER_CHARS = 16 * 1024
-
 _PROSE_SUFFIXES = frozenset({".md", ".markdown", ".mdx", ".txt", ".rst"})
 # Names that promise text a person can read: an archive under one of them is disguised.
 _TEXT_SUFFIXES = _PROSE_SUFFIXES | {
@@ -534,9 +529,16 @@ def _line(text: str, position: int) -> int:
 
 
 def _frontmatter_findings(name: str, text: str) -> list[Finding]:
-    """Return the finding about the frontmatter of the file *name*, when its *text* has too much."""
-    block = _FRONTMATTER_RE.match(text)
-    if block is None or block.end() <= _MAX_FRONTMATTER_CHARS:
+    """Return the finding about the frontmatter of the file *name*, when its *text* has too much.
+
+    Too much is what the skill loader takes for no metadata
+    (:func:`~kiss.agents.sorcar.skills.parse_frontmatter`), which
+    parses the block at every start of the agent: the same YAML, in a
+    text whose line endings are unified as the loader's read unifies
+    them, over the same number of characters.
+    """
+    block = _frontmatter_block(text.replace("\r\n", "\n").replace("\r", "\n"))
+    if block is None or len(block.group(1)) <= _MAX_FRONTMATTER_CHARS:
         return []
     return [Finding(
         "high", "oversized-frontmatter",
@@ -715,6 +717,9 @@ def _pattern_findings(name: str, text: str, rules: tuple[Rule, ...], what: str) 
     store = upload = 0
     number = 1
     for line in readable.split("\n"):
+        if not line:  # nothing matches an empty line, and a file may be millions of them
+            number += 1
+            continue
         for rule in pending[:]:
             match = _matches(rule, line)
             if match:

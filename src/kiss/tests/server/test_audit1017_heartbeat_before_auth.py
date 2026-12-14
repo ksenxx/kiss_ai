@@ -18,11 +18,11 @@ Two fixes, each with its own test against real sockets:
 
 * the daemon heartbeats only sockets the printer has registered,
   which happens after ``auth_ok`` is written (a real in-process daemon
-  with a 50 ms watchdog, a raw socket that waits several ticks before
-  sending ``auth``);
-* both clients skip heartbeats while waiting for the ``auth`` answer,
-  so an older daemon that still heartbeats early is handled too (a
-  stand-in daemon that answers ``auth`` with two heartbeats first),
+  with a 50 ms watchdog, a raw socket of a registered machine that
+  waits several ticks before it opens its link's handshake);
+* both clients skip heartbeats while waiting for an answer of the
+  handshake, so a daemon that heartbeats early is handled too (a
+  stand-in daemon that sends two heartbeats ahead of each answer),
   and the auth deadline still bounds a peer that sends nothing else.
 """
 
@@ -31,9 +31,10 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
-import ssl
 import tempfile
+import threading
 import time
+from functools import partial
 from pathlib import Path
 from unittest import IsolatedAsyncioTestCase, TestCase
 
@@ -43,40 +44,80 @@ from websockets.sync.client import connect as ws_connect
 
 import kiss.agents.sorcar.local_endpoint as local_endpoint
 import kiss.agents.sorcar.machines as mach
+import kiss.server.web_server as web_server
+from kiss.agents.sorcar import machine_channel
+from kiss.core import pqc
+from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.local_ws import fake_daemon
-from kiss.tests.server.test_machine_link_idle_heartbeats import (
-    WATCHDOG_INTERVAL,
-    TestMachineLinkIdleHeartbeats,
-)
+from kiss.tests.persistence_helpers import close_db
+from kiss.tests.server.parallel_agent_harness import IsolatedKissHome, override_attribute
+
+WATCHDOG_INTERVAL = 0.05
+_HEARTBEAT = json.dumps({"type": "heartbeat"})
 
 
 class TestDaemonHeartbeatsOnlyAuthenticatedSockets(TestCase):
     """The real daemon (50 ms watchdog) sends no heartbeat before ``auth_ok``."""
 
     def setUp(self) -> None:
-        self.daemon = TestMachineLinkIdleHeartbeats("test_idle_link_survives_many_heartbeats")
-        self.daemon.setUp()
+        home = IsolatedKissHome(prefix="kiss-hb-daemon-")
+        self.addCleanup(home.cleanup)
+        self.addCleanup(close_db)
+        # The watchdog reads the module constant on every tick.
+        override_attribute(self, web_server, "TUNNEL_CHECK_INTERVAL", WATCHDOG_INTERVAL)
+        # Port 0: the OS picks one, which the endpoint file then names.
+        self.endpoint_file = home.tmpdir / local_endpoint.LOCAL_ENDPOINT_FILE
+        self.server = RemoteAccessServer(
+            host="127.0.0.1", port=0, work_dir=str(home.repo),
+            url_file=home.tmpdir / "remote-url.json", local_endpoint_file=self.endpoint_file,
+            scheduler=False,
+        )
+        self.loop = asyncio.new_event_loop()
+        self.loop_thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+        self.loop_thread.start()
+        self.addCleanup(self._stop_daemon)
+        asyncio.run_coroutine_threadsafe(self.server.start_async(), self.loop).result(60)
 
-    def tearDown(self) -> None:
-        self.daemon.tearDown()
+    def _stop_daemon(self) -> None:
+        try:
+            asyncio.run_coroutine_threadsafe(self.server.stop_async(), self.loop).result(60)
+        finally:
+            self.loop.call_soon_threadsafe(self.loop.stop)
+            self.loop_thread.join(timeout=30)
+            self.loop.close()
 
     def test_first_frame_after_a_late_auth_is_auth_ok(self) -> None:
-        """Several watchdog ticks pass before ``auth``; ``auth_ok`` still comes first."""
-        machine = self.daemon.machine
-        ctx = ssl.create_default_context(cafile=str(machine.cert_file()))
-        ctx.check_hostname = False
-        with ws_connect(mach.ws_url(machine.url), ssl=ctx, max_queue=None) as ws:
+        """Several watchdog ticks pass before ``auth``; the handshake's answers still come first.
+
+        The socket is a registered machine's link, dialled by hand:
+        the daemon's answer to its hello is the first frame, the
+        ``auth_ok`` the first sealed one.
+        """
+        key = pqc.new_sign_key()
+        mach.save_machines([mach.Machine("late", url="", key=machine_channel.encoded(key.public))])
+        endpoint = local_endpoint.read_endpoint(self.endpoint_file)
+        assert endpoint is not None
+        ctx = local_endpoint.client_ssl_context(endpoint)
+        with ws_connect(endpoint.url, ssl=ctx, max_queue=None) as ws:
             time.sleep(WATCHDOG_INTERVAL * 8)
-            ws.send(json.dumps({"type": "auth", "link": True, "password": ""}))
-            first = json.loads(ws.recv(timeout=5))
+            hello, kem = machine_channel.new_hello("late", key.public)
+            ws.send(json.dumps({"type": "auth", "machine": hello.fields()}))
+            answer = json.loads(ws.recv(timeout=5))
+            self.assertEqual(answer.get("type"), machine_channel.ANSWER_TYPE, answer)
+            session, _ = machine_channel.accept(hello, kem, answer, None)
+            channel = session.channel(client=True)
+            finish = machine_channel.finish(session, key, role={"link": True})
+            ws.send(channel.seal(json.dumps(finish)))
+            first = json.loads(channel.open(ws.recv(timeout=5)))
             self.assertEqual(first.get("type"), "auth_ok", first)
-            # Once authenticated the socket does get the watchdog's
+            # Once admitted the socket does get the watchdog's
             # heartbeats (the browser transport's proof of life); other
             # broadcasts (the periodic ``update_available``) may come first.
             deadline = time.monotonic() + 5
             frame: dict = {}
             while frame != {"type": "heartbeat"}:
-                frame = json.loads(ws.recv(timeout=max(deadline - time.monotonic(), 0.01)))
+                sealed = ws.recv(timeout=max(deadline - time.monotonic(), 0.01))
+                frame = json.loads(channel.open(sealed))
             self.assertEqual(frame, {"type": "heartbeat"})
 
 
@@ -84,8 +125,8 @@ async def _legacy_daemon(ws: ServerConnection) -> None:
     """Answer ``auth`` like a pre-fix daemon whose watchdog ticked twice first."""
     first = json.loads(await ws.recv())
     assert first.get("type") == "auth", first
-    await ws.send(json.dumps({"type": "heartbeat"}))
-    await ws.send(json.dumps({"type": "heartbeat"}))
+    await ws.send(_HEARTBEAT)
+    await ws.send(_HEARTBEAT)
     await ws.send(json.dumps({"type": "auth_ok", "local": True}))
     async for message in ws:
         cmd = json.loads(message)
@@ -93,12 +134,37 @@ async def _legacy_daemon(ws: ServerConnection) -> None:
             await ws.send(json.dumps({"type": "pong", "generation": cmd.get("generation")}))
 
 
+async def _heartbeats_first_link_daemon(ws: ServerConnection, key: pqc.SignKey) -> None:
+    """Admit a machine's link like a daemon whose watchdog ticks twice ahead of each answer.
+
+    The daemon's end of the handshake of ``machine_channel``, signed
+    with *key*: the heartbeats ahead of its answer to the hello go out
+    in the clear, those ahead of its ``auth_ok`` sealed, as every
+    message is from that answer on.
+    """
+    hello = machine_channel.Hello.parse(json.loads(await ws.recv())["machine"])
+    answer, session = machine_channel.answer(hello, key)
+    channel = session.channel(client=False)
+    await ws.send(_HEARTBEAT)
+    await ws.send(_HEARTBEAT)
+    await ws.send(json.dumps(answer))
+    channel.open(await ws.recv())  # the machine's finish
+    await ws.send(channel.seal(_HEARTBEAT))
+    await ws.send(channel.seal(_HEARTBEAT))
+    await ws.send(channel.seal(json.dumps({"type": "auth_ok", "local": True})))
+    async for message in ws:
+        cmd = json.loads(channel.open(message))
+        if cmd.get("type") == "ping":
+            pong = {"type": "pong", "generation": cmd.get("generation")}
+            await ws.send(channel.seal(json.dumps(pong)))
+
+
 async def _heartbeats_only(ws: ServerConnection) -> None:
     """Never answer ``auth``: heartbeat until the client gives up."""
     await ws.recv()
     try:
         while True:
-            await ws.send(json.dumps({"type": "heartbeat"}))
+            await ws.send(_HEARTBEAT)
             await asyncio.sleep(0.02)
     except ConnectionClosed:
         return
@@ -109,7 +175,7 @@ async def _heartbeat_flood(ws: ServerConnection) -> None:
     await ws.recv()
     try:
         while True:
-            await ws.send(json.dumps({"type": "heartbeat"}))
+            await ws.send(_HEARTBEAT)
             await asyncio.sleep(0)
     except ConnectionClosed:
         return
@@ -145,12 +211,13 @@ def _connect_and_ping(endpoint_file: Path) -> object:
         ws.close()
 
 
-def _machine_for(endpoint_file: Path) -> tuple[mach.Machine, Path]:
-    """The stand-in daemon as a registered machine, with its pinned certificate."""
+def _machine_for(endpoint_file: Path, key: pqc.SignKey) -> tuple[mach.Machine, Path]:
+    """The stand-in daemon as a machine registered with *key*, with its pinned certificate."""
     endpoint = local_endpoint.read_endpoint(endpoint_file)
     assert endpoint is not None and endpoint.ca is not None
+    url = "https://" + endpoint.url[len("wss://"):-len("/ws")]
     return (
-        mach.Machine("legacy", url="https://" + endpoint.url[len("wss://"):-len("/ws")]),
+        mach.Machine("legacy", url=url, key=machine_channel.encoded(key.public)),
         Path(endpoint.ca),
     )
 
@@ -160,6 +227,7 @@ class TestClientsSkipHeartbeatsBeforeAuthOk(IsolatedAsyncioTestCase):
 
     def setUp(self) -> None:
         self.scratch = Path(tempfile.mkdtemp(prefix="kiss-hb-auth-"))
+        self.key = pqc.new_sign_key()
 
     def tearDown(self) -> None:
         shutil.rmtree(self.scratch, ignore_errors=True)
@@ -172,16 +240,18 @@ class TestClientsSkipHeartbeatsBeforeAuthOk(IsolatedAsyncioTestCase):
         self.assertEqual(reply, {"type": "pong", "generation": 7})
 
     async def test_machine_link_request_reaches_auth_ok(self) -> None:
-        """``MachineLink.request`` answers over a link whose ``auth_ok`` came late."""
-        async with fake_daemon(self.scratch, _legacy_daemon, answer_auth=False) as endpoint_file:
-            machine, ca_file = _machine_for(endpoint_file)
+        """``MachineLink.request`` answers over a link whose handshake's answers came late."""
+        daemon = partial(_heartbeats_first_link_daemon, key=self.key)
+        async with fake_daemon(self.scratch, daemon, answer_auth=False) as endpoint_file:
+            machine, ca_file = _machine_for(endpoint_file, self.key)
             link = mach.MachineLink(machine, cert_file=ca_file)
             try:
                 reply = await asyncio.to_thread(link.request, {"type": "ping"}, "pong", 5.0)
                 self.assertEqual(reply["type"], "pong")
                 self.assertEqual(link._health.retry_at, 0.0)
             finally:
-                link.close()
+                # Off the loop the stand-in serves on, which answers the close.
+                await asyncio.to_thread(link.close)
 
     async def test_the_auth_deadline_still_bounds_a_peer_that_only_heartbeats(self) -> None:
         """Heartbeats alone do not keep either client waiting past its budget."""
@@ -190,7 +260,7 @@ class TestClientsSkipHeartbeatsBeforeAuthOk(IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ConnectionError, "did not complete the local auth"):
                 await asyncio.to_thread(local_endpoint.connect, endpoint_file, open_timeout=0.5)
             self.assertLess(time.monotonic() - started, 5.0)
-            machine, ca_file = _machine_for(endpoint_file)
+            machine, ca_file = _machine_for(endpoint_file, self.key)
             link = mach.MachineLink(machine, cert_file=ca_file)
             started = time.monotonic()
             with self.assertRaisesRegex(mach.MachineError, "did not complete the handshake"):

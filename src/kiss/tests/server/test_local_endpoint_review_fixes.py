@@ -394,8 +394,13 @@ class TestEndpointFileHelpers(TestCase):
             "url": "http://127.0.0.1:1/ws", "token": "t" * 64, "ca": None, "pid": 1,
         }))
         self.assertIsNone(local_endpoint.read_endpoint(self.path))
-        with self.assertRaises(ConnectionError):
-            local_endpoint.connect(self.path, open_timeout=2.0)
+        # ``wait`` (the one connection ``daemon_client.run`` opens) reads the
+        # same record.  It differs only where Windows cannot open a file that
+        # is being replaced, which nothing here brings about without a
+        # stand-in for ``open``.
+        for wait in (False, True):
+            with self.assertRaises(ConnectionError):
+                local_endpoint.connect(self.path, open_timeout=2.0, wait=wait)
 
 
 def _upgrade_only_server(

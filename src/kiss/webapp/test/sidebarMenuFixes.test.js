@@ -38,6 +38,7 @@ const {
   key,
   byId,
   showSection,
+  showPane,
   ofType,
   all,
   makeRunner,
@@ -362,7 +363,7 @@ async function main() {
     );
     assert.strictEqual(list[list.length - 1].workDir, WD + '/sub');
     // The Source Control view follows too.
-    showSection(win, 'meta-scm');
+    showPane(win, 'meta-scm-tab');
     const st = ofType(posted, 'gitStatus');
     assert.strictEqual(st[st.length - 1].workDir, WD + '/sub');
     // The default folder changes on another surface (the daemon's
@@ -374,7 +375,7 @@ async function main() {
     win._testApi.createNewTab();
     const st3 = ofType(posted, 'gitStatus');
     assert.strictEqual(st3[st3.length - 1].workDir, '/elsewhere');
-    showSection(win, 'meta-explorer');
+    showPane(win, 'meta-explorer-tab');
     list = ofType(posted, 'listDir').filter(
       m => !String(m.token).startsWith('picker:'),
     );
@@ -786,6 +787,30 @@ async function main() {
     assert.ok(
       !contentMenuOpen(),
       'BUG: the content context menu stayed open under the native menu',
+    );
+    // The open menu keeps the keyboard when a task ends: the composer
+    // took the focus, so Enter submitted its draft instead of running
+    // the menu's item.  A focus the user asks for (a voice wake, the
+    // daemon's focusInput) closes the menu, whose keys it would take.
+    rightClick(win, view);
+    const item = win.document.activeElement;
+    assert.ok(item.matches('.sorcar-ctx-item'), 'a menu item has the focus');
+    send(win, {
+      type: 'task_done',
+      tabId: win._testApi.getActiveTabId(),
+      startTs: 1,
+      endTs: 2,
+    });
+    assert.strictEqual(
+      win.document.activeElement,
+      item,
+      'BUG: the composer took the keys of the open content menu',
+    );
+    send(win, {type: 'focusInput'});
+    assert.strictEqual(win.document.activeElement, byId(win, 'task-input'));
+    assert.ok(
+      !contentMenuOpen(),
+      'BUG: the menu stayed open without the focus',
     );
   });
 

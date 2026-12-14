@@ -580,6 +580,10 @@ def test_main_discovers_new_model_and_writes_level_aliases(
     """Full main() flow: a newly-fetched model with thinking=high must land
     in MODEL_INFO.json together with its ``-low``/``-medium``/``-high``
     aliases (this exact flow produced only the bare entry before the fix).
+
+    The direct model's level is its probe's; the OpenRouter OpenAI slug's
+    probe is gated (``thinking`` None), and its ladder is the one the
+    listing names (``efforts``).
     """
     target = tmp_path / "MODEL_INFO.json"
     target.write_text("{}\n")
@@ -594,6 +598,7 @@ def test_main_discovers_new_model_and_writes_level_aliases(
             "input_price_per_1M": 5.0,
             "output_price_per_1M": 30.0,
             "source": "openrouter",
+            "efforts": ["high", "medium", "low"],
         }
     }
     monkeypatch.setattr(mod, "fetch_openrouter", lambda verbose=False: dict(openrouter))
@@ -604,7 +609,8 @@ def test_main_discovers_new_model_and_writes_level_aliases(
     monkeypatch.setattr(mod, "get_current_model_info", lambda: {})
 
     def probe(name: str, verbose: bool = False, decisions: bool = False) -> dict[str, object]:
-        return {"gen": True, "emb": False, "fc": True, "thinking": "high"}
+        level = None if name.startswith("openrouter/") else "high"
+        return {"gen": True, "emb": False, "fc": True, "thinking": level}
 
     monkeypatch.setattr(mod, "test_model_capabilities", probe)
     monkeypatch.setattr(sys, "argv", ["update_models.py"])
@@ -639,6 +645,12 @@ def test_bundled_catalog_ships_gpt_5_6_sol_level_aliases() -> None:
         assert name in data, f"{name} missing from bundled catalog"
         assert data[name]["thinking"] == level
         assert data[name]["alias_of"] == "gpt-5.6-sol"
+    # GPT-5.6 and the GPT-6 family also take ``max``, direct and through
+    # OpenRouter; gpt-5.5 and the GPT ids on Bedrock stop at ``xhigh``.
+    for base in ("gpt-5.6-sol", "gpt-6.3-astra", "openrouter/openai/gpt-6.3-astra"):
+        assert (data[f"{base}-max"]["thinking"], data[f"{base}-max"]["alias_of"]) == ("max", base)
+    for base in ("gpt-5.5", "openrouter/openai/gpt-5.5", "bedrock/us.openai.gpt-6-astra"):
+        assert f"{base}-xhigh" in data and f"{base}-max" not in data
     assert not mod._has_thinking_normalization_changes(data), (
         "Bundled catalog must be fully normalized"
     )

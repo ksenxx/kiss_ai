@@ -4,9 +4,10 @@
 # add your name here
 """End-to-end tests for the Hermes-style cron automations (cron_agent).
 
-Everything runs against the real JSON job store under an isolated
-``KISS_HOME`` — no mocks or test doubles (``monkeypatch`` is used
-only to isolate environment variables, ``sys.argv``, and the
+Everything runs against the real job store (the ``cron`` table of
+``history.db``) of an isolated ``KISS_HOME`` — no mocks or test
+doubles (``monkeypatch`` is used only to isolate environment
+variables, the history database's path, ``sys.argv``, and the
 module-level daemon-socket default between tests, and to capture the
 daemon submission a prompt job would perform).  A real LLM run of a
 prompt job needs a live kiss-web daemon and LLM endpoint, which are
@@ -25,10 +26,13 @@ import contextlib
 import json
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
+import tracemalloc
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from types import FrameType
@@ -41,7 +45,6 @@ from websockets.sync.server import ServerConnection
 from kiss.agents.seas.base.base_sea import ChannelSea
 from kiss.agents.sorcar import cron_agent
 from kiss.agents.sorcar.cron_agent import (
-    SCHEDULE_TZ,
     compute_next_run,
     cron_job,
     is_one_shot,
@@ -59,7 +62,8 @@ from kiss.tests.agents.sorcar.test_audit0903_stop_timeout_lost_result import (
     _StopKillDaemon,
 )
 from kiss.tests.conftest import posix_only
-from kiss.tests.server.pause import Pause
+from kiss.tests.persistence_helpers import use_home
+from kiss.tests.server.pause import Pause, Pauses
 
 
 @pytest.fixture(autouse=True)
@@ -69,14 +73,51 @@ def _isolated_kiss_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path
     Also resets the module-level daemon endpoint default so a scheduler
     started by one test cannot redirect another test's prompt jobs.
     """
-    monkeypatch.setenv("KISS_HOME", str(tmp_path))
+    use_home(monkeypatch, tmp_path)
     monkeypatch.setattr(cron_agent, "_daemon_endpoint_file", None)
     return tmp_path
 
 
+def _stored_jobs(home: Path) -> list[dict[str, Any]]:
+    """Return the job records in the ``cron`` table of *home*'s ``history.db``, oldest first.
+
+    Read through a connection of the test's own, so that where the jobs
+    are kept is not taken on trust from the store functions.
+    """
+    with contextlib.closing(sqlite3.connect(home / "history.db")) as db:
+        return [json.loads(row[0]) for row in db.execute("SELECT job FROM cron ORDER BY rowid")]
+
+
+PACIFIC = "PST8PDT,M3.2.0,M11.1.0"
+"""Pacific time as a POSIX ``TZ`` rule, which needs no zone database on the machine."""
+
+
+def _set_machine_zone(patch: pytest.MonkeyPatch, zone: str) -> None:
+    """Make *zone* (a POSIX ``TZ`` value) the machine's local time zone."""
+    patch.setenv("TZ", zone)
+    time.tzset()
+
+
+@pytest.fixture
+def pacific_machine() -> Iterator[pytest.MonkeyPatch]:
+    """Run the test on a machine whose local time is Pacific; restore the zone afterwards.
+
+    Schedules are evaluated in the machine's local time, which the C
+    library reads from ``TZ`` (``time.tzset``: POSIX only, so the test
+    is skipped on Windows).  The yielded patch moves the machine to
+    another zone (:func:`_set_machine_zone`).
+    """
+    if not hasattr(time, "tzset"):
+        pytest.skip("POSIX-only: time.tzset")
+    with pytest.MonkeyPatch.context() as patch:
+        _set_machine_zone(patch, PACIFIC)
+        yield patch
+    time.tzset()
+
+
 def _ts(year: int, month: int, day: int, hour: int = 0, minute: int = 0) -> float:
-    """Return the epoch timestamp of a Pacific-time (schedule-time) datetime."""
-    return datetime(year, month, day, hour, minute, tzinfo=SCHEDULE_TZ).timestamp()
+    """Return the epoch timestamp of a local-time (schedule-time) datetime."""
+    return datetime(year, month, day, hour, minute).timestamp()
 
 
 def _utc(year: int, month: int, day: int, hour: int = 0, minute: int = 0) -> float:
@@ -92,7 +133,7 @@ def _create(yaml_text: str) -> dict:
 
 
 def _set_job_fields(job_id: str, **fields: object) -> None:
-    """Rewrite stored fields of one job directly in the JSON store."""
+    """Rewrite stored fields of one job directly in the job store."""
     jobs = load_jobs()
     for job in jobs:
         if job["id"] == job_id:
@@ -142,34 +183,40 @@ def test_one_shot_duration_and_iso() -> None:
     assert compute_next_run("2001-01-15T14:00", _ts(2020, 1, 1)) is None
 
 
-def test_schedule_times_are_pacific_whatever_the_machine_zone() -> None:
-    # "0 9 * * *" is 9:00 Pacific: 16:00 UTC under PDT, 17:00 UTC under PST.
+def test_schedule_times_are_the_machines_local_time(pacific_machine: pytest.MonkeyPatch) -> None:
+    # On a Pacific machine "0 9 * * *" is 9:00 Pacific: 16:00 UTC under PDT,
+    # 17:00 UTC under PST.
     summer = compute_next_run("0 9 * * *", _utc(2026, 9, 26, 12, 0))
     assert summer == _utc(2026, 9, 26, 16, 0)
     winter = compute_next_run("0 9 * * *", _utc(2026, 12, 1, 12, 0))
     assert winter == _utc(2026, 12, 1, 17, 0)
     # After 9:00 PDT the next run is tomorrow's 9:00 PDT.
     assert compute_next_run("0 9 * * *", _utc(2026, 9, 26, 16, 1)) == _utc(2026, 9, 27, 16, 0)
-    # Offset-less ISO timestamps are Pacific; explicit offsets are honored.
-    assert compute_next_run("2999-07-01T09:00", 0.0) == datetime(
-        2999, 7, 1, 16, 0, tzinfo=UTC
-    ).timestamp()
-    assert compute_next_run("2999-07-01T09:00+00:00", 0.0) == datetime(
-        2999, 7, 1, 9, 0, tzinfo=UTC
-    ).timestamp()
+    # Offset-less ISO timestamps are local; explicit offsets are honored.
+    assert compute_next_run("2030-07-01T09:00", 0.0) == _utc(2030, 7, 1, 16, 0)
+    assert compute_next_run("2030-07-01T09:00+00:00", 0.0) == _utc(2030, 7, 1, 9, 0)
     assert cron_agent.format_schedule_time(_utc(2026, 9, 27, 12, 0)) == "2026-09-27 05:00:00 PDT"
     assert cron_agent.format_schedule_time(_utc(2026, 12, 1, 17, 0)) == "2026-12-01 09:00:00 PST"
+    # The same schedules on a machine in India (UTC+5:30, no DST) are 9:00 there.
+    _set_machine_zone(pacific_machine, "IST-5:30")
+    assert compute_next_run("0 9 * * *", _utc(2026, 9, 26, 12, 0)) == _utc(2026, 9, 27, 3, 30)
+    assert compute_next_run("2030-07-01T09:00", 0.0) == _utc(2030, 7, 1, 3, 30)
+    assert cron_agent.format_schedule_time(_utc(2026, 9, 27, 12, 0)) == "2026-09-27 17:30:00 IST"
 
 
-def test_pacific_zone_loads_on_a_machine_without_a_time_zone_database(tmp_path: Path) -> None:
-    """The app starts where the system has no zone files: ``tzdata`` is a dependency.
+def test_schedules_need_no_time_zone_database(tmp_path: Path) -> None:
+    """The app starts, and schedules, where the system has no zone files.
 
     A minimal Linux install (a container image) has no
-    ``/usr/share/zoneinfo``; kiss-web then died while importing this
+    ``/usr/share/zoneinfo``; kiss-web once died while importing this
     module (``No time zone found with key America/Los_Angeles``).
-    ``PYTHONTZPATH`` naming an empty directory is that machine.
+    ``PYTHONTZPATH`` naming an empty directory is that machine; local
+    time needs no zone database.
     """
-    code = "from kiss.agents.sorcar import cron_agent; print(cron_agent.SCHEDULE_TZ)"
+    code = (
+        "from kiss.agents.sorcar import cron_agent; "
+        "print(cron_agent.compute_next_run('0 9 * * *', 0.0) > 0)"
+    )
     result = subprocess.run(
         [sys.executable, "-c", code],
         env={**os.environ, "PYTHONTZPATH": str(tmp_path)},
@@ -179,9 +226,10 @@ def test_pacific_zone_loads_on_a_machine_without_a_time_zone_database(tmp_path: 
         check=False,
     )
     assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "America/Los_Angeles"
+    assert result.stdout.strip() == "True"
 
 
+@pytest.mark.usefixtures("pacific_machine")
 def test_repeated_fall_back_hour_fires_once() -> None:
     # 2026-11-01 01:00 PST is the second pass through 01:xx; the 01:30
     # PDT run already happened, so the next one is tomorrow's 01:30 PST.
@@ -194,7 +242,8 @@ def test_repeated_fall_back_hour_fires_once() -> None:
     assert compute_next_run("30 1 * * *", first_pass) == first_pass + 1800
 
 
-def test_listing_and_run_log_show_pacific_times() -> None:
+@pytest.mark.usefixtures("pacific_machine")
+def test_listing_and_run_log_show_local_times() -> None:
     created = _create(cron_job("create", name="brief", schedule="0 5 * * *", command="echo hi"))
     assert created["next_run_at"].endswith((" PDT", " PST"))
     assert created["next_run_at"].split()[1] == "05:00:00"
@@ -287,7 +336,9 @@ def test_create_list_pause_resume_remove(tmp_path: Path) -> None:
     assert job["enabled"] is True and not job.get("one_shot")
     stored = load_jobs()
     assert len(stored) == 1 and stored[0]["name"] == "hello"
-    assert (tmp_path / "cron" / "jobs.json").exists()
+    # The job is a row of the ``cron`` table of the home's history.db, and no file.
+    assert [row["id"] for row in _stored_jobs(tmp_path)] == [job["id"]]
+    assert not (tmp_path / "cron" / "jobs.json").exists()
 
     listing = yaml.safe_load(cron_job("list"))
     assert listing["jobs"][0]["id"] == job["id"]
@@ -302,29 +353,35 @@ def test_create_list_pause_resume_remove(tmp_path: Path) -> None:
     assert load_jobs() == []
 
 
-def test_default_jobs_are_seeded_once_per_home() -> None:
+def test_default_jobs_are_seeded_once_per_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A fresh home gets the 6-hourly /recommendations and the 8am /good_morning jobs, once.
 
     The seed is recorded in the cron directory, so a job the user later
     removes, pauses or reschedules is never re-created or reset; a job
     the user has under a default's name (even paused) stands untouched;
     a corrupt or missing record re-seeds without duplicating; a store
-    that cannot be written is left alone without an exception.
+    that cannot be written, or whose record cannot be, is left alone
+    without an exception.
     """
+    from kiss.agents.sorcar import persistence
+
     names = [spec["name"] for spec in cron_agent.DEFAULT_JOBS]
     assert cron_agent.seed_default_jobs() == names
     recommend, morning = load_jobs()
     assert recommend["name"] == (
-        "Recommendations: twenty suggested tasks from your recent work and apps"
+        "Recommendations: fifty suggested tasks from your recent work and apps"
     )
     assert recommend["prompt"] == "/recommendations now" and recommend["command"] == ""
     assert recommend["schedule"] == "0 */6 * * *"
     assert recommend["deliver"] == "none" and recommend["enabled"] is True
-    assert recommend["max_budget"] == 2.0 and recommend["timeout"] == 900.0
+    # No budget or time limit of its own: a run gets the defaults of Settings.
+    assert "max_budget" not in recommend and recommend["timeout"] == 0.0
     assert recommend["in_chat"] is False
     assert morning["prompt"] == "/good_morning now" and morning["schedule"] == "0 8 * * *"
     assert morning["in_chat"] is True and morning["deliver"] == "none"
-    assert morning["max_budget"] == 0.5 and morning["timeout"] == 300.0
+    assert "max_budget" not in morning and morning["timeout"] == 0.0
     assert cron_agent._job_view(morning)["in_chat"] is True
     assert "in_chat" not in cron_agent._job_view(recommend)
     assert json.loads(cron_agent._seeded_defaults_path().read_text()) == sorted(names)
@@ -356,7 +413,7 @@ def test_default_jobs_are_seeded_once_per_home() -> None:
     # a record naming the former name means it was seeded, so removing
     # or editing that job never brings the default back.
     formers = list(cron_agent.FORMER_DEFAULT_NAMES)
-    assert [cron_agent.FORMER_DEFAULT_NAMES[f] for f in formers] == [names[0]] * 2
+    assert [cron_agent.FORMER_DEFAULT_NAMES[f] for f in formers] == [names[0]] * 3
     former = formers[-1]
     for job in load_jobs():
         cron_job("remove", job_id=job["id"])
@@ -366,7 +423,7 @@ def test_default_jobs_are_seeded_once_per_home() -> None:
     ))
     assert cron_agent.seed_default_jobs() == names
     old_kept, morning3 = load_jobs()
-    assert old_kept["id"] == old_name["id"] and old_kept["max_budget"] == 0.0
+    assert old_kept["id"] == old_name["id"]
     assert morning3["prompt"] == "/good_morning now"
     cron_agent._seeded_defaults_path().write_text(json.dumps([former, names[1]]))
     cron_job("remove", job_id=old_kept["id"])
@@ -381,14 +438,16 @@ def test_default_jobs_are_seeded_once_per_home() -> None:
     assert cron_agent.seed_default_jobs() == names
     assert sorted(j["name"] for j in load_jobs()) == sorted([*names, "once"])
     assert next(j for j in load_jobs() if j["name"] == names[0])["id"] != once["id"]
-    # A store that exists but cannot be read or parsed is the user's
-    # schedules (load_jobs() reads it as empty): it is left as it is.
+    # A store that cannot be read or parsed (the job file an earlier
+    # release left, damaged) is the user's schedules (load_jobs() reads
+    # it as empty): the file and the table are left as they are.
     cron_agent._seeded_defaults_path().unlink()
-    store = cron_agent._jobs_path()
-    user_store = store.read_text()
+    store = cron_agent._legacy_jobs_path()
+    in_table = _stored_jobs(tmp_path)
     store.write_text("{not a list")
     assert cron_agent.seed_default_jobs() == []
-    assert store.read_text() == "{not a list"
+    assert store.read_text() == "{not a list" and _stored_jobs(tmp_path) == in_table
+    user_store = json.dumps([{**in_table[0], "id": "theirs01", "name": "theirs"}])
     store.write_text(user_store)
     if sys.platform != "win32":  # chmod cannot make a file unreadable on Windows
         store.chmod(0o000)
@@ -396,8 +455,9 @@ def test_default_jobs_are_seeded_once_per_home() -> None:
             assert cron_agent.seed_default_jobs() == []
         finally:
             store.chmod(0o600)
-        assert store.read_text() == user_store
+        assert store.read_text() == user_store and _stored_jobs(tmp_path) == in_table
         assert not cron_agent._seeded_defaults_path().exists()
+    store.unlink()
     # A malformed job in the store (its next run is no time) costs the
     # defaults nothing: the one it duplicates is refused with a warning,
     # the other is seeded beside it.
@@ -415,8 +475,22 @@ def test_default_jobs_are_seeded_once_per_home() -> None:
     assert odd["id"] == broken["id"] and morning4["name"] == names[1]
     for job in (odd, morning4):
         cron_job("remove", job_id=job["id"])
-    # An unwritable store: nothing seeded, nothing raised.
+    # An unwritable store (another writer keeps the database to itself for
+    # the whole wait, shortened here): nothing seeded, nothing raised, and
+    # the record names no default.
     cron_agent._seeded_defaults_path().unlink(missing_ok=True)
+    monkeypatch.setattr(persistence, "_BUSY_TIMEOUT_MS", 300)
+    with contextlib.closing(
+        sqlite3.connect(tmp_path / "history.db", isolation_level=None, timeout=1)
+    ) as peer:
+        peer.execute("BEGIN IMMEDIATE")
+        assert cron_agent.seed_default_jobs() == []
+        assert load_jobs() == []
+    assert json.loads(cron_agent._seeded_defaults_path().read_text()) == []
+    # A record that cannot be written (the cron directory is read-only)
+    # where the database can: nothing seeded either, or a default the user
+    # then removed would be seeded again by every later start.
+    cron_agent._seeded_defaults_path().unlink()
     if sys.platform != "win32":  # chmod cannot make a directory unwritable on Windows
         cron_agent._cron_dir().chmod(0o500)
         try:
@@ -424,6 +498,7 @@ def test_default_jobs_are_seeded_once_per_home() -> None:
             assert load_jobs() == []
         finally:
             cron_agent._cron_dir().chmod(0o700)
+        assert not cron_agent._seeded_defaults_path().exists()
 
 
 def _seeding_a_default(frame_locals: dict[str, Any]) -> bool:
@@ -514,13 +589,13 @@ def test_jobs_follow_the_daemon_between_brand_homes(
     marker = tmp_path / ".kiss-web-home"
     kiss, s10s = tmp_path / ".kiss", tmp_path / ".s10s"
     # First start ever, then a restart from the same home: nothing to adopt.
-    monkeypatch.setenv("KISS_HOME", str(kiss))
+    use_home(monkeypatch, kiss)
     assert cron_agent.adopt_previous_home_jobs() == []
     assert marker.read_text() == f"{kiss}\n"
     assert cron_agent.adopt_previous_home_jobs() == []
     # A brand install moves the daemon to ~/.s10s while ~/.kiss never
     # had a store: the marker moves on and nothing is adopted.
-    monkeypatch.setenv("KISS_HOME", str(s10s))
+    use_home(monkeypatch, s10s)
     assert cron_agent.adopt_previous_home_jobs() == []
     assert marker.read_text() == f"{s10s}\n"
     # The user schedules their jobs in ~/.s10s: a daily one, a paused
@@ -544,7 +619,7 @@ def test_jobs_follow_the_daemon_between_brand_homes(
     # Meanwhile an rsorcar deploy moves the daemon back to ~/.kiss, whose
     # store has its own recommendations job (current name) and a job
     # that happens to share the README job's id.
-    monkeypatch.setenv("KISS_HOME", str(kiss))
+    use_home(monkeypatch, kiss)
     mine = _create(cron_job(
         "create", name=names[0], prompt="/recommendations now", schedule="0 */6 * * *",
     ))
@@ -574,21 +649,22 @@ def test_jobs_follow_the_daemon_between_brand_homes(
     assert "already ran" in cron_job("resume", job_id=adopted_done["id"])
     again = _create(cron_job("create", name="done", prompt="say hi again", schedule="1h"))
     assert again["id"] != adopted_done["id"]
-    monkeypatch.setenv("KISS_HOME", str(s10s))
+    use_home(monkeypatch, s10s)
     assert len(load_jobs()) == 5
     # Flipping back: ~/.s10s has every ~/.kiss job by name already, and a
     # damaged store of its own on a later flip is left as it is (the
     # marker still moves on), with a warning instead of a start-up error.
     assert cron_agent.adopt_previous_home_jobs(now=now) == []
     assert len(load_jobs()) == 5
-    monkeypatch.setenv("KISS_HOME", str(kiss))
+    use_home(monkeypatch, kiss)
     assert cron_agent.adopt_previous_home_jobs(now=now) == []
-    monkeypatch.setenv("KISS_HOME", str(s10s))
-    cron_agent._jobs_path().write_text("{not a list")
+    use_home(monkeypatch, s10s)
+    cron_agent._legacy_jobs_path().write_text("{not a list")
     with caplog.at_level("WARNING", logger=cron_agent.__name__):
         assert cron_agent.adopt_previous_home_jobs(now=now) == []
     assert "could not adopt the cron jobs of the previous home" in caplog.text
-    assert cron_agent._jobs_path().read_text() == "{not a list"
+    assert cron_agent._legacy_jobs_path().read_text() == "{not a list"
+    assert len(_stored_jobs(s10s)) == 5
     assert marker.read_text() == f"{s10s}\n"
 
 
@@ -597,7 +673,7 @@ def test_cli_daemon_adopts_previous_home_jobs(
 ) -> None:
     """``kiss-cron --daemon`` hands over the previous home's jobs like kiss-web does."""
     kiss, s10s = tmp_path / ".kiss", tmp_path / ".s10s"
-    monkeypatch.setenv("KISS_HOME", str(s10s))
+    use_home(monkeypatch, s10s)
     _create(cron_job("create", name="Run the tests", command="pytest -q", schedule="every 2h"))
     (tmp_path / ".kiss-web-home").write_text(f"{s10s}\n")
     env = {
@@ -608,7 +684,7 @@ def test_cli_daemon_adopts_previous_home_jobs(
         env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
     )
     try:
-        monkeypatch.setenv("KISS_HOME", str(kiss))
+        use_home(monkeypatch, kiss)
         deadline = time.monotonic() + 60
         while not load_jobs() and time.monotonic() < deadline:
             time.sleep(0.1)
@@ -627,11 +703,13 @@ def test_in_chat_prompt_job_is_submitted_as_typed(
     """An ``in_chat`` job's prompt reaches the daemon verbatim as a chat message.
 
     No preamble, no pinned SEA (the daemon's own slash dispatch runs
-    ``/good_morning now``), the job's model, budget, work directory and
-    a stop at the timeout; the chat's answer is the job's summary, a
-    [SILENT] one is silent, a failed run or an unreachable daemon is an
-    error, and an unconfirmed stop is the TimeoutError the scheduler
-    keeps the scratch directory for.
+    ``/good_morning now``), the job's model and work directory, no
+    budget (the run gets the default of Settings; a ``max_budget`` or
+    ``timeout`` an older version stored on the job is not sent) and no
+    time limit; the chat's answer is the job's summary, a [SILENT] one
+    is silent, and a failed run or an unreachable daemon is an error.
+    A job that names no model sends none: the run gets the default
+    model of Settings.
     """
     from kiss.agents.sorcar import daemon_client
 
@@ -652,47 +730,41 @@ def test_in_chat_prompt_job_is_submitted_as_typed(
     work_dir.mkdir()
     job = {
         "id": "abcd1234", "name": "morning", "prompt": "/good_morning now",
-        "model_name": "some-model", "max_budget": 0.5, "in_chat": True,
+        "model_name": "some-model", "max_budget": 0.5, "timeout": 300.0, "in_chat": True,
     }
     outcome.update(text="<p>Good morning!</p>", success=True)
-    assert cron_agent._run_prompt_job(job, work_dir, work_dir, 300.0) == (
+    assert cron_agent._run_prompt_job(job, work_dir, work_dir) == (
         "ok", "<p>Good morning!</p>",
     )
     sent = captured[0]
     assert sent["prompt"] == "/good_morning now"
     assert "sea_path" not in sent and "parent_task_id" not in sent
-    assert sent["model"] == "some-model" and sent["max_budget"] == 0.5
+    assert sent["model"] == "some-model" and "max_budget" not in sent
     assert sent["work_dir"] == str(work_dir)
-    assert sent["timeout"] == 300.0 and sent["stop_on_timeout"] is True
+    assert sent["timeout"] is None and "stop_on_timeout" not in sent
     assert not list(work_dir.iterdir())
 
     outcome.update(text="[SILENT]", success=True)
-    assert cron_agent._run_prompt_job(job, work_dir, work_dir, 300.0) == ("silent", None)
+    assert cron_agent._run_prompt_job(job, work_dir, work_dir) == ("silent", None)
     outcome.update(text="", success=False)
-    assert cron_agent._run_prompt_job(job, work_dir, work_dir, 300.0) == (
+    assert cron_agent._run_prompt_job(job, work_dir, work_dir) == (
         "error", "Task failed",
     )
     # A failed run is an error however quiet its summary: a silent
     # status would advance the coverage watermark over an unchecked window.
     outcome.update(text="[SILENT]", success=False)
-    assert cron_agent._run_prompt_job(job, work_dir, work_dir, 300.0) == (
+    assert cron_agent._run_prompt_job(job, work_dir, work_dir) == (
         "error", "Task failed",
     )
     outcome["raise"] = ConnectionError("daemon down")
-    assert cron_agent._run_prompt_job(job, work_dir, work_dir, 300.0) == (
+    assert cron_agent._run_prompt_job(job, work_dir, work_dir) == (
         "error", "Error: daemon down",
     )
-    outcome["raise"] = daemon_client.StopUnconfirmedTimeoutError(
-        "no confirmation", daemon_client.TaskResult("", False, 0.0, 0, 0),
-    )
-    with pytest.raises(TimeoutError, match="MAY STILL BE RUNNING"):
-        cron_agent._run_prompt_job(job, work_dir, work_dir, 300.0)
-    assert captured[-1]["max_budget"] == 0.5
-    job["max_budget"] = 0
+    job["model_name"] = ""
     outcome.pop("raise")
     outcome.update(text="hi", success=True)
-    cron_agent._run_prompt_job(job, work_dir, work_dir, 300.0)
-    assert captured[-1]["max_budget"] is None
+    cron_agent._run_prompt_job(job, work_dir, work_dir)
+    assert captured[-1]["model"] == "" and "max_budget" not in captured[-1]
 
 
 def test_resume_completed_one_shot_is_rejected() -> None:
@@ -748,7 +820,7 @@ def test_create_validation_errors() -> None:
             ))
     assert load_jobs() == []
     assert "not a number" in err(cron_job(
-        "create", name="x", schedule="every 5m", prompt="p", max_budget="lots",
+        "create", name="x", schedule="every 5m", command="c", timeout="soon",
     ))
 
 
@@ -758,10 +830,10 @@ def test_create_refuses_duplicate_of_scheduled_job() -> None:
         deliver="telegram:1",
     ))
     # Same work, schedule and delivery under a different name, with
-    # incidental whitespace and a different model/budget: still a duplicate.
+    # incidental whitespace and a different model/timeout: still a duplicate.
     reply = yaml.safe_load(cron_job(
         "create", name="morning brief", command="  echo hi ", schedule=" every 1h",
-        deliver="telegram:1 ", model_name="other", max_budget="9",
+        deliver="telegram:1 ", model_name="other", timeout="9",
     ))
     assert "already scheduled" in reply["error"]
     assert "same command" in reply["error"]
@@ -837,9 +909,10 @@ def test_unknown_ids_and_actions() -> None:
     assert "unknown action" in cron_job("explode")
 
 
-def test_load_jobs_tolerates_bad_store(tmp_path: Path) -> None:
-    store = tmp_path / "cron" / "jobs.json"
-    assert load_jobs() == []  # missing file
+def test_load_jobs_tolerates_bad_store() -> None:
+    """A lenient read of a store whose legacy job file is damaged, or holds no job, is empty."""
+    store = cron_agent._legacy_jobs_path()
+    assert load_jobs() == []  # no row in the table, no file
     store.parent.mkdir(parents=True, exist_ok=True)
     store.write_text("not json", encoding="utf-8")
     assert load_jobs() == []
@@ -850,41 +923,55 @@ def test_load_jobs_tolerates_bad_store(tmp_path: Path) -> None:
 
 
 def test_writers_refuse_a_corrupt_store(tmp_path: Path) -> None:
-    """A store that exists but is not a JSON list is never overwritten.
+    """A store whose legacy job file is not a JSON list is never changed.
 
-    ``load_jobs()`` reads a damaged file as ``[]`` for listing; a writer
-    must not mistake that for an empty store and replace the user's
-    schedules with the one job it was about to save.
+    The jobs an earlier release kept in ``cron/jobs.json`` are the
+    user's schedules until they are imported, and a damaged file is not
+    imported: it stays byte for byte as it is, with none of it in the
+    table.  ``load_jobs()`` reads such a store as ``[]`` for listing; a
+    writer must not mistake that for an empty store and go on without
+    the jobs of the file, so every change is refused and the table
+    stays as it was too.
     """
     mine = _create(cron_job("create", name="mine", command="echo 1", schedule="every 1m"))
-    store = tmp_path / "cron" / "jobs.json"
-    damaged = store.read_text(encoding="utf-8")[:-5]  # truncated mid-JSON
+    in_table = _stored_jobs(tmp_path)
+    assert [job["id"] for job in in_table] == [mine["id"]]
+    store = cron_agent._legacy_jobs_path()
+    theirs = {**in_table[0], "id": "theirs01", "name": "theirs"}
+    damaged = json.dumps([theirs], indent=2)[:-5]  # truncated mid-JSON
     store.write_text(damaged, encoding="utf-8")
     error = cron_agent.apply_job_action(
         "create", "", name="new", schedule="every 1m", what="echo 2", kind="command",
     )
-    assert "not a JSON list" in error
-    assert store.read_text(encoding="utf-8") == damaged
+    assert "not a JSON list" in error and str(store) in error
+    assert store.read_text(encoding="utf-8") == damaged and _stored_jobs(tmp_path) == in_table
     assert "not a JSON list" in cron_job(
         "create", name="new", command="echo 2", schedule="every 1m",
     )
-    assert store.read_text(encoding="utf-8") == damaged
+    assert store.read_text(encoding="utf-8") == damaged and _stored_jobs(tmp_path) == in_table
     assert "not a JSON list" in cron_job("remove", job_id=mine["id"])
     cron_agent._execute_job(mine)  # the run happens; the record step is skipped
-    assert store.read_text(encoding="utf-8") == damaged
+    assert store.read_text(encoding="utf-8") == damaged and _stored_jobs(tmp_path) == in_table
     assert tick(2_000_000_000.0) == 0  # a damaged store reads as []: nothing due, no save
-    assert store.read_text(encoding="utf-8") == damaged
+    assert store.read_text(encoding="utf-8") == damaged and _stored_jobs(tmp_path) == in_table
     store.write_text('{"a": 1}', encoding="utf-8")
     created = cron_job("create", name="new", command="echo 2", schedule="every 1m")
     assert "not a JSON list" in created
-    assert store.read_text(encoding="utf-8") == '{"a": 1}'
-    # A store that cannot be read (a directory in its place, wrong
+    assert store.read_text(encoding="utf-8") == '{"a": 1}' and _stored_jobs(tmp_path) == in_table
+    # A file that cannot be read (a directory in its place, wrong
     # permissions) is reported as unreadable, not as corrupt JSON.
     store.unlink()
     store.mkdir()
     created = cron_job("create", name="new", command="echo 2", schedule="every 1m")
     assert "cannot be read" in created and "not a JSON list" not in created
-    assert store.is_dir() and load_jobs() == []
+    assert store.is_dir() and load_jobs() == [] and _stored_jobs(tmp_path) == in_table
+    # Once the user has repaired the file, its jobs join the table's and
+    # the file is moved aside; with the file gone the store works again.
+    store.rmdir()
+    store.write_text(json.dumps([theirs]), encoding="utf-8")
+    _create(cron_job("create", name="new", command="echo 2", schedule="every 1m"))
+    assert [job["name"] for job in _stored_jobs(tmp_path)] == ["mine", "theirs", "new"]
+    assert not store.exists()
 
 
 def test_tick_runs_due_command_job(tmp_path: Path) -> None:
@@ -999,18 +1086,60 @@ def test_missed_run_of_never_matching_cron_logs_never(
     assert load_jobs()[0]["next_run_at"] is None
 
 
-def test_infinitely_overdue_job_is_disabled_and_the_rest_run() -> None:
-    """A ``-Infinity`` timestamp (json accepts it) is malformed, not a tick-wide crash."""
+@pytest.mark.parametrize("fields", [
+    {"next_run_at": float("-inf")},
+    {"next_run_at": float("inf")},
+    {"next_run_at": float("nan")},
+    {"next_run_at": float("-inf"), "one_shot": True},
+    {"next_run_at": float("nan"), "one_shot": True},
+    {"id": ["bad"]},
+    {"id": 7},
+])
+def test_a_job_no_tick_can_read_is_disabled_and_the_rest_run(fields: dict[str, Any]) -> None:
+    """A time that is none, or an id that is no text, is malformed: not a tick-wide crash.
+
+    json accepts ``NaN`` and ``Infinity``, and a job file edited by hand
+    a list or a number as an id.  Such a job neither runs at once (a
+    ``NaN`` passes for neither early nor late) nor stays enabled for
+    ever, and the jobs stored after it run: the job ``"7"`` too, whose
+    run lock the job ``7`` took, with both occurrences claimed.
+    """
     bad = _create(cron_job("create", name="bad", command="echo bad", schedule="every 1h"))
     good = _create(cron_job("create", name="good", command="echo good", schedule="every 1h"))
     now = 2_000_000_000.0
-    _set_job_fields(bad["id"], next_run_at=float("-inf"))
-    _set_job_fields(good["id"], next_run_at=now - 1)
+    _set_job_fields(good["id"], next_run_at=now - 1, id="7")
+    _set_job_fields(bad["id"], **{"next_run_at": now - 1, **fields})
     assert tick(now) == 1
-    by_id = {job["id"]: job for job in load_jobs()}
-    assert by_id[bad["id"]]["enabled"] is False
-    assert by_id[bad["id"]]["last_summary"].startswith("disabled: malformed job:")
-    assert by_id[good["id"]]["last_summary"] == "good"
+    by_name = {job["name"]: job for job in load_jobs()}
+    assert by_name["bad"]["enabled"] is False
+    assert by_name["bad"]["last_summary"].startswith("disabled: malformed job:")
+    assert by_name["good"]["last_summary"] == "good"
+    assert tick(now + 3600) == 1, "the job that can be read goes on running"
+
+
+def test_jobs_stored_under_one_id_are_told_apart_and_each_runs() -> None:
+    """Two jobs a job file edited by hand left under one id are two jobs: each runs, once.
+
+    The run lock, a run's outcome, pause and remove all take an id for
+    one job, so the later job is listed under an id of its own, the same
+    on every read.  A tick used to claim both occurrences, start one run
+    (the other found the id's run lock taken) and record nothing for the
+    job it had not started.  A new job's id is checked against the stored
+    ones the same way; two random ids that collide cannot be produced
+    here without replacing ``uuid``.
+    """
+    one = _create(cron_job("create", name="one", command="echo one", schedule="1h"))
+    two = _create(cron_job("create", name="two", command="echo two", schedule="1h"))
+    _set_job_fields(one["id"], next_run_at=100.0)
+    _set_job_fields(two["id"], next_run_at=100.0, id=one["id"])
+    ids = [job["id"] for job in load_jobs()]
+    assert ids == [one["id"], f"{one['id']}-2"]
+    assert tick(101.0) == 2
+    assert [(job["id"], job["last_summary"], job["enabled"]) for job in load_jobs()] == [
+        (ids[0], "one", False), (ids[1], "two", False),
+    ]
+    assert cron_agent.apply_job_action("remove", ids[1]) == ""
+    assert [job["name"] for job in load_jobs()] == ["one"]
 
 
 def test_silent_command_delivers_nothing(tmp_path: Path) -> None:
@@ -1066,7 +1195,9 @@ def test_tick_disables_malformed_job_and_runs_the_rest() -> None:
     listed = {job["id"]: job for job in yaml.safe_load(cron_job("list"))["jobs"]}
     assert listed[bad["id"]]["next_run_at"] == "not-a-number"
     assert listed[far["id"]]["next_run_at"] == far["next_run_at"] > time.time()
-    assert listed[good["id"]]["next_run_at"].endswith(("PST", "PDT"))
+    assert listed[good["id"]]["next_run_at"] == cron_agent.format_schedule_time(
+        by_id[good["id"]]["next_run_at"],
+    )
 
 
 def test_tick_skips_when_lock_held() -> None:
@@ -1083,11 +1214,14 @@ def test_prompt_job_runs_the_cron_prompt_sea(
     """A prompt job is launched as the bundled ``cron_prompt_sea.py`` through ``run_agent``.
 
     The job's prompt (preamble-prefixed) is the task, and its model,
-    budget, work directory and git flags travel as the tool's arguments
-    and ``options`` — nothing is written to disk.  The real path is
-    exercised up to the daemon-client boundary; only that boundary call
-    is captured, and the SEA it names is then applied with the daemon's
-    own loader to read the effective run settings.
+    work directory and git flags travel as the tool's arguments and
+    ``options`` — nothing is written to disk.  No budget and no time
+    limit travel (a ``max_budget`` or ``timeout`` an older version
+    stored on the job is not read): the run gets the default budget of
+    Settings and runs until it ends.  The real path is exercised up to
+    the daemon-client boundary; only that boundary call is captured,
+    and the SEA it names is then applied with the daemon's own loader
+    to read the effective run settings: the classifier stays on.
     """
     from kiss.agents.sorcar import daemon_client
     from kiss.agents.sorcar.sea_apply import apply_sea
@@ -1105,11 +1239,9 @@ def test_prompt_job_runs_the_cron_prompt_sea(
     work_dir.mkdir()
     job = {
         "id": "abcd1234", "name": "greeter", "prompt": "say 'hi'\n",
-        "model_name": "some-model", "max_budget": 1.5,
+        "model_name": "some-model", "max_budget": 1.5, "timeout": 900.0,
     }
-    status, text = cron_agent._run_prompt_job(
-        job, work_dir, work_dir, cron_agent.PROMPT_TIMEOUT_SECONDS,
-    )
+    status, text = cron_agent._run_prompt_job(job, work_dir, work_dir)
     assert (status, text) == ("ok", "hello")
     assert not list(work_dir.iterdir())
     sent = captured[0]
@@ -1117,18 +1249,18 @@ def test_prompt_job_runs_the_cron_prompt_sea(
     assert str(sent["prompt"]).startswith(cron_agent.PROMPT_PREAMBLE + "# Run context\n- Now: ")
     assert str(sent["prompt"]).endswith("itself: do not write a log.\n\nsay 'hi'\n")
     assert sent["model"] == "some-model"
-    assert sent["max_budget"] == 1.5
+    assert sent["max_budget"] is None
     assert sent["work_dir"] == str(work_dir)
-    assert sent["record_timeout"] == cron_agent.PROMPT_TIMEOUT_SECONDS
+    assert sent["record_timeout"] is None and sent["timeout"] is None
     # Top-level task: no parent, so no reviewer sub-tree marking.
     assert sent["parent_task_id"] == ""
     cmd: dict[str, object] = {
         "seaPath": str(cron_agent.PROMPT_SEA_PATH), "prompt": str(sent["prompt"]),
         "classifyTasks": None,
     }
-    assert apply_sea(cmd) == {"classifyTasks"}
+    assert apply_sea(cmd) == set()
     assert str(cmd["prompt"]).endswith("\n\nsay 'hi'\n")
-    assert cmd["classifyTasks"] is False
+    assert cmd["classifyTasks"] is None
 
 
 def test_slash_command_prompt_job_runs_that_sea(
@@ -1138,9 +1270,9 @@ def test_slash_command_prompt_job_runs_that_sea(
 
     The SEA named is the command's own file (not ``cron_prompt_sea.py``),
     the task is the preamble plus the trailing text, and the classifier
-    is off as it is for the generic prompt SEA; a bare ``/recommendations``
-    (no text) runs that SEA too, on the preamble alone, since the SEA's
-    ``prompt()`` ignores the task text.
+    is left to the SEA, as it is for the generic prompt SEA; a bare
+    ``/recommendations`` (no text) runs that SEA too, on the preamble
+    alone, since the SEA's ``prompt()`` ignores the task text.
     """
     from kiss.agents.seas.recommendations import recommendations_sea
     from kiss.agents.sorcar import daemon_client
@@ -1157,26 +1289,24 @@ def test_slash_command_prompt_job_runs_that_sea(
     work_dir = tmp_path / "run"
     work_dir.mkdir()
     job = {"id": "abcd1234", "name": "Recommendations", "prompt": "/recommendations now"}
-    status, text = cron_agent._run_prompt_job(
-        job, work_dir, work_dir, cron_agent.PROMPT_TIMEOUT_SECONDS,
-    )
+    status, text = cron_agent._run_prompt_job(job, work_dir, work_dir)
     assert (status, text) == ("ok", "<ul><li>five</li></ul>")
     sent = captured[0]
     assert sent["sea_path"] == str(Path(recommendations_sea.__file__).resolve())
     assert str(sent["prompt"]).startswith(cron_agent.PROMPT_PREAMBLE + "# Run context")
     assert str(sent["prompt"]).endswith("\n\nnow")
-    assert sent["auto_classify"] is False
+    assert sent["auto_classify"] is None
     assert sent["work_dir"] == str(work_dir)
     assert sent["parent_task_id"] == ""
 
     job["prompt"] = "/recommendations"
-    cron_agent._run_prompt_job(job, work_dir, work_dir, cron_agent.PROMPT_TIMEOUT_SECONDS)
+    cron_agent._run_prompt_job(job, work_dir, work_dir)
     assert captured[1]["sea_path"] == str(Path(recommendations_sea.__file__).resolve())
     assert str(captured[1]["prompt"]).endswith("do not write a log.\n\n")
-    assert captured[1]["auto_classify"] is False
+    assert captured[1]["auto_classify"] is None
     # A prompt that names no command still runs the generic prompt SEA.
     job["prompt"] = "list my open pull requests"
-    cron_agent._run_prompt_job(job, work_dir, work_dir, cron_agent.PROMPT_TIMEOUT_SECONDS)
+    cron_agent._run_prompt_job(job, work_dir, work_dir)
     assert captured[2]["sea_path"] == str(cron_agent.PROMPT_SEA_PATH)
     assert str(captured[2]["prompt"]).endswith("\n\nlist my open pull requests")
     assert captured[2]["auto_classify"] is None
@@ -1185,7 +1315,7 @@ def test_slash_command_prompt_job_runs_that_sea(
 def test_prompt_job_defaults_and_silent_result(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An unset model/budget leave the daemon defaults in force; [SILENT] is silent."""
+    """A job that names no model leaves the default of Settings in force; [SILENT] is silent."""
     from kiss.agents.sorcar import daemon_client
 
     captured: list[dict[str, object]] = []
@@ -1199,10 +1329,8 @@ def test_prompt_job_defaults_and_silent_result(
     monkeypatch.setattr(daemon_client, "run", silent_run)
     work_dir = tmp_path / "run"
     work_dir.mkdir()
-    job = {"id": "abcd1234", "prompt": "say hi", "max_budget": 0}
-    assert cron_agent._run_prompt_job(
-        job, work_dir, work_dir, cron_agent.PROMPT_TIMEOUT_SECONDS,
-    ) == ("silent", None)
+    job = {"id": "abcd1234", "prompt": "say hi"}
+    assert cron_agent._run_prompt_job(job, work_dir, work_dir) == ("silent", None)
     assert captured[0]["max_budget"] is None
     assert captured[0]["model"] == ""
 
@@ -1223,7 +1351,7 @@ def test_prompt_job_text_survives_adversarial_text(
     name = 'bad """ name ' + "''' with \\ backslash"
     prompt = 'line1\n"""\n' + "'''\n\\n ünïcode \x00 {braces} #comment"
     job = {"id": "abcd1234", "name": name, "prompt": prompt, "model_name": name}
-    cron_agent._run_prompt_job(job, tmp_path, tmp_path, cron_agent.PROMPT_TIMEOUT_SECONDS)
+    cron_agent._run_prompt_job(job, tmp_path, tmp_path)
     assert str(captured[0]["prompt"]).startswith(cron_agent.PROMPT_PREAMBLE + "# Run context")
     assert str(captured[0]["prompt"]).endswith("\n\n" + prompt)
     assert captured[0]["model"] == name
@@ -1242,10 +1370,8 @@ def test_prompt_job_marker_in_endpoint_path_is_not_a_timeout(
     monkeypatch.setenv("KISS_SORCAR_LOCAL", str(endpoint))
     work_dir = tmp_path / "run"
     work_dir.mkdir()
-    job = {"id": "abcd1234", "name": "hi", "prompt": "say hi", "max_budget": 0}
-    status, text = cron_agent._run_prompt_job(
-        job, work_dir, work_dir, cron_agent.PROMPT_TIMEOUT_SECONDS,
-    )
+    job = {"id": "abcd1234", "name": "hi", "prompt": "say hi"}
+    status, text = cron_agent._run_prompt_job(job, work_dir, work_dir)
     assert status == "error"
     assert text is not None and str(endpoint) in text
 
@@ -1364,10 +1490,13 @@ def test_agent_script_getters(tmp_path: Path) -> None:
     ]
 
 
-def test_store_is_plain_json_list(tmp_path: Path) -> None:
-    _create(cron_job("create", name="a", command="echo 1", schedule="every 1m"))
-    raw = json.loads((tmp_path / "cron" / "jobs.json").read_text())
-    assert isinstance(raw, list) and raw[0]["name"] == "a"
+def test_store_is_one_json_row_per_job(tmp_path: Path) -> None:
+    """Each job is a row of the ``cron`` table: its id, and the whole record as a JSON object."""
+    job = _create(cron_job("create", name="a", command="echo 1", schedule="every 1m"))
+    with contextlib.closing(sqlite3.connect(tmp_path / "history.db")) as db:
+        rows = db.execute("SELECT id, job FROM cron").fetchall()
+    assert [row[0] for row in rows] == [job["id"]]
+    assert json.loads(rows[0][1]) == load_jobs()[0] and load_jobs()[0]["name"] == "a"
 
 
 def test_silence_tokens() -> None:
@@ -1465,15 +1594,15 @@ def test_repeating_job_without_until_delivered_keeps_running() -> None:
     assert stored["enabled"] is True and stored["next_run_at"] is not None
 
 
-def test_prompt_sea_carries_job_work_dir_and_timeout(
+def test_prompt_sea_carries_job_work_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A job with work_dir/timeout configures its run.
+    """A job with a work_dir runs there, without a time limit.
 
     This is the shape of a "run the tests in my repo nightly" job: the
     ``work_dir`` option names the project instead of the scratch
-    directory, and ``run_agent`` waits for the job's own timeout instead
-    of :data:`PROMPT_TIMEOUT_SECONDS`.
+    directory, and no bound travels with the run: the scheduler waits
+    until it ends.
     """
     from kiss.agents.sorcar import daemon_client
 
@@ -1490,20 +1619,20 @@ def test_prompt_sea_carries_job_work_dir_and_timeout(
     project.mkdir()
     job = _create(cron_job(
         "create", name="nightly", prompt="run the tests", schedule="every 1d",
-        model_name="some-model", work_dir=str(project), timeout="21600",
+        model_name="some-model", work_dir=str(project),
     ))
     assert job["work_dir"] == str(project.resolve())
-    assert job["timeout"] == 21600.0
-    # The full run path: _execute_job derives the run directory and
-    # timeout from the stored job and hands them to the dispatch.
+    assert "timeout" not in job
+    # The full run path: _execute_job derives the run directory from
+    # the stored job and hands it to the dispatch.
     cron_agent._execute_job(load_jobs()[0])
     ran = load_jobs()[0]
     assert (ran["last_status"], ran["last_summary"]) == ("ok", "done")
     sent = captured[0]
     assert sent["sea_path"] == str(cron_agent.PROMPT_SEA_PATH)
-    assert sent["record_timeout"] == 21600.0
+    assert sent["record_timeout"] is None and sent["timeout"] is None
     assert sent["work_dir"] == str(project.resolve())
-    assert sent["auto_classify"] is None  # pinned off by the SEA on the daemon
+    assert sent["auto_classify"] is None  # the daemon's classifier decides, as for a chat task
     assert sent["model"] == "some-model"
 
 
@@ -1521,13 +1650,28 @@ def test_create_validates_work_dir_and_timeout(tmp_path: Path) -> None:
         assert "not a directory" in create(prompt="p", work_dir=unusable)["error"]
     assert "not a number" in create(prompt="p", timeout="soon")["error"]
     for bad in ("-5", "nan", "inf"):
-        assert "must be a positive number" in create(prompt="p", timeout=bad)["error"]
+        assert "must be a finite number of at least 0" in create(prompt="p", timeout=bad)["error"]
+    # A time limit is a command job's: a prompt job runs until it ends.
+    assert create(prompt="p", timeout="60")["error"] == (
+        "timeout is a command job's: a prompt job has no time limit"
+    )
+    assert load_jobs() == []
     # Without the new fields a job stores the defaults and lists none of them.
     job = create(prompt="p")["created"]
     assert not any(key in job for key in ("work_dir", "timeout"))
     stored = load_jobs()[0]
     assert (stored["work_dir"], stored["timeout"]) == ("", 0.0)
+    assert "max_budget" not in stored
     assert load_jobs() == [stored]
+    # A command job keeps its timeout and lists it.
+    assert create(command="true", timeout="1800")["created"]["timeout"] == 1800.0
+    # A prompt job an older version stored with a budget and a timeout
+    # lists neither: no run reads them.
+    _set_job_fields(stored["id"], max_budget=30.0, timeout=7800.0)
+    listed = {j["id"]: j for j in yaml.safe_load(cron_job("list"))["jobs"]}[stored["id"]]
+    assert "timeout" not in listed and "max_budget" not in listed
+    # "0" is no value at all: such a prompt job is created, with no time limit.
+    assert "timeout" not in create(prompt="q", timeout="0")["created"]
 
 
 def test_command_job_honours_work_dir_and_timeout(tmp_path: Path) -> None:
@@ -1564,6 +1708,58 @@ def test_command_job_honours_work_dir_and_timeout(tmp_path: Path) -> None:
     stored = {j["id"]: j for j in load_jobs()}[slow["id"]]
     assert stored["last_status"] == "error"
     assert "command timed out after 0.5s" in stored["last_summary"]
+    # A stored timeout no create accepts (json reads ``Infinity`` and ``NaN``)
+    # bounds no command: the run is refused before anything is started.
+    for timeout in (float("inf"), "nan", -1):
+        _set_job_fields(slow["id"], next_run_at=1.0, timeout=timeout, command="echo unbounded")
+        assert tick(2.0) == 1
+        stored = {j["id"]: j for j in load_jobs()}[slow["id"]]
+        assert stored["last_status"] == "error"
+        assert "must be a finite number of at least 0" in stored["last_summary"]
+
+
+def test_a_commands_output_waits_outside_memory_until_it_is_used(tmp_path: Path) -> None:
+    """What a command writes is spooled; the stderr of one that succeeds is never read.
+
+    The output was collected in memory, joined and decoded: three copies
+    of a log that nothing reads when the command succeeds.  A command
+    that fails still reports all it wrote, decoded and with the newlines
+    of text mode, and one stopped by its timeout while it writes leaves
+    nothing behind.
+    """
+    python = Path(sys.executable).as_posix()
+
+    def run(code: str, timeout: float = 60.0) -> tuple[str, str | None]:
+        job = {"command": f'"{python}" -c "{code}"'}
+        return cron_agent._run_command_job(job, tmp_path, timeout)
+
+    assert run("print(1)") == ("ok", "1")  # the imports of a first run are not the log's
+    # The growth over this run alone: a session that is already tracing
+    # (``-X tracemalloc``) keeps its own peak out of it, and goes on.
+    tracing = tracemalloc.is_tracing()
+    if not tracing:
+        tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        held = tracemalloc.get_traced_memory()[0]
+        outcome = run("import sys; sys.stderr.write('e' * (8 << 20))")
+        peak = tracemalloc.get_traced_memory()[1] - held
+    finally:
+        if not tracing:
+            tracemalloc.stop()
+    assert outcome == ("silent", None)
+    if sys.platform != "win32":  # Windows has no selector for pipes: ``communicate`` holds it all
+        assert peak < 4 << 20, f"{peak} bytes held for 8 MiB of stderr nobody reads"
+    # Bytes, not text: a text stream of the child on Windows would write ``\r\r\n``.
+    both = (
+        "import sys; sys.stdout.buffer.write(b'o' * 3000000 + b'\\r\\nend\\n');"
+        " sys.stderr.buffer.write(b'\\xc3\\xa9' * 3000000)"
+    )
+    assert run(f"{both}; sys.exit(3)") == (
+        "error", "command exited 3: " + "o" * 3000000 + "\nend\n" + "é" * 3000000,
+    )
+    endless = "import sys, itertools; [sys.stderr.write('e' * 1000) for _ in itertools.count()]"
+    assert run(endless, 0.5) == ("error", "command timed out after 0.5s")
 
 
 def test_same_prompt_in_another_work_dir_is_not_a_duplicate(tmp_path: Path) -> None:
@@ -1583,65 +1779,13 @@ def test_same_prompt_in_another_work_dir_is_not_a_duplicate(tmp_path: Path) -> N
     assert len(load_jobs()) == 2
 
 
-def test_unconfirmed_prompt_timeout_names_the_job_work_dir(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The kept-directory note points at the job's work_dir, where the task runs.
-
-    Only the SEA lives in the scratch directory; the possibly still
-    running task works in the job's ``work_dir``, so that is the
-    directory the error names, with the kept scratch directory beside it.
-    The stand-in daemon wait never finishes and, once the job's 0.5-s
-    ``run_agent`` bound hands the task back and cron kills it, reports
-    the stop as unconfirmed.
-    """
-    from kiss.agents.sorcar import daemon_client, persistence
-
-    task_id, _ = persistence._add_task("think hard", "")
-
-    def hang(prompt: str, **kwargs: Any) -> daemon_client.TaskResult:
-        kwargs["running"].set()
-        kwargs["cancel"].wait()
-        raise daemon_client.CancelledError(
-            "no terminal status",
-            daemon_client.TaskResult(
-                text="", success=False, cost=0.0, tokens=0, steps=0, task_id=task_id,
-            ),
-            confirmed=False,
-        )
-
-    monkeypatch.setattr(daemon_client, "run", hang)
-    project = tmp_path / "project"
-    project.mkdir()
-    job = _create(cron_job(
-        "create", name="slow", prompt="think hard", schedule="every 1d",
-        work_dir=str(project), timeout="0.5",
-    ))
-    _set_job_fields(job["id"], next_run_at=1.0)
-    assert tick(2.0) == 1
-    stored = load_jobs()[0]
-    assert stored["last_status"] == "error"
-    assert "timed out after 0.5s" in stored["last_summary"]
-    assert f"running in {project.resolve()}" in stored["last_summary"]
-    assert "MAY STILL BE RUNNING" in stored["last_summary"]
-    kept = [p for p in (tmp_path / "cron" / "runs").iterdir() if p.is_dir()]
-    assert len(kept) == 1 and kept[0].is_dir()
-    assert f"scratch directory {kept[0]}" in stored["last_summary"]
-    # The task the sub-task's dispatch named is the job's claim: a due
-    # tick launches nothing while its row is unfinished.
-    assert stored["running_task_id"] == task_id
-    _set_job_fields(job["id"], next_run_at=2.5)
-    assert tick(3.0) == 0
-    assert load_jobs()[0]["last_run_at"] == 2.0
-
-
 class _IgnoresStopDaemon(_FakeDaemon):
     """A daemon stand-in whose task names its ``task_history`` row and never answers a stop.
 
     Each run gets ``status running=true`` and a ``task_settings`` event
     naming the next of *task_ids* (a real run's first events); every
-    command after that is recorded and ignored, so the stop a timeout
-    sends is never confirmed and the task may still be running.
+    command after that is recorded and ignored, so a stop is never
+    confirmed and the task may still be running.
     """
 
     def __init__(self, task_ids: list[str]) -> None:
@@ -1661,57 +1805,6 @@ class _IgnoresStopDaemon(_FakeDaemon):
             if cmd is None:
                 return
             self.commands.append(cmd)
-
-
-def test_an_unconfirmed_stop_claims_the_job_until_its_task_row_is_finished(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A job whose task may still be running is not launched again until that task ends.
-
-    A real local-WSS daemon stand-in names the in-chat run's task row
-    and never answers the stop the 0.3-s timeout sends: the run is
-    recorded as the "MAY STILL BE RUNNING" error and the task's row id
-    stays on the job.  While that row is unfinished the next due tick
-    launches nothing and "run now" (the Schedule panel's button and the
-    tool) refuses, naming the task, so the job never overlaps its own
-    task in its chat directory; once the row is finished (the daemon's
-    final save) the tick runs the job again and the new run's task
-    replaces the claim.
-    """
-    from kiss.agents.sorcar import daemon_client, persistence
-
-    first, _ = persistence._add_task("say good morning", "")
-    second, _ = persistence._add_task("say good morning", "")
-    daemon = _IgnoresStopDaemon([first, second])
-    monkeypatch.setenv("KISS_SORCAR_LOCAL", str(daemon.endpoint_file))
-    monkeypatch.setattr(daemon_client, "_STOP_CONFIRM_GRACE_SECONDS", 0.5)
-    try:
-        job = _create(cron_job(
-            "create", name="morning", prompt="say good morning", schedule="every 1m",
-            in_chat=True, timeout="0.3",
-        ))
-        _set_job_fields(job["id"], next_run_at=1.0)
-        assert tick(2.0) == 1
-        assert daemon.wait_for_command("stop")
-        stored = load_jobs()[0]
-        assert stored["last_status"] == "error"
-        assert "MAY STILL BE RUNNING" in stored["last_summary"]
-        assert stored["running_task_id"] == first
-        _set_job_fields(job["id"], next_run_at=2.5)
-        assert tick(3.0) == 0
-        assert daemon.runs == 1
-        assert cron_agent.running_job_ids() == set()
-        refused = cron_agent.start_job((stored_jobs := load_jobs())[0], stored_jobs)
-        assert first in refused and "may still be running" in refused
-        refused = yaml.safe_load(cron_job("run_now", job_id=job["id"]))["error"]
-        assert first in refused and "may still be running" in refused
-        assert daemon.runs == 1
-        persistence._save_task_extra({"endTs": int(time.time() * 1000)}, first)
-        assert tick(4.0) == 1
-        assert daemon.runs == 2
-        assert load_jobs()[0]["running_task_id"] == second
-    finally:
-        daemon.close()
 
 
 def _stop_once_the_task_is_named(frame: FrameType, event: str, arg: Any) -> Any:
@@ -1735,7 +1828,9 @@ def test_an_interrupted_in_chat_run_keeps_its_task_as_the_jobs_claim(
     ``daemon_client.run`` answers the Stop with a stop it does not wait
     for (never confirmed here).  Before, the interruption passed through
     ``_run_in_chat_job``: no outcome, no claim, and the next tick or
-    "run now" started the job again beside its running task.
+    "run now" started the job again beside its running task.  The run
+    has no time limit, so a Stop is the one thing that ends its wait
+    while the task runs.
     """
     from kiss.agents.sorcar import persistence
 
@@ -1745,7 +1840,7 @@ def test_an_interrupted_in_chat_run_keeps_its_task_as_the_jobs_claim(
     try:
         job = _create(cron_job(
             "create", name="morning", prompt="say good morning", schedule="every 1m",
-            in_chat=True, timeout="20",
+            in_chat=True,
         ))
         sys.settrace(_stop_once_the_task_is_named)
         try:
@@ -1764,6 +1859,7 @@ def test_an_interrupted_in_chat_run_keeps_its_task_as_the_jobs_claim(
         assert stored["running_task_id"] == first
         _set_job_fields(job["id"], next_run_at=1.0)
         assert tick(2.0) == 0
+        assert cron_agent.running_job_ids() == set()
         refused = cron_agent.start_job((stored_jobs := load_jobs())[0], stored_jobs)
         assert first in refused and "may still be running" in refused
         refused = yaml.safe_load(cron_job("run_now", job_id=job["id"]))["error"]
@@ -1780,16 +1876,16 @@ class _NamesThenDropsDaemon(_FakeDaemon):
     """A daemon stand-in that names the run's task row, then loses the run for good.
 
     The run's connection gets ``status running=true`` and a
-    ``task_settings`` event naming *task_id* (a real run's first events)
-    and is then closed.  The client's reconnect (its ``resumeSession``)
-    is answered with a bare ``replayDone``: the daemon neither
-    re-attached the task as running nor replayed a result, so the client
-    reports the connection lost, naming the task that may still be
-    running, long before the run's timeout.
+    ``task_settings`` event naming the next of *task_ids* (a real run's
+    first events) and is then closed.  The client's reconnect (its
+    ``resumeSession``) is answered with a bare ``replayDone``: the
+    daemon neither re-attached the task as running nor replayed a
+    result, so the client reports the connection lost, naming the task
+    that may still be running.
     """
 
-    def __init__(self, task_id: str) -> None:
-        self.task_id = task_id
+    def __init__(self, task_ids: list[str]) -> None:
+        self.task_ids = task_ids
         self.runs = 0
         super().__init__()
 
@@ -1808,49 +1904,64 @@ class _NamesThenDropsDaemon(_FakeDaemon):
             while self._recv(ws) is not None:  # until the client hangs up
                 pass
             return
+        task_id = self.task_ids[self.runs]
         self.runs += 1
         self._send(ws, {"type": "status", "running": True, "tabId": tab_id})
         self._send(ws, {
-            "type": "task_settings", "tabId": tab_id, "taskId": self.task_id, "settings": {},
+            "type": "task_settings", "tabId": tab_id, "taskId": task_id, "settings": {},
         })
         # Returning closes the connection under the running task.
 
 
-def test_a_connection_lost_before_the_timeout_claims_the_job_for_the_named_task(
+def test_a_lost_connection_claims_the_job_for_the_named_task(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A run whose daemon connection fails claims the job for the task the daemon named.
 
     The daemon stand-in names the run's task row, then drops the run:
-    the dispatch ends before the run's timeout with the connection-lost
-    error (no detached job to collect), carrying the task's row id.
-    That id is the job's claim exactly as an unconfirmed stop's is: the
-    next due tick launches nothing and "run now" refuses while the row
-    is unfinished, so the job never runs twice over its own task; once
-    the row ends the job runs again.
+    the dispatch ends with the connection-lost error (no detached job
+    to collect), carrying the task's row id.  Only the SEA lives in the
+    scratch directory; the possibly still running task works in the
+    job's ``work_dir``, so that is the directory the error names, with
+    the kept scratch directory beside it.  The id is the job's claim:
+    the next due tick launches nothing and "run now" refuses while the
+    row is unfinished, so the job never runs twice over its own task;
+    once the row ends the job runs again and the new run's task
+    replaces the claim.
     """
     from kiss.agents.sorcar import persistence
 
     task_id, _ = persistence._add_task("say hi", "")
-    daemon = _NamesThenDropsDaemon(task_id)
+    second, _ = persistence._add_task("say hi", "")
+    daemon = _NamesThenDropsDaemon([task_id, second])
     monkeypatch.setenv("KISS_SORCAR_LOCAL", str(daemon.endpoint_file))
+    project = tmp_path / "project"
+    project.mkdir()
     try:
-        job = _create(cron_job("create", name="dropped", prompt="say hi", schedule="every 1m"))
+        job = _create(cron_job(
+            "create", name="dropped", prompt="say hi", schedule="every 1m",
+            work_dir=str(project),
+        ))
         _set_job_fields(job["id"], next_run_at=1.0)
         assert tick(2.0) == 1
         stored = load_jobs()[0]
         assert stored["last_status"] == "error"
         assert "MAY STILL BE RUNNING" in stored["last_summary"]
+        assert f"running in {project.resolve()}" in stored["last_summary"]
+        kept = [p for p in (tmp_path / "cron" / "runs").iterdir() if p.is_dir()]
+        assert len(kept) == 1
+        assert f"scratch directory {kept[0]}" in stored["last_summary"]
         assert stored["running_task_id"] == task_id
         assert [c["type"] for c in daemon.commands] == ["run", "resumeSession"]
         _set_job_fields(job["id"], next_run_at=2.5)
         assert tick(3.0) == 0
-        assert daemon.runs == 1
+        assert daemon.runs == 1 and load_jobs()[0]["last_run_at"] == 2.0
         refused = cron_agent.start_job((stored_jobs := load_jobs())[0], stored_jobs)
         assert task_id in refused and "may still be running" in refused
         persistence._save_task_extra({"endTs": int(time.time() * 1000)}, task_id)
         assert tick(4.0) == 1
         assert daemon.runs == 2
+        assert load_jobs()[0]["running_task_id"] == second
     finally:
         daemon.close()
 
@@ -1872,19 +1983,18 @@ def test_an_edit_during_an_unresolved_run_keeps_the_claim_of_its_task(
     directory: the edited job keeps that task's claim, so neither a due
     tick nor "run now" launches it before the task's row is finished.
     The run is held at its dispatch while the edit lands, then the
-    daemon stand-in never answers the stop its 0.3-s timeout sends.
+    daemon stand-in names the run's task and drops the run.
     """
-    from kiss.agents.sorcar import daemon_client, persistence
+    from kiss.agents.sorcar import persistence
 
     first, _ = persistence._add_task("say good morning", "")
     second, _ = persistence._add_task("say good evening", "")
-    daemon = _IgnoresStopDaemon([first, second])
+    daemon = _NamesThenDropsDaemon([first, second])
     monkeypatch.setenv("KISS_SORCAR_LOCAL", str(daemon.endpoint_file))
-    monkeypatch.setattr(daemon_client, "_STOP_CONFIRM_GRACE_SECONDS", 0.5)
     try:
         job = _create(cron_job(
             "create", name="morning", prompt="say good morning", schedule="every 1m",
-            in_chat=True, timeout="0.3",
+            in_chat=True,
         ))
         with Pause(cron_agent._run_prompt_job.__code__, _any_run) as held:
             assert cron_agent.apply_job_action("run_now", job["id"]) == ""
@@ -2003,20 +2113,35 @@ def test_interrupted_cli_scheduler_stops_the_task_of_its_running_prompt_job(
 def test_cli_create_with_work_dir_flags(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture,
 ) -> None:
-    """kiss-cron --create passes --work-dir/--timeout through."""
+    """kiss-cron --create passes --work-dir and -m through, and --timeout for a command."""
     project = tmp_path / "project"
     project.mkdir()
     out = _run_cli(
         monkeypatch, capsys, "--create", "nightly", "--schedule", "0 12 * * *",
-        "--prompt", "run the tests", "--work-dir", str(project),
-        "--timeout", "7200", "-m", "some-model",
+        "--prompt", "run the tests", "--work-dir", str(project), "-m", "some-model",
     )
     created = yaml.safe_load(out)["created"]
     assert created["work_dir"] == str(project.resolve())
-    assert created["timeout"] == 7200.0
-    assert created["model_name"] == "some-model"
+    assert created["model_name"] == "some-model" and "timeout" not in created
     listed = yaml.safe_load(_run_cli(monkeypatch, capsys, "--list"))["jobs"][0]
     assert listed["work_dir"] == str(project.resolve())
+    # A time limit is a command job's; a prompt job has none, and no job has a budget flag.
+    out = _run_cli(
+        monkeypatch, capsys, "--create", "limited", "--schedule", "0 13 * * *",
+        "--prompt", "run the tests", "--timeout", "7200",
+    )
+    assert "a prompt job has no time limit" in yaml.safe_load(out)["error"]
+    out = _run_cli(
+        monkeypatch, capsys, "--create", "sweep", "--schedule", "0 14 * * *",
+        "--command", "true", "--timeout", "7200",
+    )
+    assert yaml.safe_load(out)["created"]["timeout"] == 7200.0
+    with pytest.raises(SystemExit):
+        _run_cli(
+            monkeypatch, capsys, "--create", "capped", "--schedule", "0 15 * * *",
+            "--prompt", "p", "--budget", "2",
+        )
+    assert len(load_jobs()) == 2
 
 
 def _ensure(prompt: str = "do the thing") -> dict:
@@ -2267,6 +2392,121 @@ def test_a_scheduler_stopped_outside_an_event_loop_refuses_a_run_only_while_it_s
     assert _wait_for_run(late["id"])["last_summary"] == "late"
 
 
+def _bystander(done: threading.Event, interrupted: list[BaseException]) -> None:
+    """Wait for *done* in short slices, noting what is raised in this thread meanwhile."""
+    try:
+        while not done.wait(0.01):
+            pass
+    except BaseException as e:  # noqa: BLE001 - a Stop meant for another thread
+        interrupted.append(e)
+
+
+@posix_only("the job is an sh command")
+def test_a_stop_is_raised_in_the_run_it_found_and_in_no_thread_started_since(
+    tmp_path: Path,
+) -> None:
+    """A scheduler's stop raises its Stop in a run that executes its job, and nowhere else.
+
+    The Stop is raised by thread id.  A run that ended after the stop had
+    found it alive left its id to the next thread started, which was then
+    stopped in its place.  The stop is held here just before it raises the
+    Stop, and the run ends its job meanwhile: its thread stays until the
+    stop has passed, so no thread started since has its id.
+    """
+    up, go = tmp_path / "up", tmp_path / "go"
+    job = _create(cron_job(
+        "create", name="ending", schedule="every 1d",
+        command=f"touch {up}; while [ ! -e {go} ]; do sleep 0.05; done; echo over",
+    ))
+    stop_event = start_scheduler_thread(interval=3600)
+    assert cron_agent.apply_job_action("run_now", job["id"]) == ""
+    run = cron_agent._running[job["id"]]
+    deadline = time.monotonic() + 20
+    while not up.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    stopper = threading.Thread(
+        target=cron_agent.stop_scheduler_thread, args=(stop_event,), daemon=True,
+    )
+    done = threading.Event()
+    interrupted: list[BaseException] = []
+    bystanders = [
+        threading.Thread(target=_bystander, args=(done, interrupted), daemon=True)
+        for _ in range(8)
+    ]
+    with Pause(tool_interrupt.inject_async_exception.__code__, _stops_a_run) as stop:
+        stopper.start()
+        assert stop.paused.wait(30)
+        go.touch()
+        while load_jobs()[0]["last_summary"] != "over" and time.monotonic() < deadline:
+            time.sleep(0.05)
+        run.join(0.5)  # ended, unless it waits for the stop that found it
+        for bystander in bystanders:
+            bystander.start()
+    stopper.join(60)
+    done.set()
+    for bystander in bystanders:
+        bystander.join(10)
+    assert interrupted == []
+    assert not run.is_alive() and load_jobs()[0]["last_summary"] == "over"
+
+
+def _joins_a_run(local_vars: dict[str, Any]) -> bool:
+    """Whether a ``Thread.join`` waits for a run thread to end, as a stop does (for ``Pause``)."""
+    return isinstance(local_vars["self"], cron_agent._RunThread)
+
+
+def test_a_stop_that_finds_a_run_thread_before_its_run_leaves_the_stop_to_the_thread(
+    capfd: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A run thread stopped before it executes its job ends by itself, the job not run.
+
+    A Stop raised in the thread there, outside everything that handles
+    a Stop, escaped it as a traceback in the host's log.
+    """
+    job = _create(cron_job("create", name="early", command="echo ran", schedule="every 1d"))
+    stop_event = start_scheduler_thread(interval=3600)
+    stopper = threading.Thread(
+        target=cron_agent.stop_scheduler_thread, args=(stop_event,), daemon=True,
+    )
+    entering = Pause(cron_agent._run_locked.__code__, _any_run)
+    waiting = Pause(threading.Thread.join.__code__, _joins_a_run)
+    with caplog.at_level("INFO", logger=cron_agent.__name__):
+        with Pauses(entering, waiting):
+            assert cron_agent.apply_job_action("run_now", job["id"]) == ""
+            assert entering.paused.wait(30)
+            stopper.start()
+            assert waiting.paused.wait(30)  # the stop has looked, and found the thread
+            entering.release()
+        stopper.join(60)
+    assert f"Cron job {job['id']} stopped: its host is exiting" in caplog.text
+    assert "Traceback" not in capfd.readouterr().err
+    assert load_jobs()[0]["last_status"] == ""
+
+
+def test_a_scheduler_pass_that_outlives_its_schedulers_stop_starts_nothing() -> None:
+    """A pass still selecting when its scheduler is stopped claims and starts nothing.
+
+    The stop waits a bounded time for the pass it finds at work; a pass a
+    stalled read holds for longer went on to claim the due job and start
+    its run after the stop had returned, a run nobody stops.  The job
+    stays due for the next scheduler.
+    """
+    job = _create(cron_job("create", name="due", command="echo ran", schedule="1h"))
+    _set_job_fields(job["id"], next_run_at=time.time() - 1)
+    stop = threading.Event()
+    scheduler = threading.Thread(target=cron_agent.run_scheduler, args=(stop, 3600), daemon=True)
+    with Pause(cron_agent.running_job_ids.__code__, _any_run) as selecting:
+        scheduler.start()
+        assert selecting.paused.wait(30)
+        stop.set()
+    scheduler.join(30)
+    assert not scheduler.is_alive() and cron_agent.running_job_ids() == set()
+    stored = load_jobs()[0]
+    assert (stored["enabled"], stored["last_status"]) == (True, "")
+    assert tick() == 1
+    assert load_jobs()[0]["last_summary"] == "ran"
+
+
 def test_a_scheduler_started_on_the_event_loop_of_a_stopped_one_starts_runs_again() -> None:
     """A new scheduler host ends the refusal a stopped one left on its event loop.
 
@@ -2294,6 +2534,7 @@ def test_a_scheduler_started_on_the_event_loop_of_a_stopped_one_starts_runs_agai
     assert load_jobs()[0]["last_summary"] == "again"
 
 
+@pytest.mark.usefixtures("pacific_machine")
 def test_run_context_names_time_window_and_previous_result() -> None:
     """The block carries now, the schedule, the window start, the previous attempt, its result."""
     job = {
@@ -2354,15 +2595,10 @@ def test_covered_until_advances_on_success_or_silence_and_survives_failures(
     assert silent["last_status"] == "silent" and silent["covered_until"] > covered
 
 
-def test_failure_backoff_doubles_to_a_day() -> None:
-    assert cron_agent.failure_backoff_seconds(0) == 0
-    assert [cron_agent.failure_backoff_seconds(n) for n in (1, 2, 3, 5, 6)] == [
-        3600, 7200, 14400, 57600, 86400,
-    ]
-
-
-def test_repeated_identical_failure_is_delivered_once_and_backs_off(tmp_path: Path) -> None:
-    """The second identical failure is not written to the log and pushes next_run_at by an hour."""
+def test_repeated_identical_failure_is_delivered_once_and_keeps_its_schedule(
+    tmp_path: Path,
+) -> None:
+    """The second identical failure is not written to the log; the next run is not postponed."""
     job = _create(cron_job(
         "create", name="broken", command="echo same-error >&2; exit 3",
         schedule="every 1m",
@@ -2374,12 +2610,11 @@ def test_repeated_identical_failure_is_delivered_once_and_backs_off(tmp_path: Pa
     log_path = tmp_path / "cron" / "output" / f"{job['id']}.md"
     assert log_path.read_text(encoding="utf-8").count("same-error") == 1
     _set_job_fields(job["id"], next_run_at=1.0)
-    before = time.time()
     assert tick(2.0) == 1
     second = load_jobs()[0]
     assert second["failure_streak"] == 1
-    assert second["last_delivery"][0].startswith("repeat of the previous failure (1)")
-    assert second["next_run_at"] >= before + 3600
+    assert second["last_delivery"] == ["repeat of the previous failure (1): not delivered again"]
+    assert second["next_run_at"] == compute_next_run("every 1m", 2.0)  # no back-off
     assert log_path.read_text(encoding="utf-8").count("same-error") == 1
     # A different failure (or a success) resets the streak and is delivered.
     _set_job_fields(job["id"], next_run_at=1.0, command="echo other-error >&2; exit 4")
@@ -2398,7 +2633,7 @@ def test_repeated_identical_failure_is_delivered_once_and_backs_off(tmp_path: Pa
     assert tick(2.0) == 1
     again = load_jobs()[0]
     assert again["last_delivery"] == ["error: unknown channel 'nowhere'"]
-    assert again["failure_streak"] == 0 and again["next_run_at"] < time.time() + 3600
+    assert again["failure_streak"] == 0
     assert log_path.read_text(encoding="utf-8").count("third-error") == 2
     # A failure whose one line is longer than the summary the store keeps
     # of it repeats like any other.
@@ -2433,6 +2668,9 @@ def test_prompt_job_naming_an_unconnected_connector_does_not_dispatch(
     assert stored["last_status"] == "error"
     assert stored["last_summary"].startswith("Gmail is not connected: this scheduled job")
     assert "/gmail authenticate" in stored["last_summary"]
+    # The job stays on its schedule, and the message says so (no back-off).
+    assert "tries again at each scheduled time" in stored["last_summary"]
+    assert stored["next_run_at"] == compute_next_run("every 1h", 2.0)
     assert cron_agent.connector_problem("list my open pull requests") is None
     # A connector's word inside another word names no connector: such a job
     # was held back for a calendar and a drive it never mentioned (audit
@@ -2463,15 +2701,22 @@ def test_connector_preflight_skips_authentication_and_in_chat_jobs() -> None:
     assert cron_agent.connector_problem("Summarise my Gmail inbox", in_chat=True) is None
 
 
-def test_cron_prompt_sea_swaps_the_full_base_for_the_lite_one() -> None:
-    """A scheduled run gets the lite base plus the scheduled-run rules; the suffix survives."""
+def test_cron_prompt_sea_adds_the_scheduled_run_rules_to_the_prompt_it_is_given() -> None:
+    """A scheduled run keeps the system prompt of a chat task and gets the scheduled-run rules.
+
+    The rules keep the run unattended and quiet (no question to the
+    user, ``[SILENT]`` when there is nothing to report) and do not
+    forbid changing scheduled jobs; the SEA pins no setting, so the
+    classifier chooses the run's prompt as it does for a chat task.
+    """
     from kiss.agents.sorcar.cron_prompt_sea import CRON_RUN_RULES, CronPromptSea
-    from kiss.core.base import SYSTEM_PROMPT, SYSTEM_PROMPT_LITE
+    from kiss.core.base import SYSTEM_PROMPT
 
     sea = CronPromptSea()
-    rewritten = sea.system_prompt(SYSTEM_PROMPT + "\n\n# House rule\nbe brief")
-    assert rewritten == SYSTEM_PROMPT_LITE + CRON_RUN_RULES + "\n\n# House rule\nbe brief"
-    assert len(rewritten) < len(SYSTEM_PROMPT) // 2
-    assert "never call ask_user_question" in rewritten
+    full = SYSTEM_PROMPT + "\n\n# House rule\nbe brief"
+    assert sea.system_prompt(full) == full + CRON_RUN_RULES
     assert sea.system_prompt("custom base") == "custom base" + CRON_RUN_RULES
-    assert sea.settings({"auto_classify": True})["auto_classify"] is False
+    assert "never call ask_user_question" in CRON_RUN_RULES
+    assert "reply with exactly [SILENT]" in CRON_RUN_RULES
+    assert "scheduled jobs" not in CRON_RUN_RULES
+    assert sea.settings({"auto_classify": True}) == {"auto_classify": True}

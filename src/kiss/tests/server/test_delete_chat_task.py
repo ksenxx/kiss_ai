@@ -9,14 +9,19 @@ End-to-end over a real history.db (redirected to a temp dir): the
 persistence helpers remove the task rows, their sub-tasks and events
 (a chat delete also drops its ``chat_summaries`` row); the command
 handlers refuse a live task with a notice and nudge every page with
-``tasks_updated`` once the rows are gone.
+``tasks_updated`` once the rows are gone.  A task is live in this
+process (its agent state) or in another one on the same history (a
+``kiss`` CLI run, a second daemon: a real child process here), which is
+known by its row alone.
 """
 
 from __future__ import annotations
 
+import multiprocessing
 import shutil
 import sqlite3
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +29,7 @@ import kiss.agents.sorcar.persistence as th
 from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
 from kiss.tests.server.conftest import (
+    EntryGate,
     clear_agent_states,
     make_capturing_server,
     redirect_persistence,
@@ -287,6 +293,110 @@ class TestDeleteCommands(_DbTest):
         assert API["deleteTask"].required == ("taskId",)
         assert API["deleteChat"].required == ("chatId",)
         assert API["openExternal"].required == ("url",)
+
+
+def _peer(home: str, link: Any) -> None:
+    """Another Sorcar process on the same history: it makes the persistence calls it is sent.
+
+    A request is the name of a ``persistence`` function and its
+    arguments; the answer is what the call returned.  The process runs
+    until its link closes.
+    """
+    redirect_persistence(home)
+    try:
+        while True:
+            name, args, kwargs = link.recv()
+            link.send(getattr(th, name)(*args, **kwargs))
+    except EOFError:
+        pass
+
+
+class TestTaskOfAnotherProcess(_DbTest):
+    """A task another process runs has no agent state here: its unfinished row tells.
+
+    The delete took the row of such a task, and the rows of a sub-task
+    its process started under a finished task while the delete waited
+    for the database: the events, the result and the end the task then
+    saved went nowhere.
+    """
+
+    def setup_method(self) -> None:
+        super().setup_method()
+        spawn = multiprocessing.get_context("spawn")
+        self.link, theirs = spawn.Pipe()
+        self.peer = spawn.Process(target=_peer, args=(self.tmpdir, theirs), daemon=True)
+        self.peer.start()
+        theirs.close()
+
+    def teardown_method(self) -> None:
+        threading.setprofile(None)
+        self.link.close()  # ends the peer at its next read
+        self.peer.join(30)
+        self.peer.kill()
+        super().teardown_method()
+
+    def _in_peer(self, name: str, *args: Any, **kwargs: Any) -> Any:
+        """Return what ``persistence.<name>(*args, **kwargs)`` returned in the peer."""
+        self.link.send((name, args, kwargs))
+        assert self.link.poll(120), f"the peer never answered {name}"
+        return self.link.recv()
+
+    def test_a_task_running_in_another_process_is_refused(self) -> None:
+        task_id, chat_id = self._in_peer("_add_task", "peer task")
+        server, events = make_capturing_server()
+
+        server._cmd_delete_task({"taskId": task_id, "tabId": "tab-x", "connId": "c9"})
+        server._cmd_delete_chat({"chatId": chat_id, "tabId": "tab-x", "connId": "c9"})
+
+        assert [n["text"] for n in _notices(events)] == [
+            "Cannot delete the task: its task is still running. Stop it first.",
+            "Cannot delete the chat: its task is still running. Stop it first.",
+        ]
+        assert {"type": "tasks_updated"} not in events
+        assert _count("SELECT COUNT(*) FROM deleted_tasks") == 0
+        assert _count("SELECT COUNT(*) FROM deleted_chats") == 0
+        # The task goes on: its last event, its result and its end are stored.
+        self._in_peer("_queue_chat_event", {"type": "system_output", "text": "last"}, task_id)
+        self._in_peer("_flush_chat_events", task_id)
+        self._in_peer("_save_task_result", "Done", task_id, success=True)
+        self._in_peer("_save_task_extra", {"endTs": 5}, task_id)
+        row = th._get_db().execute(
+            "SELECT result, success, end_ts FROM task_history WHERE id = ?", (task_id,),
+        ).fetchone()
+        assert tuple(row) == ("Done", 1, 5)
+        assert _count("SELECT COUNT(*) FROM events WHERE task_id = ?", task_id) == 1
+        # Ended, it is deleted, though the process that ran it lives on.
+        server._cmd_delete_chat({"chatId": chat_id, "tabId": "tab-x", "connId": "c9"})
+        assert _count("SELECT COUNT(*) FROM task_history") == 0
+        assert {"type": "tasks_updated"} in events
+
+    def test_a_sub_task_another_process_starts_meanwhile_keeps_its_tree(self) -> None:
+        """The delete is parked at the database: its checks of what runs are behind it."""
+        parent, chat_id = th._add_task("parent done")
+        server, events = make_capturing_server()
+        cmd = {"taskId": parent, "tabId": "tab-x", "connId": "c9"}
+        gate = EntryGate(th._delete_task_rows.__code__)
+        deleter = gate.start(server._cmd_delete_task, cmd)
+        assert gate.reached.wait(10), "the delete never reached the database"
+        self._in_peer(
+            "_add_task", "console child", chat_id, {"subagent": {"parent_task_id": parent}},
+        )
+        gate.release.set()
+        deleter.join(timeout=10)
+        assert not deleter.is_alive()
+
+        assert _count("SELECT COUNT(*) FROM task_history") == 2
+        assert _count("SELECT COUNT(*) FROM deleted_tasks") == 0
+        assert [n["text"] for n in _notices(events)] == [
+            "Cannot delete the task: its task is still running. Stop it first.",
+        ]
+        assert {"type": "tasks_updated"} not in events
+        # Its process killed, nothing runs the sub-task: the tree goes.
+        self.peer.kill()
+        self.peer.join(30)
+        server._cmd_delete_task(cmd)
+        assert _count("SELECT COUNT(*) FROM task_history") == 0
+        assert {"type": "tasks_updated"} in events
 
 
 def test_sqlite_rows_are_really_gone_on_disk(tmp_path: Any) -> None:

@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 
 import kiss.core.user_config as user_config
+from kiss.core import key_store
 from kiss.core.user_config import (
     load_config,
     save_config,
@@ -102,8 +103,9 @@ class TestCommandHandlerIntegration:
     ) -> None:
         """saveConfig with API keys writes them to the canonical store and env.
 
-        Keys land in ``$KISS_HOME/api_keys.env`` only; the shell RC gets a
-        hook sourcing that file, never a second copy of the key.
+        Keys land in the sealed store of ``$KISS_HOME`` only; the shell RC
+        gets a hook sourcing ``api_keys.env``, which loads them from it,
+        never a second copy of the key.
         """
         monkeypatch.setenv("SHELL", "/bin/zsh")
         monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
@@ -116,8 +118,9 @@ class TestCommandHandlerIntegration:
         assert os.environ["OPENROUTER_API_KEY"] == "or-key-123"
         assert (
             f"export OPENROUTER_API_KEY={shlex.quote('or-key-123')}"
-            in user_config.api_keys_env_path().read_text()
+            in key_store.read(user_config.api_keys_env_path().parent)
         )
+        assert "or-key-123" not in user_config.api_keys_env_path().read_text()
         rc_content = (Path.home() / ".zshrc").read_text()
         assert "or-key-123" not in rc_content
         assert '. "$HOME/.kiss/api_keys.env"' in rc_content

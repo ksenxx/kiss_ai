@@ -31,6 +31,7 @@ import sqlite3
 import threading
 from collections.abc import Iterator
 from contextlib import closing
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -69,6 +70,7 @@ from kiss.tests.server.parallel_agent_harness import (
     request_text,
     tool_call_response,
 )
+from kiss.tests.server.pause import Pause
 
 WAYS_OUT = (
     "Ways out: do the work inline in this task; or name the disjoint files/commands in each "
@@ -180,6 +182,12 @@ def _child_rows(env: IsolatedKissHome) -> list[str]:
     return sorted(row[2] for row in rows if row[1] == parents[0][0])
 
 
+def _note_compared(compared: list[list[str]], frame_locals: dict[str, Any]) -> bool:
+    """``Pause`` matcher that holds nothing: note the tasks ``undivided_work`` is to compare."""
+    compared.append(list(frame_locals["tasks"]))
+    return False
+
+
 def test_same_family_run_agent_without_named_pieces_is_refused(
     env: IsolatedKissHome, daemon: str,
 ) -> None:
@@ -209,7 +217,9 @@ def test_fan_out_over_distinct_files_runs_on_the_callers_family(
     script = _ScriptedParent(
         tool_call_response("run_parallel", {"tasks": tasks}), ("KID-1", "KID-2"),
     )
-    result = _run_parent(env, daemon, f"{PARENT_MARK} do the work", script)
+    compared: list[list[str]] = []
+    with Pause(undivided_work.__code__, partial(_note_compared, compared)):
+        result = _run_parent(env, daemon, f"{PARENT_MARK} do the work", script)
     assert result.success is True, result
     text = script.tool_result()
     assert sorted(script.children) == ["KID-1", "KID-2"], text[-1500:]
@@ -217,6 +227,10 @@ def test_fan_out_over_distinct_files_runs_on_the_callers_family(
     assert "another family" not in text and "no other family" not in text
     assert "done-KID-1" in text and "done-KID-2" in text
     assert [row[:5] for row in _child_rows(env)] == ["KID-1", "KID-2"]
+    # The call's tasks were compared pair by pair once, for the plan of the first: its
+    # verdict is the one of every sibling of its kind, and ``run_parallel`` hands it on
+    # (S4-10: they were compared again for each sibling).
+    assert compared == [["KID-1 edit src/a.py then say done", "KID-2 edit src/b.py then say done"]]
 
 
 def test_fan_out_naming_the_same_file_is_refused(env: IsolatedKissHome, daemon: str) -> None:
@@ -359,7 +373,7 @@ def test_a_fan_out_is_judged_task_by_task_from_one_plan() -> None:
         tasks = ["Verify src/a.py", "Verify src/b.py"]
         first = _plan(tasks[0], tool_profile="review", sibling_tasks=tasks)
         assert isinstance(first, dict), first
-        second = sibling_plan(first, tasks[1], "", _Caller(), tasks)
+        second = sibling_plan(first, tasks[1], "", _Caller(), tasks, {})
         assert isinstance(second, dict), second
         assert tasks[1] in second["prompt"] and tasks[0] not in second["prompt"]
         assert second["model_name"] == chosen and second["model_note"] == SECOND_OPINION_NOTE
@@ -371,7 +385,7 @@ def test_a_fan_out_is_judged_task_by_task_from_one_plan() -> None:
         mixed = ["Review the diff for bugs", "Implement the feature"]
         first = _plan(mixed[0], sibling_tasks=mixed)
         assert isinstance(first, dict), first
-        refused = sibling_plan(first, mixed[1], "", _Caller(), mixed)
+        refused = sibling_plan(first, mixed[1], "", _Caller(), mixed, {})
         assert isinstance(refused, str) and "names no file" in refused, refused
         assert run_agents_parallel("", mixed, parent_agent=_Caller()) == refused
     finally:
@@ -404,6 +418,60 @@ def test_sea_that_pins_its_model_is_a_pinned_reviewer(tmp_path: Path) -> None:
         assert isinstance(refused, str) and "a sub-agent on gpt-4o is this task's own" in refused
     finally:
         offline.__exit__(None, None, None)
+
+
+def test_sea_with_a_system_prompt_of_its_own_may_run_on_the_callers_model(tmp_path: Path) -> None:
+    """``run_agent`` of a SEA that overrides ``system_prompt`` starts another agent.
+
+    A task on Fable 5.2 max that started ``/improve`` (its own prompt and
+    tools) with no model named was refused as "the same model with less
+    context" on 2026-12-13 and changed its own model to get the call
+    through.  A SEA without a prompt of its own is still the caller with
+    less context, and a fan-out is still judged by its named pieces.
+    """
+    head = "from kiss.agents.seas.base.base_sea import BaseSea\n\nclass Sea(BaseSea):\n"
+    plain = tmp_path / "plain_sea.py"
+    plain.write_text(
+        head + "    def settings(self, settings):\n        return settings | {'timeout': 60}\n",
+        encoding="utf-8",
+    )
+    own = tmp_path / "own_sea.py"
+    own.write_text(
+        head + "    def system_prompt(self, system_prompt):\n"
+        "        return system_prompt + '\\nYou improve the other agents.'\n",
+        encoding="utf-8",
+    )
+    inherited = tmp_path / "inherited_sea.py"  # the override comes from a base of the class
+    inherited.write_text(
+        "from kiss.agents.seas.base.base_sea import BaseSea\n\n"
+        "class _Rules:\n"
+        "    def system_prompt(self, system_prompt):\n"
+        "        return 'You review papers.'\n\n"
+        "class Sea(_Rules, BaseSea):\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+    with OfflineFastModel():
+        refused = plan_run_agent(str(tmp_path), "probe the host", str(plain),
+                                 parent_agent=_Caller())
+        assert isinstance(refused, str), refused
+        assert f"a sub-agent on {STANDIN_MODEL} is this task's own model" in refused
+        for sea in (own, inherited):
+            plan = plan_run_agent(str(tmp_path), "probe the host", str(sea),
+                                  parent_agent=_Caller())
+            assert isinstance(plan, dict), plan
+            assert plan["model_name"] == "" and plan["model_note"] == ""
+            assert plan["sea_path"] == str(sea) and plan["inherit"] is True
+        # A fan-out of the same SEA is a fan-out: its tasks must name disjoint pieces.
+        tasks = ["probe the host", "probe the network"]
+        refused = plan_run_agent(str(tmp_path), tasks[0], str(own), parent_agent=_Caller(),
+                                 siblings=2, sibling_tasks=tasks)
+        assert isinstance(refused, str) and "names no file" in refused, refused
+        tasks = ["edit src/a.py", "edit src/b.py"]
+        first = plan_run_agent(str(tmp_path), tasks[0], str(own), parent_agent=_Caller(),
+                               siblings=2, sibling_tasks=tasks)
+        assert isinstance(first, dict), first
+        assert isinstance(sibling_plan(first, tasks[1], str(tmp_path), _Caller(), tasks, {}), dict)
 
 
 def test_daemon_that_pins_its_model_keeps_the_review_on_it(
@@ -536,7 +604,7 @@ def test_the_effort_a_model_configuration_asks_for_outranks_the_catalogs(tmp_pat
     tasks = [probe, "probe the guest"]
     first = _plan(tasks[0], caller=caller, options=at_high, sibling_tasks=tasks)
     assert isinstance(first, dict), first
-    assert isinstance(sibling_plan(first, tasks[1], "", caller, tasks), dict)
+    assert isinstance(sibling_plan(first, tasks[1], "", caller, tasks, {}), dict)
     # A SEA's model_config outranks the inherited one, and the call's outranks the SEA's.
     sea = tmp_path / "high_effort_sea.py"
     sea.write_text(

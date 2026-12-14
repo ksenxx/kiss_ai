@@ -705,22 +705,3 @@ def test_tokens_equal_compares_any_two_strings() -> None:
     assert pqc.tokens_equal("", "")
     assert pqc.tokens_equal("clé \ud800", "clé \ud800")
     assert not pqc.tokens_equal("clé \ud800", "clé \ud801")
-
-
-def test_the_inventory_names_the_cnsa_2_0_algorithms() -> None:
-    """Each purpose has its algorithm, none of them classical, in a mapping of the caller's own."""
-    inventory = pqc.inventory()
-    assert inventory["key establishment"] == "ML-KEM-1024 (FIPS 203)"
-    assert inventory["digital signature"].startswith("ML-DSA-87 (FIPS 204)")
-    assert inventory["symmetric encryption"].startswith("AES-256-GCM")
-    assert inventory["stream encryption"].startswith("STREAM")
-    assert "AES-256-GCM" in inventory["stream encryption"]
-    assert inventory["hashing"].startswith("SHA-384")
-    assert inventory["key derivation"].startswith("HKDF-SHA384")
-    for part in ("HPKE", "ML-KEM-1024", "HKDF-SHA384", "AES-256-GCM"):
-        assert part in inventory["public-key encryption"]
-    named = " ".join(inventory.values())
-    for classical in ("RSA", "25519", "P-256", "P-384", "SHA-256", "SHA256", "-768", "-65"):
-        assert classical not in named
-    inventory.clear()
-    assert pqc.inventory()["key establishment"] == "ML-KEM-1024 (FIPS 203)"

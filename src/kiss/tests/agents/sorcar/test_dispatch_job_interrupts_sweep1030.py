@@ -40,9 +40,13 @@ import pytest
 from kiss.agents.sorcar import agent_dispatch, cron_agent
 from kiss.agents.sorcar.agent_dispatch import (
     DEFAULT_AGENT_PATH,
+    make_agent_job_tool,
     make_run_agent_tool,
     make_run_parallel_tool,
 )
+from kiss.agents.sorcar.sorcar_agent import SorcarAgent
+from kiss.core import tool_interrupt
+from kiss.core.tool_interrupt import ToolCallInterrupted
 from kiss.server.task_runner import inject_keyboard_interrupt
 from kiss.tests.agents.sorcar.test_dispatch_timeout import _StopConfirmingDaemon
 
@@ -82,7 +86,7 @@ def _interrupted(call: Callable[[], object], trace: Any) -> bool:
         try:
             call()
             outcome.append("returned")
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, ToolCallInterrupted):
             outcome.append("interrupted")
         finally:
             sys.settrace(None)
@@ -215,6 +219,67 @@ def test_a_stop_inside_an_ownerless_run_parallel_start_cancels_its_job(
     tasks = json.dumps(["never finishes", "never finishes either"])
     assert _interrupted(partial(run_parallel, tasks, DEFAULT_AGENT_PATH, timeout="30"), stop)
     _assert_the_ownerless_job_was_abandoned(stop)
+
+
+class _StopInTheLaunch:
+    """Trace function: raise a tool call's Stop at the *n*-th point of a launch where one lands.
+
+    Those are the line events of ``_register_and_start``'s own frame and the entry of the
+    shield it starts the thread under (``call_without_injection``, its mark not yet
+    published); inside the shield an injected Stop waits for the call to end.
+    """
+
+    def __init__(self, n: int) -> None:
+        self.n = n
+        self.seen = 0
+
+    def __call__(self, frame: FrameType, event: str, arg: Any) -> Any:
+        launch = agent_dispatch._register_and_start.__code__
+        shielded = frame.f_code is tool_interrupt.call_without_injection.__code__ and (
+            frame.f_back is not None and frame.f_back.f_code is launch)
+        if frame.f_code is not launch and not shielded:
+            return None
+        if event == ("call" if shielded else "line"):
+            self.seen += 1
+            if self.seen == self.n:
+                sys.settrace(None)
+                raise ToolCallInterrupted
+        return None if shielded else self
+
+
+@pytest.mark.parametrize("parallel", [False, True], ids=["run_agent", "run_parallel"])
+def test_a_tool_stop_inside_a_launch_leaves_no_job_that_never_runs(
+    tmp_path: Path, daemon: _StopConfirmingDaemon, parallel: bool,
+) -> None:
+    """Audit 2026-12-13 (S1-3): a job was registered before the shield of its start began.
+
+    A Stop of the tool call raised in between (the calling task runs on) left its owner a
+    job whose thread never started: it never finished, ``agent_job`` could not kill it and
+    a ``wait_any`` without a bound polled for good.
+    """
+    owner = SorcarAgent("launch-owner")
+    tool = make_agent_job_tool(owner)
+    if parallel:
+        tasks = json.dumps(["never finishes", "never finishes either"])
+        run_parallel = make_run_parallel_tool(str(tmp_path), owner)
+        call = partial(run_parallel, tasks, DEFAULT_AGENT_PATH, timeout="1")
+    else:
+        run_agent = make_run_agent_tool(str(tmp_path), owner)
+        call = partial(run_agent, "never finishes", DEFAULT_AGENT_PATH, wait="false")
+    point = 0
+    interrupted = True
+    try:
+        while interrupted:  # one Stop per point, until a launch goes through
+            point += 1
+            interrupted = _interrupted(call, _StopInTheLaunch(point))
+            for job in agent_dispatch.agent_jobs_of(owner).values():
+                assert "is still running" not in tool(job.job_id, "kill"), (
+                    f"a Stop at point {point} of the launch left {job.job_id} registered "
+                    "with a thread that never started"
+                )
+        assert point > 3, "the launch had too few points for the race to be exercised"
+    finally:
+        agent_dispatch.kill_jobs_of(owner)
 
 
 def _inside(tid: int | None, method: str, event: threading.Event) -> bool:

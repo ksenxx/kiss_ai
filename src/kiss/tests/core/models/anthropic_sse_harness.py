@@ -113,7 +113,7 @@ class _Handler(BaseHTTPRequestHandler):
             server.request_paths.append(self.path)
         body = b"".join(server.chunks)
         time.sleep(server.delay)
-        self.send_response(server.status)
+        self.send_response(200)
         self.send_header("Content-Type", server.content_type)
         if server.hold is None:
             self.send_header("Content-Length", str(len(body)))
@@ -148,7 +148,6 @@ class ScriptedAnthropicServer:
     def __init__(
         self,
         chunks: list[bytes] | None = None,
-        status: int = 200,
         content_type: str = "text/event-stream",
         hold: threading.Event | None = None,
         delay: float = 0.0,
@@ -158,9 +157,6 @@ class ScriptedAnthropicServer:
         Args:
             chunks: The bytes to answer every request with; defaults to
                 the SSE chunks of a one-text-block assistant turn.
-            status: The HTTP status code of every reply; a non-200 code
-                turns the scripted reply into a real API error (give the
-                error JSON as a single chunk).
             content_type: The Content-Type of every reply.
             hold: When given, every reply's body stays open after its
                 chunks (no EOF) until this event is set.
@@ -168,7 +164,6 @@ class ScriptedAnthropicServer:
         """
         self._server = _DaemonServer(("127.0.0.1", 0), _Handler)
         self._server.chunks = chunks or text_message_stream()  # type: ignore[attr-defined]
-        self._server.status = status  # type: ignore[attr-defined]
         self._server.content_type = content_type  # type: ignore[attr-defined]
         self._server.hold = hold  # type: ignore[attr-defined]
         self._server.delay = delay  # type: ignore[attr-defined]

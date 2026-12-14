@@ -16,6 +16,7 @@ makes a complaint is tested on a real page of its own below.
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import os
 import re
@@ -25,6 +26,7 @@ import subprocess
 import sys
 import threading
 import urllib.request
+from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -44,6 +46,14 @@ MISSING_URL = "http://showcase.test/gone.png"
 BROKEN_PAGE = (
     "<script>console.log('fine'); console.error('broken'); throw new Error('lost')</script>"
     "<img src='/gone.png'>"
+)
+# The areas of the fake daemon that a release has data of.
+RELEASED_AREAS = ["composer", "content", "history", "panels", "run"]
+# Prints the areas that the fake daemon behind the showcase's chat page has data of.
+ASK_THE_PAGE_FOR_ITS_AREAS = (
+    "from kiss.tests.scripts.test_sorcar_showcase import _rehearsal\n"
+    "with _rehearsal() as film:\n"
+    "    print(sorted(film.app.evaluate('() => Object.keys(window.__daemon.data)')))\n"
 )
 
 
@@ -83,6 +93,35 @@ def _launch(playwright: Any) -> Any:
         if "Executable doesn't exist" in str(error):
             pytest.skip("Playwright's Chromium is not installed")
         raise
+
+
+@contextlib.contextmanager
+def _rehearsal() -> Iterator[Any]:
+    """Open the showcase's chat page on the tour's stage and yield a film of it that rehearses.
+
+    The page must not report an error while the calling test drives it.  The
+    test is skipped where Playwright or its Chromium is not installed.
+    """
+    sync_api = pytest.importorskip("playwright.sync_api")
+    show = _script_module("sorcar_showcase")
+    shots = _script_module("ui_theme_screenshots")
+    app_page = _script_module("showcase.app_page")
+    stage = _script_module("showcase.stage")
+    layout = _script_module("showcase.storyboard").FILM
+    complaints = show.Complaints()
+    server, base = shots.start_media_server()
+    try:
+        with sync_api.sync_playwright() as playwright:
+            browser = _launch(playwright)
+            context = app_page.new_context(browser, layout.width, layout.height, 1)
+            complaints.watch(context)
+            page, app = stage.open_stage(context, base, layout, "dark", 1, False)
+            yield stage.Film(page, app, layout, None)
+            browser.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert complaints.found == []
 
 
 def _editor_cdn_answers() -> bool:
@@ -255,23 +294,11 @@ def test_the_media_server_answers_a_burst_of_simultaneous_requests() -> None:
 
 def test_a_wait_for_what_never_comes_ends_in_a_timeout() -> None:
     """``Film.settle`` gives up after its timeout and names what it waited for."""
-    sync_api = pytest.importorskip("playwright.sync_api")
-    shots = _script_module("ui_theme_screenshots")
-    app_page = _script_module("showcase.app_page")
-    stage = _script_module("showcase.stage")
-    layout = _script_module("showcase.storyboard").STILL
-    server, base = shots.start_media_server()
-    try:
-        with sync_api.sync_playwright() as playwright:
-            browser = _launch(playwright)
-            context = app_page.new_context(browser, layout.width, layout.height, 1)
-            page, app = stage.open_stage(context, base, layout, "dark", 0, True)
-            film = stage.Film(page, app, layout, None)
-            with pytest.raises(TimeoutError, match="the chat page never reached: false"):
-                film.settle("false", timeout_s=0.3)
-            browser.close()
-    finally:
-        server.shutdown()
+    with (
+        _rehearsal() as film,
+        pytest.raises(TimeoutError, match="the chat page never reached: false"),
+    ):
+        film.settle("false", timeout_s=0.3)
 
 
 def test_a_scene_whose_editor_never_comes_stops_and_says_why() -> None:
@@ -302,3 +329,41 @@ def test_a_scene_whose_editor_never_comes_stops_and_says_why() -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_the_share_button_saves_the_chat_on_show_as_a_page() -> None:
+    """The fake daemon keeps the page that Share sends, and the chat links the file it names.
+
+    The Share button, its two commands and their answers are the product's in every
+    installation (``web_server.py: _handle_share_chat_tasks, _handle_share_chat``).
+    """
+    storyboard = _script_module("showcase.storyboard")
+    world = _script_module("showcase.world")
+    saved = f"reports/chat-{world.CHECKOUT_CHAT_ID[:8]}.html"
+    with _rehearsal() as film:
+        storyboard.fix(film)
+        film.click(film.app.locator("#more-btn"))
+        film.click(film.app.locator("#share-btn"))
+        film.settle(f"!!document.querySelector('#output [data-path=\"{saved}\"]')")
+        page = film.app.evaluate(
+            "path => window.__daemon.files[path]", f"{world.STOREFRONT}/{saved}"
+        )
+    assert world.CHECKOUT_TASK in page
+
+
+def test_the_page_of_a_release_gets_the_data_of_its_own_areas_alone() -> None:
+    """In a process started as a release is (``KISS_SINGULARITY=0``) the page gets no private area.
+
+    An installation with private features (``kiss.core.singularity``) adds the
+    areas that show them; a release has neither those features nor their areas.
+    """
+    pytest.importorskip("playwright.sync_api")
+    done = subprocess.run(
+        [sys.executable, "-c", ASK_THE_PAGE_FOR_ITS_AREAS],
+        env={**os.environ, "KISS_SINGULARITY": "0"},
+        capture_output=True, text=True, timeout=300, check=False,
+    )
+    if "Chromium is not installed" in done.stderr:
+        pytest.skip("Playwright's Chromium is not installed")
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == str(RELEASED_AREAS)

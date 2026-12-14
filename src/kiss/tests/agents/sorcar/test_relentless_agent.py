@@ -4,12 +4,14 @@
 # add your name here
 """Integration tests for RelentlessAgent with actual LLM calls for 100% branch coverage."""
 
+import functools
 import http.server
 import json
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -23,9 +25,12 @@ from kiss.agents.sorcar.relentless_agent import (
     RelentlessAgent,
     finish,
 )
+from kiss.core.config import agents_md_path
 from kiss.core.kiss_error import KISSError
 from kiss.core.models.model import strip_system_cache_break
+from kiss.core.utils import read_bytes_waiting_for_writer
 from kiss.tests.conftest import requires_gemini_api_key
+from kiss.tests.server.pause import Pause
 
 TEST_MODEL = "gemini-2.5-flash"
 
@@ -269,8 +274,10 @@ def _run_scripted(
     docker_image: str | None = None,
     work_dir: str | None = None,
     requests: list[dict] | None = None,
+    agent: RelentlessAgent | None = None,
 ) -> str:
-    """Drive ``RelentlessAgent.run`` against a fake server replaying *responses*.
+    """Drive the ``run`` of *agent* (a fresh ``RelentlessAgent`` by default) against a fake
+    server replaying *responses*.
 
     Returns the run's YAML result; exceptions from the run propagate.  The
     request bodies the agent sent are appended to *requests* when given
@@ -280,7 +287,7 @@ def _run_scripted(
     """
     server, port = _start_openai_server(responses, requests)
     try:
-        agent = RelentlessAgent("ScriptedTest")
+        agent = agent or RelentlessAgent("ScriptedTest")
         with tempfile.TemporaryDirectory() as td:
             result = agent.run(
                 model_name="gpt-4o-mini",
@@ -470,6 +477,86 @@ class TestZeroProgressGuard(unittest.TestCase):
             )
         self.assertIn("Task failed after 2 sub-sessions", str(ctx.exception))
         self.assertNotIn("no progress", str(ctx.exception))
+
+
+class _StepReportingAgent(RelentlessAgent):
+    """Names the steps banked so far as its continuation state, as Sorcar names its worktree."""
+
+    def _continuation_state(self) -> str:
+        return f"\n# Current state\n- Steps so far: {self.usage_snapshot()[2]}\n"
+
+
+class TestContinuationPrompt(unittest.TestCase):
+    """What a continuation session is told of the sessions before it."""
+
+    def test_empty_summary_still_gets_the_current_state_and_number(self) -> None:
+        """A session that continues with an empty summary hands on the state as it left it.
+
+        Audit S10-9: the prompt was rebuilt only for a non-empty summary, so the session
+        after an empty one was told the state and the continuation number of the session
+        before it (in Sorcar a worktree merged since, without the files written since),
+        and none at all when the first summary was the empty one.
+        """
+        requests: list[dict] = []
+        result = _run_scripted(
+            [_NOTE, _continue("did A"), _NOTE, _continue(""), _NOTE, _continue(""),
+             _NOTE, _succeed("done")],
+            requests=requests, agent=_StepReportingAgent("StateTest"),
+        )
+        self.assertTrue(yaml.safe_load(result)["success"])
+        prompts = [
+            str(next(m["content"] for m in request["messages"] if m["role"] == "user"))
+            for request in requests[::2]  # the first request of each session
+        ]
+        self.assertNotIn("Task Progress", prompts[0])
+        for number, prompt in enumerate(prompts[1:], start=1):
+            self.assertIn(f"# Task Progress (Continuation {number})", prompt)
+            self.assertIn(f"- Steps so far: {2 * number}\n", prompt)
+            self.assertEqual(prompt.count("did A"), 1)
+        # An empty first summary: the state is the only progress there is to hand on.
+        requests.clear()
+        _run_scripted(
+            [_NOTE, _continue(""), _NOTE, _succeed("done")],
+            requests=requests, agent=_StepReportingAgent("StateTest"),
+        )
+        prompt = str(next(m["content"] for m in requests[2]["messages"] if m["role"] == "user"))
+        self.assertIn("# Task Progress (Continuation 1)", prompt)
+        self.assertIn("- Steps so far: 2\n", prompt)
+
+
+def _removes(path: Path, removed: list[Path], frame_locals: dict[str, Any]) -> bool:
+    """Remove *path* as a reader is entered for it, on its own thread; never hold that thread."""
+    if frame_locals["path"] == path:
+        path.unlink()
+        removed.append(path)
+    return False
+
+
+class TestStandingInstructions(unittest.TestCase):
+    """The user's ``AGENTS.md`` in the system prompt."""
+
+    def test_file_removed_between_the_check_and_the_read_is_absent(self) -> None:
+        """A run whose ``AGENTS.md`` is removed as it starts goes on without it.
+
+        Audit S10-7: the file was looked for and then opened, and one removed between the
+        two (a ``/forget`` of the last instruction, a user's ``rm``) ended the task with
+        ``FileNotFoundError`` before its first model call.
+        """
+        path = agents_md_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("Always answer in French.\n", encoding="utf-8")
+        self.addCleanup(path.unlink, missing_ok=True)
+        requests: list[dict] = []
+        _run_scripted([_succeed("done")], requests=requests)
+        self.assertIn("Always answer in French.", _system_prompt(requests[0]))
+        removed: list[Path] = []
+        code = read_bytes_waiting_for_writer.__code__
+        with Pause(code, functools.partial(_removes, path, removed)):
+            result = _run_scripted([_succeed("done")], requests=requests)
+        self.assertEqual(removed, [path])  # there as the run started, gone at the read
+        self.assertTrue(yaml.safe_load(result)["success"])
+        self.assertNotIn("Always answer in French.", _system_prompt(requests[1]))
+        self.assertIn("- Current process PID:", _system_prompt(requests[1]))
 
 
 class TestWorkDirLine(unittest.TestCase):

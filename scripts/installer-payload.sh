@@ -17,15 +17,18 @@ project_version() {
 }
 
 # list_app_files and project_is_git_checkout of install.sh: the payload
-# holds exactly the files install.sh installs, by its own list of them.
+# holds exactly the files install.sh installs from a release, by its own
+# list of them.
 eval "$(sed -n '/^# BEGIN: kiss-app-files/,/^# END: kiss-app-files/p' "$PROJECT_DIR/install.sh")"
 
 list_payload_files() {
     # Print, relative to the checkout, every file of the payload: the
     # app's files, and install.sh with the scripts it installs (rsorcar,
-    # sorcar-docker with its Dockerfile) or runs (scripts/).
+    # sorcar-docker with its Dockerfile) or runs (scripts/).  An installer
+    # is a public download: the private package that install.sh installs
+    # from a checkout that has one (kiss.core.singularity) stays out.
     local path
-    list_app_files
+    list_app_files | grep -v '^singularity/'
     for path in install.sh rsorcar sorcar-docker Dockerfile; do
         if [ -f "$PROJECT_DIR/$path" ]; then
             echo "$path"

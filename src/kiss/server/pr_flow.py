@@ -9,7 +9,8 @@ branch that its remote's default branch lacks are pushed, and a pull
 request is opened for them, by GitHub's ``gh`` CLI when it is logged
 in; otherwise the outcome carries the page that opens one.
 Uncommitted changes are never part of it, nor is anything the checkout
-gained after the press read it.
+gained after the press read it, and a destination that moved since (the
+remote, where it points, its default branch) gets nothing.
 
 The twin of the manual Git Commit of ``merge_flow.py``, with which it
 shares the toasts, the outcome report and the forwarding to a
@@ -261,6 +262,39 @@ def _github_repo(work_path: Path, remote: str) -> str:
     return next((match["repo"] for match in matches if match), "")
 
 
+@dataclass(frozen=True)
+class _Destination:
+    """Where a press pushes a branch's commits, and the branch it compares them with.
+
+    A press reads it with the commits and again before it pushes them:
+    which commits to push, and under which name, was decided for the
+    destination as it was then.
+
+    Attributes:
+        remote: The remote pushed to (:func:`_push_remote`).
+        base: Its default branch (:func:`_default_branch`).
+        base_commit: The commit ``<remote>/<base>`` is at here.
+        sent_to: The addresses git sends a push to *remote* to.
+        github_repo: :func:`_github_repo` of *remote*.
+    """
+
+    remote: str
+    base: str
+    base_commit: str
+    sent_to: str
+    github_repo: str
+
+
+def _destination(work_path: Path, branch: str) -> _Destination:
+    """Read the :class:`_Destination` of *branch*; what git cannot tell of it is ``""``."""
+    remote = _push_remote(work_path, branch)
+    base = _default_branch(work_path, remote)
+    theirs = f"refs/remotes/{remote}/{base}"
+    base_commit = _git("rev-parse", "--verify", "--quiet", theirs, cwd=work_path).stdout.strip()
+    sent_to = _git("remote", "get-url", "--push", "--all", remote, cwd=work_path).stdout
+    return _Destination(remote, base, base_commit, sent_to, _github_repo(work_path, remote))
+
+
 def _encoded_prefix(text: str, room: int) -> str:
     """Return the longest prefix of *text* that URL-encodes to at most *room* characters."""
     used = 0
@@ -285,16 +319,16 @@ def _compare_url(repo: str, pr: _PullRequest) -> str:
     return page + urlencode(query, errors="replace")
 
 
-def _open_pull_request(work_path: Path, pr: _PullRequest) -> PrOutcome:
+def _open_pull_request(work_path: Path, repo: str, pr: _PullRequest) -> PrOutcome:
     """Open the pull request of the pushed ``pr.head``, or say where to open it.
 
-    Any host but github.com gets the news of the push alone.  On
+    Any host but github.com (an empty *repo*, the :func:`_github_repo`
+    that was pushed to) gets the news of the push alone.  On
     github.com a ``gh`` that is logged in finds or creates the pull
     request; without one, or when it fails (its error line is kept in
     the message), the outcome carries the page that opens the pull
     request.
     """
-    repo = _github_repo(work_path, pr.remote)
     if not repo:
         return PrOutcome(
             True, f"Pushed {pr.head} to {pr.remote}. Open the pull request on your Git host.",
@@ -394,19 +428,27 @@ class _PrFlowMixin:
             if branch is None:
                 return PrOutcome(False, "Check out a branch first: HEAD is detached.")
             commit = GitWorktreeOps.head_sha(work_path)
-            remote = _push_remote(work_path, branch)
+            to = _destination(work_path, branch)
+            remote, base, theirs = to.remote, to.base, to.base_commit
             if not remote:
                 return PrOutcome(False, "This repository has no remote to push to.")
-            base = _default_branch(work_path, remote)
-            if not base:
+            # A base whose commit cannot be read (the ref pruned since it was
+            # found) is no base: ``..HEAD`` would count an empty range.
+            if not base or not theirs:
                 return PrOutcome(
                     False,
                     f"Could not find the default branch of {remote} (no {remote}/HEAD, "
                     f"{remote}/main or {remote}/master). Run: git fetch {remote} && "
                     f"git remote set-head {remote} -a",
                 )
-            theirs = f"refs/remotes/{remote}/{base}"
-            ahead = _git("rev-list", "--count", f"{theirs}..HEAD", cwd=work_path).stdout.strip()
+            count = _git("rev-list", "--count", f"{theirs}..HEAD", cwd=work_path)
+            if count.returncode != 0:
+                return PrOutcome(
+                    False,
+                    "Could not count the commits to push: "
+                    + _git_error_line(count, "git rev-list failed"),
+                )
+            ahead = count.stdout.strip()
             dirty = _DIRTY_NOTE if GitWorktreeOps.has_uncommitted_changes(work_path) else ""
             if ahead == "0":
                 return PrOutcome(
@@ -432,15 +474,20 @@ class _PrFlowMixin:
         title, body = _title_and_body(description)
         with repo_lock(repo), _reclaim_process_lock(repo):
             # Other git work may have run since the locks were let go: only the
-            # commits read above, still the ones checked out, are pushed.
-            now = GitWorktreeOps.current_branch(work_path), GitWorktreeOps.head_sha(work_path)
-            if now != (branch, commit):
+            # commits read above, still the ones checked out, are pushed, and
+            # only to the destination they were compared with.
+            now = (
+                GitWorktreeOps.current_branch(work_path), GitWorktreeOps.head_sha(work_path),
+                _destination(work_path, branch),
+            )
+            if now != (branch, commit, to):
                 return PrOutcome(False, _MOVED + dirty)
             head = _pr_branch(work_path, title) if branch == base else branch
             push = _push(work_path, remote, branch, head)
         if push.returncode != 0:
             return PrOutcome(False, "Push failed: " + _push_error_line(push) + dirty)
-        opened = _open_pull_request(work_path, _PullRequest(remote, base, head, title, body))
+        pr = _PullRequest(remote, base, head, title, body)
+        opened = _open_pull_request(work_path, to.github_repo, pr)
         return replace(opened, message=opened.message + dirty)
 
     def _create_pr_on_machine(self, tab_id: str, machine: str, work_dir: str) -> None:

@@ -34,10 +34,12 @@ import functools
 import json
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 from kiss.agents.sorcar import channel_workspace, persistence, sea_commands
 from kiss.core import user_config, utils
+from kiss.core.models import model_info
 from kiss.server.server import AgentServer
 from kiss.tests.server.pause import Pause, Pauses
 from kiss.tests.server.two_client_harness import Client, TwoClientHarness
@@ -54,6 +56,11 @@ def _entered_by(thread: threading.Thread, _locals: dict[str, Any]) -> bool:
     return threading.current_thread() is thread
 
 
+def _entered_under_the_save_lock(thread: threading.Thread, _locals: dict[str, Any]) -> bool:
+    """Whether *thread* entered the function holding the settings lock (nobody else takes it)."""
+    return threading.current_thread() is thread and AgentServer._save_config_lock.locked()
+
+
 def _always(_locals: dict[str, Any]) -> bool:
     """Hold whichever thread enters."""
     return True
@@ -62,6 +69,11 @@ def _always(_locals: dict[str, Any]) -> bool:
 def _saves_pick(model: str, entered: dict[str, Any]) -> bool:
     """Whether the ``atomic_write_text`` just entered writes a ``tabs.json`` with *model* picked."""
     return f'"pickedModel": "{model}"' in str(entered.get("content"))
+
+
+def _writes_the_tabs(entered: dict[str, Any]) -> bool:
+    """Whether the ``atomic_write_text`` just entered writes a ``tabs.json``."""
+    return str(entered.get("target")).endswith("tabs.json")
 
 
 class SelectModelOutsideStateLockTest(TwoClientHarness):
@@ -135,7 +147,7 @@ class SelectModelOutsideStateLockTest(TwoClientHarness):
 
         release.set()
         self.wait_for(
-            lambda: persistence._load_model_usage().get("gpt-4o-mini") == 1,
+            lambda: persistence._load_model_usage().get("gpt-4o-mini", (0, 0))[0] == 1,
             what="the pick counted once the reader left",
         )
 
@@ -182,12 +194,85 @@ class SelectModelOutsideStateLockTest(TwoClientHarness):
         self.assertEqual(agent_server._tab_model(a.tab_id), "gpt-5.5")
         self.assertEqual(agent_server._tab_model(b.tab_id), agent_server._default_model)
 
+    def test_a_new_chat_and_a_close_write_the_registry_with_the_state_lock_free(self) -> None:
+        """``newChat`` and ``closeTab`` write the registry's file with ``STATE_LOCK`` free.
+
+        Both wrote ``tabs.json`` inside that lock section: a slow disk
+        then held up every tab's commands, a Stop included (V5-RR3).
+        """
+        registry = self.server._agent_server.tab_registry
+        a = self.open_client("a")
+        self._show_a_tab(a)
+        a.send({"type": "selectModel", "tabId": a.tab_id, "model": "gpt-4o-mini"})
+        self.wait_for(lambda: registry.picks(a.tab_id)[1] == "gpt-4o-mini", what="the pick kept")
+        for command in ("newChat", "closeTab"):  # the pick is reset, then the tab removed
+            write = Pause(utils.atomic_write_text.__code__, _writes_the_tabs)
+            with Pauses(write):
+                a.send({"type": command, "tabId": a.tab_id})
+                self.assertTrue(write.paused.wait(30.0), f"{command} wrote no tabs.json")
+                self.assertTrue(self._state_lock_is_free(), f"{command} writes under STATE_LOCK")
+                write.release()
+            self.wait_for(
+                lambda: "gpt-4o-mini" not in registry._path.read_text(encoding="utf-8"),
+                what=f"the file after {command}",
+            )
+        self.wait_for(
+            lambda: a.tab_id not in registry._path.read_text(encoding="utf-8"),
+            what="the closed tab gone from the file",
+        )
+
+    def test_a_row_changed_under_the_state_lock_waits_for_no_write_of_the_registry(self) -> None:
+        """Neither another tab's write of ``tabs.json`` nor its own is waited for in ``STATE_LOCK``.
+
+        The registry wrote the file with its own lock held.  Every
+        command asks the registry whose its tab is as it is dispatched,
+        on the daemon's event loop, and a new chat resets its tab's
+        pick inside ``STATE_LOCK``: both waited for the write of
+        ANOTHER tab's pick, and every connection's commands with them.
+        And an unpin (a share taken back) and the close of a displaced
+        tab wrote the file inside ``STATE_LOCK`` itself.  The registry
+        now writes with its lock free (V5-RR3): the new chat is
+        answered while the other tab's write is still under way.
+        """
+        agent_server = self.server._agent_server
+        registry = agent_server.tab_registry
+        a = self.open_client("a")
+        b = self.open_client("b")
+        self._show_a_tab(a)
+        self._show_a_tab(b)
+        saving = Pause(utils.atomic_write_text.__code__, _writes_the_tabs)
+        with Pauses(saving):
+            a.send({"type": "selectModel", "tabId": a.tab_id, "model": "gpt-4o-mini"})
+            self.assertTrue(saving.paused.wait(30.0), "the pick being written")
+            b.send({"type": "newChat", "tabId": b.tab_id})
+            self.wait_event(b, "showWelcome", tabId=b.tab_id)
+            self.assertFalse(saving.expired, "the write was let go before the new chat")
+            saving.release()
+        registry.update_tab(a.tab_id, task_id="task-1")
+        changes: tuple[tuple[Callable[..., None], tuple[Any, ...]], ...] = (
+            (agent_server._unpin, (a.tab_id, "task-1")),
+            (agent_server._close_tab_if_generation, (b.tab_id, registry.generation(b.tab_id))),
+        )
+        for change, args in changes:
+            changing = threading.Thread(target=change, args=args, daemon=True)
+            saving = Pause(utils.atomic_write_text.__code__, _writes_the_tabs)
+            with Pauses(saving):
+                changing.start()
+                self.assertTrue(saving.paused.wait(30.0), f"{change.__name__} wrote no tabs.json")
+                self.assertTrue(self._state_lock_is_free(), f"{change.__name__}: in STATE_LOCK")
+                saving.release()
+            changing.join(30.0)
+        saved = registry._path.read_text(encoding="utf-8")
+        self.assertNotIn("task-1", saved)
+        self.assertNotIn(b.tab_id, saved)
+
     def test_a_default_read_before_a_save_is_not_adopted_after_it(self) -> None:
         """A refresh holding what it read from the file ends before a save writes a new default.
 
         The refresh is held right after its file read (``Pause`` on the
-        ``sanitize_config`` of what it read) while the Settings sheet
-        saves another default model.  Were the save to write meanwhile,
+        ``sanitize_config`` of what it read under the lock; its model
+        list read the file before, with the lock free) while the Settings
+        sheet saves another default model.  Were the save to write meanwhile,
         the refresh would wake up with the OLD default in hand and
         adopt it after the save's own.  It cannot: the save waits for
         the refresh, then its ``models`` reply names the new default.
@@ -200,11 +285,11 @@ class SelectModelOutsideStateLockTest(TwoClientHarness):
             self.skipTest("the daemon lists models only with a provider credential")
         usual = listed[-3]
         self.assertNotEqual(usual, agent_server._default_model)
-        refresh = threading.Thread(
-            target=agent_server._refresh_default_model, args=(agent_server._offered_models(),),
-            daemon=True,
+        refresh = threading.Thread(target=agent_server._refresh_default_model, daemon=True)
+        held = Pause(
+            user_config.sanitize_config.__code__,
+            functools.partial(_entered_under_the_save_lock, refresh),
         )
-        held = Pause(user_config.sanitize_config.__code__, functools.partial(_entered_by, refresh))
         with held:
             refresh.start()
             self.assertTrue(held.paused.wait(5.0), "the refresh read the file")
@@ -216,3 +301,51 @@ class SelectModelOutsideStateLockTest(TwoClientHarness):
             self.assertFalse(refresh.is_alive())
         self.assertEqual(self.wait_event(a, "models", generation=7)["selected"], usual)
         self.assertEqual(agent_server._default_model, usual)
+
+    def _answered(self, page: Client, save: dict[str, Any], generation: int) -> None:
+        """Send *page*'s *save*, stamped *generation*, and wait for the last reply to it."""
+        page.send(save | {"generation": generation})
+        reply = "models" if save["type"] == "saveConfig" else "myModelsData"
+        self.wait_event(page, reply, generation=generation)
+
+    def test_a_list_built_before_a_save_does_not_bring_back_the_default_it_removed(self) -> None:
+        """A models list older than a save adopts no default that the save took away.
+
+        The default model is a custom one: the custom endpoint's, then
+        one of the Custom Models list.  A listing is held once it has
+        read the model (``Pause`` on the next thing it reads) while the
+        Settings sheet takes the model away: the endpoint is cleared,
+        the custom model deleted.  The held list still holds the model.
+        Were the stored default checked against it, the listing would
+        wake up and make the model the daemon's default, for every
+        task that names no model: again after the save's own list
+        passed it over, or still after the delete.
+        """
+        agent_server = self.server._agent_server
+        a = self.open_client("a")
+        a.ready()
+        self.wait_event(a, "models")
+        self.addCleanup(model_info.delete_custom_model, "mine")  # the tests' home is one
+        url = "http://127.0.0.1:9/v1"
+        steps: tuple[tuple[str, dict[str, Any], Callable[..., object], dict[str, Any]], ...] = (
+            ("custom/v1", {"type": "saveConfig", "config": {"custom_endpoint": url}},
+             model_info.list_custom_models,
+             {"type": "saveConfig", "config": {"custom_endpoint": ""}}),
+            ("mine", {"type": "saveMyModel", "name": "mine", "endpoint": url},
+             model_info.get_model_prices, {"type": "deleteMyModel", "name": "mine"}),
+        )
+        for step, (model, added, read_next, removed) in enumerate(steps):
+            self._answered(a, added, 3 * step + 1)
+            default = {"type": "saveConfig", "config": {"default_model": model}}
+            self._answered(a, default, 3 * step + 2)
+            self.assertEqual(agent_server._default_model, model)
+            listing = threading.Thread(target=agent_server._get_models, daemon=True)
+            held = Pause(read_next.__code__, functools.partial(_entered_by, listing))
+            with held:
+                listing.start()
+                self.assertTrue(held.paused.wait(5.0), f"the listing read {model}")
+                self._answered(a, removed, 3 * step + 3)
+                held.release()
+                listing.join(5.0)
+                self.assertFalse(listing.is_alive())
+            self.assertNotEqual(agent_server._default_model, model)

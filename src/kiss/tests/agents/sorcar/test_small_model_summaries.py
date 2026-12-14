@@ -12,7 +12,7 @@ with the body scripted at its place.  A run that starts on a model
 registered at an endpoint of its own, or on a Gemini model, keeps its
 ``summary`` tool, so the task moves to such a model with ``set_model``.
 Every stand-in knows who sent a request: the Anthropic one records the
-key and the workspace, the gateway refuses a request without its own.
+key, the gateway refuses a request without its own.
 
 Not reachable without a test double, so not covered by a run: a ``cc/``
 or ``codex/`` model (a subscription CLI answers nothing a test
@@ -27,6 +27,7 @@ it.
 
 from __future__ import annotations
 
+import gc
 import io
 import json
 import shlex
@@ -34,6 +35,7 @@ import subprocess
 import sys
 import threading
 import time
+import weakref
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
@@ -143,16 +145,14 @@ class WriterAnsweringHandler(anthropic_server.ScriptedHandler):
     writer_requests: list[dict[str, Any]] = []
     arrivals: list[float] = []
     """When each request arrived (``time.monotonic()``), the writer's among the task's."""
-    senders: list[tuple[str | None, str | None]] = []
-    """The API key and the workspace each request came with, the writer's among the task's."""
+    senders: list[str | None] = []
+    """The API key each request came with, the writer's among the task's."""
     arrived = threading.Event()
     released = threading.Event()
 
     def do_POST(self) -> None:  # noqa: N802
         self.arrivals.append(time.monotonic())
-        self.senders.append(
-            (self.headers.get("x-api-key"), self.headers.get("anthropic-workspace-id"))
-        )
+        self.senders.append(self.headers.get("x-api-key"))
         raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         body = json.loads(raw)
         if body.get("tools") or not body.get("stream"):
@@ -483,6 +483,27 @@ def test_a_stop_during_the_small_models_call_stops_the_task(
     assert len(server.requests) == 10, "no call of the task's model after the Stop"
 
 
+@pytest.mark.parametrize("stopped", [False, True], ids=["the-run-ends", "the-run-is-stopped"])
+def test_the_session_a_summary_was_asked_for_does_not_live_on_with_the_idle_agent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, lever: None, stopped: bool
+) -> None:
+    """The agent outlives its run; the run's hooks, and the session they remember, do not."""
+    agent = SorcarAgent("small-model-summaries")
+    sessions = Sessions(agent, evaluate_sea([BaseSea()], TASK).llm_call_hook)
+    script = [*echo_steps(1, 11), finish_step()]
+    with anthropic(monkeypatch, script, [None if stopped else SUMMARY]) as server:
+        if stopped:
+            stop_signal.set_thread_stop_event(server.arrived)
+        try:
+            with pytest.raises(KeyboardInterrupt) if stopped else nullcontext():
+                run_task(tmp_path, agent=agent, llm_call_hook=sessions)
+        finally:
+            stop_signal.set_thread_stop_event(None)
+    session = weakref.ref(sessions.executors.pop())
+    gc.collect()
+    assert session() is None
+
+
 def test_a_summary_that_uses_up_the_budget_ends_the_task_before_its_next_call(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, lever: None
 ) -> None:
@@ -588,7 +609,7 @@ class AccountChange:
     """An ``llm_call_hook`` at whose *at*-th call the settings name another Anthropic account.
 
     As a save in the settings panel does while a task runs: another
-    endpoint, key and workspace for every model built from then on.
+    endpoint and key for every model built from then on.
     """
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch, at: int, url: str) -> None:
@@ -601,28 +622,25 @@ class AccountChange:
         if not self.calls_left:
             self.monkeypatch.setenv("ANTHROPIC_BASE_URL", self.url)
             self.monkeypatch.setattr(DEFAULT_CONFIG, "ANTHROPIC_API_KEY", "another-key")
-            self.monkeypatch.setattr(DEFAULT_CONFIG, "ANTHROPIC_WORKSPACE_ID", "another-workspace")
         return new_messages
 
 
 def test_the_summary_is_requested_through_the_client_of_the_tasks_model(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, lever: None
 ) -> None:
-    """Before the 11th call the settings name another Anthropic endpoint, key and workspace.
+    """Before the 11th call the settings name another Anthropic endpoint and key.
 
     The task's model goes on with the client it has, and the summary's
     request leaves through that client: the other endpoint receives
-    nothing, and every request carries the key and the workspace the
-    task started with.
+    nothing, and every request carries the key the task started with.
     """
-    monkeypatch.setattr(DEFAULT_CONFIG, "ANTHROPIC_WORKSPACE_ID", "the-tasks-workspace")
     script = [*echo_steps(1, 11), finish_step()]
     with anthropic(monkeypatch, [], [SUMMARY]) as other:
         with anthropic(monkeypatch, script, [SUMMARY]) as server:
             result, _ = run_task(tmp_path, llm_call_hook=AccountChange(monkeypatch, 11, other.url))
     assert result["success"] is True
     assert other.senders == [] and len(server.writer_requests) == 1
-    assert server.senders == [("local", "the-tasks-workspace")] * 13
+    assert server.senders == ["local"] * 13
 
 
 def test_set_model_leaves_the_writing_to_the_harness_on_the_route_the_task_is_on(
@@ -834,7 +852,7 @@ def test_a_hand_off_gives_the_harness_written_summary_to_the_summarizer(
     assert result["success"] is True and len(executors) == 2
     summarizer_request, next_session = server.requests[11:]
     assert tool_names(summarizer_request) == ["finish"]
-    listed = f"## Last progress summaries the session wrote\n{SUMMARY}\n"
+    listed = f"## Progress summaries the session wrote (all 1, oldest first)\n{SUMMARY}\n"
     assert [text for text in texts_of(summarizer_request) if listed in text]
     assert [text for text in texts_of(next_session) if "echoed 1 to 11" in text]
     assert len(server.writer_requests) == 1
@@ -938,8 +956,9 @@ def test_a_gpt_task_on_bedrock_is_summarized_through_its_client_at_the_price_of_
         responses_call({"command": "echo 10", "description": "step 10"}),
         chat_server.responses_body([chat_server.responses_text_item(SUMMARY)]),
     ]
+    # A call id of its own, as a provider gives every call: the tenth call's is ``call_1``.
     in_govcloud = [chat_server.responses_body([chat_server.responses_call_item(
-        "finish", {"success": True, "summary_in_html": "<p>done</p>"}
+        "finish", {"success": True, "summary_in_html": "<p>done</p>"}, "call_2"
     )])]
     agent = SorcarAgent("small-model-summaries")
     script = [*echo_steps(1, 8), switch_step(name)]

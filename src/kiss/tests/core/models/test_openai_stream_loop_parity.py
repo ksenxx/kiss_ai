@@ -357,6 +357,108 @@ def test_refusal_is_the_text_of_the_turn(streamed: bool, with_tools: bool) -> No
     assert model.conversation[-1] == {"role": "assistant", "content": _REFUSAL}
 
 
+_ALTERNATIVES_USAGE = {"prompt_tokens": 9, "completion_tokens": 12, "total_tokens": 21}
+
+
+def _choices_chunk(*choices: tuple[int, dict[str, Any], str | None]) -> bytes:
+    """Render one chunk holding *choices*, each an ``(index, delta, finish_reason)``."""
+    return chat_chunk(
+        {
+            "id": "chatcmpl-parity",
+            "object": "chat.completion.chunk",
+            "model": _MODEL,
+            "choices": [
+                {"index": index, "delta": delta, "finish_reason": finish_reason}
+                for index, delta, finish_reason in choices
+            ],
+        }
+    )
+
+
+def _two_alternatives_reply(request: Request) -> Reply:
+    """Answer a request for two alternatives: "blueberry" calling a, "lemon" calling b.
+
+    Streamed, they come interleaved as a provider sends them: a choice
+    per chunk, one chunk holding both in the order ``[1, 0]``, and the
+    second alternative cut short (``length``) after the first has ended.
+    """
+    if request.body.get("stream"):
+        return Reply(
+            sse_chunks=[
+                _choices_chunk((0, {"role": "assistant", "content": "blue"}, None)),
+                _choices_chunk((1, {"role": "assistant", "content": "lem"}, None)),
+                _choices_chunk(
+                    (1, _call_delta('{"text": "b"}', "call_b", 0), None),
+                    (0, {"content": "berry"}, None),
+                ),
+                _choices_chunk((0, _call_delta('{"text": "a"}', "call_a", 0), None)),
+                _choices_chunk((0, {}, "tool_calls")),
+                _choices_chunk((1, {"content": "on"}, None)),
+                _choices_chunk((1, {}, "length")),
+                chat_chunk(
+                    {
+                        "id": "chatcmpl-parity",
+                        "object": "chat.completion.chunk",
+                        "model": _MODEL,
+                        "choices": [],
+                        "usage": _ALTERNATIVES_USAGE,
+                    }
+                ),
+                b"data: [DONE]\n\n",
+            ]
+        )
+    alternatives = [("blueberry", "call_a", "a", "tool_calls"), ("lemon", "call_b", "b", "length")]
+    return Reply(
+        json_body={
+            "id": "chatcmpl-parity",
+            "object": "chat.completion",
+            "created": 0,
+            "model": _MODEL,
+            "choices": [
+                {
+                    "index": index,
+                    "message": {
+                        "role": "assistant",
+                        "content": text,
+                        **_call_delta(f'{{"text": "{argument}"}}', call_id),
+                    },
+                    "finish_reason": finish_reason,
+                }
+                for index, (text, call_id, argument, finish_reason) in enumerate(alternatives)
+            ],
+            "usage": _ALTERNATIVES_USAGE,
+        }
+    )
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["non-streamed", "streamed"])
+def test_a_request_for_two_alternatives_takes_the_first(streamed: bool) -> None:
+    """With ``n=2`` the turn is the first alternative, streamed or not.
+
+    The stream took the first choice of every chunk whatever its index:
+    the two texts ran into one ("bluelemberryon"), both calls landed in
+    one accumulator and the finish reason was the last alternative's.
+    """
+    printer = _Printer()
+    with ScriptedOpenAIServer(_two_alternatives_reply) as server:
+        model = OpenAICompatibleModel(
+            _MODEL,
+            base_url=server.base_url,
+            api_key="test-key",
+            model_config={"n": 2},
+            token_callback=printer.token if streamed else None,
+        )
+        model.initialize("Say hello.")
+        function_calls, content, response = model.generate_and_process_with_tools(
+            {}, tools_schema=_TOOLS
+        )
+    assert server.requests[0].body["n"] == 2
+    assert content == "blueberry"
+    assert function_calls == [{"id": "call_a", "name": "echo", "arguments": {"text": "a"}}]
+    assert printer.tokens == (["blue", "berry"] if streamed else [])
+    assert model.extract_input_output_token_counts_from_response(response)[:2] == (9, 12)
+
+
 def _usage_reply(usage: dict[str, Any]) -> Any:
     """Build a responder answering with a completion carrying *usage*.
 

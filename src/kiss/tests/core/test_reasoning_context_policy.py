@@ -26,6 +26,8 @@ import json
 import logging
 import os
 import re
+import sys
+from types import FrameType
 from typing import Any
 
 import pytest
@@ -604,6 +606,57 @@ def test_the_policy_follows_the_configuration(monkeypatch: pytest.MonkeyPatch) -
     assert context_edits() == [THINKING_EDIT]
     assert context_edits(thinking=False) == []
     assert model.keeps_reasoning_turns()
+
+
+class _ThinkingResolutions:
+    """Profile hook: counts the calls of ``AnthropicModel._thinking_and_max_tokens``."""
+
+    count = 0
+
+    def __call__(self, frame: FrameType, event: str, arg: object) -> None:
+        if event == "call" and frame.f_code is AnthropicModel._thinking_and_max_tokens.__code__:
+            self.count += 1
+
+
+_ADAPTIVE = {"type": "adaptive", "display": "summarized"}
+
+
+@pytest.mark.parametrize(
+    ("name", "config", "thinking", "edits"),
+    [
+        ("claude-fable-5-2", {}, _ADAPTIVE, [THINKING_EDIT]),
+        ("claude-sonnet-4-5", {}, {"type": "enabled", "budget_tokens": 10000}, [THINKING_EDIT]),
+        ("claude-fable-5-2", {"thinking": {"type": "disabled"}}, {"type": "disabled"}, []),
+        ("claude-3-5-sonnet-20241022", {}, None, []),
+        ("bedrock/us.anthropic.claude-fable-5-2", {}, _ADAPTIVE, []),
+    ],
+    ids=["adaptive", "budgeted", "disabled", "no-thinking", "bedrock"],
+)
+def test_a_request_carries_the_edit_of_the_thinking_it_resolved_once(
+    name: str,
+    config: dict[str, Any],
+    thinking: dict[str, Any] | None,
+    edits: list[dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(DEFAULT_CONFIG, "reasoning_keep_turns", 2)
+    bedrock = name.startswith("bedrock/")
+    model = AnthropicModel(name, api_key="local", bedrock=bedrock, model_config=config)
+    model.initialize("task")
+    resolutions = _ThinkingResolutions()
+    previous = sys.getprofile()
+    sys.setprofile(resolutions)
+    try:
+        request = model._build_create_kwargs()
+    finally:
+        sys.setprofile(previous)
+    assert resolutions.count == 1
+    assert request.get("thinking") == thinking
+    managed = request.get("extra_body", {}).get("context_management", {"edits": []})
+    assert managed == {"edits": edits}
+    betas = request.get("extra_headers", {}).get("anthropic-beta", "")
+    assert (CONTEXT_MANAGEMENT_BETA in betas) == bool(edits)
+    assert model.keeps_reasoning_turns() == bool(edits)
 
 
 @pytest.mark.parametrize(

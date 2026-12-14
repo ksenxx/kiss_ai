@@ -22,9 +22,11 @@ for as long as its checkpoint lasts.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
@@ -32,11 +34,12 @@ import time
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
+from io import BufferedReader
 from pathlib import Path
 
 from kiss.agents.sorcar.git_worktree import _REPO_SCOPED_GIT_ENV, _for_whoever
 from kiss.core import tool_interrupt
-from kiss.core.processes import start_process_group, terminate_process_group
+from kiss.core.processes import child_environ, start_process_group, terminate_process_group
 
 CHECKPOINT_NAME = re.compile(r"[A-Za-z0-9_-]{1,40}")
 """The labels ``checkpoint`` accepts (the coding SEA's rule)."""
@@ -61,9 +64,14 @@ _DIR_FD = (
     hasattr(os, "O_DIRECTORY")
     and hasattr(os, "O_NOFOLLOW")
     and hasattr(os, "fwalk")
-    and {os.open, os.unlink, os.rmdir, os.rename} <= os.supports_dir_fd
+    and {os.open, os.unlink, os.rmdir, os.rename, os.link, os.stat, os.readlink}
+    <= os.supports_dir_fd
+    and os.link in os.supports_follow_symlinks
 )
 """Whether deletions and renames can go through directory descriptors (not on native Windows)."""
+_READ = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+         | getattr(os, "O_BINARY", 0))
+"""How a file is opened to be read whole: no link followed, no FIFO's writer waited for."""
 
 
 class CheckpointError(Exception):
@@ -128,7 +136,7 @@ def _git(
         extra["GIT_INDEX_FILE"] = str(index)
     if is_git_dir:
         extra["GIT_DIR"] = str(root)
-    env = {k: v for k, v in os.environ.items() if k not in _REPO_SCOPED_GIT_ENV} | extra
+    env = {k: v for k, v in child_environ().items() if k not in _REPO_SCOPED_GIT_ENV} | extra
     with (tempfile.TemporaryFile() as given, tempfile.TemporaryFile() as out,
           tempfile.TemporaryFile() as err):
         given.write(os.fsencode(stdin))
@@ -300,7 +308,7 @@ def plan_restore(
     current: Snapshot,
     keep: Path,
     stop_event: threading.Event | None = None,
-) -> tuple[list[str], list[str], list[str]]:
+) -> tuple[list[str], list[str], list[str], dict[str, _Version | None]]:
     """Return what making *target*'s working tree match it again rewrites and deletes.
 
     Nothing is changed.  Submodules (and embedded repositories) are
@@ -311,6 +319,14 @@ def plan_restore(
     is rewritten too where *target*'s attributes make another working
     file of it (see :func:`_converted_otherwise`).
 
+    The restore removes only the files *current* holds, which is what
+    makes it undoable: the version of each file it is to remove is
+    noted (:func:`_version`), and a second snapshot then has to equal
+    *current*.  A file another program wrote since *current* (an
+    editor's save, a build's output) so either differs in that snapshot,
+    which stops the plan, or from its noted version when the restore
+    comes to remove it (:func:`_take`).
+
     Args:
         target: The snapshot to return to.
         current: A snapshot of the same working tree taken just before.
@@ -320,11 +336,13 @@ def plan_restore(
     Returns:
         The paths to rewrite from *target*, those of them *current* has
         no file at, and the paths to delete, relative to the working
-        tree's top level.
+        tree's top level; then the version of each file the restore
+        removes, by path.
 
     Raises:
-        CheckpointError: When git cannot compare the trees or something
-            no snapshot holds is in the way.
+        CheckpointError: When git cannot compare the trees, something
+            no snapshot holds is in the way or a file was written
+            since *current*.
     """
     out = _git(target.root, "diff-tree", "-r", "-z", "--no-renames", "--raw",
                target.tree, current.tree, stop_event=stop_event)
@@ -361,7 +379,56 @@ def plan_restore(
             f"nothing was changed: {'; '.join(reasons)}. A rollback replaces only files "
             "a checkpoint holds: move these away first.")
     rewrite += _converted_otherwise(target, current, {path for _, path in changes}, stop_event)
-    return rewrite, missing, delete
+    absent = set(missing)
+    expected = _versions(target.root, delete + [path for path in rewrite if path not in absent])
+    if snapshot(str(target.root), stop_event).tree != current.tree:
+        raise CheckpointError(
+            "nothing was changed: files were written while the rollback was planned, "
+            "which no checkpoint holds. Run the rollback again.")
+    return rewrite, missing, delete, expected
+
+
+_Version = tuple[int, bytes]
+"""A file as it is in the working tree: its mode and a digest of its content (a link's target)."""
+
+
+def _version(name: str, dir_fd: int | None) -> _Version | None:
+    """Return the version of the file *name* in the directory *dir_fd*; ``None`` for no file.
+
+    What is neither a regular file nor a symbolic link (a directory), or
+    cannot be read, is no file.  A regular file is opened without
+    waiting, and the mode is that of the file opened: a FIFO put there
+    since the first look would wait for a writer, and is another version.
+    """
+    try:
+        mode = os.lstat(name, dir_fd=dir_fd).st_mode
+        if stat.S_ISLNK(mode):
+            target = os.fsencode(os.readlink(name, dir_fd=dir_fd))
+            return mode, hashlib.sha256(target).digest()
+        if stat.S_ISREG(mode):
+            with open(os.open(name, _READ, dir_fd=dir_fd), "rb") as file:
+                return _content(file)
+    except OSError:
+        pass
+    return None
+
+
+def _content(file: BufferedReader) -> _Version:
+    """Return the version of the open *file*: its mode and a digest of what it holds."""
+    return os.fstat(file.fileno()).st_mode, hashlib.file_digest(file, "sha256").digest()
+
+
+def _versions(root: Path, paths: list[str]) -> dict[str, _Version | None]:
+    """Return the :func:`_version` of each file of *paths* under *root*, by path."""
+    versions: dict[str, _Version | None] = dict.fromkeys(paths)
+    for path in paths:
+        if not _DIR_FD:  # pragma: no cover — Windows-only branch
+            versions[path] = _version(str(root / path), None)
+            continue
+        *dirs, name = path.split("/")
+        with contextlib.suppress(OSError), _directories(root, dirs) as fds:
+            versions[path] = _version(name, fds[-1])
+    return versions
 
 
 def _converted_otherwise(
@@ -405,6 +472,7 @@ def apply_restore(
     rewrite: list[str],
     missing: list[str],
     delete: list[str],
+    expected: dict[str, _Version | None],
     keep: Path,
     stop_event: threading.Event | None = None,
 ) -> None:
@@ -413,7 +481,8 @@ def apply_restore(
     Directories left empty by a deletion are removed, except *keep*.
     Nothing but what the current snapshot holds is removed: the files
     of *delete*, the file at each path of *rewrite* not in *missing*
-    (see :func:`_replace`), and empty directories.  Git never writes
+    (see :func:`_replace`), each only while it is the version *expected*
+    has of it (:func:`_take`), and empty directories.  Git never writes
     with ``--force``, which clears a directory with all it holds: what
     came into a file's way after the plan (an ignored file a build
     wrote meanwhile) stays and fails the restore.  Git converts a file
@@ -427,18 +496,21 @@ def apply_restore(
         rewrite: The paths to write back from it.
         missing: Those of *rewrite* the current snapshot has no file at.
         delete: The paths to delete.
+        expected: The version of each file to remove, by path; updated
+            to the file put in its place.
         keep: A directory never removed (the agent's work dir).
         stop_event: The task's stop event, which ends a running git
             command and the restore.
 
     Raises:
-        CheckpointError: When a file cannot be deleted, git cannot
-            write the files or a Stop ends the restore.
+        CheckpointError: When a file cannot be deleted or was written
+            since the plan, git cannot write the files or a Stop ends
+            the restore.
     """
     keep, root = keep.resolve(), target.root
     for path in delete:
         _raise_if_stopped(stop_event, f"deleting {path}")
-        _delete(root, path, keep)
+        tool_interrupt.call_without_injection(_delete, root, path, expected, keep)
     if rewrite:
         absent = set(missing)
         with tempfile.TemporaryDirectory(prefix="kiss-rollback-") as scratch:
@@ -448,8 +520,8 @@ def apply_restore(
             # The attribute files first, then every file as they have it, themselves
             # included.  One that could not be moved is gone, and git reads the index's.
             _replace(root, [path for path in held if path.rpartition("/")[2] == _ATTRIBUTES],
-                     index, stop_event)
-            write = missing + _replace(root, held, index, stop_event)
+                     expected, index, stop_event)
+            write = missing + _replace(root, held, expected, index, stop_event)
             for path in missing:
                 _remove_empty_directories(root, path, stop_event)
             if write:
@@ -466,17 +538,19 @@ def _checkout(
 
 
 def _replace(
-    root: Path, paths: list[str], index: Path, stop_event: threading.Event | None,
+    root: Path, paths: list[str], expected: dict[str, _Version | None], index: Path,
+    stop_event: threading.Event | None,
 ) -> list[str]:
     """Put the files *paths* of *index* in place of the files there; return those left to write.
 
-    Git writes them into a directory of their own first (:func:`_staged`),
-    then one ``rename`` moves each over its old file: the path holds the
-    old file or the new one at any moment, a Stop included, and a
-    directory put there since the plan is not replaced.  A file that
-    cannot be moved (nothing was staged, its directory is gone, the git
-    directory is on another filesystem) has its old file deleted and
-    is returned, for git to write where nothing is.
+    Git writes them into a directory of their own first (:func:`_staged`).
+    Each old file is then deleted while it is its version of *expected*
+    (:func:`_take`) and the new one given its name, a Stop held back
+    over the two: it finds the old file or the new one, and what was
+    put there since the plan (a directory, another program's file) is
+    not replaced.  A file that cannot be moved (nothing was staged, its
+    directory is gone, the git directory is on another filesystem) is
+    returned, for git to write where nothing is.
     """
     if not paths:
         return []
@@ -484,10 +558,15 @@ def _replace(
     with _staged(root, paths, index, stop_event) as stage:
         for path in paths:
             _raise_if_stopped(stop_event, f"rewriting {path}")
-            if stage is None or not _rename_over(stage / path, root, path):
-                _delete(root, path, (root / path).parent)  # its directories all stay
+            if not tool_interrupt.call_without_injection(_swap, stage, root, path, expected):
                 unmoved.append(path)
     return unmoved
+
+
+def _swap(stage: Path | None, root: Path, path: str, expected: dict[str, _Version | None]) -> bool:
+    """Delete the file *path* under *root*, then name the one staged for it so; say if it was."""
+    _delete(root, path, expected, (root / path).parent)  # its directories all stay
+    return stage is not None and _link_in(stage / path, root, path, expected)
 
 
 @contextlib.contextmanager
@@ -517,15 +596,20 @@ def _staged(
         yield Path(directory)
 
 
-def _rename_over(staged: Path, root: Path, path: str) -> bool:
-    """Move *staged* over the file *path* under *root*; return whether it was moved.
+def _link_in(staged: Path, root: Path, path: str, expected: dict[str, _Version | None]) -> bool:
+    """Name *staged* *path* under *root*, where nothing is; return whether it has the name.
 
-    Through descriptors, as in :func:`_delete`.  A ``rename`` replaces a
-    file and never a directory.
+    Through descriptors, as in :func:`_delete`.  A link replaces nothing:
+    a file written there since the old one was deleted stays, and git
+    then refuses to write this one.  The version of *staged* becomes
+    *path*'s in *expected*, noted before it has the name: the attribute
+    files are replaced a second time.
     """
     *dirs, name = path.split("/")
     with contextlib.suppress(OSError), _directories(root, dirs) as fds:
-        os.rename(staged, name, dst_dir_fd=fds[-1])
+        version = _version(str(staged), None)
+        os.link(staged, name, dst_dir_fd=fds[-1], follow_symlinks=False)
+        expected[path] = version
         return True
     return False
 
@@ -577,26 +661,28 @@ def _is_file(path: Path) -> bool:
     return path.is_symlink() or (path.exists() and not path.is_dir())
 
 
-def _delete(root: Path, path: str, keep: Path) -> None:
+def _delete(root: Path, path: str, expected: dict[str, _Version | None], keep: Path) -> None:
     """Delete the file *path* under *root* and the directories it leaves empty, but not *keep*.
 
     Each directory on the way is opened from its parent's descriptor
     without following a link, and the file and the directories are
     removed through those descriptors: a directory swapped for a link
     since the rollback was planned fails the deletion instead of
-    taking it to a file outside the working tree.
+    taking it to a file outside the working tree.  The file is deleted
+    only while it is its version of *expected* (:func:`_take`).
 
     Raises:
-        CheckpointError: When the file cannot be deleted.
+        CheckpointError: When the file cannot be deleted, or was written
+            since the plan.
     """
     if not _DIR_FD:  # pragma: no cover — Windows-only branch
-        _delete_by_name(root, path, keep)
+        _delete_by_name(root, path, expected.get(path), keep)
         return
     *dirs, name = path.split("/")
     try:
         with _directories(root, dirs) as fds:
             with contextlib.suppress(FileNotFoundError):
-                os.unlink(name, dir_fd=fds[-1])
+                _take(fds[-1], name, path, expected.get(path))
             with contextlib.suppress(OSError):
                 for depth in range(len(dirs), 0, -1):
                     if root.joinpath(*dirs[:depth]) == keep:
@@ -606,6 +692,71 @@ def _delete(root: Path, path: str, keep: Path) -> None:
         return  # a directory of the file is gone, and the file with it
     except OSError as error:
         raise CheckpointError(f"cannot delete {path}: {error}") from error
+
+
+def _take(fd: int, name: str, path: str, expected: _Version | None) -> None:
+    """Delete the file *name* of the directory *fd* while it is the version *expected*.
+
+    One ``rename`` first gives whatever is at *name* a name of its own in
+    the directory, so the file checked is the file deleted.  Another one
+    (a file another program wrote there since the plan, which no
+    checkpoint holds, or a directory) gets the name back and fails the
+    restore; where a third file took the name meanwhile, both stay.
+
+    A program that opened the file before can still write it in place
+    once it is checked: what it wrote by the time the file is deleted
+    goes back under the name too (:func:`_unlinked`), and only what it
+    writes later is lost, as after any deletion.
+
+    Raises:
+        FileNotFoundError: Nothing is at *name*.
+        CheckpointError: What is there is not *expected*.
+    """
+    held = f".kiss-rollback-{uuid.uuid4().hex}"
+    os.rename(name, held, src_dir_fd=fd, dst_dir_fd=fd)
+    if expected is not None and _version(held, fd) == expected and _unlinked(held, fd, expected):
+        return
+    kept = ""
+    try:
+        os.link(held, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+        os.unlink(held, dir_fd=fd)
+    except FileExistsError:
+        kept = f", as {held} beside the file now there"
+    except OSError:  # a directory takes no second name
+        os.rename(held, name, src_dir_fd=fd, dst_dir_fd=fd)
+    raise _written(path, kept)
+
+
+def _unlinked(held: str, fd: int, expected: _Version) -> bool:
+    """Delete the checked file *held* of the directory *fd*; return whether *expected* went.
+
+    A regular file is read again once it has no name left, through a
+    descriptor opened before its deletion: no program opens it any
+    more, so it shows what one that had it open wrote in place between
+    the check and the deletion, which no checkpoint holds.  The file is
+    then written back as *held*, a new file with that content and mode.
+    """
+    if not stat.S_ISREG(expected[0]):  # a link: nothing writes it in place
+        os.unlink(held, dir_fd=fd)
+        return True
+    with open(os.open(held, _READ, dir_fd=fd), "rb") as gone:
+        os.unlink(held, dir_fd=fd)
+        mode, digest = _content(gone)
+        if (mode, digest) == expected:
+            return True
+        gone.seek(0)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        with open(os.open(held, flags, 0o600, dir_fd=fd), "wb") as back:
+            shutil.copyfileobj(gone, back)
+            os.fchmod(back.fileno(), stat.S_IMODE(mode))
+    return False
+
+
+def _written(path: str, kept: str = "") -> CheckpointError:
+    """The error for what is at *path* in place of the version the rollback planned to remove."""
+    return CheckpointError(
+        f"cannot delete {path}: it was written after the rollback was planned and no "
+        f"checkpoint holds it. It is kept{kept}; run the rollback again.")
 
 
 @contextlib.contextmanager
@@ -691,17 +842,21 @@ def _refuse_links(root: Path, directory: Path) -> None:  # pragma: no cover — 
             raise NotADirectoryError(f"{step} is a link")
 
 
-def _delete_by_name(root: Path, path: str, keep: Path) -> None:  # pragma: no cover — Windows-only
+def _delete_by_name(  # pragma: no cover — Windows-only
+    root: Path, path: str, expected: _Version | None, keep: Path,
+) -> None:
     """:func:`_delete` by pathname, for native Windows, where a directory cannot be opened.
 
     The directories on the way are checked to be no links (a symlink, a
-    junction) right before the deletion; only one put there between
-    that check and the deletion is still followed.
+    junction) right before the deletion: only a link put there between
+    that check and the deletion is still followed.  The file is deleted
+    only while it is the version *expected* (:func:`_take_by_name`).
     """
     target = root / path
     try:
         _refuse_links(root, target.parent)
-        target.unlink(missing_ok=True)
+        with contextlib.suppress(FileNotFoundError):  # nothing is at the path
+            _take_by_name(target, path, expected)
     except OSError as error:
         raise CheckpointError(f"cannot delete {path}: {error}") from error
     for parent in target.parents:
@@ -711,6 +866,38 @@ def _delete_by_name(root: Path, path: str, keep: Path) -> None:  # pragma: no co
             parent.rmdir()
         except OSError:
             break
+
+
+def _take_by_name(  # pragma: no cover — Windows-only
+    target: Path, path: str, expected: _Version | None,
+) -> None:
+    """:func:`_take` by pathname: delete the file *target* while it is the version *expected*.
+
+    As there, one ``rename`` first gives whatever is at *target* a name
+    of its own beside it, so the file checked is the file deleted, and a
+    file saved at *target* meanwhile stays.  A file that is another one,
+    or cannot be deleted, gets the name back: Windows renames over
+    nothing, so where a third file took the name meanwhile, both stay.
+
+    Raises:
+        FileNotFoundError: Nothing is at *target*.
+        OSError: The file cannot be deleted.
+        CheckpointError: What is there is not *expected*.
+    """
+    held = target.with_name(f".kiss-rollback-{uuid.uuid4().hex}")
+    os.rename(target, held)
+    error: Exception = _written(path)
+    if expected is not None and _version(str(held), None) == expected:
+        try:
+            held.unlink()
+            return
+        except OSError as cannot:  # a read-only file
+            error = cannot
+    try:
+        os.rename(held, target)
+    except FileExistsError:
+        error = _written(path, f", as {held.name} beside the file now there")
+    raise error
 
 
 def _listing(paths: list[str]) -> str:
@@ -847,10 +1034,11 @@ class Checkpoints:
             if current.tree == target.tree:
                 return f"Nothing to roll back: the files already match checkpoint {name!r}."
             keep = Path(work_dir)
-            rewritten, missing, deleted = plan_restore(target, current, keep, self.stop_event)
+            rewritten, missing, deleted, expected = plan_restore(
+                target, current, keep, self.stop_event)
             replaced = self._keep(BEFORE_ROLLBACK, current)
             try:
-                apply_restore(target, rewritten, missing, deleted, keep, self.stop_event)
+                apply_restore(target, rewritten, missing, deleted, expected, keep, self.stop_event)
             finally:
                 # Not before: a rollback to BEFORE_ROLLBACK restores from the
                 # very snapshot it replaces, which needs its ref until then.

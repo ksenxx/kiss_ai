@@ -1,10 +1,10 @@
 """A re-registration that fails after replacing the pin leaves the old machine usable (S12 F1).
 
-``add_machine`` re-registering an existing name publishes the new
+``add_and_introduce`` re-registering an existing name publishes the new
 daemon's certificate at the old machine's pin path and only then
 rewrites the registry.  A Stop (the runner's injected
 ``KeyboardInterrupt``) or a registry-write error between the two left
-the old URL and password in the registry with the new daemon's
+the old URL and key in the registry with the new daemon's
 certificate pinned, so the machine that was healthy a moment ago
 failed TLS verification on every reconnect.  The old pin (or its
 absence) is now restored whenever the new entry did not make it into
@@ -37,12 +37,12 @@ def _daemon(tmp_path: Path, name: str) -> RemoteDaemon:
 
 
 def _register_in_thread(name: str, url: str, password: str) -> tuple[threading.Thread, dict]:
-    """Run ``add_machine`` on a thread called :data:`ADDER`; return it and its outcome."""
+    """Run ``add_and_introduce`` on a thread called :data:`ADDER`; return it and its outcome."""
     outcome: dict[str, Any] = {}
 
     def register() -> None:
         try:
-            outcome["machine"] = mach.add_machine(name, url, password)
+            outcome["machine"] = mach.add_and_introduce(name, url, password).machine
         except BaseException as exc:
             outcome["error"] = type(exc).__name__
 
@@ -57,7 +57,7 @@ def test_stop_after_the_pin_is_replaced_restores_the_old_pin(
     old = _daemon(tmp_path, "old")
     new: RemoteDaemon | None = None
     try:
-        registered = mach.add_machine("box", old.url, "pw-old")
+        registered = mach.add_and_introduce("box", old.url, "pw-old").machine
         pin = registered.cert_file().read_bytes()
         assert mach.machine_status(registered) == "reachable"
         new = _daemon(tmp_path, "new")
@@ -93,7 +93,7 @@ def test_registry_write_failure_restores_the_old_pin(
     old = _daemon(tmp_path, "old")
     new: RemoteDaemon | None = None
     try:
-        registered = mach.add_machine("box", old.url, "pw-old")
+        registered = mach.add_and_introduce("box", old.url, "pw-old").machine
         pin = registered.cert_file().read_bytes()
         new = _daemon(tmp_path, "new")
         # The home holds the registry and its staging file; the pins'
@@ -102,7 +102,7 @@ def test_registry_write_failure_restores_the_old_pin(
         home.chmod(0o500)
         try:
             with pytest.raises(OSError):
-                mach.add_machine("box", new.url, "pw-new")
+                mach.add_and_introduce("box", new.url, "pw-new")
         finally:
             home.chmod(0o700)
         assert mach.load_machines() == [registered]
@@ -123,7 +123,7 @@ def test_stop_after_the_registry_write_keeps_the_new_entry_and_pin(
     old = _daemon(tmp_path, "old")
     new: RemoteDaemon | None = None
     try:
-        registered = mach.add_machine("box", old.url, "pw-old")
+        registered = mach.add_and_introduce("box", old.url, "pw-old").machine
         pin = registered.cert_file().read_bytes()
         new = _daemon(tmp_path, "new")
         adder, outcome = _register_in_thread("box", new.url, "pw-new")
@@ -135,8 +135,9 @@ def test_stop_after_the_registry_write_keeps_the_new_entry_and_pin(
             assert inject_keyboard_interrupt(adder.ident or 0) == 1
         adder.join(10)
         assert outcome == {"error": "KeyboardInterrupt"}
-        replacement = mach.Machine("box", new.url, "pw-new")
-        assert mach.load_machines() == [replacement]
+        [replacement] = mach.load_machines()
+        assert (replacement.name, replacement.url, replacement.password) == ("box", new.url, "")
+        assert replacement.key not in ("", registered.key), "the entry holds the new daemon's key"
         assert replacement.cert_file().read_bytes() != pin
         assert mach.machine_status(replacement) == "reachable"
     finally:

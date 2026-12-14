@@ -285,8 +285,11 @@ def _scan_events(conn: sqlite3.Connection, rows: dict[str, TaskRow]) -> None:
             match = _CONTEXT_RE.search(str(event.get("text", "")))
             if match is None:
                 continue
-            context = int(match.group(1).replace(",", ""))
-            window = int(match.group(2).replace(",", ""))
+            try:
+                context = int(match.group(1).replace(",", ""))
+                window = int(match.group(2).replace(",", ""))
+            except ValueError:  # commas without a digit, or more digits than int() reads
+                continue
             if context >= peak_context.get(task_id, (0, 0))[0]:
                 peak_context[task_id] = (context, window)
             if row.first_context is None:

@@ -41,6 +41,7 @@ const {
   all,
   key,
   showSection,
+  showPane,
   menuItem,
   rightClick,
   explorerRow,
@@ -213,7 +214,7 @@ function assertCaret(win, field, at, why) {
 
 function testScheduleEditorKeepsTheKeyboardAcrossAPoll() {
   const {win} = boot();
-  showSection(win, 'meta-schedule');
+  showPane(win, 'meta-schedule-tab');
   const jobs = [job({id: 'a'}), job({id: 'b', name: 'Weekly'})];
   send(win, {type: 'cronJobs', jobs});
   const list = byId(win, 'meta-schedule-list');
@@ -570,7 +571,7 @@ function assertConfirmationOpen(row, why) {
 
 function testScheduleDeleteConfirmationSurvivesAPoll() {
   const {win} = boot();
-  showSection(win, 'meta-schedule');
+  showPane(win, 'meta-schedule-tab');
   const jobs = [job({id: 'a'}), job({id: 'b', name: 'Weekly'})];
   send(win, {type: 'cronJobs', jobs});
   const list = byId(win, 'meta-schedule-list');

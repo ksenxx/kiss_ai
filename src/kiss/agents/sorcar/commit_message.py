@@ -143,7 +143,7 @@ def _commit_message_from_llm(diff_text: str, user_prompt: str | None, bill_to: A
         f"multiple changes. {no_quote}Return ONLY the commit message text, "
         "no quotes or markdown fences.\n\n{context}"
     )
-    from kiss.agents.sorcar.sorcar_agent import _attribute_side_call_usage, side_call_binding
+    from kiss.agents.sorcar.sorcar_agent import _attribute_side_agent_usage, side_call_binding
     from kiss.core.kiss_agent import KISSAgent
 
     generator = KISSAgent("Commit Message Generator")
@@ -164,9 +164,8 @@ def _commit_message_from_llm(diff_text: str, user_prompt: str | None, bill_to: A
         return FALLBACK_SUBJECT
     finally:
         if bill_to is not None:
-            # Steps stay the task's own: the call is not one of its steps.
-            _attribute_side_call_usage(
-                bill_to, model_name, generator.budget_used, generator.total_tokens_used,
-                binding,
-            )
+            # Steps stay the task's own: the call is not one of its steps.  The
+            # spend is filed under the model that ran it: a refused call is made
+            # once more on the refusal fallback model of the settings.
+            _attribute_side_agent_usage(bill_to, model_name, generator, binding)
 

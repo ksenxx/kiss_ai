@@ -40,13 +40,16 @@ instead of mocked):
 from __future__ import annotations
 
 import contextlib
+import functools
 import gzip
 import json
 import os
 import socket
 import sys
 import threading
+import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -59,6 +62,7 @@ from kiss.agents.third_party_agents.firecrawl.firecrawl_sea import _config as fi
 from kiss.agents.third_party_agents.muse_auth import __main__ as muse_cli
 from kiss.agents.third_party_agents.muse_auth._common import (
     PROTOCOL_VERSION,
+    listener_alive,
     muse_auth_dir,
     recv_frame,
     send_frame,
@@ -71,8 +75,10 @@ from kiss.agents.third_party_agents.muse_auth.client import (
     clear_credentials,
     grant,
     mint_surrogate,
+    store_credentials,
     vault_has_credentials,
 )
+from kiss.agents.third_party_agents.muse_auth.daemon import MuseAuthDaemon
 from kiss.agents.third_party_agents.slack.slack_sea import (
     SlackChannelBackend,
     _muse_service,
@@ -81,12 +87,15 @@ from kiss.agents.third_party_agents.slack.slack_sea import (
     _token_path,
 )
 from kiss.tests.agents.third_party_agents.muse_test_utils import (
+    HoldAt,
     MuseApiHandler,
     auth_tools,
     loopback_policy,
     requires_muse_daemon,
     set_policy,
     teardown_muse_env,
+    traced_worker,
+    wait_until,
 )
 from kiss.tests.agents.third_party_agents.recording_http import (
     RecordingServer,
@@ -226,6 +235,8 @@ def test_slack_boundary_swap_and_action_classes(muse_env: Path, api_server: _Api
     assert info["ok"] is True
     users = json.loads(backend.list_users())
     assert users["ok"] is True
+    # So does users.conversations, which recent_messages finds a bot's conversations with.
+    assert client.users_conversations()["ok"] is True
 
     # A write (chat.postMessage) is asked; the denial carries the grant
     # command and the emulated network never saw the attempt.
@@ -505,6 +516,95 @@ def test_brave_rotation_and_clear_via_tools(muse_env: Path, api_server: _ApiServ
     assert not vault_has_credentials("brave_search")
 
 
+def test_brave_refused_rotation_keeps_the_enrolled_key(
+    muse_env: Path, api_server: _ApiServer
+) -> None:
+    """A replacement key the vault refuses leaves the enrolled key in use.
+
+    The rotation used to stage the new key in ``config.json`` and clear
+    the vault entry before storing it, so a refused store (here a key
+    with a doubled space) left no usable key, and a backend connecting
+    between the two steps lost both copies.
+    """
+    from kiss.agents.third_party_agents.brave.brave_sea import BraveSearchAgent
+
+    tools = auth_tools(BraveSearchAgent())
+    assert json.loads(tools["authenticate_brave_search"](_REAL_BRAVE_KEY))["ok"] is True
+    refused = json.loads(tools["authenticate_brave_search"]("brave  spaced"))
+    assert refused["ok"] is False and "invalid credential token value" in refused["error"]
+    assert not brave_config.path.exists()
+    fresh = BraveSearchChannelBackend()
+    fresh._base_url = f"{api_server.base_url}/res/v1"
+    assert fresh.connect() is True, fresh._connection_info
+    assert json.loads(fresh.brave_web_search("q"))["ok"] is True
+    assert api_server.header("X-Subscription-Token") == _REAL_BRAVE_KEY
+
+
+def test_firecrawl_migration_does_not_overwrite_a_concurrent_save(
+    muse_env: Path, api_server: _ApiServer
+) -> None:
+    """A config saved while another backend migrates the key is not lost to the scrub.
+
+    The migrating connect is held at its vault store while a rotated key
+    is saved.  The scrub used to rewrite the file from what it read
+    without the config lock, erasing the rotated key that never reached
+    the vault, and kept nothing but ``base_url``.  Now the save waits for
+    the migration (the hold ends after a second) and lands whole, and the
+    next migration keeps the settings that are not secrets.
+    """
+    settings = {"base_url": api_server.base_url, "channel_max_budget": "3"}
+    firecrawl_config.save({**settings, "api_key": _REAL_FIRECRAWL_KEY})
+    hold = HoldAt(store_credentials.__code__, timeout=1.0)
+    with traced_worker(hold) as pool:
+        connecting = pool.submit(FirecrawlChannelBackend().connect)
+        assert hold.held.wait(10)
+        firecrawl_config.save({**settings, "api_key": "fc-rotated-key"})
+        hold.release.set()
+        assert connecting.result(timeout=20) is True
+    stored = json.loads(firecrawl_config.path.read_text())
+    assert stored == {**settings, "api_key": "fc-rotated-key"}
+    assert FirecrawlChannelBackend().connect() is True
+    assert json.loads(firecrawl_config.path.read_text()) == settings
+
+
+def test_firecrawl_clear_and_sign_in_do_not_interleave(
+    muse_env: Path, api_server: _ApiServer
+) -> None:
+    """A sign-in that overlaps a clear is stored whole: its config and its vault entry.
+
+    The clear is held at its vault removal while another agent signs in.
+    It used to have released the config lock by then, so the sign-in
+    landed in between and lost its vault entry to the clear, leaving its
+    ``config.json`` without a credential.  Now the sign-in waits for the
+    clear (the hold ends after a second).
+    """
+    from kiss.agents.third_party_agents.firecrawl.firecrawl_sea import FirecrawlAgent
+
+    tools = auth_tools(FirecrawlAgent())
+    sign_in = (_REAL_FIRECRAWL_KEY, api_server.base_url)
+    assert json.loads(tools["authenticate_firecrawl"](*sign_in))["ok"] is True
+    hold = HoldAt(clear_credentials.__code__, timeout=1.0)
+    with traced_worker(hold) as pool:
+        clearing = pool.submit(tools["clear_firecrawl_auth"])
+        assert hold.held.wait(10)
+        again = auth_tools(FirecrawlAgent())["authenticate_firecrawl"](*sign_in)
+        assert json.loads(again)["ok"] is True
+        hold.release.set()
+        assert "cleared" in clearing.result(timeout=20)
+    assert firecrawl_config.path.exists() and vault_has_credentials("firecrawl")
+    # A clear the daemon runs late, after its caller is gone and the config lock is free,
+    # removes the credential it saw under the lock, not one stored since.  It used to ask
+    # for whatever the vault held.  The clear is held before it asks; the store lands first.
+    hold = HoldAt(clear_credentials.__code__)
+    with traced_worker(hold) as pool:
+        clearing = pool.submit(tools["clear_firecrawl_auth"])
+        assert hold.held.wait(10)
+        store_credentials("firecrawl", {"kind": "bearer", "token": _REAL_FIRECRAWL_KEY}, [])
+        hold.release.set()
+        assert "cleared" in clearing.result(timeout=20)
+    assert vault_has_credentials("firecrawl")
+
+
 def test_slack_stale_surrogate_and_make_backend(muse_env: Path, api_server: _ApiServer) -> None:
     """Stale surrogates raise MuseAuthError; _make_backend is Muse-aware."""
     from kiss.agents.third_party_agents.slack.slack_sea import _make_backend
@@ -657,11 +757,12 @@ def _stopping_listener(thread: threading.Thread, stopped: threading.Event) -> It
     assert not thread.is_alive(), "fake daemon listener did not exit"
 
 
-def _assert_relic_replaced(muse_client: Any) -> None:
+def _assert_relic_replaced(muse_client: Any, protocol: int = 1) -> None:
     """Start a relic, let ensure_daemon replace it and check the new daemon answers."""
-    relic, stopped = _start_fake_daemon(_RELIC_STATUS, honors_stop=True)
+    status = _RELIC_STATUS if protocol == 1 else {"ok": True, "protocol": protocol}
+    relic, stopped = _start_fake_daemon(status, honors_stop=True)
     with _stopping_listener(relic, stopped):
-        assert muse_client._daemon_protocol() == 1
+        assert muse_client._daemon_protocol() == protocol
         muse_client.ensure_daemon()
         relic.join(timeout=10.0)
         assert stopped.is_set() and not relic.is_alive()
@@ -769,6 +870,11 @@ def test_stale_pre_upgrade_daemon_is_replaced(muse_env: Path) -> None:
     teardown_muse_env()
     _assert_relic_replaced(muse_client)
 
+    # So is a v11 daemon: it does not know the deadline a request carries
+    # since v12, and sends a write whose caller has given up on it.
+    teardown_muse_env()
+    _assert_relic_replaced(muse_client, protocol=11)
+
 
 def test_daemon_protocol_of_garbage_listeners(muse_env: Path) -> None:
     """Listeners answering garbage classify as protocol 0 (incompatible)."""
@@ -781,6 +887,327 @@ def test_daemon_protocol_of_garbage_listeners(muse_env: Path) -> None:
         assert muse_client._daemon_protocol() == 0  # error reply
         assert muse_client._daemon_protocol() == 0  # non-integer protocol
     assert muse_client._daemon_protocol() is None  # nothing listening
+
+
+def _append_result(results: list[Any], call: Any) -> None:
+    """Run *call* and record what it returned (the body of a watched thread)."""
+    results.append(call())
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux queues a connect to a full backlog")
+def test_probe_of_a_listener_with_a_full_backlog_returns_at_once(isolated_kiss_home: Path) -> None:
+    """A daemon too busy to accept is found running, without waiting for it.
+
+    The probe was a blocking connect: with the accept backlog full it
+    slept until the listener accepted, so ``ensure_daemon`` hung with no
+    deadline, and so did a second daemon, holding ``daemon.lock``.
+    """
+    from kiss.agents.third_party_agents.muse_auth import client as muse_client
+
+    path = socket_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    peers: list[socket.socket] = []
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as busy:
+        busy.bind(str(path))
+        busy.listen(0)
+        try:
+            while True:  # fill the backlog: this listener never accepts
+                peers.append(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+                peers[-1].setblocking(False)
+                try:
+                    peers[-1].connect(str(path))
+                except BlockingIOError:
+                    break
+            results: list[Any] = []
+            watched = [
+                threading.Thread(target=_append_result, args=(results, call), daemon=True)
+                for call in (muse_client._daemon_running, MuseAuthDaemon().run)
+            ]
+            for thread in watched:
+                thread.start()
+            for thread in watched:
+                thread.join(10.0)
+            assert not any(thread.is_alive() for thread in watched)
+            # The probe says "running"; the second daemon returns (None)
+            # and leaves the busy one's socket where it is.
+            assert sorted(results, key=repr) == [None, True]
+            assert path.exists()
+        finally:
+            for peer in peers:
+                peer.close()
+    path.unlink()
+    assert not listener_alive(path)  # no socket file: nothing to probe
+
+
+_RUN_THREAD = "muse-daemon-under-test"
+
+
+def _removing_its_socket(daemon: MuseAuthDaemon, frame_locals: dict[str, Any]) -> bool:
+    """Match the stopped *daemon*'s serve thread entering the ``suppress`` block of its unlink."""
+    return daemon._stop.is_set() and threading.current_thread().name == _RUN_THREAD
+
+
+@requires_muse_daemon
+def test_stopping_daemon_removes_its_socket_while_it_still_listens(
+    isolated_kiss_home: Path,
+) -> None:
+    """A daemon about to remove its socket file still owns the listener.
+
+    It closed the listener first: a successor then found the path dead
+    and bound its own socket there, and the late unlink (the freed inode
+    number is reused) took the successor's socket down.
+    """
+    from kiss.agents.third_party_agents.muse_auth import client as muse_client
+
+    daemon = MuseAuthDaemon()
+    runner = threading.Thread(target=daemon.run, name=_RUN_THREAD, daemon=True)
+    runner.start()
+    try:
+        assert wait_until(functools.partial(listener_alive, socket_path()), timeout=10.0)
+        leaving = functools.partial(_removing_its_socket, daemon)
+        with Pause(contextlib.suppress.__enter__.__code__, leaving) as pause:
+            assert muse_client._raw_op({"op": "stop"}) == {"ok": True}
+            assert pause.paused.wait(10.0)
+            assert listener_alive(socket_path())
+        runner.join(10.0)
+        assert not runner.is_alive() and not socket_path().exists()
+    finally:
+        daemon._stop.set()
+        runner.join(10.0)
+
+
+@requires_muse_daemon
+def test_stop_daemon_stops_the_listener_that_is_there_and_reports_it(
+    isolated_kiss_home: Path,
+) -> None:
+    """``stop_daemon`` starts no daemon to stop one, and says whether the listener left.
+
+    It went through ``ensure_daemon``: asked to stop a pre-upgrade relic
+    it first spawned the current daemon, and it returned as soon as the
+    stop was acknowledged, the socket still in place.
+    """
+    from kiss.agents.third_party_agents.muse_auth import client as muse_client
+
+    relic, stopped = _start_fake_daemon(_RELIC_STATUS, honors_stop=True)
+    with _stopping_listener(relic, stopped):
+        assert muse_client.stop_daemon() is True
+        assert not socket_path().exists()
+        assert not (muse_auth_dir() / "daemon.log").exists()  # nothing was spawned
+    assert muse_client.stop_daemon() is True  # nobody listens: nothing to stop
+
+    lingering, stopped = _start_fake_daemon(
+        {"ok": True, "protocol": PROTOCOL_VERSION}, honors_stop=False
+    )
+    with _stopping_listener(lingering, stopped):
+        assert muse_client.stop_daemon(timeout=0.5) is False
+        assert listener_alive(socket_path())
+
+
+_CURRENT_STATUS: dict[str, Any] = {"ok": True, "protocol": PROTOCOL_VERSION}
+
+
+def _answer_then_hand_over(
+    listener: socket.socket,
+    status: dict[str, Any],
+    answers: int,
+    successor: dict[str, Any],
+    successors: list[tuple[threading.Thread, threading.Event]],
+) -> None:
+    """Answer *answers* requests with *status*, the last after a daemon took over the socket path.
+
+    The daemon that takes over answers ``status`` with *successor*, and
+    is appended to *successors*.
+    """
+    for left in reversed(range(answers)):
+        conn, _ = listener.accept()
+        with conn:
+            recv_frame(conn)
+            if not left:
+                successors.append(_start_fake_daemon(successor, honors_stop=True))
+            send_frame(conn, status)
+
+
+def test_listener_swapped_in_during_the_handshake_is_not_trusted(muse_env: Path) -> None:
+    """A handshake vouches only for the listener that answered it.
+
+    The socket's identity was read after the ``status`` exchange: a relic
+    that took over the path while the current daemon was answering was
+    remembered as verified, and every later call went to it unchecked.
+    """
+    from kiss.agents.third_party_agents.muse_auth import client as muse_client
+
+    teardown_muse_env()
+    path = socket_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    relics: list[tuple[threading.Thread, threading.Event]] = []
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as first:
+        first.bind(str(path))
+        first.listen(1)
+        answerer = threading.Thread(
+            target=_answer_then_hand_over,
+            args=(first, _CURRENT_STATUS, 1, _RELIC_STATUS, relics),
+            daemon=True,
+        )
+        answerer.start()
+        muse_client.ensure_daemon()
+        answerer.join(10.0)
+    relic, stopped = relics[0]
+    with _stopping_listener(relic, stopped):
+        relic.join(10.0)
+        assert stopped.is_set() and not relic.is_alive()  # found out and told to stop
+        assert muse_client._checked({"op": "status"})["protocol"] == PROTOCOL_VERSION
+
+
+@pytest.mark.parametrize("successor", [_RELIC_STATUS, _CURRENT_STATUS], ids=["relic", "current"])
+def test_relic_that_hands_over_during_the_handshake_is_not_the_daemon_dealt_with(
+    muse_env: Path, successor: dict[str, Any]
+) -> None:
+    """What follows a handshake is for the listener that is there, not for the one that answered.
+
+    A relic's answer was taken for whoever listened by then: its stop
+    went to nobody (the path was a successor's by then), the caller
+    waited ten seconds for the successor to leave, spawned a daemon
+    beside it, and gave up on a successor that was a relic itself.
+    """
+    from kiss.agents.third_party_agents.muse_auth import client as muse_client
+
+    teardown_muse_env()
+    log = muse_auth_dir() / "daemon.log"
+    log.unlink(missing_ok=True)
+    path = socket_path()
+    successors: list[tuple[threading.Thread, threading.Event]] = []
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as first:
+        first.bind(str(path))
+        first.listen(1)
+        # The relic answers the handshake before the spawn lock, and the one under it.
+        answerer = threading.Thread(
+            target=_answer_then_hand_over,
+            args=(first, _RELIC_STATUS, 2, successor, successors),
+            daemon=True,
+        )
+        answerer.start()
+        muse_client.ensure_daemon()
+        answerer.join(10.0)
+    daemon, stopped = successors[0]
+    with _stopping_listener(daemon, stopped):
+        if successor is _RELIC_STATUS:
+            daemon.join(10.0)
+            assert stopped.is_set() and not daemon.is_alive()  # found out and told to stop
+            assert muse_client._checked({"op": "status"})["protocol"] == PROTOCOL_VERSION
+        else:
+            assert not stopped.is_set()  # the current daemon is left alone,
+            assert not log.exists()  # and no daemon was spawned beside it
+            assert muse_client._raw_op({"op": "status"}) == successor
+
+
+def _sending_stop(frame_locals: dict[str, Any]) -> bool:
+    """Match the ``_raw_op`` call that sends ``stop``."""
+    return frame_locals.get("payload") == {"op": "stop"}
+
+
+def test_stop_is_not_sent_to_a_listener_that_took_over(muse_env: Path) -> None:
+    """A daemon that takes over the socket path during a stop is not the one stopped.
+
+    The stop went over a new connection to whoever listened by then: the
+    successor of the daemon that had been seen was told to shut down,
+    and the call reported that daemon as stopped.
+    """
+    from kiss.agents.third_party_agents.muse_auth import client as muse_client
+
+    teardown_muse_env()
+    status = {"ok": True, "protocol": PROTOCOL_VERSION}
+    first, first_stopped = _start_fake_daemon(status, honors_stop=True)
+    with Pause(muse_client._raw_op.__code__, _sending_stop) as pause, ThreadPoolExecutor(1) as pool:
+        stopping = pool.submit(muse_client.stop_daemon)
+        assert pause.paused.wait(10.0)
+        with _stopping_listener(first, first_stopped):
+            pass  # the daemon that was seen leaves on its own
+        successor, successor_stopped = _start_fake_daemon(status, honors_stop=True)
+        pause.release()
+        assert stopping.result(10.0) is True  # the daemon it was to stop is gone
+    with _stopping_listener(successor, successor_stopped):
+        assert not successor_stopped.is_set()
+        assert muse_client._raw_op({"op": "status"}) == status
+
+
+def _connecting(_frame_locals: dict[str, Any]) -> bool:
+    """Match every call: a *matching* of :class:`Pause`."""
+    return True
+
+
+def _answer_slowly(
+    listener: socket.socket,
+    idle: float,
+    reply: dict[str, Any],
+    parts: int,
+    gap: float,
+    client: Pause,
+) -> None:
+    """Answer one request on *listener*, late and in pieces.
+
+    The *client* is held where it connects, its time running by then, and
+    let go here: the waits below start after its clock, however late the
+    client's thread came to run.  (Started before it, they left a client
+    that ran late enough the time to get its answer.)
+    Nothing is accepted for *idle* seconds; the connection that filled
+    the backlog meanwhile is dropped.  The reply is then sent in *parts*
+    pieces, each after *gap* seconds.
+    """
+    client.paused.wait(10.0)
+    client.release()
+    try:
+        if idle:
+            time.sleep(idle)
+            listener.accept()[0].close()
+        conn, _ = listener.accept()
+    except OSError:  # the client had given up before it was connected
+        return
+    with conn:
+        recv_frame(conn)
+        frame = json.dumps(reply).encode() + b"\n"
+        size = -(-len(frame) // parts)
+        for start in range(0, len(frame), size):
+            time.sleep(gap)
+            with contextlib.suppress(OSError):  # the client has given up
+                conn.sendall(frame[start : start + size])
+
+
+@pytest.mark.parametrize(("idle", "parts", "gap"), [(0.0, 4, 0.25), (0.4, 1, 0.4)])
+def test_daemon_exchange_ends_when_its_time_is_up(
+    muse_env: Path, idle: float, parts: int, gap: float
+) -> None:
+    """The time given to an exchange with the daemon is for the whole of it.
+
+    It was the timeout of every socket operation: a reply that came in
+    pieces, and one that followed a wait for a place in a full backlog,
+    were accepted long after the time was up.
+    """
+    from kiss.agents.third_party_agents.muse_auth import client as muse_client
+
+    teardown_muse_env()
+    path = socket_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    reply = {"ok": True, "protocol": PROTOCOL_VERSION}
+    # The reply is complete 0.8 s or more after the request: too late for 0.6 s.
+    for timeout, expected in ((0.6, None), (10.0, reply)):
+        unix = (socket.AF_UNIX, socket.SOCK_STREAM)
+        with socket.socket(*unix) as listener, socket.socket(*unix) as filler:
+            listener.bind(str(path))
+            listener.listen(0)  # one connection may wait to be accepted
+            listener.settimeout(5.0)
+            if idle:
+                filler.connect(str(path))
+            with Pause(muse_client._connect_daemon.__code__, _connecting) as client:
+                server = threading.Thread(
+                    target=_answer_slowly,
+                    args=(listener, idle, reply, parts, gap, client),
+                    daemon=True,
+                )
+                server.start()
+                assert muse_client._raw_op({"op": "status"}, timeout) == expected
+            server.join(10.0)
+            assert not server.is_alive()
+        path.unlink()
 
 
 def test_slack_workspace_list_and_delete_are_vault_aware(

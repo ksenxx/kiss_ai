@@ -22,7 +22,7 @@ import errno
 import functools
 import os
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import IO
@@ -81,7 +81,10 @@ def _try_lock(fd: int) -> bool:
 
 
 def lock_exclusive(
-    target: int | IO[str] | IO[bytes], blocking: bool = True, timeout: float | None = None
+    target: int | IO[str] | IO[bytes],
+    blocking: bool = True,
+    timeout: float | None = None,
+    between_probes: Callable[[], None] | None = None,
 ) -> bool:
     """Take an exclusive advisory lock on the open file *target*.
 
@@ -94,7 +97,9 @@ def lock_exclusive(
         timeout: With *blocking*, the most seconds to wait; ``None``
             waits without limit.  Every wait polls the non-blocking
             lock every ``_POLL_INTERVAL`` instead of blocking in the
-            kernel: a holder that wedged costs the waiter at most
+            kernel, the last time when *timeout* runs out (the sleep
+            before that probe is cut to what is left of it): a holder
+            that wedged costs the waiter at most
             *timeout*, and a task Stop (a ``KeyboardInterrupt`` injected
             into the waiting thread, which a blocking ``flock`` would
             hold off until the lock is granted) lands between two
@@ -103,6 +108,9 @@ def lock_exclusive(
             a holder that kept the lock for a millisecond still cost
             every waiter one second (two cron jobs finishing together
             took over 2 s to record their results).
+        between_probes: Called after each probe of a wait that found
+            the lock held, or ``None``; what it raises ends the wait,
+            for a waiter whose Stop is an event it has to look at.
 
     Returns:
         ``True`` when the lock is held.  ``False`` only when *blocking*
@@ -111,17 +119,28 @@ def lock_exclusive(
         ``True`` is returned.
 
     Raises:
-        TimeoutError: When *timeout* elapsed with the lock still held
-            by another process.
+        TimeoutError: When the last probe, made once *timeout* has
+            elapsed, still finds the lock held by another process.  A
+            waiter kept from running past its deadline (a stopped
+            process, a signal handler in its thread) makes that probe
+            when it wakes and takes a lock that is free by then, as
+            ``threading.Lock.acquire(timeout=...)`` does after a slow
+            handler: it never reports a lock it did not look at as
+            still locked.
     """
     fd = _fileno(target)
     deadline = None if timeout is None else time.monotonic() + timeout
     while not _try_lock(fd):
         if not blocking:
             return False
-        if deadline is not None and time.monotonic() >= deadline:
-            raise TimeoutError(f"still locked by another process after {timeout:g}s")
-        time.sleep(_POLL_INTERVAL)
+        if between_probes is not None:
+            between_probes()
+        wait = _POLL_INTERVAL
+        if deadline is not None:
+            wait = min(wait, deadline - time.monotonic())
+            if wait <= 0:
+                raise TimeoutError(f"still locked by another process after {timeout:g}s")
+        time.sleep(wait)
     return True
 
 
@@ -144,7 +163,7 @@ def unlock(target: int | IO[str] | IO[bytes]) -> None:
 
 @contextmanager
 def exclusive_file_lock(
-    lock_path: Path, blocking: bool = True, timeout: float | None = None
+    lock_path: Path, blocking: bool = True, timeout: float | None = None, parents: bool = True
 ) -> Iterator[bool]:
     """Hold an exclusive lock on the file at *lock_path* for the block.
 
@@ -168,17 +187,27 @@ def exclusive_file_lock(
             kernel, so a holder that wedged (or a lock taken from an
             executor thread the event loop can no longer cancel) costs
             the waiter at most *timeout* instead of forever.  ``None``
-            waits without limit.
+            waits without limit.  The wait ends with one more look at
+            the lock (:func:`lock_exclusive`): a waiter that was kept
+            from running past *timeout* takes a lock that is free when
+            it wakes.
+        parents: Whether to make the missing folders above the lock
+            file's own too.  ``False`` makes that one folder at most,
+            in a step that fails when the folder it is in is gone: for
+            a lock under a folder that must not be brought back (a
+            guest's closed store).
 
     Yields:
         ``True`` while the lock is held; ``False`` only when *blocking*
         is ``False`` and another process holds the lock.
 
     Raises:
-        TimeoutError: When *timeout* elapsed with the lock still held
-            by another process.
+        TimeoutError: When the last look, made once *timeout* has
+            elapsed, finds the lock still held by another process.
+        FileNotFoundError: Without *parents*, when the folder above the
+            lock file's own is missing.
     """
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path.parent.mkdir(parents=parents, exist_ok=True)
     # An append mode: the only kind that creates the file without truncating it.
     with open(lock_path, "a+b", opener=_open_private) as lock_file:
         locked = False

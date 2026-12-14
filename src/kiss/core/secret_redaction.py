@@ -4,8 +4,9 @@
 # add your name here
 """Redaction of the key store's secrets in tool output.
 
-A tool can print a credential of ``$KISS_HOME/api_keys.env``: a ``cat`` of
-the store, an ``env`` or ``ps`` listing, a test failure that quotes it.
+A tool can print a credential of the key store of ``$KISS_HOME``
+(:mod:`kiss.core.key_store`): a ``kiss-keys export``, an ``env`` or ``ps``
+listing, a test failure that quotes it.
 Tool output is stored in ``history.db`` and sent to the model's provider,
 so before either happens every value of the store in it is replaced by the
 name of its variable (``ANTHROPIC_API_KEY``): :func:`redact_secrets` for a
@@ -27,9 +28,9 @@ import threading
 from collections.abc import Callable
 from pathlib import Path
 
-from kiss.core import user_context
+from kiss.core import key_store, user_context
 from kiss.core.locked import locked_call
-from kiss.core.user_config import _parse_env_assignment, _read_user_text, api_keys_env_path
+from kiss.core.user_config import _parse_env_assignment, api_keys_env_path
 
 _NOT_SECRET = frozenset({"AWS_REGION"})
 """The one variable of the store whose value is left alone.
@@ -128,8 +129,8 @@ class _Secrets:
         return held
 
 
-_stores: dict[str, tuple[tuple[int, int, int] | None, _Secrets]] = {}
-"""The last reading of each key store, by its path, under the state of the file it was read from.
+_stores: dict[str, tuple[key_store.State | None, _Secrets]] = {}
+"""What is known of each key store, by its path, and the state of its files that it was read from.
 
 One entry per store (the machine's, each guest's): the runs of two users
 that take turns do not make each other's store forget what it held.
@@ -168,12 +169,16 @@ def _secrets() -> _Secrets:
 
 
 def _store_secrets(path: Path) -> _Secrets:
-    """Return the secrets of the key store at *path*, read again only when the file has changed.
+    """Return the secrets of the key store at *path*, read again only when a file has changed.
 
-    A call costs one ``stat``.  The store is read again when its modification
-    time, size or inode differs from those of the last reading (a save replaces the
-    file, so the inode tells two saves within one tick of the clock apart), which is
-    how a key saved while the daemon runs is known from the next tool call on.
+    *path* is the store's ``api_keys.env``; the sealed store is beside it
+    (:mod:`kiss.core.key_store`).  A call reads the store's files, a few kilobytes,
+    and opens nothing sealed.  The secrets are worked out again when a file holds
+    other bytes than those they were last worked out from
+    (:func:`kiss.core.key_store.state`), which is how a key saved while the daemon runs
+    is known from the next tool call on.  The time, size and inode of a file do not
+    tell that: after two saves of values as long as each other a file can have all
+    three as before.
 
     What was read from the store stays known while the process lives: a key
     rotated or removed while a command runs is still replaced in what that
@@ -183,29 +188,31 @@ def _store_secrets(path: Path) -> _Secrets:
     each on top of what the one before has published, so neither puts back
     an older reading.
     """
-    try:
-        stat = path.stat()
-        found = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
-    except OSError:
-        found = None
+    found = key_store.state(path.parent)
     state, known = _stores.get(str(path), (None, _outside_store))
-    if found is None or found == state:
+    if found == state:
         return known
     return locked_call(_reading, _read_changed_store, path, found)
 
 
-def _read_changed_store(path: Path, found: tuple[int, int, int]) -> _Secrets:
-    """Return the secrets of the store at *path*, read again unless *found* is the cached state.
+def _read_changed_store(path: Path, found: key_store.State) -> _Secrets:
+    """Return the secrets of the store at *path* in the state *found*, kept or worked out.
 
-    Runs under :data:`_reading`.  *found* is the state of the file now.
+    Runs under :data:`_reading`.  *found* is what the store's files held when
+    they were read, and the secrets are those of *found*
+    (:func:`kiss.core.key_store.readable`), not of the files as a save has left
+    them since: what is kept for a state is what that state held.  A part of the
+    store that does not open (a sealed file this machine did not seal) makes it
+    no store the daemon uses, but a shell or a command can show what the other
+    parts hold all the same: their secrets are learnt, and nothing is kept for
+    the state, so the next call tries again.
     """
     state, known = _stores.get(str(path), (None, _outside_store))
-    if found != state:
-        try:
-            known = _Secrets(_read_user_text(path), known.names)
-        except OSError:
-            return known
-        _stores[str(path)] = (found, known)
+    if found == state:
+        return known
+    text, whole = key_store.readable(found)
+    known = _Secrets(text, known.names)
+    _stores[str(path)] = (found if whole else None, known)
     return known
 
 

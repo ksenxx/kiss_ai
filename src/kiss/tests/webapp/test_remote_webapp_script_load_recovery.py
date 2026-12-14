@@ -37,10 +37,11 @@ would test a stand-in rather than the browser.
 
 from __future__ import annotations
 
+import functools
 import time
 
 import pytest
-from playwright.sync_api import Browser, Page, sync_playwright
+from playwright.sync_api import Browser, Locator, Page, sync_playwright
 from playwright.sync_api import Error as PlaywrightError
 
 from kiss.tests.server.test_explorer_scm_commands import (
@@ -51,6 +52,11 @@ from kiss.tests.server.test_explorer_scm_commands import (
 RELOAD_STAMPS_KEY = "sorcar-asset-reloads"
 # Reloads the guard allows per 30 s window (``_MAX_RELOADS`` in the guard).
 RELOAD_BUDGET = 3
+STALLS_KEY = "sorcar-asset-stalls"
+# How long the guard waits for an asset (``_STALL_MS``), and its reloads
+# in a row for one that does not arrive (``_MAX_STALLS``).
+STALL_MS = 60_000
+STALL_BUDGET = 2
 
 
 @pytest.fixture(scope="module")
@@ -129,6 +135,25 @@ class _Loads:
             route.continue_()
 
 
+class _Held(_Loads):
+    """Leaves the asset's requests unanswered while ``hold`` is set: no error, no end.
+
+    With ``storage_full`` the tab's ``sessionStorage`` is at its quota
+    before the page's first script runs: the browser's own refusal of
+    one more item, not a stand-in for the storage.
+    """
+
+    def __init__(self, asset: str, storage_full: bool = False) -> None:
+        super().__init__(asset, abort_first_n=0)
+        self.hold = True
+        self.storage_full = storage_full
+
+    def route(self, route) -> None:
+        self.asset_requests += 1
+        if not self.hold:
+            route.continue_()
+
+
 def _open(browser: Browser, harness: ExplorerHarness, loads: _Loads) -> tuple:
     # Service workers are blocked so every ``/media/`` request reaches
     # the route handler (a worker installed by the first load would
@@ -139,6 +164,11 @@ def _open(browser: Browser, harness: ExplorerHarness, loads: _Loads) -> tuple:
         service_workers="block",
     )
     page = context.new_page()
+    if isinstance(loads, _Held):
+        # The guard's wait for a stalled asset is a minute of the page's clock.
+        page.clock.install()
+        if loads.storage_full:
+            page.add_init_script(_FILL_STORAGE_JS)
     page.on("request", loads.on_request)
     page.on("requestfailed", loads.on_request_failed)
     page.on("framenavigated", loads.on_frame_navigated)
@@ -160,6 +190,16 @@ def _open(browser: Browser, harness: ExplorerHarness, loads: _Loads) -> tuple:
             loads.reset()
             time.sleep(1.0)
     return context, page
+
+
+# Items of every size down to one character, until none fits.
+_FILL_STORAGE_JS = """
+for (let size = 1 << 22; size >= 1; size >>= 1) {
+  try {
+    for (let n = 0; ; n++) sessionStorage.setItem(`full-${size}-${n}`, 'x'.repeat(size));
+  } catch (_e) {}
+}
+"""
 
 
 def _reload_stamps(page: Page) -> list[float]:
@@ -265,6 +305,139 @@ def test_a_script_that_keeps_failing_reloads_three_times_then_stays(browser, har
     _run_unless_network_churn(
         browser, harness, _Loads("api.js", abort_first_n=10**6), _check_reloaded_thrice_then_stayed,
     )
+
+
+def test_a_script_that_never_arrives_reloads_twice_then_stays(browser, harness):
+    """A script whose response neither ends nor fails fires no event: the
+    guard reloads after a minute of the page's clock, twice in a row at
+    most.  The third document is given up: it says so, keeps nothing of
+    what the daemon goes on sending, and reloads at the user's word.  A
+    page that parses has its two reloads back."""
+    _run_unless_network_churn(
+        browser, harness, _Held("api.js"),
+        functools.partial(_check_stalled_then_recovered, harness),
+    )
+
+
+def test_a_script_that_never_arrives_is_given_up_at_once_without_storage(browser, harness):
+    """The guard counts its reloads in the tab's storage: when that takes
+    no more, the first document whose script does not arrive is the one
+    given up."""
+    _run_unless_network_churn(
+        browser, harness, _Held("api.js", storage_full=True), _check_given_up_at_once,
+    )
+
+
+def _reload_button(page: Page) -> Locator:
+    """The button of a document the guard gave up."""
+    return page.locator("#kiss-server-loading").get_by_role("button", name="Reload", exact=True)
+
+
+# Whether the parser waits for the script *asset*: the script it stopped
+# at is the document's last, and every one before it has run.
+_PARSER_AWAITS_JS = """
+asset => {
+  const last = document.scripts[document.scripts.length - 1];
+  return document.readyState === 'loading' && !!last && last.src.includes('/media/' + asset);
+}
+"""
+
+
+def _stall_a_minute(page: Page, loads: _Held) -> None:
+    """Let a minute of the page's clock pass once the parser waits for the held script.
+
+    Not before, as in a browser that waited a minute: the scripts ahead
+    of the held one, the transport among them, have run by then.  A
+    minute made to pass every 200 ms landed, on a busy machine, in a
+    document a few milliseconds old: the guard gave one up that had no
+    socket yet, or had not asked for the script.  The one jump is the
+    guard's whole wait, whichever asset arrived last.
+    """
+    page.wait_for_function(_PARSER_AWAITS_JS, arg=loads.asset, timeout=30000)
+    page.clock.fast_forward(STALL_MS)
+
+
+def _check_given_up(page: Page) -> None:
+    """The guard gave the document up; check its word.
+
+    Not reached here: a document that stalled before its loading
+    overlay was parsed, where the guard has nowhere to say it (the
+    document's own response would have to stall half-way, which
+    ``page.route`` cannot do).
+    """
+    overlay = page.locator("#kiss-server-loading")
+    # The overlay is the guard's from then on: its word and its button,
+    # no spinner, and nothing the transport writes its own state to (a
+    # minute without a frame is a dead link to it: "Retry now").
+    assert overlay.locator("button").all_inner_texts() == ["Reload"]
+    said = overlay.locator(".kiss-server-loading-msg")
+    assert said.all_inner_texts() == ["The page did not finish loading."]
+    assert overlay.locator(".kiss-server-loading-spinner, #kiss-server-loading-msg").count() == 0
+    # The document was stopped: the browser no longer waits for the script.
+    assert page.evaluate("document.readyState") != "loading"
+
+
+def _check_given_up_at_once(page: Page, loads: _Held) -> None:
+    _stall_a_minute(page, loads)
+    _check_given_up(page)
+    assert (loads.commits, loads.asset_requests) == (1, 1)
+    assert page.evaluate(f"sessionStorage.getItem('{STALLS_KEY}')") is None
+
+
+def _got_tasks_updated(received: list[dict]) -> bool:
+    """Whether a ``tasks_updated`` frame is among the socket frames CDP reported."""
+    return any("tasks_updated" in frame["response"]["payloadData"] for frame in received)
+
+
+def _check_stalled_then_recovered(harness: ExplorerHarness, page: Page, loads: _Held) -> None:
+    for document in range(1, STALL_BUDGET + 1):
+        _stall_a_minute(page, loads)
+        _wait_for_commits(page, loads, document + 1)
+    # The third document is given up, the count kept for the next one.
+    _stall_a_minute(page, loads)
+    _check_given_up(page)
+    assert (loads.commits, loads.asset_requests) == (STALL_BUDGET + 1, STALL_BUDGET + 1)
+    assert page.evaluate(f"sessionStorage.getItem('{STALLS_KEY}')") == str(STALL_BUDGET)
+    # What the daemon sends from then on reaches the socket (CDP reports
+    # the frame) and nobody on the page: a main.js that ran before the
+    # script that stalls would take a later frame for word that the
+    # page is up, and uncover it.
+    page.evaluate(_COUNT_FRAMES_JS)
+    received: list[dict] = []
+
+    def on_frame(frame: dict) -> None:
+        received.append(frame)
+
+    cdp = page.context.new_cdp_session(page)
+    cdp.on("Network.webSocketFrameReceived", on_frame)
+    cdp.send("Network.enable")
+    deadline = time.monotonic() + 30
+    while not _got_tasks_updated(received) and time.monotonic() < deadline:
+        harness.server._printer.broadcast({"type": "tasks_updated"})
+        page.wait_for_timeout(200)
+    assert _got_tasks_updated(received)
+    page.wait_for_timeout(200)
+    assert page.evaluate("window.__framesSeen") == 0
+    cdp.detach()
+    _check_given_up(page)
+    # The link is back and the user presses Reload: the page boots, and stays.
+    loads.hold = False
+    _reload_button(page).click()
+    page.wait_for_selector("#task-input", state="visible", timeout=30000)
+    assert page.evaluate(f"sessionStorage.getItem('{STALLS_KEY}')") is None
+    page.clock.fast_forward(STALL_MS)
+    page.wait_for_timeout(1000)
+    assert loads.commits == STALL_BUDGET + 2, loads.commits
+
+
+_COUNT_FRAMES_JS = """
+() => {
+  window.__framesSeen = 0;
+  window.addEventListener('message', e => {
+    if (e.data && e.data.type === 'tasks_updated') window.__framesSeen++;
+  });
+}
+"""
 
 
 def _check_reloaded_thrice_then_stayed(page: Page, loads: _Loads) -> None:

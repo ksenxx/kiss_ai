@@ -19,6 +19,12 @@ of fifty long rows gave a slow browser no complete frame for the
 minutes it took, and its stale check dropped the connection), and a
 frame that is not urgent still waits its turn.
 
+A reply may name the user it is meant for (``connUser``).  It is asked
+about when its turn comes, a later part of it too: nothing of it is
+written to a connection that is another user's by then, as the
+connection of the owner is once the machine is signed in as somebody
+else.
+
 Real ``websockets`` server and a throttled synchronous client on
 loopback (the harness of ``test_send_parts_slow_reader``), no mocks.
 """
@@ -27,6 +33,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import itertools
 import json
 import os
 import shutil
@@ -39,6 +46,7 @@ import unittest
 from pathlib import Path
 from typing import cast
 
+import pytest
 from websockets.sync.client import connect as sync_connect
 
 from kiss.agents.sorcar.local_endpoint import PART_CHARS, FrameJoiner, frame_parts
@@ -51,7 +59,7 @@ from kiss.server.web_server import (
 )
 from kiss.tests.conftest import posix_only
 from kiss.tests.local_ws import _generate_self_signed_cert
-from kiss.tests.server.conftest import no_verify_ssl
+from kiss.tests.server.conftest import no_verify_ssl, sign_in
 from kiss.tests.server.test_send_parts_slow_reader import (
     _FRAME_CHARS,
     _READ_RATE,
@@ -61,6 +69,9 @@ from kiss.tests.server.test_send_parts_slow_reader import (
     _small_buffers,
     _ThrottledSocket,
 )
+
+OWNER, OTHER, GUEST = "owner@example.com", "other@example.com", "guest@example.org"
+"""Who the machine is signed in as, who it is signed in as later, and a user it lets in."""
 
 
 def _receive_wire(
@@ -265,6 +276,77 @@ class TestUrgentReplyLane(_SlowReaderCase):
             await asyncio.wait_for(reader, 60)
 
 
+class TestReplyThatNamesItsUser(_SlowReaderCase):
+    """A reply for one connection that names the user it is meant for (``connUser``).
+
+    The peer is a remote browser.  It is the guest's whose session admitted it, else the
+    owner's: whoever the machine is signed in as when the turn of the reply comes.
+    """
+
+    compression = "deflate"
+    local = False
+
+    @pytest.fixture(autouse=True)
+    def _home(self, kiss_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A KISS home of the test's own, signed in to the tunnel server as :data:`OWNER`."""
+        for name in ("KISS_RELAY_URL", "KISS_RELAY_NAME"):
+            monkeypatch.delenv(name, raising=False)
+        self.home = kiss_home
+        sign_in(kiss_home, email=OWNER)
+
+    async def test_it_is_not_written_once_the_machine_is_signed_in_as_somebody_else(self) -> None:
+        """The machine changes hands while a reply for its owner is under way and another
+        waits behind it: the peer gets no further part of the first and nothing of the second."""
+        big = _incompressible_frame(_FRAME_CHARS)
+        received: list[str] = []
+        wire: list[tuple[float, str, object]] = []
+        done, release = threading.Event(), threading.Event()
+        reader = asyncio.ensure_future(asyncio.to_thread(
+            _receive_wire, self.port, 2, received, wire, done, release,
+        ))
+        try:
+            endpoint = await asyncio.wait_for(self.registered.get(), 5)
+            self.printer.bind_conn("page", endpoint)
+            for event in ({"type": "first"}, json.loads(big), {"type": "keys"}):
+                self.printer.broadcast({**event, "connId": "page", "connUser": OWNER})
+            self.printer.broadcast({"type": "after", "connId": "page"})
+            while len(wire) < 3:  # ``first`` and two parts of the big reply are there
+                await asyncio.sleep(0.01)
+            sign_in(self.home, email=OTHER)
+            unsent = [_unsent_bytes(endpoint.transport)]
+            while not done.is_set():
+                await asyncio.sleep(0.002)
+                unsent.append(_unsent_bytes(endpoint.transport))
+            # Nothing of the reply was written from then on, not even the part that was
+            # waiting for the peer to take the earlier ones: what the peer had not taken
+            # only shrank, but for the small frame that names nobody.
+            self.assertLess(max(b - a for a, b in itertools.pairwise(unsent)), PART_CHARS // 4)
+            # What named the owner reached the peer while it was the owner's, unstamped;
+            # what names nobody reaches it as before.
+            self.assertEqual([json.loads(m)["type"] for m in received], ["first", "after"])
+            self.assertEqual([sorted(json.loads(m)) for m in received], [["ts", "type"]] * 2)
+            kinds = [kind for _at, kind, _seq in wire]
+            self.assertEqual(kinds, ["first"] + ["part"] * (len(kinds) - 2) + ["after"])
+            self.assertLess(len(kinds) - 2, len(frame_parts(big)))
+        finally:
+            release.set()
+            await asyncio.wait_for(reader, 60)
+
+    async def test_a_guests_connection_is_the_guests_whoever_owns_the_machine(self) -> None:
+        """What names the guest reaches the peer; what names the owner or anybody else does not."""
+        client, endpoint = await self._connect_paused()
+        # A session of the guest's admitted the peer.
+        self.printer.add_client(endpoint, parts=True, user=GUEST)
+        self.printer.bind_conn("page", endpoint)
+        for user in (GUEST, OWNER, OTHER, GUEST, ""):
+            reply = {"type": "reply", "for": user, "connId": "page", "connUser": user}
+            self.printer.broadcast(reply)
+        got: list[str] = []
+        while "" not in got:
+            got.append(json.loads(await asyncio.wait_for(client.recv(), 5))["for"])
+        self.assertEqual(got, [GUEST, GUEST, ""])
+
+
 class TestSenderKeepsPaceWithThePeer(_SlowReaderCase):
     """The parts of a big frame never run far ahead of what a slow remote peer has taken.
 
@@ -278,8 +360,11 @@ class TestSenderKeepsPaceWithThePeer(_SlowReaderCase):
     small_buffers = False
     local = False
 
-    async def _unsent_while_sending(self, big: str) -> tuple[list[int], float]:
-        """Send *big* to a throttled reader; return the sender's unsent bytes seen and the time."""
+    async def _unsent_while_sending(self, big: str, user: str = "") -> tuple[list[int], float]:
+        """Send *big* to a throttled reader; return the sender's unsent bytes seen and the time.
+
+        With *user*, the reader is that guest's and *big* a reply to it that names the guest.
+        """
         received: list[str] = []
         wire: list[tuple[float, str, object]] = []
         done, release = threading.Event(), threading.Event()
@@ -289,7 +374,12 @@ class TestSenderKeepsPaceWithThePeer(_SlowReaderCase):
         try:
             endpoint = await asyncio.wait_for(self.registered.get(), 5)
             started = time.monotonic()
-            self.printer._send_to_ws_clients(big)
+            if user:
+                self.printer.add_client(endpoint, parts=True, user=user)
+                self.printer.bind_conn("page", endpoint)
+                self.printer._send_to_conn("page", big, user=user)
+            else:
+                self.printer._send_to_ws_clients(big)
             unsent: list[int] = []
             while not done.is_set():
                 unsent.append(_unsent_bytes(endpoint.transport))
@@ -332,6 +422,15 @@ class TestSenderKeepsPaceWithThePeer(_SlowReaderCase):
         self.assertGreater(
             max(unsent), _PART_ROOM_BYTES + 2 * PART_CHARS,
             "the sender was paced for a loopback peer",
+        )
+
+    async def test_a_reply_that_names_its_user_waits_for_the_peer_as_well(self) -> None:
+        """A download or a long history of the chat is such a reply: megabytes for one page."""
+        big = _incompressible_frame(_FRAME_CHARS)
+        unsent, _took = await self._unsent_while_sending(big, user=GUEST)
+        self.assertLessEqual(
+            max(unsent), _PART_ROOM_BYTES + 2 * PART_CHARS,
+            f"the sender of a reply that names its user ran {max(unsent)} bytes ahead",
         )
 
 

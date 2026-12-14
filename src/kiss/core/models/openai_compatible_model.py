@@ -7,8 +7,8 @@
 
 import json
 import logging
+import math
 import re
-import sys
 import threading
 import time
 from abc import abstractmethod
@@ -52,6 +52,7 @@ from kiss.core.models.model import (
     accepted_request_params,
     checked_nonempty,
     normalize_content_blocks,
+    openrouter_reported_cost,
     parse_tool_arguments,
     responses_items_to_chat_messages,
     text_of_parts,
@@ -213,18 +214,31 @@ def _await_call(
     the stop event (at the watchdog's poll rate) and the deadline.  A call
     given up is torn down with *abort*, which wakes a worker parked on
     the socket; one the abort cannot reach is abandoned (a daemon
-    thread) until the SDK returns.
+    thread) until the SDK returns.  A Stop already set (it landed while
+    the request was being built) sends nothing: the provider would bill
+    a request the user had stopped.
 
     Args:
         outcome: Receives ``"response"`` or ``"error"`` (:func:`_call_into`);
-            still empty on return when the call was given up.
+            still empty on return when the call was given up or never made.
         create: The SDK call to run.
         kwargs: Its keyword arguments.
         deadline: The ``time.monotonic()`` instant to give the call up at.
         abort: Tears down the client of a call given up.
         name: The worker thread's name.
+
+    Raises:
+        KISSError: *deadline* is not a finite time (a ``nan`` or infinite
+            configured timeout), which no clock would ever reach.
     """
     stop_event = stop_signal.get_thread_stop_event() or threading.Event()
+    if stop_event.is_set():
+        return
+    if not math.isfinite(deadline):
+        raise KISSError(
+            "The request has no finite deadline, so nothing was sent: model_config "
+            "'timeout' and 'stream_stall_timeout' must be finite numbers of seconds."
+        )
     worker = threading.Thread(
         target=_call_into, args=(outcome, create, kwargs), name=name, daemon=True
     )
@@ -404,26 +418,7 @@ def _openai_endpoint_uplift(host: str, model_name: str) -> float:
     return 1.0
 
 
-def _usd_amount(value: Any) -> float | None:
-    """Return *value* as a USD amount, or ``None`` when it is not one.
-
-    A reported cost is added to the run's spend, where ``NaN`` makes
-    every later budget comparison false and a negative figure refunds
-    the run; an integer beyond the float range does not convert at all.
-
-    Args:
-        value: A cost field of a response's ``usage``.
-
-    Returns:
-        The amount when *value* is a finite, non-negative number (a
-        boolean is not), else ``None``.
-    """
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        return None
-    return float(value) if 0 <= value <= sys.float_info.max else None
-
-
-def _provider_model_name(model_name: str) -> str:
+def _provider_model_name(model_name: str, registered: dict[str, Any] | None = None) -> str:
     """Return the upstream provider id for a KISS catalog ``model_name``.
 
     Two transformations are applied in order:
@@ -443,35 +438,41 @@ def _provider_model_name(model_name: str) -> str:
 
     Args:
         model_name: The catalog model name as passed in.
+        registered: The registry as the ``model`` factory read it, so the
+            id is the one of the registration the model was built from;
+            read when a custom model's name needs it, if omitted.
 
     Returns:
         The string to send as ``model=`` over the wire.
     """
     from kiss.core.models.model_info import _strip_thinking_alias
 
-    base_name = _strip_thinking_alias(model_name)
+    base_name = _strip_thinking_alias(model_name, registered)
     if base_name.startswith("openrouter/"):
         return base_name[len("openrouter/") :]
     return base_name
 
 
-def _model_thinking_level(model_name: str) -> str | None:
+def _model_thinking_level(model_name: str, registered: dict[str, Any] | None = None) -> str | None:
     """Return the default ``reasoning_effort`` level for *model_name*, if any.
 
     The level lives on ``MODEL_INFO[model_name].thinking`` and is set
     per-model via the ``thinking`` key in ``MODEL_INFO.json`` /
     ``~/.kiss/MY_MODELS.json`` (e.g. ``thinking="xhigh"`` for the gpt-5.5
-    family).  A ``MY_MODELS.json`` entry registered after the catalog was
-    loaded is read from the file, as ``model_info._lookup_model_info``
-    does, so a custom model behaves the same before and after a daemon
-    restart.  Models in neither (e.g. custom endpoints with arbitrary
-    model names) return ``None`` so we never send an unsupported
-    ``reasoning_effort`` to such providers.
+    family).  A custom model (a name only ``MY_MODELS.json`` lists) is
+    read from the file, as ``model_info._lookup_model_info`` does, so it
+    behaves the same before and after a daemon restart, whether it was
+    registered, edited or deleted since the catalog was loaded.  Models
+    in neither (e.g. custom endpoints with arbitrary model names) return
+    ``None`` so we never send an unsupported ``reasoning_effort`` to such
+    providers.
 
     Args:
         model_name: The full model name as passed to
             :class:`OpenAICompatibleModel`, including any ``openrouter/``
             prefix.
+        registered: The registry as the ``model`` factory read it; read
+            here, for a custom model, when omitted.
 
     Returns:
         The thinking level string (e.g. ``"xhigh"``) if the matching
@@ -481,9 +482,11 @@ def _model_thinking_level(model_name: str) -> str | None:
     from kiss.core.models.model_info import MODEL_INFO, _read_my_models
 
     info = MODEL_INFO.get(model_name)
-    if info is not None:
+    if info is not None and info.registry_entry is None:
         return info.thinking
-    thinking = (_read_my_models().get(model_name) or {}).get("thinking")
+    if registered is None:
+        registered = _read_my_models()
+    thinking = (registered.get(model_name) or {}).get("thinking")
     return thinking if isinstance(thinking, str) else None
 
 
@@ -621,6 +624,27 @@ def _extract_deepseek_reasoning(content: str) -> str:
     return "".join(answer_parts).strip()
 
 
+def _first_alternative(choices: list[Any] | None) -> Any:
+    """Return the choice of a streamed chunk that belongs to the first alternative.
+
+    A request for several alternatives (``n``) streams them interleaved,
+    each choice under its alternative's ``index``; the turn is the first
+    one, as on the non-streamed path.  A choice without an index (a
+    provider that sends a single one) counts as the first.
+
+    Args:
+        choices: The chunk's ``choices``.
+
+    Returns:
+        The choice, or ``None`` when the chunk holds none for the first
+        alternative.
+    """
+    for choice in choices or ():
+        if not getattr(choice, "index", None):
+            return choice
+    return None
+
+
 def _delta_reasoning_text(delta: Any) -> str | None:
     """Extract reasoning text from a Chat Completions streaming delta.
 
@@ -638,7 +662,7 @@ def _delta_reasoning_text(delta: Any) -> str | None:
     simultaneously — reading both would double-emit every thinking token.
 
     Args:
-        delta: A streaming chunk's ``choices[0].delta`` object.
+        delta: The ``delta`` object of a streaming chunk's choice.
 
     Returns:
         The reasoning text for this delta, or None when the delta carries
@@ -861,6 +885,39 @@ def _function_call_item(
     return item
 
 
+def _is_signed_reasoning(item: dict[str, Any]) -> bool:
+    """Whether a Responses *item* is reasoning a Claude model signed over the messages before it."""
+    return item.get("type") == "reasoning" and str(item.get("format")).startswith("anthropic")
+
+
+def _with_arguments_of(
+    cached: list[dict[str, Any]], current: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Return a delegated turn's *cached* raw Responses items with the arguments of *current*.
+
+    The Chat conversation is the source of truth, and the arguments of
+    its calls are edited after the turn (context compaction stubs the
+    large ones): a ``function_call`` item replayed as cached would keep
+    sending the text the edit removed.  Every other item is replayed as
+    the provider sent it.
+
+    Args:
+        cached: The raw output items cached for the turn.
+        current: The items the turn's Chat message converts to now.
+    """
+    arguments = {
+        item["call_id"]: item["arguments"]
+        for item in current
+        if item.get("type") == "function_call"
+    }
+    return [
+        {**item, "arguments": arguments.get(item.get("call_id"), item.get("arguments"))}
+        if item.get("type") == "function_call"
+        else item
+        for item in cached
+    ]
+
+
 def _streamed_slot(
     slots: dict[int, dict[str, str]], index: int, blank: dict[str, str]
 ) -> dict[str, str]:
@@ -1015,6 +1072,7 @@ class OpenAICompatibleBase(Model):
         model_config: dict[str, Any] | None = None,
         token_callback: TokenCallback | None = None,
         thinking_callback: ThinkingCallback | None = None,
+        registered: dict[str, Any] | None = None,
     ):
         """Initialize the shared OpenAI-compatible state.
 
@@ -1032,6 +1090,11 @@ class OpenAICompatibleBase(Model):
             model_config: Optional model parameters.
             token_callback: Optional callback for each streamed text token.
             thinking_callback: Optional callback bracketing thinking blocks.
+            registered: The ``MY_MODELS.json`` registry as the ``model``
+                factory read it: the id sent and the default effort are
+                then those of the registration ``model`` routed and
+                priced the model by, whatever the file says by now.
+                Read when a custom model's name needs it, if omitted.
         """
         super().__init__(
             model_name,
@@ -1041,8 +1104,8 @@ class OpenAICompatibleBase(Model):
         )
         self.base_url = base_url
         self.api_key = api_key
-        self._api_model_name = _provider_model_name(model_name)
-        thinking_level = self._catalog_thinking_level()
+        self._api_model_name = _provider_model_name(model_name, registered)
+        thinking_level = self._catalog_thinking_level(registered)
         # The effort defaulted below, ``None`` when the caller's own stands or
         # the model has none.  Sorcar's ``set_model`` leaves a default behind
         # (the next model gets its own) by this record: the registry it came
@@ -1053,9 +1116,9 @@ class OpenAICompatibleBase(Model):
             self.model_config["reasoning_effort"] = thinking_level
             self.default_reasoning_effort = thinking_level
 
-    def _catalog_thinking_level(self) -> str | None:
-        """Return the reasoning effort the catalog registers for this model, if any."""
-        return _model_thinking_level(self.model_name)
+    def _catalog_thinking_level(self, registered: dict[str, Any] | None = None) -> str | None:
+        """Return the reasoning effort registered for this model in *registered*, if any."""
+        return _model_thinking_level(self.model_name, registered)
 
     def _asks_for_effort(self) -> bool:
         """Whether ``model_config`` names a reasoning effort, in either spelling.
@@ -1102,11 +1165,19 @@ class OpenAICompatibleBase(Model):
             base_url=self.base_url,
             api_key=self.api_key,
             timeout=_CLIENT_TIMEOUT,
-            max_retries=0 if self.send_once else _MAX_RETRIES,
+            max_retries=self._sdk_retries(),
             default_headers=self.model_config.get("extra_headers") or {},
         )
         make_pool_abortable(client._client)
         return client
+
+    def _sdk_retries(self) -> int:
+        """Return how often the SDK re-sends a failed request: never one sent once.
+
+        The client's ``max_retries`` and the whole-request deadline
+        (:meth:`_request_deadline`) both follow it.
+        """
+        return 0 if self.send_once else _MAX_RETRIES
 
     def _stream_request(
         self,
@@ -1275,28 +1346,33 @@ class OpenAICompatibleBase(Model):
             raise
         finally:
             # Also on a KeyboardInterrupt raised into this thread: a
-            # reply the worker already stored is still billed.
-            if "response" in outcome:
+            # reply the worker already stored is still billed.  This one
+            # look decides both the bill and what is returned: a worker
+            # the abort did not wake in time may store its reply at any
+            # later moment, and a reply handed out must have been recorded.
+            replied = "response" in outcome
+            if replied:
                 self._rejected_response = outcome["response"]
         if stop_signal.stop_requested():
             raise stop_error()
-        if "response" not in outcome and time.monotonic() >= deadline:
+        if replied:
+            return outcome["response"]
+        if time.monotonic() >= deadline:
             raise TimeoutError(
                 f"{STALL_MARKER}: the request exceeded {seconds:.0f}s (model_config "
                 f"'timeout' over every attempt). It was aborted instead of hanging; "
                 f"it will be retried."
             )
-        if "error" in outcome:
-            raise outcome["error"]
-        return outcome["response"]
+        raise outcome["error"]
 
     def _request_deadline(self, kwargs: dict[str, Any]) -> float:
         """Seconds a non-streamed request, or a stream's opening call, may take as a whole.
 
         Its read timeout (``kwargs["timeout"]``, else the client's) for
-        every attempt the SDK may make, plus the backoff between them: a
-        request that answered within its timeouts is never cut, a peer
-        that keeps the read alive without answering is.
+        every attempt the SDK may make (:meth:`_sdk_retries`), plus the
+        backoff between them: a request that answered within its
+        timeouts is never cut, a peer that keeps the read alive without
+        answering is.
 
         Args:
             kwargs: The request kwargs.
@@ -1305,7 +1381,8 @@ class OpenAICompatibleBase(Model):
         read = timeout.read if isinstance(timeout, httpx.Timeout) else timeout
         if read is None:
             read = _CLIENT_TIMEOUT
-        return float(read) * (_MAX_RETRIES + 1) + _RETRY_BACKOFF_SECONDS
+        retries = self._sdk_retries()
+        return float(read) * (retries + 1) + retries * _RETRY_BACKOFF_SECONDS
 
     def _abort_pending_request(self) -> None:
         """Tear down the client whose blocking request the user stopped (or the deadline cut).
@@ -1447,7 +1524,14 @@ class OpenAICompatibleBase(Model):
                 outcome,
                 client.embeddings.create,
                 {
-                    "model": _provider_model_name(model_to_use),
+                    # This model's own id is the one it was built with (its
+                    # registration may have changed since); another model's
+                    # is resolved now.
+                    "model": (
+                        self._api_model_name
+                        if model_to_use == self.model_name
+                        else _provider_model_name(model_to_use)
+                    ),
                     "input": text_or_texts,
                     "timeout": timeout,
                 },
@@ -1455,6 +1539,8 @@ class OpenAICompatibleBase(Model):
                 partial(shutdown_pool_sockets, client._client),
                 "model-embeddings-request",
             )
+            if stop_signal.stop_requested():  # given up at the Stop, or answered as it was set
+                raise stop_error()
             if "response" not in outcome:
                 raise outcome.get("error") or TimeoutError(f"no reply within {deadline:g}s")
             ordered = sorted(outcome["response"].data, key=lambda item: item.index)
@@ -1466,8 +1552,6 @@ class OpenAICompatibleBase(Model):
                 )
             return [list(item.embedding) for item in ordered]
         except Exception as e:
-            if stop_signal.stop_requested():  # the request was given up at the Stop
-                raise stop_error() from e
             logger.debug("Exception caught", exc_info=True)
             raise KISSError(f"Embedding generation failed for model {model_to_use}: {e}") from e
         finally:
@@ -1807,19 +1891,13 @@ class OpenAICompatibleBase(Model):
             ``usage.is_byok`` is true) for a model served by OpenRouter
             (an ``openrouter/`` name or a custom endpoint whose base URL
             is openrouter.ai) whose response carries a ``usage.cost``
-            that is an amount (:func:`_usd_amount`, as is the sum), else
-            ``None`` so the agent falls back to ``calculate_cost``.
+            that is an amount, as is the sum
+            (:func:`~kiss.core.models.model.openrouter_reported_cost`),
+            else ``None`` so the agent falls back to ``calculate_cost``.
         """
         if not self.model_name.startswith("openrouter/") and not self._base_url_is_openrouter():
             return None
-        usage = _get_attr_or_key(response, "usage")
-        cost = _usd_amount(_get_attr_or_key(usage, "cost"))
-        if cost is None or _get_attr_or_key(usage, "is_byok") is not True:
-            return cost
-        upstream = _get_attr_or_key(
-            _get_attr_or_key(usage, "cost_details"), "upstream_inference_cost"
-        )
-        return _usd_amount(cost + (_usd_amount(upstream) or 0.0))
+        return openrouter_reported_cost(response)
 
     def _apply_cache_control_for_openrouter_anthropic(self, kwargs: dict[str, Any]) -> None:
         """Add top-level cache_control for OpenRouter Anthropic prompt caching.
@@ -1837,7 +1915,8 @@ class OpenAICompatibleBase(Model):
         if not self.model_config.get("enable_cache", True):
             return
         existing = kwargs.get("extra_body")
-        extra_body = dict(existing) if isinstance(existing, dict) else {}
+        # A copy of the caller's mapping, of any type (see _extra_body).
+        extra_body = {**existing} if isinstance(existing, Mapping) else {}
         extra_body["cache_control"] = {"type": "ephemeral"}
         kwargs["extra_body"] = extra_body
 
@@ -1858,6 +1937,7 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
         model_config: dict[str, Any] | None = None,
         token_callback: TokenCallback | None = None,
         thinking_callback: ThinkingCallback | None = None,
+        registered: dict[str, Any] | None = None,
     ):
         """Initialize an OpenAI-compatible model.
 
@@ -1869,6 +1949,8 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
             token_callback: Optional callback invoked with each streamed text token.
             thinking_callback: Optional callback invoked with ``True`` when a
                 thinking block starts and ``False`` when it ends.
+            registered: The registry as the ``model`` factory read it (see
+                :class:`OpenAICompatibleBase`); read when needed, if omitted.
         """
         super().__init__(
             model_name,
@@ -1877,6 +1959,7 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
             model_config=model_config,
             token_callback=token_callback,
             thinking_callback=thinking_callback,
+            registered=registered,
         )
         self._responses_delegate: OpenAICompatibleModel2 | None = None
         self._delegate_raw_items: dict[str, list[dict[str, Any]]] = {}
@@ -2355,8 +2438,8 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
                         # and a callback may raise (Stop) on it.
                         response = self._rejected_response = chunk
                     delta = None
-                    if chunk.choices:
-                        choice = chunk.choices[0]
+                    choice = _first_alternative(chunk.choices)
+                    if choice is not None:
                         if getattr(choice, "finish_reason", None):
                             finish_choice = choice
                         delta = choice.delta
@@ -2577,26 +2660,19 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
             content = _message_text(message)
             function_calls, raw_tool_calls = self._parse_tool_calls_from_message(message)
 
-        self._append_assistant_turn(content, function_calls, raw_tool_calls)
+        self._append_assistant_turn(content, raw_tool_calls)
         self._rejected_response = None
         return function_calls, content, response
 
-    def _append_assistant_turn(
-        self,
-        content: str,
-        function_calls: list[dict[str, Any]],
-        raw_tool_calls: list[dict[str, Any]],
-    ) -> None:
+    def _append_assistant_turn(self, content: str, raw_tool_calls: list[dict[str, Any]]) -> None:
         """Append the assistant turn, attaching ``tool_calls`` when calls were made.
 
         Args:
             content: The assistant text content.
-            function_calls: Parsed function calls (may be empty).
-            raw_tool_calls: Raw ``tool_calls`` entries to store when
-                ``function_calls`` is non-empty.
+            raw_tool_calls: The turn's ``tool_calls`` entries (may be empty).
         """
         msg: dict[str, Any] = {"role": "assistant", "content": content}
-        if function_calls:
+        if raw_tool_calls:
             msg["tool_calls"] = raw_tool_calls
         self.conversation.append(msg)
 
@@ -2802,8 +2878,9 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
         * ``role="tool"`` messages become ``function_call_output`` items.
         * Assistant messages with ``tool_calls`` are replaced by the raw
           Responses output items cached for that turn (reasoning items
-          included) when available, and otherwise reconstructed as
-          ``function_call`` items.
+          included; the calls with the arguments the message holds now,
+          :func:`_with_arguments_of`) when available, and otherwise
+          reconstructed as ``function_call`` items.
         * Content-part lists are mapped to ``input_*`` parts.
 
         The conversation goes through :meth:`_normalized_conversation_checked`
@@ -2817,13 +2894,13 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
         """
         items: list[dict[str, Any]] = []
         for msg in self._normalized_conversation_checked():
+            converted = self._chat_message_to_responses_items(msg)
             tool_calls = msg.get("tool_calls") or []
             if msg.get("role") == "assistant" and tool_calls:
                 cached = self._delegate_raw_items.get(tool_calls[0].get("id", ""))
                 if cached is not None:
-                    items.extend(cached)
-                    continue
-            items.extend(self._chat_message_to_responses_items(msg))
+                    converted = _with_arguments_of(cached, converted)
+            items.extend(converted)
         return items
 
     @classmethod
@@ -2892,7 +2969,8 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
         before every request, keeping the chat conversation the single
         source of truth (and hand-off compatible).  The raw Responses output
         items of the turn (reasoning items included) are cached per
-        ``call_id`` so follow-up turns replay them verbatim.
+        ``call_id`` so follow-up turns replay them, with the arguments the
+        chat conversation holds by then.
 
         Args:
             function_map: Mapping of tool name to callable.
@@ -2906,7 +2984,7 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
         import kiss.core.models as models
 
         # The lazy import, serialized by ``import_provider_module``.
-        model2_cls = models.OpenAICompatibleModel2
+        model2_cls: type[OpenAICompatibleModel2] = models.OpenAICompatibleModel2
 
         delegate_config = {
             k: v
@@ -2942,6 +3020,9 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
         delegate.base_url = self.base_url
         delegate.api_key = self.api_key
         delegate.model_config = delegate_config
+        # The id sent is the one this model was built with: the delegate
+        # resolved the name again, by a registration that may have changed.
+        delegate._api_model_name = self._api_model_name
         delegate._stream_stall_timeout = self._stream_stall_timeout
         delegate.send_once = self.send_once
         self._ensure_client()
@@ -3001,7 +3082,7 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
         ]
         if function_calls:
             self._delegate_raw_items[function_calls[0]["id"]] = new_items
-        self._append_assistant_turn(content, function_calls, raw_tool_calls)
+        self._append_assistant_turn(content, raw_tool_calls)
         self._prune_delegate_raw_items()
         self._rejected_response = None
         return function_calls, content, response
@@ -3010,7 +3091,7 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
         """Drop cached Responses items whose tool call left the conversation.
 
         The cache exists so a follow-up turn can replay a delegated
-        turn's raw output items (reasoning included) verbatim, keyed by
+        turn's raw output items (reasoning included), keyed by
         the turn's first call_id (the one
         :meth:`_chat_conversation_to_responses_input` looks up).  An entry
         whose call_id is no longer anywhere in the conversation can never
@@ -3039,6 +3120,31 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
         """
         super().reset_conversation()
         self._delegate_raw_items.clear()
+
+    def drop_stale_reasoning(self, rejected: bool = False) -> int:
+        """Remove invalidated reasoning from the raw items cached per delegated turn as well.
+
+        The Chat conversation holds none of a delegated turn's reasoning:
+        its items are replayed from the cache
+        (:meth:`_chat_conversation_to_responses_input`), those a Claude
+        model behind the endpoint signed over the messages before them
+        included, and an edit of an earlier message invalidates them as
+        it does those of the conversation
+        (:meth:`Model.drop_stale_reasoning`).  The other items of a turn,
+        an OpenAI model's reasoning among them, stay.
+
+        Args:
+            rejected: As for :meth:`Model.drop_stale_reasoning`.
+
+        Returns:
+            How many blocks and items were removed.
+        """
+        dropped = super().drop_stale_reasoning(rejected)
+        for call_id, items in self._delegate_raw_items.items():
+            kept = [item for item in items if not _is_signed_reasoning(item)]
+            dropped += len(items) - len(kept)
+            self._delegate_raw_items[call_id] = kept
+        return dropped
 
     def _request_with_tools_prompt(self, tools_prompt: str) -> tuple[str, Any]:
         """Send the chat conversation with *tools_prompt* in its first message.
@@ -3070,7 +3176,7 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
             _chat_tool_call_entry(fc["id"], fc["name"], json.dumps(fc["arguments"]))
             for fc in function_calls
         ]
-        self._append_assistant_turn(content, function_calls, raw_tool_calls)
+        self._append_assistant_turn(content, raw_tool_calls)
         self._rejected_response = None
 
     def extract_input_output_token_counts_from_response(

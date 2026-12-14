@@ -385,7 +385,11 @@ def test_profile_bills_the_gpt_rates_at_its_premium(tokens: tuple[int, int, int,
 
 
 def test_catalog_entries_are_copies_of_their_gpt_twins() -> None:
-    """Every Bedrock GPT entry has its twin's context, flags, effort ladder and scaled prices."""
+    """Every Bedrock GPT entry has its twin's context, flags, effort ladder and scaled prices.
+
+    The ladder stops at ``xhigh``: the twin's ``max`` is unverified on Bedrock, and an id
+    that ends in ``-max`` is no model the catalog describes.
+    """
     catalog = model_info.MODEL_INFO
     entries = {name: gpt for name in catalog if (gpt := model_info.bedrock_openai_name(name))}
     assert {_ASTRA, _GLOBAL_ASTRA, _ASTRA + "-xhigh"} <= entries.keys()
@@ -420,7 +424,11 @@ def test_catalog_entries_are_copies_of_their_gpt_twins() -> None:
         base = entry.alias_of and model_info.bedrock_openai_name(entry.alias_of)
         assert base == twin.alias_of, name
     twin_aliases = {gpt for gpt in catalog if catalog[gpt].alias_of == "gpt-6-astra"}
-    assert {entries[n] for n in entries if catalog[n].alias_of == _ASTRA} == twin_aliases
+    assert "gpt-6-astra-max" in twin_aliases
+    bedrock_aliases = {entries[n] for n in entries if catalog[n].alias_of == _ASTRA}
+    assert bedrock_aliases == twin_aliases - {"gpt-6-astra-max"}
+    assert model_info.bedrock_catalog_name(_ASTRA + "-max") is None
+    assert model_info.bedrock_catalog_name(_ASTRA + "-xhigh") == "gpt-6-astra-xhigh"
 
 
 def test_custom_models_entry_of_an_unlisted_profile_is_priced_once(monkeypatch, tmp_path) -> None:

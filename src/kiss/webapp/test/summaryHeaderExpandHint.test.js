@@ -200,12 +200,21 @@ function testHintStyledDimmerThanLabel() {
   const p = summaryPanels(win)[0];
   const hdr = p.querySelector(':scope > .tc-h');
   const hint = hdr.querySelector(':scope > .tc-summary-hint');
+  // The label is the tool's name; the hint stands where the argument
+  // of a tool call does and reads as one (the header's own colour).
+  const label = hdr.querySelector(':scope > .tc-h-name');
+  const labelColor = win.getComputedStyle(label).getPropertyValue('color');
   const hdrColor = win.getComputedStyle(hdr).getPropertyValue('color');
   const hintColor = win.getComputedStyle(hint).getPropertyValue('color');
   assert.notStrictEqual(
     hintColor.trim(),
+    labelColor.trim(),
+    'the hint must not take the color of the header label',
+  );
+  assert.strictEqual(
+    hintColor.trim(),
     hdrColor.trim(),
-    'the hint must not inherit the header label color unchanged',
+    'the hint reads as the argument after a tool name',
   );
   assert.strictEqual(
     win.getComputedStyle(hint).getPropertyValue('text-transform').trim(),

@@ -38,6 +38,7 @@ Stop held back until they have returned.
 
 from __future__ import annotations
 
+import functools
 import inspect
 import queue
 import subprocess
@@ -54,7 +55,8 @@ import pytest
 from kiss.agents.sorcar import useful_tools
 from kiss.agents.sorcar.useful_tools import UsefulTools
 from kiss.core import tool_interrupt
-from kiss.core.processes import kill_process_tree, popen_process_group
+from kiss.core.config import DEFAULT_CONFIG
+from kiss.core.processes import exited_unreaped, kill_process_tree, popen_process_group
 from kiss.tests.lock_injection import stop_as_it_takes_its_lock, stranded_threads
 from kiss.tests.server.pause import Pause
 
@@ -72,15 +74,19 @@ _WAIT_LINE = [
 
 
 def _tagged_processes(tag: str) -> list[str]:
-    """Return the command lines of live processes whose arguments carry *tag*."""
+    """Return the command lines of live processes whose arguments carry *tag*.
+
+    ``ps`` rather than ``pgrep -af``: macOS's pgrep prints bare pids for ``-a``
+    (there it means "include ancestors"), so no process was ever found there.
+    """
     result = subprocess.run(
-        ["pgrep", "-af", tag], capture_output=True, text=True, check=False,
+        ["ps", "-ww", "-e", "-o", "args="], capture_output=True, text=True, check=False,
     )
     return [line for line in result.stdout.splitlines() if tag in line]
 
 
 def _run_bash_with_injection(
-    tools: UsefulTools, command: str, helper_target_name: str,
+    tools: UsefulTools, command: str, helper_target_name: str, background: bool = False,
 ) -> dict[str, Any]:
     """Run ``tools.Bash(command)`` interrupting the start of one helper thread.
 
@@ -91,6 +97,7 @@ def _run_bash_with_injection(
             (``_drain_stdout`` for the reader, ``_own_child`` for the
             owner thread that spawns the shell and runs its stop
             monitor) whose ``Thread.start`` is interrupted.
+        background: Run the command as a background job.
 
     Returns:
         ``{"injected": bool, "exc": BaseException | None, "result": str | None}``.
@@ -113,7 +120,9 @@ def _run_bash_with_injection(
 
     sys.settrace(tracer)
     try:
-        outcome["result"] = tools.Bash(command, "tagged sleep", timeout_seconds=30)
+        outcome["result"] = tools.Bash(
+            command, "tagged sleep", timeout_seconds=30, background=background,
+        )
     except BaseException as exc:  # noqa: BLE001 — the injected stop is expected
         outcome["exc"] = exc
     finally:
@@ -122,9 +131,18 @@ def _run_bash_with_injection(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
-@pytest.mark.parametrize("helper", ["_drain_stdout", "_own_child"])
-def test_interrupted_helper_start_kills_the_spawned_shell(helper: str) -> None:
-    """A stop landing inside a helper ``Thread.start`` leaves no shell behind."""
+@pytest.mark.parametrize(
+    "helper,background", [("_drain_stdout", False), ("_own_child", False), ("_own_child", True)],
+    ids=["_drain_stdout", "_own_child", "job"],
+)
+def test_interrupted_helper_start_kills_the_spawned_shell(
+    tmp_path: Path, helper: str, background: bool,
+) -> None:
+    """A stop landing inside a helper ``Thread.start`` leaves no shell behind.
+
+    Nor does a job whose launch it unwinds leave an entry or a log: the
+    log, made by the owner thread after the launch was gone, stayed (S14-R2).
+    """
     assert len(_WAIT_LINE) == 1, "threading.Thread.start changed shape"
     tag = f"concaudit-f2-{uuid.uuid4().hex}"
     # The tag is the name ``sleep`` runs under (``exec -a``): the probe finds it
@@ -133,10 +151,10 @@ def test_interrupted_helper_start_kills_the_spawned_shell(helper: str) -> None:
     # 30 s is the longest foreground sleep the sleep guard lets run.
     command = f"exec -a {tag} sleep 30"
     stop_event = threading.Event()
-    tools = UsefulTools(stop_event=stop_event)
+    tools = UsefulTools(stop_event=stop_event, scratch_dir=str(tmp_path))
     before = set(threading.enumerate())
     try:
-        outcome = _run_bash_with_injection(tools, command, helper)
+        outcome = _run_bash_with_injection(tools, command, helper, background)
         assert outcome["injected"], f"{helper}'s Thread.start was never traced"
         assert isinstance(outcome["exc"], KeyboardInterrupt), outcome
         # Give a leaked shell time to exec its ``sleep`` so the probe can
@@ -154,6 +172,7 @@ def test_interrupted_helper_start_kills_the_spawned_shell(helper: str) -> None:
                 break
             time.sleep(0.05)
         assert leftover == [], f"helper threads leaked: {leftover}"
+        assert tools._jobs == {} and list(tmp_path.rglob("*.log")) == []
     finally:
         stop_event.set()
         subprocess.run(["pkill", "-f", tag], check=False)
@@ -337,7 +356,7 @@ def test_tool_stop_at_the_background_launch_cleanup_ends_job_and_watcher(tmp_pat
             waits.append(threading.current_thread())
             if len(waits) == 2:
                 back_at_wait.set()
-        elif frame.f_code is threading.Event.set.__code__ and frame.f_back.f_code is launch_code:
+        elif frame.f_code is threading.Event.set.__code__ and _called_from(frame, launch_code):
             signals.append(frame.f_locals["self"])
             if len(signals) == 1:
                 # Held until the watcher starts its second wait: a whole slice and its
@@ -367,9 +386,275 @@ def test_tool_stop_at_the_background_launch_cleanup_ends_job_and_watcher(tmp_pat
         waits[0].join(5)
         assert not waits[0].is_alive(), "the watcher is still waiting"
         _assert_no_survivor(tag, tools)
-        assert len(tools._jobs) == 1 and not stop_event.is_set()
+        # The job no result names has left no entry either (S14-R2).
+        assert tools._jobs == {} and not stop_event.is_set()
     finally:
         stop_event.set()
+        subprocess.run(["pkill", "-f", tag], check=False)
+
+
+def _called_from(frame: Any, code: Any) -> bool:
+    """Whether *frame* was called by *code*, directly or with the Stop held back."""
+    caller = frame.f_back
+    if caller is not None and caller.f_code is tool_interrupt.call_without_injection.__code__:
+        caller = caller.f_back
+    return caller is not None and caller.f_code is code
+
+
+def _settled(local: dict[str, Any]) -> bool:
+    """Whether the launch whose locals these are has set its ``settled`` event."""
+    return "settled" in local and local["settled"].is_set()
+
+
+def _launched(local: dict[str, Any]) -> bool:
+    """Whether the wait whose locals these are has its job: the launch returned."""
+    return local.get("job") is not None
+
+
+def _stop_tool_call_at(
+    code: Any, ready: Callable[[dict[str, Any]], bool], token: tool_interrupt.ToolCallToken,
+    jobs: list[Any], frame: Any, event: str, arg: Any, at: str = "line",
+) -> Any:
+    """Trace function: the tool panel's Stop of *token*'s call at the first *ready* line of *code*.
+
+    A real Stop (the call's interrupt event set, its watchdog armed), whose forced
+    injection, which lands at any check point, is raised at that line, or as
+    *code* returns (*at* ``"return"``): after its last statement, where the
+    caller is the first to see it.  *jobs* receives the job the frame or its
+    caller holds by then, if one does.
+    """
+    if frame.f_code is not code:
+        return None
+    if event == at and not jobs and ready(frame.f_locals):
+        jobs.append(frame.f_locals.get("job") or frame.f_back.f_locals.get("job"))
+        tool_interrupt.interrupt_tool_call(token.thread_ident, call_id=token.call_id)
+        raise tool_interrupt.ToolCallInterrupted("injected tool Stop")
+    return functools.partial(_stop_tool_call_at, code, ready, token, jobs, at=at)
+
+
+def _counts_looks(process: Any, looks: threading.Semaphore, local: dict[str, Any]) -> bool:
+    """A *matching* of :class:`Pause` that holds nobody: count the looks at *process*."""
+    if local["proc"] is process:
+        looks.release()
+    return False
+
+
+def _watcher_looked(job: Any) -> bool:
+    """Whether the watcher of *job* makes a whole look at it from now on, within 20 s.
+
+    Each look begins by asking whether the shell has exited: between two that begin
+    from now on lies a whole one, with its look at the Stops and at ``kill``.
+    """
+    looks = threading.Semaphore(0)
+    with Pause(exited_unreaped.__code__, functools.partial(_counts_looks, job.process, looks)):
+        return looks.acquire(timeout=10) and looks.acquire(timeout=10)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+@pytest.mark.parametrize(
+    "arguments,grace,site,outlives",
+    [
+        ({"background": True}, 0, "launch", False),
+        ({}, 5, "launch", False),
+        ({}, 5, "wait", False),
+        ({"on_timeout": "background"}, 0, "launch", True),
+        ({"background": True}, 0, "launch-return", False),
+        ({}, 5, "launch-return", False),
+        ({}, 1, "result", False),
+    ],
+    ids=["background-launch", "foreground-grace-launch", "foreground-grace-wait",
+         "on-timeout-background-launch", "background-launch-return",
+         "foreground-grace-launch-return", "foreground-grace-result"],
+)
+def test_tool_stop_between_a_settled_launch_and_its_result_ends_the_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arguments: dict[str, Any], grace: int,
+    site: str, outlives: bool,
+) -> None:
+    """A tool-panel Stop unwinding a call whose launch has settled still ends the job.
+
+    The watcher stopped looking at the call's Stop once the launch settled, and the
+    wait that kills a foreground command's job on a Stop began two statements after
+    the launch: a Stop raised before the result with the id was returned, or between
+    the launch and that wait, left the command running with nobody to name it.  The
+    job no result names leaves neither an entry nor a log: a Stop raised in the launch
+    itself, once it had settled, left both (S14-R2), and so did one raised as the
+    launch returned to its caller or while the result of a command still running after
+    its grace was made (S14-RR2).  The job of an
+    ``on_timeout="background"`` wait is left running, as a Stop during that wait leaves it.
+    """
+    monkeypatch.setattr(DEFAULT_CONFIG, "bash_detach_seconds", grace)
+    tag = f"concaudit-f2-settled-{uuid.uuid4().hex}"
+    stop_event = threading.Event()
+    tools = UsefulTools(stop_event=stop_event, work_dir=str(tmp_path))
+    token = tool_interrupt.new_tool_call("Bash")
+    jobs: list[Any] = []
+    sites = {
+        "launch": (UsefulTools._start_background_job.__code__, _settled, "line"),
+        "wait": (UsefulTools._run_then_detach.__code__, _launched, "line"),
+        "launch-return": (UsefulTools._start_background_job.__code__, _settled, "return"),
+        "result": (useful_tools._Capture.text.__code__, _at_once, "return"),
+    }
+    code, ready, at = sites[site]
+    tool_interrupt.register_tool_call(token)
+    sys.settrace(functools.partial(_stop_tool_call_at, code, ready, token, jobs, at=at))
+    try:
+        with pytest.raises(tool_interrupt.ToolCallInterrupted):
+            tools.Bash(f"exec -a {tag} sleep 30", "tagged sleep", 30, **arguments)
+    finally:
+        sys.settrace(None)
+        tool_interrupt.unregister_tool_call(token)
+    try:
+        assert len(jobs) == 1 and jobs[0] is not None, "the Stop never landed"
+        if outlives:
+            assert _watcher_looked(jobs[0]), "the watcher is gone"
+            assert jobs[0].returncode() is None and jobs[0].log_path.exists()
+            assert tools._jobs == {jobs[0].job_id: jobs[0]}
+        else:
+            _assert_no_survivor(tag, tools)
+            assert tools._jobs == {} and not jobs[0].log_path.exists()
+    finally:
+        stop_event.set()
+        subprocess.run(["pkill", "-f", tag], check=False)
+
+
+def _at_once(local: dict[str, Any]) -> bool:
+    """A *ready* of :func:`_stop_tool_call_at` that takes the first line of the frame."""
+    return True
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+def test_tool_stop_before_the_launch_has_a_log_stays_that_stop(tmp_path: Path) -> None:
+    """A tool-panel Stop raised as the launch makes its log folder unwinds as itself.
+
+    The launch has neither a shell nor a log path by then: its cleanup finds nothing
+    to end and nothing to delete (S14-R2).
+    """
+    tag = f"concaudit-f2-early-{uuid.uuid4().hex}"
+    tools = UsefulTools(stop_event=threading.Event(), scratch_dir=str(tmp_path))
+    token = tool_interrupt.new_tool_call("Bash")
+    tool_interrupt.register_tool_call(token)
+    sys.settrace(functools.partial(
+        _stop_tool_call_at, useful_tools._tools_dir.__code__, _at_once, token, [],
+    ))
+    try:
+        with pytest.raises(tool_interrupt.ToolCallInterrupted):
+            tools.Bash(f"exec -a {tag} sleep 30", "tagged sleep", background=True)
+        assert tools._jobs == {} and list(tmp_path.rglob("*.log")) == []
+        assert _tagged_processes(tag) == []
+    finally:
+        sys.settrace(None)
+        tool_interrupt.unregister_tool_call(token)
+        subprocess.run(["pkill", "-f", tag], check=False)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+def test_a_job_outlives_the_stop_of_a_later_call(tmp_path: Path) -> None:
+    """A job whose launching call returned its id is not the next call's to stop."""
+    tag = f"concaudit-f2-later-{uuid.uuid4().hex}"
+    tools = UsefulTools(stop_event=threading.Event(), work_dir=str(tmp_path))
+    launch, later = (tool_interrupt.new_tool_call("Bash") for _ in range(2))
+    try:
+        tool_interrupt.register_tool_call(launch)
+        started = tools.Bash(f"exec -a {tag} sleep 30", "tagged sleep", background=True)
+        tool_interrupt.end_tool_call(launch)
+        tool_interrupt.register_tool_call(later)
+        assert tool_interrupt.interrupt_tool_call(later.thread_ident, call_id=later.call_id)
+        tool_interrupt.unregister_tool_call(later)
+        job_id = started.split()[3]
+        assert _watcher_looked(tools._jobs[job_id]), "the watcher made no look after the Stop"
+        assert len(_tagged_processes(tag)) == 1
+        assert "killed by signal 9" in tools.bash_job(job_id, action="kill")
+    finally:
+        for token in (later, launch):
+            tool_interrupt.unregister_tool_call(token)
+        subprocess.run(["pkill", "-f", tag], check=False)
+
+
+def _stop_in_a_set(
+    under: Any, nth: int, stop_event: threading.Event, seen: list[Any],
+    frame: Any, event: str, arg: Any,
+) -> None:
+    """Profile hook: the server's Stop where the *nth* ``Event.set`` under *under* took its lock.
+
+    As the server stops a task: its stop event is set, then ``KeyboardInterrupt``
+    is delivered with the product's injector, here to the calling thread itself.
+    Unheld, CPython raises it as ``Condition.__enter__`` returns, the event's lock
+    taken and no ``with`` block to release it (gh-74174).
+    """
+    setter = frame.f_back
+    if event != "return" or frame.f_code is not threading.Condition.__enter__.__code__:
+        return
+    if setter is None or setter.f_code is not threading.Event.set.__code__:
+        return
+    if not _called_from(setter, under.__code__):
+        return
+    seen.append(setter.f_locals["self"])
+    if len(seen) == nth:
+        sys.setprofile(None)
+        stop_event.set()
+        tool_interrupt.inject_async_exception(threading.get_ident(), KeyboardInterrupt)
+
+
+def _call_under_profile(
+    call: Callable[[], object], profile: Any, raised: list[BaseException],
+) -> None:
+    """Thread body: make *call* under the profile hook, noting what it raises."""
+    sys.setprofile(profile)
+    try:
+        call()
+    except BaseException as exc:  # noqa: BLE001 — the injected Stop is expected
+        raised.append(exc)
+    finally:
+        sys.setprofile(None)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+@pytest.mark.parametrize("site", ["deadline-of-a-foreground-shell", "settled-launch", "kill"])
+def test_a_stop_as_bash_sets_an_event_its_shells_owner_waits_on_strands_nothing(
+    tmp_path: Path, site: str,
+) -> None:
+    """The server's Stop landing where an ``Event.set`` of ``Bash`` took its lock strands no owner.
+
+    The owner of a shell waits in slices on an event the task thread sets: the end
+    of a foreground wait (set at the deadline to have the shell killed), the launch
+    of a job settling (its second ``set``, after ``registered``) and the kill a
+    ``bash_job`` asks for.  ``Event.set`` enters the event's ``threading.Condition``,
+    whose lock stays held when the Stop is raised as ``__enter__`` returns: the owner
+    blocked on that lock for good at its next slice and the shell ran on, whatever
+    was stopped or asked to be killed (a foreground call hung setting the event again).
+    """
+    tag = f"concaudit-f2-set-{uuid.uuid4().hex}"
+    stop_event = threading.Event()
+    tools = UsefulTools(stop_event=stop_event, work_dir=str(tmp_path))
+    sleep = f"exec -a {tag} sleep 30"
+    before = threading.enumerate()
+    call: Callable[[], object]
+    under: Callable[..., object]
+    if site == "kill":
+        job_id = tools.Bash(sleep, "tagged sleep", background=True).split()[3]
+        call = functools.partial(tools.bash_job, job_id, "kill")
+        under, nth = UsefulTools.bash_job, 1
+    elif site == "settled-launch":
+        call = functools.partial(tools.Bash, sleep, "tagged sleep", background=True)
+        under, nth = UsefulTools._start_background_job, 2
+    else:
+        call = functools.partial(tools.Bash, sleep, "tagged sleep", timeout_seconds=1)
+        under, nth = UsefulTools._bash_streaming, 1
+    seen: list[Any] = []
+    raised: list[BaseException] = []
+    profile = functools.partial(_stop_in_a_set, under, nth, stop_event, seen)
+    worker = threading.Thread(
+        target=_call_under_profile, args=(call, profile, raised), daemon=True,
+    )
+    try:
+        worker.start()
+        worker.join(20)
+        assert not worker.is_alive(), "the call waits for a lock the Stop left held"
+        assert [type(exc) for exc in raised] == [KeyboardInterrupt] and len(seen) == nth
+        assert seen[-1].is_set(), "the event the owner waits on was not set"
+        _assert_no_survivor(tag, tools)
+        assert stranded_threads(before) == []
+    finally:
         subprocess.run(["pkill", "-f", tag], check=False)
 
 

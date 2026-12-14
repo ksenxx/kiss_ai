@@ -38,16 +38,19 @@ from __future__ import annotations
 
 import ast
 import codecs
+import errno
 import json
 import os
 import posixpath
 import re
 import shlex
+import stat
 import sys
 from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 from kiss.agents.sorcar.edit_matching import tolerant_matches
 from kiss.agents.sorcar.shell_scan import (
@@ -90,6 +93,29 @@ _PYTHON_WRITE = re.compile(
 _PYTHON_READ = re.compile(r"\bopen\(|\.read_(?:text|bytes)\(")
 
 
+def _open_without_waiting(path: str, flags: int) -> int:
+    """Opener for ``open``: a FIFO nobody writes to opens at once instead of never."""
+    return os.open(path, flags | getattr(os, "O_NONBLOCK", 0))
+
+
+def _open_regular(path: Path) -> BinaryIO:
+    """Open the regular file at *path* for reading; anything else is refused unread.
+
+    The type is checked on what was opened: a path ``is_file`` found a
+    file may be a FIFO by the time it is opened, and a plain ``open``
+    of a FIFO nobody writes to never returns.
+
+    Raises:
+        OSError: When *path* cannot be opened, or (``EINVAL``) names a
+            FIFO, a device or a socket.
+    """
+    file = open(path, "rb", opener=_open_without_waiting)
+    if stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+        return file
+    file.close()
+    raise OSError(errno.EINVAL, "not a regular file", str(path))
+
+
 def repo_read_key(path: Path) -> str:
     """Return the key the read-before-modify bookkeeping uses for *path*.
 
@@ -114,6 +140,10 @@ def repo_read_key(path: Path) -> str:
     return str(path)
 
 
+_GITDIR_BYTES = 65_536
+"""How much of a ``.git`` file :func:`_main_checkout` reads: more than any path an OS opens."""
+
+
 def _main_checkout(git_file: Path) -> Path | None:
     """Return the main checkout of the linked worktree whose ``.git`` file is *git_file*.
 
@@ -121,15 +151,19 @@ def _main_checkout(git_file: Path) -> Path | None:
     (absolute, or relative to the worktree).  A submodule's names
     ``<superproject>/.git/modules/<name>`` and a ``--separate-git-dir``
     checkout's some other directory: each is a repository of its own,
-    so ``None``.
+    so ``None``, as is a ``.git`` file that cannot be read as one: no
+    regular file by now (:func:`_open_regular`), or a ``gitdir:`` no
+    path can be (a NUL in it).  Only the :data:`_GITDIR_BYTES` its one
+    line fits in are read.
     """
     try:
-        text = git_file.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+        with _open_regular(git_file) as file:
+            text = file.read(_GITDIR_BYTES).decode("utf-8", errors="replace")
+        if not text.startswith("gitdir:"):
+            return None
+        gitdir = (git_file.parent / text[len("gitdir:"):].strip()).resolve()
+    except (OSError, ValueError):
         return None
-    if not text.startswith("gitdir:"):
-        return None
-    gitdir = (git_file.parent / text[len("gitdir:"):].strip()).resolve()
     if gitdir.parent.name == "worktrees" and gitdir.parent.parent.name == ".git":
         return gitdir.parent.parent.parent
     return None
@@ -211,9 +245,10 @@ def _file_ends(path: Path) -> str:
     appended after the size was taken are not read.
 
     Raises:
-        OSError: When the file cannot be read.
+        OSError: When the file cannot be read, or is no regular file
+            (:func:`_open_regular`).
     """
-    with open(path, "rb") as file:
+    with _open_regular(path) as file:
         head = file.read(_SHOWN_FILE_BYTES)
         size = file.seek(0, os.SEEK_END)
         offset = file.seek(max(len(head), size - _SHOWN_FILE_BYTES))
@@ -384,11 +419,12 @@ def rewrite_guard(
             # into) is code it cannot see into and keeps the refusal.
             # Counted, not cut out of the text: a copy of the text does
             # not hide the one that runs.
+            known: dict[int, bool] = {}
             copied = sum(
                 len(_PYTHON_HEREDOC.findall(simple.heredoc_body))
                 for simple in commands
                 if simple.heredoc_body is not None and simple.heredoc_body in command
-                and _copies_to_files(simple, commands)
+                and _copies_to_files(simple, commands, known)
             )
             if copied == len(_PYTHON_HEREDOC.findall(command)):
                 return None
@@ -663,7 +699,6 @@ class _Rewrite:
 
     Attributes:
         simple: The rewrite's simple command.
-        text: Its text on the command's first line.
         body: Its here-document's body as the shell hands it on; ``None``
             without one.
         cwd: The absolute path of the ``cd`` before it, as written
@@ -673,7 +708,6 @@ class _Rewrite:
     """
 
     simple: SimpleCommand
-    text: str
     body: str | None
     cwd: str
     remainder: str
@@ -737,7 +771,7 @@ def _rewrite_segment(
             or not _exact_redirections(commands[0])
         ):
             return None
-        return _Rewrite(commands[0], command, None, "", "")
+        return _Rewrite(commands[0], None, "", "")
     head, rest = _first_line(command)
     segments = _segments(head)
     if segments is None or not commands or head.endswith("\\"):
@@ -776,7 +810,7 @@ def _rewrite_segment(
         body, after = parsed
     rest_of_line = "".join(part + operator for part, operator in segments[index + 1:])
     remainder = "\n".join(part for part in (rest_of_line.strip(), after.strip()) if part)
-    return _Rewrite(rewrite, text, body, directory, remainder)
+    return _Rewrite(rewrite, body, directory, remainder)
 
 
 @dataclass(frozen=True)
@@ -2007,8 +2041,13 @@ def _tee_files(tee: SimpleCommand) -> list[Word]:
     return files
 
 
+_Followed = dict[tuple[int, bool], list[tuple[str | None, Word]]]
+"""The :func:`_output_files` of each reader followed so far, by its ``id`` and *copies_only*."""
+
+
 def _output_files(
     reader: SimpleCommand, copies_only: bool, commands: list[SimpleCommand],
+    followed: _Followed,
 ) -> list[tuple[str | None, Word]]:
     """Return ``(directory, file)`` for each file the output of *reader* reaches.
 
@@ -2027,7 +2066,16 @@ def _output_files(
     the pipe; and the output of a process substitution
     (:attr:`~kiss.agents.sorcar.shell_scan.Group.asynchronous`) goes
     on to its :func:`_stream_files`.
+
+    Each reader is followed once (*followed* keeps its files) and a file
+    it reaches through several commands is reported once: the members
+    of a group piped into a group all write what that group's members
+    write, and a chain of such groups has two to the power of its
+    length ways through it.
     """
+    key = (id(reader), copies_only)
+    if key in followed:
+        return followed[key]
     writes: list[tuple[str | None, Word]] = []
     unknown: Word | None = None
     node: SimpleCommand | Group | None = reader
@@ -2054,7 +2102,7 @@ def _output_files(
             if copies_only and node is not reader:
                 for group in node.substitutions:
                     for member in _input_readers(group, commands):
-                        writes.extend(_output_files(member, copies_only, commands))
+                        writes.extend(_output_files(member, copies_only, commands, followed))
             if copies_only and program not in _COPIERS:
                 break
             if program == "tee":
@@ -2076,20 +2124,22 @@ def _output_files(
         into = node.reader.script if isinstance(node.reader, SimpleCommand) else node.reader
         if isinstance(into, Group):
             for member in _input_readers(into, commands):
-                writes.extend(_output_files(member, copies_only, commands))
+                writes.extend(_output_files(member, copies_only, commands, followed))
             break
         around = node.group
         if (copies_only and node.reader is None and around is not None
                 and around.kind in _SUBSTITUTIONS and around.asynchronous):
-            writes.extend(_stream_files(around, commands))
+            writes.extend(_stream_files(around, commands, followed))
         node = receiver(node)
     if unknown is not None:
         writes.append((_UNKNOWN_READER, unknown))
-    return writes
+    followed[key] = list(
+        {(directory, id(file)): (directory, file) for directory, file in writes}.values())
+    return followed[key]
 
 
 def _stream_files(
-    stream: Group, commands: list[SimpleCommand],
+    stream: Group, commands: list[SimpleCommand], followed: _Followed,
 ) -> list[tuple[str | None, Word]]:
     """Return ``(directory, file)`` for each file the output of a process substitution reaches.
 
@@ -2105,11 +2155,11 @@ def _stream_files(
     holder = stream.reader
     if isinstance(holder, Group):
         return [file for member in _input_readers(holder, commands)
-                for file in _output_files(member, True, commands)]
+                for file in _output_files(member, True, commands, followed)]
     if (holder is None or holder.script is not None
             or holder.program() in SHELLS | _SOURCING_BUILTINS | {""}):
         return [(stream.cwd, Word("a process substitution's output", False))]
-    return _output_files(holder, True, commands)
+    return _output_files(holder, True, commands, followed)
 
 
 def _descriptor(cwd: str | None, word: Word) -> str | None:
@@ -2268,7 +2318,9 @@ def _stdout_sinks(node: SimpleCommand | Group) -> list[Word | str]:
     return sinks
 
 
-def _copies_to_files(reader: SimpleCommand, commands: list[SimpleCommand]) -> bool:
+def _copies_to_files(
+    reader: SimpleCommand, commands: list[SimpleCommand], known: dict[int, bool],
+) -> bool:
     """Return whether *reader* copies its input into files the scan can name, and nowhere else.
 
     Its output, followed as :func:`_output_files` follows it, must end
@@ -2277,6 +2329,9 @@ def _copies_to_files(reader: SimpleCommand, commands: list[SimpleCommand]) -> bo
     (``>(bash)``) or a word only the shell knows may be one, a
     substitution hands it to another command as a word, and the
     command's own standard output may be sent anywhere (``exec >``).
+    *known* keeps the answer for the readers of each group it is piped
+    into, by the group's ``id``: every member of a group piped into
+    that group asks for it.
     """
     node: SimpleCommand | Group | None = reader
     while node is not None:
@@ -2291,8 +2346,11 @@ def _copies_to_files(reader: SimpleCommand, commands: list[SimpleCommand]) -> bo
         if any(sink != "stream" for sink in sinks):
             return all(isinstance(sink, Word) and _names_a_file(node.cwd, sink) for sink in sinks)
         if isinstance(node.reader, Group):
-            return all(_copies_to_files(member, commands)
-                       for member in _input_readers(node.reader, commands))
+            if id(node.reader) not in known:
+                known[id(node.reader)] = all(
+                    _copies_to_files(member, commands, known)
+                    for member in _input_readers(node.reader, commands))
+            return known[id(node.reader)]
         node = receiver(node)
     return False
 
@@ -2338,9 +2396,10 @@ def _heredoc_writes(
     writes: list[tuple[str | None, Word]] = []
     # the guard follows a function's body where a call runs it: its input is the call's
     commands = simple_commands(command, cwd, isdir=isdir, derived=copies_only, cdpath=cdpath)
+    followed: _Followed = {}
     for reader in commands:
         if reader.reads_heredoc():
-            files = _output_files(reader, copies_only, commands)
+            files = _output_files(reader, copies_only, commands, followed)
             writes.extend(files)
             if copies_only and files:
                 writes.extend(_renamed(files, _given_names(reader, commands)))

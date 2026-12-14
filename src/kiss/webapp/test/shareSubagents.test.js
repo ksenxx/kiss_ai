@@ -22,6 +22,7 @@
 'use strict';
 
 const assert = require('assert');
+const {Session} = require('inspector/promises');
 const {JSDOM} = require('jsdom');
 
 const {
@@ -146,6 +147,29 @@ function fanoutPanel(win, root) {
   return (root || win.document).querySelector(
     '.tc-run-parallel[data-rp-subagents]',
   );
+}
+
+/**
+ * How many calls of share.js's functions *act* makes, by V8's own
+ * count (its precise coverage).  Taking the count empties the
+ * counters a coverage gate reads, so no gate may run this suite.
+ */
+async function shareCalls(act) {
+  assert.ok(!process.env.NODE_V8_COVERAGE, 'not a suite for a coverage gate');
+  const session = new Session();
+  session.connect();
+  await session.post('Profiler.enable');
+  await session.post('Profiler.startPreciseCoverage', {callCount: true});
+  act();
+  const {result} = await session.post('Profiler.takePreciseCoverage');
+  await session.post('Profiler.stopPreciseCoverage');
+  session.disconnect();
+  let calls = 0;
+  for (const script of result) {
+    if (script.url !== 'share.js') continue;
+    for (const fn of script.functions) calls += fn.ranges[0].count;
+  }
+  return calls;
 }
 
 async function run() {
@@ -383,6 +407,71 @@ async function run() {
     ]);
   });
 
+  await test('a press on a fan-out builds the tab strip once, however many tabs it opens', () => {
+    const win = makeSharePage(exportFanoutChat());
+    const doc = win.document;
+    const header = fanoutPanel(
+      win,
+      doc.querySelector('.share-task:not(.share-subagent)'),
+    ).querySelector('.collapse-header');
+    // Every tab put into the strip since the last look: built once per
+    // sub-agent it opened, the strip of a large fan-out was built as
+    // many times over, a tab longer each time.
+    const strip = new win.MutationObserver(() => {});
+    strip.observe(doc.getElementById('tab-list'), {childList: true});
+    const built = () =>
+      strip.takeRecords().reduce((n, r) => n + r.addedNodes.length, 0);
+    click(header); // collapses: both tabs go
+    assert.deepStrictEqual([tabLabels(win).length, built()], [1, 1]);
+    click(header); // expands: both come back
+    assert.deepStrictEqual([tabLabels(win).length, built()], [3, 3]);
+    strip.disconnect();
+  });
+
+  await test('a fan-out folds in steps in proportion to the tabs it closes, however deep its sub-agents nest, and unfolds again', async () => {
+    // The last sub-agent of the fan-out dispatched an agent, which
+    // dispatched the next, and so on: as many tabs again, each the
+    // child of the one before.  Each tab a collapse closed walked up
+    // from every tab still open: the cube of the fan-out in steps.
+    const calls = [];
+    for (const size of [20, 40]) {
+      const names = Array.from({length: size}, (_, i) => 'sub task ' + i);
+      const wv = makePage();
+      runFanoutTask(wv, 'chat-many-' + size, 'task-many', names);
+      const subagents = names.map((task, i) => ({
+        task,
+        task_id: 'many-' + i,
+        parent_task_id: 'task-many',
+        events: SUB_EVENTS_TWO,
+      }));
+      for (let i = 0; i < size; i++) {
+        subagents.push({
+          task: 'dispatched agent ' + i,
+          task_id: 'deep-' + i,
+          parent_task_id: i ? 'deep-' + (i - 1) : 'many-' + (size - 1),
+          events: SUB_EVENTS_TWO,
+        });
+      }
+      const msg = shareWithTasks(wv, [
+        {task: 'fan out the work', task_id: 'task-many', events: [], subagents},
+      ]);
+      const win = makeSharePage(msg.html);
+      const header = fanoutPanel(
+        win,
+        win.document.querySelector('.share-task:not(.share-subagent)'),
+      ).querySelector('.collapse-header');
+      assert.strictEqual(tabLabels(win).length, 2 * size + 1);
+      calls.push(await shareCalls(() => click(header)));
+      assert.strictEqual(tabLabels(win).length, 1);
+      click(header);
+      assert.strictEqual(tabLabels(win).length, 2 * size + 1);
+    }
+    assert.ok(
+      calls[1] <= 2 * calls[0],
+      'twice the tabs take at most twice the steps: ' + calls,
+    );
+  });
+
   await test('a hand-closed tab stays closed until collapse/expand', () => {
     const win = makeSharePage(exportFanoutChat());
     const doc = win.document;
@@ -424,6 +513,16 @@ async function run() {
       "a closed sub-agent's transcript folds its fan-outs, like a " +
         'page replay would',
     );
+    // A sub-agent a damaged page names as its own parent is no
+    // descendant of the tab closed: the walk up from it ends.
+    const damaged = new JSDOM('<div id="app">' + exportFanoutChat() + '</div>');
+    const app = damaged.window.document.getElementById('app');
+    app
+      .querySelector('[data-task-id="sub-1"]')
+      .setAttribute('data-parent-task-id', 'sub-1');
+    const looped = makeSharePage(app.innerHTML);
+    click(tabsOf(looped)[2].querySelector('.chat-tab-close')); // 2. second...
+    assert.deepStrictEqual(tabLabels(looped), ['Chat', '1. first sub task']);
   });
 
   await test('closing the selected tab picks the adjacent tab', () => {

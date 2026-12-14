@@ -3,12 +3,12 @@
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
 
-"""A message typed into a running task can be deleted or forced while it waits.
+"""A message typed into a running task can be edited, deleted or forced while it waits.
 
 The daemon queues such a message (``AgentState.pending_user_messages``)
 until the agent's next model step reads it.  While it waits the chat
-page shows a Delete and a Force button on it, so the daemon tells the
-page which messages wait and when one stops waiting:
+page shows an Edit, a Delete and a Force button on it, so the daemon
+tells the page which messages wait and when one stops waiting:
 
 * the steering echo of a message that is in the queue when it is echoed
   carries ``queued: True``;
@@ -17,6 +17,10 @@ page which messages wait and when one stops waiting:
   command took out of the queue.  It is recorded and persisted with the
   task, so a replayed transcript ends in the same state.
 
+An ``editSteerMessage`` command gives a message that still waits a new
+text: the agent reads that one, and a ``steer_edited`` event, recorded
+and persisted like ``steer_settled``, gives it to every page.
+
 A ``forceSteerMessage`` command ends the step the agent is in (the
 model call in flight, or the tool call in progress and the calls after
 it), so that the agent's next step reads the message at once.
@@ -24,6 +28,9 @@ it), so that the agent's next step reads the message at once.
 The tests drive a real server, printer and history database
 (``_Harness``); the drain is the agent's own pre-step hook.  The Force
 tests run a real agent loop against the scripted local Messages server.
+``TestEditOverTheDaemon`` sends the edit to a real daemon over its local
+WebSocket and plays the frames its pages received into the real chat
+page (jsdom).
 """
 
 from __future__ import annotations
@@ -37,19 +44,23 @@ from typing import Any
 
 import pytest
 
+from kiss.agents.seas.timeline import history as timeline_history
 from kiss.core import step_interrupt, tool_interrupt
 from kiss.core.config import DEFAULT_CONFIG
 from kiss.core.kiss_agent import STEP_INTERRUPTED_NOTE, KISSAgent
 from kiss.core.models.anthropic_model import AnthropicModel
-from kiss.server import agent_state
+from kiss.server import agent_state, commands
+from kiss.server.json_printer import owed_files, prompt_ids_of
 from kiss.server.server import AgentServer
 from kiss.server.web_server import WebPrinter
 from kiss.tests.core import local_anthropic_server as anthropic_server
+from kiss.tests.server.parallel_agent_harness import tool_call_response
 from kiss.tests.server.test_audit1101_v6_queued_prompt_attribution import (
     DEADLINE_S,
     _EntryGate,
     _finish_gated,
 )
+from kiss.tests.server.test_sent_file_previews import _Daemon, _page_shows
 from kiss.tests.server.test_subagent_prompt_inject_stop import (
     _Harness,
     isolated_db,  # noqa: F401 - pytest fixture
@@ -100,7 +111,8 @@ class _Heard(WebPrinter):
     """A printer that also keeps what it is asked to send.
 
     The echo of a message typed into a task that has no row yet goes
-    to the tab and is recorded nowhere.
+    to the tab and is recorded nowhere, and neither is the refusal of
+    an edit, which goes to its sender's connection.
     """
 
     def __init__(self) -> None:
@@ -192,6 +204,21 @@ class TestQueuedEchoAndSettle:
             assert [(e["promptIds"], e.get("deleted"), e.get("tabId")) for e in settled] == [
                 (["p-1"], True, "t-start"),
             ]
+            # And edited like any other: the echo the run owes it reads
+            # the new text, and its tab is told.
+            server._handle_command({
+                "type": "editSteerMessage", "tabId": "t-start", "promptIds": ["p-2"],
+                "text": "before the row, reworded",
+            })
+            assert state.pending_user_messages == ["before the row, reworded"]
+            [owed] = state.unattributed_prompt_echoes
+            assert (str(owed), prompt_ids_of(owed), owed_files(owed)) == (
+                "before the row, reworded", ["p-2"], [],
+            )
+            edited = _events(printer.heard, "steer_edited")
+            assert [(e["promptIds"], e["text"], e.get("tabId"), "taskId" in e) for e in edited] == [
+                (["p-2"], "before the row, reworded", "t-start", False),
+            ]
         finally:
             _finish_gated(starting, state)
             for leftover in agent_state.snapshot():
@@ -275,6 +302,106 @@ class TestDeleteSteerMessage:
         h.server._handle_command({"type": "deleteSteerMessage", **cmd})
         assert h.parent_state.pending_user_messages == ["stay where you are"]
         assert not _events(h.recording(h.parent_task_id), "steer_settled")
+
+
+@pytest.mark.usefixtures("isolated_db")
+class TestEditSteerMessage:
+    def test_edit_gives_the_waiting_message_its_new_text(self) -> None:
+        h = _Harness()
+        wire = {
+            "name": "shot.png", "mimeType": "image/png",
+            "data": base64.b64encode(PNG).decode("ascii"),
+        }
+        _steer(h, "fix the logn bug", "p-1", attachments=[wire])
+        _steer(h, "and mind the tests", "p-2")
+        h.server._handle_command({
+            "type": "editSteerMessage", "tabId": "tab-parent", "promptIds": ["p-1"],
+            "text": "fix the login bug", "editId": "e-1",
+        })
+        state = h.parent_state
+        assert state.pending_user_messages == ["fix the login bug", "and mind the tests"]
+        # The message is the one that was sent, reworded: its id and its file stay.
+        assert [prompt_ids_of(m) for m in state.pending_user_messages] == [["p-1"], ["p-2"]]
+        assert [len(files) for files in state.pending_user_attachments] == [1, 0]
+        for rows in (h.recording(h.parent_task_id), h.persisted_events(h.parent_task_id)):
+            # The event names the edit as the page that sent it did.
+            edited = _events(rows, "steer_edited")
+            assert [(e["promptIds"], e["text"], e["editId"]) for e in edited] == [
+                (["p-1"], "fix the login bug", "e-1"),
+            ]
+            assert rows.index(edited[0]) > rows.index(_echo(rows, "fix the logn bug"))
+        # A second edit rewords it again, and the agent reads the last text.
+        h.server._handle_command({
+            "type": "editSteerMessage", "tabId": "tab-parent", "promptIds": ["p-1"],
+            "text": "fix the login bug first",
+        })
+        *said, files = _drain(h)
+        assert said == [
+            "User says: fix the login bug first. "
+            "Take the message into account and finish your task.",
+            "User says: and mind the tests. Take the message into account and finish your task.",
+        ]
+        assert files.startswith("[files the user attached") and ".png" in files
+        kinds = [
+            (e["type"], e.get("text", ""))
+            for e in h.persisted_events(h.parent_task_id)
+            if e["type"] in ("steer_edited", "steer_settled")
+        ]
+        assert kinds == [
+            ("steer_edited", "fix the login bug"),
+            ("steer_edited", "fix the login bug first"),
+            ("steer_settled", ""),
+        ]
+
+    def test_edit_from_a_viewer_tab_reaches_the_task_it_shows(self) -> None:
+        h = _Harness()
+        h.server._handle_command({
+            "type": "appendUserMessage", "prompt": "for the sub-agent",
+            "promptId": "p-sub", "tabId": h.viewer_tab,
+        })
+        h.server._handle_command({
+            "type": "editSteerMessage", "tabId": h.viewer_tab, "promptIds": ["p-sub"],
+            "text": "for the sub-agent alone",
+        })
+        assert h.sub_state.pending_user_messages == ["for the sub-agent alone"]
+        edited = _events(h.recording(h.sub_task_id), "steer_edited")
+        assert [(e["promptIds"], e["text"]) for e in edited] == [
+            (["p-sub"], "for the sub-agent alone"),
+        ]
+        assert not _events(h.recording(h.parent_task_id), "steer_edited")
+
+    @pytest.mark.parametrize(("cmd", "reason"), [
+        ({"tabId": "tab-parent", "promptIds": ["p-1"], "text": " \n"}, commands.STEER_EDIT_EMPTY),
+        ({"tabId": "tab-parent", "promptIds": ["p-1"], "text": 7}, commands.STEER_EDIT_EMPTY),
+        ({"tabId": "tab-parent", "promptIds": ["p-1"]}, commands.STEER_EDIT_EMPTY),
+        ({"tabId": "tab-parent", "promptIds": ["p-read"], "text": "x"}, commands.STEER_EDIT_GONE),
+        ({"tabId": "tab-parent", "promptIds": ["nobody"], "text": "x"}, commands.STEER_EDIT_GONE),
+        ({"tabId": "tab-parent", "promptIds": "p-1", "text": "x"}, commands.STEER_EDIT_GONE),
+        ({"tabId": "tab-idle", "promptIds": ["p-1"], "text": "x"}, commands.STEER_EDIT_GONE),
+    ])
+    def test_edit_that_changes_no_waiting_message_is_refused(
+        self, cmd: dict[str, Any], reason: str,
+    ) -> None:
+        """No text, or no message that waits: the sender is told why, and nothing changes."""
+        printer = _Heard()
+        h = _Harness(printer)
+        _steer(h, "read by now", "p-read")
+        assert len(_drain(h)) == 1
+        _steer(h, "stay as you are", "p-1")
+        before = h.recording(h.parent_task_id)
+        sent = {"type": "editSteerMessage", "connId": "conn-1", "editId": "e-9", **cmd}
+        h.server._handle_command(sent)
+        assert h.parent_state.pending_user_messages == ["stay as you are"]
+        assert h.recording(h.parent_task_id) == before, "a refusal is no event of the task"
+        # The refusal names the message and the edit, and goes to the connection that
+        # sent the edit.
+        refusal = {
+            "type": "error", "text": reason, "code": "steer_edit_refused", "editId": "e-9",
+            "tabId": cmd["tabId"], "connId": "conn-1",
+        }
+        if isinstance(cmd.get("promptIds"), list):
+            refusal["promptIds"] = cmd["promptIds"]
+        assert _events(printer.heard, "error") == [refusal]
 
 
 class _Loop:
@@ -413,3 +540,69 @@ class TestForceSteerMessage:
         h.server._handle_command({"type": "forceSteerMessage", **cmd})
         assert h.parent_state.pending_user_messages == ["stay where you are"]
         assert not _events(h.recording(h.parent_task_id), "steer_settled")
+
+
+class TestEditOverTheDaemon(_Daemon):
+    """``editSteerMessage`` sent to a real daemon by the pages of two devices."""
+
+    def test_an_edit_reaches_the_agent_every_page_and_a_reload(self) -> None:
+        a = self.page("a")
+        self.model.hold()
+        self.model.script = [tool_call_response("Bash", {"command": "true", "description": "Wait"})]
+        self.send(a, "submit", "long task", [])
+        self.until(lambda: len(self.model.requests) == 1, "the held model call")
+        task = self.row("long task")
+        b = self.second_device("b", a)
+        self.send(a, "appendUserMessage", "fix the logn bug", [], promptId="p-1")
+        for page in (a, b):
+            self.assertIs(self.wait(page, "prompt", text="fix the logn bug")["queued"], True)
+        # The other device edits the message: both are given its new text.
+        edit = {"type": "editSteerMessage", "tabId": a.tab_id, "promptIds": ["p-1"]}
+        b.send({**edit, "text": "fix the login bug", "editId": "e-1"})
+        for page in (a, b):
+            edited = self.wait(page, "steer_edited")
+            self.assertEqual(
+                (edited["promptIds"], edited["text"], edited["taskId"], edited["editId"]),
+                (["p-1"], "fix the login bug", task, "e-1"),
+            )
+        # An edit to no text is refused, and only who asked is told, of which edit.
+        b.send({**edit, "text": " \n", "editId": "e-2"})
+        refused = self.wait(b, "error", code="steer_edit_refused")
+        self.assertEqual(
+            (refused["text"], refused["promptIds"], refused["editId"]),
+            (commands.STEER_EDIT_EMPTY, ["p-1"], "e-2"),
+        )
+        # The agent reads the new text, and a message it has read is edited no more.
+        self.model.step()
+        self.until(lambda: len(self.model.requests) == 2, "the agent's next step")
+        read = json.dumps(self.model.requests[1])
+        self.assertEqual(("User says: fix the login bug." in read, "logn" in read), (True, False))
+        for page in (a, b):
+            self.wait(page, "steer_settled", promptIds=["p-1"])
+        a.send({**edit, "text": "too late"})
+        late = self.wait(a, "error", code="steer_edit_refused")
+        self.assertEqual((late["text"], late["promptIds"]), (commands.STEER_EDIT_GONE, ["p-1"]))
+        self.model.release()
+        for page in (a, b):
+            self.wait(page, "task_done")
+        self.assertEqual([e["text"] for e in b.of_type("error")], [commands.STEER_EDIT_EMPTY])
+        self.assertEqual(
+            [(e["promptIds"], e["text"]) for e in self.persisted(task, "steer_edited")],
+            [(["p-1"], "fix the login bug")],
+        )
+        # The /timeline of the task marks the message as it was left.
+        stored = timeline_history.find_task(task)
+        assert isinstance(stored, dict), stored
+        marked = [text for _, text in timeline_history.read_run(stored).inputs]
+        self.assertEqual(marked, ["fix the login bug"])
+        # The page of each device shows the new text, and so does a reload
+        # (read first: a reload takes the chat to another tab).
+        frames = {page.name: (a.tab_id, list(page.events)) for page in (a, b)}
+        d = self.page("d")
+        chat_id = self.wait(a, "clear")["chat_id"]
+        d.send({"type": "resumeSession", "chatId": chat_id, "taskId": task, "tabId": d.tab_id})
+        self.wait(d, "task_events", task_id=task)
+        frames["d"] = (d.tab_id, list(d.events))
+        shown = [["long task", [], []], ["fix the login bug", [], []]]
+        for name, (tab_id, received) in frames.items():
+            self.assertEqual(_page_shows(tab_id, received), shown, name)

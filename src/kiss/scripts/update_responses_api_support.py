@@ -46,9 +46,9 @@ import json
 import logging
 import os
 import sys
-import threading
 import time
 import traceback
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -59,10 +59,14 @@ from kiss.core.models.model_info import (
     OpenAICompatibleProvider,
     _match_openai_compatible_provider,
 )
+from kiss.core.utils import atomic_write_bytes, read_text_waiting_for_writer
 from kiss.scripts.update_models import (
     _alias_base_name,
+    _capabilities,
     _noop_token_callback,
     _read_model_info_json,
+    _stored_max_thinking_level,
+    _write_entry_with_thinking_split,
     _write_model_info_json,
     calculator,
 )
@@ -72,8 +76,6 @@ logger = logging.getLogger(__name__)
 _GENERATION_PROMPT = "Reply with the single word: ok"
 
 _TOOL_PROMPT = "What is 25 times 4? Use the calculator tool to compute it."
-
-_PRINT_LOCK = threading.Lock()
 
 _PROBE_ATTEMPTS = 3
 _RETRY_DELAYS_SECONDS = (5.0, 15.0)
@@ -91,18 +93,28 @@ _RUNTIME_DEFAULT: Any = object()
 
 
 def _is_transient_error(exc: Exception) -> bool:
-    """Return True for failures that say nothing about Responses support.
+    """Return True for a failed Responses stream that says nothing about Responses support.
 
     Rate limits, 5xx server errors, connection drops and timeouts are
     endpoint load/health artifacts: a model must not lose (or miss) its
     ``use_responses_api`` flag because the vendor happened to be overloaded
     during the probe.  Definitive 4xx rejections ("not supported with the
-    Responses API", "model_not_found") are NOT transient.  A
-    ``server_error`` or a rate limit reported inside the stream is the
-    HTTP 5xx / 429 of a request that had already been accepted, and is
-    known by the provider's code on the error: the adapter's ``KISSError``
-    carries it for a ``response.failed`` and for the bare ``error`` event,
-    the SDK's ``APIError`` for a gateway's ``error`` object.
+    Responses API", "model_not_found") are NOT transient.  An HTTP status,
+    a gateway's numeric code, a dropped connection and a timeout are told
+    apart by ``update_models._is_inconclusive_probe_error``, which ends in
+    this test of what the failure itself reports:
+
+    * a ``server_error`` or a rate limit, the HTTP 5xx / 429 of a request
+      that had already been accepted, known by the provider's code on the
+      error: the adapter's ``KISSError`` carries it for a
+      ``response.failed`` and for the bare ``error`` event, the SDK's
+      ``APIError`` for a gateway's ``error`` object;
+    * a failure of the provider OpenRouter asked, which it reports with the
+      generic "Provider returned error", as a ``response.failed`` or as its
+      own 400: the scan asks this test first, because the status alone
+      would make that 400 a rejection of the model;
+    * a body that ended before the stream's terminal event (the adapter's
+      "stream ended without a terminal response.completed event").
 
     Args:
         exc: The exception raised by a probe attempt.
@@ -110,29 +122,10 @@ def _is_transient_error(exc: Exception) -> bool:
     Returns:
         True when the probe should be retried.
     """
-    from openai import (
-        APIConnectionError,
-        APITimeoutError,
-        InternalServerError,
-        RateLimitError,
-    )
-
-    if isinstance(
-        exc,
-        (APIConnectionError, APITimeoutError, InternalServerError, RateLimitError),
-    ):
-        return True
-    # The last two of those again, reported inside a stream that had answered 200.
     if getattr(exc, "code", None) in ("server_error", "rate_limit_exceeded"):
         return True
-    # The adapter's stall watchdog raises a builtin TimeoutError ("Model
-    # stream stalled ... it will be retried"), and OpenRouter surfaces
-    # upstream provider blips as an in-stream ``response.failed`` with the
-    # generic "Provider returned error" message.  Both say nothing about
-    # Responses-API support.
-    if isinstance(exc, TimeoutError):
-        return True
-    return "Provider returned error" in str(exc)
+    message = str(exc)
+    return "Provider returned error" in message or "stream ended without a terminal" in message
 
 
 @dataclass(frozen=True)
@@ -144,8 +137,9 @@ class ProbeResult:
         supported: True when every applicable probe passed.
         conclusive: False when the failure says nothing about the model's
             Responses-API support (exhausted transient errors, missing or
-            rejected vendor key, wall-clock cutoff).  Inconclusive verdicts never
-            change an existing catalog flag.
+            rejected vendor key, wall-clock cutoff, a catalog row that changed
+            during the probe).  Inconclusive verdicts never change an existing
+            catalog flag.
         detail: Human-readable outcome ("ok", "generation failed: ...").
     """
 
@@ -274,12 +268,13 @@ def _run_probe_with_retries(
         except Exception as e:
             logger.debug("Exception caught", exc_info=True)
             last = f"{label} failed: {type(e).__name__}: {e}"
-            if getattr(e, "status_code", None) in (401, 402, 403):
-                # A refused key (401 / 403) or an account out of credits (402): the
-                # answer does not show whether the model would have been served, so
-                # the stored flag is kept and the request is not retried.
+            if (getattr(e, "status_code", None) or getattr(e, "code", None)) in (401, 402, 403):
+                # A refused key (401 / 403) or an account out of credits (402), as the
+                # HTTP status or as a gateway's code inside the stream: the answer does
+                # not show whether the model would have been served, so the stored flag
+                # is kept and the request is not retried.
                 return last, False
-            if not _is_transient_error(e):
+            if not (_is_transient_error(e) or update_models_module._is_inconclusive_probe_error(e)):
                 return last, True
             if attempt + 1 < _PROBE_ATTEMPTS:
                 time.sleep(_RETRY_DELAYS_SECONDS[attempt])
@@ -341,8 +336,8 @@ def probe_responses_support(
 
 def _candidate_names(
     data: dict[str, dict[str, Any]], only_prefix: str | None
-) -> tuple[list[str], list[str]]:
-    """Split catalog keys into probe candidates and skipped-with-reason names.
+) -> tuple[list[str], int]:
+    """Split the catalog keys into the probe candidates and a count of the skipped ones.
 
     Args:
         data: The full MODEL_INFO.json mapping.
@@ -350,33 +345,29 @@ def _candidate_names(
             these comma-separated prefixes.
 
     Returns:
-        ``(candidates, skipped)`` where ``skipped`` holds
-        ``"name (reason)"`` strings for reporting.
+        ``(candidates, skipped)``: the names to probe, and how many of the
+        other keys *only_prefix* admits are skipped (the module docstring
+        lists why: an alias, no generation, no such endpoint, no key).
     """
     keys = config_module.DEFAULT_CONFIG
     candidates: list[str] = []
-    skipped: list[str] = []
+    skipped = 0
     prefixes = (
         tuple(p for p in only_prefix.split(",") if p) if only_prefix else None
     )
     for name, entry in data.items():
         if prefixes is not None and not name.startswith(prefixes):
             continue
-        alias_base = _alias_base_name(name, entry)
-        if alias_base is not None:
-            skipped.append(f"{name} (alias of {alias_base})")
-            continue
-        if not entry.get("gen", True):
-            skipped.append(f"{name} (not a generation model)")
-            continue
         provider = _match_openai_compatible_provider(name)
-        if provider is None:
-            skipped.append(f"{name} (no OpenAI-compatible endpoint)")
-            continue
-        if not getattr(keys, provider.api_key_name, ""):
-            skipped.append(f"{name} (no {provider.api_key_name} configured)")
-            continue
-        candidates.append(name)
+        if (
+            _alias_base_name(name, entry) is None
+            and entry.get("gen", True)
+            and provider is not None
+            and getattr(keys, provider.api_key_name, "")
+        ):
+            candidates.append(name)
+        else:
+            skipped += 1
     return candidates, skipped
 
 
@@ -390,6 +381,11 @@ def _apply_results(
     nothing about Responses support, so the entry's existing flag — set
     by an earlier successful probe — is preserved.
 
+    A family that lost its flag is written again as the thinking split of
+    an entry without it: Chat Completions has no ``max`` effort for
+    OpenAI's own models, so their generated ``-max`` alias goes with the
+    flag (``update_models._write_entry_with_thinking_split``).
+
     Args:
         data: The full MODEL_INFO.json mapping, mutated in place.
         results: Probe outcomes for base (non-alias) models.
@@ -400,6 +396,7 @@ def _apply_results(
     verdicts = {r.name: r for r in results}
     flagged = 0
     unflagged = 0
+    downgraded: set[str] = set()
     for name, entry in data.items():
         base = _alias_base_name(name, entry) or name
         verdict = verdicts.get(base)
@@ -411,7 +408,46 @@ def _apply_results(
         elif not verdict.supported and "use_responses_api" in entry:
             entry.pop("use_responses_api")
             unflagged += 1
+            downgraded.add(base)
+    for base in downgraded:
+        max_level = _stored_max_thinking_level(data, base, data[base])
+        if max_level is not None:
+            _write_entry_with_thinking_split(data, base, {**data[base], "thinking": max_level})
     return flagged, unflagged
+
+
+def _current_verdict(
+    result: ProbeResult, probed: dict[str, dict[str, Any]], data: dict[str, dict[str, Any]]
+) -> ProbeResult:
+    """Return *result*, made inconclusive when its catalog row is no longer the one probed.
+
+    The probes run outside the catalog lock, on the rows read before them.
+    A row that another updater committed with other capabilities meanwhile
+    (it calls tools now, reasons at another effort or generates no more,
+    its flag was set or withdrawn there, it became an alias or is gone) is
+    one this verdict was not reached on: a pass without tools at ``low``
+    must not flag the row that calls them at ``high``.  The effort is the
+    family's highest, which above ``high`` only its aliases record: the
+    verdict is applied to them all (:func:`_apply_results`).  The base
+    row's own level is the one the probe asked for, and an update that
+    splits a row stored at ``max`` leaves the highest as it was.
+
+    Args:
+        result: The verdict of a probe.
+        probed: The catalog the probes were started from.
+        data: The catalog as it is now, read under its lock.
+    """
+    row = data.get(result.name)
+    if not result.conclusive or (
+        row is not None
+        and _alias_base_name(result.name, row) is None
+        and row.get("thinking") == probed[result.name].get("thinking")
+        and _capabilities(data, result.name) == _capabilities(probed, result.name)
+    ):
+        return result
+    detail = "catalog entry changed during the probe"
+    print(f"  [fail] {result.name}: {detail} (inconclusive)")
+    return ProbeResult(name=result.name, supported=False, detail=detail, conclusive=False)
 
 
 def main() -> None:
@@ -441,6 +477,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--results-json",
+        type=Path,
         default=None,
         help="Optional path to dump per-model probe results as JSON.",
     )
@@ -454,20 +491,20 @@ def main() -> None:
         if args.model_info is not None
         else update_models_module.MODEL_INFO_PATH
     )
-    if not catalog_path.exists():
-        # Not parser.error: its status 2 is this script's status for a partial run.
+    # Not parser.error: its status 2 is this script's status for a partial run.
+    try:
+        # One read, which waits out a catalog that is being replaced (Windows).
+        data: dict[str, dict[str, Any]] = json.loads(read_text_waiting_for_writer(catalog_path))
+    except FileNotFoundError:
         sys.exit(f"--model-info {catalog_path} does not exist")
-    data = _read_model_info_json(catalog_path)
+    if args.results_json is not None:
+        # The dump goes to the file the name stands for now: a link turned
+        # towards the catalog while the probes run is not followed again.
+        named, args.results_json = args.results_json, args.results_json.resolve()
+        if _is_same_file(args.results_json, catalog_path):
+            sys.exit(f"--results-json {named} is the catalog itself")
     candidates, skipped = _candidate_names(data, args.only)
-    print(f"Probing {len(candidates)} models ({len(skipped)} skipped) ...")
-
-    def run_one(name: str) -> ProbeResult:
-        row = data[name]
-        result = probe_responses_support(name, fc=row.get("fc", True), thinking=row.get("thinking"))
-        with _PRINT_LOCK:
-            status = "PASS" if result.supported else "fail"
-            print(f"  [{status}] {name}: {result.detail}", flush=True)
-        return result
+    print(f"Probing {len(candidates)} models ({skipped} skipped) ...")
 
     # A vendor stream that ignores both max_output_tokens and the stall
     # watchdog (tokens keep trickling forever) would otherwise hang the
@@ -480,10 +517,20 @@ def main() -> None:
     # lands there already has a running probe to abandon, and one that
     # lands after publication, before or inside the shutdown, still has
     # the stuck worker to abandon.
+    deadline = time.monotonic() + _BATCH_WALL_CLOCK_SECONDS
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=args.workers)
     try:
-        futures = {pool.submit(run_one, name): name for name in candidates}
-        partial = _publish_batch(args, catalog_path, data, futures)
+        futures = {
+            pool.submit(
+                _probe_before,
+                deadline,
+                name,
+                data[name].get("fc", True),
+                data[name].get("thinking"),
+            ): name
+            for name in candidates
+        }
+        partial = _publish_batch(args, catalog_path, data, futures, deadline)
         _shutdown_pool(pool, futures)
     except BaseException:
         # No join can be trusted here: a submit() the interrupt cut short
@@ -506,34 +553,97 @@ def main() -> None:
         sys.exit(2)
 
 
+def _is_same_file(path: Path, catalog_path: Path) -> bool:
+    """Return whether the resolved *path* is the catalog, under its name or a hard link's.
+
+    The names are compared first: an updater that replaces the catalog
+    between the two ``stat`` calls of ``samefile`` gives one name two
+    inodes.
+    """
+    if path == catalog_path.resolve():
+        return True
+    try:
+        return path.samefile(catalog_path)
+    except FileNotFoundError:  # no dump yet, or the catalog is being replaced (Windows)
+        return False
+
+
+def _probe_before(deadline: float, name: str, fc: bool, thinking: str | None) -> ProbeResult | None:
+    """Probe *name*, unless the batch *deadline* passed while the probe was queued.
+
+    The worker asks, not only the loop that reports the results: that loop
+    may be held (a slow reader of its output) while a worker goes on to the
+    next queued probe, which was then sent to the vendor, and paid for,
+    after the deadline.
+
+    Returns:
+        The verdict, or ``None`` for a probe that was not started.
+    """
+    if time.monotonic() >= deadline:
+        return None
+    return probe_responses_support(name, fc=fc, thinking=thinking)
+
+
+def _finished_in_time(
+    futures: dict[concurrent.futures.Future[ProbeResult | None], str], deadline: float
+) -> Iterator[ProbeResult]:
+    """Yield the verdict of each probe as it finishes; at *deadline*, cancel the ones still queued.
+
+    A running probe cannot be cancelled: its late result is dropped
+    unreported, and :func:`_shutdown_pool` deals with its worker.
+
+    Args:
+        futures: The submitted probes, keyed to their catalog names.
+        deadline: The ``time.monotonic()`` moment the batch ends at.
+    """
+    try:
+        for future in concurrent.futures.as_completed(
+            futures, timeout=max(0.0, deadline - time.monotonic())
+        ):
+            result = future.result()
+            if result is not None:
+                yield result
+    except TimeoutError:
+        for future in futures:
+            future.cancel()
+
+
 def _publish_batch(
     args: argparse.Namespace,
     catalog_path: Path,
     data: dict[str, dict[str, Any]],
-    futures: dict[concurrent.futures.Future[ProbeResult], str],
+    futures: dict[concurrent.futures.Future[ProbeResult | None], str],
+    deadline: float,
 ) -> bool:
     """Wait for the probe batch, report it and publish the verdicts.
 
     The catalog is rewritten only when a verdict changed a flag, and before
     the ``--results-json`` dump: a dump that cannot be written costs the
-    dump, not the verdicts.
+    dump, not the verdicts.  The dump replaces its file in one step, so two
+    scans that dump to the same file each leave a whole document there.
 
     Args:
         args: The parsed command line.
         catalog_path: The catalog the verdicts are written to.
-        data: The catalog as loaded before the probes started; used for
-            the ``--dry-run`` report only.  A real publication re-reads
-            the catalog under its writer lock so that entries and fields
-            another updater committed while the probes ran survive.
+        data: The catalog as loaded before the probes started.  A real
+            publication re-reads the catalog under its writer lock so that
+            entries and fields another updater committed while the probes
+            ran survive, and drops the verdict of a row that updater gave
+            other capabilities (:func:`_current_verdict`).
         futures: The submitted probes, keyed to their catalog names.
+        deadline: The ``time.monotonic()`` moment the batch ends at.
 
     Returns:
         True when the batch deadline cut probes off (a partial run).
     """
-    done, not_done = concurrent.futures.wait(futures, timeout=_BATCH_WALL_CLOCK_SECONDS)
     results: list[ProbeResult] = []
-    for future in not_done:
-        name = futures[future]
+    cut_off = set(futures.values())
+    for result in _finished_in_time(futures, deadline):
+        cut_off.remove(result.name)
+        status = "PASS" if result.supported else "fail"
+        print(f"  [{status}] {result.name}: {result.detail}", flush=True)
+        results.append(result)
+    for name in sorted(cut_off):
         results.append(
             ProbeResult(
                 name=name,
@@ -542,9 +652,7 @@ def _publish_batch(
                 conclusive=False,
             )
         )
-        with _PRINT_LOCK:
-            print(f"  [fail] {name}: probe timed out (inconclusive)", flush=True)
-    results.extend(future.result() for future in done)
+        print(f"  [fail] {name}: probe timed out (inconclusive)", flush=True)
 
     passed = sum(r.supported for r in results)
     print(f"\nResponses API works for {passed}/{len(results)} probed models.")
@@ -553,24 +661,28 @@ def _publish_batch(
         flagged, unflagged = _apply_results(data, results)
     else:
         with update_models_module.catalog_lock(catalog_path):
-            data = _read_model_info_json(catalog_path)
+            probed, data = data, _read_model_info_json(catalog_path)
+            results = [_current_verdict(result, probed, data) for result in results]
             flagged, unflagged = _apply_results(data, results)
             if flagged or unflagged:
                 _write_model_info_json(catalog_path, data)
 
-    if args.results_json:
+    if args.results_json is not None:
         dump = {
             r.name: {"supported": r.supported, "conclusive": r.conclusive, "detail": r.detail}
             for r in results
         }
-        Path(args.results_json).write_text(
-            json.dumps(dump, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        atomic_write_bytes(
+            args.results_json,
+            (json.dumps(dump, indent=2, sort_keys=True) + "\n").encode(),
+            create_mode=0o666,
+            follow_symlink=False,
         )
 
     print(f"Entries flagged: {flagged}, flags removed: {unflagged} (aliases included).")
     if args.dry_run:
-        print("(dry-run, no files modified)")
-        return bool(not_done)
+        print("(dry-run, catalog not modified)")
+        return bool(cut_off)
     if flagged or unflagged:
         print(f"Written to {catalog_path}")
     # An inconclusive probe changed nothing: its model stays on whichever
@@ -584,28 +696,27 @@ def _publish_batch(
             print(f"\n{heading}")
             for name in names:
                 print(f"  - {name}")
-    return bool(not_done)
+    return bool(cut_off)
 
 
 def _shutdown_pool(
     pool: concurrent.futures.ThreadPoolExecutor,
-    futures: dict[concurrent.futures.Future[ProbeResult], str],
+    futures: dict[concurrent.futures.Future[ProbeResult | None], str],
 ) -> None:
     """Shut the published batch's pool down, or exit hard when a worker cannot be stopped.
 
-    Pending probes are cancelled.  A worker still inside a vendor stream
-    (a probe the deadline cut off) is a non-daemon thread that
-    ``shutdown(wait=True)`` -- and interpreter exit, which joins such
-    threads -- would wait on forever, so the process exits with status 2
-    (PARTIAL) instead; ``os._exit`` skips interpreter cleanup, so what
-    print() buffered is flushed first.
+    A worker still inside a vendor stream (a probe the deadline cut off
+    while it ran; the queued ones were cancelled then) is a non-daemon
+    thread that ``shutdown(wait=True)`` -- and interpreter exit, which
+    joins such threads -- would wait on forever, so the process exits with
+    status 2 (PARTIAL) instead; ``os._exit`` skips interpreter cleanup, so
+    what print() buffered is flushed first.
 
     Args:
         pool: The batch's executor.
         futures: The submitted probes, keyed to their catalog names.
     """
-    stuck = [f for f in futures if not f.done() and not f.cancel()]
-    if stuck:
+    if not all(future.done() for future in futures):
         sys.stdout.flush()
         sys.stderr.flush()
         os._exit(2)

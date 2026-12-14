@@ -26,7 +26,6 @@ API_KEY_INPUT_IDS = [
     "cfg-key-GEMINI_API_KEY",
     "cfg-key-OPENAI_API_KEY",
     "cfg-key-ANTHROPIC_API_KEY",
-    "cfg-key-ANTHROPIC_WORKSPACE_ID",
     "cfg-key-OPENROUTER_API_KEY",
     "cfg-key-AWS_BEARER_TOKEN_BEDROCK",
     "cfg-key-AWS_ACCESS_KEY_ID",

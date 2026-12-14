@@ -74,9 +74,10 @@ class TestOpenAIGpt56CacheWritePricing:
         """No 1.25x surcharge: a token reported as written costs the input rate.
 
         The adapters take written tokens out of the input count, so a
-        write price of zero would leave them unbilled.
+        write price of zero would leave them unbilled.  gpt-5 and o3 left
+        the catalog in the 2026-12-11 refresh (OpenAI shut them down that day).
         """
-        for name in ("gpt-5.5", "gpt-5.4", "gpt-5", "gpt-4.1", "gpt-4o", "o3"):
+        for name in ("gpt-5.5", "gpt-5.4", "gpt-4.1", "gpt-4o"):
             info = MODEL_INFO[name]
             assert info.cache_write_price_per_1M is None, name
             assert calculate_cost(name, 0, 0, 0, 10_000) == pytest.approx(
@@ -577,56 +578,56 @@ class TestClaudeHaiku55LongPromptTier:
             assert calculate_cost(name, 300_000, 1_000) == pytest.approx(expected), name
 
 
-class TestClaudeSonnet45LongPromptTier:
-    """Sonnet 4.5 bills prompts over 200K tokens at 2x input/cache and 1.5x output.
+class TestClaudeSonnet45HasNoLongPromptTier:
+    """No vendor prices a Sonnet 4.5 prompt over 200K tokens differently any more.
 
-    OpenRouter's ``anthropic/claude-sonnet-4.5`` listing: $3/$15, read
-    $0.30, 5m write $3.75, 1h write $6 up to 200K prompt tokens; a
-    ``min_prompt_tokens: 200000`` override of $6/$22.50, $0.60, $7.50, $12
-    above.  The 500K OpenRouter entry is the route that can reach it.
+    Checked 2026-12-12: OpenRouter's ``anthropic/claude-sonnet-4.5`` listing
+    is flat ($3/$15, read $0.30, 5m write $3.75, 1h write $6) now that its
+    ``min_prompt_tokens: 200000`` override of $6/$22.50 is gone, AWS lists
+    no "Long Context" row for the model, and Amazon Bedrock, the one
+    endpoint OpenRouter serves it from, rejects a longer prompt ("prompt is
+    too long: 201592 tokens > 200000 maximum").  A name-based uplift would
+    re-impose the tier the catalog refresh dropped from the entry; a
+    listing that publishes one again is billed from the entry's
+    ``prompt_tiers`` (``test_prompt_tier_cost``).
     """
 
     OR = "openrouter/anthropic/claude-sonnet-4.5"
 
-    def test_tier_is_registered_for_every_sonnet_45_name(self):
+    def test_no_sonnet_4_name_has_a_name_based_uplift(self):
         for name in (
             self.OR,
             "claude-sonnet-4-5",
             "claude-sonnet-4-5-20250929",
             "bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "claude-sonnet-4-6",
+            "openrouter/anthropic/claude-sonnet-4.6",
         ):
-            assert _long_context_uplift(name) == (200_000, 2.0, 1.5), name
-        assert MODEL_INFO[self.OR].context_length > 200_000
+            assert _long_context_uplift(name) is None, name
 
-    def test_exactly_200k_prompt_tokens_is_still_the_short_tier(self):
-        assert calculate_cost(self.OR, 200_000, 1_000) == pytest.approx(
-            (200_000 * 3.0 + 1_000 * 15.0) / 1e6
-        )
-
-    def test_prompt_over_200k_bills_the_published_override(self):
+    def test_prompt_over_200k_bills_the_prices_the_listing_states(self, monkeypatch):
+        listed = {
+            "context_length": 500000,
+            "input_price_per_1M": 3.0,
+            "output_price_per_1M": 15.0,
+            "cache_read_price_per_1M": 0.3,
+            "cache_write_price_per_1M": 3.75,
+        }
+        info = model_info._build_model_info_entry(listed)
+        model_info._normalize_entry(self.OR, info)
+        monkeypatch.setitem(MODEL_INFO, self.OR, info)
         assert calculate_cost(self.OR, 200_001, 1_000) == pytest.approx(
-            (200_001 * 6.0 + 1_000 * 22.5) / 1e6
+            (200_001 * 3.0 + 1_000 * 15.0) / 1e6
         )
-
-    def test_cache_buckets_count_toward_the_tier_and_bill_the_override(self):
         assert calculate_cost(self.OR, 0, 1_000, 200_001) == pytest.approx(
-            (200_001 * 0.60 + 1_000 * 22.5) / 1e6
+            (200_001 * 0.30 + 1_000 * 15.0) / 1e6
         )
         assert calculate_cost(self.OR, 0, 1_000, 0, 200_001) == pytest.approx(
-            (200_001 * 7.50 + 1_000 * 22.5) / 1e6
+            (200_001 * 3.75 + 1_000 * 15.0) / 1e6
         )
         assert calculate_cost(
             self.OR, 0, 1_000, num_cache_write_1h_tokens=200_001
-        ) == pytest.approx((200_001 * 12.0 + 1_000 * 22.5) / 1e6)
-
-    def test_summed_cli_usage_gets_no_tier(self):
-        assert calculate_cost(self.OR, 300_000, 1_000, single_request=False) == pytest.approx(
-            (300_000 * 3.0 + 1_000 * 15.0) / 1e6
-        )
-
-    def test_sonnet_46_has_no_long_prompt_tier(self):
-        for name in ("claude-sonnet-4-6", "openrouter/anthropic/claude-sonnet-4.6"):
-            assert _long_context_uplift(name) is None, name
+        ) == pytest.approx((200_001 * 6.0 + 1_000 * 15.0) / 1e6)
 
 
 class TestGpt6LongContextTier:

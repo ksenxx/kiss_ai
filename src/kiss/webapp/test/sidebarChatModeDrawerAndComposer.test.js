@@ -12,7 +12,10 @@
 //   and the 5s getTaskUpdate poll runs only while the drawer is open
 //   and a task runs; the #meta-info refresh button posts a
 //   getTaskUpdate with refresh:true and mirrors the agent's running
-//   state;
+//   state.  A window of this size starts a task in compact mode,
+//   whose Live card tells the progress in the transcript
+//   (compactMode.test.js): the drawer tells it for a task the reader
+//   took out of the mode, as these tests do;
 // * on a desktop-sized window the burger and the drawer toggle go
 //   (remote-codex.css): the history sidebar and the task-info panel
 //   are docked;
@@ -265,6 +268,7 @@ async function main() {
       wv.tick(POLL_MS * 2);
       assert.strictEqual(pollCount(wv), 0, 'no task, no poll');
       click(win, byId(win, 'meta-close'));
+      click(win, byId(win, 'compact-btn'));
       send(win, {type: 'status', running: true});
       wv.tick(POLL_MS * 2);
       assert.strictEqual(pollCount(wv), 0, 'a closed drawer must not poll');
@@ -313,6 +317,7 @@ async function main() {
   await test('the refresh button in the drawer posts getTaskUpdate refresh:true', () => {
     const wv = makePage();
     const win = wv.win;
+    click(win, byId(win, 'compact-btn'));
     send(win, {type: 'status', running: true});
     click(win, byId(win, 'meta-drawer-btn'));
     const btn = win.document.getElementById('meta-info-refresh');
@@ -397,8 +402,9 @@ async function main() {
   });
 
   await test(
-    'a content tab keeps the + and ... buttons but hides the text box, ' +
-      'Inject promptlet, model picker and Send (main.css)',
+    'a content tab keeps the + and ... buttons and the button that folds ' +
+      'them away, but hides the text box, Inject promptlet, model picker ' +
+      'and Send (main.css)',
     () => {
       const {win} = makePage();
       loadMainCss(win);
@@ -417,9 +423,11 @@ async function main() {
       );
       assert.notStrictEqual(display(win, 'new-chat-btn'), 'none', '+ stays');
       assert.notStrictEqual(display(win, 'more-btn'), 'none', '... stays');
+      // So does the button that folds the composer away, the first of
+      // that row.
+      assert.notStrictEqual(display(win, 'input-drawer-btn'), 'none');
       assert.strictEqual(display(win, 'input-wrap'), 'none', 'no text box');
       assert.strictEqual(display(win, 'file-chips'), 'none');
-      assert.strictEqual(display(win, 'input-drawer-btn'), 'none');
       assert.strictEqual(display(win, 'autocomplete'), 'none');
       assert.strictEqual(
         display(win, 'tricks-btn'),
@@ -443,6 +451,31 @@ async function main() {
         'Stop stays reachable when the chat behind the file runs',
       );
       stop.style.display = 'none';
+      // The user's press on the fold button takes the row away here as
+      // over a chat, all but the button, and a second press brings it
+      // back.
+      click(win, byId(win, 'input-drawer-btn'));
+      assert.strictEqual(display(win, 'new-chat-btn'), 'none', '+ is folded');
+      assert.strictEqual(
+        display(win, 'more-menu-wrap'),
+        'none',
+        '... is folded',
+      );
+      for (const id of [
+        'input-container',
+        'input-footer',
+        'footer-tools',
+        'input-drawer-btn',
+      ]) {
+        assert.notStrictEqual(
+          display(win, id),
+          'none',
+          `#${id} stays: the button brings the row back`,
+        );
+      }
+      click(win, byId(win, 'input-drawer-btn'));
+      assert.notStrictEqual(display(win, 'new-chat-btn'), 'none', '+ is back');
+      assert.notStrictEqual(display(win, 'more-menu-wrap'), 'none');
       // A composer hidden with an INLINE display:none (a finished
       // sub-agent tab, a worktree action bar) must still show the
       // button row on a content tab.

@@ -57,6 +57,7 @@ from kiss.core.models.stream_abort import (
 from kiss.core.tool_interrupt import inject_async_exception
 from kiss.tests.conftest import posix_only
 from kiss.tests.local_ws import make_test_tls
+from kiss.tests.lock_injection import stop_as_it_takes_its_lock
 from kiss.tests.server.pause import Pause
 
 _REQUESTER = "abortable-backend-request"
@@ -460,24 +461,30 @@ def _cut_request_with_a_stopped_exit(
 
 @pytest.mark.parametrize("owner_lives", [False, True], ids=["owner-dies", "owner-lives"])
 @pytest.mark.parametrize(
-    ("caller", "callee"),
+    "hook",
     [
-        (RequestAbortWatchdog.__exit__, locked_call),
-        (RequestAbortWatchdog._disarm, AbortableNetworkBackend.rearm),
+        functools.partial(_stop_as_it_calls, RequestAbortWatchdog.__exit__, locked_call),
+        functools.partial(
+            _stop_as_it_calls, RequestAbortWatchdog._disarm, AbortableNetworkBackend.rearm
+        ),
+        stop_as_it_takes_its_lock(threading.Event.set, RequestAbortWatchdog._disarm),
     ],
-    ids=["before-the-disarm", "inside-the-disarm"],
+    ids=["before-the-disarm", "inside-the-disarm", "setting-its-event"],
 )
 def test_a_stop_inside_the_watchdogs_exit_leaves_the_pool_usable(
-    caller: Any, callee: Any, owner_lives: bool
+    hook: Any, owner_lives: bool
 ) -> None:
     """A watchdog whose ``__exit__`` a Stop cut short is disarmed all the same: by its own
     thread once the thread that armed it is dead, or by the next watchdog that thread arms.
-    It was armed for good, its pool refusing every later request of the client."""
+    It was armed for good, its pool refusing every later request of the client.  A Stop
+    delivered where the disarm has taken the lock of its event is raised once the event is
+    set: raised there, it left that lock held, and the watchdog's thread and the next
+    watchdog its owner armed blocked on it for good."""
     server = _serve(http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Ok))
     client = httpx.Client(trust_env=False)
     url = f"http://127.0.0.1:{server.server_port}/"
     stops: list[BaseException] = []
-    args = (client, url, functools.partial(_stop_as_it_calls, caller, callee), stops)
+    args = (client, url, hook, stops)
     try:
         make_pool_abortable(client)
         if owner_lives:

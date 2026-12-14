@@ -19,16 +19,20 @@ non-root uid).  No mocks or patches.
 
 from __future__ import annotations
 
+import contextlib
+import shutil
 import sys
 import tempfile
 import threading
 import unittest
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from types import FrameType
+from types import CodeType, FrameType
 from typing import Any
 
 import pytest
 
+import kiss.agents.sorcar.persistence as persistence
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
 from kiss.tests.conftest import (
@@ -36,6 +40,8 @@ from kiss.tests.conftest import (
     thread_start_can_be_starved,
 )
 from kiss.tests.server._memory_printer import MemoryPrinter
+from kiss.tests.server.conftest import redirect_persistence, restore_persistence
+from kiss.tests.server.pause import Pause
 
 
 class TestRunSpawnFailureEndsRun(unittest.TestCase):
@@ -116,6 +122,101 @@ class TestRunSpawnFailureEndsRun(unittest.TestCase):
         assert state is not None
         self.assertIsNone(state.task_thread)
         self.assertFalse(state.busy())
+
+
+def _every_call(frame_locals: dict[str, Any]) -> bool:
+    return True
+
+
+@contextlib.contextmanager
+def _home_replaced_by_a_file() -> Iterator[None]:
+    """Make the daemon's home a file for the block: no history can be opened there."""
+    home = persistence._KISS_DIR
+    shutil.rmtree(home)
+    home.write_text("")
+    try:
+        yield
+    finally:
+        home.unlink()
+        home.mkdir()
+
+
+class TestMessageTypedIntoARunThatFailsToStart(unittest.TestCase):
+    """A message typed into a run before its announcement is settled when the start fails.
+
+    The run registers its state, then settles its folder and publishes
+    its tab outside the lock: a message typed meanwhile is queued on
+    that state, and only the run's announcement echoes it.  The failed
+    start left it queued on a state no agent reads, and one not echoed
+    yet got neither an echo nor a refusal: its page waited for good.
+    Both failures are real: no thread can be spawned (after the
+    announcement), or the history cannot be opened (before it).
+    """
+
+    def setUp(self) -> None:
+        agent_state.agent_states.clear()
+        self.addCleanup(agent_state.agent_states.clear)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmp.name))
+        self.printer = MemoryPrinter()
+        self.server = AgentServer(printer=self.printer)
+        self.server.use_private_tab_registry(Path(self.tmp.name) / "tabs.json")
+        self.failures: list[Exception] = []
+
+    def _start(self) -> None:
+        """Send the run, keeping the error its failed start raises."""
+        run = {"type": "run", "tabId": "TAB", "prompt": "start", "promptId": "p-start"}
+        try:
+            self.server._cmd_run({**run, "workDir": self.tmp.name})
+        except Exception as exc:
+            self.failures.append(exc)
+
+    def _type_into_a_failing_start(
+        self, held_at: CodeType, failing: Callable[[], contextlib.AbstractContextManager[None]],
+    ) -> None:
+        """Type a message into the run held at *held_at*, whose start fails under *failing*."""
+        starter = threading.Thread(target=self._start, daemon=True)
+        with Pause(held_at, _every_call) as pause:
+            starter.start()
+            self.assertTrue(pause.paused.wait(10))
+            self.server._cmd_run(
+                {"type": "run", "tabId": "TAB", "prompt": "typed", "promptId": "p-typed"},
+            )
+            with failing():
+                pause.release()
+                starter.join(30)
+        self.assertEqual(len(self.failures), 1, self.printer.emitted)
+        state = agent_state.find_by_tab("TAB")
+        assert state is not None
+        self.assertFalse(state.pending_user_messages or state.unattributed_prompt_echoes)
+
+    def _named(self, **fields: object) -> list[Any]:
+        """The prompts named by the events sent with *fields*, in order."""
+        return [
+            e.get("promptIds") for e in self.printer.emitted
+            if all(e.get(key) == value for key, value in fields.items())
+        ]
+
+    def test_a_message_the_announcement_echoed_is_not_refused(self) -> None:
+        if not thread_start_can_be_starved():
+            pytest.skip("RLIMIT_NPROC cannot starve Thread.start on this host")
+        self._type_into_a_failing_start(
+            AgentServer._registry_update_tab.__code__, nproc_limit_lowered_to_one,
+        )
+        self.assertIsInstance(self.failures[0], RuntimeError)
+        self.assertEqual(self._named(type="prompt"), [["p-typed"]])
+        self.assertEqual(self._named(code="prompt_refused"), [])
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX unlinks a file others hold open")
+    def test_a_message_not_echoed_yet_goes_back_to_its_composer(self) -> None:
+        self._type_into_a_failing_start(
+            AgentServer._apply_project_defaults.__code__, _home_replaced_by_a_file,
+        )
+        self.assertIsInstance(self.failures[0], OSError)
+        self.assertEqual(self._named(type="prompt"), [])
+        self.assertEqual(self._named(code="prompt_refused"), [["p-typed"]])
+        self.assertEqual(len(self._named(type="result")), 1)
 
 
 if __name__ == "__main__":

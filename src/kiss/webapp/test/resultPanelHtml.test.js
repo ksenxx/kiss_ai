@@ -160,7 +160,116 @@ function testMultiSessionSplitKeepsMarkdownBackCompat() {
   win.close();
 }
 
+/**
+ * The links of the newest Result panel's body, as [text, href] pairs.
+ */
+function resultLinks(win) {
+  const bodies = resultBodies(win);
+  return Array.from(bodies[bodies.length - 1].querySelectorAll('a')).map(a => [
+    a.textContent,
+    a.getAttribute('href'),
+  ]);
+}
+
+// A web address the summary wrote as plain text (the pull request the
+// task opened) is a link: a click opens it outside the chat, like a
+// link the summary marked up itself.  It used to be inert text.
+function testPlainUrlsInResultAreLinks() {
+  const {win} = makePage({sourceUrl: 'weblink-main.js'});
+  const opened = [];
+  win.open = (url, target, features) => {
+    opened.push({url, target, features});
+    return {};
+  };
+  const pr = 'https://github.com/ksenxx/kiss_ai/pull/1234';
+  sendResult(
+    win,
+    '<p>Opened the pull request ' +
+      pr +
+      '.</p>' +
+      '<ul><li>(mirror: http://git.example.org/o/r/-/merge_requests/7), ' +
+      'wiki https://en.wikipedia.org/wiki/Rust_(programming_language)!</li>' +
+      '<li><code>https://host.example/a?b=1&amp;c=[2]</code>;</li></ul>' +
+      '<p>Already a link: <a href="https://example.com/x">https://example.com/x</a>, ' +
+      'no host: https://. and https://)</p>' +
+      '<pre><code>curl https://example.com/in-a-code-block</code></pre>',
+  );
+  assert.deepStrictEqual(resultLinks(win), [
+    [pr, pr],
+    [
+      'http://git.example.org/o/r/-/merge_requests/7',
+      'http://git.example.org/o/r/-/merge_requests/7',
+    ],
+    [
+      'https://en.wikipedia.org/wiki/Rust_(programming_language)',
+      'https://en.wikipedia.org/wiki/Rust_(programming_language)',
+    ],
+    ['https://host.example/a?b=1&c=[2]', 'https://host.example/a?b=1&c=[2]'],
+    ['https://example.com/x', 'https://example.com/x'],
+  ]);
+  const body = resultBodies(win)[0];
+  assert.strictEqual(
+    body.querySelector('p').textContent,
+    'Opened the pull request ' + pr + '.',
+    'the text reads as before: the full stop stays outside the link',
+  );
+  assert.ok(
+    body.querySelector('li').textContent.startsWith('(mirror: http://git'),
+    'text before a link is kept',
+  );
+  assert.strictEqual(
+    body.querySelector('pre a'),
+    null,
+    'a code block is left to the highlighter',
+  );
+  const link = body.querySelector('a');
+  assert.strictEqual(link.target, '_blank');
+  assert.strictEqual(link.rel, 'noopener noreferrer');
+  link.dispatchEvent(
+    new win.MouseEvent('click', {bubbles: true, cancelable: true, button: 0}),
+  );
+  assert.deepStrictEqual(opened, [
+    {url: pr, target: '_blank', features: 'noopener'},
+  ]);
+
+  // A summary without a web address gets no link, and a legacy
+  // plain-text result (no summary) links its address too.
+  send(win, {type: 'result', success: true, text: 'see ' + pr + ' and a://b'});
+  assert.deepStrictEqual(resultLinks(win), [[pr, pr]]);
+  sendResult(win, '<p>ftp://files.example/x is no web address</p>');
+  assert.deepStrictEqual(resultLinks(win), []);
+  // Typographic quotes end an address as the straight ones do, and an
+  // ellipsis is cut off its end like the full stops it stands for.
+  sendResult(
+    win,
+    `<p>\u201c${pr}\u201d. \u2018${pr}\u2019, \u00ab${pr}\u00bb and ${pr}\u2026</p>`,
+  );
+  assert.deepStrictEqual(resultLinks(win), [[pr, pr], [pr, pr], [pr, pr], [pr, pr]]);
+  win.close();
+}
+
+// The answer to an /ask question is rendered like a result: its plain
+// web addresses are links too.
+function testPlainUrlsInAskAnswerAreLinks() {
+  const {win} = makePage({sourceUrl: 'weblink-main.js'});
+  const pr = 'https://github.com/ksenxx/kiss_ai/pull/77';
+  send(win, {
+    type: 'ask_answer',
+    question: 'where is the PR?',
+    text: '<p>It is at ' + pr + '</p>',
+    success: true,
+  });
+  const a = win.document.querySelector('#output .ask-answer .ask-answer-body a');
+  assert.ok(a, 'the address in the answer must be a link');
+  assert.strictEqual(a.getAttribute('href'), pr);
+  win.close();
+}
+
 function main() {
+  testPlainUrlsInResultAreLinks();
+  console.log('  ok - plain web addresses in a result are links');
+  testPlainUrlsInAskAnswerAreLinks();
+  console.log('  ok - plain web addresses in an /ask answer are links');
   testHtmlSummaryRendersAsHtml();
   console.log('  ok - HTML summary renders as HTML elements');
   testSummaryIsNotParsedAsMarkdown();

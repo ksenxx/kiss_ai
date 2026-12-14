@@ -16,9 +16,9 @@
 //
 // The menu behaves like VS Code's: it opens at the pointer (kept inside
 // the viewport), Up / Down move between enabled items, Enter / Space run
-// the focused one, Escape, Tab (the focus moves on) or a click anywhere
-// else closes it, and a disabled item is shown greyed out and cannot be
-// run.  The keyboard model and the viewport clamp are
+// the focused one, Escape, Tab, the focus moving elsewhere or a click
+// anywhere else closes it, and a disabled item is shown greyed out and
+// cannot be run.  The keyboard model and the viewport clamp are
 // contentContextMenu.js's (`menuKeyNav`, `clampMenu`), so that file must
 // be loaded first.
 //
@@ -123,10 +123,16 @@
     close();
   }
 
-  // The focus moving to another item of the menu (Up / Down while the
+  // The focus moving out of the menu and its submenu with no key and no
+  // pointer (a voice wake focuses the composer) closes the menu, which
+  // would otherwise take that element's Home / End / arrow keys; the
+  // focus moving to another item of the menu (Up / Down while the
   // pointer holds a submenu open) closes the submenu.
   function onFocusIn(e) {
-    if (submenu && menu.contains(e.target) && e.target !== submenuOwner)
+    if (!menu) return;
+    const inSubmenu = submenu && submenu.contains(e.target);
+    if (!inSubmenu && !menu.contains(e.target)) close();
+    else if (submenu && !inSubmenu && e.target !== submenuOwner)
       closeSubmenu(false);
   }
 
@@ -321,5 +327,15 @@
     return el;
   }
 
-  root.TreeContextMenu = {show: show};
+  /**
+   * Whether the menu is open: the keyboard is its own then, and code
+   * that would move the focus for the user's convenience leaves it.
+   *
+   * @returns {boolean} True from `show` until the menu closes.
+   */
+  function isOpen() {
+    return menu !== null;
+  }
+
+  root.TreeContextMenu = {show: show, isOpen: isOpen};
 })(window);

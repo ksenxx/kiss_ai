@@ -46,6 +46,7 @@ from kiss.core.kiss_error import BudgetExceededError, KISSError
 from kiss.core.locked import ACQUIRE_SLICE_SECONDS, locked_call
 from kiss.core.models.codex_mcp_bridge import STOP_WAIT_SECONDS, ToolBridge
 from kiss.core.models.codex_model import CodexModel
+from kiss.core.models.model import Model
 from kiss.core.tool_interrupt import ToolCallInterrupted, inject_async_exception
 from kiss.core.tool_verdict import ALLOW, Verdict, refusal_result, refuse
 from kiss.server.json_printer import JsonPrinter
@@ -512,6 +513,64 @@ def test_a_served_calls_picture_is_described_under_the_limits_of_its_turn(
     assert HOOK_CALLS == [None], "the abandoned call's description asked the next run's hook"
     assert len(endpoint.requests) == 1, "a description was bought for a call nobody waits for"
     assert reply == {"error": "KISSError: KISS Error: The turn has ended."}
+
+
+def _hold_the_credit(frame: Any, event: str, arg: Any) -> None:
+    """A trace hook (``threading.settrace``) holding a helper call at its credit: the
+    description is paid for, its spend not yet on a record."""
+    if event == "call" and frame.f_code is Model._credit_helper_usage.__code__:
+        HOOK_STARTED.set()
+        RELEASE_HOOK.wait(30)
+
+
+@pytest.mark.parametrize("credited", ["before the next run starts", "in the next run"])
+def test_a_description_credited_after_its_run_is_not_the_next_runs(
+    monkeypatch: pytest.MonkeyPatch, credited: str,
+) -> None:
+    """A description that passed its limit check runs to its end on the handler a forced Stop
+    abandoned.  Its credit was the model's, and the next run reuses the model: the spend
+    landed on the record of the next run's conversation, which billed it and filed the call
+    with its own ``helper_charge_hook``.  The credit is now the conversation's the
+    description was started in, so the next run's totals and hook stay empty.
+
+    Round 2 (C2-R3): credited between its run's last billing and the next run's start, the
+    call was still carried into the next run's list of calls, and that run's hook filed a
+    call its totals do not hold.  A conversation's calls now stay with it, as its spend."""
+    HOOK_STARTED.clear()
+    RELEASE_HOOK.clear()
+    HOOK_CALLS.clear()
+    agent = KISSAgent("description outliving its run")
+    agent._reset("codex/gpt-5.5", True, 10, 10.0, None, verbose=False)
+    agent.function_map = {"snapshot": snapshot}
+    agent._cached_tools_schema = _schema("snapshot")
+    held: list[socket.socket] = []
+    previous_trace = threading.gettrace()  # a coverage or debugger tracer, put back below
+    threading.settrace(_hold_the_credit)
+    try:
+        with _vision_endpoint(monkeypatch, [b"".join(_vision_turn("A picture."))]) as endpoint:
+            with pytest.raises(KeyboardInterrupt), agent._native_tools_exposed():
+                held.append(_call(_bridge_of(agent), "snapshot"))
+                assert HOOK_STARTED.wait(10), "the description was never credited"
+                raise KeyboardInterrupt  # a forced Stop: the bridge abandons the held handler
+            agent._bill_helper_usage()  # the last billing of the run
+            record = agent.model._helper_ledger
+            if credited == "before the next run starts":
+                RELEASE_HOOK.set()
+                _reply(held[0])
+            # The run has returned: the agent is reused for its next run.
+            agent._reset("codex/gpt-5.5", True, 10, 10.0, None, verbose=False)
+            agent.helper_charge_hook = _next_run_hook
+            if credited == "in the next run":
+                RELEASE_HOOK.set()
+                _reply(held[0])
+    finally:
+        RELEASE_HOOK.set()
+        threading.settrace(previous_trace)
+    agent._bill_helper_usage()
+    assert len(endpoint.requests) == 1
+    assert len(record.calls) == 1, "the description is not on its own conversation's record"
+    assert (agent.budget_used, agent.total_tokens_used) == (0.0, 0), "billed to the next run"
+    assert HOOK_CALLS == [] and agent._helper_calls_filed == set(), "filed with the next run"
 
 
 class _HookWithSuccessor:

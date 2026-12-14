@@ -90,12 +90,18 @@ def fingerprint(database: str) -> str:
         The seven fields separated by spaces.
 
     Raises:
-        sqlite3.Error: If the database cannot be read, or lacks a table
-            or column read here.
+        sqlite3.Error: If the database cannot be read, is no regular
+            file, or lacks a table or column read here.
     """
-    uri = f"{Path(os.path.expanduser(database)).absolute().as_uri()}?mode=ro"
-    con = sqlite3.connect(uri, uri=True, timeout=60.0)
+    path = Path(os.path.expanduser(database)).absolute()
+    # SQLite opens a named pipe like a file, and waits for a writer that never comes.
+    if path.exists() and not path.is_file():
+        raise sqlite3.OperationalError("not a regular file")
+    con = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=60.0)
     try:
+        # One read transaction, so that the three answers are of one moment: the
+        # app commits between two statements that each take a snapshot of their own.
+        con.execute("BEGIN")
         tasks = con.execute(TASK_QUERY).fetchone()
         events = con.execute(EVENT_QUERY).fetchone()
         digest = task_digest(con)

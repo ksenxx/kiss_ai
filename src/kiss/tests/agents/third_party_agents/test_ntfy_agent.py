@@ -23,6 +23,10 @@ import pytest
 import requests
 
 import kiss.agents.third_party_agents.ntfy.ntfy_sea as ntfy_agent_mod
+from kiss.agents.third_party_agents._channel_agent_utils import (
+    config_file_lock,
+    write_private_file,
+)
 from kiss.agents.third_party_agents.ntfy.ntfy_sea import (
     NtfyAgent,
     NtfyChannelBackend,
@@ -103,7 +107,7 @@ class _NtfyHandler(RecordingHandler):
             stored = list(emulator.messages.get(topic, []))
         ids = [m["id"] for m in stored]
         if since in ids:
-            stored = stored[ids.index(since) + 1:]
+            stored = stored[ids.index(since) + 1 :]
         elif since.isdigit():
             stored = [m for m in stored if m["time"] >= int(since)]
         lines = [json.dumps({"id": "open1", "time": 0, "event": "open", "topic": topic})]
@@ -340,6 +344,43 @@ def test_comma_echo_tag_round_trip_is_from_bot(emulator: _NtfyServer) -> None:
     messages, _ = agent._backend.poll_messages("", "")
     partial = next(m for m in messages if m["text"] == "partial")
     assert agent._backend.is_from_bot(partial) is True
+
+
+def test_separator_only_echo_tag_still_marks_the_agents_messages(emulator: _NtfyServer) -> None:
+    """An echo tag that names no tag falls back to the default: the agent knows its own messages."""
+    agent = NtfyAgent()
+    authenticate = tools_by_name(agent)["authenticate_ntfy"]
+    assert json.loads(authenticate("alerts", server=emulator.base_url, echo_tag=",, ,"))["ok"]
+    agent._backend.send_message("", "a reply")
+    assert json.loads(agent._backend.publish_notification("a note", tags="x"))["ok"] is True
+    messages, _ = agent._backend.poll_messages("", "")
+    assert [m["tags"] for m in messages] == [["kiss-sorcar"], ["x", "kiss-sorcar"]]
+    assert all(agent._backend.is_from_bot(m) for m in messages)
+
+
+def test_messages_of_one_second_get_a_chat_each(emulator: _NtfyServer) -> None:
+    """The gateway's chat key of a message is its id: ntfy's times are whole seconds."""
+    agent = _authenticated_agent(emulator)
+    emulator.messages["alerts"] = [
+        {"id": f"ev{n}", "time": 300, "event": "message", "topic": "alerts", "message": "hi"}
+        for n in (1, 2)
+    ]
+    messages, cursor = agent._backend.poll_messages("", "")
+    assert [(m["ts"], m["thread_ts"]) for m in messages] == [("300", "ev1"), ("300", "ev2")]
+    assert cursor == "ev2"
+
+
+def test_token_scrub_waits_for_a_save_under_way() -> None:
+    """The scrub reads the config under its lock: a save made meanwhile is not replaced."""
+    _config.save({"topic": "before", "token": "old"})
+    scrub = threading.Thread(target=ntfy_agent_mod._scrub_config_token)
+    with config_file_lock(_config.path):  # another agent, in the middle of its save
+        scrub.start()
+        scrub.join(0.5)
+        assert scrub.is_alive()
+        write_private_file(_config.path, json.dumps({"topic": "after", "token": "new"}))
+    scrub.join(10)
+    assert json.loads(_config.path.read_text()) == {"topic": "after"}
 
 
 def test_make_backend_exits_when_unconfigured() -> None:

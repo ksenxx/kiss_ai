@@ -246,6 +246,59 @@ class TestSpendFollowsTheModelThatRan:
             "gpt-6-astra": (0.0, 0),
         }
 
+    def test_a_model_stored_as_bytes_is_filed_under_its_name(self) -> None:
+        """A BLOB in a model column is that model's name, not the end of both reports.
+
+        Imported history can hold bytes where text belongs.  One such
+        row, or one such ``remote_subtasks`` record of any task, raised
+        ``startswith first arg must be bytes`` out of the Spend report
+        and out of every ``getTaskUsage`` answer.  An empty BLOB is
+        ``"unknown"``, as an empty text is.
+        """
+        parent = _run_task("claude-opus-5-5", 3.0, 300, [])
+        nameless = _run_task("claude-opus-5-5", 2.0, 200, [])
+        db = th._get_db()
+        db.execute("UPDATE task_history SET model = ? WHERE id = ?", (b"gpt-6-astra", parent))
+        db.execute("UPDATE task_history SET model = ? WHERE id = ?", (b"", nameless))
+        db.execute(
+            "INSERT INTO remote_subtasks (task_id, parent_task_id, machine, model, cost, tokens, "
+            "steps, model_costs, timestamp) VALUES ('ran-on-box', ?, 'box', ?, 1.0, 100, 1, '', 0)",
+            (parent, b"anthropic/claude-sonnet-4-6"),
+        )
+        db.commit()
+
+        assert _by_model() == {
+            "gpt-6-astra": (2.0, 200),
+            "claude-sonnet-4-6": (1.0, 100),
+            "unknown": (2.0, 200),
+        }
+        usage = th._task_usage([parent, nameless])
+        assert usage[parent]["models"] == {
+            "gpt-6-astra": [2.0, 200.0], "claude-sonnet-4-6": [1.0, 100.0],
+        }
+        assert usage[nameless]["models"] == {"unknown": [2.0, 200.0]}
+        json.dumps([th._spend_by_day_and_model(), usage], allow_nan=False)
+
+    def test_call_amounts_too_large_to_add_stay_with_the_row_model(self) -> None:
+        """Finite per-model amounts whose sum overflows are no usable record.
+
+        Their sum is infinity and the fit 0, so the remainder was NaN:
+        the Spend report raised ``cannot convert float NaN to integer``
+        and the task's usage held ``[nan, nan]``, which is not JSON.
+        """
+        task = _run_task("claude-opus-5-5", 4.0, 3, [])
+        db = th._get_db()
+        db.execute(
+            "UPDATE task_history SET model_costs = ? WHERE id = ?",
+            ('{"a": [1e308, 1e308], "b": [1e308, 1e308]}', task),
+        )
+        db.commit()
+
+        assert _by_model() == {"claude-opus-5-5": (4.0, 3)}
+        usage = th._task_usage([task])
+        assert usage[task]["models"] == {"claude-opus-5-5": [4.0, 3.0]}
+        json.dumps([th._spend_by_day_and_model(), usage], allow_nan=False)
+
     def test_a_damaged_event_is_left_out_of_the_split(self) -> None:
         """An events row that is not JSON neither fails the charge and the save nor counts."""
         task, _ = th._add_task("task", "", {"model": "claude-opus-5-5"})

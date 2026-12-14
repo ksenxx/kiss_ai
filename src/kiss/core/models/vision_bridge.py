@@ -146,8 +146,14 @@ def _describe_one(
     key = f"vision-bridge:{uuid.uuid4().hex}"
 
     def bill() -> None:
-        if credit is not None:
-            credit(agent.budget_used, agent.total_tokens_used, key, model_name)
+        if credit is None:
+            return
+        # A description *model_name* refuses on content policy is asked once
+        # more of the refusal fallback model of the settings: each model's
+        # part is credited under its model, with a key of its own.
+        parts = agent.spend_by_model(model_name) or ((model_name, 0.0, 0),)
+        for ran, cost, tokens in parts:
+            credit(cost, tokens, key if ran == model_name else f"{key}:{ran}", ran)
 
     try:
         try:

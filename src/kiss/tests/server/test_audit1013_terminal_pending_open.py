@@ -24,9 +24,11 @@ previous spawn's master is marked non-inheritable; and the spawn in
 progress is registered so the lifecycle commands can cancel or detach
 it.
 
-Every spawn here is held for real: the shell is named ``bash`` so
-:func:`kiss.server.terminal_rc.with_persistent_history` reads
-``$KISS_HOME/terminal/bashrc``, which the tests turn into a FIFO.
+The first spawn of every test is held for real, where it starts under
+the spawn lock (``held_spawn`` of ``test_audit1013_terminal_open_lock``),
+until the test releases it; the shell is named ``bash`` so
+:func:`kiss.server.terminal_rc.with_persistent_history` writes
+``$KISS_HOME/terminal/bashrc``.
 """
 
 from __future__ import annotations
@@ -35,6 +37,7 @@ import os
 import sys
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -43,10 +46,11 @@ import pytest
 from kiss.core.processes import find_bash
 from kiss.server import terminal_tab
 from kiss.server.terminal_tab import TerminalService
+from kiss.tests.server.pause import Pause
 from kiss.tests.server.test_audit1013_terminal_open_lock import (
     _open_in_thread,
-    _release_fifo,
     _shells_in,
+    held_spawn,
 )
 from kiss.tests.server.test_terminal_tab_service import ConnPrinter, session_count
 
@@ -75,10 +79,14 @@ def bash_shell(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("SHELL", str(wrapper))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("KISS_HOME", str(tmp_path / "kiss"))
-    rc = tmp_path / "kiss" / "terminal" / "bashrc"
-    rc.parent.mkdir(parents=True)
-    os.mkfifo(rc)
-    return rc
+    return tmp_path / "kiss" / "terminal" / "bashrc"
+
+
+@pytest.fixture
+def spawn() -> Iterator[Pause]:
+    """Hold the test's first shell spawn until ``release`` (the later ones run on)."""
+    with held_spawn() as hold:
+        yield hold
 
 
 @pytest.fixture
@@ -104,29 +112,30 @@ def _wait_until(predicate: Any, timeout: float = 5.0) -> None:
     raise AssertionError("condition not met in time")
 
 
-def _held_open(svc: TerminalService, tab_id: str, conn_id: str, work: Path) -> threading.Thread:
-    """Start an open of *tab_id* and wait until it is stuck on the FIFO."""
+def _held_open(
+    spawn: Pause, svc: TerminalService, tab_id: str, conn_id: str, work: Path,
+) -> threading.Thread:
+    """Start an open of *tab_id* and wait until its spawn is held."""
     opener = _open_in_thread(svc, tab_id, conn_id, work)
-    time.sleep(0.3)
-    assert opener.is_alive(), "the spawn was expected to be stuck on the FIFO"
+    assert spawn.paused.wait(10.0), "the spawn was expected to be held"
     return opener
 
 
 def test_close_during_a_pending_open_leaves_no_shell(
-    service: Any, bash_shell: Path, tmp_path: Path,
+    service: Any, bash_shell: Path, spawn: Pause, tmp_path: Path,
 ) -> None:
     svc, printer = service
     work = tmp_path / "work"
     work.mkdir()
-    # tab-a is forking (held on the FIFO); tab-b waits its turn behind it.
-    opener_a = _held_open(svc, "tab-a", "conn", work)
+    # tab-a is forking (its spawn is held); tab-b waits its turn behind it.
+    opener_a = _held_open(spawn, svc, "tab-a", "conn", work)
     opener_b = _open_in_thread(svc, "tab-b", "conn", work)
     time.sleep(0.2)
     for tab in ("tab-a", "tab-b"):
         closer = _call_in_thread(svc.close, tab, "conn")
         closer.join(3.0)
         assert not closer.is_alive(), "close blocked behind the pending spawn"
-    _release_fifo(bash_shell)
+    spawn.release()
     opener_a.join(10.0)
     opener_b.join(10.0)
     assert not opener_a.is_alive() and not opener_b.is_alive()
@@ -136,20 +145,20 @@ def test_close_during_a_pending_open_leaves_no_shell(
 
 
 def test_disconnect_during_a_pending_open_carries_the_grace_forward(
-    service: Any, bash_shell: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    service: Any, bash_shell: Path, spawn: Pause, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(terminal_tab, "GRACE_SECONDS", 0.5)
     svc, printer = service
     work = tmp_path / "work"
     work.mkdir()
-    # tab-a is forking (held on the FIFO); tab-b waits its turn behind it.
-    opener_a = _held_open(svc, "tab-a", "conn", work)
+    # tab-a is forking (its spawn is held); tab-b waits its turn behind it.
+    opener_a = _held_open(spawn, svc, "tab-a", "conn", work)
     opener_b = _open_in_thread(svc, "tab-b", "conn", work)
     time.sleep(0.2)
     gone = _call_in_thread(svc.viewer_gone, "conn")
     gone.join(3.0)
     assert not gone.is_alive(), "viewer_gone blocked behind the pending spawn"
-    _release_fifo(bash_shell)
+    spawn.release()
     opener_a.join(10.0)
     opener_b.join(10.0)
     assert not opener_a.is_alive() and not opener_b.is_alive()
@@ -163,20 +172,20 @@ def test_disconnect_during_a_pending_open_carries_the_grace_forward(
 
 
 def test_reconnect_during_a_pending_open_claims_the_shell(
-    service: Any, bash_shell: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    service: Any, bash_shell: Path, spawn: Pause, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(terminal_tab, "GRACE_SECONDS", 0.5)
     svc, printer = service
     work = tmp_path / "work"
     work.mkdir()
-    opener = _held_open(svc, "tab", "conn-1", work)
+    opener = _held_open(spawn, svc, "tab", "conn-1", work)
     svc.viewer_gone("conn-1")
     # The page is back on a new connection before the shell is up: its
     # open waits for the spawn and re-attaches, cancelling the grace.
     reopener = _open_in_thread(svc, "tab", "conn-2", work)
     time.sleep(0.3)
     assert reopener.is_alive()
-    _release_fifo(bash_shell)
+    spawn.release()
     opener.join(10.0)
     reopener.join(10.0)
     assert not opener.is_alive() and not reopener.is_alive()
@@ -190,19 +199,19 @@ def test_reconnect_during_a_pending_open_claims_the_shell(
 
 
 def test_shutdown_during_a_pending_open_leaves_no_shell(
-    service: Any, bash_shell: Path, tmp_path: Path,
+    service: Any, bash_shell: Path, spawn: Pause, tmp_path: Path,
 ) -> None:
     svc, printer = service
     work = tmp_path / "work"
     work.mkdir()
-    # tab-a is forking (held on the FIFO); tab-b waits its turn behind it.
-    opener_a = _held_open(svc, "tab-a", "conn", work)
+    # tab-a is forking (its spawn is held); tab-b waits its turn behind it.
+    opener_a = _held_open(spawn, svc, "tab-a", "conn", work)
     opener_b = _open_in_thread(svc, "tab-b", "conn", work)
     time.sleep(0.2)
     stopper = _call_in_thread(svc.shutdown)
     stopper.join(5.0)
     assert not stopper.is_alive(), "shutdown blocked behind the pending spawn"
-    _release_fifo(bash_shell)
+    spawn.release()
     opener_a.join(10.0)
     opener_b.join(10.0)
     assert not opener_a.is_alive() and not opener_b.is_alive()
@@ -230,7 +239,7 @@ def _pty_masters_of(pid: int) -> list[int]:
 
 
 def test_concurrent_opens_keep_every_history_hook_and_share_no_master(
-    service: Any, bash_shell: Path, tmp_path: Path,
+    service: Any, bash_shell: Path, spawn: Pause, tmp_path: Path,
 ) -> None:
     svc, printer = service
     work = tmp_path / "work"
@@ -239,7 +248,7 @@ def test_concurrent_opens_keep_every_history_hook_and_share_no_master(
     openers = [_open_in_thread(svc, tab, "conn", work) for tab in tabs]
     time.sleep(0.3)
     assert all(t.is_alive() for t in openers)
-    _release_fifo(bash_shell)
+    spawn.release()
     for opener in openers:
         opener.join(10.0)
         assert not opener.is_alive()

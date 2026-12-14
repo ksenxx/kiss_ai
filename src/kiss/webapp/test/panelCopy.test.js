@@ -368,6 +368,32 @@ async function run() {
     assert.strictEqual(ancestorClicks, 0);
   });
 
+  await test('a long run of blanks costs no more than its length, in the text of a sample and in what Copy takes', async () => {
+    const {document, PanelCopy, getClipboard} = makeWindow();
+    // A pattern for "blanks, then the end" looked through the run from
+    // each of its blanks: seconds for this one, when the answer is
+    // rendered and again at a press of Copy, where a look from the end
+    // takes none.
+    const blanks = ' \t'.repeat(10000);
+    const panel = document.createElement('div');
+    panel.innerHTML =
+      '<p>before  </p><pre></pre><p>after\t </p>' +
+      '<table><tr><td>a </td><td>b</td></tr></table>';
+    panel.querySelector('pre').textContent = blanks + 'x' + blanks + '\ny  ';
+    document.body.appendChild(panel);
+    const began = Date.now();
+    const text = PanelCopy.formattedTextFromNode(panel);
+    PanelCopy.addCopyButton(panel);
+    clickFirst(panel, '.panel-copy-btn');
+    await flushMicrotasks();
+    assert.ok(Date.now() - began < 2000, 'neither freezes the page');
+    // The blanks stay as they were: in a sample but where they end it,
+    // and in what is copied but where they end a line.
+    const sample = blanks + 'x' + blanks + '\ny';
+    assert.strictEqual(text, `before\n\n${sample}\n\nafter\n\na | b\n\n`);
+    assert.strictEqual(getClipboard(), `before\n${blanks}x\ny\nafter\na\nb`);
+  });
+
   for (const win of openWindows) win.close();
   report('panelCopy');
 }
