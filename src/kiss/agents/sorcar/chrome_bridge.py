@@ -352,6 +352,29 @@ def install_extension() -> Path:
     ``chrome://extensions``; the bridge refuses it and says so
     (:meth:`ChromeBridge.call`).
 
+    On Windows the replace of the manifest is not atomic for Chrome,
+    which opens the file without sharing deletion.  For an instant
+    after the rename, until the handle that renamed the file is closed,
+    Chrome is refused ("Manifest is not valid JSON.  File locked."),
+    and far more rarely the name is absent inside the replace
+    ("Manifest file is missing or unreadable").  A Chrome that loads
+    the extension in that instant, some 0.2 ms on an idle machine and
+    longer on a loaded one, runs without it until it is started again
+    or the extension is loaded again by hand.  An upgrade replaces the
+    manifest once, and the reload of a worker that a bridge refused
+    comes after the replace: the instant is met by a Chrome that
+    happens to start in it.
+
+    No way of replacing the file is rid of that instant.  A POSIX rename
+    and ``ReplaceFile`` close the file as the rename does.  A hard link
+    put over the name (ntdll's ``FileLinkInformation``) closes it to
+    nobody but leaves the name absent now and then.  With Chromium
+    started over and over while the manifest was replaced without a
+    pause, the extension did not load in 12 of 768 starts with the
+    rename and in 12 of 2,016 with the hard link; with every processor
+    busy, in 252 of 720 and in 4 of 720.  The hard link is the better
+    replace, and for the one replace of an upgrade not worth its code.
+
     The folder of an install from before the extension moved to the home
     directory becomes a link to this one (:func:`_link_legacy_dir`), so
     a Chrome that loaded the extension from there runs this install.

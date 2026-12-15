@@ -60,7 +60,7 @@ async function main() {
 
   await test('an ignored Max budget is flagged under the field, not dropped silently', () => {
     const {win, posted} = h.makePage();
-    h.click(win, h.byId(win, 'settings-btn'));
+    h.click(win, h.byId(win, 'settings-row'));
     h.send(win, {type: 'configData', config: {max_budget: 250}, apiKeys: {}});
     const box = h.byId(win, 'cfg-max-budget');
     assert.strictEqual(box.value, '250');
@@ -85,7 +85,7 @@ async function main() {
 
   await test('Update / Update Models progress shows inside the settings sheet', () => {
     const {win, posted} = h.makePage();
-    h.click(win, h.byId(win, 'settings-btn'));
+    h.click(win, h.byId(win, 'settings-row'));
     h.click(win, h.byId(win, 'cfg-update-models-btn'));
     assert.strictEqual(h.ofType(posted, 'updateModels').length, 1);
     const status = h.byId(win, 'settings-update-status');

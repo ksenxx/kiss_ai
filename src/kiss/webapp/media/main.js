@@ -1535,8 +1535,13 @@
     const actions = Array.isArray(ev.actions) ? ev.actions : [];
     // An error never dismisses itself: the reader may be looking
     // elsewhere when it lands, and a vanished error reads as "nothing
-    // happened". The close button stays available.
-    const sticky = !!ev.sticky || severity === 'error' || actions.length > 0;
+    // happened". The close button stays available.  A notice with
+    // buttons stays too, unless its caller says that it need not
+    // (`sticky: false`: the notice of a chat, whose button is a
+    // shortcut and no question).
+    const sticky =
+      severity === 'error' ||
+      (ev.sticky !== false && (!!ev.sticky || actions.length > 0));
     if (!toast) {
       toast = document.createElement('article');
       toast.className = 'kiss-notification';
@@ -3854,11 +3859,12 @@
 
   // The buttons of the two strips: the one under the Chats list
   // (#sidebar-footer: appearance, text size) and the one under the
-  // task-info panel (#meta-footer: settings, terminal, browser, git
-  // commit, pull request).  One that opens a tab or a sheet first
-  // leaves the drawer its strip is in on a phone or a narrow window,
-  // which would cover what it opens; a docked panel stays
-  // (closeMetaDrawer).
+  // task-info panel (#meta-footer: git commit, pull request); the
+  // tiles of the panel's Apps tab (terminal, browser, office) and the
+  // rows over the Chats list ("+ New", Settings).  One that opens a
+  // tab, a chat or a sheet first leaves the drawer it is in on a
+  // phone or a narrow window, which would cover what it opens; a
+  // docked panel stays (closeMetaDrawer, closeSidebar).
 
   /** Close the task-info drawer of a phone or a narrow window. */
   function closeMetaDrawer() {
@@ -3892,16 +3898,26 @@
    * machine is signed in to, in a tab of its own, or say why it cannot
    * be opened.  The link is good for one use, so every answer gets a
    * new frame; the frame is another origin's and talks to the office
-   * alone, never to this page.
+   * alone, never to this page.  An office of this page's own origin is
+   * not framed: the sandbox lets the office's scripts run as their
+   * origin, which the office needs for its own requests, and that
+   * origin would be this page's, with this page in their reach.
+   * Of what a frame of another origin is denied the office gets two
+   * things its menus use: it may write to the clipboard (Copy as
+   * Markdown) and open the print dialog (Print).
    * @param {{url: (string|undefined), error: (string|undefined)}} ev
    *     The answer.
    */
   function openOfficeTab(ev) {
-    if (!ev.url) {
+    const own =
+      ev.url && new URL(ev.url, location.href).origin === location.origin;
+    if (!ev.url || own) {
       showNotification({
         id: 'office-open-error',
         severity: 'error',
-        message: ev.error || 'KISS Office could not be opened.',
+        message: own
+          ? 'KISS Office must be served from another origin than this page.'
+          : ev.error || 'KISS Office could not be opened.',
       });
       return;
     }
@@ -3919,8 +3935,9 @@
     frame.className = 'office-frame';
     frame.setAttribute(
       'sandbox',
-      'allow-scripts allow-same-origin allow-downloads allow-popups allow-forms',
+      'allow-scripts allow-same-origin allow-downloads allow-popups allow-forms allow-modals',
     );
+    frame.setAttribute('allow', 'clipboard-write');
     frame.setAttribute('referrerpolicy', 'no-referrer');
     frame.src = ev.url;
     newContentViewEl(tab, 'office-tab-view').appendChild(frame);
@@ -3928,26 +3945,45 @@
   }
 
   /**
-   * Open the settings sheet, or close it when it is open (it covers
-   * nothing, its button included); closing it hands the focus back to
-   * the clicked button.
+   * The sidebar's Settings row: open the settings sheet, or close it
+   * when it is open (it covers nothing, the row of a docked sidebar
+   * included); closing it hands the focus back to the row.
    * @param {Event} e The click.
    */
-  function onSettingsClick(e) {
-    closeMetaDrawer();
+  function onSettingsRowClick(e) {
+    closeSidebar();
     if (settingsPanel.classList.contains('open')) closeSettingsPanel();
     else openSettingsPanel(e.currentTarget);
+  }
+
+  /**
+   * The composer's New chat button: a new chat on screen, its textbox
+   * ready for typing on a phone too.
+   */
+  function onNewChatClick() {
+    openNewChat();
+    showMobileNewChatComposer();
+  }
+
+  /**
+   * The sidebar's "+ New" row: what the composer's New chat button
+   * does, in front of the drawer the row was reached from.
+   */
+  function onNewChatRowClick() {
+    closeSidebar();
+    onNewChatClick();
   }
 
   // @@singularity:view-button-click@@
 
   /**
-   * Bind a click handler to the strip button *id*; a page without the
-   * button (a trimmed test page) binds nothing.
+   * Bind a click handler to the button *id* (of a strip, the Apps
+   * grid, the rows over the Chats list); a page without the button (a
+   * trimmed test page) binds nothing.
    * @param {string} id The button's element id.
    * @param {function(Event): void} handler The click handler.
    */
-  function bindStripButton(id, handler) {
+  function bindButton(id, handler) {
     const btn = document.getElementById(id);
     if (btn) btn.addEventListener('click', handler);
   }
@@ -4236,12 +4272,15 @@
   // tab.  On the phone the chat and the files it opens share one
   // screen: showing a file, browser or terminal tab replaces the chat
   // (body.content-tab-open), and the strip lists these tabs on the
-  // file screen but not on the chat screen.  The desktop SPLITS the
-  // window instead (splitLayout): the chat pane on the left keeps the
-  // strip, and the content pane on the right has its own tab row
+  // file screen but not on the chat screen.  The desktop shows them
+  // side by side instead (splitLayout): the chat pane keeps the
+  // strip, and the content pane beside it has its own tab row
   // (#content-tab-list) with every content tab; `activeContentTabId`
   // is the one it shows, independent of the chat on screen
-  // (activeTabId, never a content tab there).
+  // (activeTabId, never a content tab there).  The content pane is on
+  // screen exactly while a content tab is open (syncContentPaneOpen);
+  // where it stands among the panes, and how wide, is the pane
+  // layout's business (layoutPanes).
 
   /** Whether the chat and content panes sit side by side (desktop remote). */
   function splitLayout() {
@@ -4252,32 +4291,6 @@
   // pane is empty).  Stacked surfaces show a content tab as the active
   // tab instead; shownContentTabId() reads the one on screen either way.
   let activeContentTabId = null;
-
-  // The user folded the content pane away (#content-pane-hide, the
-  // button at the right end of its tab row): the chat alone fills #app
-  // while the content tabs stay open.  #content-pane-show on the
-  // chat's right edge unfolds it, as does the next content tab shown
-  // (showInContentPane).  Dropped when the last content tab closes.
-  // Remembered in localStorage across reloads, like the chat pane's
-  // share of the split (PANE_PCT_KEY): the browser tabs the daemon
-  // announces again after a reload (`browserTabs`, unfocused) come
-  // back behind the fold.
-  const CONTENT_PANE_FOLDED_KEY = 'kiss-content-pane-folded';
-  let contentPaneHidden = false;
-  try {
-    contentPaneHidden =
-      window.localStorage.getItem(CONTENT_PANE_FOLDED_KEY) === '1';
-  } catch {}
-
-  /** Record the fold, in memory and in localStorage. */
-  function storeContentPaneFold(hidden) {
-    if (contentPaneHidden === hidden) return;
-    contentPaneHidden = hidden;
-    try {
-      if (hidden) window.localStorage.setItem(CONTENT_PANE_FOLDED_KEY, '1');
-      else window.localStorage.removeItem(CONTENT_PANE_FOLDED_KEY);
-    } catch {}
-  }
 
   function shownContentTabId() {
     if (splitLayout()) return activeContentTabId;
@@ -4426,9 +4439,7 @@
     const focused = focusedStripEntry(list);
     const contentTabs = tabs.filter(t => t.isContentTab);
     renderStrip(list, split ? contentTabs : [], activeContentTabId);
-    const folded = split && contentTabs.length > 0 && contentPaneHidden;
-    document.body.classList.toggle('content-pane-folded', folded);
-    syncContentPaneOpen(split && contentTabs.length > 0 && !folded);
+    syncContentPaneOpen(split && contentTabs.length > 0);
     // @@singularity:userchat-tabs-sync@@
     if (!split) return;
     const activeEl = list.querySelector('.chat-tab.active');
@@ -4532,20 +4543,16 @@
   /**
    * Keep body.content-pane-open true to the split layout's content
    * pane: set while a file, browser or terminal tab is open, so the
-   * pane (its tab row, area and handle) shows and #app runs under the
-   * docked task-info panel; clear otherwise, so the chat alone fills
-   * #app beside the panel (remote-codex.css).  The pane going away
-   * brings a panel hidden behind the drawer back: docked beside the
-   * chat, it is always on screen.
+   * pane (its grip, tab row, area and handle) has a column of its own
+   * among the panes; clear otherwise, so the other panes share the
+   * window (layoutPanes, remote-codex.css).
    *
    * @param {boolean} open Whether the split layout has a content tab.
    */
   function syncContentPaneOpen(open) {
     if (document.body.classList.contains('content-pane-open') === open) return;
     document.body.classList.toggle('content-pane-open', open);
-    if (!open) setMetaPanelHidden(false);
-    // The pane's editor sized itself to a cell that just changed.
-    layoutShownContentEditor();
+    layoutPanes();
   }
 
   /**
@@ -5016,116 +5023,19 @@
       '<p>Files the agent opens, files picked in the Explorer, the ' +
       'browser and the terminal (from the \u2026 menu) show here.</p>';
     contentArea.appendChild(empty);
-    // Capture phase: the Monaco editor stops the press's propagation.
-    contentArea.addEventListener('pointerdown', onContentPanePointerDown, true);
-    // A press inside a sandboxed frame (the Markdown / HTML preview)
-    // never reaches this document, but the focus it takes does: the
-    // window blurs with the frame as the active element.
-    window.addEventListener('blur', onWindowBlurIntoContentFrame);
     const app = document.getElementById('app');
     if (app) app.insertBefore(contentArea, inputAreaEl);
     return contentArea;
   }
 
   /**
-   * A press anywhere in the content pane (its tab row or the file,
-   * browser or terminal on show) slides the docked task-info panel
-   * off the pane; the drawer tab brings it back (see setMetaPanelHidden).
-   */
-  function onContentPanePointerDown() {
-    if (splitLayout()) setMetaPanelHidden(true);
-  }
-
-  /** The panel's close button: hides the docked panel, closes the drawer. */
-  function onMetaCloseClick() {
-    if (splitLayout()) setMetaPanelHidden(true);
-    else setMetaDrawerOpen(false);
-  }
-
-  /**
-   * Split layout: fold the content pane away (the hide button at the
-   * right end of its tab row) or unfold it (the show tab on the chat's
-   * right edge).  Folded, the chat alone fills #app and the task-info
-   * panel docks beside it again; unfolded, the panel slides off the
-   * pane.  The content tabs stay open either way, and the next one
-   * shown unfolds the pane too (showInContentPane).
-   *
-   * @param {boolean} hidden True to fold the pane away.
-   */
-  function setContentPaneHidden(hidden) {
-    if (contentPaneHidden === hidden) return;
-    // Nothing to fold without a content tab.
-    if (hidden && !tabs.some(t => t.isContentTab)) return;
-    storeContentPaneFold(hidden);
-    // An open editor menu hangs off the body, not off the pane: it
-    // leaves the screen with the menu bar it belongs to.
-    if (hidden) closeContentMenu();
-    const hideBtn = document.getElementById('content-pane-hide');
-    const showBtn = document.getElementById('content-pane-show');
-    // Whether focus sat in the pane, read before the render hides it.
-    const ae = document.activeElement;
-    const inPane =
-      ae === hideBtn || !!(contentArea && ae && contentArea.contains(ae));
-    renderTabBar();
-    // Unfolded to be looked at: the task-info panel slides off the
-    // pane as it does for a tab opened into it (switchToTab).
-    if (!hidden) setMetaPanelHidden(true);
-    // Keyboard focus follows the control that is left: the show tab
-    // once the pane (and its hide button) is gone, the hide button
-    // once the show tab is.
-    if (hidden && inPane && showBtn) showBtn.focus();
-    else if (!hidden && ae === showBtn && hideBtn) hideBtn.focus();
-  }
-
-  // runstart-coverage:start
-  /**
-   * A task just started in the chat on screen: give the run the
-   * window.  Split layout: fold the content pane away, so the chat
-   * alone fills #app with the task-info panel docked beside it (the
-   * next content tab shown unfolds it).  The panel's sections are
-   * arranged for the run: Task Info expanded, the rest collapsed
-   * (showMetaSectionsForRun).
-   */
-  function showChatForRun() {
-    if (splitLayout()) setContentPaneHidden(true);
-    showMetaSectionsForRun();
-  }
-  // runstart-coverage:end
-
-  function onContentPaneHideClick() {
-    setContentPaneHidden(true);
-  }
-
-  function onContentPaneShowClick() {
-    setContentPaneHidden(false);
-  }
-
-  /** The window lost focus to a frame of the content pane: a press there. */
-  function onWindowBlurIntoContentFrame() {
-    const ae = document.activeElement;
-    if (
-      ae &&
-      ae.tagName === 'IFRAME' &&
-      contentArea &&
-      contentArea.contains(ae)
-    )
-      onContentPanePointerDown();
-  }
-
-  /**
    * Split layout: show *tab* in the content pane, or empty the pane
-   * when *tab* is null.  The chat on screen is not touched.
-   *
-   * A tab put in the pane is there to be looked at, whoever put it
-   * (the user from the Explorer or a link, the agent, the successor of
-   * a closed tab, the restore on a return to the desktop layout): a
-   * folded pane unfolds and the docked task-info panel slides off it;
-   * the drawer tab brings the panel back (setMetaPanelHidden).
+   * when *tab* is null.  The chat on screen is not touched, nor is any
+   * other pane: the content pane has a column of its own (layoutPanes).
    */
   function showInContentPane(tab) {
     activeContentTabId = tab ? tab.id : null;
     if (tab) {
-      storeContentPaneFold(false);
       showContentTab(tab);
     } else {
       closeContentMenu();
@@ -5136,8 +5046,6 @@
       syncContentViewVisibility(null);
     }
     renderTabBar();
-    // After the render: the slide only takes with the pane open.
-    if (tab) setMetaPanelHidden(true);
   }
 
   /**
@@ -5146,10 +5054,9 @@
    * In the split layout the pane opens for its first content tab
    * whether or not the open had focus (renderContentTabBar), so an
    * empty pane takes the tab as its shown one: otherwise its row would
-   * list the file over "No open files." with nothing selected.  Unlike
-   * showInContentPane this neither unfolds the pane nor slides the
-   * task-info panel away, and the chat on screen is kept: the open was
-   * a background one.  A pane already showing a tab only gains a row.
+   * list the file over "No open files." with nothing selected.  A pane
+   * already showing a tab keeps it and only gains a row: the open was
+   * a background one.
    *
    * @param {object} tab The content tab that was opened or re-opened.
    */
@@ -5161,90 +5068,549 @@
     renderTabBar();
   }
 
-  // The chat pane's share of the split (percent of the chat + content
-  // area): --chat-pane-w on #app, remembered in localStorage.
-  const PANE_PCT_KEY = 'kiss-chat-pane-pct';
-  const PANE_PCT_DEFAULT = 50;
-  const PANE_PCT_MIN = 20;
-  const PANE_PCT_MAX = 80;
+  // panelayout-coverage:start
+  // ---- Desktop pane layout ------------------------------------------
+  //
+  // On the desktop page four panes stand side by side in #app's grid
+  // and none ever lies over another: the Chats panel (#sidebar), the
+  // chat, the content pane (while a content tab is open) and the side
+  // panel (#meta-panel).  The user moves a pane by the grip along its
+  // top (.pane-grip) and sizes it by the handle on its edge that faces
+  // the chat (.pane-handle).  The chat takes the room the others
+  // leave.  Each of the others has a width in px: the one the user
+  // gave it (panePrefs, kept in localStorage), else a share of the
+  // window that follows the window's size.  layoutPanes() works the
+  // widths out and renderPaneLayout() writes them and the order into
+  // #app's column and area templates (remote-codex.css names the
+  // areas).  A pane that moves keeps its width, and no element moves
+  // in the document, so a frame in the content pane never reloads.
+  const PANE_NAMES = ['sidebar', 'chat', 'content', 'meta'];
+  // What a screen reader hears a pane called (chat.html names the
+  // grips and handles alike).
+  const PANE_LABELS = {
+    sidebar: 'History panel',
+    chat: 'Chat',
+    content: 'Editor',
+    meta: 'Task info panel',
+  };
+  const PANE_ORDER_KEY = 'kiss-pane-order';
+  const PANE_WIDTH_KEYS = {
+    sidebar: 'kiss-sidebar-w',
+    content: 'kiss-content-w',
+    meta: 'kiss-meta-w',
+  };
+  // The rows of the chat pane's column under the row of the grips, top
+  // to bottom: the areas remote-codex.css puts the chat's parts in.
+  const CHAT_PANE_AREAS = [
+    'machine',
+    'panels',
+    'settings',
+    'strip',
+    'chat',
+    'sheet',
+    'composer',
+  ];
+  const PANE_HANDLE_W = 5;
+  const PANE_KEY_STEP = 16;
+
+  // The panes' order, left to right; a content pane with nothing open
+  // keeps its place in it.
+  let paneOrder = PANE_NAMES.slice();
+  // The width the user gave each sized pane (null: none, the pane
+  // follows the window), the width each one on screen has, and the
+  // least width of every pane (remote-codex.css, read by
+  // setupPaneLayout).
+  const panePrefs = {sidebar: null, content: null, meta: null};
+  let paneWidths = {};
+  const paneMins = {};
+  // The gesture in progress: a handle's drag ({name, x, width}: the
+  // pane, and the pointer and the width at the press) or a grip's
+  // ({name, order}: the pane, and the order to go back to).
+  let paneResize = null;
+  let paneMove = null;
+
+  /** The panes on screen, left to right. */
+  function shownPanes() {
+    const open = document.body.classList.contains('content-pane-open');
+    return paneOrder.filter(name => name !== 'content' || open);
+  }
 
   /**
-   * Wire #pane-resizer, the handle between the chat pane and the
-   * content pane of the split layout: dragging (pointer capture),
-   * ArrowLeft / ArrowRight in 2% steps, double-click back to the
-   * half-and-half default, ARIA values, and the share kept across
-   * reloads.  Idle on a stacked surface, where CSS hides the handle.
+   * The width on screen of the pane `name`; the chat has what the
+   * sized panes and their handles leave of the window.
    */
-  function setupPaneResizer() {
-    const resizer = document.getElementById('pane-resizer');
-    const app = document.getElementById('app');
-    if (!resizer || !app) return;
-    let pct = PANE_PCT_DEFAULT;
-    try {
-      const saved = parseFloat(window.localStorage.getItem(PANE_PCT_KEY));
-      if (isFinite(saved)) pct = saved;
-    } catch {}
-    const apply = () => {
-      pct = Math.max(PANE_PCT_MIN, Math.min(PANE_PCT_MAX, pct));
-      app.style.setProperty('--chat-pane-w', pct + '%');
-      resizer.setAttribute('aria-valuemin', String(PANE_PCT_MIN));
-      resizer.setAttribute('aria-valuemax', String(PANE_PCT_MAX));
-      resizer.setAttribute('aria-valuenow', String(Math.round(pct)));
-    };
-    const persist = () => {
-      try {
-        window.localStorage.setItem(PANE_PCT_KEY, String(pct));
-      } catch {}
-    };
-    apply();
-    let resizing = false;
-    const endResize = e => {
-      if (!resizing) return;
-      resizing = false;
-      document.body.classList.remove('sidebar-resizing');
-      try {
-        if (typeof resizer.releasePointerCapture === 'function')
-          resizer.releasePointerCapture(e.pointerId);
-      } catch {}
-      persist();
-    };
-    resizer.addEventListener('pointerdown', e => {
-      if (e.button !== 0 || !splitLayout()) return;
-      e.preventDefault();
-      resizing = true;
-      document.body.classList.add('sidebar-resizing');
-      try {
-        if (typeof resizer.setPointerCapture === 'function')
-          resizer.setPointerCapture(e.pointerId);
-      } catch {}
-    });
-    resizer.addEventListener('pointermove', e => {
-      if (!resizing) return;
-      const r = app.getBoundingClientRect();
-      if (r.width <= 0) return;
-      pct = ((e.clientX - r.left) / r.width) * 100;
-      apply();
-      layoutShownContentEditor();
-    });
-    resizer.addEventListener('pointerup', endResize);
-    resizer.addEventListener('pointercancel', endResize);
-    resizer.addEventListener('dblclick', () => {
-      pct = PANE_PCT_DEFAULT;
-      apply();
-      layoutShownContentEditor();
-      try {
-        window.localStorage.removeItem(PANE_PCT_KEY);
-      } catch {}
-    });
-    resizer.addEventListener('keydown', e => {
-      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
-      e.preventDefault();
-      pct += e.key === 'ArrowRight' ? 2 : -2;
-      apply();
-      layoutShownContentEditor();
-      persist();
-    });
+  function paneWidth(name) {
+    if (name !== 'chat') return paneWidths[name];
+    let taken = 0;
+    for (const width of Object.values(paneWidths)) {
+      taken += width + PANE_HANDLE_W;
+    }
+    return window.innerWidth - taken;
   }
+
+  /**
+   * Which edge of the sized pane `name` its handle is on: 1 for the
+   * right edge (the pane stands left of the chat), -1 for the left.
+   * A drag that way widens the pane, and the pane next to it that way
+   * is the one that gives the room.
+   */
+  function paneHandleSide(name) {
+    const shown = shownPanes();
+    return shown.indexOf(name) < shown.indexOf('chat') ? 1 : -1;
+  }
+
+  /** The pane across the handle of the sized pane `name`. */
+  function paneAcrossHandle(name) {
+    const shown = shownPanes();
+    return shown[shown.indexOf(name) + paneHandleSide(name)];
+  }
+
+  /**
+   * The widths the sized panes get out of `room` px: each the width
+   * it wants while they all fit.  Otherwise every pane keeps its
+   * minimum and they share the rest, the pane that wants the least
+   * above its minimum served first and none given more than an equal
+   * share of what is still free: the widest panes give the room back.
+   *
+   * @param {Object<string, number>} want The wanted width of each
+   *     sized pane on screen, at least its minimum.
+   * @param {number} room What the window has for them.
+   * @returns {Object<string, number>} The width of each.
+   */
+  function fitPaneWidths(want, room) {
+    const names = Object.keys(want);
+    names.sort((a, b) => want[a] - paneMins[a] - (want[b] - paneMins[b]));
+    let free = room;
+    for (const name of names) free -= paneMins[name];
+    const widths = {};
+    names.forEach((name, i) => {
+      const share = Math.floor(free / (names.length - i));
+      const extra = Math.max(0, Math.min(want[name] - paneMins[name], share));
+      widths[name] = paneMins[name] + extra;
+      free -= extra;
+    });
+    return widths;
+  }
+
+  /**
+   * End the drag of a handle or a grip whose pane has left the screen
+   * (the content pane's last tab closed, the window left the desktop
+   * layout) while the pointer is still down on it: the handle's drag
+   * keeps the widths it reached, the grip's is given up.
+   */
+  function endDragOfGonePane() {
+    const shown = splitLayout() ? shownPanes() : [];
+    if (paneResize && !shown.includes(paneResize.name)) onPaneHandlePointerUp();
+    if (paneMove && !shown.includes(paneMove.name)) endPaneMove(false);
+  }
+
+  /**
+   * Give every pane on screen its column: work the sized panes'
+   * widths out from the window and the user's preferences (a side
+   * panel without one takes a fifth of the window, the content pane
+   * half of what the side panels leave), keeping the chat its minimum,
+   * and write the grid.  Called when the window, the panes on screen
+   * or a preference changes; a pane that moves keeps the width it has
+   * (renderPaneLayout).  Off the desktop layout the panes are drawers
+   * and screens, and #app has its stylesheet layout.
+   */
+  function layoutPanes() {
+    const app = document.getElementById('app');
+    endDragOfGonePane();
+    if (!splitLayout()) {
+      app.style.removeProperty('grid-template-columns');
+      app.style.removeProperty('grid-template-areas');
+      app.style.removeProperty('--sidebar-w');
+      app.style.removeProperty('--meta-w');
+      return;
+    }
+    const sized = shownPanes().filter(name => name !== 'chat');
+    const room = window.innerWidth - sized.length * PANE_HANDLE_W;
+    const want = {};
+    let rest = room;
+    for (const name of sized) {
+      if (name === 'content') continue;
+      const width = panePrefs[name] ?? Math.round(window.innerWidth / 5);
+      want[name] = Math.max(paneMins[name], width);
+      rest -= want[name];
+    }
+    if (sized.includes('content')) {
+      const width = panePrefs.content ?? Math.round(rest / 2);
+      want.content = Math.max(paneMins.content, width);
+    }
+    paneWidths = fitPaneWidths(want, room - paneMins.chat);
+    renderPaneLayout();
+  }
+
+  /**
+   * The areas of the pane's column, top to bottom: its grip, then
+   * what it shows.
+   */
+  function paneColumnAreas(name) {
+    if (name === 'chat') return ['gchat', ...CHAT_PANE_AREAS];
+    const rows = CHAT_PANE_AREAS.map(() => name);
+    // The content pane's tab row stands beside the chat's header.
+    if (name === 'content') rows[0] = 'ctabs';
+    return ['g' + name, ...rows];
+  }
+
+  /**
+   * Write the panes' order and widths (paneOrder, paneWidths) into
+   * #app's grid: a column per pane on screen and, on the edge of
+   * each sized pane that faces the chat, the column of its handle.
+   * The side panels read their width from --sidebar-w and --meta-w
+   * (remote-codex.css), and each handle says which side of its pane
+   * it is on and how far it can go.
+   */
+  function renderPaneLayout() {
+    const app = document.getElementById('app');
+    const shown = shownPanes();
+    const chatAt = shown.indexOf('chat');
+    const columns = [];
+    shown.forEach((name, i) => {
+      const areas = paneColumnAreas(name);
+      const pane = {
+        width: name === 'chat' ? 'minmax(0, 1fr)' : paneWidths[name] + 'px',
+        areas,
+      };
+      const handle = {
+        width: PANE_HANDLE_W + 'px',
+        areas: areas.map(() => 'h' + name),
+      };
+      if (i < chatAt) columns.push(pane, handle);
+      else if (i > chatAt) columns.push(handle, pane);
+      else columns.push(pane);
+    });
+    const rows = columns[0].areas.map(
+      (_area, row) => '"' + columns.map(c => c.areas[row]).join(' ') + '"',
+    );
+    app.style.setProperty(
+      'grid-template-columns',
+      columns.map(c => c.width).join(' '),
+    );
+    app.style.setProperty('grid-template-areas', rows.join(' '));
+    app.style.setProperty('--sidebar-w', paneWidths.sidebar + 'px');
+    app.style.setProperty('--meta-w', paneWidths.meta + 'px');
+    for (const handle of app.querySelectorAll('.pane-handle')) {
+      const name = handle.dataset.pane;
+      if (!(name in paneWidths)) continue;
+      handle.classList.toggle('pane-handle-after', paneHandleSide(name) === 1);
+      const across = paneAcrossHandle(name);
+      const slack = Math.max(0, paneWidth(across) - paneMins[across]);
+      handle.setAttribute('aria-valuemin', String(paneMins[name]));
+      handle.setAttribute('aria-valuenow', String(paneWidths[name]));
+      handle.setAttribute('aria-valuemax', String(paneWidths[name] + slack));
+    }
+    // The pane's editor sized itself to a column that may have changed.
+    layoutShownContentEditor();
+  }
+
+  /**
+   * The handle of the sized pane `name` asks for `width` px.  The pane
+   * takes it, within its minimum and what the pane across the handle
+   * can give, and that pane gives or takes the difference (the chat by
+   * itself, a sized one here), so only the boundary under the handle
+   * moves.  The two widths become the user's preferences.
+   */
+  function resizePane(name, width) {
+    const across = paneAcrossHandle(name);
+    const old = paneWidths[name];
+    const most = old + Math.max(0, paneWidth(across) - paneMins[across]);
+    const next = Math.max(paneMins[name], Math.min(most, Math.round(width)));
+    paneWidths[name] = panePrefs[name] = next;
+    if (across !== 'chat') {
+      paneWidths[across] = panePrefs[across] = paneWidths[across] + old - next;
+    }
+    renderPaneLayout();
+  }
+
+  /** Keep the user's pane widths across reloads. */
+  function storePanePrefs() {
+    try {
+      for (const name of Object.keys(PANE_WIDTH_KEYS)) {
+        if (panePrefs[name] === null) {
+          window.localStorage.removeItem(PANE_WIDTH_KEYS[name]);
+        } else {
+          window.localStorage.setItem(
+            PANE_WIDTH_KEYS[name],
+            String(panePrefs[name]),
+          );
+        }
+      }
+    } catch {}
+  }
+
+  /** Keep the user's pane order across reloads. */
+  function storePaneOrder() {
+    try {
+      window.localStorage.setItem(PANE_ORDER_KEY, paneOrder.join(','));
+    } catch {}
+  }
+
+  /** Read the user's pane order and widths back from localStorage. */
+  function loadPaneLayout() {
+    try {
+      const saved = window.localStorage.getItem(PANE_ORDER_KEY) || '';
+      const order = saved.split(',');
+      if (
+        order.length === PANE_NAMES.length &&
+        PANE_NAMES.every(name => order.includes(name))
+      ) {
+        paneOrder = order;
+      }
+      for (const name of Object.keys(PANE_WIDTH_KEYS)) {
+        const width = window.localStorage.getItem(PANE_WIDTH_KEYS[name]);
+        if (width !== null && /^\d+$/.test(width)) {
+          panePrefs[name] = parseInt(width, 10);
+        }
+      }
+    } catch {}
+  }
+
+  /**
+   * Send the pointer's events to `el` until the pointer is let go (a
+   * press made by a script has no pointer to capture).
+   */
+  function capturePointer(el, e) {
+    try {
+      el.setPointerCapture(e.pointerId);
+    } catch {}
+  }
+
+  /** A handle is pressed: its drag sizes its pane from the width it has. */
+  function onPaneHandlePointerDown(e) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const name = e.currentTarget.dataset.pane;
+    paneResize = {name, x: e.clientX, width: paneWidths[name]};
+    document.body.classList.add('sidebar-resizing');
+    capturePointer(e.currentTarget, e);
+  }
+
+  function onPaneHandlePointerMove(e) {
+    if (!paneResize) return;
+    const moved = (e.clientX - paneResize.x) * paneHandleSide(paneResize.name);
+    resizePane(paneResize.name, paneResize.width + moved);
+  }
+
+  /**
+   * The handle is let go (or its pointer lost, or its pane gone from
+   * the screen): the widths are kept.
+   */
+  function onPaneHandlePointerUp() {
+    if (!paneResize) return;
+    paneResize = null;
+    document.body.classList.remove('sidebar-resizing');
+    storePanePrefs();
+  }
+
+  /** The arrow keys move the focused handle, and its boundary, 16px. */
+  function onPaneHandleKeyDown(e) {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    e.preventDefault();
+    const name = e.currentTarget.dataset.pane;
+    const step = e.key === 'ArrowRight' ? PANE_KEY_STEP : -PANE_KEY_STEP;
+    resizePane(name, paneWidths[name] + step * paneHandleSide(name));
+    storePanePrefs();
+  }
+
+  /** A double click on a handle gives its pane its share of the window back. */
+  function onPaneHandleDblClick(e) {
+    panePrefs[e.currentTarget.dataset.pane] = null;
+    storePanePrefs();
+    layoutPanes();
+  }
+
+  /**
+   * Move the pane `name` one place among the panes on screen: `step`
+   * -1 to the left, 1 to the right.  It trades places with its
+   * neighbour there; a content pane with nothing open stays right
+   * behind the pane before it, so the opposite step puts every pane
+   * back.  Every pane keeps its width.
+   *
+   * @returns {boolean} Whether there was a neighbour to pass.
+   */
+  function shiftPane(name, step) {
+    const open = document.body.classList.contains('content-pane-open');
+    const units = [];
+    for (const pane of paneOrder) {
+      if (pane === 'content' && !open && units.length) {
+        units[units.length - 1].push(pane);
+      } else {
+        units.push([pane]);
+      }
+    }
+    const at = units.findIndex(unit => unit[0] === name);
+    const other = units[at + step];
+    if (!other || (other[0] === 'content' && !open)) return false;
+    units[at + step] = units[at];
+    units[at] = other;
+    paneOrder = units.flat();
+    renderPaneLayout();
+    return true;
+  }
+
+  /** The left edge and the width on screen of every pane shown, by name. */
+  function paneSpans() {
+    const shown = shownPanes();
+    const chatAt = shown.indexOf('chat');
+    const spans = {};
+    let left = 0;
+    shown.forEach((name, i) => {
+      if (i > chatAt) left += PANE_HANDLE_W;
+      spans[name] = {left, width: paneWidth(name)};
+      left += spans[name].width + (i < chatAt ? PANE_HANDLE_W : 0);
+    });
+    return spans;
+  }
+
+  /**
+   * Which way the pane `name`, dragged by its grip, steps for a
+   * pointer at `x`: -1 once the pointer is left of the middle of the
+   * pane on its left, 1 once it is right of the middle of the pane on
+   * its right, else 0.
+   */
+  function paneStepToward(name, x) {
+    const shown = shownPanes();
+    const spans = paneSpans();
+    const at = shown.indexOf(name);
+    const before = spans[shown[at - 1]];
+    const after = spans[shown[at + 1]];
+    if (before && x < before.left + before.width / 2) return -1;
+    if (after && x > after.left + after.width / 2) return 1;
+    return 0;
+  }
+
+  /** Tell a screen reader where the pane `name` stands now. */
+  function announcePanePlace(name) {
+    ensureNotificationContainer();
+    const shown = shownPanes();
+    document.getElementById('kiss-notification-live-region').textContent =
+      PANE_LABELS[name] +
+      ': place ' +
+      (shown.indexOf(name) + 1) +
+      ' of ' +
+      shown.length;
+  }
+
+  /** A grip is pressed: its drag moves its pane among the others. */
+  function onPaneGripPointerDown(e) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const grip = e.currentTarget;
+    paneMove = {name: grip.dataset.pane, order: paneOrder};
+    grip.focus();
+    grip.classList.add('dragging');
+    document.body.classList.add('pane-moving');
+    document.addEventListener('keydown', onPaneMoveKeyDown, true);
+    capturePointer(grip, e);
+  }
+
+  /**
+   * The pressed grip is dragged: its pane trades places with a
+   * neighbour as soon as the pointer is past the neighbour's middle
+   * (a fast pointer may have passed more than one).
+   */
+  function onPaneGripPointerMove(e) {
+    if (!paneMove) return;
+    for (let i = 1; i < paneOrder.length; i++) {
+      const step = paneStepToward(paneMove.name, e.clientX);
+      if (!step) return;
+      shiftPane(paneMove.name, step);
+    }
+  }
+
+  /**
+   * End the grip's drag.  A drag let go keeps the order the panes
+   * have; one given up (Escape, a lost pointer, a pane gone from the
+   * screen) puts them back, each as wide as it is.
+   *
+   * @param {boolean} keep Whether the grip was let go.
+   */
+  function endPaneMove(keep) {
+    if (!paneMove) return;
+    const {name, order} = paneMove;
+    paneMove = null;
+    document.querySelector('.pane-grip.dragging').classList.remove('dragging');
+    document.body.classList.remove('pane-moving');
+    document.removeEventListener('keydown', onPaneMoveKeyDown, true);
+    if (paneOrder === order) return;
+    if (keep) {
+      storePaneOrder();
+      announcePanePlace(name);
+    } else {
+      paneOrder = order;
+      renderPaneLayout();
+    }
+  }
+
+  function onPaneGripPointerUp() {
+    endPaneMove(true);
+  }
+
+  function onPaneGripPointerCancel() {
+    endPaneMove(false);
+  }
+
+  /** Escape, while a grip is dragged, gives the move up. */
+  function onPaneMoveKeyDown(e) {
+    if (e.key !== 'Escape') return;
+    e.preventDefault();
+    e.stopPropagation();
+    endPaneMove(false);
+  }
+
+  /** The arrow keys move the focused grip's pane one place. */
+  function onPaneGripKeyDown(e) {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    e.preventDefault();
+    const name = e.currentTarget.dataset.pane;
+    if (!shiftPane(name, e.key === 'ArrowLeft' ? -1 : 1)) return;
+    storePaneOrder();
+    announcePanePlace(name);
+  }
+
+  /** A double click on a grip puts the panes back in their first order. */
+  function onPaneGripDblClick() {
+    paneOrder = PANE_NAMES.slice();
+    storePaneOrder();
+    renderPaneLayout();
+  }
+
+  /**
+   * Wire the panes' handles and grips, and read the least widths from
+   * the stylesheet and the user's order and widths from localStorage.
+   * Only the desktop layout displays a handle or a grip, so their
+   * events come from that layout alone.
+   * The layout itself is written by layoutPanes: on the way in and out
+   * of the desktop layout (applyRemoteDesktop), when the content pane
+   * comes or goes (syncContentPaneOpen) and when the window changes
+   * size.
+   */
+  function setupPaneLayout() {
+    paneMins.sidebar = paneMins.meta = cssPxVar('--sidebar-min-w', 10);
+    paneMins.chat = cssPxVar('--chat-min-w', 360);
+    paneMins.content = cssPxVar('--content-min-w', 280);
+    loadPaneLayout();
+    for (const handle of document.querySelectorAll('.pane-handle')) {
+      handle.addEventListener('pointerdown', onPaneHandlePointerDown);
+      handle.addEventListener('pointermove', onPaneHandlePointerMove);
+      handle.addEventListener('pointerup', onPaneHandlePointerUp);
+      handle.addEventListener('pointercancel', onPaneHandlePointerUp);
+      handle.addEventListener('keydown', onPaneHandleKeyDown);
+      handle.addEventListener('dblclick', onPaneHandleDblClick);
+    }
+    for (const grip of document.querySelectorAll('.pane-grip')) {
+      grip.addEventListener('pointerdown', onPaneGripPointerDown);
+      grip.addEventListener('pointermove', onPaneGripPointerMove);
+      grip.addEventListener('pointerup', onPaneGripPointerUp);
+      grip.addEventListener('pointercancel', onPaneGripPointerCancel);
+      grip.addEventListener('keydown', onPaneGripKeyDown);
+      grip.addEventListener('dblclick', onPaneGripDblClick);
+    }
+    window.addEventListener('resize', layoutPanes);
+  }
+  // panelayout-coverage:end
 
   /** A Monaco editor in the content pane re-measures after the split moves. */
   function layoutShownContentEditor() {
@@ -5276,6 +5642,7 @@
    * stacked: the content pane goes away and the chat stays on screen.
    */
   function applySplitLayout() {
+    layoutPanes();
     const active = getTab(activeTabId);
     if (splitLayout()) {
       const area = ensureContentArea();
@@ -6003,9 +6370,6 @@
         fileOpenSeq,
       );
     }
-    // The fold does not outlive the content tabs: the next tab opened,
-    // even in the background, shows the pane.
-    if (!tabs.some(t => t.isContentTab)) storeContentPaneFold(false);
     if (splitLayout() && activeContentTabId === tabId) {
       // Split layout: the content pane moves on to the nearest content
       // tab, or empties (showInContentPane renders the bar).
@@ -8078,11 +8442,7 @@
       // A reload repaints its tab where it is: the user may have moved
       // on to another tab while the reply was on its way.
       const focus = mayFocus && !reloadTab;
-      // In the split layout a file opened to be seen goes through the
-      // pane even when it is the one shown there: the pane may be
-      // folded away or under the task-info panel (showInContentPane).
-      if (focus && splitLayout()) switchToTab(existing.id);
-      else if (shownContentTabId() === existing.id) showContentTab(existing);
+      if (shownContentTabId() === existing.id) showContentTab(existing);
       else if (focus) switchToTab(existing.id);
       return;
     }
@@ -8867,7 +9227,6 @@
     '#send-btn',
     '#stop-btn',
     '#more-btn',
-    '#settings-btn',
     '#theme-btn',
     '#autocommit-btn',
     '.recommendation-step',
@@ -10113,8 +10472,8 @@
   // panel is one more <section> plus its resizer in chat.html: nothing
   // else here names a particular section.
   //
-  // A TABBED section (Explorer · Source Control, Skills · Extensions ·
-  // Plugins, Connectors · Schedule · Spend) has a tab strip
+  // A TABBED section (Apps · Explorer · Source Control, Skills ·
+  // Extensions · Plugins, Connectors · Schedule · Spend) has a tab strip
   // (.meta-tabs, role tablist) under its header.  A tab (.meta-tab)
   // names its pane with aria-controls, and the pane of the picked tab
   // is the one on show (selectMetaTab); the pick persists in
@@ -11010,8 +11369,8 @@
     const pollTab = getTab(chatTargetTabId());
     if (!pollTab || !pollTab.isRunning) return;
     // Each poll may run the daemon's paid update agent: only a panel on
-    // screen polls (not the closed phone drawer, nor the desktop panel
-    // slid off behind a file), or compact mode's Live card, or a
+    // screen polls (not the closed phone drawer), or compact mode's
+    // Live card, or a
     // complex task that goes into compact mode with its first report.
     if (!taskUpdateWanted()) return;
     if (document.visibilityState === 'hidden') return;
@@ -11178,10 +11537,10 @@
 
   /**
    * Start or stop the task-update poll to match taskUpdateWanted: the
-   * docked desktop panel while not slid off, an open mobile
+   * docked desktop panel, an open mobile
    * task-info drawer, compact mode's Live card, or a complex task
-   * waiting for its first report.  Called by applyRemoteDesktop, the drawer toggle,
-   * the desktop panel's slide (setMetaPanelHidden) and
+   * waiting for its first report.  Called by applyRemoteDesktop, the
+   * drawer toggle and
    * syncMetaInfoRunning whenever the answer may have changed.  A timer
    * that ran unconditionally would tick forever in a page that never
    * shows the panel — and would keep every jsdom-hosted page's node
@@ -11257,40 +11616,6 @@
     // The Explorer and Source Control sections in the drawer load (or
     // catch up on task news) once the drawer shows them.
     if (open && !wasOpen) refreshSidebarDataViews(false);
-  }
-
-  /**
-   * Desktop remote page, content pane open: slide the task-info panel
-   * off the window's right edge (a click in the content pane) or bring
-   * it back (the drawer tab).  `hidden` is a no-op without a content
-   * pane: the panel is docked beside the chat then, never hidden.
-   *
-   * @param {boolean} hidden True to slide the panel away.
-   */
-  function setMetaPanelHidden(hidden) {
-    if (!metaPanel) return;
-    hidden = !!hidden && document.body.classList.contains('content-pane-open');
-    // Unchanged: leave `inert` alone (the phone drawer sets its own).
-    if (document.body.classList.contains('meta-hidden') === hidden) return;
-    // (A sub panel that fills the window: as in setMetaDrawerOpen.)
-    if (window.PanelExpand) window.PanelExpand.close(metaPanel);
-    document.body.classList.toggle('meta-hidden', hidden);
-    // Off screen, the panel's controls leave the keyboard tab order.
-    if (typeof metaPanel.toggleAttribute === 'function') {
-      metaPanel.toggleAttribute('inert', hidden);
-    }
-    const drawer = document.getElementById('meta-drawer');
-    if (drawer) {
-      drawer.setAttribute('aria-expanded', hidden ? 'false' : 'true');
-      // Keyboard focus follows the control that is left: the drawer
-      // once the panel (and its close button) is inert, the panel's
-      // close button once the drawer has faded out.
-      const ae = document.activeElement;
-      if (hidden && ae && metaPanel.contains(ae)) drawer.focus();
-      else if (!hidden && ae === drawer && metaCloseBtn) metaCloseBtn.focus();
-    }
-    syncMetaInfoPolling();
-    if (!hidden) refreshSidebarDataViews(false);
   }
 
   /**
@@ -16331,11 +16656,12 @@
   // ---- Workspace views: the Explorer and Source Control tabs ----
   //
   // The remote webapp's task-info panel carries a collapsible section
-  // for the workspace, Explorer · Source Control, with a tab for each
-  // of its two views: Explorer (the file tree, listDir -> dirListing)
-  // and Source Control (gitStatus -> "Changes", gitLog -> commit
-  // "Graph").  The section starts `hidden` in chat.html;
-  // setupWorkspaceViews lifts that.
+  // for the workspace, Apps · Explorer · Source Control.  Its first
+  // tab, Apps, is a grid of buttons in chat.html that asks the daemon
+  // for nothing; the other two are the workspace's views: Explorer
+  // (the file tree, listDir -> dirListing) and Source Control
+  // (gitStatus -> "Changes", gitLog -> commit "Graph").  The section
+  // starts `hidden` in chat.html; setupWorkspaceViews lifts that.
   const workspaceSection = document.getElementById('meta-explorer');
   const explorerPane = document.getElementById('meta-explorer-pane');
   const scmPane = document.getElementById('meta-scm-pane');
@@ -16474,15 +16800,16 @@
   }
 
   /**
-   * Whether the task-info panel is on screen: docked and not slid
-   * behind the drawer on the desktop remote page, the open drawer on
+   * Whether the task-info panel is on screen: always on the desktop
+   * remote page, where it is a pane of its own; the open drawer on
    * the phone remote page.
    */
   function metaPanelIsOpen() {
     if (!metaPanel) return false;
-    if (document.body.classList.contains('remote-desktop'))
-      return !document.body.classList.contains('meta-hidden');
-    return metaPanel.classList.contains('open');
+    return (
+      document.body.classList.contains('remote-desktop') ||
+      metaPanel.classList.contains('open')
+    );
   }
 
   /**
@@ -18006,8 +18333,8 @@
     if (scmPairComplete()) renderScmGraph();
   }
 
-  // The badge of the Explorer · Source Control header counts the
-  // working tree's modified files, whichever of the two tabs is on
+  // The badge of the Apps · Explorer · Source Control header counts
+  // the working tree's modified files, whichever of the tabs is on
   // show, so it follows the files as they change: while the
   // page is visible and the daemon connected, the workspace's status
   // is asked for every SCM_BADGE_POLL_MS (the log, which only moves
@@ -18116,8 +18443,8 @@
 
   /**
    * Show the number of uncommitted files on the Changes row and on the
-   * header of the Explorer · Source Control section (so it reads while
-   * the section is folded or shows the Explorer).
+   * header of the Apps · Explorer · Source Control section (so it reads
+   * while the section is folded or shows another tab).
    *
    * @param {number} total The count; 0 clears both.
    */
@@ -22314,17 +22641,24 @@
    *
    * @param {string} id A project's id, '' for no project.
    * @param {string} key The sound's project setting: `send_sound`
-   *     ("Play message sent sound") or `finish_sound` ("Play chat
-   *     finished sound").
-   * @returns {boolean|undefined} The project's own choice for that
-   *     sound, which it stores when it differs from the browser's; for
-   *     a project saved when one box stood for both sounds, the choice
-   *     it stored then (`victory_sound`); undefined for no project and
-   *     for a project that leaves the sound alone.
+   *     ("Message sent") or `finish_sound` ("Chat finished").
+   * @returns {{on: (boolean|undefined), id: (string|undefined),
+   *     volume: (number|undefined)}} The project's own choices for
+   *     that sound, each of which it stores when it differs from the
+   *     browser's: whether it sounds (`on`; for a project saved when
+   *     one box stood for both sounds, the choice it stored then,
+   *     `victory_sound`), which sound it is (`id`) and how loud, from
+   *     0 to 1 (`volume`).  Each is undefined for no project and for
+   *     a project that leaves it alone.
    */
   function projectSound(id, key) {
-    const own = projectSetting(id, key);
-    return own === undefined ? projectSetting(id, 'victory_sound') : own;
+    const on = projectSetting(id, key);
+    const percent = projectSetting(id, 'sound_volume');
+    return {
+      on: on === undefined ? projectSetting(id, 'victory_sound') : on,
+      id: projectSetting(id, key + '_choice'),
+      volume: percent === undefined ? undefined : percent / 100,
+    };
   }
 
   /**
@@ -22334,24 +22668,40 @@
    * page has the tab the task was launched from.
    *
    * @param {string|undefined} chatId The finished task's chat.
-   * @returns {boolean|undefined} The project's "Play chat finished
-   *     sound", as projectSound.
+   * @returns {object} The project's "Chat finished", as projectSound.
    */
   function projectChatSounds(chatId) {
     return projectSound(chatProjects.get(chatId) || '', 'finish_sound');
   }
 
   /**
-   * What the project of *tab*'s chat says about a chat sound:
-   * `send_sound` for a message sent from the tab, `finish_sound` for
-   * a question asked in it.
+   * The project that has its say on what sounds and what is told for
+   * *tab*: the one of the chat the tab stands for.  A sub-agent's tab
+   * stands for the chat of the user's task it works for, which waits
+   * with it for the answer to what it asks.  A chat whose tasks go to
+   * a registered machine is in no project of this daemon, whatever
+   * project was picked in the tab before the machine: a task sent
+   * there names none (sendMessage).
    *
-   * @param {object} tab A chat tab.
+   * @param {object} tab A chat tab, or a sub-agent's.
+   * @returns {string} The project's id, '' for none.
+   */
+  function tabNoticeProject(tab) {
+    const chat = rootTabOf(tab);
+    return tabMachine(chat.id) ? '' : tabProjectId(chat);
+  }
+
+  /**
+   * What the project of *tab* (tabNoticeProject) says about a chat
+   * sound: `send_sound` for a message sent from the tab,
+   * `finish_sound` for a question asked in it.
+   *
+   * @param {object} tab A chat tab, or a sub-agent's.
    * @param {string} key As for projectSound.
-   * @returns {boolean|undefined} As projectSound.
+   * @returns {object} As projectSound.
    */
   function tabChatSounds(tab, key) {
-    return projectSound(tabProjectId(tab), key);
+    return projectSound(tabNoticeProject(tab), key);
   }
   // chatsound-coverage:end
 
@@ -22622,6 +22972,10 @@
           api: api,
           wirePickField: wirePickField,
           dressSecretInput: dressSecretInput,
+          sounds: chatSoundLists(),
+          previewSound: previewChatSound,
+          desktopNoticeNote: desktopNoticeNote,
+          askDesktopNotices: askDesktopNotices,
           // @@singularity:projects-share-text@@
           close: closeProjectsTab,
         },
@@ -22634,30 +22988,28 @@
 
   /**
    * The Projects page is done with (its new project was saved, or
-   * cancelled): close its tab and take the content window off the
-   * screen.  Split layout: the content pane is folded away, the other
-   * content tabs still open in it.  Stacked: the chat comes back.
+   * cancelled): close its tab.  Split layout: the content pane moves
+   * on to another content tab, or leaves the window with its last one
+   * (closeTab).  Stacked: the chat comes back.
    */
   function closeProjectsTab() {
     closeTab(projectsTab().id);
-    if (splitLayout()) setContentPaneHidden(true);
-    else switchToTab(chatTargetTabId());
+    if (!splitLayout()) switchToTab(chatTargetTabId());
   }
 
   /**
    * Repaint the Projects page, if its tab is open: the daemon's
    * projects over this daemon's settings and key values, with this
-   * browser's choice for each of the two chat sounds standing in for
-   * the two settings the daemon does not hold.
+   * browser's choices for the chat sounds and the notices of the
+   * chats (browserChatChoices) standing in for the settings the
+   * daemon does not hold.
    */
   function paintProjectsPage() {
     const tab = projectsTab();
     if (!tab) return;
     tab.projectsView.update({
       projects: projects,
-      config: Object.assign({}, productConfig, {
-        send_sound: chatSoundEnabled(SEND_SOUND_KEY),
-        finish_sound: chatSoundEnabled(FINISH_SOUND_KEY),
+      config: Object.assign({}, productConfig, browserChatChoices(), {
         // The folder and the model of the Settings sheet, by the
         // names a project stores its own under: a panel shows them
         // for a project that has none of its own.
@@ -22725,7 +23077,7 @@
    * Wire the Explorer and Source Control views of the task-info
    * panel.  A view (re)loads when its section is expanded and when
    * its tab is picked; the loads that follow the panel coming back on
-   * screen are triggered by setMetaPanelHidden and setMetaDrawerOpen.
+   * screen are triggered by setMetaDrawerOpen.
    */
   function setupWorkspaceViews() {
     if (workspaceSection) {
@@ -30970,8 +31322,9 @@
   // user chose for each, its box in the Settings sheet's "Sounds", the
   // volume, and the "received" clips the browser would not sound yet.
   // This block says when, and hands on what the project of the chat
-  // says about the sound, which overrides the box.  A page without
-  // that script makes no sound.
+  // says about the sound (its box, which sound, how loud), which
+  // overrides this browser's.  A page without that script makes no
+  // sound.
   // The key of each of the two sounds in KissSounds: its kind.
   const SEND_SOUND_KEY = 'send';
   const FINISH_SOUND_KEY = 'receive';
@@ -30992,9 +31345,9 @@
    * Play the "sent" clip once for a message the composer just handed
    * to the daemon.
    *
-   * @param {boolean|undefined} ofProject What the project's own
-   *     setting says about that sound (projectSound); undefined when
-   *     no project has a say, and the box of this browser decides.
+   * @param {object} ofProject What the project of the chat says
+   *     about that sound (projectSound); where it has no say, this
+   *     browser's choice decides.
    */
   function playSendSound(ofProject) {
     if (window.KissSounds) window.KissSounds.play(SEND_SOUND_KEY, ofProject);
@@ -31004,7 +31357,7 @@
    * Play the "received" clip once, for a task that finished or a
    * question it asks.
    *
-   * @param {boolean|undefined} ofProject As for playSendSound.
+   * @param {object} ofProject As for playSendSound.
    */
   function playReceiveSound(ofProject) {
     if (window.KissSounds) window.KissSounds.play(FINISH_SOUND_KEY, ofProject);
@@ -31051,7 +31404,538 @@
       )
     );
   }
+  // chatsound-coverage:end
 
+  // The notifications of the system that the notices of the chats
+  // (below) add for a user who is away from the window, and what the
+  // line under their box, "Also notify on the desktop", says of the
+  // browser.  This part needs what jsdom has none of, the browser's
+  // own Notification and its Web Locks: the suites of test/ run it up
+  // to the first line that asks for one of them, and
+  // src/kiss/tests/webapp/test_chat_sounds_live.py runs the rest in a
+  // browser.  It stands before the notices: they read their boxes as
+  // the page loads, and that line with them (renderNoticeChoices).
+  // What the line says for each answer of the browser.
+  const DESKTOP_NOTICE_ANSWERS = {
+    granted: 'The browser allows this site to notify you.',
+    denied:
+      'The browser blocks the notifications of this site: allow them in ' +
+      'its site settings.',
+    default:
+      'The browser has not been told whether this site may notify you: ' +
+      'tick the box again to be asked.',
+  };
+
+  /**
+   * What the line under an "Also notify on the desktop" box says, in
+   * the Settings sheet as in a project's panel: that the browser has
+   * no notifications of the system, or, under a ticked box, what the
+   * browser answered when asked whether this site may notify.
+   *
+   * @param {boolean} on Whether the box is ticked.
+   * @returns {string} The line; '' for nothing to say.
+   */
+  function desktopNoticeNote(on) {
+    if (!window.Notification)
+      return 'This browser has no notifications of the system.';
+    return on ? DESKTOP_NOTICE_ANSWERS[window.Notification.permission] : '';
+  }
+
+  /**
+   * Have the browser ask whether this site may notify, for a box
+   * "Also notify on the desktop" that was just ticked, in the
+   * Settings sheet or in a project's panel; the lines under those
+   * boxes then say what it answered (a browser asks once: later it
+   * repeats the answer it was given).  A browser that has no
+   * notifications of the system has nothing to ask: a project's box
+   * can be ticked there, for the other browsers that show its chats.
+   */
+  function askDesktopNotices() {
+    if (!window.Notification) return;
+    Promise.resolve(window.Notification.requestPermission()).then(
+      renderNoticeChoices,
+      renderNoticeChoices,
+    );
+  }
+
+  /**
+   * Whether the browser lets this site show notifications of the
+   * system.
+   *
+   * @returns {boolean} False also in a browser that has none.
+   */
+  function desktopNoticesGranted() {
+    return (
+      !!window.Notification && window.Notification.permission === 'granted'
+    );
+  }
+
+  // The pages of one browser all hear of what is told, and one of
+  // them at most has the focus.  That one holds a lock of the browser
+  // for as long (Web Locks: the browser frees it when the page goes),
+  // named FOCUS_LOCK and a part of the page's own, so that a page in
+  // the background knows its user is at another page of the app.
+  const FOCUS_LOCK = 'kiss-page-in-focus:';
+  const focusLock = FOCUS_LOCK + Math.random().toString(36).slice(2);
+
+  /**
+   * Hold this page's focus lock from now until its window loses the
+   * focus.  A browser that refuses the lock (an opaque origin) leaves
+   * the page without one, as one that has no Web Locks.
+   */
+  function holdFocusLock() {
+    navigator.locks
+      .request(focusLock, () => {
+        // The focus may have left while the browser granted the lock.
+        if (!document.hasFocus()) return undefined;
+        return new Promise(resolve => {
+          window.addEventListener('blur', resolve, {once: true});
+        });
+      })
+      .catch(() => {});
+  }
+
+  if (navigator.locks) {
+    window.addEventListener('focus', holdFocusLock);
+    if (document.hasFocus()) holdFocusLock();
+  }
+
+  /**
+   * Run *tell* unless another page of this browser has the focus:
+   * its user is there, and that page tells them.  Where nothing is
+   * known of the other pages (no Web Locks, as in an old browser or
+   * on a page that is not served securely, or the browser refuses to
+   * say), *tell* runs.
+   *
+   * @param {function(): void} tell Tells the user, who is away from
+   *     this page.
+   * @param {function(): void=} untold Runs instead of *tell* where
+   *     another page tells them.
+   */
+  function unlessFocusedElsewhere(tell, untold) {
+    if (!navigator.locks) {
+      tell();
+      return;
+    }
+    navigator.locks.query().then(
+      state => {
+        const elsewhere = state.held.some(
+          lock => lock.name.startsWith(FOCUS_LOCK) && lock.name !== focusLock,
+        );
+        if (!elsewhere) tell();
+        else if (untold) untold();
+      },
+      () => tell(),
+    );
+  }
+
+  // A user who is at no page of the browser is told once of what a
+  // chat did, though every page hears of it: each asks the browser
+  // for the lock of that finish or question (Web Locks: NOTICE_LOCK,
+  // then what every page calls it alike), and the one page that is
+  // given it tells.  It keeps the lock for NOTICE_CLAIM_MS, in which
+  // the other pages hear of the same and find it taken; the browser
+  // frees the lock of a page that goes.  What the pages call it is
+  // the daemon's word for it (notifyOfChat); of a finish or a
+  // question an older daemon gave none, every page tells.
+  const NOTICE_LOCK = 'kiss-chat-notice:';
+  const NOTICE_CLAIM_MS = 10000;
+
+  /**
+   * Run *tell* unless another page of this browser tells of the same
+   * *event* (NOTICE_LOCK).  Where the pages have nothing to agree by
+   * (no Web Locks, or an event without a name), or the browser
+   * refuses the lock, *tell* runs.
+   *
+   * @param {string} event The event, named alike by every page that
+   *     hears of it; '' for one that has no name.
+   * @param {function(): void} tell Tells the user; it does not throw.
+   */
+  function unlessToldElsewhere(event, tell) {
+    if (!navigator.locks || !event) {
+      tell();
+      return;
+    }
+    navigator.locks
+      .request(NOTICE_LOCK + event, {ifAvailable: true}, lock => {
+        if (!lock) return undefined;
+        tell();
+        return new Promise(resolve => setTimeout(resolve, NOTICE_CLAIM_MS));
+      })
+      .catch(tell);
+  }
+
+  /**
+   * Show a notification of the system for what the chat of *tab* did,
+   * while the user is away from this window (it is hidden, or another
+   * one has the focus), the browser allows it, and the user is at no
+   * other page of this browser: every page hears of the chat, and the
+   * one they are at tells them (notifyOfChat).  Of the pages of a
+   * user who is at none, one shows it (unlessToldElsewhere).
+   *
+   * @param {object} tab The chat's tab.
+   * @param {string} title What the chat did.
+   * @param {string} text The chat, and what more there is to tell.
+   * @param {(string|number|undefined)} which Which finish or
+   *     question of the chat it is, in the daemon's word
+   *     (notifyOfChat); nothing where the daemon gave none.
+   */
+  function notifyOnDesktop(tab, title, text, which) {
+    if (!document.hidden && document.hasFocus()) return;
+    if (!desktopNoticesGranted()) return;
+    unlessFocusedElsewhere(() =>
+      unlessToldElsewhere(which ? tab.id + ':' + which : '', () =>
+        showChatDesktopNotice(tab, title, text),
+      ),
+    );
+  }
+
+  /**
+   * Show the notification of the system for what the chat of *tab*
+   * did.  The system keeps one per chat (`tag`), its latest; a press
+   * on it brings this window forward and shows the chat.  A browser
+   * that takes no notification from a page (Chrome on Android) shows
+   * none.
+   *
+   * @param {object} tab The chat's tab.
+   * @param {string} title What the chat did.
+   * @param {string} text The chat, and what more there is to tell.
+   */
+  function showChatDesktopNotice(tab, title, text) {
+    try {
+      const notice = new window.Notification(title, {
+        body: text,
+        tag: 'kiss-chat-' + tab.id,
+        // The sound is the page's own (playReceiveSound): the one the
+        // user chose, at their volume, or none.
+        silent: true,
+      });
+      notice.onclick = () => {
+        window.focus();
+        switchToTab(tab.id);
+        notice.close();
+      };
+    } catch (_e) {}
+  }
+
+  // chatsound-coverage:start
+  // The notices of the chats.  A chat that finishes (`task_done`; one
+  // that fails, `task_error`, is told as such) or asks a question
+  // (`askUser`) is told to the user of this page when it would sound
+  // (above): a notice in the corner of the window where the page's
+  // notifications stack, with a button that shows the chat, unless
+  // the chat is the one on screen; and a notification of the system
+  // while the window is hidden or another one has the focus, where
+  // the user asked for those and the browser allows them.  A chat
+  // that asks a question is on screen when it is told (`askUser`
+  // brings it forward): its Question panel is its notice in the
+  // window, and the system's is the one it adds.  What is
+  // told is this browser's to choose, in the Settings sheet's
+  // "Notifications" (localStorage; same-origin pages follow each
+  // other through the `storage` event), and the chat's project's
+  // where it says otherwise (the "Notifications" of its panel,
+  // media/projects.js).
+  // The boxes of "Notifications", each under the project setting that
+  // overrides it: the box's id, where the browser keeps the choice
+  // ('on' or 'off'), and what a browser that has made none does.
+  const NOTICE_CHOICES = {
+    notify_finished: {
+      box: 'cfg-notify-finished',
+      key: 'kissNotifyFinished',
+      initial: true,
+    },
+    notify_question: {
+      box: 'cfg-notify-question',
+      key: 'kissNotifyQuestion',
+      initial: true,
+    },
+    // @@singularity:notice-choice-messages@@
+    notify_desktop: {
+      box: 'cfg-notify-desktop',
+      key: 'kissDesktopNotices',
+      initial: false,
+    },
+  };
+  // What the boxes say.  Kept here, so that a page that cannot use
+  // its storage still does what its user chose.
+  const noticeChoices = {};
+  // What a chat tells of: the box that says whether it does, and the
+  // title and the severity of its notice.  A chat that failed has
+  // finished: its box is that one.
+  const CHAT_NOTICES = {
+    finished: {
+      setting: 'notify_finished',
+      title: 'Chat finished',
+      severity: 'info',
+    },
+    failed: {
+      setting: 'notify_finished',
+      title: 'Chat failed',
+      severity: 'warning',
+    },
+    question: {
+      setting: 'notify_question',
+      title: 'Chat asks a question',
+      severity: 'info',
+    },
+  };
+  // How much of a text a notice shows.
+  const NOTICE_CHARS = 140;
+
+  /**
+   * Show what the boxes of "Notifications" say and, under "Also
+   * notify on the desktop", what the browser says about notifications
+   * of the system.  That box is of no use in a browser that has none.
+   * The panels of the Projects page show the same where their project
+   * has no say (browserChatChoices), and the browser's answer too:
+   * they are painted again.
+   */
+  function renderNoticeChoices() {
+    for (const setting of Object.keys(NOTICE_CHOICES))
+      document.getElementById(NOTICE_CHOICES[setting].box).checked =
+        noticeChoices[setting];
+    document.getElementById('cfg-notify-desktop').disabled =
+      !window.Notification;
+    const status = document.getElementById('cfg-notify-desktop-status');
+    status.textContent = desktopNoticeNote(noticeChoices.notify_desktop);
+    status.hidden = !status.textContent;
+    paintProjectsPage();
+  }
+
+  /**
+   * Read the boxes of "Notifications" from the browser's storage and
+   * show them.  Also the page's `storage` listener: whichever key
+   * another page of the profile changed, all are read again.
+   */
+  function loadNoticeChoices() {
+    for (const setting of Object.keys(NOTICE_CHOICES)) {
+      const choice = NOTICE_CHOICES[setting];
+      let stored = null;
+      try {
+        stored = window.localStorage.getItem(choice.key);
+      } catch (_e) {}
+      noticeChoices[setting] =
+        stored === 'on' || (stored !== 'off' && choice.initial);
+    }
+    renderNoticeChoices();
+  }
+
+  /**
+   * Keep the choice the user just made in a box of "Notifications".
+   * "Also notify on the desktop", ticked, has the browser ask whether
+   * this site may notify (askDesktopNotices).
+   *
+   * @param {string} setting The box, as NOTICE_CHOICES names it.
+   * @param {boolean} on Whether it is ticked.
+   */
+  function storeNoticeChoice(setting, on) {
+    noticeChoices[setting] = on;
+    try {
+      window.localStorage.setItem(
+        NOTICE_CHOICES[setting].key,
+        on ? 'on' : 'off',
+      );
+    } catch (_e) {}
+    renderNoticeChoices();
+    if (setting === 'notify_desktop' && on) askDesktopNotices();
+  }
+
+  for (const setting of Object.keys(NOTICE_CHOICES)) {
+    const box = document.getElementById(NOTICE_CHOICES[setting].box);
+    box.addEventListener('change', () =>
+      storeNoticeChoice(setting, box.checked),
+    );
+  }
+  window.addEventListener('storage', loadNoticeChoices);
+  // The user may have changed the browser's answer in its site
+  // settings since: the line under "Also notify on the desktop" is
+  // read again whenever the subpanel is unfolded.
+  document
+    .getElementById('notifications-toggle')
+    .addEventListener('click', renderNoticeChoices);
+  loadNoticeChoices();
+
+  /**
+   * Whether the chats of project *id* tell their user of something:
+   * the project's own choice where it has one, else this browser's.
+   *
+   * @param {string} id A project's id, '' for no project.
+   * @param {string} setting `notify_finished`, `notify_question` or
+   *     `notify_desktop`.
+   * @returns {boolean} True when they do.
+   */
+  function chatNoticeChoice(id, setting) {
+    const own = projectSetting(id, setting);
+    return own === undefined ? noticeChoices[setting] : own;
+  }
+
+  /**
+   * How *text* begins: its first NOTICE_CHARS characters, and an
+   * ellipsis when it has more.  A character is what a user reads as
+   * one (an emoji of several code points, a letter with its accents),
+   * so that none is cut in two; a browser that cannot tell where one
+   * ends (no Intl.Segmenter) counts code points.
+   *
+   * @param {string} text The text.
+   * @returns {string} Its beginning.
+   */
+  function noticeBeginning(text) {
+    const chars = Intl.Segmenter
+      ? Array.from(
+          new Intl.Segmenter(undefined, {granularity: 'grapheme'}).segment(
+            text,
+          ),
+          part => part.segment,
+        )
+      : Array.from(text);
+    return chars.length > NOTICE_CHARS
+      ? chars.slice(0, NOTICE_CHARS).join('') + '\u2026'
+      : text;
+  }
+
+  /**
+   * Tell the user of this page what the chat of *tab* did, when its
+   * project, else this browser, has that told: a notice among the
+   * page's notifications unless the chat is the one on screen, which
+   * names the chat and goes away by itself, with a button that shows
+   * the chat; and, where "Also notify on the desktop" is ticked, a
+   * notification of the system for a user who is away from the window
+   * (notifyOnDesktop).  A chat has one notice: its latest.
+   *
+   * @param {object} tab The chat's tab.
+   * @param {string} projectId The chat's project, '' for none.
+   * @param {string} what What the chat did: a key of CHAT_NOTICES.
+   * @param {string} detail What more there is to tell: the question
+   *     asked; '' for nothing.
+   * @param {(string|number|undefined)} which Which finish or question
+   *     of the chat it is, in the daemon's word, the same in every
+   *     page that hears of it: when the task ended, the question's
+   *     id.  An older daemon says neither.
+   */
+  function notifyOfChat(tab, projectId, what, detail, which) {
+    const notice = CHAT_NOTICES[what];
+    if (!chatNoticeChoice(projectId, notice.setting)) return;
+    const text = noticeBeginning(
+      detail ? tab.title + ': ' + detail : tab.title,
+    );
+    if (tab.id !== activeTabId)
+      showNotification({
+        id: 'chat-notice-' + tab.id,
+        severity: notice.severity,
+        title: notice.title,
+        message: text,
+        sticky: false,
+        actions: [{label: 'Show chat', onClick: () => switchToTab(tab.id)}],
+      });
+    if (chatNoticeChoice(projectId, 'notify_desktop'))
+      notifyOnDesktop(tab, notice.title, text, which);
+  }
+
+  /**
+   * Whether the end *ev* of a task is the end of the user's own task,
+   * the one that sounds and is told: not a sub-agent's, which is a
+   * step of its parent's task (the daemon's `subagent`, or the tab's
+   * own word: isUsersTaskTab), not the copy sent to a tab that views
+   * the task under another id (`viewer`), and not the end of a run
+   * that cron started (`cron`).
+   *
+   * @param {object} ev A `task_done` or a `task_error`.
+   * @returns {boolean} True for the user's own task.
+   */
+  function isUsersTaskEnd(ev) {
+    return !ev.subagent && !ev.viewer && !ev.cron && isUsersTaskTab(ev.tabId);
+  }
+
+  /**
+   * Tell the user that the task whose end is *ev* finished or failed
+   * (notifyOfChat), when this page has the tab it ran in: a notice
+   * names a tab, which its button shows.
+   *
+   * @param {object} ev The end of the user's own task (isUsersTaskEnd).
+   * @param {string} what 'finished' or 'failed'.
+   */
+  function notifyChatEnded(ev, what) {
+    const tab = getTab(ev.tabId !== undefined ? ev.tabId : activeTabId);
+    if (tab)
+      notifyOfChat(tab, chatProjects.get(ev.chatId) || '', what, '', ev.endTs);
+  }
+
+  // What a project's panel (media/projects.js) is given of the above:
+  // this browser's choice for each chat sound and each notice, which
+  // the panel shows where its project has no say and which Save tells
+  // from the project's own (a project keeps what differs); the sounds
+  // there are to choose from; and a way to hear one.
+  // The kind (KissSounds) of each chat sound, by the project setting
+  // of its box.
+  const CHAT_SOUND_KINDS = {
+    send_sound: SEND_SOUND_KEY,
+    finish_sound: FINISH_SOUND_KEY,
+  };
+
+  /**
+   * The sounds there are to choose from for each chat sound.
+   *
+   * @returns {Object<string, Array<Array<string>>>} By the project
+   *     setting of the sound's box, each sound as [id, name]; none on
+   *     a page without media/kissSounds.js.
+   */
+  function chatSoundLists() {
+    const sounds = window.KissSounds;
+    const lists = {};
+    for (const setting of Object.keys(CHAT_SOUND_KINDS))
+      lists[setting] = sounds ? sounds.sounds(CHAT_SOUND_KINDS[setting]) : [];
+    return lists;
+  }
+
+  /**
+   * Play a sound of a chat sound once: the button of its row in a
+   * project's panel.
+   *
+   * @param {string} setting The project setting of the sound's box.
+   * @param {string} id The sound, one of that sound's list.
+   * @param {number} percent How loud, from 0 to 100.
+   */
+  function previewChatSound(setting, id, percent) {
+    if (window.KissSounds)
+      window.KissSounds.preview(CHAT_SOUND_KINDS[setting], id, percent / 100);
+  }
+
+  /**
+   * This browser's choices for the chat sounds and for the notices of
+   * the chats, under the project settings that override them.
+   *
+   * @returns {object} Whether each sound plays (`send_sound`,
+   *     `finish_sound`), which one (`send_sound_choice`,
+   *     `finish_sound_choice`; '' on a page without
+   *     media/kissSounds.js) and how loud, in percent
+   *     (`sound_volume`); and what the boxes of "Notifications" say
+   *     (`notify_finished`, `notify_question`, `notify_desktop`).
+   */
+  function browserChatChoices() {
+    const sounds = window.KissSounds;
+    const choices = {
+      sound_volume: sounds ? Math.round(sounds.level() * 100) : 100,
+      notify_finished: noticeChoices.notify_finished,
+      notify_question: noticeChoices.notify_question,
+      notify_desktop: noticeChoices.notify_desktop,
+    };
+    for (const setting of Object.keys(CHAT_SOUND_KINDS)) {
+      const kind = CHAT_SOUND_KINDS[setting];
+      choices[setting] = chatSoundEnabled(kind);
+      choices[setting + '_choice'] = sounds ? sounds.choice(kind) : '';
+    }
+    return choices;
+  }
+
+  // The Projects page shows these choices: it is painted again when
+  // one of the Settings sheet's "Sounds" changes (media/kissSounds.js
+  // has taken the change by then: its listeners are on the controls
+  // themselves), as it is for the boxes of "Notifications" and for a
+  // change made in another page of the browser (renderNoticeChoices).
+  for (const type of ['input', 'change'])
+    document
+      .getElementById('sounds-body')
+      .addEventListener(type, paintProjectsPage);
   // @@singularity:userchat-notices@@
   // chatsound-coverage:end
 
@@ -32076,8 +32960,9 @@
           }
         }
         // runstart-coverage:start
-        // A task that just STARTED in a chat tab gives the run the
-        // window (showChatForRun). Not a tab catching up on a run
+        // A task that just STARTED in a chat tab has the side panel's
+        // sections arranged for the run (showMetaSectionsForRun: Task
+        // Info expanded, the rest collapsed). Not a tab catching up on a run
         // already going — the daemon marks those `attached` (a
         // reload's replay, a history open: server.py
         // _broadcast_viewer_running) — not a repeated running status,
@@ -32212,7 +33097,7 @@
         // After the switch: the phone's composer follows the chat on screen.
         syncMobileInputDrawer();
         // runstart-coverage:start
-        if (justStarted && evTab.id === activeTabId) showChatForRun();
+        if (justStarted && evTab.id === activeTabId) showMetaSectionsForRun();
         // runstart-coverage:end
         break;
       }
@@ -32747,10 +33632,9 @@
         syncAskComposer();
         renderTabBar();
         // A new question brings its tab forward: the tab strip switches
-        // to it.  The Question panel itself is the only notice: no toast
-        // and no native notification.  Unlike focusFinishedTab this
-        // ignores userInteractedSinceSubmit: the agent is blocked until
-        // the user answers, so the question is where they need to be.
+        // to it.  Unlike focusFinishedTab this ignores
+        // userInteractedSinceSubmit: the agent is blocked until the
+        // user answers, so the question is where they need to be.
         // chatsound-coverage:start
         // It also sounds like a message received, once: a question the
         // daemon sends again (above) or this client was answering
@@ -32758,11 +33642,26 @@
         // further tab of this page was heard with the first.  The
         // question is the finished chat's clip and goes by its box: the
         // task has stopped, and waits for the user.
-        if (!knownQuestion && !askOpenInAnotherTab(askTab))
-          playReceiveSound(tabChatSounds(askTab, 'finish_sound'));
+        const askedAnew = !knownQuestion && !askOpenInAnotherTab(askTab);
+        if (askedAnew) playReceiveSound(tabChatSounds(askTab, 'finish_sound'));
         // chatsound-coverage:end
         // @@singularity:ask-other-user@@
         if (!knownQuestion && askTab.id !== activeTabId) switchToTab(askTab.id);
+        // chatsound-coverage:start
+        // The question that sounded is told too (notifyOfChat).  Its
+        // chat is on screen by now, and the Question panel there is
+        // the whole notice of the window: no notice is stacked over
+        // it.  What is left to tell is for a user who is away from the
+        // window, by the notification of the system.
+        if (askedAnew)
+          notifyOfChat(
+            askTab,
+            tabNoticeProject(askTab),
+            'question',
+            askQuestion,
+            askQuestionId,
+          );
+        // chatsound-coverage:end
         break;
       }
       case 'askUserDone': {
@@ -33568,9 +34467,13 @@
         // to the tab that launched it, which reaches every page, and a copy,
         // marked `viewer`, to each tab showing the task under another
         // id.  A copy ends that tab's task like any end, in silence.
-        // A cron-launched run (`cron`) ends in silence as well.
-        if (!ev.subagent && !ev.viewer && !ev.cron && isUsersTaskTab(ev.tabId))
+        // A cron-launched run (`cron`) ends in silence as well.  The
+        // end that sounds is told too (notifyChatEnded), as the tab
+        // shows it: a task that says it did not succeed has failed.
+        if (isUsersTaskEnd(ev)) {
           playReceiveSound(projectChatSounds(ev.chatId));
+          notifyChatEnded(ev, ev.success === false ? 'failed' : 'finished');
+        }
         // chatsound-coverage:end
         // The task may have registered a machine (`/machine add`):
         // the chat header's drop-down lists it (the report is cached
@@ -33602,6 +34505,15 @@
         // A task that failed or was stopped is over too: its tab shows
         // the time it ran, and the failure dot says how it ended.
         finishTabTask(ev, endedTaskTime(ev), true);
+        // chatsound-coverage:start
+        // A task of the user's that failed is told, in silence (the
+        // "received" clip is for one that finished).  One the user
+        // stopped is no news to them, and one that a shutdown of the
+        // daemon interrupted ends with every other task of the
+        // daemon: that is not told chat by chat.
+        if (t === 'task_error' && isUsersTaskEnd(ev))
+          notifyChatEnded(ev, 'failed');
+        // chatsound-coverage:end
         break;
       }
       case 'new_tab': {
@@ -36233,13 +37145,7 @@
     if (menuBtn) {
       menuBtn.addEventListener('click', toggleHistorySidebar);
     }
-    const newChatBtn = document.getElementById('new-chat-btn');
-    if (newChatBtn) {
-      newChatBtn.addEventListener('click', () => {
-        openNewChat();
-        showMobileNewChatComposer();
-      });
-    }
+    bindButton('new-chat-btn', onNewChatClick);
     // The "..." overflow menu: Inject promptlet, the voice trigger,
     // save chat, attach files and the iPhone Home Screen item live
     // here.
@@ -36296,21 +37202,23 @@
         }
       });
     }
-    // The strip under the Chats list, then the one under the task-info
+    // The rows over the Chats list and the strip under it, then the
+    // tiles of the task-info panel's Apps tab and the strip under that
     // panel.
-    bindStripButton('theme-btn', toggleRemoteTheme);
-    bindStripButton('contrast-btn', toggleRemoteContrast);
-    bindStripButton('theme-auto-btn', toggleAutoRemoteTheme);
+    bindButton('new-chat-row', onNewChatRowClick);
+    bindButton('settings-row', onSettingsRowClick);
+    bindButton('theme-btn', toggleRemoteTheme);
+    bindButton('contrast-btn', toggleRemoteContrast);
+    bindButton('theme-auto-btn', toggleAutoRemoteTheme);
     document
       .querySelectorAll('.sidebar-tool-btn[data-font-step]')
       .forEach(btn => btn.addEventListener('click', onFontStepClick));
-    bindStripButton('settings-btn', onSettingsClick);
-    bindStripButton('terminal-btn', onTerminalClick);
-    bindStripButton('browser-btn', onBrowserClick);
-    bindStripButton('office-btn', onOfficeClick);
-    bindStripButton('autocommit-btn', triggerManualGitCommit);
-    bindStripButton('create-pr-btn', triggerCreatePr);
+    bindButton('terminal-btn', onTerminalClick);
+    bindButton('browser-btn', onBrowserClick);
+    bindButton('office-btn', onOfficeClick);
     // @@singularity:view-button-bind@@
+    bindButton('autocommit-btn', triggerManualGitCommit);
+    bindButton('create-pr-btn', triggerCreatePr);
     sidebarClose.addEventListener('click', () => closeSidebar(true));
     sidebarOverlay.addEventListener('click', closeSidebar);
     // The mobile task-info drawer (remote < 900px): toggled from the
@@ -36321,39 +37229,11 @@
       });
     }
     if (metaCloseBtn) {
-      // The phone drawer's close button doubles as the docked desktop
-      // panel's "hide" control while the panel lies over the content
-      // pane: a wide panel may cover the whole pane, leaving no pane to
-      // press (the drawer tab brings the panel back either way).
-      metaCloseBtn.addEventListener('click', onMetaCloseClick);
+      // The drawer's close button (the docked desktop panel has none).
+      metaCloseBtn.addEventListener('click', () => setMetaDrawerOpen(false));
     }
     if (metaOverlay) {
       metaOverlay.addEventListener('click', () => setMetaDrawerOpen(false));
-    }
-    // Desktop remote, content pane open: the pane's tab row hides the
-    // task-info panel like the pane itself (ensureContentArea), and
-    // the drawer tab on the right edge brings the panel back.
-    const contentTabBar = document.getElementById('content-tab-bar');
-    if (contentTabBar) {
-      contentTabBar.addEventListener(
-        'pointerdown',
-        onContentPanePointerDown,
-        true,
-      );
-    }
-    const metaDrawer = document.getElementById('meta-drawer');
-    if (metaDrawer) {
-      metaDrawer.addEventListener('click', () => setMetaPanelHidden(false));
-    }
-    // The hide button at the right end of the pane's tab row folds the
-    // pane away; the show tab on the chat's right edge unfolds it.
-    const contentPaneHide = document.getElementById('content-pane-hide');
-    if (contentPaneHide) {
-      contentPaneHide.addEventListener('click', onContentPaneHideClick);
-    }
-    const contentPaneShow = document.getElementById('content-pane-show');
-    if (contentPaneShow) {
-      contentPaneShow.addEventListener('click', onContentPaneShowClick);
     }
     /**
      * Escape closes the topmost open popup, and only that one.  This
@@ -36549,11 +37429,14 @@
     }
 
     if (window.MobileSwipe) {
+      // What keeps the touches that begin on it.  The composer has its
+      // own swipes (accept the ghost suggestion, cycle the prompt
+      // history); a drag in the browser tab's address field moves
+      // through its text.
+      const ownTouches = ['#task-input', '.browser-url'];
+      // @@singularity:swipe-own-touches@@
       window.MobileSwipe.install(document, onMobileSwipe, {
-        // The composer has its own swipes (accept the ghost suggestion,
-        // cycle the prompt history); a drag in the browser tab's
-        // address field moves through its text.
-        ignore: '#task-input, .browser-url',
+        ignore: ownTouches.join(', '),
         scrollPositions: editorScrollLefts,
       });
       window.addEventListener('message', onPreviewSwipeMessage);
@@ -36603,6 +37486,7 @@
     setupProjects();
     applyRemoteTheme(appearance.theme);
     applyFontSize();
+    setupPaneLayout();
     if (typeof window.matchMedia === 'function') {
       const desktopMq = window.matchMedia('(min-width: 900px)');
       const applyRemoteDesktop = () => {
@@ -36626,14 +37510,12 @@
           sidebarOverlay.classList.remove('open');
           // The task-info panel is a drawer again: it starts closed
           // (and inert, so its off-screen close button leaves the tab
-          // order — setMetaDrawerOpen re-checks the body class), and
-          // a desktop "hidden behind the drawer tab" state is over.
-          setMetaPanelHidden(false);
+          // order — setMetaDrawerOpen re-checks the body class).
           setMetaDrawerOpen(false);
           showSwipeHint();
         }
-        // Desktop splits the window into the chat and content panes;
-        // narrower windows stack them (a content tab replaces the chat).
+        // Desktop puts the panes side by side; narrower windows stack
+        // them (a content tab replaces the chat).
         if (wasDesktop !== desktopMq.matches) applySplitLayout();
         // A task starts in compact mode in the narrower layout; the
         // task update is polled as the layout and the mode now have it.
@@ -36646,219 +37528,6 @@
       }
       applyRemoteDesktop();
     }
-    // Docked panel resizers (remote desktop mode only).  The history
-    // panel (#sidebar) carries a drag handle on its RIGHT edge and the
-    // task-info panel (#meta-panel) one on its LEFT edge.  Both share
-    // the bounds declared in remote-codex.css: a drag may collapse
-    // either panel to a 10px sliver (--sidebar-min-w), and neither may
-    // grow so wide that the chat column between them drops below
-    // --chat-min-w.
-    const sidebarResizer = document.getElementById('sidebar-resizer');
-    const metaResizer = document.getElementById('meta-resizer');
-    if (sidebarResizer && metaResizer) {
-      const PANEL_MIN = cssPxVar('--sidebar-min-w', 10);
-      const CHAT_MIN = cssPxVar('--chat-min-w', 360);
-      // The fluid CSS default width: one fifth of the browser window,
-      // the same fraction as the 20vw fallbacks (--sidebar-default-w
-      // and --meta-panel-w) in remote-codex.css.
-      const fluidDefaultW = () => Math.round(window.innerWidth * 0.2);
-      // RENDERED width of each docked panel, shared between the two
-      // resizers: the chat sits BETWEEN the history panel and the
-      // task-info panel, so the widest one panel may grow is the
-      // window minus the chat's minimum usable width minus the OTHER
-      // panel's actual rendered width.  Until a panel is resized it
-      // renders at the fluid CSS default.
-      const panelRenderedW = {
-        sidebar: fluidDefaultW(),
-        meta: fluidDefaultW(),
-      };
-      const panelResizers = [];
-      // A resize of one panel changes how wide the OTHER may become,
-      // so every width change refreshes both resizers' ARIA maxima.
-      const refreshPanelAriaMax = () => {
-        for (const p of panelResizers) {
-          p.resizer.setAttribute('aria-valuemax', String(p.windowMax()));
-        }
-      };
-      /**
-       * Wires dragging, keyboard steps, double-click reset, ARIA and
-       * localStorage persistence for one docked panel resizer.
-       *
-       * resizer          the drag-handle element
-       * name, otherName  keys into panelRenderedW: this panel and the
-       *                  panel on the far side of the chat
-       * cssVar           custom property carrying the panel width
-       * storageKey       localStorage key for the preferred width
-       * pointerWidth(e)  pointer event -> candidate width in px
-       * growKey          the arrow key that widens the panel (the
-       *                  opposite arrow narrows it)
-       */
-      const setupPanelResizer = (
-        resizer,
-        name,
-        otherName,
-        cssVar,
-        storageKey,
-        pointerWidth,
-        growKey,
-      ) => {
-        const windowMax = () =>
-          Math.max(
-            PANEL_MIN,
-            window.innerWidth - CHAT_MIN - panelRenderedW[otherName],
-          );
-        const defaultW = () => Math.min(windowMax(), fluidDefaultW());
-        const setW = px => {
-          const w = Math.max(PANEL_MIN, Math.min(windowMax(), Math.round(px)));
-          document.documentElement.style.setProperty(cssVar, w + 'px');
-          resizer.setAttribute('aria-valuenow', String(w));
-          panelRenderedW[name] = w;
-          refreshPanelAriaMax();
-          return w;
-        };
-        resizer.setAttribute('aria-valuemin', String(PANEL_MIN));
-        resizer.setAttribute('aria-valuemax', String(windowMax()));
-        resizer.setAttribute('aria-valuenow', String(defaultW()));
-        // The PREFERRED width (`prefW`, what the user last asked for
-        // and what localStorage keeps) is tracked separately from the
-        // RENDERED width (the preference clamped to the current
-        // window): a wide preference loaded — or kept — on a narrow
-        // window renders clamped but must survive as-is, so the panel
-        // springs back once the window is wide enough again.  A null
-        // preference means the user never resized this panel: it
-        // renders at the fluid CSS default and keeps following the
-        // window fraction as the window changes size.
-        let prefW = null;
-        let persisted = null;
-        try {
-          persisted = window.localStorage.getItem(storageKey);
-        } catch {}
-        if (persisted !== null && /^\d+$/.test(persisted)) {
-          prefW = parseInt(persisted, 10);
-          setW(prefW);
-        }
-        const persistW = () => {
-          if (prefW === null) return;
-          try {
-            window.localStorage.setItem(storageKey, String(prefW));
-          } catch {}
-        };
-        let resizing = false;
-        const endResize = e => {
-          if (!resizing) return;
-          resizing = false;
-          document.body.classList.remove('sidebar-resizing');
-          try {
-            if (
-              e.pointerId !== undefined &&
-              typeof resizer.releasePointerCapture === 'function'
-            ) {
-              resizer.releasePointerCapture(e.pointerId);
-            }
-          } catch {}
-          persistW();
-        };
-        resizer.addEventListener('pointerdown', e => {
-          if (e.button !== 0) return;
-          if (!document.body.classList.contains('remote-desktop')) return;
-          e.preventDefault();
-          resizing = true;
-          document.body.classList.add('sidebar-resizing');
-          try {
-            if (
-              e.pointerId !== undefined &&
-              typeof resizer.setPointerCapture === 'function'
-            ) {
-              resizer.setPointerCapture(e.pointerId);
-            }
-          } catch {}
-        });
-        resizer.addEventListener('pointermove', e => {
-          if (!resizing) return;
-          if (!document.body.classList.contains('remote-desktop')) return;
-          prefW = setW(pointerWidth(e));
-        });
-        resizer.addEventListener('pointerup', endResize);
-        resizer.addEventListener('pointercancel', endResize);
-        resizer.addEventListener('dblclick', () => {
-          if (!document.body.classList.contains('remote-desktop')) return;
-          // Reset: to the default width right now, and back to the
-          // FLUID default (following the window fraction) from the
-          // next window resize on.
-          setW(defaultW());
-          prefW = null;
-          try {
-            window.localStorage.removeItem(storageKey);
-          } catch {}
-        });
-        resizer.addEventListener('keydown', e => {
-          if (!document.body.classList.contains('remote-desktop')) return;
-          if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
-          e.preventDefault();
-          // Step from the RENDERED width, not the preference: with a
-          // wide preference clamped by a narrow window, stepping from
-          // the preference would neither move the panel nor mean
-          // anything to the user looking at it.
-          prefW = setW(panelRenderedW[name] + (e.key === growKey ? 16 : -16));
-          persistW();
-        });
-        panelResizers.push({
-          resizer,
-          windowMax,
-          hasPref: () => prefW !== null,
-          // A panel the user resized re-clamps to the new window so a
-          // wide panel narrows instead of crushing the chat; the
-          // preference in `prefW` is intentionally left untouched.
-          reclamp: () => setW(prefW),
-          // An untouched panel goes back to the fluid CSS default.
-          applyFluidDefault: () => {
-            document.documentElement.style.removeProperty(cssVar);
-            panelRenderedW[name] = fluidDefaultW();
-            resizer.setAttribute('aria-valuenow', String(defaultW()));
-          },
-        });
-      };
-      // History panel: the handle rides its RIGHT edge, so the
-      // pointer's distance from the window's LEFT edge is the
-      // candidate width and ArrowRight widens the panel.
-      setupPanelResizer(
-        sidebarResizer,
-        'sidebar',
-        'meta',
-        '--sidebar-w',
-        'kiss-sidebar-w',
-        e => e.clientX,
-        'ArrowRight',
-      );
-      // Task-info panel: the handle rides its LEFT edge, so the
-      // pointer's distance from the window's RIGHT edge is the
-      // candidate width and ArrowLeft widens the panel.
-      setupPanelResizer(
-        metaResizer,
-        'meta',
-        'sidebar',
-        '--meta-w',
-        'kiss-meta-w',
-        e => window.innerWidth - e.clientX,
-        'ArrowLeft',
-      );
-      // Re-apply widths whenever the window changes size.  Untouched
-      // panels first (they follow the window's one-fifth fraction),
-      // then user-resized ones, so the latter clamp against the
-      // up-to-date width of the panel across the chat and the chat
-      // always keeps --chat-min-w.
-      window.addEventListener('resize', () => {
-        if (!document.body.classList.contains('remote-desktop')) return;
-        for (const p of panelResizers) {
-          if (!p.hasPref()) p.applyFluidDefault();
-        }
-        for (const p of panelResizers) {
-          if (p.hasPref()) p.reclamp();
-        }
-        refreshPanelAriaMax();
-      });
-    }
-    setupPaneResizer();
     if (tricksBtn) {
       tricksBtn.addEventListener('click', () => {
         if (tricksPanel && tricksPanel.classList.contains('open')) {
@@ -39351,51 +40020,87 @@
   historyList.addEventListener('scroll', closeHistoryRowMenu, {passive: true});
   window.addEventListener('resize', onHistoryMenuResize);
 
+  /**
+   * The size a menu's card likes to have.  The card is closed, or open
+   * and perhaps cut to the room it was hung in (hangCard): `placing`
+   * lays it out, unseen and uncut, for the measurement, and the card
+   * is left as it was found, scrolled where it was.
+   *
+   * @param {HTMLElement} card The menu.
+   * @returns {DOMRect}
+   */
+  function cardSize(card) {
+    const cut = card.style.maxHeight;
+    const scrolled = card.scrollTop;
+    card.style.maxHeight = '';
+    card.classList.add('placing');
+    const size = card.getBoundingClientRect();
+    card.classList.remove('placing');
+    card.style.maxHeight = cut;
+    card.scrollTop = scrolled;
+    return size;
+  }
+
+  /**
+   * Hang a menu's card from its opener: under the opener when the card
+   * fits there, else on the side of the opener that has more room, cut
+   * to that room (a cut card scrolls).  So the card never lies over
+   * its opener, and it is inside the window on either side, also when
+   * the window no longer shows the opener.
+   *
+   * @param {HTMLElement} card The menu.
+   * @param {number} height The height the card likes to have (cardSize).
+   * @param {DOMRect} at The opener's box.
+   */
+  function hangCard(card, height, at) {
+    const gap = 4;
+    const edge = 8;
+    const under = Math.max(edge, at.bottom + gap);
+    const over = Math.min(at.top - gap, window.innerHeight - edge);
+    const roomUnder = window.innerHeight - edge - under;
+    const roomOver = over - edge;
+    const below = height <= roomUnder || roomUnder >= roomOver;
+    const shown = Math.min(height, below ? roomUnder : roomOver);
+    card.style.maxHeight = shown < height ? shown + 'px' : '';
+    card.style.top = (below ? under : over - shown) + 'px';
+  }
+
   // @@singularity:share-place-note@@
   /**
-   * Place a row menu that is about to open: under its "…" button with
-   * their right edges in line, above the button when the room below is
-   * too short, and inside the window either way (also when the window
-   * no longer shows the button).  The menu is still
-   * closed (beforetoggle), so `placing` lays it out, unseen, for the
-   * measurement.
+   * Place a row menu that is about to open, or whose content changed:
+   * hung from its "…" button (hangCard) with their right edges in
+   * line, and inside the window from side to side.
    *
    * @param {HTMLElement} menu The row's .sidebar-item-actions strip.
    * @param {HTMLElement} moreBtn The "…" button that opens it.
    */
   function placeSidebarRowMenu(menu, moreBtn) {
-    menu.classList.add('placing');
-    const size = menu.getBoundingClientRect();
-    menu.classList.remove('placing');
+    const size = cardSize(menu);
     const btn = moreBtn.getBoundingClientRect();
-    const gap = 4;
     const edge = 8;
-    const below = btn.bottom + gap;
-    const top =
-      below + size.height + edge <= window.innerHeight
-        ? below
-        : Math.max(
-            edge,
-            Math.min(
-              btn.top - gap - size.height,
-              window.innerHeight - edge - size.height,
-            ),
-          );
     const left = Math.max(
       edge,
       Math.min(btn.right - size.width, window.innerWidth - edge - size.width),
     );
     menu.style.left = left + 'px';
-    menu.style.top = top + 'px';
+    hangCard(menu, size.height, btn);
   }
 
   /**
    * A click in a row menu, seen before the clicked button acts:
    * choosing an action closes the menu first, so the action finds the
    * row as it is without the menu (a rename's text box takes the
-   * keyboard, a refresh may rebuild the list).
+   * keyboard, a refresh may rebuild the list).  The second click of a
+   * double click on "Move to project" chooses nothing: the menu was
+   * placed again for the places its first click listed
+   * (listHistoryMoveTargets), and one that hangs over its "…" button
+   * has a place where the pointer rests by then.
    */
   function onSidebarRowMenuChoice(e) {
+    if (e.detail > 1 && e.target.closest('.history-chat-move-target')) {
+      e.stopPropagation();
+      return;
+    }
     const btn = e.target.closest('button');
     if (btn && !btn.closest(SIDEBAR_MENU_STAYS_OPEN)) closeHistoryRowMenu();
   }
@@ -41542,7 +42247,7 @@
   }
 
   // The gear of "Project settings" in a project's menu: the shapes of
-  // the sidebar's Settings button (chat.html).
+  // the sidebar's Settings row (chat.html).
   const HISTORY_PROJECT_SETTINGS_SVG =
     '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
 
@@ -42002,14 +42707,17 @@
   /**
    * "Move to project" of a chat's menu was pressed: under it, one line
    * for each place the chat can be moved to (historyMoveTargets), the
-   * first of which takes the keyboard.  Pressing a line moves the chat
-   * and closes the menu, as every choice of a row menu does.
+   * first of which takes the keyboard.  The menu, longer by these
+   * lines, is placed again: it stays inside the window and off its "…"
+   * button, cut to the room it has there.  Pressing a line moves the
+   * chat and closes the menu, as every choice of a row menu does.
    *
    * @param {HTMLButtonElement} entry The "Move to project" line.
    * @param {string} chatId The chat.
    */
   function listHistoryMoveTargets(entry, chatId) {
-    clearHistoryMoveTargets(entry.parentElement);
+    const strip = entry.parentElement;
+    clearHistoryMoveTargets(strip);
     let last = entry;
     for (const [id, label] of historyMoveTargets(chatId)) {
       const line = sidebarRowButton(
@@ -42021,6 +42729,7 @@
       last.after(line);
       last = line;
     }
+    placeSidebarRowMenu(strip, strip.previousElementSibling);
     entry.nextElementSibling.focus({preventScroll: true});
   }
 
@@ -43623,41 +44332,38 @@
   }
 
   /**
-   * Place a submenu that is about to open: beside the menu, level with
-   * its row, on the side that has the room (the right one first).  In
-   * a window too narrow for either (a phone) it goes under its row,
-   * over the menu, or above the row when the room below is too short.
-   * Inside the window in every case.  The submenu is still closed
-   * (beforetoggle), so `placing` lays it out, unseen, for the
-   * measurement.
+   * Place a submenu that is about to open, or whose content changed:
+   * beside the menu, level with its row, on the side that has the room
+   * (the right one first), whole and inside the window.  In a window
+   * too narrow for either side (a phone) it hangs from its row, over
+   * the menu's other rows, as a menu hangs from its button (hangCard).
    *
    * @param {HTMLElement} sub The submenu.
    * @param {HTMLElement} row The menu row that opens it.
    */
   function placeHistoryFilterSubmenu(sub, row) {
-    sub.classList.add('placing');
-    const size = sub.getBoundingClientRect();
-    sub.classList.remove('placing');
+    const size = cardSize(sub);
     const menu = historyFilterMenu.getBoundingClientRect();
     const at = row.getBoundingClientRect();
     const gap = 4;
     const edge = 8;
     let left = menu.right + gap;
-    let top = at.top - gap;
     if (left + size.width + edge > window.innerWidth) {
       left = menu.left - gap - size.width;
     }
     if (left < edge) {
       left = Math.min(at.left + 16, window.innerWidth - edge - size.width);
-      top = at.bottom + gap;
-      if (top + size.height + edge > window.innerHeight) {
-        top = at.top - gap - size.height;
-      }
+      hangCard(sub, size.height, at);
+    } else {
+      // One that hung from its row in a narrower window may be cut.
+      sub.style.maxHeight = '';
+      sub.style.top =
+        Math.max(
+          edge,
+          Math.min(at.top - gap, window.innerHeight - edge - size.height),
+        ) + 'px';
     }
     sub.style.left = Math.max(edge, left) + 'px';
-    sub.style.top =
-      Math.max(edge, Math.min(top, window.innerHeight - edge - size.height)) +
-      'px';
   }
 
   /**
@@ -43669,8 +44375,28 @@
   function placeOpenHistoryFilterMenus() {
     if (!historyFilterMenuOpen()) return;
     placeSidebarRowMenu(historyFilterMenu, historyFilterBtn);
+    placeOpenHistoryFilterSubmenu();
+  }
+
+  /**
+   * Place the submenu that is open, if one is, again: its row is
+   * elsewhere in a menu that was placed again or scrolled.
+   */
+  function placeOpenHistoryFilterSubmenu() {
     const sub = historyFilterMenu.querySelector('.fg-submenu:popover-open');
     if (sub) placeHistoryFilterSubmenu(sub, historyFilterRow(sub.dataset.fg));
+  }
+
+  /**
+   * The menu, cut to the room it hangs in, was scrolled.  Its open
+   * submenu follows its row: left where it was, it would lie over the
+   * row.  The calendar of a date box hangs from the box, which goes
+   * with the submenu, and would be left behind: it closes.
+   */
+  function onHistoryFilterMenuScroll() {
+    const calendar = historyFilterMenu.querySelector('.kiss-datepicker');
+    if (calendar) calendar._kissClose();
+    placeOpenHistoryFilterSubmenu();
   }
 
   /**
@@ -43872,6 +44598,9 @@
       'pointerleave',
       onHistoryFilterPointerLeave,
     );
+    historyFilterMenu.addEventListener('scroll', onHistoryFilterMenuScroll, {
+      passive: true,
+    });
     historyFilterBtn.addEventListener('keydown', onHistoryFilterBtnKey);
     const menus = [
       historyFilterMenu,
@@ -44452,33 +45181,41 @@
     const toggle =
       panel === tricksPanel
         ? tricksBtn
-        : document.getElementById('settings-btn');
+        : document.getElementById('settings-row');
     if (toggle) toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
   }
 
   /**
    * The control that stands in for one of the task-info panel while
-   * the panel is out of reach (inert): the tab that brings back a
-   * docked panel slid off the window (setMetaPanelHidden), else the
-   * closed drawer's toggle or, on a phone, which hides the toggle, the
-   * footer button beside its place (setMetaDrawerOpen).
+   * the panel is out of reach (inert): the closed drawer's toggle or,
+   * on a phone, which hides the toggle, the footer button beside its
+   * place (setMetaDrawerOpen).
    */
   function metaPanelStandIn() {
-    if (document.body.classList.contains('meta-hidden'))
-      return document.getElementById('meta-drawer');
     return isMobileRemote
       ? document.getElementById('new-chat-btn')
       : metaDrawerBtn;
   }
 
   /**
+   * The control that stands in for one of the Chats sidebar while its
+   * drawer is closed: the drawer's toggle or, on a phone, which hides
+   * the toggle, the footer button beside its place.
+   */
+  function sidebarStandIn() {
+    return isMobileRemote ? document.getElementById('new-chat-btn') : menuBtn;
+  }
+
+  /**
    * Hand focus back to the control that opened a sheet, when the close
    * would otherwise strand it (focus inside the closing sheet, or on
    * <body>).  Focus already somewhere else is left alone.  An opener
-   * in the task-info panel (Settings, on its strip) is off screen once
-   * its click closed the drawer, or a content tab slid the docked
-   * panel away: the panel's stand-in gets the focus
-   * (metaPanelStandIn).  Anything else falls back to the composer.
+   * in the task-info panel (the Explorer row "Add Folder to
+   * Explorer..." was picked on) is off screen once the drawer closed,
+   * and one in the Chats sidebar (the Settings row) once its click
+   * closed that drawer: the panel's stand-in gets the focus
+   * (metaPanelStandIn, sidebarStandIn).  Anything else falls back to
+   * the composer.
    */
   function focusSheetOpener(panel, opener) {
     const active = document.activeElement;
@@ -44495,6 +45232,8 @@
       target = null;
     } else if (target.closest('#meta-panel[inert]')) {
       target = metaPanelStandIn();
+    } else if (target.closest('#sidebar:not(.open)')) {
+      target = sidebarStandIn();
     }
     if (!target) target = inp;
     try {
@@ -46471,7 +47210,7 @@
     ['internet-access-toggle', 'internet-access-body'],
     ['voice-speech-toggle', 'voice-speech-body'],
     ['sounds-toggle', 'sounds-body'],
-    // @@singularity:notifications-subpanel@@
+    ['notifications-toggle', 'notifications-body'],
     ['api-keys-toggle', 'api-keys-body'],
     ['custom-models-toggle', 'custom-models-body'],
     ['bedrock-toggle', 'bedrock-body'],

@@ -282,13 +282,14 @@ def test_a_new_wrapping_of_the_chat_is_not_taken_for_its_reader_scrolling() -> N
         assert not chat["pill"] and chat["away"] <= 1, chat
 
         # More output arrives at once than the window shows: the chat is at its end.  The
-        # window narrows by one pixel and the chat by less, yet those paragraphs, one line
-        # each, wrap anew: the chat is still at its tail, and stays there.
+        # window narrows by one pixel and the chat by no more (the panels beside it are
+        # whole pixels wide), yet those paragraphs, one line each, wrap anew: the chat is
+        # still at its tail, and stays there.
         chat = _say(page, *[_PARAGRAPH[:102]] * 40)
         assert not chat["pill"] and chat["away"] <= 1, chat
         width = _one_line_width(page)
         one, two = _resize(page, width), _resize(page, width - 1)
-        assert 0 < one["width"] - two["width"] < 1 and two["last"] > one["last"], (one, two)
+        assert 0 < one["width"] - two["width"] <= 1 and two["last"] > one["last"], (one, two)
         assert not two["pill"] and two["away"] <= 1, two
         chat = _say(page, "A line after the paragraphs wrapped anew.")
         assert not chat["pill"] and chat["away"] <= 1, chat

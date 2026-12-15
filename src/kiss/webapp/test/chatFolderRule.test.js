@@ -52,7 +52,7 @@ const {
   twoTabs,
   sendTabsState,
 } = require('./simplify2_harness');
-const {makeRunner, showSection} = require('./ui_antipattern_harness');
+const {makeRunner, showPane} = require('./ui_antipattern_harness');
 const {
   CHOOSE,
   currentDir,
@@ -341,7 +341,7 @@ test('"Choose ..." picks a folder for the chat on screen through the folder dial
 test('two chats keep their own folders across tab switches and, through the daemon, a reload; the Explorer, Task Info and the @ picker browse the folder of the chat on screen', () => {
   const before = openPage({desktop: true});
   const {win, posted} = before;
-  showSection(win, 'meta-explorer');
+  showPane(win, 'meta-explorer-tab');
   const one = win._testApi.getActiveTabId();
   assert.deepStrictEqual(explorerShows(win), ['/home/u']);
   pickFolder(win, posted, '/work/other');
@@ -412,7 +412,7 @@ test('two chats keep their own folders across tab switches and, through the daem
 
 test('a chat without a pick follows a default that changes; a chat with a pick does not', () => {
   const {win, posted} = openPage({desktop: true});
-  showSection(win, 'meta-explorer');
+  showPane(win, 'meta-explorer-tab');
   send(win, {type: 'projects', projects: [PAPER, SITE], chatProjects: {}});
   const follower = win._testApi.getActiveTabId();
   win._testApi.createNewTab();

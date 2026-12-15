@@ -32,7 +32,7 @@ const settingsPanel = win.document.getElementById('settings-panel');
 // --- a click commits the active chat tab -----------------------------------
 // Open the settings sheet first: the commit must close it so the
 // transcript's progress lines are not hidden behind the sheet.
-click(win, win.document.getElementById('settings-btn'));
+click(win, win.document.getElementById('settings-row'));
 assert.ok(
   settingsPanel.classList.contains('open'),
   'precondition: settings sheet open',

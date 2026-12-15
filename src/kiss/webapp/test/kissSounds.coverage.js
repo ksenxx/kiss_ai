@@ -10,12 +10,12 @@
 // function and every callback.  Two suites cover it, and their
 // coverage is added up: test/kissSounds.test.js drives the subpanel
 // and the script's own interface (the choice of a sound, the previews,
-// the volume, the mute of the page, the other pages of the browser, a
-// page without storage, without `Audio` or without a clip);
-// test/chatSounds.test.js drives the events of the chat, and with them
-// the queue of the "received" clips a browser would not sound yet, a
-// clip that fails to load once and twice, the mute of the page and a
-// project's say on a sound.
+// the volume, a project's own sound and volume, the mute of the page,
+// the other pages of the browser, a page without storage, without
+// `Audio` or without a clip); test/chatSounds.test.js drives the
+// events of the chat, and with them the queue of the "received" clips
+// a browser would not sound yet, a clip that fails to load once and
+// twice, the mute of the page and a project's say on a sound.
 
 'use strict';
 

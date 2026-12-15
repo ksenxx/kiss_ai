@@ -152,4 +152,4 @@ Choose **"Inject promptlet"** from the **…** menu below the chat input textbox
 
 ## Settings
 
-Click the Settings button (the gear icon) at the bottom of the right sidebar, to the left of the Terminal button. Use the Settings interface to get the URL for the remote web/mobile app, set the budget limit per task, set the working directory, and set various API keys and a custom model endpoint.
+Click the Settings row (the gear icon) at the top of the left sidebar, under "+ New" and "Projects". Use the Settings interface to get the URL for the remote web/mobile app, set the budget limit per task, set the working directory, and set various API keys and a custom model endpoint.

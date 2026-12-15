@@ -126,7 +126,7 @@ def prepare_context(
     What a user's browser remembers of the page is put into its
     ``localStorage``: the theme (``applyRemoteTheme`` in ``main.js``),
     "Don't show tips automatically", and the widths the user dragged
-    the two side panels to (``setupPanelResizer``).
+    the two side panels to (``loadPaneLayout``).
 
     Args:
         context: A context of ``new_context``.

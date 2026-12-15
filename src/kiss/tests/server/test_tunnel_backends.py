@@ -2235,7 +2235,7 @@ class TestTunnelSettings(IsolatedAsyncioTestCase):
         google, okta, line = "#tunnel-login-google", "#tunnel-login-okta", "#tunnel-login-status"
         activate = "https://idp.example.test/activate"
         async with sign_in_card_page.open_page(f"http://127.0.0.1:{self.server.port}/") as page:
-            await page.click("#settings-btn")
+            await page.click("#settings-row")
             await page.click(okta)
             facts = await sign_in_card_page.card_facts(page, line, f"{google}, {okta}")
             sign_in_card_page.check_prominent(facts)

@@ -38,6 +38,7 @@ import pytest
 from playwright.sync_api import CDPSession, Locator, Page, expect
 
 from kiss.agents.sorcar import persistence
+from kiss.tests.webapp.test_history_filter_menu import _after_frames
 from kiss.tests.webapp.test_history_panel_tints import _var_color
 from kiss.tests.webapp.test_history_pinned import (
     _DAY,
@@ -68,10 +69,22 @@ def _panel(page: Page, project_id: str) -> Locator:
 
 
 def _centre(locator: Locator) -> tuple[float, float]:
-    """The middle of *locator*, which is on screen."""
-    box = locator.bounding_box()
-    assert box is not None
-    return box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+    """The middle of *locator*, which is on screen.
+
+    Playwright finds the element, then asks the browser for its box.
+    The list is built anew when rows come from the daemon -- after a
+    move, those of every unfolded project, which the page asks for
+    again -- and an element the list has replaced in between has no
+    box: the one that took its place, in the same spot, is measured.
+    """
+    deadline = time.monotonic() + _TIMEOUT / 1000
+    while True:
+        left_ms = (deadline - time.monotonic()) * 1000
+        assert left_ms > 0, locator
+        box = locator.bounding_box(timeout=left_ms)
+        assert time.monotonic() < deadline, locator
+        if box is not None:
+            return box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
 
 
 def _drag(page: Page, header: Locator, target: Locator, shows: Locator, steps: int = 10) -> None:
@@ -249,6 +262,83 @@ def test_the_menu_of_a_chat_moves_it_on_a_phone(browser, harness) -> None:
             page, ["sep:Projects", site_row, "project:Paper (Pin project){No chats yet}"] + loose
         )
         _expect_project(chat_a, "")
+    finally:
+        context.close()
+
+
+# How a chat's menu lies once its last place has been brought into
+# sight: inside the window, off the "…" button that opened it, and with
+# that place in its box.
+_PLACED_JS = """menu => {
+  const places = menu.querySelectorAll('.history-chat-move-target');
+  const place = places[places.length - 1];
+  place.scrollIntoView({block: 'nearest'});
+  const card = menu.getBoundingClientRect();
+  const more = menu.previousElementSibling.getBoundingClientRect();
+  const last = place.getBoundingClientRect();
+  return {
+    inWindow: card.top >= 0 && card.left >= 0
+      && card.bottom <= innerHeight && card.right <= innerWidth,
+    offButton: card.bottom <= more.top || card.top >= more.bottom,
+    lastPlaceShown: last.top >= card.top && last.bottom <= card.bottom,
+  };
+}"""
+
+
+def test_the_menu_that_lists_many_places_stays_in_the_window_and_off_its_button(
+    browser, harness
+) -> None:
+    """With eight projects "Move to project" makes a chat's menu twice
+    as long.  The longer menu is placed again: in a window where it
+    hung under its "…" button and in one where it hung over it, it is
+    inside the window, not over the button, and shows its last place.
+    In a window too short for it on either side it is cut, and scrolls
+    to that place.  There a double click on "Move to project" lists the
+    places and moves nothing, though the second click finds a place
+    where the pointer rests; a press on the last place moves the chat."""
+    today = _noon_today()
+    names = ["Paper", "Site", "List", "TV", "Wiki", "Reader", "Work", "Books"]
+    projects = [_seed_project(name, today - (30 - n) * _DAY) for n, name in enumerate(names)]
+    chat_a = _seed("alpha one", "", today)
+    context, page = _open(browser, harness, **_DESKTOP)
+    errors: list[object] = []
+    page.on("pageerror", functools.partial(errors.append))
+    try:
+        header = _header(page, chat_a)
+        menu = header.locator(":scope > .sidebar-item-actions")
+        move = menu.locator(".history-chat-move")
+        lines = menu.locator(".history-chat-move-target")
+        placed = {"inWindow": True, "offButton": True, "lastPlaceShown": True}
+        for height in (800, 720):
+            page.set_viewport_size({"width": 1280, "height": height})
+            _after_frames(page)
+            header.locator(_MORE).click()
+            move.click()
+            expect(lines).to_have_count(len(names))
+            assert menu.evaluate(_PLACED_JS) == placed, height
+            page.keyboard.press("Escape")
+            expect(menu).to_be_hidden()
+
+        # A window that shows a few rows of the list.  The chat's row is
+        # scrolled into it before its menu opens: the list closes a
+        # menu when it scrolls.
+        page.set_viewport_size({"width": 1280, "height": 440})
+        header.scroll_into_view_if_needed()
+        _after_frames(page)
+        header.locator(_MORE).click()
+        x, y = _centre(move)
+        page.mouse.dblclick(x, y)
+        expect(lines).to_have_count(len(names))
+        assert page.evaluate(
+            "([x, y]) => !!document.elementFromPoint(x, y).closest('.history-chat-move-target')",
+            [x, y],
+        )
+        assert menu.evaluate("menu => menu.scrollHeight > menu.clientHeight")
+        assert menu.evaluate(_PLACED_JS) == placed
+        expect(lines.last).to_have_attribute("aria-label", "Move to Books")
+        lines.last.click()
+        _expect_project(chat_a, projects[-1])
+        assert not errors, errors
     finally:
         context.close()
 

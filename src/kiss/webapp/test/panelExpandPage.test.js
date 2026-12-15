@@ -11,9 +11,10 @@
 // comes back, and what main.js does about a panel that fills the
 // window: the right sidebar measures its sections again, a text put
 // into the message box, a chat and a tab opened from a panel get the
-// window back, the Chats drawer gives back its own only, and a
-// sidebar that is closed or slid off the window is in reach while a
-// sub panel of it fills the window.  The page and what is true of a
+// window back, the Chats drawer gives back its own only, a sidebar
+// whose drawer is closed is in reach while a sub panel of it fills
+// the window, and the docked sidebar stays in reach beside a file
+// shown next to the chat.  The page and what is true of a
 // panel on it are in test/panelExpandPage_helpers.js, for the suites
 // that show more panels on this page.
 //
@@ -200,7 +201,7 @@ function testPaneOfATabbedSubPanelFillsTheWindowInIt() {
     Array.from(explorer.querySelectorAll('.meta-tab'))
       .filter(tab => tab.getAttribute('aria-selected') === 'true')
       .map(tab => tab.id);
-  assert.deepStrictEqual(picked(), ['meta-explorer-tab']);
+  assert.deepStrictEqual(picked(), ['meta-launcher-tab']);
   PE.expand(el(page, 'meta-scm-pane'));
   assertFills(page, explorer, name);
   assert.deepStrictEqual(picked(), ['meta-scm-tab']);
@@ -403,33 +404,27 @@ function testDrawerAndThePanelsInIt() {
   closePage(page);
 }
 
-// The docked right sidebar is slid off the window, out of reach,
-// while a file is shown beside the chat.  A sub panel of it fills the
-// window all the same, and the sidebar is slid off as before
-// afterwards; the tab that brings the sidebar back gets the window
-// back first, and the sidebar is in reach.
-function testSidebarSlidOffTheFileAndThePanelsInIt() {
+// The docked right sidebar stands beside the chat and the file shown
+// next to it, in reach whatever the content pane shows.  A sub panel
+// of it fills the window and gives it back, the sidebar and the
+// file's pane as they were.
+function testSidebarBesideTheFileAndThePanelsInIt() {
   const page = makePage();
-  const {win, doc, PE} = page;
+  const {doc, PE} = page;
   const sidebar = el(page, 'meta-panel');
   const users = el(page, 'meta-users');
   const state = () => [
-    doc.body.classList.contains('meta-hidden'),
+    doc.body.classList.contains('content-pane-open'),
     sidebar.hasAttribute('inert'),
   ];
   openFile(page);
-  assert.deepStrictEqual(state(), [true, true]);
+  assert.deepStrictEqual(state(), [true, false]);
   PE.expand(users);
   assertFills(page, users, sectionName(users));
   assert.deepStrictEqual(state(), [true, false], 'in reach meanwhile');
   PE.close();
   assertBack(page, 'closed');
-  assert.deepStrictEqual(state(), [true, true], 'slid off as before');
-
-  PE.expand(users);
-  click(win, el(page, 'meta-drawer'));
-  assertBack(page, 'the sidebar was brought back under the panel');
-  assert.deepStrictEqual(state(), [false, false]);
+  assert.deepStrictEqual(state(), [true, false], 'beside the file as before');
   closePage(page);
 }
 
@@ -484,7 +479,7 @@ async function openLatePanels(page) {
 async function testPanelsInTheFlowOfThePageFillTheWindow() {
   const page = makePage();
   const {win, posted, PE} = page;
-  click(win, el(page, 'settings-btn'));
+  click(win, el(page, 'settings-row'));
   click(win, el(page, 'tricks-btn'));
   let [signin, picker, tips] = await openLatePanels(page);
   assertButton(picker, 'folder picker');
@@ -552,7 +547,7 @@ function testEscapeGivesTheWindowBackBeforeItClosesASheet() {
   const {win, PE} = page;
   const settings = el(page, 'settings-panel');
   const open = () => settings.classList.contains('open');
-  click(win, el(page, 'settings-btn'));
+  click(win, el(page, 'settings-row'));
   assert.ok(open());
   // The settings fill the window.
   click(win, buttonOf(settings));
@@ -642,7 +637,7 @@ async function runTests() {
     testRecommendationPickedGetsTheWindowBack,
     testChatsPanelGivesBackItsOwnWindowOnly,
     testDrawerAndThePanelsInIt,
-    testSidebarSlidOffTheFileAndThePanelsInIt,
+    testSidebarBesideTheFileAndThePanelsInIt,
     testEscapeClosesOneThingAtATime,
   ];
   for (const t of tests) {

@@ -544,6 +544,68 @@ async function main() {
     click(silent.win, byId(silent.win, 'cfg-sounds-test'));
   });
 
+  await test('the project of a chat has its say on a sound: which one plays and how loud; a sound is tried at a volume of its own', async () => {
+    let allowed = true;
+    const refusal = Object.assign(new Error('no gesture yet'), {name: 'NotAllowedError'});
+    const {win, players, sounds} = makePage({
+      playResult: () => (allowed ? Promise.resolve() : Promise.reject(refusal)),
+    });
+    // What a project's panel has to choose from, and what this browser
+    // plays where the project has no say.
+    for (const kind of Object.keys(KINDS))
+      assert.deepStrictEqual(harness.plain(sounds.sounds(kind)), KINDS[kind].sounds);
+    choose(win, 'cfg-finish-sound-choice', 'bell');
+    slide(win, 40);
+    assert.deepStrictEqual(
+      [sounds.choice('send'), sounds.choice('receive'), sounds.level()],
+      ['classic', 'bell', 0.4],
+    );
+    // A project with no say on the sound; one that names the sound,
+    // the volume, both (silent is a volume); one that names a sound
+    // this page has not got, which is no say on the sound.
+    sounds.play('receive', {});
+    sounds.play('receive', {id: 'glass'});
+    sounds.play('receive', {volume: 0.9});
+    sounds.play('send', {id: 'tap', volume: 0});
+    sounds.play('send', {id: 'gong', volume: 0.25});
+    assert.deepStrictEqual(
+      players.map(p => [p.src, p.volume, p.playCalls]),
+      [
+        [clipUrl('receive-bell'), 0.4, 1],
+        [clipUrl('receive-glass'), 0.4, 1],
+        [clipUrl('receive-bell'), 0.9, 1],
+        [clipUrl('send-tap'), 0, 1],
+        [SEND_URL, 0.25, 1],
+      ],
+    );
+    // A project's "received" clip the browser would not sound yet is
+    // the project's at the gesture too, though this browser has
+    // changed its sound and its volume meanwhile.
+    allowed = false;
+    sounds.play('receive', {id: 'marimba', volume: 0.7});
+    await settle();
+    choose(win, 'cfg-finish-sound-choice', 'chime');
+    slide(win, 10);
+    allowed = true;
+    win.document.body.dispatchEvent(new win.Event('pointerdown', {bubbles: true}));
+    await settle();
+    assert.deepStrictEqual(
+      [last(players).src, last(players).volume, last(players).playCalls],
+      [clipUrl('receive-marimba'), 0.7, 2],
+    );
+    // A sound tried from a project's panel: the one listed there, at
+    // the project's volume; without one, at this browser's.
+    sounds.preview('send', 'drop', 0.55);
+    assert.deepStrictEqual(
+      [last(players).src, last(players).volume],
+      [clipUrl('send-drop'), 0.55],
+    );
+    sounds.preview('send', 'drop', 0);
+    assert.strictEqual(last(players).volume, 0, 'silent is a volume');
+    sounds.preview('send', 'drop');
+    assert.strictEqual(last(players).volume, 0.1);
+  });
+
   await test('the "received" clips a browser will not sound yet wait for a gesture, in order, however often it refuses them', async () => {
     let allowed = false;
     const refusal = Object.assign(new Error('no gesture yet'), {name: 'NotAllowedError'});

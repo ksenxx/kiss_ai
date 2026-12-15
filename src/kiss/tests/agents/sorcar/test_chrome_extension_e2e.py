@@ -48,7 +48,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -79,6 +79,7 @@ from kiss.agents.sorcar.tab_mirror import MirrorError, TabGoneError
 from kiss.core.brand import DEFAULT_BRAND, render_brand
 from kiss.tests.agents.sorcar.chrome_extension_harness import (
     BACKGROUND_JS,
+    CHROMIUM_LOG,
     ExtensionChromium,
     start_chromium,
     stop_chromium,
@@ -1283,8 +1284,7 @@ def test_a_deadline_that_passes_while_the_debugger_attaches_harms_no_command(
         tab = link.result("open_tab", {"url": chrome.site + "/csp/blank?sweep"})["id"]
         ran = 0
         until = time.monotonic() + 60
-        while any("deadlineError" in line for line in chrome.browser.uncovered("evalViaDebugger")):
-            assert time.monotonic() < until, "no deadline passed during an attach"
+        while True:
             for ms in (1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30, 40, 50, 60, 80):
                 first = link.send("evaluate", {"tabId": tab, "script": bump}, ms)
                 behind = link.send("evaluate", {"tabId": tab, "script": "6 * 7"}, 5000)
@@ -1292,6 +1292,12 @@ def test_a_deadline_that_passes_while_the_debugger_attaches_harms_no_command(
                 assert reply["ok"] or _EXPIRED.search(reply["error"]), reply
                 ran += reply["ok"]
                 assert link.reply(behind).get("result") == 42
+            # After a sweep, not before the first: of a function that has not run the
+            # count shows the first 160 characters, and no refusal.
+            missing = chrome.browser.uncovered("evalViaDebugger")
+            if not any("deadlineError" in line for line in missing):
+                break
+            assert time.monotonic() < until, f"no deadline passed during an attach: {missing}"
         count = link.result("evaluate", {"tabId": tab, "script": "document.body.dataset.n || '0'"})
         assert int(count) >= ran  # a script whose reply came back ran
 
@@ -1951,12 +1957,14 @@ def test_the_end_of_an_earlier_session_is_not_taken_for_the_next_ones(chrome: _C
     tab, url = chrome.open("/blank?crossed")
     session, viewer = _watch(chrome, tab)
     go = "chrome.tabs.update({}, {{ url: '{}' }}).then(() => 1)"
-    back = f"chrome.tabs.get({tab}).then((t) => t.url === '{url}' && t.status === 'complete')"
+    shows = "chrome.tabs.get({}).then((t) => t.url.startsWith('{}') && t.status === 'complete')"
     with LinePause(ChromeBridge._on_tab_message, 'watch = msg.get("watch", 0)') as reader:
         chrome.browser.worker_eval(go.format(tab, "chrome://version"))  # no page to debug
         assert reader.paused.wait(10)
+        # On Windows Chromium crashes when a tab still on its way to that page is sent on.
+        _until(partial(chrome.browser.worker_eval, shows.format(tab, "chrome://version")))
         chrome.browser.worker_eval(go.format(tab, url))
-        _until(partial(chrome.browser.worker_eval, back))
+        _until(partial(chrome.browser.worker_eval, shows.format(tab, url)))
         watching = _in_thread(_watch, chrome, tab)
         _until(partial(chrome.browser.worker_eval, f"tunnels.has({tab})"))
     second, other = watching.result(10)
@@ -2271,21 +2279,20 @@ def test_a_deadline_that_passes_while_the_tunnel_attaches_leaves_the_tab_free(
 ) -> None:
     """Deadlines of milliseconds, until one has passed in the attach: no debugger stays behind.
 
-    Both ways a deadline ends an attach have run by then: its timer lets go of the tab,
-    and the attach, which Chrome answers after it, finds its deadline passed.
+    Every way a deadline ends an attach has run by then: its timer lets go of the tab, and
+    the attach, which Chrome answers after it, finds its deadline passed, with the tunnel
+    gone or, when the timer has yet to fire, still its own to take down.
+    The timer of the half millisecond is due at once and fires before Chrome answers.
+    Those of whole milliseconds may never: with its debugging bar up, the Chrome of an
+    idle machine answered all but two of 20,000 attaches within 0.7 ms.
     Sent by a peer, as every deadline shorter than a bridge's own wait is.
     """
     with chrome.peer() as peer:
         link = peer.login()
         tab = link.result("open_tab", {"url": chrome.site + "/blank?late"})["id"]
         until = time.monotonic() + 60
-        while any(
-            "deadlineError" in line or "debugger_detach" in line
-            for function in ("debugger_attach", "handleCommand")
-            for line in chrome.browser.uncovered(function)
-        ):
-            assert time.monotonic() < until, "no deadline passed during an attach"
-            for ms in (1, 2, 3, 4, 6, 8):
+        while True:
+            for ms in (0.5, 1, 2, 3, 4, 6, 8):
                 reply = link.ask("debugger_attach", {"tabId": tab}, ms)
                 if reply["ok"]:
                     assert link.result("debugger_detach", {"tabId": tab}) is True
@@ -2294,6 +2301,17 @@ def test_a_deadline_that_passes_while_the_tunnel_attaches_leaves_the_tab_free(
                 free = f"!tunnels.has({tab}) && !debuggers.has({tab})"
                 _until(partial(chrome.browser.worker_eval, free))
                 assert _debugger_refusal(chrome, tab) == ""
+            # After a sweep, not before the first: of a function that has not run the
+            # count shows the first 160 characters, and none of these words.
+            missing = [
+                line
+                for function in ("debugger_attach", "handleCommand")
+                for line in chrome.browser.uncovered(function)
+                if "deadlineError" in line or "debugger_detach" in line or "dropTunnel" in line
+            ]
+            if not missing:
+                break
+            assert time.monotonic() < until, f"no deadline passed during an attach: {missing}"
 
 
 def test_a_closed_tab_is_told_to_a_bridge_that_proved_itself(chrome: _Chrome) -> None:
@@ -2716,12 +2734,48 @@ for turn in itertools.count():
 """
 
 
-def _runs_while_upgraded(chromium: str, before: tuple[Path, Path], root: Path) -> bool:
-    """Whether the extension of a browser started in *root* runs, installs under way all the while.
+# What Chromium logs of an extension that will not run: the folder it could not load and
+# why, the error of a worker that does not parse.
+_NOT_RUNNING = re.compile(r"Failed to load extension from: .*|Uncaught SyntaxError.*")
+# A start on Windows that says nothing of the upgrade: the manifest was read in the instant
+# it was closed or gone (no replace is atomic for Chrome there, ``install_extension``), or
+# the machine, out of resources, ended the browser.
+_NO_VERDICT = re.compile(
+    r"Manifest file is missing or unreadable"
+    r"|Manifest is not valid JSON\.  File (locked|doesn't exist)\."
+    r"|Chromium ended"
+)
 
-    The browser loads the folder the two installs write into, the files *before* being those
-    of the older one.  A worker that runs dials the bridge its config names, here a bare
-    listener.
+
+def _extension_failure(bridge: socket.socket, browser: subprocess.Popen[bytes], log: Path) -> str:
+    """Why no worker of *browser* dials *bridge*, in the words of its *log* ("" once one does).
+
+    The wait ends with the dial, with what Chromium logs of an extension that will not
+    run, or with the browser.  One that lives and logs neither has two minutes: on a
+    machine loaded to the limit a start took more than thirty seconds.
+    """
+    logged = ""
+    waiting_until = time.monotonic() + 120
+    while time.monotonic() < waiting_until:
+        try:
+            bridge.accept()[0].close()
+            return ""
+        except TimeoutError:
+            with suppress(FileNotFoundError):  # not started far enough
+                logged = log.read_text(encoding="utf-8", errors="replace")
+            if failure := _NOT_RUNNING.search(logged):
+                return failure.group()
+            if browser.poll() is not None:
+                return f"Chromium ended (exit code {browser.returncode:#x}): {logged[-300:]}"
+    return f"no worker dialled in, and the log of Chromium ends: {logged[-300:]}"
+
+
+def _failure_while_upgraded(chromium: str, before: tuple[Path, Path], root: Path) -> str:
+    """Why the extension of a browser started in *root* does not run ("" when it does).
+
+    Installs are under way all the while: the browser loads the folder the two installs
+    write into, the files *before* being those of the older one.  A worker that runs dials
+    the bridge its config names, here a bare listener.
     """
     installing = subprocess.Popen(
         [sys.executable, "-c", _UPGRADING, *map(str, before)],
@@ -2733,17 +2787,25 @@ def _runs_while_upgraded(chromium: str, before: tuple[Path, Path], root: Path) -
         assert installing.stdout is not None
         extension = Path(installing.stdout.readline().strip())
         with closing(socket.create_server(("127.0.0.1", 0))) as bridge:
-            bridge.settimeout(30)
+            bridge.settimeout(0.2)
             config = {"port": bridge.getsockname()[1], "token": secrets.token_hex(16)}
             (extension / CONFIG_FILE_NAME).write_text(json.dumps(config))
-            browser = start_chromium(chromium, root / "profile", extension)
-            try:
-                bridge.accept()[0].close()
-                return True
-            except TimeoutError:
-                return False
-            finally:
-                stop_chromium(browser)
+            start = 0
+            while True:
+                start += 1
+                profile = root / f"profile{start}"
+                browser = start_chromium(chromium, profile, extension)
+                try:
+                    failure = _extension_failure(bridge, browser, profile / CHROMIUM_LOG)
+                finally:
+                    stop_chromium(browser)
+                # The browser started while installs were under way, not after they ended.
+                assert installing.poll() is None, f"the installs ended ({installing.returncode})"
+                # A start on Windows that says nothing of the upgrade is made again.  With
+                # every processor busy one start in three met the manifest's instant:
+                # twenty in a row are no instant.
+                if start == 20 or os.name != "nt" or not _NO_VERDICT.search(failure):
+                    return failure
     finally:
         installing.kill()
         installing.wait()
@@ -2762,15 +2824,18 @@ def test_an_upgrade_installed_while_chrome_starts_leaves_the_extension_running(
     """
     lines = BACKGROUND_JS.read_text().split("\n")
     comment = next(n for n, line in enumerate(lines) if line.startswith("// ") and len(line) > 60)
-    before = (tmp_path / "manifest.json", tmp_path / "background.js")
+    # The worker first: the older install is new to the folder here, and its manifest must
+    # not be there before the worker it names.
+    before = (tmp_path / "background.js", tmp_path / "manifest.json")
     manifest = BACKGROUND_JS.with_name("manifest.json").read_text()
     assert '"service_worker": "background.js"' in manifest
-    before[0].write_text(render_brand(manifest, DEFAULT_BRAND))
-    before[1].write_text("\n".join(lines[:comment] + lines[comment + 1 :]))  # shorter, same code
+    before[0].write_text("\n".join(lines[:comment] + lines[comment + 1 :]))  # shorter, same code
+    before[1].write_text(render_brand(manifest, DEFAULT_BRAND))
     roots = [tmp_path / f"browser{n}" for n in range(24)]
     with ThreadPoolExecutor(8) as starts:
-        running = list(starts.map(partial(_runs_while_upgraded, chromium, before), roots))
-    assert all(running), f"{running.count(False)} of 24 browsers got no running extension"
+        failures = list(starts.map(partial(_failure_while_upgraded, chromium, before), roots))
+    lost = [failure for failure in failures if failure]
+    assert not lost, f"{len(lost)} of 24 browsers got no running extension: {lost}"
 
 
 # ------------------------------------------------------------- the coverage

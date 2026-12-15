@@ -5133,8 +5133,9 @@ class AgentServer(
 
         ``attached: true`` marks the broadcast as a viewer catching up
         on a run already going (a reload's replay, a history open) as
-        opposed to a run starting: the page gives a STARTING run
-        the window (``main.js`` ``showChatForRun``) and must not do so
+        opposed to a run starting: the page opens Task Info and folds
+        the other sections of its side panel for a STARTING run
+        (``main.js`` ``showMetaSectionsForRun``) and must not do so
         for a replay.
 
         Args:

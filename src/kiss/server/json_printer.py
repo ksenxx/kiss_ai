@@ -561,8 +561,9 @@ def with_synthesized_events(
     carries neither a ``usage_info`` nor a ``result`` event but the row
     has a spend (:func:`_usage_info_event_from_session`).  One is appended
     too to a finished stream that ends on a lower cost, token or step
-    count than the row's (:func:`_row_totals_past_shown`): a killed task
-    whose totals the orphan sweep raised past its last usage event
+    count than the row's, or shows no cost at all
+    (:func:`_row_totals_past_shown`): a killed task whose totals the
+    orphan sweep raised past its last usage event
     (``persistence._floor_orphan_costs``), so the reopened chat shows
     the row's totals.  A ``result`` event earlier in the stream does not
     stand for the end of the task: a task that ran on after a
@@ -600,9 +601,12 @@ def _row_totals_past_shown(
     *events* ends, for each of the three, on the last such event that
     sets it.  When the row (its totals event, *usage*) holds more than
     that in one of them, the event returned carries the higher of the
-    row's and the shown figure for each, so it lowers none.  ``None`` when
-    the row exceeds nothing shown, for a running task (its events are
-    still coming) and for a stream no event of which carries a cost.
+    row's and the shown figure for each, so it lowers none.  A stream no
+    event of which carries a cost shows none, whatever the row spent (a
+    result recorded without one, once the priced stub written ahead of
+    it is gone: ``persistence._drop_disproved_stubs``), so it ends on the
+    row's too.  ``None`` when the row exceeds nothing shown and for a
+    running task (its events are still coming).
     """
     extra = _session_extra(session)
     try:
@@ -617,11 +621,10 @@ def _row_totals_past_shown(
             shown.setdefault(figure, value)
         if len(shown) == 3:
             break
-    if "cost" not in shown:
-        return None
     cost, tokens, steps = usage["cost_usd"], usage["total_tokens"], usage["total_steps"]
     if (
-        cost - 1e-9 <= shown["cost"]
+        "cost" in shown
+        and cost - 1e-9 <= shown["cost"]
         and tokens <= shown.get("tokens", tokens)
         and steps <= shown.get("steps", steps)
     ):
@@ -629,7 +632,7 @@ def _row_totals_past_shown(
     return usage_totals_event(
         usage["taskId"],
         max(tokens, int(shown.get("tokens", 0))),
-        max(cost, shown["cost"]),
+        max(cost, shown.get("cost", 0.0)),
         max(steps, int(shown.get("steps", 0))),
     )
 

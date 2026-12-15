@@ -7,7 +7,8 @@
 // (projectsPage.test.js and the suites it names): the product's
 // settings and models, a page that has them (openPage), the Projects
 // page and its panels, and the controls of a panel: its fields, its
-// check boxes, and the lists of its "Default model", "Default working
+// check boxes, its groups that fold with the sounds and the volume of
+// "Sounds", and the lists of its "Default model", "Default working
 // directory" and fallback model buttons.
 'use strict';
 
@@ -77,14 +78,18 @@ const SOURCE_URLS = {'main.js': 'projects-main.js', 'projects.js': 'projects-pag
 
 /**
  * A page that has the product's settings; `scripts` adds page scripts,
- * `desktop` gives it the split layout (the content pane beside the chat).
+ * `desktop` gives it the split layout (the content pane beside the
+ * chat), and `prepare` is given the window before its scripts run.
  */
-function openPage(scripts = ['projects.js'], desktop = false) {
+function openPage(scripts = ['projects.js'], desktop = false, prepare) {
   const page = makePage({
     bodyClass: 'remote-chat',
     extraScripts: scripts,
     sourceUrl: SOURCE_URLS,
-    beforeScripts: desktop ? stubDesktop : undefined,
+    beforeScripts(win) {
+      if (desktop) stubDesktop(win);
+      if (prepare) prepare(win);
+    },
   });
   windows.push(page.win);
   send(page.win, {type: 'configData', config: CONFIG, apiKeys: KEYS});
@@ -153,10 +158,37 @@ function setBox(win, panel, key, on) {
 /** The state of every check box of `panel`, by its setting. */
 function boxes(panel) {
   const state = {};
-  for (const box of panel.querySelectorAll('input[data-setting]')) {
+  for (const box of panel.querySelectorAll('input[type="checkbox"][data-setting]')) {
     state[box.dataset.setting] = box.checked;
   }
   return state;
+}
+
+/**
+ * The group of `panel` titled `title` ("Sounds", "Notifications",
+ * "API Keys", ...): its header button and what it folds.
+ */
+function subpanel(panel, title) {
+  const toggle = Array.from(panel.querySelectorAll('.config-subpanel-toggle')).find(
+    button => button.textContent === title,
+  );
+  return {toggle, body: toggle.nextElementSibling};
+}
+
+/** The list of the sounds of the chat sound `sound` in `panel`'s "Sounds". */
+function soundList(panel, sound) {
+  return panel.querySelector('select[data-setting="' + sound + '_choice"]');
+}
+
+/** The volume slider of `panel`'s "Sounds". */
+function volumeSlider(panel) {
+  return panel.querySelector('input[data-setting="sound_volume"]');
+}
+
+/** Drag the volume slider of `panel` to `percent`, as the user does. */
+function setVolume(win, panel, percent) {
+  volumeSlider(panel).value = String(percent);
+  firePick(win, volumeSlider(panel));
 }
 
 /** Plain copy of a value made in the page's realm. */
@@ -299,6 +331,10 @@ module.exports = {
   optionLabels,
   setBox,
   boxes,
+  subpanel,
+  soundList,
+  volumeSlider,
+  setVolume,
   plain,
   CHOOSE_ROW,
   NEW_FOLDER_ROW,

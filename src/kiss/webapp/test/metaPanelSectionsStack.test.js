@@ -52,27 +52,24 @@ async function main() {
     // the id it had as the section of its first one.  The count of
     // uncommitted files in the first header is empty until a git
     // status.
-    assert.strictEqual(
-      toggleOf(explorer).textContent,
-      'Explorer · Source Control',
-    );
     assert.strictEqual(toggleOf(machines).textContent, 'Machines');
     assert.strictEqual(
       toggleOf(skills).textContent,
       'Skills · Extensions · Plugins',
     );
-    assert.strictEqual(
-      toggleOf(apps).textContent,
-      'Connectors · Schedule · Spend',
-    );
-    assert.strictEqual(
-      apps.getAttribute('aria-label'),
-      'Connectors · Schedule · Spend',
-    );
-    assert.strictEqual(
-      resizerAfter(apps).getAttribute('aria-label'),
-      'Resize the Connectors · Schedule · Spend section',
-    );
+    // The section and the separator under it are named after the
+    // header.
+    for (const [section, title] of [
+      [explorer, 'Apps · Explorer · Source Control'],
+      [apps, 'Connectors · Schedule · Spend'],
+    ]) {
+      assert.strictEqual(toggleOf(section).textContent, title);
+      assert.strictEqual(section.getAttribute('aria-label'), title);
+      assert.strictEqual(
+        resizerAfter(section).getAttribute('aria-label'),
+        'Resize the ' + title + ' section',
+      );
+    }
     // Recommendations is pinned to the strip: its chevron is the first
     // control of the section (its top left) and names the body it
     // folds.  The section is hidden until it has a task to show.
@@ -111,7 +108,8 @@ async function main() {
     assert.strictEqual(refresh.parentElement, info.firstElementChild);
     assert.ok(!progress.classList.contains('visible'), 'no task: no progress');
     assert.strictEqual(refresh.hidden, true, 'no task: no refresh button');
-    // The workspace section (Explorer · Source Control) is shown.
+    // The workspace section (Apps · Explorer · Source Control) is
+    // shown.
     assert.strictEqual(explorer.hidden, false, 'the workspace views shown');
     // Nothing is dragged: every expanded body that folds takes an
     // equal share.  The pinned body is sized by main.css alone.
@@ -137,7 +135,7 @@ async function main() {
     // all named by the toggle and the separator; the one of the pane
     // on show, the first tab's, takes the section's share.
     for (const [section, bodies] of [
-      [explorer, ['explorer-tree', 'scm-body']],
+      [explorer, ['meta-launcher', 'explorer-tree', 'scm-body']],
       [apps, ['meta-apps-list', 'meta-schedule-body', 'meta-spend-body']],
     ]) {
       for (const control of [toggleOf(section), resizerAfter(section)])
@@ -167,7 +165,7 @@ async function main() {
         tabsOf(section).map(tab => tab.textContent),
       ),
       [
-        ['Explorer', 'Source Control'],
+        ['Apps', 'Explorer', 'Source Control'],
         ['Skills', 'Extensions', 'Plugins'],
         ['Connectors', 'Schedule', 'Spend'],
       ],
@@ -221,13 +219,13 @@ async function main() {
     assert.strictEqual(bodyLayout(el(win, 'meta-section-info-body')), '123px');
     assert.strictEqual(bodyLayout(el(win, 'meta-machines-pane')), 'equal');
     assert.strictEqual(bodyLayout(el(win, 'meta-apps-list')), 'equal');
-    // The collapsed Explorer section, opened by a click, folds Task
+    // The collapsed workspace section, opened by a click, folds Task
     // Info (one section at a time) and keeps an equal share ('junk'
-    // is no stored height).
+    // is no stored height) for the pane it opens on, the Apps grid.
     click(win, toggleOf(explorer));
     assertExpanded(explorer, true);
     assertExpanded(info, false);
-    assert.strictEqual(bodyLayout(el(win, 'explorer-tree')), 'equal');
+    assert.strictEqual(bodyLayout(el(win, 'meta-launcher')), 'equal');
     assertResizer(resizerAfter(info), 'static');
     // A static separator ignores a double-click: the stored height stays.
     resizerAfter(info).dispatchEvent(
@@ -334,17 +332,17 @@ async function main() {
 
   await test('a drag pins the expanded bodies above the moved boundary, and only those', () => {
     const HK = 'kiss-meta-section-h:';
-    // No task: Task Info, Machines, Explorer · Source Control, Skills ·
-    // Extensions · Plugins and Connectors · Schedule · Spend share the
-    // panel equally, each body laid out 200px tall.
+    // No task: Task Info, Machines, Apps · Explorer · Source Control,
+    // Skills · Extensions · Plugins and Connectors · Schedule · Spend
+    // share the panel equally, each body laid out 200px tall.
     let win = makePage({bodyHeight: 200}).win;
     const r = resizerAfter(el(win, 'meta-skills'));
     assertResizer(r, 'handle');
     // Dragging the boundary under Skills · Extensions · Plugins 40px
     // down pins Task Info and Machines at the height they have and fixes
     // Skills · Extensions · Plugins 40px taller; Connectors · Schedule ·
-    // Spend, last, fills.  A hidden section above (Explorer · Source
-    // Control here) is not pinned.
+    // Spend, last, fills.  A hidden section above (Apps · Explorer ·
+    // Source Control here) is not pinned.
     el(win, 'meta-explorer').hidden = true;
     pointer(win, r, 'pointerdown');
     pointer(win, r, 'pointermove', {clientY: 40});

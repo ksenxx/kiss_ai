@@ -230,11 +230,16 @@ def test_only_what_differs_from_the_products_settings_is_stored(tmp_path: Path) 
     assert _stored(server, events, {
         "max_budget": "12", "use_memory": "yes", "compaction": 1, "default_work_dir": 7,
         "unknown": True, "victory_sound": "loud", "send_sound": 1, "finish_sound": "off",
+        "send_sound_choice": "Bell!", "finish_sound_choice": 7, "sound_volume": "50",
+        "notify_finished": "yes", "notify_question": 1, "notify_desktop": None,
         "api_keys": {"NOT_A_KEY": "x" * 20, "ANTHROPIC_API_KEY": 5, "GEMINI_API_KEY": "   "},
     }) == {}
     junk_forms: tuple[object, ...] = (
         "nope", None, {"max_budget": float("inf")}, {"max_budget": True},
-        {"max_budget": 10**400}, {"default_work_dir": "   "}, {"api_keys": []})
+        {"max_budget": 10**400}, {"default_work_dir": "   "}, {"api_keys": []},
+        {"send_sound_choice": ""}, {"finish_sound_choice": "x" * 33},
+        {"sound_volume": 101}, {"sound_volume": -1}, {"sound_volume": True},
+        {"sound_volume": 50.5})
     for junk in junk_forms:
         assert _stored(server, events, junk) == {}
     assert _stored(server, events, {
@@ -249,11 +254,16 @@ def test_only_what_differs_from_the_products_settings_is_stored(tmp_path: Path) 
     # The chat sounds are the page's to read, each kept as sent: one
     # sound alone, both, and the one box there was for both (which a
     # page not reloaded since still sends), beside a sound's own or not.
-    sound_forms: tuple[dict[str, bool], ...] = (
+    # So are the clip of each sound, how loud the sounds are, and what
+    # the chats of the project notify of.
+    page_forms: tuple[dict[str, object], ...] = (
         {"send_sound": True}, {"send_sound": False, "finish_sound": True},
-        {"victory_sound": False}, {"victory_sound": True, "finish_sound": False})
-    for sounds in sound_forms:
-        assert _stored(server, events, sounds) == sounds
+        {"victory_sound": False}, {"victory_sound": True, "finish_sound": False},
+        {"send_sound_choice": "pop", "finish_sound_choice": "glass", "sound_volume": 0},
+        {"sound_volume": 100, "notify_finished": False, "notify_question": True},
+        {"notify_desktop": True})
+    for preferences in page_forms:
+        assert _stored(server, events, preferences) == preferences
     # A project's default folder and models stand against the product's
     # default working directory (the one in use), default model and
     # refusal fallback model: the same is not stored, however the

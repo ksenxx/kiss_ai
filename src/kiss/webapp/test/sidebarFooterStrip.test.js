@@ -6,18 +6,25 @@
 // End-to-end (JSDOM) tests, driving the real chat.html + api.js +
 // terminalTab.js + main.js, for the strip under the Chats list
 // (#sidebar-footer) and the one under the task-info panel
-// (#meta-footer):
+// (#meta-footer), the tiles of that panel's Apps tab and the rows over
+// the Chats list:
 // * the Chats strip holds the user's name, the three appearance
 //   buttons and the two text size buttons; the theme button says what
 //   a press switches to, the contrast and auto buttons are pressed
 //   while on;
-// * the task-info strip holds Settings, Terminal, Browser, Git commit
-//   and Create pull request;
-// * a button leaves the task-info drawer that would cover what it
-//   opens (Settings, Terminal, Browser and Git commit), while a docked
-//   desktop panel stays; closing the Settings sheet hands the focus to
-//   the button that opened it, or to the panel's way back when that
-//   button went off screen with its panel;
+// * the task-info strip holds Git commit and Create pull request, and
+//   nothing else; Terminal, Browser and Office are tiles of the Apps
+//   tab, an icon over its name each;
+// * "+ New", Projects and Settings are the rows over the Chats list;
+//   "+ New" opens a new chat as the composer's New chat button does,
+//   Settings opens the settings sheet and closes it again;
+// * a button, tile or row leaves the drawer that would cover what it
+//   opens (Terminal, Browser and Git commit the task-info drawer,
+//   "+ New" and Settings the Chats drawer), while a docked desktop
+//   panel stays; closing the Settings sheet hands the focus to the row
+//   that opened it, or to the drawer's toggle when the row went off
+//   screen with its drawer, as the Explorer's folder dialog does when
+//   it closes after the task-info drawer;
 // * the two font buttons move the size of all text 1px at a time from
 //   10px to 20px, remembered in localStorage, and the Monaco editors
 //   and the terminals take it;
@@ -37,10 +44,18 @@ const {
   plain,
   settle,
 } = require('./simplify2_harness');
-const {makeRunner} = require('./ui_antipattern_harness');
+const {
+  makeRunner,
+  openExplorer,
+  runMenuItem,
+  click: pointerClick,
+} = require('./ui_antipattern_harness');
+const {rootRows} = require('./workdir_helpers');
 const {
   CHATS_STRIP,
   INFO_STRIP,
+  APP_TILES,
+  CHATS_ROWS,
   windows,
   makeStripPage,
   stripButtons,
@@ -67,10 +82,12 @@ function assertNamed(btn) {
   assert.ok(btn.dataset.tooltip, name + ' has a tooltip');
 }
 
-/** Click a button as a pointer does: it takes the focus first. */
+/** Click a button as a pointer does: it takes the focus first, and the
+ * click says it is a pointer's, at which the page takes the focus off
+ * a toolbar button again. */
 function press(win, btn) {
   btn.focus();
-  click(win, btn);
+  pointerClick(win, btn);
 }
 
 /** The text size the page shows, as the root's `--theme-font-size`. */
@@ -165,14 +182,26 @@ async function main() {
       INFO_STRIP,
     );
     stripButtons(win, 'meta-footer').forEach(assertNamed);
-    // Each strip ends its panel: only the panel's resize handle follows.
-    for (const [strip, handle] of [
-      ['sidebar-footer', 'sidebar-resizer'],
-      ['meta-footer', 'meta-resizer'],
-    ]) {
-      const next = byId(win, strip).nextElementSibling;
-      assert.strictEqual(next, byId(win, handle), strip);
-      assert.strictEqual(next.nextElementSibling, null, strip);
+    // The apps are tiles of the Apps tab, the first of its section and
+    // the one on show: an icon over the app's name, named for a screen
+    // reader and on hover as its strip button was.
+    const tiles = stripButtons(win, 'meta-launcher');
+    assert.deepStrictEqual(tiles.map(buttonName), APP_TILES);
+    assert.deepStrictEqual(
+      tiles.map(tile => tile.querySelector('.launcher-tile-name').textContent),
+      ['Terminal', 'Browser', 'Office'],
+    );
+    for (const tile of tiles) {
+      assert.ok(tile.classList.contains('launcher-tile'), tile.id);
+      assert.ok(tile.querySelector('svg[aria-hidden="true"]'), tile.id);
+      assert.ok(tile.getAttribute('aria-label'), tile.id + ' has a name');
+      assert.ok(tile.dataset.tooltip, tile.id + ' has a tooltip');
+    }
+    assert.ok(!byId(win, 'meta-launcher-pane').hidden, 'the Apps tab shows');
+    assert.strictEqual(win.document.getElementById('settings-btn'), null);
+    // Each strip ends its panel.
+    for (const strip of ['sidebar-footer', 'meta-footer']) {
+      assert.strictEqual(byId(win, strip).nextElementSibling, null, strip);
     }
     /** Click the button `id` of the open task-info drawer. */
     const clickInInfoDrawer = id => {
@@ -197,6 +226,20 @@ async function main() {
     assert.strictEqual(xterm.terminals.length, 1);
     assert.strictEqual(ofType(posted, 'terminalOpen').length, 1);
 
+    // The office is asked for in the palette of the page: the one on
+    // show (which the hour may choose), then the other one.
+    const shown = win.document.body.classList.contains('light-theme')
+      ? ['light', 'dark']
+      : ['dark', 'light'];
+    clickInInfoDrawer('office-btn');
+    assert.ok(!info.classList.contains('open'), 'Office closed it');
+    click(win, byId(win, 'theme-btn'));
+    clickInInfoDrawer('office-btn');
+    assert.deepStrictEqual(
+      plain(ofType(posted, 'officeOpen')),
+      shown.map(theme => ({type: 'officeOpen', theme})),
+    );
+
     // A commit reports in the transcript, which the drawer would cover;
     // a pull request reports in a toast, which shows over the drawer.
     win._testApi.switchToTab('a1');
@@ -207,42 +250,156 @@ async function main() {
     assert.ok(!info.classList.contains('open'), 'Git commit closed it');
     assert.strictEqual(ofType(posted, 'autocommitAction').length, 1);
 
-    // Settings leaves the drawer too.  Its button goes off screen with
-    // the drawer, so closing the sheet hands the focus to the drawer's
-    // toggle.
-    click(win, byId(win, 'meta-drawer-btn'));
-    assert.ok(info.classList.contains('open'), 'the drawer is open');
+    // Settings, a row of the Chats drawer, leaves that drawer.  The row
+    // goes off screen with it, so closing the sheet hands the focus to
+    // the drawer's toggle.
+    const chats = byId(win, 'sidebar');
+    const settings = byId(win, 'settings-row');
+    click(win, byId(win, 'menu-btn'));
+    assert.ok(chats.classList.contains('open'), 'the Chats drawer is open');
     const asked = ofType(posted, 'getConfig').length;
-    press(win, byId(win, 'settings-btn'));
-    assert.ok(!info.classList.contains('open'), 'Settings closed it');
+    press(win, settings);
+    assert.ok(!chats.classList.contains('open'), 'Settings closed it');
     assert.ok(sheet.classList.contains('open'), 'the sheet is open');
+    assert.strictEqual(settings.getAttribute('aria-expanded'), 'true');
     assert.strictEqual(ofType(posted, 'getConfig').length, asked + 1);
     press(win, byId(win, 'settings-panel-close'));
     assert.ok(!sheet.classList.contains('open'));
-    assert.strictEqual(
-      win.document.activeElement,
-      byId(win, 'meta-drawer-btn'),
-    );
+    assert.strictEqual(settings.getAttribute('aria-expanded'), 'false');
+    assert.strictEqual(win.document.activeElement, byId(win, 'menu-btn'));
+    // The drawer open again while the sheet shows: the row closes the
+    // sheet, and the focus, which is on the row, stays there.
+    press(win, settings);
+    click(win, byId(win, 'menu-btn'));
+    press(win, settings);
+    assert.ok(!sheet.classList.contains('open'), 'the row toggles the sheet');
+    assert.strictEqual(win.document.activeElement, settings);
   });
 
   await test('a phone has no drawer toggle: the closed sheet focuses New chat', async () => {
     const {win} = makeStripPage({userAgent: PHONE_UA});
     assert.ok(win.document.body.classList.contains('remote-mobile'));
-    // A phone shows the task info by a swipe; the toggle stands in for
-    // it here (the stylesheet hides it on a phone).
-    click(win, byId(win, 'meta-drawer-btn'));
-    assert.ok(byId(win, 'meta-panel').classList.contains('open'));
-    press(win, byId(win, 'settings-btn'));
-    assert.ok(!byId(win, 'meta-panel').classList.contains('open'));
+    // A phone shows the chats by a swipe; the toggle stands in for it
+    // here (the stylesheet hides it on a phone).
+    click(win, byId(win, 'menu-btn'));
+    assert.ok(byId(win, 'sidebar').classList.contains('open'));
+    press(win, byId(win, 'settings-row'));
+    assert.ok(!byId(win, 'sidebar').classList.contains('open'));
     press(win, byId(win, 'settings-panel-close'));
     assert.strictEqual(win.document.activeElement, byId(win, 'new-chat-btn'));
+  });
+
+  await test("the Explorer's folder dialog closes after its drawer: the focus goes to the drawer's toggle, on a phone to New chat", async () => {
+    // "Add Folder to Explorer..." opens the folder dialog in the
+    // task-info drawer, for the Explorer row it was picked on, and adds
+    // a folder typed into it once the daemon has listed it.  Git commit
+    // closed the drawer meanwhile and, pressed with a pointer, left the
+    // focus on the page.  The row is out of reach then: the focus goes
+    // to the drawer's toggle or, on a phone, which shows none (the
+    // toggle stands in for its swipe here), to New chat.
+    for (const [userAgent, standIn] of [
+      [undefined, 'meta-drawer-btn'],
+      [PHONE_UA, 'new-chat-btn'],
+    ]) {
+      const {win, posted} = makeStripPage({userAgent});
+      const info = byId(win, 'meta-panel');
+      click(win, byId(win, 'meta-drawer-btn'));
+      openExplorer(win, posted, []);
+      runMenuItem(win, rootRows(win)[0], 'Add Folder to Explorer...');
+      const dialog = byId(win, 'folder-picker');
+      assert.ok(info.contains(dialog) && !dialog.hidden, 'open in the drawer');
+      dialog.querySelector('.folder-picker-input').value = '/data/other';
+      click(win, dialog.querySelector('.folder-picker-select'));
+      const asked = ofType(posted, 'listDir').pop();
+      assert.strictEqual(asked.path, '/data/other', 'the daemon lists it');
+      press(win, byId(win, 'autocommit-btn'));
+      assert.ok(info.hasAttribute('inert'), 'the drawer is out of reach');
+      assert.strictEqual(win.document.activeElement, win.document.body);
+      send(win, {
+        type: 'dirListing',
+        token: asked.token,
+        path: asked.path,
+        root: asked.path,
+        entries: [],
+      });
+      assert.ok(dialog.hidden, 'the dialog closed');
+      assert.strictEqual(rootRows(win).length, 2, 'the folder is added');
+      assert.strictEqual(win.document.activeElement, byId(win, standIn));
+    }
+  });
+
+  await test('"+ New", Projects and Settings are the rows over the Chats list', async () => {
+    const {win} = makeStripPage();
+    const rows = Array.from(win.document.querySelectorAll('.sidebar-nav-row'));
+    assert.deepStrictEqual(rows.map(row => row.id), CHATS_ROWS);
+    // One after the other, between the refresh row and the search row:
+    // the Tab key reaches them in that order.
+    const refresh = rows[0].previousElementSibling;
+    assert.ok(refresh.classList.contains('sidebar-refresh-row'));
+    assert.strictEqual(rows[0].nextElementSibling, rows[1]);
+    assert.strictEqual(rows[1].nextElementSibling, rows[2]);
+    const search = rows[2].nextElementSibling;
+    assert.ok(search.classList.contains('history-search-row'));
+    // Each is a native button: an icon and its name.
+    assert.deepStrictEqual(
+      rows.map(row => row.textContent.trim()),
+      ['New', 'Projects', 'Settings'],
+    );
+    for (const row of rows) {
+      assert.strictEqual(row.tagName, 'BUTTON', row.id);
+      assert.ok(row.querySelector('svg[aria-hidden="true"]'), row.id);
+    }
+    assert.strictEqual(rows[0].getAttribute('aria-label'), 'New chat');
+    assert.strictEqual(rows[0].dataset.tooltip, 'New chat');
+    assert.strictEqual(rows[2].getAttribute('aria-controls'), 'settings-panel');
+    assert.strictEqual(rows[2].getAttribute('aria-expanded'), 'false');
+  });
+
+  await test('"+ New" opens a new chat as the composer\'s New chat button does, in front of its drawer', async () => {
+    /** What a click on the control `id` leaves of a page whose Chats
+     * drawer is open over a used chat. */
+    const outcome = id => {
+      const {win} = makeStripPage();
+      const chats = byId(win, 'sidebar');
+      click(win, byId(win, 'menu-btn'));
+      assert.ok(chats.classList.contains('open'), 'the drawer is open');
+      const before = Array.from(win._testApi.openTabs()).map(tab => tab.id);
+      click(win, byId(win, id));
+      const after = Array.from(win._testApi.openTabs()).map(tab => tab.id);
+      return {
+        opened: after.filter(tabId => !before.includes(tabId)).length,
+        onScreen: !before.includes(win._testApi.getActiveTabId()),
+        focus: win.document.activeElement.id,
+        drawerOpen: chats.classList.contains('open'),
+      };
+    };
+    const newChat = {opened: 1, onScreen: true, focus: 'task-input'};
+    assert.deepStrictEqual(
+      outcome('new-chat-btn'),
+      Object.assign({drawerOpen: true}, newChat),
+    );
+    assert.deepStrictEqual(
+      outcome('new-chat-row'),
+      Object.assign({drawerOpen: false}, newChat),
+    );
+
+    // On a phone the new chat's textbox unfolds and takes the focus.
+    const {win} = makeStripPage({userAgent: PHONE_UA});
+    const fold = byId(win, 'input-drawer-btn');
+    click(win, fold);
+    assert.strictEqual(fold.getAttribute('aria-expanded'), 'false');
+    click(win, byId(win, 'menu-btn'));
+    click(win, byId(win, 'new-chat-row'));
+    assert.ok(!byId(win, 'sidebar').classList.contains('open'));
+    assert.strictEqual(fold.getAttribute('aria-expanded'), 'true');
+    assert.strictEqual(win.document.activeElement, byId(win, 'task-input'));
   });
 
   await test('the docked desktop panels stay open', async () => {
     const {win, posted, xterm} = makeStripPage({desktop: true});
     const body = win.document.body;
     const info = byId(win, 'meta-panel');
-    const settings = byId(win, 'settings-btn');
+    const settings = byId(win, 'settings-row');
     assert.ok(body.classList.contains('remote-desktop'));
     const docked = info.classList.contains('open');
     click(win, byId(win, 'browser-btn'));
@@ -254,25 +411,24 @@ async function main() {
     click(win, byId(win, 'autocommit-btn'));
     assert.strictEqual(ofType(posted, 'autocommitAction').length, 1);
     assert.strictEqual(info.classList.contains('open'), docked, 'unchanged');
-    // The content tabs slid the panel off the window: its tab brings
-    // it back, the strip and its Settings button with it.
-    assert.ok(body.classList.contains('meta-hidden'));
-    click(win, byId(win, 'meta-drawer'));
-    assert.ok(!body.classList.contains('meta-hidden'));
+    // The content tabs stand beside the panel, its strip in reach.
+    assert.ok(body.classList.contains('content-pane-open'));
+    assert.ok(!info.hasAttribute('inert'), 'the panel is in reach');
+    // Settings is a row of the Chats panel, docked too: it stays.
+    const chats = byId(win, 'sidebar');
     press(win, settings);
     assert.ok(byId(win, 'settings-panel').classList.contains('open'));
-    assert.ok(!body.classList.contains('meta-hidden'), 'still on show');
+    assert.ok(chats.classList.contains('open'), 'the Chats panel stays');
     assert.strictEqual(info.classList.contains('open'), docked, 'unchanged');
-    // Closing the sheet hands the focus back to the button that opened it,
+    // Closing the sheet hands the focus back to the row that opened it,
     press(win, byId(win, 'settings-panel-close'));
     assert.strictEqual(win.document.activeElement, settings);
-    // or, when a file opening meanwhile slid the panel away, to the tab
-    // that brings the panel back.
+    // also when a file opened beside the panels meanwhile.
     press(win, settings);
     await openFile(win, 'notes.txt');
-    assert.ok(body.classList.contains('meta-hidden'));
+    assert.ok(chats.classList.contains('open'), 'the Chats panel stays');
     press(win, byId(win, 'settings-panel-close'));
-    assert.strictEqual(win.document.activeElement, byId(win, 'meta-drawer'));
+    assert.strictEqual(win.document.activeElement, settings);
   });
 
   await test('the font buttons resize all text from 10px to 20px', async () => {

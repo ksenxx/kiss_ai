@@ -75,7 +75,7 @@ function makePage(opts) {
     pages.push(win);
     if (extraSection)
       win.document
-        .getElementById('meta-resizer')
+        .getElementById('meta-footer')
         .insertAdjacentHTML('beforebegin', EXTRA_SECTION);
     if (url) {
       for (const [k, v] of Object.entries(storage))
@@ -215,12 +215,12 @@ function startOnChat(win, tabId) {
 }
 
 /**
- * Take the workspace (Explorer · Source Control) and global (the one
- * under Task Info, Skills · Extensions · Plugins, Connectors ·
- * Schedule · Spend) sections out of the stack (the `hidden` attribute,
- * which the page watches to re-apply the layout), leaving only Task
- * Info: the page itself keeps Recommendations hidden while it has no
- * task.
+ * Take the workspace (Apps · Explorer · Source Control) and global
+ * (the one under Task Info, Skills · Extensions · Plugins, Connectors
+ * · Schedule · Spend) sections out of the stack (the `hidden`
+ * attribute, which the page watches to re-apply the layout), leaving
+ * only Task Info: the page itself keeps Recommendations hidden while
+ * it has no task.
  */
 async function hideGlobalSections(win) {
   for (const id of ['meta-explorer', 'meta-users', 'meta-skills', 'meta-apps'])

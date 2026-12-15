@@ -13,6 +13,9 @@
 // subpanel edits the choices (chat.html #cfg-sounds-volume and the
 // #cfg-*-sound rows); they are kept per browser profile (localStorage)
 // and same-origin pages follow each other through the `storage` event.
+// The project of a chat may have a say of its own on the chat's
+// sounds (whether one sounds, which, how loud: the "Sounds" of its
+// panel, media/projects.js), which stands in for this browser's.
 // main.js, and whoever else has something to sound, asks
 // `window.KissSounds`.
 //
@@ -109,6 +112,37 @@
   /** Whether *id* is one of the sounds of *kind*. */
   function known(kind, id) {
     return KINDS[kind].sounds.some(sound => sound[0] === id);
+  }
+
+  /**
+   * The sounds of a kind there are to choose from.
+   *
+   * @param {string} kind A kind of sound: a key of KINDS.
+   * @returns {Array<Array<string>>} Each sound as [id, name]; the
+   *     first is the one of a browser that has made no choice.
+   */
+  function sounds(kind) {
+    return KINDS[kind].sounds;
+  }
+
+  /**
+   * The sound this browser plays for a kind: the one its row of the
+   * Settings sheet lists.
+   *
+   * @param {string} kind A kind of sound: a key of KINDS.
+   * @returns {string} The sound's id.
+   */
+  function choice(kind) {
+    return chosen[kind].id;
+  }
+
+  /**
+   * How loud the sounds of this page are in this browser.
+   *
+   * @returns {number} From 0 to 1.
+   */
+  function level() {
+    return volume;
   }
 
   /** Show in the "Sounds" subpanel what this browser plays. */
@@ -223,15 +257,21 @@
     return !!global.KissAudio && global.KissAudio.muted();
   }
 
+  // What was said about the sound of a player beside this browser's
+  // choices: the say of the chat's project (play's `ofProject`), or
+  // the volume a sound is tried at (preview).
+  const said = new WeakMap();
+
   /**
-   * Start *player* at the volume the user set, on the speaker they
-   * chose.
+   * Start *player* on the speaker the user chose, at the volume said
+   * for it (`said`), else at the one the user set for this browser.
    *
    * @param {HTMLAudioElement} player The clip to start.
    * @returns {Promise|undefined} What `player.play()` returns.
    */
   function start(player) {
-    player.volume = volume;
+    const own = said.get(player);
+    player.volume = own && own.volume !== undefined ? own.volume : volume;
     return global.KissAudio ? global.KissAudio.play(player) : player.play();
   }
 
@@ -280,10 +320,6 @@
   const waitingIn = new WeakMap();
   // The players that already are the second fetch of a clip.
   const retried = new WeakSet();
-  // The players a project asked for with its own "Play chat finished
-  // sound": that setting overrides this browser's box, which does not
-  // silence them.
-  const forProject = new WeakSet();
 
   // How long a clip in its turn may go without an outcome or a step of
   // its playback (`timeupdate` comes several times a second).
@@ -304,10 +340,10 @@
     // Muted since this one was queued (the sound's Settings box here,
     // or on another page of the profile): its turn sounds nothing, and
     // nothing more is heard from it.  The turn goes to the ones after
-    // it, each on its own terms: a project's own setting is not that
-    // box, and the player it asked for sounds.  The mute of the whole
-    // page silences that one too.
-    if (muted() || (!chosen.receive.on && !forProject.has(player))) {
+    // it, each on its own terms: a project's own "Chat finished" is
+    // not that box, and the player it asked for sounds.  The mute of
+    // the whole page silences that one too.
+    if (muted() || (!chosen.receive.on && !said.get(player).on)) {
       unhook(player);
       soundNext(next);
       return;
@@ -408,8 +444,8 @@
     if (!retried.has(player)) {
       fresh = new global.Audio(player.src);
       retried.add(fresh);
-      // The second fetch sounds for the same finish.
-      if (forProject.has(player)) forProject.add(fresh);
+      // The second fetch sounds for the same finish, as its project said.
+      said.set(fresh, said.get(player));
     }
     const list = waitingIn.get(player);
     const at = list ? list.indexOf(player) : -1;
@@ -446,7 +482,8 @@
    * Play the user's sound for a kind, once, unless the page has no
    * such clip or the sound is off: never while the user has muted the
    * page; else the project of the chat decides when it has a say on
-   * that sound, else the kind's box in this browser.  A "received"
+   * that sound, else the kind's box in this browser.  The sound and
+   * its volume are the project's too where it names them.  A "received"
    * clip that the autoplay policy refuses is kept for the next gesture
    * (`deferred`), and one whose download or decoding fails is fetched
    * once more on a fresh player (playerFailed): the finish or the
@@ -455,21 +492,22 @@
    *
    * @param {string} kind 'send', 'receive' or another kind whose
    *     sound is heard once.
-   * @param {boolean} [ofProject] What the project of the chat says
-   *     about that sound when it has a say: true plays it though the
-   *     box of this browser is clear, false keeps it silent.
+   * @param {{on: (boolean|undefined), id: (string|undefined),
+   *     volume: (number|undefined)}} [ofProject] What the project of
+   *     the chat says about that sound, each where it has a say: `on`
+   *     true plays it though the box of this browser is clear, false
+   *     keeps it silent; `id` is the sound to play, one of the kind's
+   *     (any other is no say); `volume`, from 0 to 1, is how loud.
    */
-  function play(kind, ofProject) {
+  function play(kind, ofProject = {}) {
     if (muted()) return;
-    if (!(ofProject === undefined ? chosen[kind].on : ofProject)) return;
-    const player = newPlayer(kind + '-' + chosen[kind].id);
+    if (!(ofProject.on === undefined ? chosen[kind].on : ofProject.on)) return;
+    const id = known(kind, ofProject.id) ? ofProject.id : chosen[kind].id;
+    const player = newPlayer(kind + '-' + id);
     if (!player) return;
-    if (kind !== 'receive') {
-      startOnce(player);
-      return;
-    }
-    if (ofProject) forProject.add(player);
-    startInTurn(player, []);
+    said.set(player, ofProject);
+    if (kind !== 'receive') startOnce(player);
+    else startInTurn(player, []);
   }
 
   // The player of the last preview.  The next one stops it, so that
@@ -479,17 +517,21 @@
 
   /**
    * Play a sound of a kind once, whether or not the kind is on: what
-   * the buttons of the "Sounds" subpanel do.  A muted page stays
-   * silent.
+   * the buttons of the "Sounds" subpanel do, and those of a project's
+   * panel.  A muted page stays silent.
    *
    * @param {string} kind A kind of sound: a key of KINDS (a sound
    *     that is played in a loop is heard for one turn of it).
    * @param {string} id The sound, one of the kind's.
+   * @param {number} [loudness] How loud, from 0 to 1, when that is
+   *     not the volume of this browser: a project's own.
    */
-  function preview(kind, id) {
+  function preview(kind, id, loudness) {
     if (previewing) retire(previewing);
     previewing = newPlayer(kind + '-' + id);
-    if (previewing) startOnce(previewing);
+    if (!previewing) return;
+    if (loudness !== undefined) said.set(previewing, {volume: loudness});
+    startOnce(previewing);
   }
 
   // @@singularity:ring@@
@@ -522,9 +564,12 @@
     play,
     preview,
     // @@singularity:ring-export@@
+    sounds,
+    choice,
     setChoice,
     enabled,
     setEnabled,
+    level,
     setVolume,
   };
 })(window);

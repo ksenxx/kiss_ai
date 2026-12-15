@@ -46,7 +46,6 @@ from kiss.tests.webapp.test_sidebar_menus import (
     _inject_file_link,
     _open_page,
     _open_report_pdf,
-    _panel_click,
     _pdf_note,
     _route_pdfjs,
     _wait_pdf_rendered,
@@ -143,7 +142,7 @@ def _check_stall_reported_then_recovers(browser, harness, stalled: str) -> None:
         assert _pdf_note(page) == _TIMEOUT_NOTE
         assert requests.count(stalled) == 1
         context.unroute(_PDFJS_BUILD_GLOB)
-        _panel_click(_explorer_row(page, "report.pdf"))
+        _explorer_row(page, "report.pdf").click()
         note.wait_for(state="detached", timeout=15000)
         _wait_pdf_rendered(page)
         assert page.locator(_PDF_VIEWER + " div.content-binary-note").count() == 0
@@ -207,7 +206,7 @@ def test_pdf_viewer_timed_out_import_that_later_succeeds_allocates_no_worker_url
         page.wait_for_timeout(3000)
         assert page.evaluate("window.__objectUrls") == []
         context.unroute(_PDFJS_BUILD_GLOB)
-        _panel_click(_explorer_row(page, "report.pdf"))
+        _explorer_row(page, "report.pdf").click()
         note.wait_for(state="detached", timeout=15000)
         _wait_pdf_rendered(page)
         urls = page.evaluate("window.__objectUrls")

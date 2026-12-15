@@ -10,8 +10,9 @@ media files as they are released, where a comment line stands for each
 part of a private feature.  The page must be a whole program without
 those parts.  The test opens it in a browser: it loads without an
 error, shows the composer and the Machines section of a machine with
-one user, has no element of a private panel, and asks the daemon for
-no file but the released ones.
+one user, has the apps of a release as the tiles of its Apps tab and
+no element of a private panel, and asks the daemon for no file but
+the released ones.
 
 Not driven by a test: what is not counted as the page's error when a
 network link of the machine comes or goes during the load (the
@@ -45,9 +46,10 @@ from kiss.tests.conftest import goto_retrying_network_change
 from kiss.tests.remote_daemon import RemoteDaemon, start_remote_daemon
 
 # The daemon has answered the page: the name of its model stands where
-# the page showed "loading..." until then.
+# the page showed "loading..." until then (between two marks that keep
+# the name in reading order, which are no part of it).
 MODEL_NAMED = """
-() => document.getElementById('model-name').textContent.trim() !== 'loading...'
+() => document.getElementById('model-name').textContent.replace(/\\u200e/g, '') !== 'loading...'
 """
 
 # The Machines pane lists this machine.
@@ -57,11 +59,12 @@ MACHINES_LISTED = """
 
 # What only an installation with the private features shows: the Users
 # and Groups tabs, the people who can sign in and the note for guests,
-# the Notifications subpanel of the chats between users, what shares a
-# chat, and a button that leaves the page for another view of the daemon.
+# the box of "Notifications" that is for the chats between users, what
+# shares a chat, and the tile of an app that leaves the page for
+# another view of the daemon.
 PRIVATE_ELEMENTS = (
     "#meta-users-tab", "#meta-groups-tab", "#meta-users-list", "#allowed-users",
-    "#tunnel-guest-note", "#notifications-toggle", "#share-notice", "#fg-sharing",
+    "#tunnel-guest-note", "#cfg-notify-show", "#share-notice", "#fg-sharing",
     ".fg-share-row", "[data-href]",
 )
 
@@ -190,6 +193,11 @@ def test_the_page_without_the_private_features_is_whole(
     assert section.locator(".meta-section-toggle").inner_text().strip() == "Machines"
     assert section.locator(".meta-tabs").count() == 0
     assert page.evaluate(PRESENT, list(PRIVATE_ELEMENTS)) == []
+    # The Apps tab of the workspace section holds the apps of a release,
+    # a tile each.
+    assert page.eval_on_selector_all(
+        "#meta-launcher .launcher-tile", "tiles => tiles.map(tile => tile.id)",
+    ) == ["terminal-btn", "browser-btn", "office-btn"]
     # The Filter and group menu has the rows of a release, each with its submenu.
     assert page.evaluate(FILTER_SETTINGS) == {
         "rows": RELEASED_SETTINGS, "submenus": RELEASED_SETTINGS,

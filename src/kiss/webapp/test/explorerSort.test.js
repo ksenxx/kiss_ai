@@ -24,7 +24,7 @@ const {
 } = require('./simplify2_harness');
 const {
   all,
-  showSection,
+  showPane,
   menuItem,
   rightClick,
   forbidNativeDialogs,
@@ -83,7 +83,7 @@ function makePage(storage) {
   });
   windows.push(win);
   send(win, {type: 'configData', config: {work_dir: WD}});
-  showSection(win, 'meta-explorer');
+  showPane(win, 'meta-explorer-tab');
   return {win, posted};
 }
 

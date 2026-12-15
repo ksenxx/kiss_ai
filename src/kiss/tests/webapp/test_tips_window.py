@@ -306,7 +306,7 @@ def test_tips_open_in_the_flow_of_the_page_where_they_were_asked_for(browser, ha
         assert page.evaluate(_OVER_THE_PAGE_JS) == over_the_page, "the tips added no layer"
 
         # ---- Opened by the Tips button: a box under its row, in the Settings.
-        page.locator("#settings-btn").click()
+        page.locator("#settings-row").click()
         page.wait_for_selector("#settings-panel.open", state="visible", timeout=5000)
         over_the_page = page.evaluate(_OVER_THE_PAGE_JS)
         page.locator("#tips-btn").click()
@@ -357,10 +357,10 @@ def test_tips_open_in_the_flow_of_the_page_where_they_were_asked_for(browser, ha
         assert _wait_tips(page, shown=False)["expanded"] == "false"
         page.locator("#tips-btn").click()
         _wait_tips(page, shown=True)
-        page.locator("#settings-btn").click()
+        page.locator("#settings-row").click()
         page.wait_for_selector("#settings-panel:not(.open)", state="attached", timeout=5000)
         _wait_tips(page, shown=False)
-        page.locator("#settings-btn").click()
+        page.locator("#settings-row").click()
         page.wait_for_selector("#settings-panel.open", state="visible", timeout=5000)
         assert _tips_state(page) == {"open": False, "expanded": "false"}
     finally:

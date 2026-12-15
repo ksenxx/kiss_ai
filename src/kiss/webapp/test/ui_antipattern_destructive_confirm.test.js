@@ -35,7 +35,7 @@ async function main() {
     const {win, posted} = h.makePage();
     const tabId = win._testApi.getActiveTabId();
     h.send(win, {type: 'status', running: true, tabId, startTs: Date.now()});
-    h.click(win, h.byId(win, 'settings-btn'));
+    h.click(win, h.byId(win, 'settings-row'));
     h.click(win, h.byId(win, 'cfg-server-reset-btn'));
     assert.strictEqual(
       win.document.activeElement,
@@ -117,7 +117,7 @@ async function main() {
 
   await test('custom-model delete needs the inline Delete confirm', () => {
     const {win, posted} = h.makePage();
-    h.click(win, h.byId(win, 'settings-btn'));
+    h.click(win, h.byId(win, 'settings-row'));
     h.send(win, {
       type: 'myModelsData',
       models: [{name: 'model-b', endpoint: '', api_key: '', headers: ''}],

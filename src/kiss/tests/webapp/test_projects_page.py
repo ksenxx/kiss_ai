@@ -25,6 +25,13 @@
   the last two one widget at one width, and its check boxes two to a
   row; the list a button opens lies under it, inside that row, on a
   desktop and on a phone.
+* A project's panel has the groups "Sounds" and "Notifications", folded
+  like its groups of keys.  They show what this browser plays and tells
+  of until the project has its own choice: the sound of a chat that
+  finished, the volume, a box, saved with the project, are the project's
+  when the page is loaded again, and what the project left alone still
+  follows the Settings sheet.  On a desktop, a tablet and a phone their
+  rows lie inside the panel, the controls of a row side by side.
 
 Real ``RemoteAccessServer`` + headless Chromium; the projects are stored
 by the daemon.  ``test/projectsPage.test.js`` covers the page's logic.
@@ -295,10 +302,10 @@ def _pick_folder(page, button, folder):
 def _open_settings(page):
     """Open the Settings sheet and wait for the daemon's settings in it.
 
-    The sheet is what is looked at: its button, two swipes away on a
-    phone, is pressed by the page.
+    The sheet is what is looked at: its row of the Chats panel, one
+    swipe away on a phone, is pressed by the page.
     """
-    page.evaluate("() => document.getElementById('settings-btn').click()")
+    page.evaluate("() => document.getElementById('settings-row').click()")
     page.wait_for_selector("#settings-panel.open .config-defaults-row", state="visible")
     page.wait_for_function("() => !!document.getElementById('cfg-default-work-dir').dataset.value")
 
@@ -660,9 +667,9 @@ def test_settings_forms_set_their_defaults_in_one_row_and_their_check_boxes_two_
     for options in ({"viewport": {"width": 1400, "height": 900}}, phone):
         context, page = _open_page(browser, harness, **options)
         try:
-            # A project's form holds seven check boxes; the Settings
-            # sheet five of them: its two sound switches stand with the
-            # sounds they play, in its Sounds sub panel.
+            # Either form holds five check boxes: the two sound
+            # switches stand with the sounds they play, in the "Sounds"
+            # of the sheet and of the panel.
             _open_settings(page)
             _assert_form_layout(page, "#settings-panel", [2, 2, 1])
             page.click("#settings-panel-close")
@@ -670,6 +677,198 @@ def test_settings_forms_set_their_defaults_in_one_row_and_their_check_boxes_two_
             _open_projects(page)
             page.click(".projects-new-btn")
             page.locator(f"{_NEW} .config-toggles").scroll_into_view_if_needed()
-            _assert_form_layout(page, _NEW, [2, 2, 2, 1])
+            _assert_form_layout(page, _NEW, [2, 2, 1])
+        finally:
+            context.close()
+
+
+# What the "Sounds" and the "Notifications" of a panel show: each group's
+# title and whether it is unfolded, what its fields hold, by their setting,
+# the volume as it is written out, and the line under "Also notify on the
+# desktop".
+_CHAT_GROUPS_JS = """(panel) => {
+  const groups = Array.from(panel.querySelectorAll('.config-subpanel')).slice(0, 2);
+  const fields = {};
+  for (const group of groups) {
+    for (const field of group.querySelectorAll('[data-setting]')) {
+      fields[field.dataset.setting] = field.type === 'checkbox' ? field.checked : field.value;
+    }
+  }
+  const note = panel.querySelector('.project-desktop-note');
+  return {
+    groups: groups.map(group => {
+      const toggle = group.querySelector('.config-subpanel-toggle');
+      return [toggle.textContent.trim(), toggle.getAttribute('aria-expanded')];
+    }),
+    fields,
+    volume: panel.querySelector('.project-volume-value').textContent,
+    note: note.hidden ? '' : note.textContent,
+  };
+}"""
+# What the browser says of notifications of the system once it has been
+# asked: whether this site may show them, 'none' where the browser has none.
+# Read after a request of the test's own has been answered: the browser has
+# then answered the page's, which went first, and holds what the page reads.
+_BROWSERS_ANSWER_JS = """async () => {
+  if (!window.Notification) return 'none';
+  await Notification.requestPermission();
+  return Notification.permission;
+}"""
+# The line under a ticked "Also notify on the desktop", by that answer.
+_DESKTOP_NOTES = {
+    "granted": "The browser allows this site to notify you.",
+    "denied": "The browser blocks the notifications of this site: allow them in its site settings.",
+    "default": (
+        "The browser has not been told whether this site may notify you: "
+        "tick the box again to be asked."
+    ),
+    "none": "This browser has no notifications of the system.",
+}
+# The keys under which the browser keeps what it plays and tells of.
+_KEPT_CHOICES_JS = "() => Object.keys(localStorage).filter(key => /Sound|Notif/.test(key))"
+# What a browser that has made no choice plays and tells of.
+_BROWSERS_CHOICES = {
+    "sound_volume": "100",
+    "send_sound": True, "send_sound_choice": "classic",
+    "finish_sound": True, "finish_sound_choice": "classic",
+    "notify_finished": True, "notify_question": True, "notify_desktop": False,
+}
+# Where the fields of a panel's unfolded "Sounds" and "Notifications" lie:
+# the box of the panel and how far its content is wider than it, the slider
+# of the volume and the figure beside it, the controls of each row of
+# "Sounds" (its box, its list, its button), and the lines of "Notifications".
+_CHAT_GROUPS_PLACE_JS = """(panel) => {
+  const box = el => {
+    const r = el.getBoundingClientRect();
+    return {left: r.left, right: r.right, top: r.top, bottom: r.bottom};
+  };
+  const [sounds, notices] = panel.querySelectorAll('.config-subpanel-body');
+  return {
+    panel: box(panel),
+    overflow: panel.scrollWidth - panel.clientWidth,
+    lines: [
+      Array.from(sounds.querySelectorAll('.config-sensitivity-row > *'), box),
+      ...Array.from(sounds.querySelectorAll('.config-sound-row'), row =>
+        Array.from(row.children, box),
+      ),
+      ...Array.from(notices.querySelectorAll('.config-checkbox'), line => [box(line)]),
+    ],
+  };
+}"""
+
+
+def _unfold(page, panel, title):
+    """Press the header of the group *title* of *panel*, which is folded, and see it unfold."""
+    toggle = page.locator(f"{panel} .config-subpanel-toggle", has_text=title)
+    toggle.click()
+    assert toggle.get_attribute("aria-expanded") == "true"
+
+
+def _listed_panel(page, name):
+    """The selector of the panel of the saved project *name*, once the Projects page lists it."""
+    _open_projects(page)
+    page.wait_for_function(_LISTED_JS, arg=name)
+    return f'.project-panel[data-project-id="{page.evaluate(_PANEL_ID_JS, name)}"]'
+
+
+def test_a_projects_sounds_and_notifications_are_its_own_once_saved(
+    browser, harness,  # noqa: F811
+):
+    """"Sounds" and "Notifications" of a panel: the browser's choices, then the project's."""
+    context, page = _open_page(browser, harness, viewport={"width": 1280, "height": 900})
+    try:
+        _save_new_project(page, "Own sounds")
+        panel = _listed_panel(page, "Own sounds")
+        # The two groups head the others, folded; a project that has made
+        # no choice shows what this browser plays and tells of.
+        shown = page.evaluate(_CHAT_GROUPS_JS, page.locator(panel).element_handle())
+        assert shown == {
+            "groups": [["Sounds", "false"], ["Notifications", "false"]],
+            "fields": _BROWSERS_CHOICES, "volume": "100%", "note": "",
+        }
+        assert not page.is_visible(f'{panel} [data-setting="sound_volume"]')
+        assert not page.is_visible(f'{panel} [data-setting="notify_finished"]')
+
+        # The project is given a sound, a volume and three boxes of its own.
+        _unfold(page, panel, "Sounds")
+        page.select_option(f'{panel} [data-setting="finish_sound_choice"]', label="Bell")
+        page.fill(f'{panel} [data-setting="sound_volume"]', "40")
+        page.uncheck(f'{panel} [data-setting="send_sound"]')
+        _unfold(page, panel, "Notifications")
+        page.uncheck(f'{panel} [data-setting="notify_finished"]')
+        # "Also notify on the desktop", ticked, has the browser asked: the
+        # line under the box says what it answered.
+        page.check(f'{panel} [data-setting="notify_desktop"]')
+        answer = _DESKTOP_NOTES[page.evaluate(_BROWSERS_ANSWER_JS)]
+        page.wait_for_function(
+            "([panel, answer]) => document.querySelector(panel + ' .project-desktop-note')"
+            ".textContent === answer",
+            arg=[panel, answer],
+        )
+        page.click(f"{panel} .project-save")
+        own = {
+            "finish_sound_choice": "bell", "sound_volume": 40, "send_sound": False,
+            "notify_finished": False, "notify_desktop": True,
+        }
+        _wait_for_stored_settings(harness, "Own sounds", own)
+
+        # The page loaded again shows the project's choices, in groups that
+        # are folded again, and the browser's where the project has none.
+        page.reload()
+        page.wait_for_selector("#task-input", state="visible", timeout=30000)
+        panel = _listed_panel(page, "Own sounds")
+        kept = {**_BROWSERS_CHOICES, **own, "sound_volume": "40"}
+        assert page.evaluate(_CHAT_GROUPS_JS, page.locator(panel).element_handle()) == {
+            "groups": [["Sounds", "false"], ["Notifications", "false"]],
+            "fields": kept, "volume": "40%", "note": answer,
+        }
+        # The browser's own choices are what they were, and the project
+        # follows the one it left alone: unticked in the Settings sheet,
+        # it is unticked in the panel, and nothing more is the project's.
+        assert page.evaluate(_KEPT_CHOICES_JS) == []
+        _open_settings(page)
+        page.click("#notifications-toggle")
+        page.uncheck("#cfg-notify-question")
+        page.click("#settings-panel-close")
+        shown = page.evaluate(_CHAT_GROUPS_JS, page.locator(panel).element_handle())
+        assert shown["fields"] == {**kept, "notify_question": False}
+        assert page.evaluate(_KEPT_CHOICES_JS) == ["kissNotifyQuestion"]
+        _wait_for_stored_settings(harness, "Own sounds", own)
+    finally:
+        context.close()
+
+
+def test_sounds_and_notifications_lie_inside_a_panel_on_desktop_tablet_and_phone(
+    browser, harness,  # noqa: F811
+):
+    """The rows of the two groups, unfolded, in the three layouts of the page."""
+    tablet = dict(viewport={"width": 820, "height": 1180}, has_touch=True)
+    phone = dict(
+        viewport={"width": 393, "height": 852}, device_scale_factor=3,
+        is_mobile=True, has_touch=True, user_agent=_IPHONE_UA,
+    )
+    desktop = dict(viewport={"width": 1280, "height": 900})
+    for width, options in ((1280, desktop), (820, tablet), (393, phone)):
+        context, page = _open_page(browser, harness, **options)
+        try:
+            _open_projects(page)
+            page.click(".projects-new-btn")
+            _unfold(page, _NEW, "Sounds")
+            _unfold(page, _NEW, "Notifications")
+            place = page.evaluate(_CHAT_GROUPS_PLACE_JS, page.locator(_NEW).element_handle())
+            assert place["overflow"] <= 0, f"{width}px: the panel scrolls sideways"
+            # The volume and its figure, a sound's box, list and button,
+            # and each box of "Notifications".
+            assert [len(line) for line in place["lines"]] == [2, 3, 3, 1, 1, 1]
+            for line in place["lines"]:
+                assert line[0]["left"] >= place["panel"]["left"], f"{width}px: {line}"
+                assert line[-1]["right"] <= place["panel"]["right"] + 0.5, f"{width}px: {line}"
+                for cell, after in zip(line, line[1:]):
+                    assert cell["right"] <= after["left"] + 0.5, f"{width}px: side by side"
+                    assert cell["top"] < after["bottom"] and after["top"] < cell["bottom"], (
+                        f"{width}px: in one row"
+                    )
+                for cell in line:
+                    assert cell["right"] > cell["left"] and cell["bottom"] > cell["top"]
         finally:
             context.close()

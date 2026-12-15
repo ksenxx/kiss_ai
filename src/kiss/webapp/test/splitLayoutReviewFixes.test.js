@@ -8,7 +8,7 @@
 // an emptied registry never leaves a vanished chat on screen beside
 // surviving files, a browser tab survives a round trip through the
 // stacked layout, the composer never takes the keyboard from the
-// content pane, and the grid fits between the docked side panels.
+// content pane, and the grid of panes fits in the window.
 
 'use strict';
 
@@ -295,20 +295,20 @@ function testComposerFocusRetriesLeaveTheBrowserScreen() {
 }
 
 /**
- * The computed split-grid styles of a desktop page with a content tab
- * open: `#app`'s columns and the "new output" button's cell.  jsdom
- * never matches a width media feature, so `desktopMedia` installs
- * remote-codex.css's `@media (width >= 900px)` block as `@media screen`
- * (false leaves it unmatched, as on a stacked phone layout).
+ * The computed grid styles of a page with a content tab open: `#app`'s
+ * columns and the "new output" button's cell.  jsdom never matches a
+ * width media feature, so the `desktop` page installs
+ * remote-codex.css's `@media (width >= 900px)` block as `@media screen`;
+ * the stacked page (a phone's layout) leaves it unmatched.
  */
-function splitGridStyles(desktopMedia) {
-  const {win} = makePage();
+function splitGridStyles(desktop) {
+  const {win} = makePage({desktopMatches: desktop});
   loadMainCss(win);
   installTokenisedCss(win, 'remote-codex.css', {
-    applyMedia: desktopMedia ? /\(width >= 900px\)/ : null,
+    applyMedia: desktop ? /\(width >= 900px\)/ : null,
   });
   const doc = win.document;
-  doc.body.classList.add('content-pane-open');
+  send(win, {type: 'fileContent', path: '/ws/a.md', name: 'a.md', content: 'x'});
   const btn = doc.createElement('button');
   btn.className = 'new-output-btn';
   doc.getElementById('app').appendChild(btn);
@@ -320,19 +320,23 @@ function splitGridStyles(desktopMedia) {
   return styles;
 }
 
-function testGridFitsBetweenDockedPanels() {
+function testGridOfPanesFitsInTheWindow() {
   const {columns, button} = splitGridStyles(true);
-  const mins = columns.match(/minmax\(\s*min\(280px, 30%\)/g) || [];
-  assert.strictEqual(
-    mins.length,
-    2,
-    'each pane yields below 280px when #app is narrow: ' + columns,
-  );
+  // Four panes and the three handles between them: the chat's is the
+  // one column that stretches, and the others leave it its 360px of
+  // jsdom's 1024px window (paneLayout.test.js has the widths).
+  const sized = columns.replace('minmax(0, 1fr) ', '').split(' ');
+  assert.strictEqual(sized.length, 6, 'one stretching column: ' + columns);
+  const taken = sized.reduce((sum, width) => {
+    assert.match(width, /^\d+px$/, columns);
+    return sum + parseInt(width, 10);
+  }, 0);
+  assert.strictEqual(taken, 1024 - 360, 'the chat keeps its least width');
   assert.strictEqual(button.gridArea, 'chat', 'the button shares the chat cell');
   assert.strictEqual(button.alignSelf, 'end', 'pinned to the cell bottom');
   assert.strictEqual(button.justifySelf, 'center', 'centred in the cell');
-  // The rule belongs to the desktop grid: outside the >= 900px media
-  // block (the stacked flex layout) neither the grid nor the cell apply.
+  // The grid belongs to the desktop layout: on the stacked flex layout
+  // of a narrower window neither the grid nor the cell apply.
   const stacked = splitGridStyles(false);
   assert.strictEqual(stacked.columns, 'none', 'no split grid when stacked');
   assert.notStrictEqual(stacked.button.gridArea, 'chat', 'no chat cell when stacked');
@@ -344,7 +348,7 @@ const tests = [
   testBrowserTabComesBackAfterStackedRoundTrip,
   testWideningSelectsASurvivingContentTab,
   testComposerFocusRetriesLeaveTheBrowserScreen,
-  testGridFitsBetweenDockedPanels,
+  testGridOfPanesFitsInTheWindow,
 ];
 try {
   for (const t of tests) {

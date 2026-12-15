@@ -90,7 +90,6 @@ def _click_root_remove(page, root: str) -> None:
     the click -- so hover and click are retried together until the
     click lands on the button of the current row.
     """
-    _show_panel(page)
     row = page.locator(_row_at(root, ".is-root"))
     button = page.locator(f"{_row_at(root, '.is-root')} .explorer-root-remove")
     for _ in range(50):
@@ -190,60 +189,24 @@ def _settle(page) -> None:
 
 
 def _show_view(page, view: str) -> None:
-    """Bring the workspace view *view* (``explorer`` or ``scm``) of the
-    task-info panel on show: expand the Explorer · Source Control
-    section if it is collapsed (an expanded one is live already) and
-    pick the view's tab."""
+    """Bring the workspace view *view* (``explorer`` or ``scm``; ``launcher``
+    is the Apps grid) of the task-info panel on show: expand the Apps ·
+    Explorer · Source Control section if it is collapsed (an expanded
+    one is live already) and pick the view's tab.  The section opens on
+    its Apps tab, and a view asks the daemon for what it lists once its
+    tab is picked."""
     if page.locator("#meta-explorer.collapsed").count():
         page.click("#meta-explorer .meta-section-toggle")
     page.click(f"#meta-{view}-tab")
 
 
-def _hide_panel(page) -> None:
-    """Desktop: the task-info panel lies over the content pane's right
-    edge, where the PDF toolbar sits; press in the viewer to slide the
-    panel away (a phone stacks the surfaces, nothing to hide).  The
-    press lands inside the viewer, as the user's would: a press outside
-    it (the chat transcript) hands the scrolling keys to the browser
-    until the viewer is pointed at again."""
-    if not page.evaluate("document.body.classList.contains('remote-desktop')"):
-        return
-    page.dispatch_event(_PDF_VIEWER + " .pdf-scroller", "pointerdown")
-    page.wait_for_selector("body.meta-hidden", state="attached", timeout=5000)
-
-
-def _show_panel(page) -> None:
-    """Bring the task-info panel (and the Explorer / Source Control in
-    it) back from its drawer: a tab opening in the content pane, or a
-    press in the pane, slides the panel off screen on the desktop."""
-    if not page.evaluate("document.body.classList.contains('meta-hidden')"):
-        return
-    page.click("#meta-drawer")
-    page.wait_for_function(
-        "() => !document.body.classList.contains('meta-hidden')"
-        " && document.getElementById('meta-panel').getBoundingClientRect().right"
-        "    <= window.innerWidth + 1",
-        timeout=5000,
-    )
-
-
-def _panel_click(locator, **kwargs) -> None:
-    """Click *locator*, a row of the task-info panel, after bringing the
-    panel back from its drawer (the content tab opened by the previous
-    click slid the panel off)."""
-    _show_panel(locator.page)
-    locator.click(**kwargs)
-
-
 def _open_explorer(page):
-    _show_panel(page)
     _show_view(page, "explorer")
     page.wait_for_selector(".explorer-row.is-file", timeout=15000)
     _settle(page)
 
 
 def _open_scm(page):
-    _show_panel(page)
     _show_view(page, "scm")
     page.wait_for_selector("#scm-graph .scm-commit", timeout=15000)
     _settle(page)
@@ -453,7 +416,7 @@ _SORT_ITEMS_JS = "els => els.map(e => [e.textContent.trim(), e.getAttribute('ari
 
 def _open_sort_submenu(page, folder) -> None:
     """Right-click the Explorer row *folder* and rest the mouse on Sort."""
-    _panel_click(folder, button="right")
+    folder.click(button="right")
     _menu_labels(page)
     _menu_item(page, "Sort").hover()
     page.wait_for_selector("#sidebar-context-submenu:not([hidden])", timeout=10000)
@@ -514,7 +477,7 @@ def test_folder_sort_submenu_orders_the_folder_and_is_remembered(browser, harnes
         page.wait_for_selector("#task-input", state="visible", timeout=30000)
         _open_explorer(page)
         if not page.locator(_explorer_row_sel("/sortme/sub")).count():
-            _panel_click(row)
+            row.click()
         _wait_sortme(page, ["sub", "c.txt", "a.txt", "b.txt"])
     finally:
         context.close()
@@ -541,8 +504,6 @@ def test_new_file_rename_and_delete_act_on_disk(browser, harness, worktree):
         sent = [f for f in _sent(frames, "fsAction") if f["action"] == "newFile"]
         assert sent and sent[0]["path"] == str(harness.work_dir.resolve() / "dir")
         assert sent[0]["name"] == "fresh.py"
-        # The editor opening slid the panel off; bring the Explorer back.
-        _show_panel(page)
 
         # New Folder... via the inline box, Escape cancels first.
         _explorer_row(page, "dir").click(button="right")
@@ -727,7 +688,6 @@ def test_find_in_folder_and_compare_open_result_tabs(browser, harness, worktree)
         )
         assert any("Search: sentinel" in t for t in titles)
         # Select for Compare + Compare with Selected -> a diff tab.
-        _show_panel(page)
         _explorer_row(page, "feature.txt").click(button="right")
         _menu_item(page, "Select for Compare").click()
         _explorer_row(page, "main-only.txt").click(button="right")
@@ -801,7 +761,7 @@ def test_source_control_lists_every_worktree(browser, harness, worktree):
         # Clicking a file of the Changes list opens its diff (HEAD vs the
         # working tree of ITS worktree), as a file of the Graph does.
         tabs_before = page.locator(".chat-tab").count()
-        _panel_click(wt_rows.filter(has_text="wt-untracked.txt").first)
+        wt_rows.filter(has_text="wt-untracked.txt").first.click()
         _wait_tab_count(page, tabs_before + 1)
         diff = _wait_diff_tab(page, "worktree-untracked-sentinel-5e2d")
         assert diff["original"] == ""
@@ -815,7 +775,7 @@ def test_source_control_lists_every_worktree(browser, harness, worktree):
             f"#scm-changes .scm-row[data-scm-worktree='{_css(str(harness.work_dir))}']",
             has_text="README.md",
         ).first
-        _panel_click(main_readme)
+        main_readme.click()
         _wait_tab_count(page, tabs_before + 2)
         diff = _wait_diff_tab(page, "# readme changed")
         assert diff["original"] == "# readme\n"
@@ -824,7 +784,7 @@ def test_source_control_lists_every_worktree(browser, harness, worktree):
         )
         assert any("README.md (Working Tree)" in t for t in titles)
         # Its context menu offers Open Changes ahead of Open File.
-        _panel_click(main_readme, button="right")
+        main_readme.click(button="right")
         assert _menu_labels(page)[:2] == ["Open Changes", "Open File"]
         page.keyboard.press("Escape")
     finally:
@@ -869,8 +829,6 @@ def test_commit_menu_matches_vscode_and_open_changes(browser, harness, worktree)
         assert not page.locator(".content-tab-view .content-save-bar").count()
         shows = _sent(frames, "gitShow")
         assert shows and shows[0]["sha"] == harness.shas["second"]
-        # The patch tab slid the panel off; bring Source Control back.
-        _show_panel(page)
         # Copy Commit Hash / Message.
         second.click(button="right")
         _menu_item(page, "Copy Commit Hash").click()
@@ -1000,8 +958,6 @@ def test_explorer_multi_select_and_multi_target_menu(browser, harness, worktree)
         _wait_tab_count(page, tabs_before + 1)
         assert _selected_names(page) == ["a.txt"]
         assert _explorer_row(page, "a.txt").get_attribute("aria-selected") == "true"
-        # The editor opening slid the panel off; bring the Explorer back.
-        _show_panel(page)
         # Ctrl-click adds a row without opening it; Shift-click selects
         # from the anchor (the last row clicked) to the target.
         # ControlOrMeta: on macOS Ctrl-click is the context-menu gesture
@@ -1048,7 +1004,6 @@ def test_explorer_multi_select_and_multi_target_menu(browser, harness, worktree)
         compares = [f for f in _sent(frames, "fsAction") if f["action"] == "compare"]
         assert compares[-1]["path"] == str(folder / "c.txt")
         assert compares[-1]["dest"] == str(folder / "d.txt")
-        _show_panel(page)
 
         # Right-clicking a row outside the selection selects it alone:
         # the single-row menu (with Rename...) comes up.
@@ -1324,7 +1279,7 @@ def test_graph_file_click_opens_a_diff_editor(browser, harness, worktree):
         assert shows[-1]["sha"] == harness.shas["second"]
         assert shows[-1]["path"] == "dir/nested.py"
         # The renamed file: the left side is the parent's a.txt.
-        _panel_click(files.filter(has_text="b.txt").first)
+        files.filter(has_text="b.txt").first.click()
         _wait_tab_count(page, tabs_before + 2)
         page.wait_for_function(
             f"Array.from(document.querySelectorAll('.chat-tab'))"
@@ -1334,11 +1289,9 @@ def test_graph_file_click_opens_a_diff_editor(browser, harness, worktree):
         diff = _wait_diff_tab(page, "a\n")
         assert diff["original"] == "a\n" and diff["modified"] == "a\n"
         assert _sent(frames, "gitShow")[-1]["origPath"] == "a.txt"
-        # Clicking the same file again brings its tab back, no new tab.
-        # The tab comes back with the gitShow reply, which also slides
-        # the panel off: wait for it, or a late reply hides the panel
-        # under the next click.
-        _panel_click(files.filter(has_text="nested.py").first)
+        # Clicking the same file again brings its tab back (with the
+        # gitShow reply), no new tab.
+        files.filter(has_text="nested.py").first.click()
         page.wait_for_function(
             f"document.querySelector('#content-tab-list .chat-tab.active')"
             f".textContent.includes('nested.py ({first7} \u2194 {second7})')",
@@ -1346,15 +1299,15 @@ def test_graph_file_click_opens_a_diff_editor(browser, harness, worktree):
         )
         assert page.locator(".chat-tab").count() == tabs_before + 2
         # The menu's Open Changes on a file of a commit is the same diff.
-        _panel_click(files.filter(has_text="nested.py").first, button="right")
+        files.filter(has_text="nested.py").first.click(button="right")
         assert _menu_labels(page) == ["Open Changes", "Open File"]
         page.keyboard.press("Escape")
         # A file of the main checkout's "Uncommitted changes" row:
         # HEAD on the left, the working tree on the right.
         rows = page.locator("#scm-graph .scm-commit.is-worktree")
-        _panel_click(rows.first)
+        rows.first.click()
         wt_files = rows.first.locator("xpath=following-sibling::*[1]").locator(".scm-row")
-        _panel_click(wt_files.filter(has_text="README.md").first)
+        wt_files.filter(has_text="README.md").first.click()
         _wait_tab_count(page, tabs_before + 3)
         diff = _wait_diff_tab(page, "# readme changed")
         assert diff["original"] == "# readme\n"
@@ -1367,20 +1320,20 @@ def test_graph_file_click_opens_a_diff_editor(browser, harness, worktree):
         assert last["sha"] == "" and last["mode"] == "diff"
         assert last["workDir"] == str(harness.work_dir)
         # Its context menu offers Open Changes ahead of Open File.
-        _panel_click(wt_files.filter(has_text="README.md").first, button="right")
+        wt_files.filter(has_text="README.md").first.click(button="right")
         assert _menu_labels(page)[:2] == ["Open Changes", "Open File"]
         page.keyboard.press("Escape")
         # The linked worktree's row diffs ITS HEAD against ITS file.
-        _panel_click(rows.nth(1))
+        rows.nth(1).click()
         lt_files = rows.nth(1).locator("xpath=following-sibling::*[1]").locator(".scm-row")
-        _panel_click(lt_files.filter(has_text="README.md").first)
+        lt_files.filter(has_text="README.md").first.click()
         _wait_tab_count(page, tabs_before + 4)
         diff = _wait_diff_tab(page, "# readme edited in the worktree")
         assert diff["original"] == "# readme\n"
         last = _sent(frames, "gitShow")[-1]
         assert last["workDir"] == str(worktree)
         # A deleted file: the right side is empty.
-        _panel_click(wt_files.filter(has_text="b.txt").first)
+        wt_files.filter(has_text="b.txt").first.click()
         _wait_tab_count(page, tabs_before + 5)
         page.wait_for_function(
             "Array.from(document.querySelectorAll('.chat-tab'))"
@@ -1778,22 +1731,33 @@ _PDF_PAGE_WIDTH = 2000
 
 
 def _widen_content_pane(page) -> None:
-    """Shrink the chat pane to its 20% minimum with the real resizer
-    (ArrowLeft steps of 2% from the 50% default), giving the content
-    pane the rest of the window.  The resizer exists only once a
-    content tab is open (the chat alone fills the window before)."""
+    """Give the content pane most of the window with the real handles,
+    from the keyboard (a press of the mouse outside the PDF viewer would
+    hand the viewer's keys to the browser): the task-info panel's handle
+    goes right until the panel is a sliver, then the pane's own handle
+    goes left until the chat is at its least width.  The pane's handle
+    exists only once a content tab is open (the chat has the pane's room
+    before)."""
     resizer = page.locator("#pane-resizer")
     resizer.wait_for(state="visible", timeout=15000)
-    # The composer grabs focus once the page has settled, which may land
-    # between two key presses: re-focus the handle before each one.
-    for _ in range(40):
-        resizer.focus()
-        page.keyboard.press("ArrowLeft")
-        if resizer.get_attribute("aria-valuenow") == "20":
-            return
-    raise AssertionError(
-        "chat pane share stuck at " + str(resizer.get_attribute("aria-valuenow"))
-    )
+    for selector, key, end in (
+        ("#meta-resizer", "ArrowRight", "aria-valuemin"),
+        ("#pane-resizer", "ArrowLeft", "aria-valuemax"),
+    ):
+        handle = page.locator(selector)
+        # The composer grabs focus once the page has settled, which may
+        # land between two key presses: re-focus the handle before each
+        # one.
+        for _ in range(60):
+            if handle.get_attribute("aria-valuenow") == handle.get_attribute(end):
+                break
+            handle.focus()
+            page.keyboard.press(key)
+        else:
+            raise AssertionError(
+                selector + " stuck at " + str(handle.get_attribute("aria-valuenow"))
+            )
+    assert int(resizer.get_attribute("aria-valuenow")) > _PDF_PAGE_WIDTH / 2
 
 
 def _wait_pdf_canvas_width(page, min_width: float) -> None:
@@ -1823,7 +1787,6 @@ def _wait_pdf_rendered(page) -> None:
         timeout=60000,
     )
     if page.locator(_PDF_PAGE + " canvas").count() > 0:
-        _hide_panel(page)
         return
     note = page.locator(".content-tab-view .content-binary-note").first.inner_text()
     cdn_ok = page.evaluate(
@@ -1938,10 +1901,12 @@ def test_pdf_click_opens_a_viewer_tab(browser, harness, worktree):
         )
         assert no_link == {"links": 0}
         # Fit width: the 200pt-wide page fills the box (within a pixel of
-        # rounding), and the label shows that scale.
+        # rounding), and the label shows that scale, a half rounded up as
+        # the viewer's Math.round does (Python's round takes a half to
+        # the even number).
         assert abs(geo["pageWidth"] - geo["avail"]) <= 1.5
         fit_width = geo["pageWidth"]
-        assert geo["zoom"] == f"{round(fit_width / 200 * 100)}%"
+        assert geo["zoom"] == f"{int(fit_width / 200 * 100 + 0.5)}%"
         # Zoom in: a quarter larger, re-drawn at the new size.
         page.click(_PDF_VIEWER + " .pdf-zoom-in")
         page.wait_for_function(
@@ -1977,7 +1942,6 @@ def test_pdf_click_opens_a_viewer_tab(browser, harness, worktree):
         )
         # Clicking the open PDF again reloads it in the same tab: the old
         # viewer (and its worker) go, a fresh one draws the page.
-        _show_panel(page)
         _explorer_row(page, "report.pdf").click()
         page.wait_for_function(
             f"""() => {{
@@ -1990,7 +1954,6 @@ def test_pdf_click_opens_a_viewer_tab(browser, harness, worktree):
         )
         _wait_tab_count(page, tabs_before + 1)
         # An image opens as a picture.
-        _show_panel(page)
         _explorer_row(page, "dot.png").click()
         _wait_tab_count(page, tabs_before + 2)
         img = page.locator(".content-tab-view img.content-image")
@@ -2136,7 +2099,7 @@ def test_pdf_viewer_gives_up_after_one_retry(browser, harness, worktree):
         assert Counter(requests) == {"pdf.min.mjs": 2, "pdf.worker.min.mjs": 2}
         context.unroute(_PDFJS_BUILD_GLOB)
         _pdfjs_through_playwright(context)
-        _panel_click(_explorer_row(page, "report.pdf"))
+        _explorer_row(page, "report.pdf").click()
         # The reopened tab replaces the failed viewer (and its note).
         page.locator(_PDF_VIEWER + " div.content-binary-note").wait_for(
             state="detached", timeout=15000
@@ -2686,7 +2649,7 @@ def test_add_folder_and_remove_beside_the_chats_folder(browser, harness, worktre
         # New File... on the added folder lands on disk inside it (the
         # daemon accepted the folder as the action's workDir).
         plain_root = page.locator(_row_at(plain, ".is-root"))
-        _panel_click(plain_root, button="right")
+        plain_root.click(button="right")
         labels = _menu_labels(page)
         assert labels[-2:] == ["Add Folder to Explorer...", "Remove Folder from Explorer"]
         assert "Set as Working Directory" not in labels
@@ -2707,10 +2670,8 @@ def test_add_folder_and_remove_beside_the_chats_folder(browser, harness, worktre
         # added folder there makes it the tree's first folder: it is
         # shown once, as the chat's folder, which no button removes.
         # The pick is the chat's own: the daemon keeps its working
-        # directory.  (The panel slid away when the file tab opened; the
-        # tree catches up with the chat's folder when it is shown.)
+        # directory.
         _set_work_dir(page, plain)
-        _show_panel(page)
         _wait_first_root(page, plain)
         assert _root_paths(page) == [plain]
         assert first_root.get_attribute("title") == f"{plain} (working directory)"

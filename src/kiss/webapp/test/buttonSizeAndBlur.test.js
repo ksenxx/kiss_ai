@@ -107,7 +107,7 @@ function testInputFooterButtonsAreBigger() {
   console.log('  ok - input-footer buttons are bigger');
 }
 
-function testTabBarPlusAndSettingsAreBigger() {
+function testNewChatAndMoreButtonsAreBigger() {
   const {win} = makePage();
   const doc = win.document;
 
@@ -123,15 +123,8 @@ function testTabBarPlusAndSettingsAreBigger() {
   const dots = moreBtn.querySelector('svg');
   assert.ok(dots, 'the "..." button must contain the ellipsis svg');
   assertAtLeast(dots.getAttribute('width'), 16, 'more-btn svg width');
-
-  const settingsBtn = doc.getElementById('settings-btn');
-  assert.ok(settingsBtn, 'the "..." menu must render the settings button');
-  const gear = settingsBtn.querySelector('svg');
-  assert.ok(gear, 'settings button must contain the gear svg');
-  assertAtLeast(gear.getAttribute('width'), 16, 'settings gear svg width');
-  assertAtLeast(gear.getAttribute('height'), 16, 'settings gear svg height');
   win.close();
-  console.log('  ok - footer new-chat, "..." and settings buttons are sized');
+  console.log('  ok - footer new-chat and "..." buttons are sized');
 }
 
 function testCloseButtonsAreBigger() {
@@ -228,7 +221,6 @@ function testButtonsLoseFocusAfterClick() {
     '.chat-tab-close',
     '#new-chat-btn',
     '#more-btn',
-    '#settings-btn',
   ]) {
     const el = doc.querySelector(sel);
     assert.ok(el, sel + ' must exist');
@@ -241,7 +233,7 @@ function testButtonsLoseFocusAfterClick() {
 function main() {
   console.log('buttonSizeAndBlur.test.js');
   testInputFooterButtonsAreBigger();
-  testTabBarPlusAndSettingsAreBigger();
+  testNewChatAndMoreButtonsAreBigger();
   testCloseButtonsAreBigger();
   testButtonsLoseFocusAfterClick();
   console.log('all ok');

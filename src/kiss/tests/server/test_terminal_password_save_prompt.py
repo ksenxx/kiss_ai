@@ -57,7 +57,7 @@ from playwright.sync_api import (
 from kiss.core.user_config import save_config
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.server.conftest import FORWARDED_VISITOR
-from kiss.tests.webapp.test_sidebar_menus import _show_panel
+from kiss.tests.webapp.test_workspace_sections import _show_view
 
 _PASSWORD = "terminal-regression-secret"
 _CM_SAVE = "CM API save a credential:"
@@ -182,10 +182,10 @@ async def _disconnect_clients(server: RemoteAccessServer) -> None:
 
 
 def _open_terminal(page: Page, index: int) -> Locator:
-    """Open a Terminal from the task-info strip; return its view, the *index*-th on the page.
+    """Open a Terminal with its tile of the Apps tab; return its view, the *index*-th on the page.
 
-    A tab that opens slides the task-info panel away on the desktop:
-    the panel is brought back before the press.
+    The Apps tab is brought on show before the press: a fresh profile
+    has the tab's section folded.
 
     xterm.js is downloaded from jsDelivr when the terminal opens
     (``terminalTab.js``, 15 s budget).  Under full-suite load that
@@ -196,7 +196,7 @@ def _open_terminal(page: Page, index: int) -> Locator:
     again, three attempts in all, as ``test_remote_terminal_tab`` does.
     """
     for attempt in range(3):
-        _show_panel(page)
+        _show_view(page, "launcher")
         page.locator("#terminal-btn").click()
         terminal = page.locator(".terminal-view").nth(index)
         expect(

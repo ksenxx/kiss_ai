@@ -261,7 +261,7 @@ function tick() {
     win.eval(fs.readFileSync(TIPS_JS, 'utf8'));
     const doc = win.document;
     const settings = doc.getElementById('settings-panel');
-    const settingsBtn = doc.getElementById('settings-btn');
+    const settingsBtn = doc.getElementById('settings-row');
     const tipsBtn = doc.getElementById('tips-btn');
     const settingsOpen = () => settings.classList.contains('open');
     settingsBtn.focus();

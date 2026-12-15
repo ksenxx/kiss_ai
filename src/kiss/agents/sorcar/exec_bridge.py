@@ -458,8 +458,10 @@ def bridge_exec(
     body that never completes) gets the same kill and the command is
     reported as timed out; the request thread's request ends at the same
     deadline (:func:`_request`'s timer), so it does not outlive the call, and
-    its failure past the deadline is that timeout, whichever of the two
-    notices first.  A wait given up earlier (a Stop, an exception) ends
+    its failure at the deadline is that timeout, whichever of the two
+    notices first.  The request can before this wait's clock is at the
+    deadline: Windows ends a timed wait, its timer's, up to a clock
+    tick early.  A wait given up earlier (a Stop, an exception) ends
     the request then, after the kill: its thread, its socket and its
     timer do not wait out the deadline for a reply nobody reads.  A
     request not sent yet (its host's name being looked up, its connect
@@ -526,7 +528,10 @@ def bridge_exec(
             return -1, STOPPED_MESSAGE
         reply = outcome[0]
         if isinstance(reply, KISSError):
-            if time.monotonic() >= deadline:
+            # The request's own deadline is asked as well as the clock: only its timer
+            # has set the flag by now, and Windows ends a timed wait up to a clock tick
+            # early, so the timer can end the request before the clock is at ``deadline``.
+            if expiry.expired.is_set() or time.monotonic() >= deadline:
                 _kill_bounded(url, token, expiry)
                 return None, ""
             raise reply

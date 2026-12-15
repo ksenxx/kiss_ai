@@ -13,12 +13,12 @@
   and at the docked task-info panel (or, with a file open, the content
   pane) on the right, and nothing dims or covers the page.
 * The Settings panel (``#settings-panel``, opened by the Settings
-  button of the strip under the task-info panel) opens in the flow of
-  the chat pane too, on the desktop and on the phone layout: a row
-  under the chat header that pushes the transcript down.  The page
-  beside it still takes presses, nothing is modal or laid over the
-  window, and the question that "Reset Server" asks while a task runs
-  unfolds right under the row of that button.
+  row of the Chats panel) opens in the flow of the chat pane too, on
+  the desktop and on the phone layout: a row under the chat header
+  that pushes the transcript down.  The page beside it still takes
+  presses, nothing is modal or laid over the window, and the question
+  that "Reset Server" asks while a task runs unfolds right under the
+  row of that button.
 * Every section header of the task-info panel (Task Info, Explorer,
   Source Control, Schedule, Apps, Spend ...) is a short row: as tall
   as its 14px icon buttons (the refresh and folder buttons, and the
@@ -43,7 +43,7 @@ from playwright.sync_api import expect
 from kiss.tests.server.test_explorer_scm_commands import (
     harness,  # noqa: F401  (module fixture used by param name)
 )
-from kiss.tests.webapp.test_content_pane_drawer import _open_file
+from kiss.tests.webapp.test_pane_layout import _open_file
 from kiss.tests.webapp.test_workspace_sections import (
     _open_page,
     _open_page_mobile,
@@ -96,10 +96,11 @@ def _open_promptlet_sheet(page) -> None:
 
 def _assert_row_of_chat_pane(page, sheet: str, right_edge: float) -> None:
     """*sheet* is a row of the chat pane, in the flow of the page: right
-    of the history panel, left of *right_edge* (the docked task-info
-    panel or the content pane), between the transcript, which ends
-    where it starts, and the composer, which starts where it ends.
-    Nothing dims the pane: the sheet has no scrim."""
+    of the history panel, left of *right_edge* (the handle of the pane
+    that follows the chat: the task-info panel or, with a file open,
+    the content pane), between the transcript, which ends where it
+    starts, and the composer, which starts where it ends.  Nothing dims
+    the pane: the sheet has no scrim."""
     chat = _rect(page, "#output")
     composer = _rect(page, "#input-area")
     sidebar = _rect(page, "#sidebar")
@@ -124,9 +125,9 @@ def test_promptlet_sheet_stays_inside_the_chat_beside_the_docked_panels(browser,
     context, page, _ = _open_page(browser, harness)
     try:
         page.wait_for_selector("#meta-panel", state="visible")
-        panel = _rect(page, "#meta-panel")
+        handle = _rect(page, "#meta-resizer")
         _open_promptlet_sheet(page)
-        _assert_row_of_chat_pane(page, "#tricks-panel", panel["left"])
+        _assert_row_of_chat_pane(page, "#tricks-panel", handle["left"])
         # The task-info panel is neither dimmed nor shielded: its
         # refresh button still works.
         hit = page.evaluate(
@@ -150,12 +151,15 @@ def test_promptlet_sheet_stays_in_the_chat_pane_beside_an_open_file(browser, har
         handle = _rect(page, "#pane-resizer")
         _open_promptlet_sheet(page)
         _assert_row_of_chat_pane(page, "#tricks-panel", handle["left"])
-        # Nothing covers the content pane: a click there still lands
-        # on the pane (it slides the task-info panel away, as always),
-        # and the sheet stays open.
+        # Nothing covers the content pane: a click there lands on the
+        # pane, and the sheet stays open.
         content = _rect(page, "#content-tab-area")
-        page.mouse.click(content["left"] + content["width"] / 2, content["top"] + 20)
-        page.wait_for_selector("body.meta-hidden", state="attached", timeout=5000)
+        point = [content["left"] + content["width"] / 2, content["top"] + 20]
+        assert page.evaluate(
+            "([x, y]) => document.elementFromPoint(x, y).closest('#content-tab-area') !== null",
+            point,
+        ), "the content pane must take the clicks beside the open sheet"
+        page.mouse.click(*point)
         assert page.locator("#tricks-panel.open").count() == 1
         # Neither does anything cover the transcript above the sheet:
         # a click there is the transcript's, and the sheet stays open
@@ -213,22 +217,22 @@ _TASK_RUNS_JS = """() => window.dispatchEvent(new MessageEvent('message', {data:
   type: 'status', tabId: window._testApi.getActiveTabId(), running: true, startTs: Date.now(),
 }}))"""
 
-# The task-info drawer of a narrow window has slid out of it and its scrim has faded.
+# The Chats drawer of a narrow window has slid out of it and its scrim has faded.
 _DRAWER_GONE_JS = """() =>
-  document.getElementById('meta-panel').getBoundingClientRect().left >= innerWidth
-  && getComputedStyle(document.getElementById('meta-overlay')).opacity === '0'"""
+  document.getElementById('sidebar').getBoundingClientRect().right <= 0
+  && getComputedStyle(document.getElementById('sidebar-overlay')).opacity === '0'"""
 
 
 def _open_settings(page, drawer: bool) -> None:
-    """Press Settings, on the strip under the task-info panel, and wait for the settings panel.
+    """Press Settings, a row of the Chats panel, and wait for the settings panel.
 
     *drawer*: the window is narrower than the desktop layout, where the
-    task-info panel is a drawer: its button opens it first, and the
-    press on Settings slides it away again with its scrim.
+    Chats panel is a drawer: its button opens it first, and the press
+    on Settings slides it away again with its scrim.
     """
     if drawer:
-        page.locator("#meta-drawer-btn").click()
-    page.locator("#settings-btn").click()
+        page.locator("#menu-btn").click()
+    page.locator("#settings-row").click()
     page.wait_for_selector("#settings-panel.open", state="visible", timeout=5000)
     if drawer:
         page.wait_for_function(_DRAWER_GONE_JS, timeout=5000)
@@ -283,7 +287,7 @@ def test_settings_open_in_the_flow_of_the_chat_pane(browser, harness, layout):
         beside = ["#output", "#task-input", "#send-btn"]
         if desktop:
             # A button of each docked panel.
-            beside += ["#chats-refresh-btn", "#settings-btn"]
+            beside += ["#chats-refresh-btn", "#autocommit-btn"]
         else:
             # The buttons of the two drawers that the panels are here.
             beside += ["#menu-btn", "#meta-drawer-btn"]
@@ -411,11 +415,11 @@ def test_task_info_section_headers_are_short_rows_their_expand_button_adds_nothi
         assert button["h"] == pytest.approx(_ICON_BUTTON_PX, abs=0.01), button
         assert 0 < button["svg"] <= button["h"], button
 
-        # Collapsed, the Explorer · Source Control section keeps no gap
-        # under its header: from its header's top to the next header's
-        # top (Skills · Extensions · Plugins, which is always in the
-        # panel) there is only the header row and the separator (9px
-        # line inside 2px margins).
+        # Collapsed, the Apps · Explorer · Source Control section keeps
+        # no gap under its header: from its header's top to the next
+        # header's top (Skills · Extensions · Plugins, which is always
+        # in the panel) there is only the header row and the separator
+        # (9px line inside 2px margins).
         page.locator("#meta-explorer .meta-section-toggle").click()
         page.wait_for_selector("#meta-explorer.collapsed", state="attached", timeout=5000)
         collapsed = page.evaluate(

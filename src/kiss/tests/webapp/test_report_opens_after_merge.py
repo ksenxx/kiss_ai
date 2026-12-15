@@ -37,7 +37,6 @@ from kiss.tests.conftest import goto_retrying_network_change
 from kiss.tests.server.test_content_tab_file_links import (
     harness,  # noqa: F401  (module fixture used by param name)
 )
-from kiss.tests.webapp.test_content_tab_editing import _uncover_pane
 from kiss.tests.webapp.test_content_tab_file_links import (
     _wait_ready,
     browser,  # noqa: F401  (module fixture used by param name)
@@ -410,7 +409,6 @@ class TestReportOpensAfterMerge:
             page.frame_locator(_FRAME).locator("h1", has_text="Final Report").wait_for(
                 timeout=30000,
             )
-            _uncover_pane(page)
             assert page.locator(_MODE_BTN).inner_text() == "Edit source"
             (request,) = _report_requests(page, sent, 1)
             assert request["path"] == str(report)

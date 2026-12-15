@@ -276,7 +276,7 @@ def _own_defaults(harness: ExplorerHarness) -> tuple[object, object, object]:
 
 def _open_box_sheet(page: Page, folder: str, model: str, budget: str) -> None:
     """Open the Settings sheet on a chat of box and wait for these three defaults in it."""
-    page.click("#settings-btn")
+    page.click("#settings-row")
     page.wait_for_selector("#settings-panel.open.for-machine", state="visible")
     page.wait_for_function(_SHEET_SHOWS_JS, arg=[folder, model, budget], timeout=15000)
 
@@ -367,7 +367,7 @@ def test_the_settings_sheet_of_the_machine_shows_and_saves_its_three_defaults(
 
         # Back on this machine the sheet is this daemon's again.
         page.select_option("#chat-machine", "")
-        page.click("#settings-btn")
+        page.click("#settings-row")
         page.wait_for_selector("#settings-panel.open:not(.for-machine)", state="visible")
         page.wait_for_function(
             "dir => document.getElementById('cfg-default-work-dir').dataset.value === dir",

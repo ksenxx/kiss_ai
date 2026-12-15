@@ -1,17 +1,28 @@
 # Author: Koushik Sen (ksen@berkeley.edu)
-"""The strip's Office button on the real page of a live daemon (``kiss/server/office.py``).
+"""The Office tile of the Apps tab on the real page of a live daemon (``kiss/server/office.py``).
 
 Without a sign-in to a tunnel server the daemon's refusal is shown as an
 error notification and no tab opens.  Signed in to a real ``kiss-relay``
-that fronts a real ``kiss-office``, the button opens a tab whose sandboxed
-iframe shows the office to the machine's user.  That test needs the two
-binaries (``OFFICE_BIN_DIR``: a directory holding ``kiss-relay`` and
-``kiss-office``, as the tests of ``singularity/office`` take it) and is
-skipped without them.  Nothing is mocked.
+that fronts a real ``kiss-office``, the tile opens a tab whose sandboxed
+iframe shows the office to the machine's user; an office that a reverse
+proxy serves under the page's own origin is not framed.  Those tests need
+the two binaries (``OFFICE_BIN_DIR``: a directory holding ``kiss-relay``
+and ``kiss-office``, as the tests of ``singularity/office`` take it) and
+are skipped without them.  The daemon asks the office for one connection
+at a time and for eight in all: an office that does not answer shows it.
+Nothing is mocked.
+
+One branch is not reached: the daemon's thread for an ``officeOpen`` that
+cannot start (``RuntimeError`` when the process is out of threads), which
+gives the connection its place back.  Only a process that is really out of
+threads takes it, and then the test's own threads would not start either.
 """
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import functools
 import json
 import os
 import re
@@ -22,12 +33,15 @@ import time
 import urllib.request
 from collections.abc import Iterator
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
+from websockets.asyncio.client import ClientConnection, connect
 
 from kiss.core.config import machine_home
 from kiss.core.utils import atomic_write_text
 from kiss.server.office import _pin, pins_path
+from kiss.tests.server.conftest import no_verify_ssl
 from kiss.tests.server.pause import Pause
 from kiss.tests.server.test_explorer_scm_commands import (
     ExplorerHarness,
@@ -37,12 +51,15 @@ from kiss.tests.webapp.test_remote_terminal_tab import (
     _open_page,
     browser,  # noqa: F401  (module fixture used by param name)
 )
-from kiss.tests.webapp.test_sidebar_menus import _show_panel
+from kiss.tests.webapp.test_workspace_sections import _show_view
 
 BIN = os.environ.get("OFFICE_BIN_DIR", "")
 WEB = Path(__file__).resolve().parents[4] / "singularity" / "office" / "web"
 USER = "ada@example.com"
-SANDBOX = "allow-scripts allow-same-origin allow-downloads allow-popups allow-forms"
+SANDBOX = "allow-scripts allow-same-origin allow-downloads allow-popups allow-forms allow-modals"
+COPY = "navigator.clipboard.writeText('copied').then(() => 'written', (error) => error.message)"
+OPEN = json.dumps({"type": "officeOpen", "theme": "dark"})
+REFUSAL = ".kiss-notification[data-notification-id='office-open-error']"
 
 
 def _free_port() -> int:
@@ -63,11 +80,28 @@ def _wait_for_office(url: str) -> None:
 
 
 @pytest.fixture
-def office(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
-    """Sign this machine in to a real relay that fronts a real office; the office's URL."""
-    login = machine_home() / "relay" / "credentials.json"
+def login() -> Iterator[Path]:
+    """The file of this machine's sign-in to a tunnel server: absent before the test and after."""
+    path = machine_home() / "relay" / "credentials.json"
     # The suite's own KISS home, never the user's: a real sign-in is not written over.
-    assert os.environ.get("KISS_HOME") == str(machine_home()) and not login.exists()
+    assert os.environ.get("KISS_HOME") == str(machine_home()) and not path.exists()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    yield path
+    path.unlink(missing_ok=True)
+    pins_path().unlink(missing_ok=True)
+
+
+def _sign_in(login: Path, monkeypatch: pytest.MonkeyPatch, relay: str, token: str) -> None:
+    """Save a sign-in of this machine to *relay* in *login*; its office is ``<relay>/office``."""
+    login.write_text(json.dumps({"relay": relay, "name": "alpha", "email": USER, "token": token}))
+    monkeypatch.setenv("KISS_RELAY_URL", relay)
+    monkeypatch.delenv("KISS_RELAY_NAME", raising=False)
+    monkeypatch.delenv("KISS_OFFICE_URL", raising=False)
+
+
+@pytest.fixture
+def office(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, login: Path) -> Iterator[str]:
+    """Sign this machine in to a real relay that fronts a real office; the office's URL."""
     relay_bin, data = str(Path(BIN) / "kiss-relay"), tmp_path / "relay"
     url, backend = f"http://127.0.0.1:{_free_port()}", f"127.0.0.1:{_free_port()}"
     added = subprocess.run(
@@ -91,16 +125,9 @@ def office(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
     ]
     try:
         _wait_for_office(url + "/office")
-        saved = {"relay": url, "name": "alpha", "email": USER, "token": added.stdout.strip()}
-        login.parent.mkdir(parents=True, exist_ok=True)
-        login.write_text(json.dumps(saved))
-        monkeypatch.setenv("KISS_RELAY_URL", url)
-        monkeypatch.delenv("KISS_RELAY_NAME", raising=False)
-        monkeypatch.delenv("KISS_OFFICE_URL", raising=False)
+        _sign_in(login, monkeypatch, url, added.stdout.strip())
         yield url + "/office"
     finally:
-        login.unlink(missing_ok=True)
-        pins_path().unlink(missing_ok=True)
         for proc in procs:
             proc.terminate()
             proc.wait(10)
@@ -131,9 +158,9 @@ def test_keys_of_two_offices_saved_at_once_are_both_kept() -> None:
 def test_office_button_without_a_sign_in_says_why(browser, harness: ExplorerHarness) -> None:  # noqa: F811
     context, page = _open_page(browser, harness)
     try:
-        _show_panel(page)
+        _show_view(page, "launcher")
         page.click("#office-btn")
-        toast = page.locator(".kiss-notification[data-notification-id='office-open-error']")
+        toast = page.locator(REFUSAL)
         toast.wait_for(timeout=30000)
         assert "needs this machine to be signed in to a KISS tunnel server" in toast.inner_text()
         assert page.locator("iframe.office-frame").count() == 0
@@ -148,12 +175,13 @@ def test_office_button_opens_the_office_in_a_sandboxed_frame(
     context, page = _open_page(browser, harness)
     try:
         light = page.evaluate("document.body.classList.contains('light-theme')")
-        _show_panel(page)
+        _show_view(page, "launcher")
         page.click("#office-btn")
         frame = page.locator("#content-tab-area .office-tab-view > iframe.office-frame")
         frame.wait_for(state="visible", timeout=30000)
         assert "Office" in page.locator("#content-tab-list .active").inner_text()
         assert frame.get_attribute("sandbox") == SANDBOX
+        assert frame.get_attribute("allow") == "clipboard-write"
         assert frame.get_attribute("referrerpolicy") == "no-referrer"
         link = re.escape(office) + r"/#t=[\w-]+&k=[0-9a-f]{96}&theme="
         assert re.fullmatch(link + ("light" if light else "dark"), frame.get_attribute("src") or "")
@@ -164,5 +192,118 @@ def test_office_button_opens_the_office_in_a_sandboxed_frame(
         inside = page.frame_locator("iframe.office-frame")
         inside.locator("body[data-status='online']").wait_for(timeout=30000)
         assert f"ada <{USER}> on alpha" in inside.locator("#status").inner_text()
+        # What the office does for its user works inside the frame: after a click of the user
+        # it writes to the clipboard (Copy as Markdown), and its Print is not ignored.  A
+        # browser lets a page that its user clicked write; this one has to be told so.  The
+        # frame is another matter: without its `allow` the page's policy refuses the write.
+        context.grant_permissions(["clipboard-write"])
+        said: list[str] = []
+        page.on("console", lambda message: said.append(message.text))
+        inside.get_by_label("Search in Drive").click()
+        framed = next(one for one in page.frames if one.url.startswith(office))
+        assert framed.evaluate(COPY) == "written"
+        framed.evaluate("window.print()")
+        page.evaluate("() => new Promise(requestAnimationFrame)")
+        assert [text for text in said if "print()" in text] == []
     finally:
         context.close()
+
+
+async def _carry(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    """Hand *writer* what *reader* gets until one of the two ends."""
+    with contextlib.suppress(OSError):
+        while data := await reader.read(1 << 16):
+            writer.write(data)
+            await writer.drain()
+    writer.close()
+
+
+async def _front(
+    relay: int, daemon: int, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+) -> None:
+    """Serve a browser's connection: ``/office`` from the port *relay*, the rest from *daemon*.
+
+    What a reverse proxy does that gives a self-hosted office and the Sorcar page one origin.
+    A request that is no WebSocket handshake goes on with ``Connection: close``: a connection
+    then carries one request, and one of the two serves it.
+    """
+    with contextlib.suppress(asyncio.IncompleteReadError):  # a connection the browser did not use
+        head = await reader.readuntil(b"\r\n\r\n")
+        if b"\r\nupgrade: websocket" not in head.lower():
+            head = re.sub(rb"(?i)\r\nconnection:[^\r]*", b"", head)
+            head = head.replace(b"\r\n\r\n", b"\r\nConnection: close\r\n\r\n")
+        port = relay if head.split(b" ")[1].startswith(b"/office") else daemon
+        back_reader, back_writer = await asyncio.open_connection("127.0.0.1", port)
+        back_writer.write(head)
+        await asyncio.gather(_carry(reader, back_writer), _carry(back_reader, writer))
+    writer.close()
+
+
+@pytest.mark.skipif(not BIN, reason="needs OFFICE_BIN_DIR: the kiss-relay and kiss-office binaries")
+def test_an_office_of_the_pages_own_origin_is_not_framed(
+    browser, harness: ExplorerHarness, office: str, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+) -> None:
+    relay = urlsplit(office).port
+    assert relay is not None
+    serve = functools.partial(_front, relay, harness.port)
+    front = harness.run(asyncio.start_server(serve, "127.0.0.1", 0))
+    origin = f"http://127.0.0.1:{front.sockets[0].getsockname()[1]}"
+    monkeypatch.setenv("KISS_OFFICE_URL", origin + "/office")
+    context = browser.new_context(viewport={"width": 1300, "height": 800})
+    page = context.new_page()
+    try:
+        page.goto(origin + "/")
+        page.wait_for_selector("#task-input", state="visible", timeout=30000)
+        _show_view(page, "launcher")
+        page.click("#office-btn")
+        page.locator(f"iframe.office-frame, {REFUSAL}").first.wait_for(timeout=30000)
+        assert page.locator("iframe.office-frame").count() == 0
+        assert "must be served from another origin" in page.locator(REFUSAL).inner_text()
+    finally:
+        context.close()
+        harness.loop.call_soon_threadsafe(front.close)
+
+
+async def _heard(page: ClientConnection) -> str:
+    """Return the error of the daemon's next answer to an ``officeOpen`` of *page*."""
+    while True:
+        event = json.loads(await asyncio.wait_for(page.recv(), 10))
+        if event.get("type") == "officeLink":
+            return str(event.get("error"))
+
+
+async def _crowd(ws_url: str, silent: socket.socket) -> list[str]:
+    """Open the office of *silent* from nine pages; return what they hear, in order."""
+    async with contextlib.AsyncExitStack() as stack:
+        pages = [
+            await stack.enter_async_context(connect(ws_url, ssl=no_verify_ssl())) for _ in range(9)
+        ]
+        heard = []
+        for page in pages[:8]:  # two clicks each: one waits for the office, the other is told so
+            await page.send(json.dumps({"type": "auth", "password": ""}))
+            await page.send(OPEN)
+            await page.send(OPEN)
+            heard.append(await _heard(page))
+        await pages[8].send(json.dumps({"type": "auth", "password": ""}))
+        await pages[8].send(OPEN)  # a ninth page at the same time
+        heard.append(await _heard(pages[8]))
+        silent.close()  # the office hangs up: the eight that wait hear of it
+        heard += [await _heard(page) for page in pages[:8]]
+        await pages[0].send(OPEN)  # their places are free again
+        heard.append(await _heard(pages[0]))
+        return heard
+
+
+def test_the_daemon_asks_the_office_for_one_page_at_a_time_and_eight_in_all(
+    harness: ExplorerHarness, login: Path, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+) -> None:
+    _sign_in(login, monkeypatch, "http://127.0.0.1:1", "kr_none")
+    with socket.create_server(("127.0.0.1", 0)) as silent:  # takes connections, never answers
+        office = f"http://127.0.0.1:{silent.getsockname()[1]}/office"
+        monkeypatch.setenv("KISS_OFFICE_URL", office)
+        heard = harness.run(_crowd(harness.ws_url, silent))
+    assert heard[:8] == ["KISS Office is already opening"] * 8
+    assert heard[8] == "KISS Office is opening in too many windows; try again in a moment"
+    assert [answer.partition(": ")[0] for answer in heard[9:]] == [
+        f"KISS Office at {office} cannot be reached"
+    ] * 9

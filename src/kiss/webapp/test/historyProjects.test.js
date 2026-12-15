@@ -1505,6 +1505,11 @@ test('"Move to project" of a chat\u2019s menu lists where the chat can go, and a
   const lines = chatId =>
     Array.from(menuOf(chatId).querySelectorAll('.history-chat-move-target'));
   const labels = chatId => lines(chatId).map(l => l.getAttribute('aria-label'));
+  /** The second click of a double click, which finds `el` under the pointer. */
+  const secondClick = el =>
+    el.dispatchEvent(
+      new win.MouseEvent('click', {bubbles: true, cancelable: true, detail: 2}),
+    );
 
   // c4 is in no project: it can go to each project.  The places are
   // listed under the line once it is pressed, and the first of them
@@ -1517,9 +1522,12 @@ test('"Move to project" of a chat\u2019s menu lists where the chat can go, and a
   assert.deepStrictEqual(labels('c4'), ['Move to Paper', 'Move to Site']);
   assert.strictEqual(entryOf('c4').nextElementSibling, lines('c4')[0]);
   assert.strictEqual(win.document.activeElement, lines('c4')[0]);
-  // Pressed again, it lists them once; a menu that closes keeps its
-  // lines, and one that opens starts without them.
+  // Pressed again, also by the second click of a double click, it
+  // lists them once; a menu that closes keeps its lines, and one that
+  // opens starts without them.
   click(win, entryOf('c4'));
+  assert.strictEqual(lines('c4').length, 2);
+  secondClick(entryOf('c4'));
   assert.strictEqual(lines('c4').length, 2);
   menuToggles(win, menuOf('c4'), 'closed');
   assert.strictEqual(lines('c4').length, 2);
@@ -1527,6 +1535,12 @@ test('"Move to project" of a chat\u2019s menu lists where the chat can go, and a
   assert.deepStrictEqual(labels('c4'), []);
   click(win, entryOf('c4'));
   let from = posted.length;
+  // The second click of the double click that listed the places finds
+  // one where the pointer rests, in a menu that was placed again: it
+  // moves nothing, and the places stay listed.
+  secondClick(lines('c4')[1]);
+  assert.deepStrictEqual(moves(posted, from), []);
+  assert.strictEqual(lines('c4').length, 2);
   click(win, lines('c4')[1]);
   assert.deepStrictEqual(moves(posted, from), [['c4', 'p2']]);
   assert.ok(!shape(win).includes('chat:c4[task 14]'), 'c4 is in Site, which is folded');

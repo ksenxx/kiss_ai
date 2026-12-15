@@ -175,10 +175,10 @@ function testAddTabControlIsAccessibleButton() {
 }
 
 function testSettingsControlIsAccessibleButton() {
-  // The Settings control lives on the strip under the Chats list.  It
-  // must be a real accessible NATIVE <button> (so Enter/Space activate
-  // it in a real browser without bespoke keydown handlers) named
-  // "Settings", and a click must open the settings panel exactly once.
+  // The Settings control is a row over the Chats list.  It must be a
+  // real accessible NATIVE <button> (so Enter/Space activate it in a
+  // real browser without bespoke keydown handlers) named "Settings",
+  // and a click must open the settings panel exactly once.
   // The composer's "..." button stays an accessible menu button; a
   // click on Settings, outside its menu, closes the open menu.
   const {win, posted} = makePage();
@@ -213,11 +213,11 @@ function testSettingsControlIsAccessibleButton() {
     'the "..." control must report the open menu via aria-expanded',
   );
 
-  const settingsBtn = win.document.getElementById('settings-btn');
+  const settingsBtn = win.document.getElementById('settings-row');
   assert.ok(settingsBtn, 'settings control missing');
   assert.ok(
-    win.document.getElementById('meta-footer').contains(settingsBtn),
-    'the settings control must live on the strip under the task-info panel',
+    win.document.getElementById('sidebar').contains(settingsBtn),
+    'the settings control must live in the Chats sidebar',
   );
   assert.strictEqual(
     settingsBtn.tagName,
@@ -226,7 +226,7 @@ function testSettingsControlIsAccessibleButton() {
       'activate it without bespoke keydown handlers',
   );
   assert.strictEqual(
-    settingsBtn.getAttribute('aria-label'),
+    settingsBtn.getAttribute('aria-label') || settingsBtn.textContent.trim(),
     'Settings',
     'settings control must be named "Settings"',
   );

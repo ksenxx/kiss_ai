@@ -77,11 +77,17 @@ from kiss.tests.conftest import (
 # main.js only reveals #app once the websocket handshake succeeds,
 # which never happens against a static server; an !important rule
 # beats the inline re-hiding (see test_remote_desktop_layout.py).
+# The rule names the display the stylesheet gives #app: a column,
+# and on the desktop page the grid of panes (remote-codex.css), in
+# which the task-info panel is a column of its own.
 _PREPARE_JS = """
 () => {
   const style = document.createElement('style');
   style.textContent = `
     #app { display: flex !important; }
+    @media (width >= 900px) {
+      body.remote-chat.remote-desktop #app { display: grid !important; }
+    }
     #kiss-server-loading { display: none !important; }
     #auth-modal { display: none !important; }
   `;
@@ -156,10 +162,11 @@ _GEOMETRY_JS = """
   const info = document.getElementById('meta-section-info-body');
   const extra = document.getElementById('meta-extra-body');
   const extraRect = extra ? extra.getBoundingClientRect() : {height: 0, bottom: 0};
-  // Task Info and the added panels only: the workspace (Explorer ·
-  // Source Control) and global (Machines, Skills · Extensions · Plugins,
-  // Connectors · Schedule · Spend, Recommendations) sections (hidden
-  // by _open_page unless asked for) are measured separately.
+  // Task Info and the added panels only: the workspace (Apps ·
+  // Explorer · Source Control) and global (Machines, Skills ·
+  // Extensions · Plugins, Connectors · Schedule · Spend,
+  // Recommendations) sections (hidden by _open_page unless asked
+  // for) are measured separately.
   const isGlobal = el =>
     el && ['meta-explorer', 'meta-users', 'meta-skills', 'meta-apps',
            'meta-recommendations'].includes(el.id);
@@ -293,12 +300,12 @@ def browser() -> Iterator[Browser]:
             chromium.close()
 
 
-# Takes the workspace (Explorer · Source Control) and global (Machines,
-# Skills · Extensions · Plugins, Connectors · Schedule · Spend)
-# sections out of the stack (the `hidden` attribute; the panel watches
-# it and re-applies the layout), leaving Task Info and the panels a
-# test page adds, which these geometry tests measure: the page itself
-# keeps Recommendations hidden while it has no task.
+# Takes the workspace (Apps · Explorer · Source Control) and global
+# (Machines, Skills · Extensions · Plugins, Connectors · Schedule ·
+# Spend) sections out of the stack (the `hidden` attribute; the panel
+# watches it and re-applies the layout), leaving Task Info and the
+# panels a test page adds, which these geometry tests measure: the
+# page itself keeps Recommendations hidden while it has no task.
 _HIDE_WORKSPACE_SECTIONS_JS = """
 () => {
   document.getElementById('meta-explorer').hidden = true;
@@ -339,8 +346,9 @@ def _open_page(
 ) -> Page:
     """Open the remote page at the given viewport with post recording.
 
-    The workspace section (Explorer · Source Control) is always hidden:
-    it browses a daemon this page has none of.  Unless
+    The workspace section (Apps · Explorer · Source Control) is always
+    hidden: its apps open on, and its two views browse, a daemon this
+    page has none of.  Unless
     ``global_sections``, the Machines, Skills · Extensions · Plugins and
     Connectors · Schedule · Spend sections are hidden too
     (Recommendations hides itself while it has no task), so only Task
@@ -804,7 +812,8 @@ def test_recommendations_show_one_card_at_a_time_and_the_next_every_30_seconds(
         # The pointer over the body (it is on the > button, then on the
         # card) keeps the task; so does the keyboard focus, which Tab
         # takes from the card to the > button, not to the card off
-        # show, and then out of the body, to the strip's Settings.
+        # show, and then out of the body, to the first button of the
+        # strip under the sections (Git commit).
         page.clock.run_for(30_000)
         assert look()["shown"] == [long]
         page.mouse.move(*first["middle"])
@@ -820,7 +829,7 @@ def test_recommendations_show_one_card_at_a_time_and_the_next_every_30_seconds(
         held = look()
         assert [held["shown"], held["focused"]] == [[long], "Next recommendation"], held
         page.keyboard.press("Tab")
-        assert look()["focused"] == "settings-btn"
+        assert look()["focused"] == "autocommit-btn"
         page.clock.run_for(30_000)
         assert look()["shown"] == [short]
         # Once the slide is over the long card lies over the short one,
@@ -2251,14 +2260,16 @@ def test_the_connectors_grid_fills_the_panel_column_with_square_tiles(
         # More accounts than the panel has room for: the grid's body
         # scrolls to the rest of the window, and stays where it was
         # scrolled to when the viewport gets shorter; the last account
-        # can be reached.
+        # can be reached.  634px leave the bodies of the 120px panel
+        # what 600px left them before the strip had the Office button:
+        # its seven buttons wrap onto four rows there, one more (34px).
         many = [{"name": f"account_{i:02d}", "channel": None} for i in range(12)]
         _deliver(page, {"type": "appsStatus", "apps": _apps_with_accounts(many), "checkedAt": 3})
         assert page.evaluate(_APP_WINDOW_FIT_JS) == fits
         body = page.locator("#meta-apps-list")
         assert body.evaluate("list => list.scrollHeight - list.clientHeight") > 120
         body.evaluate("list => { list.scrollTop = 120; }")
-        page.set_viewport_size({"width": width, "height": 600})
+        page.set_viewport_size({"width": width, "height": 634})
         page.evaluate(_TWO_FRAMES_JS)
         assert page.evaluate(_APP_WINDOW_FIT_JS) == fits
         assert body.evaluate("list => list.scrollTop") == 120

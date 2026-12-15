@@ -192,7 +192,7 @@ async function main() {
 
   await test('closing settings mid custom-model edit asks: Discard changes / Keep editing', () => {
     const {win} = h.makePage();
-    h.click(win, h.byId(win, 'settings-btn'));
+    h.click(win, h.byId(win, 'settings-row'));
     h.send(win, {type: 'configData', config: {}, apiKeys: {}});
     h.send(win, {
       type: 'myModelsData',
@@ -249,7 +249,7 @@ async function main() {
 
   await test('the discard question leaves with its edit: a late answer discards no other', () => {
     const {win, posted} = h.makePage();
-    h.click(win, h.byId(win, 'settings-btn'));
+    h.click(win, h.byId(win, 'settings-row'));
     h.send(win, {type: 'configData', config: {}, apiKeys: {}});
     const models = [
       {name: 'model-a', endpoint: 'http://a/v1', api_key: '', headers: ''},
@@ -296,7 +296,7 @@ async function main() {
 
   await test('closing settings with an untouched edit needs no question', () => {
     const {win} = h.makePage();
-    h.click(win, h.byId(win, 'settings-btn'));
+    h.click(win, h.byId(win, 'settings-row'));
     h.send(win, {type: 'configData', config: {}, apiKeys: {}});
     h.send(win, {
       type: 'myModelsData',

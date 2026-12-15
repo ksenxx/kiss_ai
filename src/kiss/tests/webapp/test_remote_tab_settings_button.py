@@ -2,24 +2,24 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""E2E tests: the Settings button of the remote webapp, and the composer's
+"""E2E tests: the Settings row of the remote webapp, and the composer's
 "..." menu it left.
 
 The Settings control used to be a gear pill that ``renderTabBar()``
 appended to ``#tab-bar`` (and once regressed into rendering as a tiny
 dot there), then an item of the input footer's "..." overflow menu, then
-a button of the strip under the Chats list.  It now is the first icon
-button of the strip under the task-info panel (``#meta-footer`` /
-``#settings-btn`` in ``chat.html``), left of the Terminal button; the
-menu (``#more-btn`` / ``#more-menu``) keeps mic, share, attach and the
-Home Screen item.
+a button of the strip under the Chats list, then the first icon button
+of the strip under the task-info panel.  It is a row of the Chats panel
+(``#sidebar`` / ``#settings-row`` in ``chat.html``), under the Projects
+row and over the search box; the menu (``#more-btn`` / ``#more-menu``)
+keeps mic, share, attach and the Home Screen item.
 
 Static tests pin the CSS wiring (the menu surface and item rules exist
 in ``remote-codex.css``); the live test boots the production
 ``RemoteAccessServer`` + headless Chromium and asserts the Settings
-button renders on the strip at a clickable size with a visible gear
-icon, and that clicking it opens the settings panel and closes an open
-"..." menu.
+row renders in the panel at a clickable size with a visible gear icon
+before its name, and that clicking it opens the settings panel and
+closes an open "..." menu.
 """
 
 from __future__ import annotations
@@ -130,13 +130,18 @@ def _start_live_server(
 _MEASURE_JS = r"""
 (() => {
   const menu = document.getElementById('more-menu');
-  const item = document.getElementById('settings-btn');
+  const item = document.getElementById('settings-row');
   const svg = item ? item.querySelector('svg') : null;
   if (!menu || !item || !svg) {
     return {hasMenu: !!menu, hasItem: !!item, hasSvg: !!svg};
   }
   const itemRect = item.getBoundingClientRect();
   const svgRect = svg.getBoundingClientRect();
+  const nameRect = item.querySelector('span').getBoundingClientRect();
+  const above = item.previousElementSibling;
+  const aboveRect = above.getBoundingClientRect();
+  const below = item.nextElementSibling;
+  const panelRect = document.getElementById('sidebar').getBoundingClientRect();
   const hit = document.elementFromPoint(
     itemRect.left + itemRect.width / 2,
     itemRect.top + itemRect.height / 2,
@@ -146,28 +151,43 @@ _MEASURE_JS = r"""
     hasItem: true,
     hasSvg: true,
     menuOpen: menu.classList.contains('open'),
-    onStrip: !!item.closest('#meta-footer'),
-    nextId: item.nextElementSibling ? item.nextElementSibling.id : '',
+    tag: item.tagName,
+    aboveId: above.id,
+    belowClass: below.className,
     inMenu: menu.contains(item),
     reachable: !!hit && item.contains(hit),
+    itemLeft: itemRect.left,
+    itemTop: itemRect.top,
+    itemRight: itemRect.right,
     itemWidth: itemRect.width,
     itemHeight: itemRect.height,
+    aboveLeft: aboveRect.left,
+    aboveBottom: aboveRect.bottom,
+    aboveWidth: aboveRect.width,
+    belowTop: below.getBoundingClientRect().top,
+    panelLeft: panelRect.left,
+    panelRight: panelRect.right,
+    fontSize: parseFloat(getComputedStyle(item).fontSize),
+    svgRight: svgRect.right,
     svgWidth: svgRect.width,
     svgHeight: svgRect.height,
-    label: item.getAttribute('aria-label'),
+    nameLeft: nameRect.left,
+    label: item.textContent.trim(),
+    expanded: item.getAttribute('aria-expanded'),
+    controls: item.getAttribute('aria-controls'),
   };
 })()
 """
 
 
 @pytest.mark.timeout(180)
-def test_live_settings_button_on_the_task_info_strip(
+def test_live_settings_row_in_the_chats_panel(
     tmp_path: Path,
 ) -> None:
-    """On the live remote page the Settings button of the task-info strip
-    is a real clickable icon button with a visible gear, left of the
-    Terminal button; clicking it opens the settings panel and closes the
-    "..." menu left open."""
+    """On the live remote page the Settings row of the Chats panel is a
+    real clickable button as wide as the Projects row it stands under,
+    with a visible gear before its name; clicking it opens the settings
+    panel and closes the "..." menu left open."""
     ready = threading.Event()
     done = threading.Event()
     state: dict[str, object] = {}
@@ -205,7 +225,7 @@ def test_live_settings_button_on_the_task_info_strip(
                 page.click("#more-btn")
                 page.wait_for_selector("#more-menu.open", state="visible")
                 measured = page.evaluate(_MEASURE_JS)
-                page.click("#settings-btn")
+                page.click("#settings-row")
                 page.wait_for_selector(
                     "#settings-panel.open", state="attached"
                 )
@@ -227,26 +247,53 @@ def test_live_settings_button_on_the_task_info_strip(
         'clicking "..." must open the overflow menu; ' + repr(measured)
     )
     assert measured["hasSvg"], (
-        "the Settings item must contain a gear SVG child; "
+        "the Settings row must contain a gear SVG child; "
         + repr(measured)
     )
-    assert measured["svgWidth"] >= 14 and measured["svgHeight"] >= 14, (
-        "settings gear SVG must render at ~16x16; got: " + repr(measured)
+    assert measured["svgWidth"] == measured["svgHeight"] >= 12, (
+        "settings gear SVG must render as a visible square; got: " + repr(measured)
     )
-    assert measured["onStrip"] and not measured["inMenu"], (
-        "Settings lives on the strip under the task-info panel; " + repr(measured)
+    assert measured["svgWidth"] == pytest.approx(measured["fontSize"], abs=0.5), (
+        "the gear is as tall as the row's text; got: " + repr(measured)
     )
-    assert measured["nextId"] == "terminal-btn", (
-        "Settings stands left of the Terminal button; " + repr(measured)
+    assert not measured["inMenu"], (
+        "Settings is no item of the overflow menu; " + repr(measured)
     )
-    assert measured["itemWidth"] == measured["itemHeight"] >= 28, (
-        "settings button must be a square, clickable icon button; got: "
-        + repr(measured)
+    assert measured["aboveId"] == "projects-row", (
+        "Settings stands under the Projects row; " + repr(measured)
+    )
+    assert "history-search-row" in measured["belowClass"].split(), (
+        "Settings stands over the search box; " + repr(measured)
+    )
+    assert measured["itemTop"] == pytest.approx(measured["aboveBottom"], abs=0.5), (
+        "the Settings row abuts the Projects row; " + repr(measured)
+    )
+    assert measured["itemTop"] + measured["itemHeight"] <= measured["belowTop"], (
+        "the Settings row ends above the search row; " + repr(measured)
+    )
+    assert (measured["itemLeft"], measured["itemWidth"]) == (
+        measured["aboveLeft"], measured["aboveWidth"]
+    ), "the Settings row is set as the Projects row is; " + repr(measured)
+    assert measured["panelLeft"] <= measured["itemLeft"], repr(measured)
+    assert measured["itemRight"] <= measured["panelRight"], repr(measured)
+    panel_width = measured["panelRight"] - measured["panelLeft"]
+    assert measured["tag"] == "BUTTON" and measured["itemHeight"] >= 28, (
+        "the Settings row must be a clickable button; got: " + repr(measured)
+    )
+    assert measured["itemWidth"] > panel_width / 2, (
+        "the Settings row must span the Chats panel; got: " + repr(measured)
     )
     assert measured["reachable"], (
-        "nothing may cover the settings button; " + repr(measured)
+        "nothing may cover the settings row; " + repr(measured)
     )
     assert measured["label"] == "Settings", repr(measured)
+    assert measured["svgRight"] <= measured["nameLeft"], (
+        "the gear stands before the row's name; " + repr(measured)
+    )
+    assert measured["controls"] == "settings-panel", repr(measured)
+    assert (measured["expanded"], after["expanded"]) == ("false", "true"), (
+        "the row says whether its panel is open; " + repr(after)
+    )
     assert not after["menuOpen"], (
         "a click on Settings must close the open menu; " + repr(after)
     )

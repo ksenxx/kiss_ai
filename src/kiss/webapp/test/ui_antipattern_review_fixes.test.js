@@ -621,7 +621,7 @@ async function main() {
 
   await test('R2-2 closing Settings resets an open custom-model delete confirm', () => {
     const {win, posted} = h.makePage();
-    h.click(win, h.byId(win, 'settings-btn'));
+    h.click(win, h.byId(win, 'settings-row'));
     h.send(win, {
       type: 'myModelsData',
       models: [{name: 'model-b', endpoint: '', api_key: '', headers: ''}],

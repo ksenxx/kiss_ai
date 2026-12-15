@@ -20,7 +20,7 @@ resulting geometry and live DOM mirroring.
 Covered behavior:
 
 * The panel is docked at the right edge and takes one fifth of the
-  browser window, and ``#app`` clears it.
+  browser window, and the chat ends at the panel's resize handle.
 * The meta values render as bullet items (a real ``<ul>`` with
   ``list-style-type: disc``): the live status values (Tokens / Cost /
   Steps / Time), the Machine row (the machine the chat's tasks run
@@ -65,11 +65,16 @@ PANEL_FRACTION = 0.2
 # main.js only reveals #app once the websocket handshake succeeds,
 # which never happens against a static server; an !important rule
 # beats the inline re-hiding (see test_remote_desktop_layout.py).
+# The rule names the display the stylesheet gives #app: a column,
+# and on the desktop page the grid whose columns are the panes.
 _PREPARE_JS = """
 () => {
   const style = document.createElement('style');
   style.textContent = `
     #app { display: flex !important; }
+    @media (width >= 900px) {
+      body.remote-chat.remote-desktop #app { display: grid !important; }
+    }
     #kiss-server-loading { display: none !important; }
     #auth-modal { display: none !important; }
   `;
@@ -80,14 +85,15 @@ _PREPARE_JS = """
 _META_LAYOUT_JS = """
 () => {
   const panel = document.getElementById('meta-panel');
-  const app = document.getElementById('app');
+  const handle = document.getElementById('meta-resizer').getBoundingClientRect();
   const rect = panel.getBoundingClientRect();
   return {
     display: getComputedStyle(panel).display,
     left: rect.left,
     right: rect.right,
     width: rect.width,
-    appRight: app.getBoundingClientRect().right,
+    handle: [handle.left, handle.right],
+    chatRight: document.getElementById('output').getBoundingClientRect().right,
     statusBarHidden:
       document.getElementById('tab-status-bar').offsetParent === null,
   };
@@ -196,7 +202,8 @@ def test_meta_panel_docked_right_at_one_fifth(
     width: int,
 ) -> None:
     """The task-info panel hugs the right edge at window width / 5 and
-    the chat column (#app) stops where the panel begins."""
+    the chat column stops at the panel's resize handle, which ends
+    where the panel begins."""
     page = _open_desktop_page(browser, remote_url, width)
     try:
         layout = page.evaluate(_META_LAYOUT_JS)
@@ -208,9 +215,10 @@ def test_meta_panel_docked_right_at_one_fifth(
             f"window, got {layout['width']}px"
         )
         assert layout["right"] == pytest.approx(width, abs=1), layout
-        assert layout["appRight"] == pytest.approx(
-            layout["left"], abs=1,
-        ), "#app must clear the docked task-info panel"
+        assert layout["handle"] == pytest.approx(
+            [layout["chatRight"], layout["left"]], abs=1,
+        ), f"only the handle lies between the chat and the docked panel: {layout}"
+        assert layout["chatRight"] < layout["left"], layout
     finally:
         page.close()
 

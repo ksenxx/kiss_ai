@@ -43,6 +43,7 @@ from kiss.agents.sorcar.sorcar_agent import SorcarAgent, _ClassifierSpend
 from kiss.agents.sorcar.task_classifier import TaskClassification, classify_task
 from kiss.agents.sorcar.useful_tools import UsefulTools
 from kiss.core.kiss_agent import KISSAgent
+from kiss.core.kiss_error import KISSError
 from kiss.core.models.model_info import calculate_cost
 from kiss.tests.agents.sorcar.local_model_server import finish_body, serve, tool_call_body
 from kiss.tests.agents.sorcar.test_audit1105_side_call_spend import _row_cost
@@ -390,3 +391,43 @@ def test_a_late_charge_is_of_calls_the_run_did_not_bill_and_its_failure_is_not_t
     agent.model._credit_helper_usage(0.5, 9, "late", LOCAL_VISION_MODEL)
     agent._bill_helper_usage()
     assert (charged, agent.budget_used) == (["late"], billed)
+
+
+@pytest.mark.parametrize("first_run_hooked", [True, False], ids=["hooked", "unhooked"])
+def test_a_run_that_never_got_its_model_leaves_the_previous_runs_helper_record_alone(
+    first_run_hooked: bool,
+) -> None:
+    """An agent is run again for another task, with that task's hook, and the second run
+    fails before it has a model (an unknown name).  The model it still holds is the first
+    run's, with the record of that run's helper calls.  The failed run made none, yet it
+    ended that record on its way out: a description of the first run that ended afterwards
+    was charged to the second task (cost audit 2026-12-15).  It is charged where its own
+    run said, or through no hook when that run had none."""
+    agent = KISSAgent("run twice")
+    charged: list[tuple[str, str]] = []
+
+    def charge_first(cost: float, tokens: int, key: str, model: str) -> None:
+        charged.append(("first", key))
+
+    def charge_second(cost: float, tokens: int, key: str, model: str) -> None:
+        charged.append(("second", key))
+
+    if first_run_hooked:
+        agent.late_helper_charge_hook = charge_first
+    script = [tool_call_body("finish", {"result": "done"}, prompt_tokens=100)]
+    with serve(script) as (url, _requests):
+        agent.run(
+            model_name=TEXT_ONLY_MODEL, prompt_template="Finish.",
+            model_config={"base_url": url, "api_key": "local"},
+            max_budget=1.0, max_steps=5, verbose=False, print_prompts=False,
+        )
+    first_model = agent.model
+    agent.late_helper_charge_hook = charge_second
+    with pytest.raises(KISSError, match="Unknown model name"):
+        agent.run(
+            model_name="no-such-model-1215", prompt_template="Finish.",
+            verbose=False, print_prompts=False,
+        )
+    first_model._credit_helper_usage(0.5, 9, "late", LOCAL_VISION_MODEL)
+    assert charged == ([("first", "late")] if first_run_hooked else [])
+    assert agent.budget_used == 0.0  # the run that failed bills none of it either

@@ -102,28 +102,31 @@ body.remote-chat {
   --transcript-min-h: min(96px, 20%);
 
   /*
-   * Docked task-history panel geometry (desktop mode only).  The
-   * resize floor (--sidebar-min-w) is deliberately tiny — 10px — so a
-   * drag can collapse the panel to a sliver when the user wants the
-   * chat to take (almost) the whole window; the panel's own
-   * overflow:hidden clips the content at any width.  The DEFAULT
-   * width is exactly one fifth of the browser window
-   * (sidebarDefaultW() in main.js computes the same fraction for the
-   * resizer's double-click reset and ARIA seeding).
+   * Side panel geometry (desktop mode only).  The least width of the
+   * history panel and of the task-info panel (--sidebar-min-w) is
+   * deliberately tiny — 10px — so a drag can collapse a panel to a
+   * sliver when the user wants the chat to take (almost) the whole
+   * window; the panel clips its content at any width.  A panel the
+   * user has not sized takes one fifth of the browser window:
+   * layoutPanes in main.js works the width out and writes it as
+   * --sidebar-w (the history panel) and --meta-w (the task-info
+   * panel), and the two defaults below stand in until it has run.
    */
   --sidebar-min-w: 10px;
   --sidebar-default-w: 20vw;
-
-  /* The docked task-info panel on the RIGHT of the chat mirrors the
-     history panel's one-fifth share of the window.  Like the history
-     panel it is resizable: --meta-w, set by the #meta-resizer drag
-     logic in main.js, overrides this default, and shares the
-     --sidebar-min-w collapse floor. */
   --meta-panel-w: 20vw;
 
   /* Chat width the docked panel may never eat into, so a panel widened
-     on a big monitor cannot crush the chat on a smaller window. */
+     on a big monitor cannot crush the chat on a smaller window; and
+     the least width of the content pane beside it.  (layoutPanes in
+     main.js reads the three minimums.) */
   --chat-min-w: 360px;
+  --content-min-w: 280px;
+
+  /* The height of the row of grips over the desktop's panes (a grip
+     moves its pane among the others); taller where a finger has to
+     find it. */
+  --pane-grip-h: 10px;
 
   /*
    * Settings drawer width on desktop — wide enough for the Tips,
@@ -199,34 +202,6 @@ body.remote-chat #tab-bar .chat-tab.active {
 
 body.remote-chat #content-tab-bar .chat-tab-close,
 body.remote-chat #tab-bar .chat-tab-close { border-radius: var(--radius-sm); }
-
-/* The hide button at the right end of the content pane's row: a
-   chevron pointing at the edge the pane folds into.  The row's tab
-   list scrolls (main.css), so the button keeps its place however many
-   tabs are open. */
-body.remote-chat #content-pane-hide {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  width: 24px;
-  height: 24px;
-  margin: 0 0 0 var(--space-2);
-  padding: 0;
-  border: none;
-  border-radius: var(--radius-md);
-  background: transparent;
-  color: var(--dim);
-  font-size: var(--fs-md);
-  cursor: pointer;
-}
-
-body.remote-chat #content-pane-hide:hover,
-body.remote-chat #content-pane-hide:focus-visible {
-  background: var(--hover);
-  color: var(--fg);
-  outline: none;
-}
 
 /* The content pane with nothing open (split layout). */
 body.remote-chat #content-pane-empty {
@@ -664,17 +639,11 @@ body.remote-chat .scm-section-hdr:hover {
   color: var(--fg);
 }
 
-body.remote-chat #sidebar-resizer {
-  display: none;
-}
-
-body.remote-chat #meta-resizer {
-  display: none;
-}
-
-/* Set by main.js while EITHER docked panel — history or task-info —
-   is being dragged. */
-body.remote-chat.sidebar-resizing {
+/* Set by main.js while a pane's handle is dragged (sidebar-resizing)
+   or a pane's grip (pane-moving): the drag selects no text on its
+   way. */
+body.remote-chat.sidebar-resizing,
+body.remote-chat.pane-moving {
   user-select: none;
 }
 
@@ -818,9 +787,9 @@ body.remote-chat #meta-info-content code {
   }
 }
 
-/* The panel's close button: the phone drawer's dismiss, and the
-   docked desktop panel's "hide" while it lies over an open content
-   pane (both contexts set `display`; main.css hides it elsewhere).
+/* The panel's close button: the drawer's dismiss on a phone or a
+   narrow window (which sets `display`; main.css hides it elsewhere,
+   and the desktop's docked panel has none).
    It sits over the first section's header row, which keeps its text
    clear of it.  Its box ends with that row (the panel's 16px padding
    plus the row, --meta-hdr-row from main.css) and the glyph sits on
@@ -846,18 +815,19 @@ body.remote-chat #meta-close:hover {
   background: var(--hover-strong);
 }
 
-body.remote-chat:not(.remote-desktop) #meta-panel > .meta-section:first-of-type > .meta-section-hdr,
-body.remote-chat.remote-desktop.content-pane-open #meta-panel > .meta-section:first-of-type > .meta-section-hdr {
+body.remote-chat:not(.remote-desktop) #meta-panel > .meta-section:first-of-type > .meta-section-hdr {
   padding-right: var(--space-10);
 }
 
 /*
- * Desktop mode: the history panel is DOCKED beside the chat instead of
- * overlaying it as a drawer.  Every docked rule is scoped to
- * ``#sidebar.open`` so the burger button, which only toggles that
- * class, really shows and hides the panel: without ``.open`` the
- * panel falls back to the translated-off-screen drawer rule in
- * main.css and ``#app`` reclaims the freed width.
+ * Desktop mode: the panes stand side by side in #app's grid and none
+ * ever lies over another: the history panel, the chat, the content
+ * pane and the task-info panel, in the order and at the widths the
+ * user gave them.  layoutPanes in main.js writes the grid's columns
+ * and areas; the rules below name the areas and style the panes, the
+ * grips that move them and the handles that size them.  The history
+ * panel's rules are scoped to ``#sidebar.open``: main.js keeps the
+ * panel open whenever ``.remote-desktop`` is set.
  */
 @media (width >= 900px) {
   /* Non-mobile remote: the panel is permanently docked (main.js keeps
@@ -876,13 +846,31 @@ body.remote-chat.remote-desktop.content-pane-open #meta-panel > .meta-section:fi
   }
 
   body.remote-chat.remote-desktop #sidebar.open {
+    /* A pane of #app's grid where main.css makes it a drawer fixed
+       over the page: its column gives it its place and its width
+       (--sidebar-w is that width, written by layoutPanes), and the
+       handle beside it draws its edge. */
+    grid-area: sidebar;
+    position: relative;
+    width: auto;
+    min-width: 0;
     transform: none;
-    width: var(--sidebar-w, var(--sidebar-default-w));
+    z-index: auto;
+    border-right: none;
+
+    /* A pane is in its column at once.  The drawer's slide (main.css)
+       would carry the panel across the pane on its left, on the way
+       into this layout. */
+    transition: none;
+
+    /* The row of grips over the panes is part of the panel's top
+       padding. */
+    padding-top: calc(var(--space-4) - var(--pane-grip-h));
 
     /* The panel may be dragged as narrow as --sidebar-min-w (10px).
        With box-sizing:border-box the fixed 2 x 16px padding of
        main.css would force a 32px rendered floor (padding wins over
-       width), overlapping the chat, so the horizontal padding
+       width), wider than its column, so the horizontal padding
        collapses along with the panel: 16px down to a quarter of the
        panel width. */
     padding-left: min(var(--space-4), calc(var(--sidebar-w, var(--sidebar-default-w)) / 4));
@@ -891,21 +879,6 @@ body.remote-chat.remote-desktop.content-pane-open #meta-panel > .meta-section:fi
     /* Children that span the padding (main.css --sidebar-pad-x) follow
        it however narrow the panel gets. */
     --sidebar-pad-x: min(var(--space-4), calc(var(--sidebar-w, var(--sidebar-default-w)) / 4));
-
-    /* The chat panels in the history list run flush to the right edge,
-       so the list's scrollbar sits there too: the drag handle
-       (#sidebar-resizer below) goes just OUTSIDE the edge to keep the
-       two apart.  main.css's overflow: hidden would clip the handle,
-       so the panel's content is clipped by #sidebar-body instead. */
-    overflow: visible;
-  }
-
-  /* Clips the panel's content to the panel's padding box, exactly as
-     the panel's overflow: hidden did: the insets reach out over the
-     panel's padding (16px top and bottom, --sidebar-pad-x at the
-     sides), where the history list bleeds. */
-  body.remote-chat.remote-desktop #sidebar.open #sidebar-body {
-    clip-path: inset(-16px calc(-1 * var(--sidebar-pad-x)));
   }
 
   body.remote-chat.remote-desktop #sidebar-overlay,
@@ -914,83 +887,50 @@ body.remote-chat.remote-desktop.content-pane-open #meta-panel > .meta-section:fi
   }
 
   body.remote-chat.remote-desktop #app {
-    /* Matches the panel's own 0.2s slide in main.css so the chat does
-       not jump ahead of it while the burger shows or hides it.  With
-       no content tab open the right margin clears the docked
-       task-info panel, so the chat never sits under it. */
-    margin-left: 0;
-    margin-right: var(--meta-w, var(--meta-panel-w));
-    transition: margin-left var(--dur-slow) var(--ease);
-
-    /* #app clips what its rows cannot hold: `clip`, not `hidden`,
+    /* #app clips what its tracks cannot hold: `clip`, not `hidden`,
        because a hidden-overflow box is still a scroll container that
        the focus moving into a panel at its edge would scroll, leaving
        the chat shifted up. */
     position: relative;
     overflow: clip;
 
-    /* #app is a grid.  With no file, browser or terminal tab open
-       (no body.content-pane-open) it is the CHAT pane alone: the
-       machine name, the group strip, the chat transcript and the
-       composer in one column.  Every element keeps its place in the
-       flat #app markup; the grid areas (further down) put it in its
-       pane.  What opens in the flow of the pane has a row of its own
+    /* #app is a grid of panes.  Its COLUMNS and AREAS are written by
+       layoutPanes (main.js) into #app's style: a column for each
+       pane on screen, in the order the user gave them (the history
+       panel, the chat, the content pane while a file, browser or
+       terminal tab is open, the task-info panel), each of the user's
+       width but the chat's, which takes what the others leave; and
+       beside each pane but the chat, on its side that faces the chat,
+       the narrow column of its handle (`hsidebar`, `hcontent`,
+       `hmeta`), so that every two neighbours have exactly one handle
+       between them.
+
+       Its ROWS are the chat pane's, under the row of the grips
+       (`gsidebar`, `gchat`, `gcontent`, `gmeta`): the machine name,
+       the group strip, the chat transcript and the composer.  What
+       opens in the flow of the chat pane has a row of its own
        (`panels` and `settings` under the machine name, `sheet` above
        the composer): empty while nothing is open, as tall as its
        panel otherwise, and the first to give room back when the
        window is short (a minimum of 0).  The transcript takes what
        the other rows leave and keeps a strip of its own, so that two
-       open panels never squeeze it out. */
+       open panels never squeeze it out.  A side panel (`sidebar`,
+       `meta`) spans the rows under its grip; the content pane has its
+       tab row (`ctabs`) beside the machine name and its area
+       (`content`) under it; a handle spans every row.  Every element
+       keeps its place in the flat #app markup; the grid areas
+       (further down) put it in its pane. */
     display: grid;
-    grid-template-columns: minmax(0, 1fr);
     grid-template-rows:
-      auto minmax(0, auto) minmax(0, auto) auto
+      auto auto minmax(0, auto) minmax(0, auto) auto
       minmax(var(--transcript-min-h), 1fr) minmax(0, auto) auto;
-    grid-template-areas:
-      'machine'
-      'panels'
-      'settings'
-      'strip'
-      'chat'
-      'sheet'
-      'composer';
   }
 
-  /* The split layout, while a content tab is open: the CHAT pane on
-     the left (--chat-pane-w of the width, dragged via #pane-resizer in
-     main.js, half by default) and on the right the CONTENT pane with
-     its own tab row and the content area showing the open files,
-     browser and terminal tabs.  #app then runs to the window's right
-     edge and the docked task-info panel (position: fixed) lies ON TOP
-     of the content pane; a click in the pane slides the panel away
-     (body.meta-hidden, below) and the #meta-drawer tab brings it back. */
-  body.remote-chat.remote-desktop.content-pane-open #app {
-    margin-right: 0;
-
-    /* Each pane keeps at least 280px, or 30% of #app when the docked
-       history panel leaves less than that (two 280px minimums plus
-       the handle would otherwise overflow #app near the breakpoint). */
-    grid-template-columns:
-      minmax(min(280px, 30%), var(--chat-pane-w, 50%))
-      5px
-      minmax(min(280px, 30%), 1fr);
-    grid-template-areas:
-      'machine  handle ctabs'
-      'panels   handle content'
-      'settings handle content'
-      'strip    handle content'
-      'chat     handle content'
-      'sheet    handle content'
-      'composer handle content';
-  }
-
-  body.remote-chat.remote-desktop:has(#sidebar.open) #app {
-    margin-left: var(--sidebar-w, var(--sidebar-default-w));
-  }
-
-  /* The content pane's row, area and handle exist only while a
+  /* The content pane's grip, row, area and handle exist only while a
      content tab is open (main.js keeps body.content-pane-open in step
-     with the open content tabs). */
+     with the open content tabs, and gives the pane no column
+     otherwise). */
+  body.remote-chat.remote-desktop:not(.content-pane-open) .pane-grip[data-pane='content'],
   body.remote-chat.remote-desktop:not(.content-pane-open) #content-tab-bar,
   body.remote-chat.remote-desktop:not(.content-pane-open) #content-tab-area,
   body.remote-chat.remote-desktop:not(.content-pane-open) #pane-resizer {
@@ -1001,114 +941,31 @@ body.remote-chat.remote-desktop.content-pane-open #meta-panel > .meta-section:fi
      under the machine name (#chat-panels), the settings under them
      and the panels right above the composer (#composer-panels, the
      Inject promptlet panel among them) each take their row of the
-     chat column, between the history panel, the content pane's handle
-     and the docked task-info panel. */
+     chat's column. */
   body.remote-chat.remote-desktop #chat-panels { grid-area: panels; }
 
   body.remote-chat.remote-desktop #settings-panel { grid-area: settings; }
 
   body.remote-chat.remote-desktop #composer-panels { grid-area: sheet; }
 
-  /* Hiding and showing the task-info panel over the content pane
-     slides it through the window's right edge, where the drawer tab
-     sits: the panel looks like it emerges from, and folds back into,
-     the drawer.  The panel is a fixed-position element (its rule is
-     below, with the transition), so the translation moves nothing
-     else. */
-  body.remote-chat.remote-desktop.content-pane-open.meta-hidden #meta-panel {
-    transform: translateX(100%);
-  }
-
-  /* Over the content pane the panel shows its close button as the
-     "hide" control: a wide panel may cover the whole pane, leaving no
-     pane to press. */
-  body.remote-chat.remote-desktop.content-pane-open #meta-close { display: block; }
-
-  /* The two pane handles, one small rounded tab on a right edge,
-     vertically centred: the drawer tab (#meta-drawer) on the window's
-     edge while a content tab is open, and the unfold tab
-     (#content-pane-show) on the chat's edge, against the docked
-     task-info panel, once the pane was folded away by its hide button
-     (body.content-pane-folded, main.js: the chat alone fills #app with
-     the panel beside it, the rules above, no body.content-pane-open). */
-  body.remote-chat.remote-desktop.content-pane-open #meta-drawer,
-  body.remote-chat.remote-desktop.content-pane-folded #content-pane-show {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    position: fixed;
-    top: 50%;
-    width: 18px;
-    height: 56px;
-    margin: 0;
-    padding: 0;
-    transform: translateY(-50%);
-    border: 1px solid var(--border-soft);
-    border-right: none;
-    border-radius: var(--radius-md) 0 0 var(--radius-md);
-    background: var(--surface);
-    color: var(--dim);
-    font-size: var(--fs-md);
-    cursor: pointer;
-    z-index: var(--z-docked);
-  }
-
-  /* The drawer tab fades in as the panel slides out over it (and back
-     out as the panel returns) so that, panel open, nothing of it
-     shows.  `visibility` flips with the fade (delayed on the way out)
-     so the invisible tab is neither in the tab order nor in the
-     accessibility tree. */
-  body.remote-chat.remote-desktop.content-pane-open #meta-drawer {
-    right: 0;
-    opacity: 0;
-    visibility: hidden;
-    pointer-events: none;
-    transition:
-      opacity var(--dur-slow) var(--ease),
-      visibility 0s linear var(--dur-slow);
-  }
-
-  body.remote-chat.remote-desktop.content-pane-open.meta-hidden #meta-drawer {
-    opacity: 1;
-    visibility: visible;
-    pointer-events: auto;
-    transition: opacity var(--dur-slow) var(--ease);
-  }
-
-  /* The unfold tab is moved in by the panel's width. */
-  body.remote-chat.remote-desktop.content-pane-folded #content-pane-show {
-    right: var(--meta-w, var(--meta-panel-w));
-  }
-
-  /* Both handles light up alike; this rule sits after the folded
-     handle's base rule (same specificity) so it wins on hover. */
-  body.remote-chat.remote-desktop #meta-drawer:hover,
-  body.remote-chat.remote-desktop #meta-drawer:focus-visible,
-  body.remote-chat.remote-desktop #content-pane-show:hover,
-  body.remote-chat.remote-desktop #content-pane-show:focus-visible {
-    color: var(--fg);
-    background: var(--hover);
-    outline: none;
-  }
-
-  /* The docked task-info panel: a permanent right-hand twin of the
-     history panel that lists the live task metadata (tokens, cost,
-     steps, time, machine) as bullet items.  The top status bar goes —
-     the panel replaces it on desktop.  Like the history panel it may
-     be dragged (via #meta-resizer on its left edge) down to the
-     --sidebar-min-w sliver, so its horizontal padding collapses with
-     the panel exactly like the history panel's does. */
+  /* The docked task-info panel: a permanent twin of the history
+     panel, a pane of #app's grid like it, that lists the live task
+     metadata (tokens, cost, steps, time, machine) as bullet items.
+     The top status bar goes — the panel replaces it on desktop.  Like
+     the history panel it may be dragged (via #meta-resizer, the
+     handle beside it) down to the --sidebar-min-w sliver, so its
+     horizontal padding collapses with the panel exactly like the
+     history panel's does (--meta-w is the panel's width, written by
+     layoutPanes), and the row of grips is part of its top padding. */
   body.remote-chat.remote-desktop #meta-panel {
+    grid-area: meta;
     display: flex;
     flex-direction: column;
-    position: fixed;
-    top: 0;
-    right: 0;
-    bottom: 0;
-    width: var(--meta-w, var(--meta-panel-w));
+    position: relative;
+    min-width: 0;
     background: var(--surface);
-    border-left: 1px solid var(--border-soft);
     padding: var(--space-4);
+    padding-top: calc(var(--space-4) - var(--pane-grip-h));
     padding-left: min(var(--space-4), calc(var(--meta-w, var(--meta-panel-w)) / 4));
     padding-right: min(var(--space-4), calc(var(--meta-w, var(--meta-panel-w)) / 4));
 
@@ -1119,62 +976,120 @@ body.remote-chat.remote-desktop.content-pane-open #meta-panel > .meta-section:fi
 
     /* The PANEL never scrolls — overflowing values scroll inside
        the section bodies, exactly like #history-list inside the
-       history panel.  If the panel itself scrolled, the
-       absolutely-positioned
-       #meta-resizer would scroll away with the content and the mouse
-       could no longer reach it.  `clip`, not `hidden`: a hidden
+       history panel.  `clip`, not `hidden`: a hidden
        overflow still scrolls from script and from focus (tabbing to a
        section header below a short window's edge), and a window too
-       short for every section header would carry the handle away. */
+       short for every section header would carry the first ones
+       away. */
     overflow: clip;
-    z-index: var(--z-docked);
-    transition: transform var(--dur-slow) var(--ease);
   }
 
-  body.remote-chat.remote-desktop #sidebar.open #sidebar-resizer {
+  /* A pane's handle: the narrow column between the pane and its
+     neighbour on the chat's side (main.js gives it its place and
+     width).  It wears its pane's ground and draws the pane's edge, a
+     hairline on its far side: the right one where the handle follows
+     its pane (.pane-handle-after, a pane left of the chat), the left
+     one otherwise.  The whole column takes the pointer. */
+  body.remote-chat.remote-desktop .pane-handle {
     display: block;
-    position: absolute;
-    top: 0;
-    right: -6px;
-    bottom: 0;
-    width: 6px;
+    border: 0 solid var(--border-soft);
+    border-left-width: 1px;
     cursor: col-resize;
     touch-action: none;
+    transition: background-color var(--dur-base);
   }
 
-  /* The task-info panel's drag handle mirrors the history panel's,
-     riding the panel's LEFT edge (the edge facing the chat). */
-  body.remote-chat.remote-desktop #meta-panel #meta-resizer {
-    display: block;
-    position: absolute;
-    top: 0;
-    left: 0;
-    bottom: 0;
-    width: 6px;
-    cursor: col-resize;
-    touch-action: none;
+  body.remote-chat.remote-desktop .pane-handle.pane-handle-after {
+    border-left-width: 0;
+    border-right-width: 1px;
   }
 
-  body.remote-chat.remote-desktop #sidebar-resizer:hover,
-  body.remote-chat.remote-desktop #sidebar-resizer:active,
-  body.remote-chat.remote-desktop #meta-resizer:hover,
-  body.remote-chat.remote-desktop #meta-resizer:active {
-    background: var(--border-widget);
+  body.remote-chat.remote-desktop #sidebar-resizer { grid-area: hsidebar; }
+
+  body.remote-chat.remote-desktop #pane-resizer { grid-area: hcontent; }
+
+  body.remote-chat.remote-desktop #meta-resizer { grid-area: hmeta; }
+
+  /* The ground of the two side panels, named by the pane and not by
+     the handle's id: a rule with an id would outrank the fills below,
+     and the pointer and the keyboard focus would not show. */
+  body.remote-chat.remote-desktop .pane-handle[data-pane='sidebar'],
+  body.remote-chat.remote-desktop .pane-handle[data-pane='meta'] {
+    background-color: var(--surface);
+  }
+
+  body.remote-chat.remote-desktop .pane-handle:hover,
+  body.remote-chat.remote-desktop .pane-handle:active {
+    background-color: var(--border-widget);
   }
 
   /* Keyboard focus fills a handle with the focus colour, as the sash
      between two sections takes it (.meta-section-resizer above): a
-     ring around a bar as tall as the panel would be cut at the
-     panel's edges. */
-  body.remote-chat.remote-desktop #sidebar-resizer:focus-visible,
-  body.remote-chat.remote-desktop #meta-resizer:focus-visible {
-    background: var(--ring-focus);
+     ring around a bar as tall as the window would be cut at the
+     window's edges. */
+  body.remote-chat.remote-desktop .pane-handle:focus-visible {
+    background-color: var(--ring-focus);
     outline: none;
   }
 
-  /* The split layout's grid areas (see the #app rule above; the
-     transcript's own, `chat`, is set next to #output in main.css) and
-     the handle between its two panes. */
+  /* A pane's grip: the strip along its top, in the row of grips, by
+     which the pane is dragged to another place among the panes (or
+     moved there with the arrow keys).  It wears its pane's ground and
+     shows a short bar, the mark of something to take hold of, which
+     darkens under the pointer and takes the focus colour. */
+  body.remote-chat.remote-desktop .pane-grip {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: var(--pane-grip-h);
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: none;
+    background: transparent;
+    cursor: grab;
+    touch-action: none;
+  }
+
+  body.remote-chat.remote-desktop .pane-grip::before {
+    content: '';
+    width: min(32px, 50%);
+    height: 3px;
+    border-radius: var(--radius-sm);
+    background: var(--border-widget);
+    transition: background-color var(--dur-base);
+  }
+
+  body.remote-chat.remote-desktop .pane-grip[data-pane='sidebar'] { grid-area: gsidebar; background: var(--surface); }
+
+  body.remote-chat.remote-desktop .pane-grip[data-pane='chat'] { grid-area: gchat; }
+
+  body.remote-chat.remote-desktop .pane-grip[data-pane='content'] { grid-area: gcontent; }
+
+  body.remote-chat.remote-desktop .pane-grip[data-pane='meta'] { grid-area: gmeta; background: var(--surface); }
+
+  body.remote-chat.remote-desktop .pane-grip:hover::before {
+    background: var(--dim);
+  }
+
+  body.remote-chat.remote-desktop .pane-grip:focus-visible {
+    outline: none;
+  }
+
+  body.remote-chat.remote-desktop .pane-grip:focus-visible::before,
+  body.remote-chat.remote-desktop .pane-grip.dragging::before {
+    background: var(--ring-focus);
+  }
+
+  /* While its pane is dragged the grip is tinted from end to end:
+     the strip marks the pane that follows the pointer. */
+  body.remote-chat.remote-desktop .pane-grip.dragging {
+    background: color-mix(in srgb, var(--ring-focus) 20%, transparent);
+    cursor: grabbing;
+  }
+
+  /* The chat pane's grid areas (see the #app rule above; the
+     transcript's own, `chat`, is set next to #output in main.css). */
   body.remote-chat.remote-desktop #tab-bar { grid-area: strip; }
 
   /* The chat header ("machine > working directory") shares its row
@@ -1211,27 +1126,10 @@ body.remote-chat.remote-desktop.content-pane-open #meta-panel > .meta-section:fi
   body.remote-chat.remote-desktop #content-tab-area {
     grid-area: content;
     min-width: 0;
-    border-left: 1px solid var(--border);
   }
+}
 
-  /* The handle: a hairline that widens into a grab target on hover. */
-  body.remote-chat.remote-desktop #pane-resizer {
-    grid-area: handle;
-    display: block;
-    cursor: col-resize;
-    touch-action: none;
-    background: var(--border);
-    transition: background var(--dur-base);
-  }
-
-  body.remote-chat.remote-desktop #pane-resizer:hover,
-  body.remote-chat.remote-desktop #pane-resizer:active {
-    background: var(--border-widget);
-  }
-
-  /* Keyboard focus, as on the two panel handles above. */
-  body.remote-chat.remote-desktop #pane-resizer:focus-visible {
-    background: var(--ring-focus);
-    outline: none;
-  }
+/* A finger needs a taller grip than a mouse pointer does. */
+@media (width >= 900px) and (pointer: coarse) {
+  body.remote-chat.remote-desktop { --pane-grip-h: 16px; }
 }

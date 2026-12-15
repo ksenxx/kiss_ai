@@ -31,7 +31,6 @@ from kiss.agents.sorcar.git_worktree import repo_lock
 from kiss.tests.server.test_create_pr_action import GH_LOGIN_ENV
 from kiss.tests.server.test_explorer_scm_commands import ExplorerHarness, _git
 from kiss.tests.webapp.test_remote_terminal_tab import _open_page
-from kiss.tests.webapp.test_sidebar_menus import _show_panel
 
 _OUTCOME_TOAST = '.kiss-notification[data-notification-id^="create-pr:"]'
 _BUSY = re.compile(r"\bis-busy\b")
@@ -58,8 +57,7 @@ def daemon(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Explorer
 
 
 def _strip_button(page: Page) -> Locator:
-    """The Create pull request button, with the task-info panel on screen."""
-    _show_panel(page)
+    """The Create pull request button."""
     return page.locator("#create-pr-btn")
 
 

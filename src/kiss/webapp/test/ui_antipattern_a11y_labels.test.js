@@ -68,7 +68,6 @@ test('every data-tooltip-only button carries a matching aria-label', () => {
     'voice-btn',
     'share-btn',
     'upload-btn',
-    'settings-btn',
     'model-btn',
     'send-btn',
     'stop-btn',
@@ -142,7 +141,7 @@ test('model pill and model search show a focus ring instead of outline:none', ()
 });
 
 test('disabled menu items keep their label readable', () => {
-  const item = doc.getElementById('settings-btn');
+  const item = doc.getElementById('autocommit-btn');
   item.disabled = true;
   const opacity = Number(win.getComputedStyle(item).opacity);
   item.disabled = false;

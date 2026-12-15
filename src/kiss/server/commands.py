@@ -154,6 +154,10 @@ _FREQUENT_COMMAND_MIN_RUNS = 2
 # prompts taken during one outage have to fit.
 _PROMPTS_TAKEN_KEPT = 512
 
+# How many ``officeOpen`` commands wait for KISS Office at a time, each on
+# a thread of its own (``_CommandsMixin._cmd_office_open``).
+_OFFICE_OPENS_MAX = 8
+
 
 def sea_commands_event(
     commands: list[str], viewer: access.Viewer | None = None,
@@ -918,6 +922,11 @@ class _CommandsMixin:
     # prompt ran (``_prompts_taken_from``).  Replaced, never mutated,
     # under ``_state_lock``, so it is read without a lock.
     _prompts_taken: tuple[tuple[str, str], ...] = ()
+
+    # The connections whose ``officeOpen`` waits for KISS Office
+    # (``_cmd_office_open``).  Replaced, never mutated, under
+    # ``_state_lock``.
+    _office_opens: frozenset[str] = frozenset()
 
     if TYPE_CHECKING:
         printer: JsonPrinter
@@ -4617,11 +4626,44 @@ class _CommandsMixin:
         ``error``), stamped with the sender's ``connId``.  The link is for
         the user ``ServerApi.dispatch`` stamped the command with, never
         for one the page names.
+
+        The office is asked on a thread of its own, and a guest may send
+        this command: one such thread runs per connection and
+        ``_OFFICE_OPENS_MAX`` in all (``_office_opens``).  A command
+        beyond that starts none and is answered at once with an
+        ``error`` that says so.
+        """
+        conn_id = str_field(cmd, "connId")
+        with self._state_lock:
+            if conn_id in self._office_opens:
+                busy = "KISS Office is already opening"
+            elif len(self._office_opens) >= _OFFICE_OPENS_MAX:
+                busy = "KISS Office is opening in too many windows; try again in a moment"
+            else:
+                busy = ""
+                self._office_opens |= {conn_id}
+        if busy:
+            self._broadcast_to_conn({"type": "officeLink", "error": busy}, conn_id)
+            return
+        report = functools.partial(
+            self._office_link, sender_of(cmd).user, str_field(cmd, "theme"), conn_id,
+        )
+        if not self._reply_from_thread("officeLink", report, conn_id, "office-link"):
+            with self._state_lock:
+                self._office_opens -= {conn_id}
+
+    def _office_link(self, user: str, theme: str, conn_id: str) -> dict[str, str]:
+        """Return the ``officeLink`` fields for *user*; *conn_id* may then open the office again.
+
+        The report of :meth:`_cmd_office_open`'s thread.
         """
         from kiss.server.office import office_reply
 
-        report = functools.partial(office_reply, sender_of(cmd).user, str_field(cmd, "theme"))
-        self._reply_from_thread("officeLink", report, cmd.get("connId", ""), "office-link")
+        try:
+            return office_reply(user, theme)
+        finally:
+            with self._state_lock:
+                self._office_opens -= {conn_id}
 
     def _cmd_browser_open(self, cmd: dict[str, Any]) -> None:
         """Open a page in the machine's browser and announce it on every surface.
@@ -5403,7 +5445,7 @@ class _CommandsMixin:
         conn_id: str,
         name: str,
         **echo: Any,
-    ) -> None:
+    ) -> bool:
         """Answer connection *conn_id* with a *reply_type* event built by *report*.
 
         For the settings sheet's CLI probes (``claude auth status``,
@@ -5423,6 +5465,9 @@ class _CommandsMixin:
             name: The thread's name.
             **echo: Fields every reply carries, the ``error`` one too
                 (``openExternalResult`` keys its fallback on ``url``).
+
+        Returns:
+            Whether the thread started: *report* is not called otherwise.
         """
         try:
             threading.Thread(
@@ -5435,6 +5480,8 @@ class _CommandsMixin:
                 {"type": reply_type, **echo, "error": f"{name} could not start: {exc}"},
                 conn_id,
             )
+            return False
+        return True
 
     def _report_from_thread(
         self,

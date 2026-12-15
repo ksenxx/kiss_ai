@@ -26,7 +26,7 @@ that was only created (``new Audio(url)`` preloads the clip) logs its
 A second page opened to watch (tabs are the same on every surface, so
 it shows the same chat) sounds the next finish too, on its own player,
 and no "sent" clip: it sent nothing.  Last, the first page's Settings
-boxes (the "..." menu > Settings > Sounds), one for each sound: with
+boxes (the Settings row of the Chats panel > Sounds), one for each sound: with
 "Chat finished" unticked the next task still sounds "sent" there and
 makes no "received" player, while the watching page, unmuted, sounds
 its finish; with "Message sent" unticked too, the task after it makes
@@ -42,8 +42,24 @@ one) is not reachable here: headless Chromium resolves ``play()`` on
 an untouched page whatever ``--autoplay-policy`` says (measured on
 1243), so that path is exercised by the jsdom suite
 ``test/chatSounds.test.js`` with the rejection the browser would
-give, as is the "received" clip of a question (the fake model asks
-none).
+give, as is the "received" clip of a question.
+
+What a chat tells of (Settings > Notifications) is tested in the whole
+Chromium, with the site allowed to notify: the headless shell of the
+sound tests lets no site do so.  The page's ``Notification`` is the
+browser's.  A chat that finishes is told by the system to a user who
+is away from every page of the app, once however many pages of the
+browser show the chat (when the page that told it is closed, a page
+that is left tells the next finish), and by the window alone to one
+who is at one of them; a chat that asks a question (the fake model
+then asks one) is told by the system to a user who is away, until the
+box of the questions is clear.  The pages agree on the one that tells
+through the browser's Web Locks, by the id the daemon gives each end
+and each question.  A browser that lets a site notify has the locks
+and grants them to a page served as this one is, and this daemon
+gives every end and question its id, so what a page does without
+either, or when the browser refuses a lock (it tells: a notification
+too many is better than none), is not reachable here.
 
 Under full-suite load Chromium drops requests in flight with
 ``net::ERR_NETWORK_CHANGED`` whenever a host interface appears or
@@ -64,13 +80,16 @@ import asyncio
 import contextlib
 import json
 import time
+from pathlib import Path
 from typing import Any
 
-from playwright.async_api import Browser, BrowserContext, Page, async_playwright
+from playwright.async_api import Browser, BrowserContext, Page, async_playwright, expect
 from playwright.async_api import Error as PlaywrightError
 
+from kiss.tests.remote_daemon import start_remote_daemon
 from kiss.tests.scripts.test_make_chat_sounds import LOUD_RMS
-from kiss.tests.server.test_remote_tabs import RemoteTabsHarness
+from kiss.tests.server.test_remote_tabs import RemoteTabsHarness, _FinishingModel
+from kiss.tests.webapp.test_released_page import MODEL_NAMED
 
 CLIP = "/media/chat-receive.mp3?v="
 SEND_CLIP = "/media/chat-send.mp3?v="
@@ -93,6 +112,134 @@ _CLIP_LEVEL_JS = """async (url) => {
 _KEPT_SOUNDS_JS = (
     "['kissSendSound', 'kissFinishSound', 'kissVictorySound']"
     ".map(key => localStorage.getItem(key))"
+)
+
+
+# Wraps the page's Notification: every notification of the system the page
+# raises is noted in `window.__raised` as [title, body, tag, silent] and kept
+# in `window.__notices`, and raised all the same.
+_NOTE_RAISED_JS = """
+(() => {
+  const RealNotification = window.Notification;
+  window.__raised = [];
+  window.__notices = [];
+  window.Notification = function Notification(title, options) {
+    window.__raised.push([title, options.body, options.tag, options.silent]);
+    const notice = new RealNotification(title, options);
+    window.__notices.push(notice);
+    return notice;
+  };
+  Object.defineProperty(window.Notification, 'permission', {
+    get: () => RealNotification.permission,
+  });
+  window.Notification.requestPermission = () => RealNotification.requestPermission();
+})();
+"""
+# Whether the boxes of the Settings sheet's "Notifications" are ticked (a
+# chat that finishes, one that asks a question, the notifications of the
+# system), and what the browser keeps for them.
+_NOTICE_BOXES_JS = (
+    "['cfg-notify-finished', 'cfg-notify-question', 'cfg-notify-desktop']"
+    ".map(id => document.getElementById(id).checked)"
+)
+_KEPT_NOTICES_JS = (
+    "['kissNotifyFinished', 'kissNotifyQuestion', 'kissDesktopNotices']"
+    ".map(key => localStorage.getItem(key))"
+)
+# The notices of the chats the window shows: [title, text, its buttons] of each.
+_CHAT_NOTICES_JS = """Array.from(
+  document.querySelectorAll('.kiss-notification[data-notification-id^="chat-notice-"]'),
+  notice => [
+    notice.querySelector('.kiss-notification-title').textContent,
+    notice.querySelector('.kiss-notification-message').textContent,
+    Array.from(notice.querySelectorAll('.kiss-notification-action'), b => b.textContent),
+  ],
+)"""
+# How many pages of the browser hold the lock of a page that has the focus.
+_FOCUS_LOCKS_JS = (
+    "navigator.locks.query().then(state =>"
+    " state.held.filter(lock => lock.name.startsWith('kiss-page-in-focus:')).length)"
+)
+# The line under a ticked "Also notify on the desktop" in a browser that
+# lets this site notify.
+ALLOWED = "The browser allows this site to notify you."
+# What the tab of the chat is titled after: the task typed into it.
+TASK = "Say hello"
+# The task of the chat that asks a question, the question, and how a
+# notification tells of it: the chat and what it asks, cut to 140 characters.
+ASKING = "Paint the hall"
+QUESTION = (
+    "Which of the two colours of the sample card do you want for the walls of the hall,"
+    " and shall the ceiling and the frames of the doors get the lighter one of them?"
+)
+ASKED = f"{ASKING}: {QUESTION}"[:140] + "\u2026"
+
+
+async def _until(page: Page, condition: str) -> None:
+    """Wait until the JavaScript expression *condition* holds in *page*.
+
+    Asked from here every time: a page in the background draws no frame,
+    and ``wait_for_function`` asks once per frame.
+    """
+    deadline = time.monotonic() + 30
+    while not await page.evaluate(condition):
+        assert time.monotonic() < deadline, f"never held: {condition}"
+        await asyncio.sleep(0.05)
+
+
+async def _raised(page: Page, count: int) -> list[list[Any]]:
+    """The notifications of the system *page* raised, once there are *count*."""
+    await _until(page, f"window.__raised.length >= {count}")
+    noted: list[list[Any]] = await page.evaluate("window.__raised")
+    return noted
+
+
+async def _raised_by(pages: list[Page], count: int) -> list[int]:
+    """How many notifications each of *pages* raised, once they raised *count* in all."""
+    deadline = time.monotonic() + 30
+    while True:
+        raised = [len(await page.evaluate("window.__raised")) for page in pages]
+        if sum(raised) >= count:
+            return raised
+        assert time.monotonic() < deadline, f"raised {raised}, not {count} in all"
+        await asyncio.sleep(0.05)
+
+
+async def _real_focus(page: Page) -> None:
+    """Have *page* live with the focus it really has.
+
+    Playwright tells every page that it has the focus.  With that switched
+    off, one page of the browser has it: the one brought to the front.
+    """
+    session = await page.context.new_cdp_session(page)
+    await session.send("Emulation.setFocusEmulationEnabled", {"enabled": False})
+
+
+async def _heard_of_the_locks(page: Page) -> None:
+    """Wait until *page* has done what it does once the browser tells it of the locks.
+
+    A page its user is away from asks the browser which pages hold a focus
+    lock and, when none does, for the lock of what it is about to tell the
+    system, and notifies or not by the answers.  The browser answers a page
+    in the order asked: when it has answered two later questions, the second
+    asked once the first was answered, and the page has taken one more turn,
+    the earlier answers have been acted on.
+    """
+    await page.evaluate(
+        "navigator.locks.query().then(() => navigator.locks.query())"
+        ".then(() => new Promise(done => setTimeout(done, 0)))"
+    )
+
+
+# The context of a page: the daemon's own certificate, no service worker.
+_CONTEXT: dict[str, Any] = {
+    "ignore_https_errors": True, "service_workers": "block",
+    "viewport": {"width": 1280, "height": 900},
+}
+# Whether the chat header offers the registered machine "box": the page has
+# heard from its daemon.
+_BOX_LISTED_JS = (
+    "() => [...document.querySelectorAll('#chat-machine option')].some(o => o.value === 'box')"
 )
 
 
@@ -184,9 +331,20 @@ class TestChatSoundsLive(RemoteTabsHarness):
     """The served page plays "sent" for a typed task and "received" when it finishes."""
 
     async def _open_page(self, browser: Browser, init_script: str = "") -> tuple[Page, MediaLog]:
-        """A fresh, untouched page on the served webapp and its media log.
+        """A fresh, untouched page on the served webapp, in a context of its own, and its media log.
 
         *init_script* runs in the page before its own scripts.
+        """
+        return await self._open_page_in(await browser.new_context(**_CONTEXT), init_script)
+
+    async def _open_page_in(
+        self, context: BrowserContext, init_script: str = "", url: str = "",
+    ) -> tuple[Page, MediaLog]:
+        """A fresh, untouched page of *context* on the served webapp and its media log.
+
+        *init_script* runs in the page before its own scripts.  *url* is
+        the page of another daemon than the harness's own, one that
+        knows no "box".
 
         The navigation is made up to three times while it fails with
         ``net::ERR_NETWORK_CHANGED`` (see the module docstring): a
@@ -195,10 +353,6 @@ class TestChatSoundsLive(RemoteTabsHarness):
         same way, so it ends on Chromium's error page or never shows
         its input.  Any other failure propagates unchanged.
         """
-        context = await browser.new_context(
-            ignore_https_errors=True, service_workers="block",
-            viewport={"width": 1280, "height": 900},
-        )
         page = await context.new_page()
         if init_script:
             await page.add_init_script(init_script)
@@ -209,7 +363,8 @@ class TestChatSoundsLive(RemoteTabsHarness):
             failures.append(f"{request.url} ({request.resource_type}): {request.failure}")
 
         page.on("requestfailed", note_failed_request)
-        url = f"https://127.0.0.1:{self.server.port}/"
+        heard = MODEL_NAMED if url else _BOX_LISTED_JS
+        url = url or f"https://127.0.0.1:{self.server.port}/"
         for attempt in range(3):
             failures.clear()
             try:
@@ -229,11 +384,7 @@ class TestChatSoundsLive(RemoteTabsHarness):
                 continue
             break
         page.remove_listener("requestfailed", note_failed_request)
-        await page.wait_for_function(
-            "() => [...document.querySelectorAll('#chat-machine option')]"
-            ".some(o => o.value === 'box')",
-            timeout=30000,
-        )
+        await page.wait_for_function(heard, timeout=30000)
         return page, log
 
     async def _type_task_for_box(self, page: Page, tab: str, prompt: str) -> None:
@@ -334,11 +485,10 @@ class TestChatSoundsLive(RemoteTabsHarness):
                 self.assertEqual(watch_log.players_of(SEND_CLIP), [], watch_log.events)
 
                 # 3. The finish muted on the first page, the way the user
-                #    does it: "..." > Settings > Sounds > the box of that
-                #    sound.  The message still sounds there.  Per page:
-                #    the watcher still sounds the finish.
-                await page.click("#more-btn")
-                await page.click("#settings-btn")
+                #    does it: the Settings row of the Chats panel > Sounds >
+                #    the box of that sound.  The message still sounds there.
+                #    Per page: the watcher still sounds the finish.
+                await page.click("#settings-row")
                 await page.click("#sounds-toggle")
                 await page.get_by_label("Chat finished", exact=True).uncheck()
                 self.assertEqual(await page.evaluate(_KEPT_SOUNDS_JS), [None, "off", None])
@@ -352,8 +502,7 @@ class TestChatSoundsLive(RemoteTabsHarness):
                 self._assert_sent(log, 3, send_url)
 
                 # 4. The message muted there too: the page makes no player.
-                await page.click("#more-btn")
-                await page.click("#settings-btn")
+                await page.click("#settings-row")
                 await page.click("#sounds-toggle")
                 await page.get_by_label("Message sent", exact=True).uncheck()
                 self.assertEqual(await page.evaluate(_KEPT_SOUNDS_JS), ["off", "off", None])
@@ -435,6 +584,259 @@ class TestChatSoundsLive(RemoteTabsHarness):
                 made = await page.evaluate("window.__audioElements.length") - 1
                 cut_short = log.cut_short(CLIP)
                 self.assertIn(made, (1, 2) if cut_short else (1,), cut_short)
+            finally:
+                await browser.close()
+
+    async def _leave(self, page: Page, elsewhere: Page) -> None:
+        """The user turns from *page* to *elsewhere*: no page of the app has the focus."""
+        await elsewhere.bring_to_front()
+        await _until(page, "!document.hasFocus()")
+        await _until(page, f"{_FOCUS_LOCKS_JS}.then(held => held === 0)")
+
+    async def test_a_chat_tells_a_user_who_is_away_by_a_notification_of_the_system(self) -> None:
+        """ "Also notify on the desktop": what a chat tells of, the system
+        shows to a user who is away from the window, once per chat, and
+        nothing to one who is at a page of the app.  Of two pages the
+        user is away from, one tells the system, and when that page is
+        closed the other one tells the next finish.
+
+        The page's ``Notification`` is the browser's, wrapped only to
+        note what the page raises.  The whole Chromium is used: the
+        headless shell of the other tests lets no site notify, while
+        the whole browser keeps the permission its context is given,
+        as a person's browser keeps a "yes", and, once Playwright no
+        longer says otherwise, gives the focus to one page at a time.
+        The tasks of a user who is away are sent by the harness
+        connection, as another surface of theirs would.
+        """
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True, channel="chromium")
+            try:
+                context = await browser.new_context(**_CONTEXT, permissions=["notifications"])
+                page, log = await self._open_page_in(context, _NOTE_RAISED_JS)
+
+                # 1. Asked for in Settings > Notifications: the browser's
+                #    answer stands under the box, and the choice is kept.
+                #    A page loaded with it is whole, and shows it.
+                await page.click("#settings-row")
+                await page.click("#notifications-toggle")
+                self.assertEqual(await page.evaluate(_NOTICE_BOXES_JS), [True, True, False])
+                await page.get_by_label("Also notify on the desktop", exact=True).check()
+                await expect(page.locator("#cfg-notify-desktop-status")).to_have_text(ALLOWED)
+                self.assertEqual(await page.evaluate(_KEPT_NOTICES_JS), [None, None, "on"])
+                await page.reload()
+                await page.wait_for_function(_BOX_LISTED_JS, timeout=30000)
+                self.assertEqual(await page.evaluate(_NOTICE_BOXES_JS), [True, True, True])
+                await expect(page.locator("#cfg-notify-desktop-status")).to_have_text(ALLOWED)
+
+                # 2. The user is at the page: the task they type finishes
+                #    with its sound, and the system is told nothing.
+                chat = str(await page.evaluate("window._testApi.getActiveTabId()"))
+                tag = f"kiss-chat-{chat}"
+                await self._type_task_for_box(page, chat, TASK)
+                await log.wait_played(1)
+                self.assertEqual(await page.evaluate("window.__raised"), [])
+                self.assertEqual(await page.evaluate(_CHAT_NOTICES_JS), [])
+
+                # 3. The user opens another chat and turns to another tab
+                #    of the browser.  The first chat finishes a task: the
+                #    system shows it, as the window does, and a press on
+                #    the notification shows the chat.
+                await page.click("#new-chat-row")
+                other = str(await page.evaluate("window._testApi.getActiveTabId()"))
+                self.assertNotEqual(other, chat)
+                await _real_focus(page)
+                elsewhere = await context.new_page()
+                await self._leave(page, elsewhere)
+                await self._submit(chat, TASK, "box")
+                await self._run_until_idle(chat)
+                self.assertEqual(await _raised(page, 1), [["Chat finished", TASK, tag, True]])
+                self.assertEqual(
+                    await page.evaluate(_CHAT_NOTICES_JS), [["Chat finished", TASK, ["Show chat"]]],
+                )
+                await page.evaluate("window.__notices[0].dispatchEvent(new Event('click'))")
+                self.assertEqual(await page.evaluate("window._testApi.getActiveTabId()"), chat)
+
+                # 4. The notice of the window goes away by itself.  The
+                #    user is then at a second page of the app, another chat
+                #    on screen in both.  The chat finishes a task: each
+                #    window shows its notice, and the system is told
+                #    nothing, since the user is at the app.
+                await _until(page, f"{_CHAT_NOTICES_JS}.length === 0")
+                await page.evaluate("id => window._testApi.switchToTab(id)", other)
+                second, _ = await self._open_page_in(context, _NOTE_RAISED_JS)
+                await _real_focus(second)
+                await second.bring_to_front()
+                await second.click("#new-chat-row")
+                await _until(second, "document.hasFocus()")
+                await _until(page, f"{_FOCUS_LOCKS_JS}.then(held => held === 1)")
+                await self._submit(chat, TASK, "box")
+                await self._run_until_idle(chat)
+                for window in (page, second):
+                    await _until(window, f"{_CHAT_NOTICES_JS}.length === 1")
+                await _heard_of_the_locks(page)
+                self.assertEqual(len(await page.evaluate("window.__raised")), 1)
+                self.assertEqual(await second.evaluate("window.__raised"), [])
+
+                # 5. The user turns away from both pages, and the chat
+                #    finishes a task.  Each window shows its notice, and
+                #    the system is told once: by one of the two pages.
+                windows = [page, second]
+                for window in windows:
+                    await _until(window, f"{_CHAT_NOTICES_JS}.length === 0")
+                await self._leave(second, elsewhere)
+                await self._submit(chat, TASK, "box")
+                await self._run_until_idle(chat)
+                for window in windows:
+                    await _until(window, f"{_CHAT_NOTICES_JS}.length === 1")
+                    await _heard_of_the_locks(window)
+                told = await _raised_by(windows, 2)
+                self.assertEqual(sum(told), 2, f"one finish, told by each page: {told}")
+
+                # 6. The page that told it goes (the second one had told
+                #    nothing before).  The chat's next finish is told by
+                #    the page that is left.
+                teller = windows.pop(1 if told[1] else 0)
+                await teller.close()
+                (left,) = windows
+                heard = len(await left.evaluate("window.__raised"))
+                await self._submit(chat, TASK, "box")
+                await self._run_until_idle(chat)
+                self.assertEqual(
+                    (await _raised(left, heard + 1))[heard:], [["Chat finished", TASK, tag, True]],
+                )
+            finally:
+                await browser.close()
+
+    async def _type_and_send(self, page: Page, text: str) -> None:
+        """The user of *page* types *text* into the box under the chat and sends it."""
+        await page.click("#task-input")
+        await page.keyboard.type(text)
+        await page.keyboard.press("Enter")
+
+    async def test_a_question_is_told_by_the_system_to_a_user_who_is_away(self) -> None:
+        """ "Notify when a chat asks a question": the system says which
+        chat asks what to a user who is away from the window, and
+        nothing of a question once the box is clear.
+
+        The daemon is one in a process of its own that runs as a release
+        does (``KISS_SINGULARITY=0``) on the fake model, and the page is
+        the one it serves.  The harness's own daemon will not do in a
+        checkout that has the private features: it serves one user, and
+        its page, which is the one for several, takes a task's question
+        as asked only once a daemon of several users has said whose it
+        is.  The user who is away asks from another device: a page in a
+        browser context of its own, which shares neither the focus nor
+        the locks of the first.
+
+        The chat is behind another one when it asks: the user left it
+        while it waited for an answer, since a chat left with nothing
+        going on in it is closed on every device.  The fake model asks
+        its question of the task's own agent alone, whichever agent
+        calls it first: the one that writes the task's update for the
+        panel of a page that shows the task has no tool to ask with.
+        """
+        home = Path(self.tmpdir) / "released-home"
+        released = await asyncio.to_thread(
+            start_remote_daemon, home,
+            config={
+                "custom_endpoint": f"http://127.0.0.1:{self.model_port}/v1",
+                "custom_api_key": "k", "max_budget": 100,
+            },
+            env={"HOME": str(home), "KISS_SINGULARITY": "0"},
+        )
+        self.addCleanup(released.stop)
+        url = released.url + "/"
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True, channel="chromium")
+            try:
+                context = await browser.new_context(**_CONTEXT, permissions=["notifications"])
+                page, log = await self._open_page_in(context, _NOTE_RAISED_JS, url)
+
+                # 1. The user has the system told too and gives the chat a
+                #    task.  They are at the page when it finishes: the
+                #    system is told nothing.
+                await page.click("#settings-row")
+                await page.click("#notifications-toggle")
+                await page.get_by_label("Also notify on the desktop", exact=True).check()
+                await expect(page.locator("#cfg-notify-desktop-status")).to_have_text(ALLOWED)
+                await page.click("#settings-row")
+                asking = str(await page.evaluate("window._testApi.getActiveTabId()"))
+                await self._type_and_send(page, TASK)
+                await log.wait_played(1)
+                self.assertEqual(await page.evaluate("window.__raised"), [])
+
+                # 2. Another device of theirs shows the chat, and there
+                #    they give it its next task.  The chat asks a question
+                #    while they are still at the page: the system is told
+                #    nothing.
+                device, _ = await self._open_page_in(await browser.new_context(**_CONTEXT), url=url)
+                self.assertEqual(await device.evaluate("window._testApi.getActiveTabId()"), asking)
+                tab = f"window._testApi.openTabs().filter(tab => tab.id === '{asking}')"
+                asks = f"{tab}.some(tab => tab.askPending)"
+                idle = f"{tab}.some(tab => !tab.isRunning && !tab.askPending)"
+                question = ["Chat asks a question", ASKED, f"kiss-chat-{asking}", True]
+                finished = ["Chat finished", ASKING, f"kiss-chat-{asking}", True]
+                _FinishingModel.question = QUESTION
+                await self._type_and_send(device, ASKING)
+                await _until(page, asks)
+                await _heard_of_the_locks(page)
+                self.assertEqual(await page.evaluate("window.__raised"), [])
+
+                # 3. At the page they open a second chat, behind which the
+                #    first one stays, as it waits for its answer, and turn
+                #    to another tab of the browser.  Answered on the device,
+                #    the chat finishes: the system says so.
+                await page.click("#new-chat-row")
+                self.assertNotEqual(
+                    await page.evaluate("window._testApi.getActiveTabId()"), asking,
+                )
+                await _real_focus(page)
+                elsewhere = await context.new_page()
+                await self._leave(page, elsewhere)
+                await _until(device, asks)
+                await self._type_and_send(device, "The lighter one")
+                self.assertEqual(await _raised(page, 1), [finished])
+
+                # 4. On the device the user gives the chat another task,
+                #    and it asks again.  The window left alone shows the
+                #    chat and stacks no notice of the question; the system
+                #    says which chat asks what, cut to a line.  Answered on
+                #    the device, the chat finishes, which the system says
+                #    too.
+                await _until(device, idle)
+                _FinishingModel.question = QUESTION
+                await self._type_and_send(device, ASKING)
+                self.assertEqual(await _raised(page, 2), [finished, question])
+                self.assertEqual(await page.evaluate("window._testApi.getActiveTabId()"), asking)
+                stacked = [title for title, _, _ in await page.evaluate(_CHAT_NOTICES_JS)]
+                self.assertNotIn("Chat asks a question", stacked)
+                await _until(device, asks)
+                await self._type_and_send(device, "The lighter one")
+                self.assertEqual(await _raised(page, 3), [finished, question, finished])
+
+                # 5. Back at the window, the user clears "Notify when a
+                #    chat asks a question" and leaves again.  Of the chat's
+                #    next question the system is told nothing; of the
+                #    finish it is told still.
+                await page.bring_to_front()
+                await _until(page, "document.hasFocus()")
+                await page.click("#settings-row")
+                await page.click("#notifications-toggle")
+                await page.get_by_label("Notify when a chat asks a question", exact=True).uncheck()
+                self.assertEqual(await page.evaluate(_KEPT_NOTICES_JS), [None, "off", "on"])
+                await self._leave(page, elsewhere)
+                await _until(device, idle)
+                _FinishingModel.question = QUESTION
+                await self._type_and_send(device, ASKING)
+                await _until(page, asks)
+                await _heard_of_the_locks(page)
+                self.assertEqual(len(await page.evaluate("window.__raised")), 3)
+                await _until(device, asks)
+                await self._type_and_send(device, "The lighter one")
+                self.assertEqual(
+                    await _raised(page, 4), [finished, question, finished, finished],
+                )
             finally:
                 await browser.close()
 

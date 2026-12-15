@@ -69,35 +69,35 @@ function testMenuHoldsExactlyItsFiveActions(win) {
   console.log('  ok - the "..." menu holds exactly its five actions and Compact mode');
 }
 
-function testTheOtherActionsLiveOnTheStrips(win) {
+function testTheOtherActionsLiveOutsideTheMenu(win) {
   const doc = win.document;
   const menu = doc.getElementById('more-menu');
-  const strips = {
+  // The two strips, the Apps tab of the task-info panel and the rows
+  // over the Chats list.
+  const homes = {
     'sidebar-footer': [
       'theme-btn',
       'contrast-btn',
       'theme-auto-btn',
     ],
-    'meta-footer': [
-      'settings-btn',
-      'terminal-btn',
-      'browser-btn',
-      'autocommit-btn',
-      'create-pr-btn',
-    ],
+    'meta-footer': ['autocommit-btn', 'create-pr-btn'],
+    'meta-launcher': ['terminal-btn', 'browser-btn'],
+    'sidebar-tab-history-panel': ['settings-row'],
   };
-  for (const [stripId, ids] of Object.entries(strips)) {
-    const strip = doc.getElementById(stripId);
-    assert.ok(strip, '#' + stripId + ' must exist');
+  for (const [homeId, ids] of Object.entries(homes)) {
+    const home = doc.getElementById(homeId);
+    assert.ok(home, '#' + homeId + ' must exist');
     for (const id of ids) {
       const btn = doc.getElementById(id);
       assert.ok(btn, '#' + id + ' must exist');
       assert.strictEqual(btn.tagName, 'BUTTON');
-      assert.ok(strip.contains(btn), `#${id} lives on #${stripId}`);
+      assert.ok(home.contains(btn), `#${id} lives in #${homeId}`);
       assert.ok(!menu.contains(btn), `#${id} left the "..." menu`);
     }
   }
-  console.log('  ok - the actions that left the menu live on the strips');
+  console.log(
+    '  ok - the actions that left the menu live on the strips, in the Apps tab and in the sidebar rows',
+  );
 }
 
 function testOnlyOneComposerPopupAtATime(win) {
@@ -216,7 +216,7 @@ function main() {
   console.log('moreMenu.test.js');
   const {win} = makePage();
   testMenuHoldsExactlyItsFiveActions(win);
-  testTheOtherActionsLiveOnTheStrips(win);
+  testTheOtherActionsLiveOutsideTheMenu(win);
   testOnlyOneComposerPopupAtATime(win);
   testOutsideClickAndItemClickCloseMenu();
   testWebclipItemNavigatesAndClosesMenu();
