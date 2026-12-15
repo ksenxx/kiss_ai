@@ -100,6 +100,9 @@ def scenes(page: Page, name: str, out: TextIO) -> str:
     dump(page, f"{name} model-menu", out)
     page.keyboard.press("Escape")
     page.mouse.click(5, 5)
+    # The Chats panel is docked open on a desktop page and a closed drawer on a
+    # narrow one: the history scene opens it, and leaves it as it found it.
+    docked = page.evaluate("() => document.getElementById('sidebar').classList.contains('open')")
     page.evaluate("() => document.getElementById('sidebar').classList.add('open')")
     page.evaluate(
         "s => { const req = window.__posted.filter(m => m.type === 'getHistory').pop();"
@@ -109,7 +112,8 @@ def scenes(page: Page, name: str, out: TextIO) -> str:
     )
     page.wait_for_timeout(300)
     dump(page, f"{name} history", out)
-    page.evaluate("() => document.getElementById('sidebar').classList.remove('open')")
+    if not docked:
+        page.evaluate("() => document.getElementById('sidebar').classList.remove('open')")
     page.click("#more-btn")
     page.wait_for_timeout(200)
     dump(page, f"{name} more-menu", out)

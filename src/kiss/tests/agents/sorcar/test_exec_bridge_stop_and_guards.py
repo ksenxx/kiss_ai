@@ -33,6 +33,14 @@
   The cancel event of the test holds the wait at its poll until just
   before the request's deadline, so the slice that follows is the one
   in which the read gives up: that order is the one tested.
+* The request its own timer ended is the timeout whatever the clock of
+  the call's wait says.  The call asked that clock alone whether a
+  failed request had failed at the deadline, and Windows ends a timed
+  wait, the timer's, before ``time.monotonic()`` gets there (0.8 ms
+  early measured): the timer's "did not complete within the deadline"
+  was then raised as an unreachable bridge (full suite 2026-12-15,
+  Windows).  The test runs the timer's function itself, far ahead of
+  that clock, so that the order does not hang on a clock tick.
 * A Stop wins over a reply that completes as it lands, and a Stop set
   before the call never posts the command (A08 astra-9 / fable-4).
 * A reply whose ``exit_code`` is no integer is an invalid reply that
@@ -347,9 +355,10 @@ def test_bash_default_output_cap_is_the_shared_constant() -> None:
 
 def _exec_through(
     url: str, results: list[tuple[int | None, str]], cancel: threading.Event | None = None,
+    timeout: float = 0.01,
 ) -> None:
-    """Run ``bridge_exec`` with a deadline that passes at once and record its result."""
-    results.append(bridge_exec(url, "sleep 30", 0.01, cancel))
+    """Run ``bridge_exec`` and record its result; by default its deadline passes at once."""
+    results.append(bridge_exec(url, "sleep 30", timeout, cancel))
 
 
 class _PollAfterRequest(threading.Event):
@@ -436,6 +445,24 @@ def test_a_reply_that_never_completes_ends_at_the_overall_deadline() -> None:
         while _thread_alive(worker) and time.monotonic() < deadline:
             time.sleep(0.05)
         assert not _thread_alive(worker), "the request thread outlived the call"
+
+
+def test_a_request_its_timer_ended_is_the_timeout_before_the_waits_clock_is_there() -> None:
+    arrived = threading.Event()
+    with _bridge(exec_fault="trickle", stop_on_exec=arrived) as (server, bridge):
+        results: list[tuple[int | None, str]] = []
+        runner = threading.Thread(
+            target=_exec_through, args=(bridge.url, results, None, 900), daemon=True)
+        runner.start()
+        assert arrived.wait(10), "the bridge never got the request"
+        (timer,) = (
+            thread for thread in threading.enumerate()
+            if isinstance(thread, threading.Timer) and thread.interval == 900 + _REPLY_MARGIN_S)
+        timer.function()  # the request's deadline, 16 minutes ahead of the wait's clock
+        runner.join(_KILL_WAIT_S + 2.0)
+        assert results == [(None, "")], results
+        assert server.kills == server.tokens == [server.tokens[0]]
+        assert _request_ended(server.tokens[0], 900), "the request outlived the call"
 
 
 def test_a_ping_that_never_completes_or_is_no_object_means_not_alive() -> None:

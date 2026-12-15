@@ -35,6 +35,7 @@ from websockets.asyncio.client import connect
 from kiss.agents.sorcar import machine_channel
 from kiss.agents.sorcar import machines as mach
 from kiss.core import pqc
+from kiss.core.utils import unlink_waiting_for_holders
 from kiss.server.web_server import MACHINES_REGISTRY_POLL_SECONDS
 from kiss.tests.server.pause import LineStep, Pause
 from kiss.tests.server.test_remote_machine_settings import RemoteMachineCase
@@ -203,6 +204,12 @@ class TestRegistryWatchRetiresLinks(RemoteMachineCase):
         scan in turn (:class:`LineStep`); then it is written as the
         scan begins to read it (a :class:`Pause` hook) and removed
         again before every line in turn.
+
+        Every removal waits for the registry's readers
+        (:func:`unlink_waiting_for_holders`): the daemon's registry
+        watch reads each registry this test writes, on worker threads,
+        and Windows refuses to delete a file while one of them has it
+        open.
         """
         registry = mach.machines_file()
         document = registry.read_bytes()
@@ -212,7 +219,7 @@ class TestRegistryWatchRetiresLinks(RemoteMachineCase):
             step = 0
             while True:
                 self.assertTrue(self.server._machine_keys(), "the registry on disk is kept")
-                registry.unlink()
+                unlink_waiting_for_holders(registry)
                 held = LineStep(step, scan)
                 with arrives if gone_again else contextlib.nullcontext():
                     scanned = asyncio.ensure_future(
@@ -220,12 +227,12 @@ class TestRegistryWatchRetiresLinks(RemoteMachineCase):
                     )
                     self.assertTrue(await asyncio.to_thread(held.held.wait, 30))
                     if gone_again:
-                        registry.unlink(missing_ok=True)
+                        unlink_waiting_for_holders(registry)
                     else:
                         registry.write_bytes(document)
                     held.release()
                     await scanned
-                registry.unlink(missing_ok=True)
+                unlink_waiting_for_holders(registry)
                 self.assertEqual(self.server._machine_keys(), {}, (gone_again, step))
                 registry.write_bytes(document)
                 if not held.reached:

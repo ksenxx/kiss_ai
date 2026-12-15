@@ -2123,6 +2123,9 @@ def test_check_that_starting_over_does_not_clear_is_held(tool, shop):
 
 def test_site_that_checks_its_front_page_too_is_held_at_once(tool, server):
     """A front page showing the check as well is not read, and not opened a second time."""
+    # The browser is up before the clock starts.  First of the module in its run, the test
+    # timed the launch as well: 3.3-4.4 s of 17-20 s beside 200 busy loops, and 21.1 s once.
+    tool.go_to_url(f"{server}/inert")
     _Handler.hits.clear()
     assert _Handler.front == "checked"
     page = "/press-hold-accessible?need=1&t=front"

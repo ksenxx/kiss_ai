@@ -31,34 +31,35 @@ function escape(win) {
 }
 
 async function main() {
-  await test('Escape closes the settings sheet and returns focus to its button', () => {
+  await test('Escape closes the settings sheet and returns focus to its row', () => {
     const {win} = h.makePage();
-    // Settings is on the strip of the Chats panel, docked on this wide
-    // page (a drawer its click closes hands the focus to its toggle:
+    // Settings is a row of the Chats panel, docked on this wide page
+    // (a drawer its click closes hands the focus to its toggle:
     // sidebarFooterStrip.test.js).
     assert.ok(isOpen(win, 'sidebar'), 'precondition: panel docked');
-    const settingsBtn = h.byId(win, 'settings-btn');
+    const settingsRow = h.byId(win, 'settings-row');
     assert.strictEqual(
-      settingsBtn.getAttribute('aria-controls'),
+      settingsRow.getAttribute('aria-controls'),
       'settings-panel',
     );
-    assert.strictEqual(settingsBtn.getAttribute('aria-expanded'), 'false');
-    settingsBtn.focus();
-    h.click(win, settingsBtn);
+    assert.strictEqual(settingsRow.getAttribute('aria-expanded'), 'false');
+    settingsRow.focus();
+    h.click(win, settingsRow);
     assert.ok(isOpen(win, 'settings-panel'), 'precondition: sheet open');
-    assert.strictEqual(settingsBtn.getAttribute('aria-expanded'), 'true');
+    assert.ok(isOpen(win, 'sidebar'), 'the docked panel stays');
+    assert.strictEqual(settingsRow.getAttribute('aria-expanded'), 'true');
     h.byId(win, 'settings-panel-close').focus();
     escape(win);
     assert.ok(!isOpen(win, 'settings-panel'), 'Escape closes the sheet');
-    assert.strictEqual(settingsBtn.getAttribute('aria-expanded'), 'false');
-    assert.strictEqual(win.document.activeElement, settingsBtn);
-    // Nothing covers the button while the settings are open: a second
+    assert.strictEqual(settingsRow.getAttribute('aria-expanded'), 'false');
+    assert.strictEqual(win.document.activeElement, settingsRow);
+    // Nothing covers the row while the settings are open: a second
     // click closes them again.
-    h.click(win, settingsBtn);
+    h.click(win, settingsRow);
     assert.ok(isOpen(win, 'settings-panel'));
-    h.click(win, settingsBtn);
-    assert.ok(!isOpen(win, 'settings-panel'), 'the button toggles');
-    assert.strictEqual(settingsBtn.getAttribute('aria-expanded'), 'false');
+    h.click(win, settingsRow);
+    assert.ok(!isOpen(win, 'settings-panel'), 'the row toggles');
+    assert.strictEqual(settingsRow.getAttribute('aria-expanded'), 'false');
     win.close();
   });
 
@@ -105,7 +106,7 @@ async function main() {
   await test("the composer's open autocomplete consumes Escape; the sheet stays", () => {
     const {win} = h.makePage();
     const tabId = win._testApi.getActiveTabId();
-    h.click(win, h.byId(win, 'settings-btn'));
+    h.click(win, h.byId(win, 'settings-row'));
     // The settings block nothing: the composer beside them takes the
     // typing, and its picker opens.
     const inp = h.byId(win, 'task-input');
@@ -133,7 +134,7 @@ async function main() {
     const {win, posted} = h.makePage();
     const tabId = win._testApi.getActiveTabId();
     h.send(win, {type: 'status', running: true, tabId, startTs: Date.now()});
-    h.click(win, h.byId(win, 'settings-btn'));
+    h.click(win, h.byId(win, 'settings-row'));
     h.click(win, h.byId(win, 'cfg-server-reset-btn'));
     const question = h.byId(win, 'server-reset-confirm-modal');
     assert.ok(!question.hidden, 'precondition: question open');
@@ -159,7 +160,7 @@ async function main() {
     const tabId = win._testApi.getActiveTabId();
     const open = () => [isOpen(win, 'settings-panel'), isOpen(win, 'tricks-panel')];
     h.send(win, {type: 'status', running: true, tabId, startTs: Date.now()});
-    h.click(win, h.byId(win, 'settings-btn'));
+    h.click(win, h.byId(win, 'settings-row'));
     h.click(win, h.byId(win, 'cfg-server-reset-btn'));
     const question = h.byId(win, 'server-reset-confirm-modal');
     // The promptlets open last; the keyboard is in the settings' question.
@@ -175,7 +176,7 @@ async function main() {
     escape(win);
     assert.deepStrictEqual(open(), [false, true], 'then the settings it is pressed in');
     // Pressed in the promptlets, the settings that opened after them stay.
-    h.click(win, h.byId(win, 'settings-btn'));
+    h.click(win, h.byId(win, 'settings-row'));
     h.byId(win, 'tricks-search').focus();
     escape(win);
     assert.deepStrictEqual(open(), [true, false]);
@@ -190,7 +191,7 @@ async function main() {
 
   await test('the "?" of a settings box unfolds its help in place; Escape folds it first', () => {
     const {win} = h.makePage();
-    h.click(win, h.byId(win, 'settings-btn'));
+    h.click(win, h.byId(win, 'settings-row'));
     const help = h.byId(win, 'cfg-chrome-bridge-help');
     const btn = win.document.querySelector('.config-help-btn');
     const close = help.querySelector('button');
@@ -243,7 +244,7 @@ async function main() {
     const {win} = h.makePage();
     win.__TIPS__ = {tips: ['One', 'Two'], show: false};
     win.eval(fs.readFileSync(TIPS_JS, 'utf8'));
-    h.click(win, h.byId(win, 'settings-btn'));
+    h.click(win, h.byId(win, 'settings-row'));
     assert.ok(isOpen(win, 'settings-panel'), 'precondition: sheet open');
     const tipsBtn = h.byId(win, 'tips-btn');
     h.click(win, tipsBtn);

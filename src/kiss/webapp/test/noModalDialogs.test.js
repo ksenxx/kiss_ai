@@ -54,7 +54,7 @@ async function main() {
     };
     inline('the page as it loads');
 
-    h.click(win, h.byId(win, 'settings-btn'));
+    h.click(win, h.byId(win, 'settings-row'));
     assert.ok(h.byId(win, 'settings-panel').classList.contains('open'));
     inline('the Settings panel');
 

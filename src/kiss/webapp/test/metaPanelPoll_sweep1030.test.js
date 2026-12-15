@@ -6,16 +6,16 @@
 // End-to-end (jsdom) test for the task-update poll of the desktop remote
 // page (media/main.js): every getTaskUpdate may run the daemon's paid
 // update agent, so the poll runs only while the task-info panel is on
-// screen.  Opening a file in the content pane slides the panel off; the
-// poll stops then and comes back, with an immediate poll, when the drawer
-// tab brings the panel back.
+// screen.  On the desktop page the panel is a pane of its own beside
+// the chat and the content pane: a file opened in the content pane
+// leaves it on screen, and the poll goes on at its pace, without an
+// extra poll for the open.
 
 'use strict';
 
 const assert = require('assert');
 const {
   makePage,
-  click,
   send,
   stubRaf,
   fakeIntervals,
@@ -25,7 +25,7 @@ const {
 
 const POLL_MS = 5000;
 
-function testNoPollWhileThePanelIsSlidOff() {
+function testThePollGoesOnBesideAnOpenFile() {
   let clock;
   const {win, posted} = makePage({
     bodyClass: 'remote-chat',
@@ -40,6 +40,7 @@ function testNoPollWhileThePanelIsSlidOff() {
   send(win, {type: 'configData', config: {work_dir: '/cfg/dir'}, apiKeys: {}});
   send(win, {type: 'status', running: true});
   assert.ok(polls() > 0, 'a running task on the desktop page polls');
+  const before = polls();
   send(win, {
     type: 'fileContent',
     name: 'report.md',
@@ -47,20 +48,17 @@ function testNoPollWhileThePanelIsSlidOff() {
     content: '# report',
   });
   assert.ok(
-    win.document.body.classList.contains('meta-hidden'),
-    'the file slid the panel off',
+    win.document.body.classList.contains('content-pane-open'),
+    'the file is shown in the content pane',
   );
-  const hidden = polls();
-  clock.tick(POLL_MS * 3);
-  assert.strictEqual(polls(), hidden, 'no poll while the panel is off screen');
-  click(win, win.document.getElementById('meta-drawer'));
-  assert.ok(!win.document.body.classList.contains('meta-hidden'));
-  assert.strictEqual(polls(), hidden + 1, 'the panel back on screen polls');
+  assert.strictEqual(polls(), before, 'the open itself polls nothing');
   clock.tick(POLL_MS);
-  assert.strictEqual(polls(), hidden + 2, 'and keeps polling');
+  assert.strictEqual(polls(), before + 1, 'the panel is on screen: polled');
+  clock.tick(POLL_MS * 2);
+  assert.strictEqual(polls(), before + 3, 'and polled at the same pace');
   win.close();
-  console.log('  ok - the task update is not polled while the panel is off');
+  console.log('  ok - the task update is polled beside an open file');
 }
 
 console.log('metaPanelPoll_sweep1030');
-testNoPollWhileThePanelIsSlidOff();
+testThePollGoesOnBesideAnOpenFile();

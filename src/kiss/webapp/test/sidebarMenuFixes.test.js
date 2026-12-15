@@ -37,7 +37,6 @@ const {
   rightClick,
   key,
   byId,
-  showSection,
   showPane,
   ofType,
   all,
@@ -319,7 +318,7 @@ async function main() {
       events: [],
       extra: JSON.stringify({work_dir: WD + '/sub'}),
     });
-    showSection(win, 'meta-explorer');
+    showPane(win, 'meta-explorer-tab');
     let list = ofType(posted, 'listDir');
     assert.strictEqual(
       list[list.length - 1].path,
@@ -618,7 +617,7 @@ async function main() {
       path: WD + '/sub/a.txt',
       content: 'x',
     });
-    showSection(win, 'meta-explorer');
+    showPane(win, 'meta-explorer-tab');
     let list = ofType(posted, 'listDir');
     // The chat's folder (the default: nobody picked one) is browsed
     // past the content tab and its owner chat alike (the folder of

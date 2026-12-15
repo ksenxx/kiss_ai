@@ -51,7 +51,7 @@ class TestGitCommitButtonWiring(unittest.TestCase):
         js = (_MEDIA_DIR / "main.js").read_text(encoding="utf-8")
         self.assertIn("getElementById('autocommit-btn')", js)
         self.assertIn(
-            "bindStripButton('autocommit-btn', triggerManualGitCommit);",
+            "bindButton('autocommit-btn', triggerManualGitCommit);",
             js,
             "button click handler must exist",
         )

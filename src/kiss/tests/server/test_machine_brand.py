@@ -57,8 +57,20 @@ class TestMachineBrand(RemoteTabsHarness):
         await super().asyncSetUp()
 
     async def _box(self) -> dict[str, object]:
-        """The row of "box" in a fresh ``machines`` report."""
-        report = await self._ask({"type": "getMachines", "refresh": True}, "machines")
+        """The row of "box" in a fresh ``machines`` report: the one that echoes the ``generation``.
+
+        Not the first ``machines`` frame: the daemon's registry watch
+        pushes one of its own for the set-up's ``add`` (it echoes no
+        generation), which says how "box" answered when the watch
+        pinged it.  A test that had stopped "box" or replaced its logo
+        since took that push for its report: "box" was still reachable
+        in it, and its logo the old one.
+        """
+        report = await self._ask(
+            {"type": "getMachines", "refresh": True, "generation": 1}, "machines",
+        )
+        while report.get("generation") != 1:
+            report = await self._until("machines")
         row: dict[str, object] = next(m for m in report["machines"] if m["name"] == "box")
         return row
 

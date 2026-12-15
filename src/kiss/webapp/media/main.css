@@ -240,7 +240,7 @@ html.light-theme, body.light-theme { color-scheme: light; }
   outline-offset: 1px;
 }
 
-:where(.history-chat-header, .history-project-header, .projects-row, .sidebar-item, .more-menu-item, .scm-section-hdr):focus-visible {
+:where(.history-chat-header, .history-project-header, .sidebar-nav-row, .sidebar-item, .more-menu-item, .scm-section-hdr, .launcher-tile):focus-visible {
   outline-offset: -1px;
 }
 
@@ -605,8 +605,9 @@ body.content-tab-open #chat-header { display: none; }
    shows a content tab it lists the open file, browser and terminal
    tabs instead, a single one included.  #content-tab-bar is the
    content pane's own row in the desktop remote webapp's split layout
-   (remote-codex.css); hidden everywhere else.  #pane-resizer is the
-   handle between the two panes of that layout. */
+   (remote-codex.css); hidden everywhere else, like the grips that
+   move that layout's panes (.pane-grip) and the handles that size
+   them (.pane-handle). */
 #tab-bar,
 #content-tab-bar {
   display: flex;
@@ -616,8 +617,10 @@ body.content-tab-open #chat-header { display: none; }
   overflow: hidden;
 }
 
-#content-tab-bar,
-#pane-resizer { display: none; }
+#content-tab-bar { display: none; }
+
+.pane-grip,
+.pane-handle { display: none; }
 
 /* The strip: smaller type on the chat background. */
 #tab-bar {
@@ -2803,16 +2806,6 @@ body.remote-chat #dictate-btn.active.dictate-hearing { color: var(--red); animat
 
 #meta-close { display: none; }
 
-/* The drawer tab that brings the hidden task-info panel back exists
-   only on the desktop remote page with a content tab open
-   (remote-codex.css shows it). */
-#meta-drawer { display: none; }
-
-/* The tab that unfolds the content pane its hide button folded away
-   exists only on the desktop remote page with the pane folded
-   (remote-codex.css shows it). */
-#content-pane-show { display: none; }
-
 /* Task-info panel sections (every surface).  #meta-panel is a flex
    column; each <section class="meta-section"> is `display: contents`,
    so its header row and its body are the PANEL's flex items: the
@@ -3094,6 +3087,15 @@ body.meta-section-resizing {
    asks for the task's progress, is disabled meanwhile (a second press
    cannot start a second task-update run). */
 .meta-info-hdr { justify-content: space-between; }
+
+/* The Apps tab of the workspace section has nothing to reload: while
+   it is on show the header keeps the box of a refresh button, unseen.
+   So picking a tab moves neither the tab strip under the header nor
+   the place where a title too long for its row is cut. */
+#explorer-refresh[hidden]:has(+ #scm-refresh[hidden]) {
+  display: inline-flex;
+  visibility: hidden;
+}
 
 .meta-section-refresh {
   display: inline-flex;
@@ -4732,9 +4734,8 @@ body.remote-chat .tricks-item.editing:hover { background: none; filter: none; }
   }
 }
 
-/* The history panel's inner layout: #sidebar-body clips the panel's
-   content (remote-codex.css) around the stacked #sidebar-views column
-   that holds the Chats view. */
+/* The history panel's inner layout: #sidebar-body is the row around
+   the stacked #sidebar-views column that holds the Chats view. */
 #sidebar-body {
   flex: 1;
   display: flex;
@@ -4753,9 +4754,9 @@ body.remote-chat .tricks-item.editing:hover { background: none; filter: none; }
 
 /* The strips at the bottom of the two side panels: the one under the
    Chats list (chat.html #sidebar-footer: the user name at the left,
-   the appearance and settings buttons at the right) and its twin
-   under the task-info panel (#meta-footer: the buttons that act on
-   the chat's machine and folder).  A strip is the last item of its
+   the appearance and text size buttons at the right) and its twin
+   under the task-info panel (#meta-footer: the two buttons that act
+   on the chat's machine and folder).  A strip is the last item of its
    panel's column and does not grow, so it stays at the bottom while
    the list above it scrolls; the task-info panel's is pushed there
    when every section above it is folded.  It reaches the panel's
@@ -4865,6 +4866,77 @@ body.remote-chat .tricks-item.editing:hover { background: none; filter: none; }
   min-width: 0;
   font-weight: 400;
   color: var(--dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The Apps tab (chat.html #meta-launcher): a tile per app, as many to
+   a row as the panel fits and all of one width, each the app's icon
+   over its name.  A tile is 4rem wide at least, which puts four in a
+   row of a docked panel from a 1280px window on, and low (4px over
+   its icon and under its name): the body is an equal share of the
+   panel like every other, and a row of tiles fits the share an 800px
+   tall window leaves with every section of the panel expanded.  The
+   tile is the button, so its fill under the pointer is the whole
+   cell; it wears the focus ring inside its box, where the body does
+   not clip it (the :where() list of the keyboard focus, above).  The
+   rows are as tall as their tiles and start at the top of the body,
+   which scrolls when the panel is too short for them.  A panel
+   dragged narrower than a tile leaves one column as wide as its
+   body, down to nothing: a tile has no padding at its sides and its
+   icon and name shrink with it, so the grid spills nothing sideways
+   and no icon reaches out of its tile. */
+.launcher-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(4rem, 100%), 1fr));
+  align-content: start;
+  gap: var(--space-1);
+}
+
+.launcher-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+  padding: var(--space-1) 0;
+  border: none;
+  border-radius: var(--radius-lg);
+  background: none;
+  color: var(--dim);
+  font: inherit;
+  font-size: var(--fs-sm);
+  line-height: 1.35;
+  cursor: pointer;
+  transition: color var(--dur-base), background var(--dur-base);
+}
+
+/* Under a pointer that hovers, as for the strips' buttons: a finger
+   does not, and the hover of its tap would keep the tile filled until
+   the next tap. */
+@media (hover: hover) {
+  .launcher-tile:hover {
+    color: var(--fg);
+    background: var(--hover);
+  }
+}
+
+/* The icon: a line drawing in the tile's colour, or the picture of a
+   view that has one.  A square of 2.25rem, smaller in a tile narrower
+   than that. */
+.launcher-tile > svg,
+.launcher-tile > img {
+  flex: none;
+  width: min(2.25rem, 100%);
+  height: auto;
+  aspect-ratio: 1;
+}
+
+/* A name too long for its tile is cut short, never wrapped: the tiles
+   of a row stay of one height. */
+.launcher-tile-name {
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -5779,24 +5851,28 @@ a.content-binary-note:hover { text-decoration: underline; }
    remote-codex.css drops the padding where the x is hidden. */
 .sidebar-refresh-row { flex: none; display: flex; justify-content: flex-end; margin-bottom: var(--space-1); padding-right: var(--space-8); }
 
-/* The Projects row, under the refresh row (and so under the drawer's
-   x): it opens the Projects page.  Set as a row of the list is (a
-   chat's header): the icon, the name, a rounded fill under the
-   pointer, which reaches as far left of the icon as the row is
-   padded. */
-.projects-row {
+/* The rows under the refresh row (and so under the drawer's x), as
+   at the top of Claude Code's sidebar: "+ New" opens a new chat,
+   Projects the Projects page and Settings the settings sheet.  Each
+   is set as a row of the list is (a chat's header): the icon, the
+   name, a rounded fill under the pointer, which reaches as far left
+   of the icon as the row is padded.  They abut, and the search row
+   keeps its distance from the last. */
+.sidebar-nav-row {
   flex: none;
   display: flex; align-items: center; gap: var(--space-2);
-  margin: 0 0 var(--space-2) calc(-1 * var(--space-1-5));
+  margin: 0 0 0 calc(-1 * var(--space-1-5));
   padding: var(--space-1-5);
   background: none; border: none; border-radius: var(--radius-lg);
   color: var(--fg); font-family: inherit; font-size: var(--fs-base); font-weight: 400; line-height: 1.35;
   text-align: left; cursor: pointer; transition: background var(--dur-base);
 }
 
-.projects-row:hover { background: var(--hover); }
+.sidebar-nav-row:hover { background: var(--hover); }
 
-.projects-row svg { flex: none; color: var(--dim); }
+.sidebar-nav-row svg { flex: none; color: var(--dim); }
+
+.sidebar-nav-row + .history-search-row { margin-top: var(--space-2); }
 
 /* The 2px margin centres the icon over the wider Filter and group
    button (#history-filter-btn) of the search row.  The focus ring is drawn
@@ -8582,9 +8658,11 @@ body.remote-mobile .meta-section-hdr > .kiss-expand-btn[aria-expanded="false"]::
    composer stay and fill the window, and what opens in the flow of
    the chat (the panels under the machine's row, the settings, the
    panels over the composer) keeps its row between them: the areas
-   are the ones of the chat pane alone (remote-codex.css), row for
-   row, or the transcript's row would not be the one that takes the
-   height left.  (On a narrow page the side panels are drawers over
+   are the ones of the chat pane's column in the grid of panes
+   (remote-codex.css; layoutPanes in main.js writes them), row for
+   row from the row of the panes' grips down (empty here: the grips
+   go with the other panes), or the transcript's row would not be the
+   one that takes the height left.  (On a narrow page the side panels are drawers over
    the chat, and a file takes the chat's place: both stay as they
    are.)  #app keeps clear of a notch and of a home indicator by
    itself. */
@@ -8593,13 +8671,14 @@ body.remote-mobile .meta-section-hdr > .kiss-expand-btn[aria-expanded="false"]::
   background: var(--bg);
 }
 
-#app.kiss-expanded > :is(#tab-bar, #content-tab-bar, #pane-resizer, #tab-status-bar, #meta-drawer, #content-pane-show) { display: none !important; }
+#app.kiss-expanded > :is(#tab-bar, #content-tab-bar, #tab-status-bar, .pane-grip, .pane-handle) { display: none !important; }
 
 body.remote-desktop #app.kiss-expanded > :is(#sidebar, #meta-panel, #content-tab-area) { display: none !important; }
 
 body.remote-chat.remote-desktop #app.kiss-expanded {
   grid-template-columns: minmax(0, 1fr) !important;
   grid-template-areas:
+    '.'
     'machine'
     'panels'
     'settings'

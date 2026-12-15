@@ -254,7 +254,7 @@ def _reload(page, *tab_ids: str) -> None:
 
 def _open_settings(page) -> None:
     """Open the Settings sheet and wait for the daemon's settings in it."""
-    page.click("#settings-btn")
+    page.click("#settings-row")
     page.wait_for_selector("#settings-panel.open", state="visible")
     page.wait_for_function(
         "() => !!document.getElementById('cfg-default-work-dir').dataset.value", timeout=15000,

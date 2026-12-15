@@ -211,13 +211,14 @@ def _settled_screen(page) -> str:
 _VIEW = "#content-tab-area .content-tab-view:not([style*='display: none']) "
 
 
-def _press_info_strip(page, button_id: str) -> None:
-    """Press a button of the strip under the task-info drawer, opening
-    the drawer first."""
+def _press_app_tile(page, tile_id: str) -> None:
+    """Press a tile of the Apps tab inside the task-info drawer, opening
+    the drawer and picking the tab first."""
     if _screen(page) != "info":
         page.click("#meta-drawer-btn")
         _wait_screen(page, "info")
-    page.click(f"#{button_id}")
+    _show_view(page, "launcher")
+    page.click(f"#{tile_id}")
 
 
 def _open_file_from_drawer(page, name: str) -> None:
@@ -488,11 +489,11 @@ def test_drags_that_are_not_swipes_keep_the_screen(browser, harness):
         _wait_screen(page, "chat")
         # The open settings panel keeps the gesture: the finger is on
         # it (a row of the chat pane, under the chat header).  Settings
-        # is on the task-info screen's strip and leaves that screen for
-        # its panel.
-        _swipe_left(cdp)
-        _wait_screen(page, "info")
-        page.click("#settings-btn")
+        # is a row of the chats screen and leaves that screen for its
+        # panel on the chat screen.
+        _swipe_right(cdp)
+        _wait_screen(page, "chats")
+        page.click("#settings-row")
         page.wait_for_selector("#settings-panel.open", timeout=10000)
         _wait_screen(page, "chat")
         _swipe_right(cdp, y=300)
@@ -838,7 +839,7 @@ def test_a_lone_file_or_terminal_has_its_bar_and_swipes_back_to_the_chat_left(
         local = _chat_on_screen(page)[0]
         _open_file_from_drawer(page, "feature.txt")
         assert _bar(page) == ["feature.txt"]
-        _press_info_strip(page, "terminal-btn")
+        _press_app_tile(page, "terminal-btn")
         page.wait_for_selector(_VIEW + ".terminal-view", timeout=30000)
         assert _bar(page) == ["feature.txt", "Terminal"]
         page.click("#tab-list .chat-tab:not(.active) .chat-tab-close")
@@ -885,7 +886,7 @@ def test_a_lone_browser_tab_has_its_bar_and_swipes_back_from_its_page(
         _pick_chat(page, cdp, "alpha-chat", "Alpha task")
         page.fill("#task-input", "a draft keeps this chat open")
         _pick_chat(page, cdp, "beta-chat", "Beta task")
-        _press_info_strip(page, "browser-btn")
+        _press_app_tile(page, "browser-btn")
         _wait_screen(page, "file")
         _wait_band(page, _DOCUMENT_DOWN, "red")
         bar = _bar(page)
@@ -920,10 +921,32 @@ def _active_tab(page) -> str:
     return str(page.evaluate("window._testApi.getActiveTabId()"))
 
 
+# Notes each tab the daemon has replayed a chat into.  The page hands
+# every frame of the daemon to its app as a "message" event on the
+# window (transport.js); this listens after the app, so a tab is noted
+# once the app has taken its replay.
+_NOTE_REPLAYS_JS = """() => {
+  window.__replayedTabs = new Set();
+  window.addEventListener('message', (event) => {
+    const frame = event.data;
+    if (frame && frame.type === 'task_events') window.__replayedTabs.add(frame.tabId);
+  });
+}"""
+
+
 def _announce_run(harness, page, tab_id: str) -> None:
     """The daemon announces a task running in *tab_id*, and the page has
     heard it.  (A task needs a model to run; the announcement is the
-    daemon's own ``status`` broadcast.)"""
+    daemon's own ``status`` broadcast.)
+
+    The daemon's answer to the pick that opened the chat in the tab
+    goes first (``_NOTE_REPLAYS_JS`` notes it): it tells the tab that
+    nothing runs there, then sends the chat's transcript.  On a loaded
+    machine that answer takes seconds, and a run announced ahead of it
+    is over when it lands."""
+    page.wait_for_function(
+        "id => window.__replayedTabs.has(id)", arg=tab_id, timeout=30000,
+    )
     harness.server._printer.broadcast(
         {"type": "status", "running": True, "tabId": tab_id},
     )
@@ -947,6 +970,8 @@ def test_stop_and_save_chat_on_the_file_screen_act_on_the_chat_swiped_from(
     cdp = _touch_session(page)
     stop = page.locator("#stop-btn")
     try:
+        # Before the picks, whose answers _announce_run waits for.
+        page.evaluate(_NOTE_REPLAYS_JS)
         _pick_chat(page, cdp, "owner-chat", "Owner task")
         owner = _active_tab(page)
         _open_file_from_drawer(page, "feature.txt")

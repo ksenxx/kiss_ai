@@ -186,7 +186,19 @@ class _FlagClaimFailingServer(_GuestServer):
     The claim runs after every background loop is armed.  No filesystem
     state makes it raise on Python 3.14, whose ``Path.is_file`` returns
     False instead of re-raising ``EACCES``, so the failure is injected here.
+
+    The setup waits, once it has told its address, until ``go_on`` is set.
+    Left alone it may get from the bind to the claim in one step of the
+    loop: ``await asyncio.to_thread(...)`` does not yield when the thread's
+    job is done before its future is wrapped, as on a busy machine.  A
+    command taken "while the setup goes on" then came after the rollback.
     """
+
+    go_on: asyncio.Event
+
+    async def _publish_tunnel_url(self, tunnel_url: str | None) -> None:
+        await super()._publish_tunnel_url(tunnel_url)
+        await self.go_on.wait()
 
     def _maybe_schedule_server_reset_complete(self) -> None:
         raise PermissionError("reset flag unreadable")
@@ -247,8 +259,10 @@ class TestLateSetupFailureRollsBackTheLoops(unittest.IsolatedAsyncioTestCase):
 
     async def test_failed_startup_leaves_no_loop_or_subscriber_behind(self) -> None:
         server = self._server(_FlagClaimFailingServer, find_free_port())
+        assert isinstance(server, _FlagClaimFailingServer)
+        server.go_on = asyncio.Event()
         starting = asyncio.ensure_future(server.start_async())
-        # Every step of the loop: the setup fails a few steps after it listens.
+        # The setup listens, then waits for ``go_on`` before the step that fails.
         async with asyncio.timeout(60):
             while not (server._listened or starting.done()):
                 await asyncio.sleep(0)
@@ -257,6 +271,7 @@ class TestLateSetupFailureRollsBackTheLoops(unittest.IsolatedAsyncioTestCase):
         # A page's "Update when idle", taken while the setup goes on: it waits for the task.
         await server._handle_update_when_idle()
         self.assertIsNotNone(server._update_when_idle_task)
+        server.go_on.set()
         with self.assertRaises(PermissionError):
             await starting
         self.assertIsNone(server._update_when_idle_task)
@@ -283,7 +298,6 @@ class TestLateSetupFailureRollsBackTheLoops(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(browser_handoff._browser_tab_opener)
         # The guests' services went last, once, after the task's last write: stopped by
         # the setup's own rollback first, a store was sealed under a task still writing.
-        assert isinstance(server, _GuestServer)
         self.assertEqual(server.result_at_guest_stop, [True])
 
 

@@ -6,15 +6,16 @@
 // End-to-end (jsdom) test of Projects outside the Chats list
 // (projectsPage.test.js) for the panel of a new project:
 //
-// * the sidebar's Projects row, under the refresh button, opens the
-//   Projects page as a tab of the chat window;
+// * the sidebar's Projects row, between the "+ New" row and the
+//   Settings row, opens the Projects page as a tab of the chat window;
 // * "New project" shows a settings panel pre-filled with the product's
 //   settings: the name first, then the description, one row with the
 //   max budget, the default model and the default working directory
 //   (the last two one widget, the Settings sheet's), a row with the
 //   fallback model of a refused request (that widget again), the check
-//   boxes two to a row, the keys with the two subscription boxes in
-//   their groups, then Cancel and Save, and a pin button in the corner.
+//   boxes two to a row, the groups that fold ("Sounds" and
+//   "Notifications", then the keys with the two subscription boxes in
+//   their groups), then Cancel and Save, and a pin button in the corner.
 
 'use strict';
 
@@ -43,19 +44,16 @@ const {
 
 const {test, report} = makeRunner({windows});
 
-test('the Projects row, under the refresh button, opens the Projects page in a tab; New project shows a panel pre-filled with the product\u2019s settings', () => {
+test('the Projects row, between the "+ New" and Settings rows, opens the Projects page in a tab; New project shows a panel pre-filled with the product\u2019s settings', () => {
   const {win} = openPage();
   const chatTabId = win._testApi.getActiveTabId();
   const row = byId(win, 'projects-row');
   assert.strictEqual(row.textContent, 'Projects');
   assert.ok(row.querySelector('svg'), 'the row carries its icon');
-  assert.ok(
-    row.previousElementSibling.contains(byId(win, 'chats-refresh-btn')),
-    'the refresh button sits in the row over it',
-  );
-  assert.ok(
-    row.nextElementSibling.classList.contains('history-search-row'),
-    'the search box follows: there is no Chats row',
+  assert.deepStrictEqual(
+    [row.previousElementSibling.id, row.nextElementSibling.id],
+    ['new-chat-row', 'settings-row'],
+    'the row sits between "+ New" and Settings',
   );
   assert.strictEqual(projectsTabs(win).length, 0);
 
@@ -91,7 +89,7 @@ test('the Projects row, under the refresh button, opens the Projects page in a t
   // The rows, in order: the pin (set in the corner by main.css), the
   // name, the description, the budget with the model and the folder,
   // the fallback model of a refused request, the check boxes, the
-  // keys, then Cancel and Save.
+  // groups that fold, then Cancel and Save.
   installTokenisedCss(win, 'main.css');
   assert.strictEqual(
     win.getComputedStyle(newButton).display,
@@ -130,8 +128,7 @@ test('the Projects row, under the refresh button, opens the Projects page in a t
     assert.strictEqual(win.getComputedStyle(cell).gridColumn, '1 / -1');
   }
   // The check boxes of the Settings sheet's grid, in its order, two
-  // to a row, then one for each of the two chat sounds, which the
-  // sheet has in its "Sounds" subpanel.
+  // to a row.
   const sheetGrid = sheet.querySelector('.config-toggles');
   assert.ok(rows[5].classList.contains('config-toggles'));
   assert.deepStrictEqual(toggleLabels(rows[5]), [
@@ -140,20 +137,29 @@ test('the Projects row, under the refresh button, opens the Projects page in a t
     'Compaction',
     'Show/hide summaries',
     'Drive my Chrome',
-    'Play message sent sound',
-    'Play chat finished sound',
   ]);
-  assert.deepStrictEqual(toggleLabels(sheetGrid), toggleLabels(rows[5]).slice(0, -2));
+  assert.deepStrictEqual(toggleLabels(sheetGrid), toggleLabels(rows[5]));
   assert.strictEqual(gridColumns(win, rows[5]), 2);
   assert.strictEqual(gridColumns(win, sheetGrid), 2);
-  // The keys follow, in the groups of the Settings sheet; "Claude
-  // Code" and "Codex" start with the box that bills a subscription.
+  // The groups that fold follow, each folded, in the order of the
+  // Settings sheet's: "Sounds" and "Notifications" for the chats of
+  // the project, then the keys; "Claude Code" and "Codex" start with
+  // the box that bills a subscription.
   const keyRows = rows.filter(r => r.classList.contains('config-subpanel'));
   assert.deepStrictEqual(
     keyRows.map(r => rows.indexOf(r)),
-    [7, 8, 9, 10],
-    'the keys follow the check boxes',
+    [7, 8, 9, 10, 11, 12],
+    'the groups follow the check boxes',
   );
+  assert.deepStrictEqual(
+    keyRows.map(r => r.querySelector('.config-subpanel-toggle').textContent),
+    ['Sounds', 'Notifications', 'API Keys', 'Amazon Bedrock', 'Claude Code', 'Codex'],
+  );
+  for (const group of keyRows) {
+    const toggle = group.firstElementChild;
+    assert.strictEqual(toggle.getAttribute('aria-expanded'), 'false');
+    assert.ok(toggle.nextElementSibling.hidden, toggle.textContent + ' is folded');
+  }
   for (const [title, setting, sheetId] of [
     [
       'Claude Code',
@@ -206,8 +212,12 @@ test('the Projects row, under the refresh button, opens the Projects page in a t
     compaction: true,
     summaries: true,
     chrome_bridge: false,
+    // What this browser plays and is notified of.
     send_sound: true,
     finish_sound: true,
+    notify_finished: true,
+    notify_question: true,
+    notify_desktop: false,
     claude_code_use_subscription: true,
     codex_use_subscription: false,
   });

@@ -174,7 +174,7 @@ function runTests() {
       );
       // The panel covers nothing: once the user has taken the keyboard
       // out of it, the same request is honoured.
-      win.document.getElementById('settings-btn').focus();
+      win.document.getElementById('settings-row').focus();
       send(win, {type: 'focusInput'});
       assert.strictEqual(
         win.document.activeElement,

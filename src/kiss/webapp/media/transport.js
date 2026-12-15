@@ -265,8 +265,8 @@
   // started on its tab since, a scheduled job, a device login, a
   // keystroke, an Explorer
   // paste that names its copy afresh each time, a step Back or Forward
-  // in the browser's history, a new browser page, a new KISS Office
-  // tab, a file opened in the
+  // in the browser's history, a new browser page, a second tab of KISS
+  // Office, a file opened in the
   // default browser or in its default application, a new project, a
   // daemon restart or
   // update, a machine added, removed, renamed or restarted (restarted
@@ -330,6 +330,7 @@
     'officeOpen',
     'browserNavigate',
     'browserInput',
+    'officeOpen',
     'terminalInput',
     'fsAction',
     'serverReset',

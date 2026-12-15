@@ -7,10 +7,10 @@
 Below the 900px breakpoint the history panel is a drawer whose close
 button (``#sidebar-close``) sits absolutely in the panel's top-right
 corner.  The panel's first row (``.sidebar-refresh-row``, above the
-Projects row and the search box) puts the app refresh button
-(``#chats-refresh-btn``) at its right end, so without a reserved
-margin the x lands on top of it and every tap on "refresh" closes the
-drawer instead.
+New, Projects and Settings rows and the search box) puts the app
+refresh button (``#chats-refresh-btn``) at its right end, so without a
+reserved margin the x lands on top of it and every tap on "refresh"
+closes the drawer instead.
 
 The real page (``_build_html``, ``main.css`` + ``remote-codex.css``)
 is rendered in headless Chromium at several phone widths; the test
@@ -75,7 +75,9 @@ _GEOMETRY_JS = """
   const rowStyle = getComputedStyle(document.querySelector('.sidebar-refresh-row'));
   return {
     refresh, close,
+    newChat: rect('new-chat-row'),
     projects: rect('projects-row'),
+    settings: rect('settings-row'),
     search: rect('history-search'),
     closeVisible: closeStyle.display !== 'none',
     hitId: hit ? (hit.closest('button') || hit).id : null,
@@ -139,10 +141,13 @@ def _disjoint(a: dict[str, float], b: dict[str, float]) -> bool:
     )
 
 
-def _assert_refresh_above_projects_above_search(geo: dict[str, dict[str, float]]) -> None:
-    """The refresh button is over the Projects row, the search box under it."""
-    assert geo["refresh"]["bottom"] <= geo["projects"]["top"], geo
-    assert geo["projects"]["bottom"] <= geo["search"]["top"], geo
+def _assert_refresh_above_the_rows_above_search(geo: dict[str, dict[str, float]]) -> None:
+    """The refresh button is over the New, Projects and Settings rows, which
+    stand in that order, and the search box is under them."""
+    assert geo["refresh"]["bottom"] <= geo["newChat"]["top"], geo
+    assert geo["newChat"]["bottom"] <= geo["projects"]["top"], geo
+    assert geo["projects"]["bottom"] <= geo["settings"]["top"], geo
+    assert geo["settings"]["bottom"] <= geo["search"]["top"], geo
 
 
 @pytest.mark.parametrize("width", MOBILE_WIDTHS)
@@ -158,7 +163,7 @@ def test_mobile_refresh_button_is_clear_of_the_close_button(
         assert _disjoint(geo["refresh"], geo["close"]), geo
         assert geo["refresh"]["right"] <= geo["close"]["left"], geo
         assert geo["hitId"] == "chats-refresh-btn", geo
-        _assert_refresh_above_projects_above_search(geo)
+        _assert_refresh_above_the_rows_above_search(geo)
 
         page.mouse.click(geo["refresh"]["cx"], geo["refresh"]["cy"])
         assert page.evaluate("() => window.__clicks") == {
@@ -180,6 +185,6 @@ def test_desktop_row_reserves_no_space_for_the_hidden_close(
         assert not geo["closeVisible"], geo
         assert geo["rowPaddingRight"] == "0px", geo
         assert geo["hitId"] == "chats-refresh-btn", geo
-        _assert_refresh_above_projects_above_search(geo)
+        _assert_refresh_above_the_rows_above_search(geo)
     finally:
         page.close()

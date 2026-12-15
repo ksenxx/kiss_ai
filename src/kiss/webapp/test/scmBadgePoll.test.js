@@ -302,8 +302,8 @@ function testNoPollWhileThePanelIsOffScreen() {
     );
     win.close();
   }
-  // Desktop: a content tab slides the docked panel off the pane; the
-  // drawer tab brings it back.
+  // Desktop: the docked panel stands beside the content pane, so a
+  // content tab leaves the badge on screen and its poll running.
   {
     const {win, posted, clock} = makePage();
     send(win, {type: 'daemonStatus', connected: true});
@@ -319,23 +319,14 @@ function testNoPollWhileThePanelIsOffScreen() {
       version: 'v1',
     });
     assert.ok(
-      win.document.body.classList.contains('meta-hidden'),
-      'the panel is hidden behind the content pane',
+      win.document.body.classList.contains('content-pane-open'),
+      'the file is shown in the content pane',
     );
     const n = ofType(posted, 'gitStatus').length;
-    clock.tick(15000);
-    assert.strictEqual(
-      ofType(posted, 'gitStatus').length,
-      n,
-      'the hidden panel shows no badge: nothing to poll for',
-    );
-    byId(win, 'meta-drawer').dispatchEvent(
-      new win.MouseEvent('click', {bubbles: true}),
-    );
     clock.tick(5000);
     assert.ok(
       ofType(posted, 'gitStatus').length > n,
-      'the panel shown again polls again',
+      'the panel beside the content pane still polls',
     );
     win.close();
   }

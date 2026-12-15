@@ -5,12 +5,13 @@
 """End-to-end tests for resizing the docked task-info panel.
 
 Desktop mode (viewport >= 900px) docks the task-info panel on the
-RIGHT of the chat.  Like the history panel on the left it carries a
-drag handle — ``#meta-resizer``, riding the panel's LEFT edge — that
-resizes it: a drag may collapse the panel to the 10px sliver or widen
-it until the chat column between the two panels hits its 360px
-minimum, a double-click restores the one-fifth default, and the chosen
-width persists across reloads via localStorage.
+RIGHT of the chat.  Like the history panel on the left it has a drag
+handle — ``#meta-resizer``, a 5px column of the window between the
+chat and the panel's LEFT edge — that resizes it: a drag may collapse
+the panel to the 10px sliver or widen it until the chat column between
+the two panels hits its 360px minimum, a double-click restores the
+one-fifth default, and the chosen width persists across reloads via
+localStorage.
 
 These tests render the REAL page returned by
 :func:`kiss.server.web_server._build_html` (same ``media/chat.html``
@@ -43,22 +44,29 @@ from kiss.tests.conftest import (
 
 # --sidebar-min-w / --chat-min-w from remote-codex.css: the sliver a
 # drag may collapse either docked panel down to, and the chat width
-# the panels may never eat into.
+# the panels may never eat into.  Each panel's handle is a column of
+# its own, this wide (PANE_HANDLE_W in main.js).
 SLIVER_W = 10
 MIN_CHAT_W = 360
+HANDLE_W = 5
 
-# The docked panels' default share of the browser window
-# (--sidebar-default-w and --meta-panel-w are both 20vw).
+# The docked panels' default share of the browser window (main.js: a
+# panel the user gave no width takes a fifth of the window).
 PANEL_FRACTION = 0.2
 
 # main.js only reveals #app once the websocket handshake succeeds,
 # which never happens against a static server; an !important rule
 # beats the inline re-hiding (see test_remote_desktop_layout.py).
+# The rule names the display the stylesheet gives #app: a column,
+# and on the desktop page the grid whose columns are the panes.
 _PREPARE_JS = """
 () => {
   const style = document.createElement('style');
   style.textContent = `
     #app { display: flex !important; }
+    @media (width >= 900px) {
+      body.remote-chat.remote-desktop #app { display: grid !important; }
+    }
     #kiss-server-loading { display: none !important; }
     #auth-modal { display: none !important; }
   `;
@@ -70,7 +78,7 @@ _GEOMETRY_JS = """
 () => {
   const panel = document.getElementById('meta-panel');
   const sidebar = document.getElementById('sidebar');
-  const app = document.getElementById('app');
+  const chat = document.getElementById('output');
   const resizer = document.getElementById('meta-resizer');
   const pr = panel.getBoundingClientRect();
   const rr = resizer.getBoundingClientRect();
@@ -80,9 +88,10 @@ _GEOMETRY_JS = """
     panelWidth: pr.width,
     resizerVisible: resizer.offsetParent !== null,
     resizerLeft: rr.left,
+    resizerRight: rr.right,
     resizerCursor: getComputedStyle(resizer).cursor,
-    appWidth: app.getBoundingClientRect().width,
-    appRight: app.getBoundingClientRect().right,
+    chatWidth: chat.getBoundingClientRect().width,
+    chatRight: chat.getBoundingClientRect().right,
     sidebarWidth: sidebar.getBoundingClientRect().width,
     stored: localStorage.getItem('kiss-meta-w'),
   };
@@ -140,48 +149,57 @@ def _open_desktop_page(browser: Browser, url: str, width: int) -> Page:
 
 
 def _drag_meta_resizer_to(page: Page, x: float) -> None:
-    """Drag the task-info panel's resize handle to viewport ``x``."""
+    """Drag the task-info panel's resize handle, whose right edge is the
+    panel's left edge, as far as puts that edge at viewport ``x`` (the
+    pointer stays inside the window)."""
     box = page.locator("#meta-resizer").bounding_box()
     assert box is not None
-    page.mouse.move(box["x"] + box["width"] / 2, box["y"] + 200)
+    start = box["x"] + box["width"] / 2
+    page.mouse.move(start, box["y"] + 200)
     page.mouse.down()
-    page.mouse.move(x, box["y"] + 200, steps=8)
+    page.mouse.move(max(0.0, start + x - (box["x"] + box["width"])), box["y"] + 200, steps=8)
     page.mouse.up()
 
 
-def test_resizer_rides_the_panels_left_edge(
+def test_resizer_stands_at_the_panels_left_edge(
     browser: Browser,
     remote_url: str,
 ) -> None:
-    """The handle is visible on desktop, hugs the panel's left edge and
-    shows the col-resize cursor."""
+    """The handle is visible on desktop, a column of its own between
+    the chat and the panel's left edge, and shows the col-resize
+    cursor."""
     page = _open_desktop_page(browser, remote_url, 1440)
     try:
         geo = page.evaluate(_GEOMETRY_JS)
         assert geo["resizerVisible"] is True
         assert geo["resizerCursor"] == "col-resize", geo
-        assert geo["resizerLeft"] == pytest.approx(geo["panelLeft"], abs=2), (
-            "the handle must ride the panel's LEFT edge (facing the "
+        assert geo["resizerRight"] == pytest.approx(geo["panelLeft"], abs=0.5), (
+            "the handle must end at the panel's LEFT edge (facing the "
             f"chat): {geo}"
+        )
+        assert geo["resizerRight"] - geo["resizerLeft"] == pytest.approx(HANDLE_W, abs=0.5), geo
+        assert geo["chatRight"] == pytest.approx(geo["resizerLeft"], abs=0.5), (
+            f"the chat must end where the handle starts: {geo}"
         )
     finally:
         page.close()
 
 
-def test_drag_left_widens_the_panel_and_app_follows(
+def test_drag_left_widens_the_panel_and_chat_follows(
     browser: Browser,
     remote_url: str,
 ) -> None:
     """Dragging the handle toward the chat widens the panel; the chat
-    column's right edge tracks the panel's new left edge."""
+    column's right edge tracks the handle before the panel's new left
+    edge."""
     page = _open_desktop_page(browser, remote_url, 1440)
     try:
         _drag_meta_resizer_to(page, 1440 - 500)
         geo = page.evaluate(_GEOMETRY_JS)
         assert geo["panelWidth"] == pytest.approx(500, abs=2), geo
         assert geo["panelRight"] == pytest.approx(1440, abs=1), geo
-        assert geo["appRight"] == pytest.approx(geo["panelLeft"], abs=1), (
-            f"#app must clear the widened panel: {geo}"
+        assert geo["chatRight"] == pytest.approx(geo["panelLeft"] - HANDLE_W, abs=1), (
+            f"the chat must clear the widened panel and its handle: {geo}"
         )
         assert geo["stored"] == "500", (
             f"the drag must persist the width to localStorage: {geo}"
@@ -231,12 +249,12 @@ def test_drag_left_stops_where_the_chat_keeps_its_minimum(
         _drag_meta_resizer_to(page, 0)
         geo = page.evaluate(_GEOMETRY_JS)
         assert geo["panelWidth"] == pytest.approx(
-            1920 - MIN_CHAT_W - geo["sidebarWidth"], abs=2,
+            1920 - MIN_CHAT_W - geo["sidebarWidth"] - 2 * HANDLE_W, abs=2,
         ), (
             "dragging fully left must stop where the chat keeps its "
             f"minimum beside the history panel: {geo}"
         )
-        assert geo["appWidth"] >= MIN_CHAT_W - 1, geo
+        assert geo["chatWidth"] >= MIN_CHAT_W - 1, geo
     finally:
         page.close()
 
@@ -259,7 +277,7 @@ def test_both_panels_widened_cannot_crush_the_chat(
         # ... then try to widen the task-info panel across the window.
         _drag_meta_resizer_to(page, 0)
         geo = page.evaluate(_GEOMETRY_JS)
-        assert geo["appWidth"] >= MIN_CHAT_W - 1, (
+        assert geo["chatWidth"] >= MIN_CHAT_W - 1, (
             "after widening BOTH panels the chat column must keep "
             f"{MIN_CHAT_W}px: {geo}"
         )
@@ -296,8 +314,8 @@ def test_sliver_keeps_a_grabbable_handle(
     browser: Browser,
     remote_url: str,
 ) -> None:
-    """Collapsed to 10px the panel's padding shrinks with it, so the
-    handle still covers the sliver and a drag can re-widen the panel."""
+    """Collapsed to 10px the panel keeps its handle before it, and a
+    drag can re-widen the panel."""
     page = _open_desktop_page(browser, remote_url, 1440)
     try:
         _drag_meta_resizer_to(page, 1440)
@@ -319,8 +337,9 @@ def test_handle_stays_grabbable_when_the_panel_content_scrolls(
 ) -> None:
     """Long meta values on a short window overflow the panel; the Task
     Info body, which holds the list, scrolls INSIDE the panel (like the
-    history panel's #history-list) so the drag handle keeps covering the
-    panel's whole edge and stays under the mouse at any scroll position."""
+    history panel's #history-list) so the drag handle keeps running
+    along the panel's whole edge and stays under the mouse at any scroll
+    position."""
     page = _open_desktop_page(browser, remote_url, 1000)
     try:
         page.set_viewport_size({"width": 1000, "height": 300})
@@ -352,7 +371,7 @@ def test_handle_stays_grabbable_when_the_panel_content_scrolls(
                 .getElementById('meta-resizer')
                 .getBoundingClientRect();
               const probe = document.elementFromPoint(
-                pr.left + 3,
+                pr.left - 3,
                 window.innerHeight - 20,
               );
               return {
@@ -378,7 +397,7 @@ def test_handle_stays_grabbable_when_the_panel_content_scrolls(
         )
         assert state["resizerTop"] == pytest.approx(0, abs=2), state
         assert state["resizerBottom"] == pytest.approx(300, abs=2), (
-            f"the handle must keep covering the panel's whole edge: {state}"
+            f"the handle must keep running along the panel's whole edge: {state}"
         )
         assert state["probeId"] == "meta-resizer", (
             "with the list scrolled to the bottom the mouse must still "

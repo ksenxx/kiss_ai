@@ -2,8 +2,8 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""The brand skin wins the cascade on the chat page, and the "..." menu's
-appearance / terminal items are displayed there.
+"""The brand skin wins the cascade on the chat page, and the appearance
+buttons and the Terminal tile are displayed there.
 
 ``media/brand.css`` documents itself as the override sheet of a
 white-label distribution.  It used to be linked BEFORE ``{{HEAD_STYLE}}``
@@ -18,9 +18,11 @@ in place of the stock, empty file through a Playwright route: the
 overlay is deployment data that ``install.sh`` copies over the stock
 file, not code) and reads the resulting ``--accent`` in both themes.
 
-The live test also checks that the four "..." menu items main.css once
-switched on ``body.remote-chat`` (theme, contrast, auto, terminal) are
-displayed: the rules went, the page always carries that body class.
+The live test also checks that the four controls main.css once
+switched on ``body.remote-chat`` as items of the "..." menu (the theme,
+contrast and auto buttons of the strip under the Chats list and the
+Terminal tile of the task-info panel's Apps tab) are displayed: the
+rules went, the page always carries that body class.
 """
 
 from __future__ import annotations
@@ -88,8 +90,9 @@ _MENU_ITEMS_JS = """
 @pytest.mark.timeout(180)
 def test_live_brand_accent_and_menu_items(tmp_path: Path) -> None:
     """Served page + real Chromium: the documented brand example re-tints
-    ``--accent`` in the light (default) and dark themes, and the "..."
-    menu shows the theme, contrast, auto and terminal items."""
+    ``--accent`` in the light (default) and dark themes, and the theme,
+    contrast and auto buttons of the Chats strip and the Terminal tile
+    of the Apps tab are displayed."""
     example = _documented_brand_example()
     accent_match = re.search(r"#[0-9a-f]{6}", example)
     assert accent_match is not None, "the documented brand example names a hex --accent"

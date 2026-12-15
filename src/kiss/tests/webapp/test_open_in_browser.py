@@ -37,7 +37,7 @@ from kiss.tests.conftest import goto_retrying_network_change, posix_only
 from kiss.tests.server.test_content_tab_file_links import (
     harness,  # noqa: F401  (module fixture used by param name)
 )
-from kiss.tests.webapp.test_content_tab_editing import _dismiss_toasts, _uncover_pane
+from kiss.tests.webapp.test_content_tab_editing import _dismiss_toasts
 from kiss.tests.webapp.test_content_tab_file_links import (
     _inject_file_link,
     browser,  # noqa: F401  (module fixture used by param name)
@@ -147,7 +147,6 @@ def test_the_button_opens_the_document_in_a_sandboxed_browser_tab(
         assert page.locator(_BAR + " button").all_inner_texts()[:3] == [
             "Edit source", "Open in Browser", "Save",
         ]
-        _uncover_pane(page)
         _dismiss_toasts(page)
         view = _view_tab(context, page)
         marker = view.locator("#marker")
@@ -200,7 +199,6 @@ def test_a_browser_that_fails_to_start_slowly_asks_for_a_second_click(
             _inject_file_link(page, report, "lnk-slow")
             page.click("#lnk-slow")
             page.wait_for_selector(_BUTTON, state="visible", timeout=30000)
-            _uncover_pane(page)
             _dismiss_toasts(page)
             page.click(_BUTTON)
             page.wait_for_function(

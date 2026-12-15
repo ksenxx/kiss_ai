@@ -5,7 +5,8 @@
 
 // What the suites of the strip under the Chats list and the one under
 // the task-info panel share (sidebarFooterStrip*.test.js): the buttons
-// of the two strips and the page.
+// of the two strips, the tiles of the task-info panel's Apps tab, the
+// rows over the Chats list and the page.
 
 'use strict';
 
@@ -28,14 +29,11 @@ const CHATS_STRIP = [
   'font-step -1',
   'font-step 1',
 ];
-const INFO_STRIP = [
-  'settings-btn',
-  'terminal-btn',
-  'browser-btn',
-  'office-btn',
-  'autocommit-btn',
-  'create-pr-btn',
-];
+const INFO_STRIP = ['autocommit-btn', 'create-pr-btn'];
+// The tiles of the Apps tab (#meta-launcher) and the rows over the
+// Chats list, in document order.
+const APP_TILES = ['terminal-btn', 'browser-btn', 'office-btn'];
+const CHATS_ROWS = ['new-chat-row', 'projects-row', 'settings-row'];
 
 // The pages made so far, for a suite's runner to close.
 const windows = [];
@@ -61,7 +59,11 @@ function makeStripPage({
     placeholders: placeholders,
     virtualConsole: virtualConsole,
     userAgent: userAgent,
-    extraScripts: ['terminalTab.js', 'contentContextMenu.js'],
+    extraScripts: [
+      'terminalTab.js',
+      'contentContextMenu.js',
+      'treeContextMenu.js',
+    ],
     beforeScripts: win => {
       stubRaf(win);
       made.xterm = installXtermStub(win);
@@ -88,6 +90,8 @@ function buttonName(btn) {
 module.exports = {
   CHATS_STRIP,
   INFO_STRIP,
+  APP_TILES,
+  CHATS_ROWS,
   windows,
   makeStripPage,
   stripButtons,

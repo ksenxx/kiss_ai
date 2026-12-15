@@ -26,8 +26,9 @@ the first reload; full-suite run of 2026-10-11, where the reload's
 
 Driven against the production ``RemoteAccessServer`` + daemon of
 ``test_explorer_scm_commands.harness`` and a real headless Chromium.
-The failing load is injected with ``page.route`` (the first one or two
-requests aborted, or every request for the loop-guard test).
+The failing load is injected with ``page.route`` (the asset's requests
+of the first one or two documents aborted, or every request for the
+loop-guard test).
 
 Not covered here: the shim's "no reload when ``sessionStorage`` throws"
 branch (a browser with site storage blocked).  Playwright has no switch
@@ -94,6 +95,7 @@ class _Loads:
         self.aborted = 0
         self.host_failures: list[str] = []
         self.asset_log: list[str] = []
+        self.asset_documents: list[int] = []
 
     def on_request(self, request) -> None:
         if request.is_navigation_request() and request.resource_type == "document":
@@ -126,9 +128,26 @@ class _Loads:
             self.host_failures.append(f"{request.url}: {failure}")
 
     def route(self, route) -> None:
+        """Fail the asset in the first ``abort_first_n`` documents, however often they ask.
+
+        A document can ask twice for a stylesheet that failed.  When
+        the page arrives in pieces (a busy host), Chromium's preload
+        scanner is behind the parser: the ``<link>`` asks for the
+        sheet, the failure lands, and the scanner, catching up when the
+        parser stops at the first script, finds the same ``<link>`` and
+        asks again, the failed sheet being out of the memory cache by
+        then.  Nothing uses that second, speculative request, and the
+        page reloads once all the same.  Counted by request it was a
+        third request of ``main.css`` (full-suite run of 2026-12-15, 1
+        run in 300 under 90 parallel ones), and it would have used up
+        the failure meant for the second document.  A script is asked
+        for once: the parser waits at it, so the scanner's request
+        joins the one in flight.
+        """
         self.asset_requests += 1
+        self.asset_documents.append(self.documents)
         self.asset_log.append(f"document {self.documents}: {route.request.url}")
-        if self.aborted < self.abort_first_n:
+        if self.documents <= self.abort_first_n:
             self.aborted += 1
             route.abort("connectionaborted")
         else:
@@ -211,9 +230,9 @@ def _reload_stamps(page: Page) -> list[float]:
 
 _CHAT_CLEAR_OF_SIDEBAR_JS = """
 () => {
-  const app = document.getElementById('app').getBoundingClientRect();
+  const chat = document.getElementById('output').getBoundingClientRect();
   const sidebar = document.getElementById('sidebar').getBoundingClientRect();
-  return app.left >= sidebar.right && sidebar.width > 0;
+  return chat.width > 0 && chat.left >= sidebar.right && sidebar.width > 0;
 }
 """
 
@@ -284,8 +303,14 @@ def _check_recovered(page: Page, loads: _Loads) -> None:
     _wait_for_commits(page, loads, loads.abort_first_n + 1)
     page.wait_for_selector("#task-input", state="visible", timeout=30000)
     page.wait_for_selector("body.remote-desktop", state="attached")
-    assert loads.aborted == loads.abort_first_n
-    assert loads.asset_requests == loads.abort_first_n + 1, loads.asset_log
+    # Every document asked for the asset once; one whose stylesheet
+    # failed may have asked a second time (``_Loads.route``).
+    failing = loads.abort_first_n
+    allowed = 2 if loads.asset.endswith(".css") else 1
+    per_document = [loads.asset_documents.count(d) for d in range(1, failing + 2)]
+    assert all(1 <= n <= allowed for n in per_document[:failing]), loads.asset_log
+    assert per_document[failing] == 1, loads.asset_log
+    assert len(loads.asset_documents) == sum(per_document), loads.asset_log
     assert loads.documents == loads.abort_first_n + 1, loads.documents
     assert len(_reload_stamps(page)) == loads.abort_first_n
     # The recovered page is fully live: the config reply landed.

@@ -30,6 +30,7 @@ takes its folder, model and switches, never its keys
 from __future__ import annotations
 
 import math
+import re
 from typing import Any
 
 from kiss.agents.sorcar import persistence
@@ -87,12 +88,29 @@ _OWNER_SWITCHES = ("chrome_bridge", "claude_code_use_subscription", "codex_use_s
 SOUND_KEYS: tuple[str, ...] = ("send_sound", "finish_sound", "victory_sound")
 """A project's say on the chat sounds: preferences of the page, stored as the page sends them.
 
-``send_sound`` and ``finish_sound`` are the page's "Play message sent
-sound" and "Play chat finished sound".  ``victory_sound`` is the one
-box there was for both: a page reads it for the sound a project does
-not name (``media/main.js`` ``projectSound``) and sends the two in its
-place when the project is saved (``media/projects.js`` ``ownSettings``).
+``send_sound`` and ``finish_sound`` are the boxes of the page's "Message
+sent" and "Chat finished".  ``victory_sound`` is the one box there was
+for both: a page reads it for the sound a project does not name
+(``media/main.js`` ``projectSound``) and sends the two in its place when
+the project is saved (``media/projects.js`` ``ownSettings``).
 """
+
+SOUND_CHOICE_KEYS: tuple[str, ...] = ("send_sound_choice", "finish_sound_choice")
+"""The clip a project's chats play for each chat sound: its id in ``media/kissSounds.js``."""
+
+SOUND_VOLUME_KEY = "sound_volume"
+"""How loud a project's chats play their sounds: a whole number of percent, 0 to 100."""
+
+NOTIFY_KEYS: tuple[str, ...] = ("notify_finished", "notify_question", "notify_desktop")
+"""A project's say on the notices of its chats: preferences of the page, like the sounds.
+
+The page's "Notify when a chat finishes", "Notify when a chat asks a
+question" and "Also notify on the desktop" (``media/main.js``
+``chatNoticeChoice``).
+"""
+
+_CLIP_ID = re.compile(r"[a-z0-9-]{1,32}")
+"""What the id of a clip looks like; which clips there are is the page's to know."""
 
 
 def product_key(key: str) -> str:
@@ -135,6 +153,36 @@ def _typed(key: str, value: object) -> object | None:
     return value.strip() if isinstance(value, str) else None
 
 
+def _page_preferences(raw: dict[str, Any]) -> dict[str, Any]:
+    """Return what the settings form *raw* says on the sounds and notices of a project's chats.
+
+    These are preferences of the page: no run reads them, and the page
+    sends one only where the project differs from the browser it is
+    saved in (``media/projects.js`` ``collectSettings``).
+
+    Args:
+        raw: The ``settings`` object a client sent, or a project stores.
+
+    Returns:
+        Each key of :data:`SOUND_KEYS` and :data:`NOTIFY_KEYS` that
+        holds a bool, each of :data:`SOUND_CHOICE_KEYS` that holds the
+        id of a clip, and :data:`SOUND_VOLUME_KEY` when it holds a
+        whole number from 0 to 100, as sent; anything else is left out.
+    """
+    kept: dict[str, Any] = {}
+    for key in SOUND_KEYS + NOTIFY_KEYS:
+        if isinstance(raw.get(key), bool):
+            kept[key] = raw[key]
+    for key in SOUND_CHOICE_KEYS:
+        clip = raw.get(key)
+        if isinstance(clip, str) and _CLIP_ID.fullmatch(clip):
+            kept[key] = clip
+    volume = raw.get(SOUND_VOLUME_KEY)
+    if isinstance(volume, int) and not isinstance(volume, bool) and 0 <= volume <= 100:
+        kept[SOUND_VOLUME_KEY] = volume
+    return kept
+
+
 def settings_overrides(
     raw: object, config: dict[str, Any], api_keys: dict[str, str],
 ) -> dict[str, Any]:
@@ -154,10 +202,10 @@ def settings_overrides(
         api_keys: The key store's values (``get_current_api_keys()``).
 
     Returns:
-        The settings to store: a subset of :data:`CONFIG_KEYS`, the
-        chat sounds of :data:`SOUND_KEYS` (preferences of the page, each
-        kept as sent) and ``api_keys`` (name to value) when the project
-        has keys of its own.
+        The settings to store: a subset of :data:`CONFIG_KEYS`, what
+        the form says on the sounds and notices of the project's chats
+        (:func:`_page_preferences`, each kept as sent) and ``api_keys``
+        (name to value) when the project has keys of its own.
     """
     if not isinstance(raw, dict):
         return {}
@@ -167,9 +215,7 @@ def settings_overrides(
         product = _typed(key, config.get(product_key(key)))
         if value is not None and value != "" and value != product:
             kept[key] = value
-    for key in SOUND_KEYS:
-        if isinstance(raw.get(key), bool):
-            kept[key] = raw[key]
+    kept.update(_page_preferences(raw))
     sent_keys = raw.get("api_keys")
     own_keys = {
         name: value.strip()

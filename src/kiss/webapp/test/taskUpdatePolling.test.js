@@ -38,7 +38,6 @@ const assert = require('assert');
 const {
   makePage,
   send,
-  click,
   stubRaf,
   fakeIntervals,
   fakeMatchMedia,
@@ -144,22 +143,13 @@ function testPollGoesQuietWhenOwnerStopsBehindContentTab() {
     win._testApi.openTabs().some(t => t.isContentTab),
     'the listing opened a content tab',
   );
-  // The content pane slides the task-info panel off screen, and a
-  // panel off screen does not poll: the timer is gone, so a tick here
-  // would prove nothing about the owner's stop.
-  assert.strictEqual(
-    page.pollTimers().length,
-    0,
-    'the panel slid off behind the listing stops the poll',
-  );
-  // The show tab at the chat's right edge brings the panel back beside
-  // the listing: the poll resumes, for the owner chat, and a live tick
-  // asks again while its task runs.
-  click(win, win.document.getElementById('meta-drawer'));
+  // The task-info panel stands beside the listing: its one poll timer
+  // is still live, for the owner chat, and a tick asks again while
+  // its task runs.
   assert.strictEqual(
     page.pollTimers().length,
     1,
-    'the panel shown again beside the listing polls again',
+    'the panel beside the listing keeps its poll timer',
   );
   let count = polls(page).length;
   page.tickPolls();

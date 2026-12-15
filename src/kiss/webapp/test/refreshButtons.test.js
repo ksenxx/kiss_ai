@@ -7,8 +7,9 @@
 
 // End-to-end (jsdom) tests for the two refresh buttons of media/main.js:
 //
-//   * the first row of the Chats sidebar, above the Projects row and
-//     the search box, holds a button that reloads the whole app page
+//   * the first row of the Chats sidebar, above the "+ New", Projects
+//     and Settings rows and the search box, holds a button that
+//     reloads the whole app page
 //     (the browser's reload, which the standalone app window and a
 //     home-screen app have no address bar for);
 //   * every content tab that shows something on disk (a code file, a
@@ -78,14 +79,20 @@ function testSidebarRefreshButtonReloadsTheApp() {
     "the button is at the row's right end",
   );
   // The row is the button alone (the panel has no "Chats" title row);
-  // the Projects row comes under it and the search box follows.
+  // the "+ New", Projects and Settings rows come under it and the
+  // search box follows them.
   assert.strictEqual(row.textContent.trim(), '');
   assert.strictEqual(row.parentNode.querySelector('.sidebar-hdr'), null);
-  const projects = row.nextElementSibling;
-  assert.strictEqual(projects.id, 'projects-row');
+  const newChat = row.nextElementSibling;
+  const projects = newChat.nextElementSibling;
+  const settings = projects.nextElementSibling;
+  assert.deepStrictEqual(
+    [newChat.id, projects.id, settings.id],
+    ['new-chat-row', 'projects-row', 'settings-row'],
+  );
   assert.ok(
-    projects.nextElementSibling.querySelector('#history-search'),
-    'the search box follows the Projects row',
+    settings.nextElementSibling.querySelector('#history-search'),
+    'the search box follows the three rows',
   );
   assert.strictEqual(btn.getAttribute('aria-label'), 'Refresh the app');
   assert.ok(btn.querySelector('svg'), 'the button shows an icon');
@@ -94,7 +101,7 @@ function testSidebarRefreshButtonReloadsTheApp() {
   assert.strictEqual(reloads.length, 1, 'the click reloads the page');
   win.close();
   console.log(
-    '  ok - the refresh button, in the row above Projects, reloads the app',
+    '  ok - the refresh button, in the row above "+ New", reloads the app',
   );
 }
 

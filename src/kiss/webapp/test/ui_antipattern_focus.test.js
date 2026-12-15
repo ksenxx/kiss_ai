@@ -68,7 +68,7 @@ async function main() {
     const {win} = h.makePage();
     const tabId = win._testApi.getActiveTabId();
     startTask(win, tabId);
-    h.click(win, h.byId(win, 'settings-btn'));
+    h.click(win, h.byId(win, 'settings-row'));
     assert.ok(h.byId(win, 'settings-panel').classList.contains('open'));
     win.document.body.focus();
     finishTask(win, tabId);

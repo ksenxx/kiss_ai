@@ -197,7 +197,7 @@ async function main() {
     // The chat ran a task on gpu-box (the daemon's binding).
     const boxTab = win._testApi.getActiveTabId();
     send(win, {type: 'tabMachine', tabId: boxTab, machine: 'gpu-box'});
-    click(win, byId(win, 'settings-btn'));
+    click(win, byId(win, 'settings-row'));
     send(win, {
       type: 'configData',
       forwarded: true,

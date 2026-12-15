@@ -14,16 +14,33 @@
 // again.  It plays media/chat-send.mp3 (chatSendAudioUrl) once for
 // each message the composer sends: a task, a message for a running
 // task, an /ask, an answer.  Each sound has its Settings checkbox,
-// "Play message sent sound" (localStorage `kissSendSound`) and "Play
-// chat finished sound" (`kissFinishSound`, the box of the question
-// too); a browser that has made no choice for a sound follows the
-// one box there was for both (`kissVictorySound`, the name of the one
-// sound there was at first).  A project's own box of either name
-// overrides the browser's for the chats of the project, and one saved
-// with the one box (`victory_sound`) keeps that choice for both.  The
-// Settings sheet's "Mute sounds and speech" button silences them all,
-// a project's included, and its "Speaker" is where they play
-// (media/audioPrefs.js; speech and the ack are in audioPrefs.test.js).
+// "Message sent" (localStorage `kissSendSound`) and "Chat finished"
+// (`kissFinishSound`, the box of the question too); a browser that
+// has made no choice for a sound follows the one box there was for
+// both (`kissVictorySound`, the name of the one sound there was at
+// first).  A project's own box of either name overrides the
+// browser's for the chats of the project, and one saved with the one
+// box (`victory_sound`) keeps that choice for both; a project may
+// also name the sound itself (`send_sound_choice`,
+// `finish_sound_choice`) and how loud its chats play
+// (`sound_volume`).  A sub-agent's tab sounds as the chat it works
+// for does, and a chat whose tasks go to a registered machine is in
+// no project.  The Settings sheet's "Mute sounds and speech" button
+// silences them all, a project's included, and its "Speaker" is
+// where they play (media/audioPrefs.js; speech and the ack are in
+// audioPrefs.test.js).
+//
+// The page also tells of a chat that is not the one on screen: a
+// notice in the window when the chat finishes or fails ("Notify when
+// a chat finishes", localStorage `kissNotifyFinished`) and when it
+// asks a question ("Notify when a chat asks a question",
+// `kissNotifyQuestion`), each with a "Show chat" button, and none
+// for a stop, an interruption, a sub-agent, a viewer's copy or a cron
+// run.  The boxes are in the Settings sheet's "Notifications", with
+// "Also notify on the desktop" (`kissDesktopNotices`); a project's
+// own choice (`notify_finished`, `notify_question`, `notify_desktop`)
+// overrides them for its chats, what their sub-agents ask included;
+// a chat of a registered machine is in no project there either.
 //
 // The real chat.html + panelCopy.js + api.js + main.js run in jsdom;
 // `Audio` is the recording stub of speech_helpers (jsdom's own play()
@@ -31,13 +48,17 @@
 // is in tests/webapp/test_chat_sounds_live.py; a refusal by the
 // autoplay policy, and so the clips kept for a gesture, headless
 // Chromium does not give (see there), and the stub answers for it.
+// jsdom has no `Notification`: the notification of the system is
+// tested in a real browser, there too.  Two tests here give the page
+// a recording one (goAway), for the project a question's goes by.
 
 'use strict';
 
 const assert = require('assert');
 const harness = require('./simplify2_harness');
-const {makeRunner} = require('./ui_antipattern_harness');
+const {makeRunner, toast, toastButton} = require('./ui_antipattern_harness');
 const {installAudio, installRoutedAudio} = require('./speech_helpers');
+const {MACHINES} = require('./settings_helpers');
 const {spawnSubagent} = require('./subagent_tab_helpers');
 
 const {send, readyTabId, stubRaf, ofType, plain, flushMicrotasks: settle} = harness;
@@ -47,6 +68,10 @@ const {test, report} = makeRunner({windows: openWindows});
 
 const URL = '/media/chat-receive.mp3?v=abc123';
 const SEND_URL = '/media/chat-send.mp3?v=abc123';
+// Two of the sounds there are to choose from beside those: "Bell" for
+// a chat that finished, "Pop" for a message sent.
+const BELL_URL = '/media/sound-receive-bell.mp3?v=abc123';
+const POP_URL = '/media/sound-send-pop.mp3?v=abc123';
 const SEND_KEY = 'kissSendSound';
 const FINISH_KEY = 'kissFinishSound';
 // What a browser stored for the one box there was for both sounds.
@@ -82,7 +107,12 @@ function makePage(opts) {
     sourceUrl: {'main.js': 'chatsound-main.js', 'kissSounds.js': 'kiss-sounds.js'},
     beforeScripts: w => {
       stubRaf(w);
-      if (voice) w.__VOICE__ = {chatReceiveAudioUrl: URL, chatSendAudioUrl: SEND_URL};
+      if (voice)
+        w.__VOICE__ = {
+          chatReceiveAudioUrl: URL,
+          chatSendAudioUrl: SEND_URL,
+          soundUrls: {'receive-bell': BELL_URL, 'send-pop': POP_URL},
+        };
       if (speaker) {
         w.localStorage.setItem('kissAudioSpeaker', speaker);
         played = installRoutedAudio(w, route, playResult);
@@ -258,11 +288,11 @@ test('the "finished" box mutes and unmutes the finish, and persists', () => {
 test('the boxes start ticked and follow other pages', () => {
   const {win} = makePage();
   assert.deepStrictEqual(boxes(win), [true, true], 'default on');
-  // Another same-origin page unticked "Play message sent sound"...
+  // Another same-origin page unticked "Message sent"...
   win.localStorage.setItem(SEND_KEY, 'off');
   win.dispatchEvent(new win.StorageEvent('storage', {key: SEND_KEY, newValue: 'off'}));
   assert.deepStrictEqual(boxes(win), [false, true], 'follows the storage event');
-  // ...then "Play chat finished sound".
+  // ...then "Chat finished".
   win.localStorage.setItem(FINISH_KEY, 'off');
   win.dispatchEvent(new win.StorageEvent('storage', {key: FINISH_KEY, newValue: 'off'}));
   assert.deepStrictEqual(boxes(win), [false, false], 'each box follows its own key');
@@ -594,7 +624,7 @@ const mutedLate = test('a deferred clip muted before the gesture stays silent', 
     'the one after it is not sounded once muted',
   );
   // The other box is not this sound's: a finish that waits for a
-  // gesture sounds though "Play message sent sound" was unticked since.
+  // gesture sounds though "Message sent" was unticked since.
   otherPageStores(win, FINISH_KEY, 'on');
   allowed = false;
   send(win, {type: 'status', running: true, tabId, taskId: 'task-7'});
@@ -755,6 +785,19 @@ function putChatInProject(win, id) {
       project('old-loud', {victory_sound: true}),
       project('old-quiet', {victory_sound: false}),
       project('old-quiet-tone', {victory_sound: false, send_sound: true}),
+      // Its own sound for each, at its own volume; and one that names
+      // a sound this page has not got.
+      project('bell', {
+        finish_sound_choice: 'bell',
+        send_sound_choice: 'pop',
+        sound_volume: 30,
+      }),
+      project('gong', {finish_sound_choice: 'gong', sound_volume: 0}),
+      // A say on what its chats tell of.
+      project('told', {notify_finished: true, notify_question: true, notify_desktop: true}),
+      project('untold', {notify_finished: false, notify_question: false}),
+      // Neither a sound nor a question told.
+      project('hush', {send_sound: false, finish_sound: false, notify_question: false}),
     ],
     chatProjects: id ? {c1: id} : {},
   });
@@ -955,7 +998,7 @@ test('a question this client was answering before a reload, and a muted one, are
     0,
     'BUG - a question seen before the reload sounded again: ' + JSON.stringify(again.played),
   );
-  // The question goes by "Play chat finished sound", whose clip it is.
+  // The question goes by "Chat finished", whose clip it is.
   const muted = makePage({stored: {[FINISH_KEY]: 'off'}});
   ask(muted.win, muted.tabId, 'Go on?', 'q-1');
   assert.strictEqual(muted.played.length, 0, 'muted: ' + JSON.stringify(muted.played));
@@ -1297,12 +1340,12 @@ const eachBox = test('each Settings box mutes its own sound only; both unticked 
   const page = makePage({running: false});
   const {win} = page;
   assert.deepStrictEqual(await everySoundEvent(page, 1), BOTH, 'both boxes ticked');
-  // "Play message sent sound" unticked: a finish and a question still sound.
+  // "Message sent" unticked: a finish and a question still sound.
   setBox(win, 'cfg-send-sound', false);
   assert.deepStrictEqual(kept(win), ['off', null, null], 'the choice for that sound alone');
   assert.deepStrictEqual(await everySoundEvent(page, 2), ONLY_RECEIVED, '"sent" muted');
-  // "Play chat finished sound" unticked instead: the question, which
-  // goes by that box, is silent with the finish; the messages sound.
+  // "Chat finished" unticked instead: the question, which goes by
+  // that box, is silent with the finish; the messages sound.
   setBox(win, 'cfg-send-sound', true);
   setBox(win, 'cfg-finish-sound', false);
   assert.deepStrictEqual(kept(win), ['on', 'off', null]);
@@ -1365,8 +1408,8 @@ const projectBoxes = test('a project has its say on each sound apart; one saved 
     ONLY_SENT,
     'a box of its own, set since, holds over the one box',
   );
-  // "Play message sent sound" unticked here: a project that says
-  // nothing about that sound does not bring it back.
+  // "Message sent" unticked here: a project that says nothing about
+  // that sound does not bring it back.
   setBox(win, 'cfg-send-sound', false);
   assert.deepStrictEqual(await soundsInProject(page, 'plain', 6), ONLY_RECEIVED);
   assert.deepStrictEqual(
@@ -1389,24 +1432,500 @@ const projectBoxes = test('a project has its say on each sound apart; one saved 
   );
 });
 
-/** The two sound boxes the Projects page of `win` shows for a new project: ["sent", "finished"]. */
-function newProjectBoxes(win) {
-  harness.click(win, win.document.getElementById('projects-row'));
-  harness.click(win, win.document.querySelector('.projects-new-btn'));
-  return ['send_sound', 'finish_sound'].map(
-    key =>
-      win.document.querySelector('.projects-new-slot input[data-setting="' + key + '"]')
-        .checked,
+const ownSounds = test('a project\u2019s own sound for each, at its own volume, is what its chats play; a sound this page has not got is this browser\u2019s', async () => {
+  await projectBoxes;
+  const page = makePage({running: false});
+  const {played} = page;
+  const volumes = () => played.map(p => p.volume);
+  // This browser plays the classic sounds, as loud as the clips are.
+  assert.deepStrictEqual(await everySoundEvent(page, 1), BOTH);
+  assert.deepStrictEqual(volumes(), [1, 1, 1, 1]);
+  // A project that names a sound for each, and a volume.
+  assert.deepStrictEqual(
+    await soundsInProject(page, 'bell', 2),
+    [POP_URL, BELL_URL, POP_URL, BELL_URL],
+  );
+  assert.deepStrictEqual(volumes(), [0.3, 0.3, 0.3, 0.3]);
+  // A sound a newer page offers is no say on the sound; the volume,
+  // silent here, is the project's all the same.
+  assert.deepStrictEqual(await soundsInProject(page, 'gong', 3), BOTH);
+  assert.deepStrictEqual(volumes(), [0, 0, 0, 0]);
+  // No project: this browser's again.
+  assert.deepStrictEqual(await soundsInProject(page, '', 4), BOTH);
+  assert.deepStrictEqual(volumes(), [1, 1, 1, 1]);
+});
+
+/** Pick project *id* in the chat header's project drop-down. */
+function pickProject(win, id) {
+  const select = win.document.getElementById('chat-project');
+  select.value = id;
+  select.dispatchEvent(new win.Event('change', {bubbles: true}));
+}
+
+/** The clips *played* sounded: [its URL, how loud] of each. */
+function sounded(played) {
+  return played.map(p => [p.src, p.volume]);
+}
+
+/**
+ * The user of `win` is away from its window, which has not the focus,
+ * in a browser that lets this site notify them.  jsdom has no
+ * `Notification`: this one records what the system is given to show.
+ *
+ * @returns {Array<Array<string>>} [title, text, tag] of each notification, as the page raises them.
+ */
+function goAway(win) {
+  const raised = [];
+  win.Notification = function Notification(title, options) {
+    raised.push([title, options.body, options.tag]);
+  };
+  win.Notification.permission = 'granted';
+  win.document.hasFocus = () => false;
+  return raised;
+}
+
+const ofMachine = test('a new chat sounds as the project picked for it has it, unless its first task goes to a registered machine: that chat is in no project, for its sounds and for what the system tells of it', async () => {
+  await ownSounds;
+  // The project picked in the header is the one the first task names.
+  const local = makePage({running: false});
+  putChatInProject(local.win, '');
+  pickProject(local.win, 'bell');
+  await typeAndSend(local.win, 'fix the build');
+  assert.strictEqual(ofType(local.posted, 'submit')[0].projectId, 'bell');
+  assert.deepStrictEqual(sounded(local.played), [[POP_URL, 0.3]]);
+  // A registered machine picked after a project that has neither a
+  // sound nor a question told: the tab keeps the pick for a task of
+  // this machine, and the task sent names none.  This browser has the
+  // sounds, and a question told on the desktop too.
+  const {win, posted, played, tabId} = makePage({
+    stored: {kissDesktopNotices: 'on'},
+    running: false,
+  });
+  putChatInProject(win, '');
+  send(win, {type: 'machines', machines: MACHINES, checkedAt: 1});
+  pickProject(win, 'hush');
+  harness.pickMachine(win, 'gpu-box');
+  await typeAndSend(win, 'fix the build');
+  const submit = ofType(posted, 'submit')[0];
+  assert.deepStrictEqual([submit.machine, 'projectId' in submit], ['gpu-box', false]);
+  assert.deepStrictEqual(
+    sounded(played),
+    [[SEND_URL, 1]],
+    'BUG - a task that names no project was sent as the project picked before its machine has it',
+  );
+  // What that task asks is no question of the project either: it
+  // sounds, and the system tells a user who is away of it.
+  const raised = goAway(win);
+  ask(win, tabId, 'Which branch?', 'q-1');
+  assert.deepStrictEqual(sounded(played), [[SEND_URL, 1], [URL, 1]]);
+  assert.deepStrictEqual(raised, [
+    ['Chat asks a question', 'new chat: Which branch?', 'kiss-chat-' + tabId],
+  ]);
+});
+
+const ofSubagent = test('what a sub-agent asks, and the answer to it, sound as the project of the chat it works for has them, and the system tells a user who is away of the question as that project has it', async () => {
+  await ofMachine;
+  // This browser has a question told on the desktop too, and its user
+  // is away from the window whenever the sub-agent asks.
+  const page = makePage({stored: {kissDesktopNotices: 'on'}, running: false});
+  const {win, posted, played, tabId} = page;
+  const raised = goAway(win);
+  startTask(win, tabId);
+  putChatInProject(win, 'bell');
+  // The question reaches the page before the daemon has said which
+  // chat the sub-agent's tab shows: its parent's.
+  const subTabId = spawnSubagent(page, tabId, 'child-task', 'sub 1', 0);
+  ask(win, subTabId, 'Overwrite?', 'q-1');
+  await typeAndSend(win, 'yes');
+  assert.strictEqual(ofType(posted, 'userAnswer')[0].tabId, subTabId);
+  assert.deepStrictEqual(
+    sounded(played),
+    [[BELL_URL, 0.3], [POP_URL, 0.3]],
+    'BUG - a sub-agent\u2019s question sounded as one of a chat in no project',
+  );
+  // That project has no say on what is told: the browser's choice.
+  const once = [['Chat asks a question', '1. sub 1: Overwrite?', 'kiss-chat-' + subTabId]];
+  assert.deepStrictEqual(raised, once);
+  // A project that has neither a sound nor a question told keeps its
+  // sub-agents silent, and what they ask from the system.
+  send(win, {type: 'askUserDone', tabId: subTabId});
+  putChatInProject(win, 'hush');
+  ask(win, subTabId, 'And the tests?', 'q-2');
+  await typeAndSend(win, 'those too');
+  assert.strictEqual(ofType(posted, 'userAnswer').length, 2, 'the answer is sent');
+  assert.strictEqual(played.length, 2, 'the project turned them off: ' + JSON.stringify(played));
+  assert.deepStrictEqual(
+    raised,
+    once,
+    'BUG - a sub-agent\u2019s question was told as one of a chat in no project',
+  );
+});
+
+// ---- The notices of the chats ---------------------------------------------
+// A chat that finishes or fails while the user looks at another one is
+// told in a notice of the page: which chats tell what is the browser's
+// choice (the Settings sheet's "Notifications"), and their project's
+// where it has a say.  A chat that asks a question takes the screen,
+// and its Question panel is its notice there: the box of the question
+// is about the notification of the system, which "Also notify on the
+// desktop" adds to whatever is told.  That one needs a browser's own
+// Notification, which jsdom has not got: here the two boxes change
+// nothing but what is kept, and tests/webapp/test_chat_sounds_live.py
+// sees the notification in Chromium.  Which project has its say on
+// the one of a question needs no browser: the tests of the registered
+// machine and of the sub-agent, above, give the page a recording
+// Notification (goAway).
+
+const NOTICE_KEYS = ['kissNotifyFinished', 'kissNotifyQuestion', 'kissDesktopNotices'];
+const NOTICE_BOXES = ['cfg-notify-finished', 'cfg-notify-question', 'cfg-notify-desktop'];
+
+/**
+ * A page with two chats: a task named "fix the build" of chat "c1"
+ * runs in the tab `tabId`, and the user is at work in the other one,
+ * `shown`, which is on screen.  `opts` are makePage's.
+ */
+function twoChats(opts) {
+  const page = makePage(Object.assign({running: false}, opts));
+  const {win, posted, tabId} = page;
+  startTask(win, tabId);
+  send(win, {type: 'setTaskText', text: 'fix the build', tabId});
+  win._testApi.createNewTab();
+  page.shown = posted.filter(m => m.type === 'newChat').pop().tabId;
+  // A key pressed there: the end of a task in the first chat does not
+  // pull the user over to it.
+  gesture(win, 'keydown');
+  return page;
+}
+
+/** Another task of chat "c1" starts in its tab, which the user is not looking at. */
+function nextTask(page) {
+  page.win._testApi.switchToTab(page.shown);
+  send(page.win, {type: 'status', running: true, tabId: page.tabId, taskId: 'task-next'});
+}
+
+/**
+ * The notice `win` shows for the chat of tab *tabId*: [its title, its
+ * text, its severity, whether it goes away by itself]; null for none.
+ */
+function chatNotice(win, tabId) {
+  const el = toast(win, 'chat-notice-' + tabId);
+  return (
+    el && [
+      el.querySelector('.kiss-notification-title').textContent,
+      el.querySelector('.kiss-notification-message').textContent,
+      el.className.replace('kiss-notification kiss-notification-', ''),
+      el.dataset.notificationSticky === 'false',
+    ]
   );
 }
 
-test('the Projects page shows a new project this browser\u2019s choice for each sound', () => {
-  const {win} = makePage({scripts: ['kissSounds.js', 'projects.js'], running: false});
+/** The tabs whose chats `win` shows a notice for. */
+function noticedChats(win) {
+  return Array.from(win.document.querySelectorAll('[data-notification-id]'))
+    .map(el => el.dataset.notificationId)
+    .filter(id => id.startsWith('chat-notice-'))
+    .map(id => id.slice('chat-notice-'.length));
+}
+
+/** Dismiss the notice `win` shows for the chat of tab *tabId*. */
+function dismissNotice(win, tabId) {
+  harness.click(
+    win,
+    toast(win, 'chat-notice-' + tabId).querySelector('.kiss-notification-close'),
+  );
+}
+
+const told = test('a chat that finishes or fails behind the one on screen is told in a notice that shows it; the one on screen is not', async () => {
+  await ofSubagent;
+  const page = twoChats();
+  const {win, played, tabId, shown} = page;
+  const onScreen = () => win._testApi.getActiveTabId();
+  // The chat on screen finishes: that is seen, and heard.
+  send(win, {type: 'status', running: true, tabId: shown, taskId: 'task-2'});
+  send(win, {type: 'task_done', success: true, tabId: shown});
+  assert.deepStrictEqual([noticedChats(win), played.length], [[], 1]);
+  // The one behind it finishes: a notice names it, which goes away by
+  // itself, and the user stays where they are.
+  send(win, {type: 'task_done', success: true, tabId, chatId: 'c1'});
+  assert.deepStrictEqual(chatNotice(win, tabId), ['Chat finished', 'fix the build', 'info', true]);
+  assert.deepStrictEqual([onScreen(), played.length], [shown, 2]);
+  // A chat has one notice, its latest: its next task fails, by its own
+  // word (`success: false`)...
+  nextTask(page);
+  send(win, {type: 'task_done', success: false, tabId, chatId: 'c1'});
+  assert.deepStrictEqual(chatNotice(win, tabId), ['Chat failed', 'fix the build', 'warning', true]);
+  assert.deepStrictEqual(noticedChats(win), [tabId]);
+  // The button of the notice shows the chat, and the notice goes.
+  harness.click(win, toastButton(toast(win, 'chat-notice-' + tabId), 'Show chat'));
+  assert.deepStrictEqual([onScreen(), noticedChats(win)], [tabId, []]);
+  // ...or with an error, which is told in silence: the sound is for a
+  // task that finished.
+  nextTask(page);
+  send(win, {type: 'task_error', tabId, chatId: 'c1'});
+  assert.deepStrictEqual(chatNotice(win, tabId), ['Chat failed', 'fix the build', 'warning', true]);
+  assert.strictEqual(played.length, 3, 'the finishes sounded: ' + JSON.stringify(played));
+  // A task the user did not look at since they sent it takes the
+  // screen when it ends: there is nothing left to tell.
+  dismissNotice(win, tabId);
+  win._testApi.switchToTab(tabId);
+  await typeAndSend(win, 'and mind the tests');
+  nextTask(page);
+  send(win, {type: 'task_done', success: true, tabId, chatId: 'c1'});
+  assert.deepStrictEqual([onScreen(), noticedChats(win)], [tabId, []]);
+});
+
+test('a task the user stopped, one a shutdown interrupted, and an end that is not the user\u2019s own task\u2019s are not told; neither is a chat this page has no tab for', () => {
+  const page = twoChats();
+  const {win, played, tabId} = page;
+  for (const type of ['task_stopped', 'task_interrupted']) {
+    send(win, {type, tabId, chatId: 'c1'});
+    nextTask(page);
+  }
+  // The end of a sub-agent's task (the daemon's word, or the tab's
+  // own), the copy of an end sent to a tab that views the task, and
+  // the end of a run that cron started: each ends in silence, and
+  // untold, also when it fails.
+  for (const mark of ['subagent', 'viewer', 'cron']) {
+    send(win, {type: 'task_done', success: true, tabId, chatId: 'c1', [mark]: true});
+    nextTask(page);
+    send(win, {type: 'task_error', tabId, chatId: 'c1', [mark]: true});
+    nextTask(page);
+  }
+  win._testApi.switchToTab(tabId);
+  const subTabId = spawnSubagent(page, tabId, 'child-task', 'sub 1', 0);
+  win._testApi.switchToTab(page.shown);
+  send(win, {type: 'status', running: true, tabId: subTabId, taskId: 'child-task'});
+  send(win, {type: 'task_error', tabId: subTabId});
+  assert.deepStrictEqual([noticedChats(win), played.length], [[], 0]);
+  // The end of a task whose tab was closed, or that was launched on
+  // another device, sounds; a notice would name a tab, and has none.
+  send(win, {type: 'task_done', success: true, tabId: 'not-a-tab-here', chatId: 'c1'});
+  send(win, {type: 'task_error', tabId: 'not-a-tab-here', chatId: 'c1'});
+  assert.deepStrictEqual([noticedChats(win), played.length], [[], 1]);
+  // The user's own task, the one of the sub-agent's parent, is told.
+  send(win, {type: 'task_done', success: true, tabId, chatId: 'c1'});
+  assert.deepStrictEqual(noticedChats(win), [tabId]);
+});
+
+/**
+ * Chat "c1" asks *question* behind the chat on screen, and is answered.
+ *
+ * @returns {Array} [the chat on screen once it is asked, the chats the window shows a notice for].
+ */
+function askBehind(page, question, id) {
+  const {win, tabId} = page;
+  win._testApi.switchToTab(page.shown);
+  ask(win, tabId, question, id);
+  const shows = [win._testApi.getActiveTabId(), noticedChats(win)];
+  send(win, {type: 'askUserDone', tabId});
+  return shows;
+}
+
+test('a question asked behind the chat on screen takes the screen, where its Question panel is the whole notice: the window stacks no notice over it, however long the question and whatever the chat\u2019s project says', () => {
+  const page = twoChats();
+  const {win, tabId} = page;
+  const QUIET = [tabId, []];
+  assert.deepStrictEqual(askBehind(page, 'Which branch?', 'q-1'), QUIET);
+  // What is left to tell of a question is for a user who is away from
+  // the window, by the notification of the system.  The chat's project
+  // asks for it here, in a browser that has none:
+  // tests/webapp/test_chat_sounds_live.py reads it in Chromium, and
+  // how a long question begins there (its first 140 characters as a
+  // user counts them; by code points where the browser cannot tell
+  // where a character ends).
+  putChatInProject(win, 'told');
+  const family = '\u{1F468}\u200D\u{1F469}\u200D\u{1F467}';
+  assert.deepStrictEqual(askBehind(page, family.repeat(200), 'q-2'), QUIET);
+  delete win.Intl.Segmenter;
+  assert.deepStrictEqual(askBehind(page, family.repeat(200), 'q-3'), QUIET);
+});
+
+/** Whether the boxes of the Settings sheet's "Notifications" are ticked: [finished, question, desktop]. */
+function noticeBoxes(win) {
+  return NOTICE_BOXES.map(id => win.document.getElementById(id).checked);
+}
+
+/**
+ * Task *n* of chat "c1" finishes behind the chat on screen, the next
+ * one fails there, and the one after it asks a question.
+ *
+ * @returns {Array<string>} The titles of the notices that told of them, in order.
+ */
+function endAndAsk(page, n) {
+  const {win, tabId} = page;
+  const titles = [];
+  const told = () => {
+    if (!chatNotice(win, tabId)) return;
+    titles.push(chatNotice(win, tabId)[0]);
+    dismissNotice(win, tabId);
+  };
+  nextTask(page);
+  send(win, {type: 'task_done', success: true, tabId, chatId: 'c1'});
+  told();
+  nextTask(page);
+  send(win, {type: 'task_error', tabId, chatId: 'c1'});
+  told();
+  nextTask(page);
+  ask(win, tabId, 'Go on?', 'q-' + n);
+  told();
+  send(win, {type: 'askUserDone', tabId});
+  return titles;
+}
+
+// What the window tells of the three: the question has its panel.
+const ALL_TOLD = ['Chat finished', 'Chat failed'];
+
+test('the boxes of "Notifications" say what the chats tell of in the window; a chat\u2019s project has its say; the box of the question changes nothing there', () => {
+  const page = twoChats();
+  const {win} = page;
+  assert.deepStrictEqual(noticeBoxes(win), [true, true, false], 'a browser that has made no choice');
+  assert.deepStrictEqual(endAndAsk(page, 1), ALL_TOLD);
+  // "Notify when a chat finishes" is the box of one that failed too.
+  setBox(win, 'cfg-notify-finished', false);
+  assert.deepStrictEqual(endAndAsk(page, 2), []);
+  // The project of the chat asks for them, here with the notification
+  // of the system, which this browser has not got; one that says
+  // nothing follows the browser.
+  putChatInProject(win, 'told');
+  assert.deepStrictEqual(endAndAsk(page, 3), ALL_TOLD);
+  putChatInProject(win, 'plain');
+  assert.deepStrictEqual(endAndAsk(page, 4), []);
+  // Ticked here: a project that turns it off keeps its chats untold.
+  setBox(win, 'cfg-notify-finished', true);
+  assert.deepStrictEqual(endAndAsk(page, 5), ALL_TOLD);
+  putChatInProject(win, 'untold');
+  assert.deepStrictEqual(endAndAsk(page, 6), []);
+  // "Notify when a chat asks a question" clear: the chats that end are
+  // told as before.
+  putChatInProject(win, 'plain');
+  setBox(win, 'cfg-notify-question', false);
+  assert.deepStrictEqual(endAndAsk(page, 7), ALL_TOLD);
+});
+
+test('"Notifications" in the Settings sheet: each box is kept per browser, is there at the next visit and follows the other pages; a browser without notifications of the system says so', () => {
+  const {win} = makePage({running: false});
+  const kept = w => NOTICE_KEYS.map(key => w.localStorage.getItem(key));
+  const desktop = w => {
+    const status = w.document.getElementById('cfg-notify-desktop-status');
+    return [
+      w.document.getElementById('cfg-notify-desktop').disabled,
+      status.hidden ? '' : status.textContent,
+    ];
+  };
+  const NONE = [true, 'This browser has no notifications of the system.'];
+  assert.deepStrictEqual([noticeBoxes(win), kept(win)], [[true, true, false], [null, null, null]]);
+  assert.deepStrictEqual(desktop(win), NONE);
+  setBox(win, 'cfg-notify-finished', false);
+  assert.deepStrictEqual(kept(win), ['off', null, null], 'the choice for that box alone');
+  setBox(win, 'cfg-notify-question', false);
+  setBox(win, 'cfg-notify-finished', true);
+  assert.deepStrictEqual([noticeBoxes(win), kept(win)], [[true, false, false], ['on', 'off', null]]);
+  // The subpanel says the same when it is unfolded.
+  const toggle = win.document.getElementById('notifications-toggle');
+  harness.click(win, toggle);
+  assert.strictEqual(toggle.getAttribute('aria-expanded'), 'true');
+  assert.deepStrictEqual([noticeBoxes(win), desktop(win)], [[true, false, false], NONE]);
+  // The next visit, in a browser where "Also notify on the desktop"
+  // was ticked, and another page of the browser.
+  const again = makePage({
+    stored: {kissNotifyFinished: 'off', kissDesktopNotices: 'on'},
+    running: false,
+  });
+  assert.deepStrictEqual(noticeBoxes(again.win), [false, true, true]);
+  otherPageStores(again.win, 'kissNotifyFinished', 'on');
+  otherPageStores(again.win, 'kissNotifyQuestion', 'off');
+  otherPageStores(again.win, 'kissDesktopNotices', 'off');
+  assert.deepStrictEqual(noticeBoxes(again.win), [true, false, false]);
+  // A page that cannot use its storage does what its user chose for
+  // as long as it lives.
+  const opaque = twoChats({url: null});
+  assert.throws(() => opaque.win.localStorage.getItem('kissNotifyFinished'));
+  assert.deepStrictEqual(noticeBoxes(opaque.win), [true, true, false]);
+  assert.deepStrictEqual(endAndAsk(opaque, 1), ALL_TOLD);
+  setBox(opaque.win, 'cfg-notify-finished', false);
+  assert.deepStrictEqual(noticeBoxes(opaque.win), [false, true, false]);
+  assert.deepStrictEqual(endAndAsk(opaque, 2), []);
+});
+
+/** Open the Projects page of `win` on the panel of a new project. */
+function openNewProject(win) {
+  harness.click(win, win.document.getElementById('projects-row'));
+  harness.click(win, win.document.querySelector('.projects-new-btn'));
+}
+
+/** The control of the project setting *key* in the panel of the new project. */
+function newProjectField(win, key) {
+  return win.document.querySelector('.projects-new-slot [data-setting="' + key + '"]');
+}
+
+/**
+ * What the panel of the new project shows for the chat sounds and
+ * the notices of the chats: the boxes that are ticked, the sound each
+ * list shows ("sent", "finished") and where the volume stands.
+ */
+function newProjectShows(win) {
+  const boxes = ['send_sound', 'finish_sound', 'notify_finished', 'notify_question', 'notify_desktop'];
+  return {
+    ticked: boxes.filter(key => newProjectField(win, key).checked),
+    sounds: ['send_sound_choice', 'finish_sound_choice'].map(
+      key => newProjectField(win, key).value,
+    ),
+    volume: newProjectField(win, 'sound_volume').value,
+  };
+}
+
+/** Press the button that plays the sound of "Chat finished" in the panel of the new project. */
+function tryFinishSound(win) {
+  harness.click(
+    win,
+    win.document.querySelector(
+      '.projects-new-slot .project-sound-preview[data-sound="finish_sound"]',
+    ),
+  );
+}
+
+test('the Projects page shows a new project this browser\u2019s choices for the chat sounds and the notices, as they are now, and plays a sound of its lists as loud as its slider says', () => {
+  const {win, played} = makePage({
+    scripts: ['kissSounds.js', 'projects.js'],
+    stored: {kissDesktopNotices: 'on'},
+    running: false,
+  });
   setBox(win, 'cfg-send-sound', false);
-  assert.deepStrictEqual(newProjectBoxes(win), [false, true]);
-  // A page without the script of the sounds has no box to clear.
+  openNewProject(win);
+  assert.deepStrictEqual(newProjectShows(win), {
+    ticked: ['finish_sound', 'notify_finished', 'notify_question', 'notify_desktop'],
+    sounds: ['classic', 'classic'],
+    volume: '100',
+  });
+  // What the user changes in the Settings sheet meanwhile, the panel
+  // shows at once: Save tells a project's own choice from these.
+  setBox(win, 'cfg-send-sound', true);
+  const list = win.document.getElementById('cfg-finish-sound-choice');
+  list.value = 'bell';
+  list.dispatchEvent(new win.Event('change', {bubbles: true}));
+  const slider = win.document.getElementById('cfg-sounds-volume');
+  slider.value = '45';
+  slider.dispatchEvent(new win.Event('input', {bubbles: true}));
+  setBox(win, 'cfg-notify-finished', false);
+  otherPageStores(win, 'kissDesktopNotices', 'off');
+  assert.deepStrictEqual(newProjectShows(win), {
+    ticked: ['send_sound', 'finish_sound', 'notify_question'],
+    sounds: ['classic', 'bell'],
+    volume: '45',
+  });
+  tryFinishSound(win);
+  assert.deepStrictEqual(played.map(p => [p.src, p.volume, p.playCalls]), [[BELL_URL, 0.45, 1]]);
+  // A page without the script of the sounds has no box to clear, no
+  // sound to list and none to play.
   const bare = makePage({scripts: ['projects.js'], running: false});
-  assert.deepStrictEqual(newProjectBoxes(bare.win), [true, true]);
+  openNewProject(bare.win);
+  assert.deepStrictEqual(newProjectShows(bare.win), {
+    ticked: ['send_sound', 'finish_sound', 'notify_finished', 'notify_question'],
+    sounds: ['', ''],
+    volume: '100',
+  });
+  tryFinishSound(bare.win);
+  assert.strictEqual(bare.played.length, 0);
 });
 
 // Audit 2026-12-13 (W1-7): the start of a deferred clip that gave no
@@ -1506,6 +2025,10 @@ Promise.all([
   eachBox,
   oldMute,
   projectBoxes,
+  ownSounds,
+  ofMachine,
+  ofSubagent,
+  told,
 ]).then(() => {
   report('chatSounds');
 });

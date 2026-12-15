@@ -42,7 +42,7 @@ const {
   runMenuItem,
   openExplorer,
   explorerRow,
-  showSection,
+  showPane,
   toast,
   toastButton,
 } = require('./ui_antipattern_harness');
@@ -78,7 +78,7 @@ function machinePage() {
   const {win, posted} = page;
   send(win, {type: 'configData', config: {work_dir: WD}, machine: 'laptop'});
   send(win, {type: 'machines', machines: MACHINES, checkedAt: 1});
-  showSection(win, 'meta-explorer');
+  showPane(win, 'meta-explorer-tab');
   answerListing(win, posted, WD, '', [
     {name: 'foo.py', path: WD + '/foo.py', isDir: false},
     {name: 'sub', path: WD + '/sub', isDir: true},

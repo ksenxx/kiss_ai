@@ -37,7 +37,13 @@ from kiss.agents.sorcar import persistence
 from kiss.core import user_config
 from kiss.tests.conftest import goto_retrying_network_change, reload_retrying_network_change
 from kiss.tests.server.test_content_tab_file_links import _ServerHarness
-from kiss.tests.webapp.test_mobile_swipe_screens import _swipe_right, _touch_session, _wait_screen
+from kiss.tests.webapp.test_mobile_swipe_screens import (
+    _drag,
+    _rest,
+    _swipe_right,
+    _touch_session,
+    _wait_screen,
+)
 
 DAY = 86400.0
 BUTTON = "#history-filter-btn"
@@ -127,6 +133,18 @@ def _after_page_timers(page: Page, ms: int) -> None:
     counts on the test's clock and promises no such thing.
     """
     page.evaluate("ms => new Promise(resolve => setTimeout(resolve, ms))", ms)
+
+
+def _after_frames(page: Page) -> None:
+    """Wait until the page has drawn two frames.
+
+    What scrolled just before has told the page by then: a ``scroll`` event
+    is sent at the start of the frame after the scroll, before that frame's
+    animation callbacks run.
+    """
+    page.evaluate(
+        "() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))",
+    )
 
 
 def _settle(window: _Window, focus_requests: int) -> None:
@@ -350,6 +368,15 @@ def _off_screen(page: Page, selector: str) -> dict[str, float]:
     return {side: by for side, by in over.items() if by > 0}
 
 
+def _covers(page: Page, card: str, opener: str) -> bool:
+    """Whether the box of *card* lies over any part of the box of *opener*."""
+    over, under = _box(page, card), _box(page, opener)
+    return (
+        over["left"] < under["right"] and under["left"] < over["right"]
+        and over["top"] < under["bottom"] and under["top"] < over["bottom"]
+    )
+
+
 def _open_submenus(page: Page) -> list[str]:
     """The settings whose submenu is open."""
     keys: list[str] = page.locator(MENU + " .fg-submenu").evaluate_all(
@@ -461,6 +488,19 @@ def _show_chats(page: Page) -> None:
     """
     _swipe_right(_touch_session(page), rest=True)
     _wait_screen(page, "chats")
+
+
+def _swipe_from(page: Page, selector: str, by: float) -> None:
+    """Scroll with a thumb that starts on the middle of *selector* and moves *by* pixels down.
+
+    A negative *by* moves it up.  The thumb rests before it lifts, so the
+    browser starts no fling: what the thumb scrolled has stopped, and the
+    page has seen it, when this returns.
+    """
+    box = _box(page, selector)
+    x, y = box["left"] + box["width"] / 2, box["top"] + box["height"] / 2
+    _drag(_touch_session(page), (x, y), (x, y + by), between=_rest)
+    _after_frames(page)
 
 
 _TOOLBAR_JS = """() => {
@@ -1331,11 +1371,14 @@ def test_on_a_phone_the_menu_and_every_submenu_stay_inside_the_screen(
     A submenu has no room beside the menu there: it opens under its row, over
     the rows below, so the rows are tapped from the last to the first.
     Checks: a tap on the button opens the menu inside the screen; a tap on
-    each row opens that row's submenu and no other, inside the screen; the
-    long Tag list scrolls to its last option, whose tap ticks it and filters
-    the list through the daemon; Escape closes the submenu, the next Escape
-    the menu, and the Chats drawer under them stays open; a tap elsewhere in
-    the drawer closes the menu and keeps the drawer too.
+    each row opens that row's submenu and no other, inside the screen and
+    never over the row itself (the Tag list is too long for the room under
+    its row and is cut to it); the long Tag list scrolls to its last option,
+    whose tap ticks it and filters the list through the daemon, and stays
+    scrolled there when the pick repaints the menu; Escape closes the
+    submenu, the next Escape the menu, and the Chats drawer under them stays
+    open; a tap elsewhere in the drawer closes the menu and keeps the drawer
+    too.
     """
     _seed_week(harness)
     page = windows.open(phone=True).page
@@ -1352,12 +1395,14 @@ def test_on_a_phone_the_menu_and_every_submenu_stay_inside_the_screen(
         expect(page.locator(SUBMENU(key))).to_be_visible()
         assert _open_submenus(page) == [key]
         assert _off_screen(page, SUBMENU(key)) == {}, key
+        assert not _covers(page, SUBMENU(key), ROW(key)), key
 
     page.tap(ROW("tag"))
     last = _option(page, "tag", "failed")
     last.tap()
     expect(last).to_have_attribute("aria-checked", "true")
     assert _off_screen(page, SUBMENU("tag")) == {}
+    assert page.locator(SUBMENU("tag")).evaluate("list => list.scrollTop") > 0
     _expect_listed(page, ["deploy"])
 
     page.keyboard.press("Escape")
@@ -1372,6 +1417,64 @@ def test_on_a_phone_the_menu_and_every_submenu_stay_inside_the_screen(
     page.touchscreen.tap(60, 600)
     expect(menu).to_be_hidden()
     expect(drawer).to_have_class(re.compile(r"\bopen\b"))
+
+
+def test_on_a_short_phone_screen_a_submenu_goes_with_its_row_when_the_menu_scrolls(
+    harness: _ServerHarness, windows: _Windows,
+) -> None:
+    """On a 390 x 460 touch screen the menu is cut to its room, and a thumb scrolls it.
+
+    A submenu hangs from its row there, so it has to go where the row goes.
+    Checks, with the Tag submenu open: a thumb that swipes the menu up moves
+    the Tag row, and the submenu is still inside the screen and not over the
+    row, where a tap meant for the row would pick a tag.  With the calendar of
+    the From box open: a swipe back down closes the calendar, which hangs from
+    a box that goes with the submenu, and the Date submenu is inside the
+    screen and not over its row.  With no submenu open a swipe only scrolls
+    the menu.
+    """
+    _seed_week(harness)
+    page = windows.open(phone=True).page
+    errors: list[object] = []
+    page.on("pageerror", functools.partial(errors.append))
+    _show_chats(page)
+    _expect_listed(page, CHATS)
+    page.set_viewport_size({"width": 390, "height": 460})
+    _after_frames(page)
+    menu = page.locator(MENU)
+    scrolled = "menu => menu.scrollTop"
+    page.tap(BUTTON)
+    expect(menu).to_be_visible()
+
+    page.tap(ROW("tag"))
+    expect(page.locator(SUBMENU("tag"))).to_be_visible()
+    _swipe_from(page, ROW("tag"), -120)
+    up = menu.evaluate(scrolled)
+    assert up > 0
+    assert _open_submenus(page) == ["tag"]
+    assert not _covers(page, SUBMENU("tag"), ROW("tag"))
+    assert _off_screen(page, SUBMENU("tag")) == {}
+
+    page.keyboard.press("Escape")
+    expect(page.locator(SUBMENU("tag"))).to_be_hidden()
+    page.tap(ROW("date"))
+    page.tap("#hf-from-btn")
+    calendar = page.locator(SUBMENU("date") + " .kiss-datepicker")
+    expect(calendar).to_be_visible()
+    _swipe_from(page, ROW("group"), 120)
+    assert menu.evaluate(scrolled) < up
+    expect(calendar).to_have_count(0)
+    assert _open_submenus(page) == ["date"]
+    assert not _covers(page, SUBMENU("date"), ROW("date"))
+    assert _off_screen(page, SUBMENU("date")) == {}
+
+    page.keyboard.press("Escape")
+    expect(page.locator(SUBMENU("date"))).to_be_hidden()
+    _swipe_from(page, ROW("tag"), -120)
+    assert menu.evaluate(scrolled) > 0
+    assert _open_submenus(page) == []
+    expect(menu).to_be_visible()
+    assert not errors, errors
 
 
 _HEIGHTS_JS = """menu => [...menu.querySelectorAll(

@@ -1268,6 +1268,7 @@ class KISSAgent(Base):
         self.tool_call_hook = tool_call_hook
         self.llm_response_hook = llm_response_hook
         previous_stamp = self._trajectory_stamp
+        model_ready = False  # until ``_reset`` returns, ``self.model`` is the previous run's
         try:
             # Audio a Claude model is sent is transcribed (a paid OpenAI
             # call) wherever the conversation is converted: the prompt's
@@ -1287,6 +1288,7 @@ class KISSAgent(Base):
                     print_prompts=print_prompts,
                     compaction=compaction,
                 )
+                model_ready = True
 
                 if not self.is_agentic and tools is not None:
                     raise KISSError(
@@ -1320,8 +1322,12 @@ class KISSAgent(Base):
                 self._bill_unclaimed_transcription_fees()
                 # Spend the model still holds (a description made in the last
                 # step before the step limit, or before an error ended the
-                # run) joins the totals before they are saved.
-                self._settle_helper_usage()
+                # run) joins the totals before they are saved.  A run that
+                # failed before it had its model made no helper call: the
+                # record it would bill and end is the previous run's, whose
+                # late calls are charged where that run said.
+                if model_ready:
+                    self._settle_helper_usage()
                 self._save()
 
     def _setup_tools(self, tools: list[Callable[..., Any]] | None) -> None:

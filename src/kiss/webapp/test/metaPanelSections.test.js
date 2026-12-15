@@ -30,13 +30,14 @@
 //   shows once it has content (the `visible` class, and with it the
 //   refresh button in the section's header) and leaves when emptied,
 //   and the stack is the same either way;
-// * a tabbed section (Explorer · Source Control, Skills · Extensions ·
-//   Plugins, Connectors · Schedule · Spend) shows the pane of the tab
-//   picked in its strip, by a click or from the keyboard, with what
-//   else in the section is that pane's alone; the pick persists, a
-//   pane comes back scrolled as it was left, and the body of the
-//   pane on show is the one the section's share and its separator
-//   size;
+// * a tabbed section (Apps · Explorer · Source Control, Skills ·
+//   Extensions · Plugins, Connectors · Schedule · Spend) shows the
+//   pane of the tab picked in its strip, by a click or from the
+//   keyboard, with what else in the section is that pane's alone; the
+//   pick persists (the first tab, Apps of the first of them, until
+//   there is one), a pane comes back scrolled as it was left, and the
+//   body of the pane on show is the one the section's share and its
+//   separator size;
 // * the resizer's keyboard, double-click and pointer paths, and a
 //   window whose localStorage is unavailable (opaque origin), where
 //   every choice lasts for the page only.
@@ -224,10 +225,11 @@ async function main() {
     assertResizer(resizerAfter(explorer), 'hidden');
     assertResizer(resizerAfter(extra), 'hidden');
 
-    // Explorer back between the two: three bodies share.
+    // The workspace section back between the two: three bodies share
+    // (its body is the one of the pane on show, the Apps grid).
     explorer.hidden = false;
     await flushMicrotasks();
-    assert.strictEqual(bodyLayout(el(win, 'explorer-tree')), 'equal');
+    assert.strictEqual(bodyLayout(el(win, 'meta-launcher')), 'equal');
     assert.strictEqual(bodyLayout(el(win, 'meta-extra-body')), 'equal');
     assertResizer(resizerAfter(info), 'handle');
     assertResizer(resizerAfter(explorer), 'handle');
@@ -288,8 +290,8 @@ async function main() {
     assertExpanded(info, true);
     assertExpanded(explorer, false);
     // A tab is picked without storage too, the first one until then.
-    const [explorerTab, scmTab] = tabsOf(explorer);
-    assertTabPicked(win, explorerTab);
+    const [appsTab, , scmTab] = tabsOf(explorer);
+    assertTabPicked(win, appsTab);
     click(win, scmTab);
     assertTabPicked(win, scmTab);
   });
@@ -318,8 +320,9 @@ async function main() {
     // The body of the pane on show takes the section's share.
     assert.strictEqual(bodyLayout(scheduleBody), 'equal');
     assert.strictEqual(scheduleBody.scrollTop, 0, 'not looked at yet: its top');
-    // The other tabbed sections keep their own pick.
-    assertTabPicked(win, el(win, 'meta-explorer-tab'));
+    // The other tabbed sections keep their own pick: the first tab of
+    // each, nothing being stored for them.
+    assertTabPicked(win, el(win, 'meta-launcher-tab'));
     assertTabPicked(win, el(win, 'meta-skills-tab'));
     assert.strictEqual(win.localStorage.getItem(TK + 'meta-explorer'), null);
     // Each pane comes back as it was left.
@@ -357,46 +360,62 @@ async function main() {
     assertTabPicked(win, el(win, 'meta-plugins-tab'));
     assertTabPicked(win, el(win, 'meta-apps-tab'));
     // The body of the pane the page opened on takes the section's
-    // share; the other pane's has had none yet.
+    // share; the other panes' have had none yet.
     assert.strictEqual(bodyLayout(el(win, 'scm-body')), 'equal');
     assert.strictEqual(el(win, 'explorer-tree').style.flex, '');
+    assert.strictEqual(el(win, 'meta-launcher').style.flex, '');
+    // A pick of the middle tab, stored before the section had its
+    // Apps tab, is honoured the same way.
+    const older = makePage({
+      storage: {[TK + 'meta-explorer']: 'meta-explorer-tab'},
+    }).win;
+    assertTabPicked(older, el(older, 'meta-explorer-tab'));
+    assert.strictEqual(bodyLayout(el(older, 'explorer-tree')), 'equal');
+    assert.strictEqual(el(older, 'meta-launcher').style.flex, '');
   });
 
   await test('a tabbed section: the arrow keys walk the tabs around the ends, Home and End jump to them, and the tab reached is picked and takes the keyboard', () => {
     const {win} = makePage();
-    const tabs = tabsOf(el(win, 'meta-apps'));
     // A key pressed on the tab that has the keyboard: whether the
     // strip took it (it then keeps the browser from acting on it).
     const press = (name, extra) =>
       !key(win, win.document.activeElement, name, extra);
-    tabs[0].focus();
-    for (const [name, to] of [
-      ['ArrowRight', 1],
-      ['ArrowRight', 2],
-      ['ArrowRight', 0],
-      ['ArrowLeft', 2],
-      ['ArrowLeft', 1],
-      ['Home', 0],
-      ['End', 2],
+    // The two strips of three tabs, each with its last tab.
+    for (const [sectionId, lastTabId] of [
+      ['meta-explorer', 'meta-scm-tab'],
+      ['meta-apps', 'meta-spend-tab'],
     ]) {
-      assert.ok(press(name), name + ' is the strip\u2019s');
-      assert.strictEqual(win.document.activeElement, tabs[to], name);
-      assertTabPicked(win, tabs[to]);
-    }
-    assert.strictEqual(
-      win.localStorage.getItem(TK + 'meta-apps'),
-      'meta-spend-tab',
-      'a pick from the keyboard persists too',
-    );
-    // Any other key, and an arrow that is a browser shortcut, are not.
-    for (const [name, extra] of [
-      ['Enter'],
-      ['ArrowLeft', {altKey: true}],
-      ['ArrowRight', {ctrlKey: true}],
-      ['Home', {metaKey: true}],
-    ]) {
-      assert.ok(!press(name, extra), name + ' is left alone');
-      assertTabPicked(win, tabs[2]);
+      const tabs = tabsOf(el(win, sectionId));
+      tabs[0].focus();
+      for (const [name, to] of [
+        ['ArrowRight', 1],
+        ['ArrowRight', 2],
+        ['ArrowRight', 0],
+        ['ArrowLeft', 2],
+        ['ArrowLeft', 1],
+        ['Home', 0],
+        ['End', 2],
+      ]) {
+        assert.ok(press(name), name + ' is the strip\u2019s');
+        assert.strictEqual(win.document.activeElement, tabs[to], name);
+        assertTabPicked(win, tabs[to]);
+      }
+      assert.strictEqual(
+        win.localStorage.getItem(TK + sectionId),
+        lastTabId,
+        'a pick from the keyboard persists too',
+      );
+      // Any other key, and an arrow that is a browser shortcut, are
+      // not.
+      for (const [name, extra] of [
+        ['Enter'],
+        ['ArrowLeft', {altKey: true}],
+        ['ArrowRight', {ctrlKey: true}],
+        ['Home', {metaKey: true}],
+      ]) {
+        assert.ok(!press(name, extra), name + ' is left alone');
+        assertTabPicked(win, tabs[2]);
+      }
     }
   });
 
@@ -405,12 +424,14 @@ async function main() {
     const {win} = makePage({bodyHeight: 200});
     const r = resizerAfter(el(win, 'meta-explorer'));
     const HK = 'kiss-meta-section-h:meta-explorer';
+    const grid = el(win, 'meta-launcher');
     const tree = el(win, 'explorer-tree');
     const scmBody = el(win, 'scm-body');
     assertResizer(r, 'handle');
+    // The pane the section opens on is the Apps grid.
     key(win, r, 'ArrowDown');
     assert.strictEqual(win.localStorage.getItem(HK), '216');
-    assert.strictEqual(bodyLayout(tree), '216px');
+    assert.strictEqual(bodyLayout(grid), '216px');
     // The body of the Source Control pane takes the height over with
     // the tab, and is the one the separator moves from then on, by
     // the keyboard and by a drag.

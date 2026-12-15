@@ -227,7 +227,8 @@ class TestViewerStatusNewerRun(TestCase):
         self.assertEqual(len(running), 1)
         self.assertEqual(running[0].get("startTs"), 7)
         # A viewer catching up on a run already going is marked so the
-        # chat page does not take it for a run starting (showChatForRun).
+        # chat page does not take it for a run starting
+        # (showMetaSectionsForRun).
         self.assertIs(running[0].get("attached"), True)
         self.assertFalse(
             any(e.get("running") is False for e in self._statuses(viewer)),

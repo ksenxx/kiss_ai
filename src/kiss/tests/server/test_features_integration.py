@@ -59,8 +59,7 @@ def _live_settings_sheet(tmp_path: Path) -> Iterator[Page]:
                 goto_retrying_network_change(page, url, wait_until="domcontentloaded")
                 page.wait_for_selector("#more-btn", state="attached")
                 page.wait_for_timeout(200)
-                page.click("#more-btn")
-                page.click("#settings-btn")
+                page.click("#settings-row")
                 page.wait_for_selector("#settings-panel.open", state="attached")
                 yield page
             finally:
@@ -350,8 +349,7 @@ class TestChromeBridgeToggle:
                 page.keyboard.press("Enter")
                 page.wait_for_function(f"!({settings_open})()")
                 assert help_panel.evaluate("help => help.hidden")
-                page.click("#more-btn")
-                page.click("#settings-btn")
+                page.click("#settings-row")
                 page.wait_for_selector("#settings-panel.open", state="attached")
                 expect(help_panel).to_be_hidden()
                 assert help_button.get_attribute("aria-expanded") == "false"
@@ -363,8 +361,7 @@ class TestChromeBridgeToggle:
                 page.uncheck("#cfg-chrome-bridge")
                 page.click("#settings-panel-close")
                 page.wait_for_function(f"!({settings_open})()")
-                page.click("#more-btn")
-                page.click("#settings-btn")
+                page.click("#settings-row")
                 page.wait_for_selector("#settings-panel.open", state="attached")
                 assert not page.is_checked("#cfg-chrome-bridge")
                 deadline = time.monotonic() + 30

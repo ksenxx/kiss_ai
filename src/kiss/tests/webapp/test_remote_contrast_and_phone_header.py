@@ -46,7 +46,7 @@ from playwright.sync_api import Page, sync_playwright
 from kiss.server.web_server import _HIGH_CONTRAST_VARS_CSS, _build_html
 from kiss.tests.conftest import goto_retrying_network_change
 from kiss.tests.webapp.test_codex_task_panel_style import _start_live_server
-from kiss.tests.webapp.test_content_pane_drawer import (
+from kiss.tests.webapp.test_pane_layout import (
     _CHEVRONS_JS,
     _assert_chevrons_follow_the_names,
 )
@@ -133,8 +133,9 @@ _ROWS_JS = """() => {
     const r = document.getElementById(id).getBoundingClientRect();
     return {top: r.top, bottom: r.bottom, height: r.height};
   };
+  const grip = document.querySelector('.pane-grip[data-pane="chat"]').getBoundingClientRect();
   return {tabs: box('tab-bar'), header: box('chat-header'), app: box('app'),
-          viewport: window.innerHeight};
+          grip: [grip.top, grip.bottom], viewport: window.innerHeight};
 }"""
 
 # One Bash call and one Edit call with their cards opened (the coloured
@@ -394,6 +395,8 @@ def test_live_contrast_toggle_and_phone_header(tmp_path: Path) -> None:
     assert phone_rows["tabs"]["height"] > 0, phone_rows
     assert phone_rows["tabs"]["top"] == phone_rows["header"]["bottom"], phone_rows
     assert phone_rows["app"]["bottom"] == phone_rows["viewport"] == 844, phone_rows
-    # A wide window has the same two rows, against its top edge.
-    assert wide_rows["header"]["top"] == wide_rows["app"]["top"] == 0, wide_rows
+    # A wide window has the same two rows under the grip of the chat
+    # pane, which lies against the window's top edge.
+    assert wide_rows["grip"][0] == wide_rows["app"]["top"] == 0, wide_rows
+    assert wide_rows["header"]["top"] == wide_rows["grip"][1] > 0, wide_rows
     assert wide_rows["tabs"]["top"] == wide_rows["header"]["bottom"], wide_rows

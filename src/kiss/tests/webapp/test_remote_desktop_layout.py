@@ -48,12 +48,15 @@ DESKTOP_WIDTHS = (900, 1000, 1280, 1440, 1920)
 
 # --sidebar-min-w / --chat-min-w from remote-codex.css: the sliver a
 # drag may collapse the history panel down to, and the chat width the
-# panel may never eat into.
+# panel may never eat into.  The handle of each docked panel is a
+# column of its own between the panel and the chat, this wide
+# (PANE_HANDLE_W in main.js).
 SLIVER_W = 10
 MIN_CHAT_W = 360
+HANDLE_W = 5
 
-# The docked panel's default share of the browser window
-# (--sidebar-default-w: 20vw, mirrored by sidebarDefaultW in main.js).
+# The docked panel's default share of the browser window (main.js: a
+# panel the user gave no width takes a fifth of the window).
 PANEL_FRACTION = 0.2
 
 # main.js only reveals #app once the websocket handshake succeeds,
@@ -67,6 +70,9 @@ _PREPARE_JS = """
   const style = document.createElement('style');
   style.textContent = `
     #app { display: flex !important; }
+    @media (width >= 900px) {
+      body.remote-chat.remote-desktop #app { display: grid !important; }
+    }
     #kiss-server-loading { display: none !important; }
     #auth-modal { display: none !important; }
   `;
@@ -77,15 +83,15 @@ _PREPARE_JS = """
 _LAYOUT_JS = """
 () => {
   const sidebar = document.getElementById('sidebar');
-  const app = document.getElementById('app');
+  const chat = document.getElementById('output');
   const sb = sidebar.getBoundingClientRect();
-  const ar = app.getBoundingClientRect();
+  const cr = chat.getBoundingClientRect();
   return {
     open: sidebar.classList.contains('open'),
     sidebarRight: sb.right,
     sidebarWidth: sb.width,
-    appLeft: ar.left,
-    appWidth: ar.width,
+    chatLeft: cr.left,
+    chatWidth: cr.width,
   };
 }
 """
@@ -129,12 +135,14 @@ def browser() -> Iterator[Browser]:
 
 
 def _drag_resizer_to(page: Page, x: float) -> None:
-    """Drag the history panel's resize handle to viewport position ``x``."""
+    """Drag the history panel's resize handle, whose left edge is the
+    panel's right edge, as far as puts that edge at viewport ``x``."""
     box = page.locator("#sidebar-resizer").bounding_box()
     assert box is not None
-    page.mouse.move(box["x"] + box["width"] / 2, box["y"] + 200)
+    start = box["x"] + box["width"] / 2
+    page.mouse.move(start, box["y"] + 200)
     page.mouse.down()
-    page.mouse.move(x, box["y"] + 200, steps=8)
+    page.mouse.move(start + x - box["x"], box["y"] + 200, steps=8)
     page.mouse.up()
 
 
@@ -165,8 +173,8 @@ def test_history_panel_takes_one_fifth_of_the_window(
             f"the history panel must take one fifth of the {width}px "
             f"window, got {layout['sidebarWidth']}px"
         )
-        assert layout["appLeft"] == pytest.approx(
-            layout["sidebarWidth"], abs=1,
+        assert layout["chatLeft"] == pytest.approx(
+            layout["sidebarWidth"] + HANDLE_W, abs=1,
         ), layout
     finally:
         page.close()
@@ -214,14 +222,14 @@ def test_widened_panel_never_crushes_the_chat(
         # The ACTUAL chat column (between the two docked panels) keeps
         # its minimum: the drag cap must reserve the right-hand
         # task-info panel's fifth of the window too.
-        assert wide["appWidth"] >= MIN_CHAT_W - 1, wide
+        assert wide["chatWidth"] >= MIN_CHAT_W - 1, wide
 
         page.set_viewport_size({"width": 900, "height": 900})
         page.wait_for_timeout(400)
         narrow = page.evaluate(_LAYOUT_JS)
-        assert narrow["appWidth"] >= MIN_CHAT_W - 1, (
+        assert narrow["chatWidth"] >= MIN_CHAT_W - 1, (
             "after shrinking the window the chat must keep at least "
-            f"{MIN_CHAT_W}px, but it is {narrow['appWidth']}px wide "
+            f"{MIN_CHAT_W}px, but it is {narrow['chatWidth']}px wide "
             f"(panel {narrow['sidebarWidth']}px of 900px)"
         )
     finally:
@@ -240,7 +248,7 @@ def test_burger_hidden_and_panel_permanently_docked(
         docked = page.evaluate(_LAYOUT_JS)
         assert docked["open"] is True
         assert docked["sidebarRight"] > 0, docked
-        assert docked["appLeft"] == pytest.approx(docked["sidebarWidth"]), docked
+        assert docked["chatLeft"] == pytest.approx(docked["sidebarWidth"] + HANDLE_W), docked
 
         assert page.locator("#menu-btn").is_hidden(), (
             "the burger only toggled the docked panel; on desktop the "
@@ -250,14 +258,22 @@ def test_burger_hidden_and_panel_permanently_docked(
             "without the burger there would be no way to reopen a panel "
             "dismissed by the drawer close button, so it must be gone too"
         )
+        assert page.locator("#sidebar-overlay").is_hidden(), (
+            "a docked panel lies over nothing, so nothing is dimmed behind it"
+        )
+        # The docked panes have their handles (one for each side panel)
+        # and their grips (the two panels' and the chat's).
+        assert page.locator(".pane-handle:visible").count() == 2
+        assert page.locator(".pane-grip:visible").count() == 3
 
         # Below the 900px breakpoint the panel is a drawer again, so
-        # both controls come back.
+        # both controls come back, and the handles and grips go.
         page.set_viewport_size({"width": 420, "height": 900})
         page.wait_for_selector("#menu-btn", state="visible")
         page.wait_for_function(
             "() => !document.body.classList.contains('remote-desktop')"
         )
+        assert page.locator(".pane-handle:visible, .pane-grip:visible").count() == 0
     finally:
         page.close()
 
@@ -279,27 +295,28 @@ def test_panel_can_grow_beyond_the_old_default_cap(
         maxed = page.evaluate(_LAYOUT_JS)
         # Fully right stops where the chat keeps MIN_CHAT_W between the
         # history panel and the right task-info panel (a fifth of the
-        # window): 1920 * 0.8 - 360.
+        # window), each behind its handle: 1920 * 0.8 - 360 - 2 * 5.
         assert maxed["sidebarWidth"] == pytest.approx(
-            1920 * (1 - PANEL_FRACTION) - MIN_CHAT_W, abs=2
+            1920 * (1 - PANEL_FRACTION) - MIN_CHAT_W - 2 * HANDLE_W, abs=2
         ), (
             "dragging fully right must stop where the chat keeps its "
             f"minimum width, got {maxed['sidebarWidth']}px"
         )
-        assert maxed["appWidth"] >= MIN_CHAT_W - 1, maxed
+        assert maxed["chatWidth"] >= MIN_CHAT_W - 1, maxed
     finally:
         page.close()
 
 
-# The open settings panel, the chat pane it is a row of (#app is the
-# column between the two docked panels) and the row of its action
-# buttons, which is as wide as the column the form is laid out in.
+# The open settings panel, the chat pane it is a row of (measured by
+# the transcript, the column between the two docked panels) and the
+# row of its action buttons, which is as wide as the column the form
+# is laid out in.
 _SETTINGS_WIDTHS_JS = """
 () => {
   const width = el => el.getBoundingClientRect().width;
   return {
     panel: width(document.getElementById('settings-panel')),
-    chat: width(document.getElementById('app')),
+    chat: width(document.getElementById('output')),
     form: width(document.getElementById('cfg-update-btn').closest('.config-update-row')),
   };
 }
@@ -315,7 +332,7 @@ def test_settings_form_is_narrow_on_desktop(
     """The settings panel spans the chat pane; its form stays narrow on a wide window."""
     page = _open_desktop_page(browser, remote_url, width)
     try:
-        page.click("#settings-btn")
+        page.click("#settings-row")
         page.wait_for_selector("#settings-panel.open", state="visible")
         widths = page.evaluate(_SETTINGS_WIDTHS_JS)
         assert widths["panel"] == pytest.approx(widths["chat"], abs=1), (

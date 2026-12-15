@@ -402,57 +402,6 @@ def test_codex_rounded_panels() -> None:
     ), "drawer surface must be sideBar.background (dark #151515)"
 
 
-def test_desktop_media_query_docks_sidebar() -> None:
-    """A min-width:900px block docks the OPEN history sidebar on the
-    left (transform:none, --sidebar-w column, overlay hidden) and clears
-    #app only while the sidebar is open, so the burger really hides it.
-    """
-    css = _read_codex_css()
-    m = re.search(
-        r"@media \((?:min-width: 900px|width >= 900px)\)\s*\{(.*)\}\s*$",
-        css,
-        flags=re.S,
-    )
-    assert m, "@media (min-width: 900px) desktop block missing"
-    block = m.group(1)
-    sidebar = re.search(
-        r"body\.remote-chat\.remote-desktop #sidebar\.open\s*\{([^}]*)\}",
-        block,
-    )
-    assert sidebar, "docked #sidebar.open rule missing from desktop block"
-    assert "transform: none" in sidebar.group(1)
-    assert "width: var(--sidebar-w," in sidebar.group(1), (
-        "sidebar width must be driven by the --sidebar-w variable"
-    )
-    assert not re.search(
-        r"body\.remote-chat\.remote-desktop #sidebar\s*\{", block
-    ), "the docked rules must require #sidebar.open, else the burger cannot hide it"
-    # The rule may group further overlays (e.g. #meta-overlay) into
-    # the same declaration block.
-    overlay = re.search(
-        r"body\.remote-chat\.remote-desktop #sidebar-overlay"
-        r"[^{}]*\{([^}]*)\}",
-        block,
-    )
-    assert overlay and "display: none" in overlay.group(1), (
-        "the dark overlay must be hidden while docked"
-    )
-    hidden_app = re.search(
-        r"body\.remote-chat\.remote-desktop #app\s*\{([^}]*)\}", block
-    )
-    assert hidden_app and "margin-left: 0" in hidden_app.group(1), (
-        "#app must reclaim the full width once the sidebar is hidden"
-    )
-    app = re.search(
-        r"body\.remote-chat\.remote-desktop:has\(#sidebar\.open\) #app"
-        r"\s*\{([^}]*)\}",
-        block,
-    )
-    assert app and "margin-left: var(--sidebar-w," in app.group(1), (
-        "#app must clear the docked sidebar via the SAME width variable"
-    )
-
-
 def test_no_decorative_color_tokens_in_codex_css() -> None:
     """remote-codex.css must stay neutral: main.css's decorative color
     variables may not COLOR anything.  They may appear only on the
@@ -522,7 +471,7 @@ def test_main_js_remote_desktop_wiring() -> None:
 
 
 def test_sidebar_resizer_in_chat_html() -> None:
-    """chat.html ships an accessible resize handle inside #sidebar."""
+    """chat.html ships an accessible resize handle for the history panel."""
     html = CHAT_HTML.read_text(encoding="utf-8")
     m = re.search(r"<div id=\"sidebar-resizer\"[^>]*>", html)
     assert m, "#sidebar-resizer handle missing from chat.html"
@@ -530,92 +479,6 @@ def test_sidebar_resizer_in_chat_html() -> None:
     assert 'role="separator"' in tag
     assert 'aria-orientation="vertical"' in tag
     assert 'tabindex="0"' in tag
-
-
-def test_sidebar_resizer_css() -> None:
-    """The handle is hidden by default and becomes a col-resize strip
-    on the docked desktop sidebar; drags disable text selection."""
-    css = _read_codex_css()
-    hidden = re.search(
-        r"body\.remote-chat #sidebar-resizer\s*\{([^}]*)\}", css
-    )
-    assert hidden and "display: none" in hidden.group(1), (
-        "resizer must be hidden outside the desktop dock"
-    )
-    resizing = re.search(
-        r"body\.remote-chat\.sidebar-resizing\s*\{([^}]*)\}", css
-    )
-    assert resizing and "user-select: none" in resizing.group(1), (
-        "text selection must be disabled while dragging"
-    )
-    m = re.search(
-        r"@media \((?:min-width: 900px|width >= 900px)\)\s*\{(.*)\}\s*$",
-        css,
-        flags=re.S,
-    )
-    assert m
-    desktop = re.search(
-        r"body\.remote-chat\.remote-desktop #sidebar\.open #sidebar-resizer"
-        r"\s*\{([^}]*)\}",
-        m.group(1),
-    )
-    assert desktop, "desktop resizer rule missing from the media block"
-    rule = desktop.group(1)
-    assert "display: block" in rule
-    assert "cursor: col-resize" in rule
-    assert "touch-action: none" in rule
-
-
-def test_main_js_sidebar_resize_wiring() -> None:
-    """main.js wires the resizer: pointer capture drag, persistence,
-    pointercancel handling, all driven through --sidebar-w."""
-    js = (MEDIA_DIR / "main.js").read_text(encoding="utf-8")
-    assert "sidebar-resizer" in js
-    assert "kiss-sidebar-w" in js
-    assert "--sidebar-w" in js
-    assert "setPointerCapture" in js
-    assert "pointercancel" in js
-
-
-def test_sidebar_default_width_is_one_fifth_of_the_window() -> None:
-    """The docked sidebar (and #app's margin) share one width fallback,
-    whose default is one fifth of the browser window (20vw)."""
-    css = _read_codex_css()
-    variables = re.search(r"body\.remote-chat\s*\{([^}]*)\}", css)
-    assert variables, "body.remote-chat variable block missing"
-    assert "--sidebar-min-w: 10px" in variables.group(1), (
-        "a drag must still be able to collapse the panel to a sliver"
-    )
-    assert "--chat-min-w:" in variables.group(1), (
-        "a chat-width floor is needed so a wide panel cannot crush the chat"
-    )
-    assert re.search(
-        r"--sidebar-default-w:\s*20vw",
-        variables.group(1),
-    ), "the default width must be one fifth of the browser window (20vw)"
-    m = re.search(
-        r"@media \((?:min-width: 900px|width >= 900px)\)\s*\{(.*)\}\s*$",
-        css,
-        flags=re.S,
-    )
-    assert m, "@media (min-width: 900px) desktop block missing"
-    block = m.group(1)
-    fallback = "var(--sidebar-w, var(--sidebar-default-w))"
-    sidebar = re.search(
-        r"body\.remote-chat\.remote-desktop #sidebar\.open\s*\{([^}]*)\}",
-        block,
-    )
-    assert sidebar and f"width: {fallback}" in sidebar.group(1), (
-        "the docked sidebar must size itself from --sidebar-default-w"
-    )
-    app = re.search(
-        r"body\.remote-chat\.remote-desktop:has\(#sidebar\.open\) #app"
-        r"\s*\{([^}]*)\}",
-        block,
-    )
-    assert app and f"margin-left: {fallback}" in app.group(1), (
-        "#app must clear the sidebar via the SAME width fallback"
-    )
 
 
 def test_chat_column_spans_full_width() -> None:
@@ -645,20 +508,6 @@ def test_chat_column_spans_full_width() -> None:
         "the composer must not be a centered narrow column"
     )
     assert "768px" not in composer.group(1)
-
-
-def test_main_js_reads_its_bounds_from_the_stylesheet() -> None:
-    """main.js seeds the resize default from one fifth of the window
-    width and takes its bounds from remote-codex.css, so each bound
-    lives in exactly one place."""
-    js = (MEDIA_DIR / "main.js").read_text(encoding="utf-8")
-    assert "window.innerWidth * 0.2" in js, (
-        "the resize default must be one fifth of the window width"
-    )
-    for name in ("--sidebar-min-w", "--chat-min-w"):
-        assert f"cssPxVar('{name}'" in js, (
-            f"{name} must be read from the stylesheet, not duplicated"
-        )
 
 
 @pytest.mark.timeout(120)

@@ -102,9 +102,15 @@ class _FinishingModel(BaseHTTPRequestHandler):
     the second one, is answered after ``hold_sub_agent`` seconds, or
     once ``released`` is set, so a viewer can attach while it runs);
     the counter and the models asked for (``asked``) are per test.
+    With ``question`` set, the next answer to an agent that has the
+    tool is an ``ask_user_question`` of that question instead, once: the
+    one after it is a ``finish``.  An agent without the tool (the one
+    that writes a task's update for a page that shows the task, and
+    calls beside the task's own) is answered as ever.
     """
 
     parallel_on_first_call = False
+    question = ""
     hold_sub_agent = 2.0
     released = threading.Event()
     calls = 0
@@ -115,13 +121,22 @@ class _FinishingModel(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         body = self.rfile.read(int(self.headers.get("Content-Length", 0) or 0))
-        _FinishingModel.asked.append(json.loads(body)["model"])
+        request = json.loads(body)
+        _FinishingModel.asked.append(request["model"])
         _FinishingModel.calls += 1
         if _FinishingModel.parallel_on_first_call and _FinishingModel.calls == 1:
             function = {
                 "name": "run_parallel",
                 "arguments": json.dumps({"tasks": json.dumps(["Say hi from the sub-agent"])}),
             }
+        elif _FinishingModel.question and any(
+            tool["function"]["name"] == "ask_user_question" for tool in request.get("tools", [])
+        ):
+            function = {
+                "name": "ask_user_question",
+                "arguments": json.dumps({"question": _FinishingModel.question}),
+            }
+            _FinishingModel.question = ""
         else:
             if _FinishingModel.parallel_on_first_call and _FinishingModel.calls == 2:
                 _FinishingModel.released.wait(_FinishingModel.hold_sub_agent)
@@ -255,6 +270,7 @@ class RemoteTabsHarness(IsolatedAsyncioTestCase):
         mach.save_machines([])
         self.addCleanup(mach.save_machines, [])
         _FinishingModel.parallel_on_first_call = False
+        _FinishingModel.question = ""
         _FinishingModel.hold_sub_agent = 2.0
         _FinishingModel.released = threading.Event()
         _FinishingModel.calls = 0

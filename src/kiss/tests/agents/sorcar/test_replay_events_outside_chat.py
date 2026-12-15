@@ -57,6 +57,7 @@ from kiss.agents.sorcar.persistence import (
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 from kiss.core import tool_interrupt
 from kiss.core.file_lock import lock_exclusive
+from kiss.server.json_printer import with_synthesized_events
 from kiss.tests.conftest import is_root
 
 _SYNTHESIS_CODE = ChatSorcarAgent._persist_replay_events_if_missing.__code__
@@ -427,6 +428,15 @@ class TestReplayEventsOutsideChat:
         assert th._journal_failed_events([(charged, totals, time.time(), origin)], 4) == []
         texts = [e.get("text") for e in _replayed_events(recorded)]
         assert texts == ["recorded prompt", "recorded result"]
+        # The recorded result carries no cost and the stub that did is gone: the reopened
+        # chat still ends on the totals of the task's row (cost audit 2026-12-15).
+        th._save_task_extra(
+            {"cost": 0.75, "tokens": 25, "steps": 3, "endTs": 1_000}, task_id=recorded,
+        )
+        session = _load_chat_events_by_task_id(recorded)
+        assert session is not None
+        replay = with_synthesized_events(_replayed_events(recorded), session)
+        assert replay[-1] == th.usage_totals_event(recorded, 25, 0.75, 3)
         kinds = [e.get("type") for e in _replayed_events(charged)]
         assert kinds == ["prompt", "result", "usage_info"]
         assert th._delete_task(charged) == 1

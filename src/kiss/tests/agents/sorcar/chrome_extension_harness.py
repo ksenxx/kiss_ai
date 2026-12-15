@@ -47,6 +47,9 @@ from websockets.sync.client import connect
 BACKGROUND_JS = (
     Path(__file__).parents[3] / "agents" / "sorcar" / "chrome_extension" / "background.js"
 )
+# The file in its profile dir that a browser writes its log to: among a few lines, why an
+# extension did not load and the error of a service worker that does not parse.
+CHROMIUM_LOG = "chrome_debug.log"
 # Pages of the browser itself.  A toolbar click sent to one of them (a component
 # extension's background page counts as a tab) ends the browser.
 _BROWSER_PAGES = ("chrome://", "chrome-extension://")
@@ -77,7 +80,8 @@ def start_chromium(binary: str, profile: Path, extension: Path) -> subprocess.Po
 
     A new profile gets Developer mode switched on, as the profile of a
     user who loaded an unpacked extension has it: Chrome reloads such an
-    extension in that mode only.
+    extension in that mode only.  The browser logs to :data:`CHROMIUM_LOG`
+    in *profile*.
     """
     preferences = profile / "Default" / "Preferences"
     if not preferences.exists():
@@ -88,6 +92,8 @@ def start_chromium(binary: str, profile: Path, extension: Path) -> subprocess.Po
             binary,
             *_FLAGS,
             f"--user-data-dir={profile}",
+            "--enable-logging",
+            f"--log-file={profile / CHROMIUM_LOG}",
             f"--load-extension={extension}",
             "about:blank",
         ],
@@ -318,6 +324,7 @@ class ExtensionChromium:
         self._page_counts = [0] * len(self._source)
         self._functions: dict[str, tuple[int, int]] = {}  # the worker's, by name
         self._sessions: dict[str, dict[str, Any]] = {}
+        self._ended: set[str] = set()  # the sessions of targets whose process has ended
         self._sessions_lock = threading.Lock()
         self._script_sources: dict[tuple[str, str], str] = {}
         self._worker_started = threading.Event()
@@ -566,17 +573,17 @@ class ExtensionChromium:
         test calls this before it closes a tab or navigates one away.
         """
         with self._sessions_lock:
-            sessions = dict(self._sessions)
+            sessions = {s: info for s, info in self._sessions.items() if s not in self._ended}
         pages: dict[str, list[str]] = {}  # processes (V8 isolates) and their sessions
         for session, info in sessions.items():
             try:
                 if self._is_worker(info):
                     self._collect_worker(session)
                 elif info["type"] == "page":
-                    isolate = self._cdp.call("Runtime.getIsolateId", session=session, timeout=5)
+                    isolate = self._answer("Runtime.getIsolateId", session)
                     pages.setdefault(isolate["id"], []).append(session)
-            except (RuntimeError, TimeoutError):
-                continue  # the target went away, or is a worker Chrome has stopped
+            except RuntimeError:
+                continue  # the target went away, or its process ended
         for isolate_id, members in pages.items():
             self._collect_pages(isolate_id, members)
 
@@ -624,11 +631,17 @@ class ExtensionChromium:
             self._measure(session, info["type"])
             if self._is_worker(info):
                 self._worker_started.set()
+        elif message.get("method") == "Inspector.targetCrashed":
+            # A worker Chrome ended, a page that crashed: the target stays, and no
+            # process answers for it until Chrome starts one.
+            with self._sessions_lock:
+                self._ended.add(message["sessionId"])
         elif message.get("method") == "Inspector.targetReloadedAfterCrash":
             # A worker Chrome started again after it had ended, a page loaded again
             # after a crash: the same target in a new process, which waits like a
             # new one and is announced by no attachedToTarget.
             with self._sessions_lock:
+                self._ended.discard(message["sessionId"])
                 info = self._sessions.get(message["sessionId"])
             if info is not None:
                 self._measure(message["sessionId"], info["type"])
@@ -637,6 +650,7 @@ class ExtensionChromium:
         elif message.get("method") == "Target.detachedFromTarget":
             with self._sessions_lock:
                 self._sessions.pop(params["sessionId"], None)
+                self._ended.discard(params["sessionId"])
 
     def _measure(self, session: str, kind: str) -> None:
         """Start the coverage of the process *session* is attached to, then let it run."""
@@ -729,8 +743,34 @@ class ExtensionChromium:
             f"{json.dumps(self.extension_id)}, {json.dumps(enabled)}, done))",
         )
 
+    def _answer(
+        self, method: str, session: str, params: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """The answer of the process behind *session* to *method*, however long it takes.
+
+        What a process ran is read from it once: an answer given up on is
+        code that no test seems to have run.  On a loaded machine a page
+        took more than five seconds over one, so the wait ends with the
+        answer or with the process; a live target that has not answered
+        in two minutes fails the test.
+
+        Raises:
+            RuntimeError: the target went away or its process ended, as a
+                closed tab's, a crashed page's and a stopped worker's do.
+        """
+        reply = self._cdp.post(method, params, session)
+        deadline = time.monotonic() + 120
+        while True:
+            try:
+                return reply.result(0.1)
+            except TimeoutError:
+                with self._sessions_lock:
+                    if session not in self._sessions or session in self._ended:
+                        raise RuntimeError(f"no process is left to answer {method}") from None
+                assert time.monotonic() < deadline, f"a live target never answered {method}"
+
     def _collect_worker(self, session: str) -> None:
-        taken = self._cdp.call("Profiler.takePreciseCoverage", session=session, timeout=5)
+        taken = self._answer("Profiler.takePreciseCoverage", session)
         for script in taken["result"]:
             # The worker's own file, whatever build names it (what a test
             # evaluates in the worker has no URL).
@@ -751,8 +791,8 @@ class ExtensionChromium:
         its text tells which of the extension's page code it holds.
         """
         try:
-            taken = self._cdp.call("Profiler.takePreciseCoverage", session=sessions[0], timeout=5)
-        except (RuntimeError, TimeoutError):
+            taken = self._answer("Profiler.takePreciseCoverage", sessions[0])
+        except RuntimeError:
             return
         for script in taken["result"]:
             if script["url"]:
@@ -775,10 +815,10 @@ class ExtensionChromium:
             self._script_sources[key] = ""
             for session in sessions:
                 try:
-                    reply = self._cdp.call(
-                        "Debugger.getScriptSource", {"scriptId": script_id}, session, timeout=5
+                    reply = self._answer(
+                        "Debugger.getScriptSource", session, {"scriptId": script_id}
                     )
-                except (RuntimeError, TimeoutError):
+                except RuntimeError:
                     continue
                 self._script_sources[key] = reply["scriptSource"]
                 break

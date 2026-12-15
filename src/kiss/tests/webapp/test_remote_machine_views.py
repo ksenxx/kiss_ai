@@ -106,13 +106,8 @@ def _open(browser: Browser, harness: ExplorerHarness) -> Page:
         ".some(o => o.value === 'box')",
         timeout=20000,
     )
-    # The task-info panel (Explorer and Source Control) may have slid
-    # behind its drawer on the desktop layout: bring it back.
-    if page.evaluate("document.body.classList.contains('meta-hidden')"):
-        page.click("#meta-drawer")
-        page.wait_for_function(
-            "() => !document.body.classList.contains('meta-hidden')", timeout=5000,
-        )
+    # The page opens on the Apps tab of the workspace section: the
+    # Explorer lists its folders once its own tab is picked.
     _show(page, "explorer")
     page.wait_for_selector(".explorer-row.is-file", state="attached", timeout=15000)
     return page

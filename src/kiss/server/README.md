@@ -712,7 +712,22 @@ whose chat is in one reads the project's settings before
 (`projects.CONFIG_KEYS`) and any variable of
 the key store (`API_KEY_ENV_VARS`); it stores only what differs from
 the product's settings (`projects.settings_overrides`), so the rest
-keeps following them.  The task runner resolves them once the run
+keeps following them.  It also keeps, for the page, what the "Sounds"
+and "Notifications" groups of its panel say of its chats, which no
+run reads (`projects._page_preferences`): a bool for each box
+(`send_sound`, `finish_sound` and the older `victory_sound`, the one
+box there was for both, which a page reads for each of the two the
+project does not name and replaces by them when the project is saved;
+`notify_finished`, `notify_question`, `notify_desktop`), the id of a
+clip for `send_sound_choice` and `finish_sound_choice` (1 to 32
+characters of `a-z`, `0-9` and `-`) and a whole number from 0 to 100
+for `sound_volume`, each stored as sent and left out when it is
+anything else.  The page sends one only where the project's choice
+differs from that of the browser it is saved in (`media/projects.js`
+`collectSettings`), so a project without a choice follows each
+browser's (how the page uses them is under `run()`'s `cron_job`
+argument below).  The task runner resolves the project's settings
+once the run
 knows its chat (`TaskRunner._enter_project`, after `_apply_sea` has
 written the SEA's settings on the command), so a `run()` argument, a
 `run_agent` option and a SEA's `settings()` win over the project, and
@@ -893,7 +908,13 @@ through `daemon_client.outcome_of`, one recovery `resumeSession` on a
 connection of its own, with 10 s for the whole round,
 `daemon_client._OUTCOME_SECONDS`, and a job asked about at most every
 5 s, `agent_dispatch._SETTLE_PAUSE_SECONDS`, so a daemon that does not
-answer costs a call those 10 s once), and once the run is over the
+answer costs a call those 10 s once; the question, the charge and the
+record of a job run on a thread of their own,
+`_ask_and_settle_on_a_thread`, so a Stop of the caller ends the tool
+call's wait and not the settlement, where one landing between the
+daemon's answer and the record used to leave the job unsettled, or
+claimed with its reservation lapsed and the rest of its spend charged
+to nobody), and once the run is over the
 caller is charged what it spent since, once and never as a credit,
 the reservation lapses and the job's result is the sub-task's own,
 unread (on 2026-12-13, 49 sub-tasks of two launches that lost their
@@ -1310,7 +1331,12 @@ such as the commit message, the vision model that describes an
 attachment for a model that cannot see — is attributed the same way,
 `sorcar_agent._attribute_sub_usage` and `Model.helper_usage`, each
 keyed per call, so a retry or a stop never
-bills one twice and a session hand-off carries the record along; a
+bills one twice and a session hand-off carries the record along, and
+a helper call that ends after its run billed for the last time (a
+picture still being described when a forced Stop abandoned the call)
+is charged to the run's task all the same, once per key, through the
+run's `late_helper_charge_hook`
+(`SorcarAgent._charge_late_helper_call`); a
 child run on another machine, `machine=<name>`, keeps its row there,
 and what that row spends after the dispatch returned — an `/ask`
 answer, a Task Progress update finishing after it — is fetched from the machine
@@ -1428,10 +1454,20 @@ the same in every status that shows the run, to a viewer and on a
 replay alike.  The page sends it back with a Stop (`runStartTs`): a
 Stop is sent once, and one held back by a dropped connection can
 arrive when the tab runs its next task.  A Stop that names another
-run than the one the tab executes stops nothing; its sender gets
+run than the one the tab shows stops nothing; its sender gets
 `stop_ack` with `accepted: false, stale: true` and the status of the
 run the tab shows (`_cmd_stop`), so its next Stop is for that run.  A
-Stop that names no run stops whatever runs, as before.
+Stop that names no start (a status that carried none, a client other
+than the page) is not refused this way, nor is one that reaches a
+state without a stamp, a sub-agent's
+(`commands._stop_names_another_run`).  A Stop without a run token is
+for the running task the tab shows, if any, which need not be the
+run the tab launched (`_resolve_running_state`): in a tab that views
+a task another tab launched it stops that task, and in a tab resumed
+onto another chat than its own run's it stops that chat's task, or
+nothing when that chat runs none, never the run the tab no longer
+shows.  The stop of a `daemon_client.run` names its run by the run
+token (`taskId`) and stops that run alone, whatever the tab shows.
 `/xxx help` answers with `description()` without
 running anything (and the `<task>` follow-ups typed while
 `description()` ran are run next, see `_end_run_before_loop`
@@ -1543,7 +1579,9 @@ written (`agent_dispatch._machine_name`,
 the sub-task ran does not leave them where the usage sync no longer
 looks.
 
-The Terminal and Browser buttons of a chat bound to a machine open
+The Terminal and Browser tiles of the task-info panel's Apps tab
+(`#terminal-btn` and `#browser-btn`, buttons of the strip under that
+panel until 12-14) open, for a chat bound to a machine,
 the shell, or the page, on that machine (`server.remote_views`): the
 webapp stamps `terminalOpen`/`browserOpen` with `machine`, and
 `RemoteViews` keeps one authenticated stream per machine in use
@@ -2005,11 +2043,11 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   "received" sound for a `task_done` marked `cron`, as for a sub-agent's
   (`subagent`).  The end event also names the run's chat as `chatId`:
   a page finds the chat's project with it, whether or not it holds the
-  launching tab, and that project's own "Play chat finished sound"
+  launching tab, and that project's own "Chat finished"
   setting, when the project has one, decides instead of the
   browser's (the "sent" sound has its own box, "Message sent" in the
-  Settings sheet's "Sounds" subpanel and "Play message sent sound" in
-  a project, and each sound follows its
+  Settings sheet's "Sounds" subpanel as in a project's, and each
+  sound follows its
   own; that subpanel, `media/kissSounds.js` (`window.KissSounds`),
   keeps per browser in `localStorage`, for each of two kinds, whether
   it sounds and which of its clips it plays, each with a preview: a
@@ -2017,7 +2055,72 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   (`kissFinishSound`), the clip chosen under the key with `Choice`
   appended, and one volume for them both (`kissSoundsVolume`); a chat
   sound whose box was never touched still follows the older
-  `kissVictorySound`).  The clips added with the choice are the
+  `kissVictorySound`).  A project has a say on more than the two
+  boxes: the "Sounds" group of its panel also names the clip of each
+  sound and one volume for both, and `KissSounds.play` takes each of
+  the three (whether, which, how loud) from the project where it has
+  a choice of its own and from the browser where it has none (a clip
+  id the page does not list is no choice).  The page also tells its
+  user what a chat did (`main.js` `notifyOfChat`), as the three boxes
+  of the Settings sheet's "Notifications" subpanel say, each kept per
+  browser in `localStorage` as `on` or `off` where the page can use
+  it (a page that cannot read it takes each box as never chosen, and
+  one that cannot write it keeps the choice in memory only): "Notify
+  when a chat finishes" (`kissNotifyFinished`) and "Notify when a chat
+  asks a question" (`kissNotifyQuestion`), both ticked until the user
+  clears them, and "Also notify on the desktop" (`kissDesktopNotices`),
+  clear until the user ticks it.  Each tick of that box, in a
+  project's panel too, has the page ask the browser for its permission
+  to notify (`askDesktopNotices`): a browser that was given an answer
+  repeats it, a request left unanswered is made again by clearing the
+  box and ticking it, and a line under the ticked box says what the
+  browser answered or that it was not told; without the Notification
+  API nothing is asked, and the box of the Settings sheet is disabled.
+  The events told are those the "received"
+  clip is for, whether or not it plays, and a failure: the
+  `task_done` of the
+  user's own task as "Chat finished", or as "Chat failed" when its
+  `success` is false; the `task_error` of such a task, which has no
+  clip, as "Chat failed" (a `task_stopped` and a `task_interrupted`
+  are not told); and a question asked anew (`askUser`) as "Chat asks
+  a question", the first box deciding for an end and the second for
+  a question.  A page that has the tab the event names tells it (an
+  end names the tab that launched its task: the copy of the end sent
+  to a tab that views the task under another id, marked `viewer`, is
+  not told) in two ways, each one per tab, the latest replacing the
+  one before (the notice's id and the notification's tag carry the
+  tab's id, not the chat's): a notice in the top right corner of the
+  window that names the chat, goes away by itself (after 5 s, 6 s for
+  a failure, counted anew once neither the pointer nor the keyboard
+  focus is on it) and
+  has a **Show chat** button, unless that chat is the one on screen
+  (a new question brings its tab forward, so its Question panel is
+  that notice); and, where "Also notify on the desktop" is ticked and
+  the browser allows it, a notification of the system while the
+  window is hidden or without the focus, for the chat on screen too,
+  unless the browser's Web Locks show another page of the app to have
+  the focus (whether or not that page shows a notice; a browser
+  that refuses to say is taken to show none) or another page has
+  claimed the event (below).  A browser that takes no notification
+  from a page (Chrome on Android) shows none.  A project's
+  "Notifications" group decides each of the three boxes for its chats
+  where it has a choice of its own (`chatNoticeChoice`).  A chat
+  whose tasks go to a registered
+  machine is in no project of this daemon: the browser's choices hold
+  for it, whatever project was picked in its tab before the machine,
+  and what a sub-agent asks sounds, and is told, as the project of
+  the chat it works for has it (`main.js` `tabNoticeProject`).  A
+  user who is away from every page of the browser is told of a finish
+  or a question by one of them: the page that is given the Web Lock
+  `kiss-chat-notice:<tab>:<id>` shows the notification of the
+  system and keeps the lock for 10 s (`unlessToldElsewhere`); the id
+  is the daemon's, the same in every page: the `endTs` of the end or
+  the `questionId` of the question.  A page asks for that lock also
+  when the browser would not say which page has the focus.  Without
+  Web Locks, for an event an older daemon sent without the id, or
+  when the browser refuses the lock, nothing is claimed, and each
+  page that meets the conditions above shows the notification.  The
+  clips added with the choice are the
   `media/sound-<kind>-<name>.mp3` files that
   `scripts/make_chat_sounds.py` renders (the kinds are `send` and
   `receive` for a chat finished), and the page is served
@@ -2868,6 +2971,15 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   the timeout the driver was given with it (`WebUseTool._driver_call`):
   a driver that stalls is killed, the pending call fails with its
   usual error and the next call relaunches.
+  A `click` presses a random point near the element's middle that the
+  pointer glided onto, once a hover onto that point, bounded at 5 s,
+  has shown it hittable; a point that is not (the gap between two
+  lines of a wrapped link) falls back to the plain centre click
+  (`WebUseTool._human_click`).  The click is issued once: the check
+  used to be a `trial` click, whose press the driver carries out for
+  real and withholds from the page, and one ended by its timeout in
+  the middle of that press let the page take a click that the tool
+  then issued again.
   Raw input (`mouse.move`, `mouse.wheel`, a key press, typed text),
   which the Playwright protocol gives no timeout, runs behind a
   liveness probe of the page (`_require_responsive_renderer`) and
@@ -3086,7 +3198,13 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   not written over, and the merge's index entries follow them, what
   the user staged besides staying staged; a move that refuses takes
   back the copies git is known to have made, where they still are the
-  ones it made, and when git then cannot publish the
+  ones it made (by git's own stat check and by the device and inode
+  read as the git that made each one returned: git compares no inode
+  on Windows or under `core.checkStat=minimal`, where a file of the
+  same size put in a copy's place within the same second can pass for
+  git's, as one put there before that git returned still can;
+  `git diff-files` may tell either by its contents), and
+  when git then cannot publish the
   index the files are put back as the merge left them: either way the
   partial merge, conflicts included, stays in the tree and the index
   for the user to settle, with a warning in the log (an index that
@@ -3218,8 +3336,11 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   itself ends at that deadline too, a timer shutting its socket down
   wherever the reply is, status line, headers or body, since the
   socket's idle timeout never fires on a peer that trickles a byte at
-  a time, `exec_bridge._Expiry.shut_down`, the failure reading `the
-  reply did not complete within the deadline`; a wait given up before
+  a time, `exec_bridge._Expiry.shut_down`, which on Windows, where a
+  shutdown fails every later read but leaves the one in progress
+  waiting, for the bridge's next bytes or the socket's idle timeout,
+  also cancels that read, the failure reading
+  `the reply did not complete within the deadline`; a wait given up before
   that deadline, by a Stop or by an error, ends the request the same
   way once the kill is posted; a request still waiting for its
   host's name or for its connect is ended first instead,
@@ -4034,8 +4155,15 @@ SEA's own `tool_call_hook` need not restate:
   report of the whole write; `Error: the staged pieces of this write
   were lost or changed before it was published; nothing was
   written.`), into a target that is still a regular file or none
-  (`_REGULAR_OR_NEW`, which an appending store checks before its `>>`
-  too).  A
+  (`_REGULAR_OR_NEW`).  An appending store makes that check before
+  its `>>` too, then opens the target as descriptor 9, read-write (an
+  open that on Linux does not wait for a FIFO's reader; a file that
+  takes no read-write open is opened for appending instead), refuses
+  what it opened unless that is a regular file, in the same words
+  (`_OPENED_REGULAR`: a FIFO put there between the check and the open
+  held a plain `>>` until its reader came), and appends with
+  `>> /dev/fd/9`, a second open that on Linux goes to the file that
+  descriptor holds, without looking the name up again.  A
   store or an edit script that ended with anything but its success
   line (a traceback, a failed payload store) is reported as `Error:
   <that output>` (`docker_tools._failure`), so the rest of a compound
@@ -5397,13 +5525,24 @@ ends after its run — a forced Stop abandoned it — lands neither on
 the spend nor among the calls of the next run that reuses the model,
 and one that ends once that run has replaced the record
 (`Model.reset_conversation`) is logged as `Helper call <key>
-($<cost>) ended after its run: billed to none`; since 2026-12-14 a
+($<cost>) ended after its run: billed to none` unless its own run
+ended the record first and the record does not hold the call yet:
+since 2026-12-14 a
 Sorcar session ends its record at its last billing,
 `KISSAgent._settle_helper_usage` with `Model.end_helper_usage`, and a
 description that ends later is charged to the session's task through
 the run's `late_helper_charge_hook`,
 `SorcarAgent._charge_late_helper_call`, as a side call that returns
-late is) and billed by the
+late is; a call the ended record already holds is one the run
+billed, so a credit repeated for it (the bridge credits a call again
+when a stop interrupts it) takes no late charge, and once the record
+is replaced it is logged as billed to none all the same; a late
+charge that cannot be stored is logged where it is made, as a late
+side call's is (`side-channel spend of task <id> not charged` by the
+daemon's late-charge bridge, `late spend of task <id> not charged`
+by a CLI run), `Helper call <key> ($<cost>) ended after its run and
+was not charged` being logged only when an exception escapes the
+hook) and billed by the
 agent before every limit
 check (`KISSAgent._bill_helper_usage`), so the budget cap covers it;
 the agent's limit check also runs before each description call
@@ -5505,11 +5644,24 @@ state directory (`$KISS_HOME`, else its brand's home), which need
 not be the directory waited on, and exits 1 when it finds none
 there; the installer calls the step as `open_webapp || true`, so no
 failure in it ends the install).  That
-probe is a look and no barrier: a task that starts after an idle
+probe is a barrier as well as a look: `kiss_web_is_idle` runs it with
+`KISS_ACTIVE_TASKS_HOLD=15`, the `holdSeconds` of its query, and a
+daemon that answers with no task in flight admits no new one for
+15 s from that answer (`_cmd_run` refuses the `run` with `An update
+is being installed; wait for the daemon to restart.`), the idle
+verdict and the hold being taken under the one lock a run is
+admitted under (`_active_tabs_holding_runs` in `web_server.py`).  The
+hold is one deadline that each idle answer to a query with a
+positive `holdSeconds` sets anew, that many seconds after the answer
+and 30 s at most (`_MAX_RESTART_HOLD_S`), so a later probe can end
+it sooner as well as later; a query that asks for no hold and an
+answer with a task in flight leave it as it is.  It lapses by itself
+when no restart follows, and an older daemon, which does not read
+`holdSeconds`, holds nothing: there a task that starts after an idle
 answer and still runs when the service is stopped, at least a second
-later, is interrupted by the restart, which only an install the
-daemon starts itself rules out, with the run-admission barrier it
-raises first, below.  The daemon's `_deferred_restart_loop`
+later, is interrupted by the restart.  An install the daemon starts
+itself raises the run-admission barrier first, below.  The daemon's
+`_deferred_restart_loop`
 (`web_server.py`) looks
 for that record every 5 s; with one there, no task in flight and no
 installer of its own still running, it raises the run-admission
@@ -5592,7 +5744,8 @@ SEA's hooks, so a hook author knows what the model reads:
   removes the worktree under every job still running and loses what
   it writes there afterwards.`, since a sub-task inherits its
   caller's worktrees; a second call passes; the daemon is asked
-  first how a sub-task of its own ended that a lost connection left
+  first how a sub-task of its own ended that a lost connection or a
+  Stop the daemon did not confirm left
   running (`agent_dispatch.settle_lost_jobs`: a job at most every
   5 s, never one that ran on another `machine=`), and one it reports
   over is no longer named); `finish` while a
@@ -6910,7 +7063,15 @@ within the 20 s grace, so the task may still be running; `.result`
 carries what it reported so far); and `RunRefusedError` when the
 daemon turns the `run` down with an `error` event of `code:
 "prompt_refused"` (a self-update being installed is the case an API
-client can hit; so is `Cannot start task: the tab limit is
+client can hit, and the same `An update is being installed; wait for
+the daemon to restart.` answers a run that reaches admission,
+whenever it was sent, before the deadline up to which an installer's
+probe has an idle daemon admit no task
+(`AgentServer._restart_hold_until`: each idle answer to an
+`activeTasksQuery` with a positive `holdSeconds`, 15 from
+`install.sh`, sets it anew, that many seconds after the answer and
+at most `web_server._MAX_RESTART_HOLD_S`, 30 s, so a later probe can
+shorten the hold as well as extend it); so is `Cannot start task: the tab limit is
 reached.`, a run whose tab the tab registry would not register
 because `tab_registry._MAX_TABS`, 512, of the owner's are open, the admitted task
 unregistered again before it starts): nothing ran or was spent, so the wait ends at once
@@ -6980,8 +7141,11 @@ not be read or no answer came within
 `timeout`.  `run_agent` asks this way after a sub-task of this daemon
 whose dispatch left it running (`agent_dispatch.settle_lost_jobs`: a
 job at most every 5 s, `_SETTLE_PAUSE_SECONDS`, and it stays as it
-was until the answer is a result; one that ran on another `machine=`
-is not asked after).
+was until the answer is a result; the question, the charge and the
+record of the result run on a thread of their own,
+`_ask_and_settle_on_a_thread`, so a Stop of the calling task ends
+its wait for them, not the settling half-way; one that ran on
+another `machine=` is not asked after).
 
 `cost` is the exact
 figure the daemon's final `result` event carries as `cost_usd` next
@@ -7021,7 +7185,12 @@ by key so a fold retried after a Stop records each once) and a vision
 bridge description made for a model that cannot see (billed into the
 totals by `KISSAgent._bill_helper_usage` and filed under the vision
 model through the run's `helper_charge_hook`,
-`SorcarAgent._file_helper_charge`) — emits no `llm_call`,
+`SorcarAgent._file_helper_charge`; one that ends after the session
+billed for the last time, `KISSAgent._settle_helper_usage`, its
+handler left behind by a forced Stop, is charged once per key as a
+side call that returns late and filed under the vision model too,
+the run's `late_helper_charge_hook`,
+`SorcarAgent._charge_late_helper_call`) — emits no `llm_call`,
 and the `gate_stage` record with `stage` `charge` that each such
 charge leaves, `persistence._record_model_charge` with its `model`,
 `cost_usd` and `tokens`, is summed under that model the same way (a
@@ -7318,8 +7487,8 @@ event of which carries a cost.
   made only, the agent's own most likely value was off by a median
   factor of 2.30 and the corrected one by 1.71, and the corrected range
   held the real time left 80% of the time;
-  it runs on its own schedule while a surface shows
-  the panel or, in Compact mode, the Live card of the transcript, or
+  it runs on its own schedule while a surface has
+  the panel open or, in Compact mode, the Live card in its transcript, or
   waits for the first report of a complex task to go into Compact
   mode (`taskUpdateWanted`, below) — the
   first run with the task's first poll, so from the start of the task
@@ -7356,9 +7525,12 @@ event of which carries a cost.
   for the update with `getTaskUpdate` every `META_INFO_POLL_MS` (5 s)
   while the page is visible, the visible tab's task runs and the
   update is wanted (`taskUpdateWanted` in `media/main.js`: it has a
-  place on screen, `taskUpdateShown` —
-  the right sidebar is open, `metaPanelIsOpen`, whichever of its
-  sections is expanded, or, with Compact mode on, the Live card is in
+  place in the page, `taskUpdateShown` —
+  the right sidebar counts as open, `metaPanelIsOpen` (always in a
+  window at least 900px wide, where it is a pane of its own, even
+  while Expand chat, the chat view filling the window, hides that
+  pane; only with its drawer open in a narrower one), whichever
+  of its sections is expanded, or, with Compact mode on, the Live card is in
   the transcript, sidebar open or not — or its first report is what
   takes the task into Compact mode, `compactSwitchDue`, below, sidebar
   open or not; Compact mode, the check line at
@@ -8467,7 +8639,17 @@ event of which carries a cost.
   instead of hanging for its whole budget on a dead socket; the `getMachines` report is cached for
   `sidebar_panels.MACHINES_STATUS_TTL_SECONDS` (60), or
   `MACHINES_DOWN_TTL_SECONDS` (10) while any machine is unreachable,
-  and the next `getMachines` request after that re-pings them; a
+  counted from the moment its pings began
+  (`sidebar_panels.machines_report`), and the next `getMachines`
+  request after that re-pings them, as does one whose `refresh` is
+  truthy, however fresh the cache, unless a round of pings has begun
+  since its call of `machines_report` was entered (the time is taken
+  there, before the call waits for the lock a running round holds):
+  one that came while a round ran has the machines pinged again
+  rather than taking what that round heard before it, and one that
+  was already waiting when that new round began reuses the cache
+  unless it has expired or the list of registered machines has
+  changed; a
   change of `machines.json`, whichever process wrote it, is seen by
   the daemon's registry watch
   (`RemoteAccessServer._machines_registry_watch`, which takes the
@@ -8501,7 +8683,17 @@ event of which carries a cost.
   longer fanned out to it and opening that chat in another tab displaces
   nothing, and an unbind from another connection, a `closeTab`,
   `newChat` or local-chat resume, lands wholly before or wholly after
-  the publication, never half-way; the `closeTab` the machine is told
+  the publication, never half-way; a `closeTab` that a page sends
+  again with the same `ack` on its new connection, the first not
+  answered, takes its turn after the first delivery
+  (`ServerApi._close_turn`, a turn per tab and `ack`) and, where that
+  one decided the close (`TabRegistry.close_tab_once`) and the
+  registry still remembers the decision (it keeps the last 4,096
+  `ack` tokens of the opens and closes it decided,
+  `tab_registry._MAX_DECIDED_ACKS`), is acknowledged and no more: a
+  `tabs_state` echoes its `ack`, but it ends no binding that another
+  surface made meanwhile, removes no tab opened again and marks none
+  as closed; the `closeTab` the machine is told
   follows the task, resume or deferred replay the stream was still
   sending for the tab, and none of those is sent for it afterwards
   (`RemoteTab.navigation`, `RemoteTab.has`: one that finds the tab
@@ -9072,8 +9264,10 @@ event of which carries a cost.
   `getMachines` (the **Machines** section is on this daemon's registry
   too; since 12-08 the sidebar
   holds six collapsible sections instead of nine: Task Info
-  (`#meta-section-info`), **Explorer · Source Control**
-  (`#meta-explorer`, tabs `#meta-explorer-tab` and `#meta-scm-tab`),
+  (`#meta-section-info`), **Apps · Explorer · Source Control**
+  (`#meta-explorer`, tabs `#meta-launcher-tab`, `#meta-explorer-tab`
+  and `#meta-scm-tab`; titled Explorer · Source Control, without the
+  first of the three, until 12-14),
   **Machines** (`#meta-users`),
   **Skills · Extensions · Plugins**
   (`#meta-skills`, tabs `#meta-skills-tab`, `#meta-extensions-tab` and
@@ -9088,14 +9282,39 @@ event of which carries a cost.
   (`selectMetaTab`, restored by `setupMetaTabs`), ArrowLeft and
   ArrowRight move along the strip and wrap around, Home and End go to
   its ends (`onMetaTabKey`), and an Explorer or Source Control view
-  that is out of sight (the panel hidden, its section collapsed or
-  the other tab picked, `workspaceViewShown`) is marked dirty by task
-  news and reloads the moment it shows instead of at once
-  (`refreshSidebarDataViews`); since 12-12 the app's sheets and
+  that fails `workspaceViewShown` (the panel a closed drawer, which
+  it can be only in a window under 900px wide, `metaPanelIsOpen`,
+  its section collapsed or another tab picked) is marked dirty by task
+  news and reloads the moment it passes that test instead of at once
+  (`refreshSidebarDataViews`); the test reads the panel's state, not
+  what is drawn: from 900px up a view with its tab picked in an
+  expanded section reloads at once even while Expand chat hides the
+  panel; the Apps tab, the first of its strip
+  and so the one on show until another is picked (the Explorer
+  therefore lists the folder when its tab is picked, not at page
+  load), has nothing to load: its pane (`#meta-launcher-pane`) holds
+  a grid (`#meta-launcher`, `.launcher-grid`) of tiles
+  (`.launcher-tile`, an icon over its name), `#terminal-btn`,
+  `#browser-btn` and `#office-btn`, each with the tooltip and the
+  click handler it had as a button of the strip under the panel
+  (`#meta-footer`) until 12-14; the strip keeps `#autocommit-btn` and
+  `#create-pr-btn`; since 12-12 the app's sheets and
   dialogs no longer open as windows over the page (the history's
   date picker and the notices in the window's corner still lie over
   it): the Settings sheet (`#settings-panel`, a
-  `role="region"` under the chat header; turning to the rest of the
+  `role="region"` under the chat header; since 12-14 it is opened,
+  and closed by a second click, by `#settings-row`, the last of the
+  three rows (`.sidebar-nav-row`: `#new-chat-row`, `#projects-row`,
+  `#settings-row`) between the refresh row and the search box of the
+  CHATS panel, `#settings-btn` of the strip under the task-info panel
+  being gone; `#new-chat-row` opens a new chat as `#new-chat-btn`
+  does; on a phone or in a narrow window a click on `#new-chat-row`
+  or on `#settings-row` first closes the CHATS drawer
+  (`closeSidebar`), which would cover what the row opens, and
+  closing the sheet returns the
+  focus to `#settings-row`, to `#menu-btn` where the row went away
+  with its drawer, and to `#new-chat-btn` on a phone
+  (`focusSheetOpener`, `sidebarStandIn`); turning to the rest of the
   page saves what was edited there, as closing it does, but for the
   boxes of a custom-model edit that is open, which wait until that
   edit ends, `onSettingsLeft`, and closing the sheet over such an

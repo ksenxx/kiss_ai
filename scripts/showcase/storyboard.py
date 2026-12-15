@@ -131,6 +131,37 @@ def delegate(film: Film) -> None:
     film.hold(300)
 
 
+def show_view(film: Film, name: str) -> Locator:
+    """Bring the view ``name`` of the right sidebar on show and return it.
+
+    A view is a section of its own (``recommendations``: ``#meta-recommendations``)
+    or a tab of a section (``schedule``: the tab ``#meta-schedule-tab`` of
+    Connectors · Schedule · Spend, with the pane ``#meta-schedule-pane``).  The
+    section is opened if it is folded, and the tab picked if another one is.
+
+    Args:
+        film: The film.
+        name: The view, as its ids name it.
+    """
+    app = film.app
+    tab = app.locator(f"#meta-{name}-tab")
+    tabbed = tab.count() > 0
+    owner = app.locator(".meta-section", has=tab) if tabbed else app.locator(f"#meta-{name}")
+    if owner.locator(".meta-section-toggle").get_attribute("aria-expanded") == "false":
+        film.click(owner.locator(".meta-section-toggle"))
+    if tabbed and tab.get_attribute("aria-selected") == "false":
+        film.click(tab)
+    return app.locator(f"#meta-{name}-pane") if tabbed else owner
+
+
+def close_tabs(film: Film) -> None:
+    """Close the tabs beside the chat, the last one first: their pane goes with the last of them."""
+    closes = film.app.locator("#content-tab-list .content-tab .chat-tab-close")
+    for _ in range(closes.count()):
+        film.click(closes.last)
+        film.hold(100)
+
+
 # True in the chat page once the Browser tab shows a picture of its page.
 BROWSER_PAINTED = "(i => !!i && i.naturalWidth > 0)(document.querySelector('img.browser-frame'))"
 
@@ -138,7 +169,7 @@ BROWSER_PAINTED = "(i => !!i && i.naturalWidth > 0)(document.querySelector('img.
 def browse(film: Film) -> None:
     """The Browser tab beside the chat: the hotel search a sub-agent is on."""
     app = film.app
-    film.click(app.locator("#browser-btn"))
+    film.click(show_view(film, "launcher").locator("#browser-btn"))
     film.settle("!!window.__daemon.content.viewport")
     view = app.evaluate("() => window.__daemon.content.viewport")
     browser = film.page.context.browser
@@ -231,7 +262,7 @@ def settle_painted(film: Film, painted: str) -> None:
 def code(film: Film) -> None:
     """The repository beside the chat: a file in the editor, a commit's diff, a terminal."""
     app = film.app
-    film.click(app.locator("#meta-explorer .meta-section-toggle"))
+    show_view(film, "explorer")
     film.settle("!!document.querySelector('#explorer-tree .explorer-row')")
     for folder in ("storefront", "storefront/checkout"):
         film.click(explorer_row(film, folder))
@@ -239,9 +270,6 @@ def code(film: Film) -> None:
     film.click(explorer_row(film, world.CHECKOUT_FILE))
     settle_painted(film, EDITOR_PAINTED)
     film.hold(1000)
-    # The file's pane took the right sidebar's place: the sidebar is a drawer now.
-    film.click(app.locator("#meta-drawer"))
-    film.hold(300)
     film.click(app.locator("#meta-scm-tab"))
     film.settle("!!document.querySelector('#scm-graph .scm-commit')")
     film.hold(600)
@@ -251,9 +279,7 @@ def code(film: Film) -> None:
     film.click(app.locator(".scm-commit-files .scm-row", has_text="coupons.py").first)
     settle_painted(film, DIFF_PAINTED)
     film.hold(1300)
-    film.click(app.locator("#meta-drawer"))
-    film.hold(300)
-    film.click(app.locator("#terminal-btn"))
+    film.click(show_view(film, "launcher").locator("#terminal-btn"))
     film.settle(TERMINAL_OPEN)
     film.hold(300)
     tab = app.evaluate("() => window.__daemon.content.terminalTab")
@@ -282,28 +308,16 @@ MACHINES = "#chat-machine:has(option:nth-child(2))"
 def view(film: Film, name: str, detail: str, ms: int) -> None:
     """Bring the view ``name`` of the right sidebar on show and rest the pointer on its ``detail``.
 
-    A view is a section of its own (``recommendations``: ``#meta-recommendations``)
-    or a tab of a section (``schedule``: the tab ``#meta-schedule-tab`` of
-    Connectors · Schedule · Spend, with the pane ``#meta-schedule-pane``).  The
-    section is opened if it is folded, and the tab picked if another one is.
-
     Args:
         film: The film.
-        name: The view, as its ids name it.
+        name: The view, as its ids name it (``show_view``).
         detail: What the pointer rests on, a selector inside the view.
         ms: The film time the pointer rests there.
     """
-    app = film.app
-    tab = app.locator(f"#meta-{name}-tab")
-    tabbed = tab.count() > 0
-    owner = app.locator(".meta-section", has=tab) if tabbed else app.locator(f"#meta-{name}")
-    if owner.locator(".meta-section-toggle").get_attribute("aria-expanded") == "false":
-        film.click(owner.locator(".meta-section-toggle"))
-    if tabbed and tab.get_attribute("aria-selected") == "false":
-        film.click(tab)
+    shown = show_view(film, name)
     # The whole view is on show before a tooltip covers part of it.
     film.hold(400)
-    film.point(app.locator(f"#meta-{name}-pane {detail}" if tabbed else f"#meta-{name} {detail}"))
+    film.point(shown.locator(detail))
     film.hold(ms)
 
 
@@ -321,10 +335,9 @@ def machines(film: Film) -> None:
 
 def panels(film: Film) -> None:
     """Jobs in the right sidebar, machines in the chat header, then skills, connectors, spend."""
-    app = film.app
-    # The pane folds away and the sidebar is docked again.
-    film.click(app.locator("#content-pane-hide"))
-    film.hold(300)
+    # Without its tabs their pane goes, and the chat has the room again.
+    close_tabs(film)
+    film.hold(200)
     film.zoom(RIGHT_SIDE, 200)
     schedule, *others = PANELS
     view(film, *schedule)

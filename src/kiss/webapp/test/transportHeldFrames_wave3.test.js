@@ -26,7 +26,7 @@ const {
   WD,
   makeRunner,
   click,
-  showSection,
+  showPane,
   toast,
   toastButton,
   explorerRow,
@@ -224,7 +224,7 @@ async function main() {
         });
       };
       sockets[0].fireMessage({type: 'configData', config: {work_dir: WD}});
-      showSection(win, 'meta-explorer');
+      showPane(win, 'meta-explorer-tab');
       listFolder(sockets[0]);
       runMenuItem(win, explorerRow(win, WD + '/foo.py'), 'Delete');
       // The server began the close handshake; onclose has not fired.

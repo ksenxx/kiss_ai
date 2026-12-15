@@ -58,7 +58,7 @@ const {
   MEDIA,
 } = require('./simplify2_harness');
 const {MACHINES} = require('./settings_helpers');
-const {showSection, key} = require('./ui_antipattern_harness');
+const {showPane, key} = require('./ui_antipattern_harness');
 const {cssRule, installTokenisedCss} = require('./designTokens');
 
 const NOW = Date.now() / 1000;
@@ -100,7 +100,7 @@ function testPickTakenBackBeforeTheExplorerMoved() {
     type: 'configData',
     config: {work_dir: '/work/ws', recent_work_dirs: RECENTS},
   });
-  showSection(win, 'meta-explorer');
+  showPane(win, 'meta-explorer-tab');
   assert.deepStrictEqual(explorerLists(posted), ['/work/ws'], 'precondition');
   assert.deepStrictEqual(explorerShows(win), ['/work/ws'], 'precondition');
   assert.ok(!explorerHeld(win), 'precondition');
@@ -191,7 +191,7 @@ function testPickTakenBackAfterTheExplorerMoved() {
     type: 'configData',
     config: {work_dir: '/work/ws', recent_work_dirs: RECENTS},
   });
-  showSection(win, 'meta-explorer');
+  showPane(win, 'meta-explorer-tab');
   pick(win, '/home/u/middle');
   answerWorkDirCheck(win, posted, '/home/u/middle');
   assert.strictEqual(msgs(posted, 'pickWorkDir').length, 1);
@@ -1113,29 +1113,24 @@ function testOrphanedFileTabBrowsesTheGlobalDir() {
   send(win, {type: 'tabs_state', tabs: [{tabId: owner, chatId: 'chat-1'}]});
   send(win, {type: 'tabs_state', tabs: []});
   assert.ok(!openTabIds(win).includes(owner), 'the owning chat is closed');
-  // Opening the file slid the task-info panel off the desktop layout;
-  // its views reload the moment the drawer brings the panel back.
-  assert.ok(
-    win.document.body.classList.contains('meta-hidden'),
-    'the file open hid the panel',
-  );
+  // The file is shown beside the task-info panel, whose Explorer and
+  // Source Control views follow the new workspace on their own: the
+  // view whose tab is the picked one at once, the other one, only
+  // marked stale meanwhile, when its tab is picked.
+  click(win, byId(win, 'meta-scm-tab'));
   const before = msgs(posted, 'listDir').length;
   send(win, {type: 'workDirChanged', workDir: '/new'});
   assert.strictEqual(
     msgs(posted, 'listDir').length,
     before,
-    'a hidden Explorer is only marked stale',
+    'an Explorer that is not on show is only marked stale',
   );
-  // The Explorer and Source Control views of the task-info panel
-  // follow the new workspace on their own: the Explorer, whose tab is
-  // the picked one, at once and Source Control when its tab is picked.
-  click(win, byId(win, 'meta-drawer'));
+  const status = msgs(posted, 'gitStatus').pop();
+  assert.strictEqual(status.workDir, '/new');
+  click(win, byId(win, 'meta-explorer-tab'));
   const listing = msgs(posted, 'listDir').pop();
   assert.strictEqual(listing.path, '/new');
   assert.strictEqual(listing.workDir, '/new');
-  click(win, byId(win, 'meta-scm-tab'));
-  const status = msgs(posted, 'gitStatus').pop();
-  assert.strictEqual(status.workDir, '/new');
 }
 
 const tests = [

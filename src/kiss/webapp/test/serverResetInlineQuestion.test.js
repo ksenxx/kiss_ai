@@ -197,7 +197,7 @@ async function testCancelThenOkPostsOneReset() {
 // the Settings panel it sits in stays open and nothing is posted.
 async function testEscapeTakesTheQuestionBack() {
   const {win, posted} = pageWithRunningTask();
-  clickInWindow(win, 'settings-btn');
+  clickInWindow(win, 'settings-row');
   clickInWindow(win, 'cfg-server-reset-btn');
   await waitFor(() => isQuestionOpen(win), 'click opens the question');
   win.document.activeElement.dispatchEvent(
@@ -220,12 +220,12 @@ async function testEscapeTakesTheQuestionBack() {
 // A question left open must not still be there when Settings reopens.
 async function testClosingSettingsTakesTheQuestionBack() {
   const {win, posted} = pageWithRunningTask();
-  clickInWindow(win, 'settings-btn');
+  clickInWindow(win, 'settings-row');
   clickInWindow(win, 'cfg-server-reset-btn');
   await waitFor(() => isQuestionOpen(win), 'click opens the question');
   clickInWindow(win, 'settings-panel-close');
   assert.strictEqual(isQuestionOpen(win), false, 'closing Settings folds it');
-  clickInWindow(win, 'settings-btn');
+  clickInWindow(win, 'settings-row');
   assert.strictEqual(isQuestionOpen(win), false, 'and it stays folded');
   assert.strictEqual(resets(posted).length, 0, 'nothing was posted');
   win.close();
@@ -239,7 +239,7 @@ async function testTurningToAnotherMachineTakesTheQuestionBack() {
   const {win, posted} = pageWithRunningTask();
   const doc = win.document;
   send(win, {type: 'machines', machines: MACHINES});
-  clickInWindow(win, 'settings-btn');
+  clickInWindow(win, 'settings-row');
   clickInWindow(win, 'cfg-server-reset-btn');
   await waitFor(() => isQuestionOpen(win), 'click opens the question');
   const help = doc.getElementById('cfg-chrome-bridge-help');

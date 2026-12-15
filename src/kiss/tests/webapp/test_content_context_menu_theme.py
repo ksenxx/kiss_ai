@@ -38,7 +38,6 @@ from kiss.tests.conftest import goto_retrying_network_change
 from kiss.tests.server.test_content_tab_file_links import (
     harness,  # noqa: F401  (module fixture used by param name)
 )
-from kiss.tests.webapp.test_content_tab_editing import _uncover_pane
 from kiss.tests.webapp.test_content_tab_file_links import (
     _inject_file_link,
     browser,  # noqa: F401  (module fixture used by param name)
@@ -232,7 +231,6 @@ def test_an_open_preview_follows_the_page_theme(browser, harness) -> None:
         _inject_file_link(page, str(path), "lnk-menu-theme")
         page.click("#lnk-menu-theme")
         page.wait_for_selector(_FRAME, timeout=30000)
-        _uncover_pane(page)
         palettes: list[str] = []
         for _ in range(2):
             page.evaluate("() => document.getElementById('theme-btn').click()")

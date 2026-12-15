@@ -7,18 +7,12 @@
 
 const assert = require('assert');
 const {makePage: makeChatPage, stubDesktop, send, byId} = require('./simplify2_harness');
-const {makeResizePage: makePage, panelW} = require('./panel_resize_helpers');
-const {MIN_W, DEFAULT_W} = require('./panel_resize_cases');
 const {installTokenisedCss} = require('./designTokens');
 
-function sidebarW(win) {
-  return panelW(win, '--sidebar-w');
-}
-
-// MIN_W / DEFAULT_W (the 20vw fallback of --sidebar-default-w, 205px
-// at jsdom's 1024px window) come from panel_resize_cases.  Drags,
-// keyboard steps, clamping and persistence of the width are covered by
-// remoteSidebarResize.test.js.
+// What the stylesheets give the desktop page's panes and the chat
+// between them.  The widths the page itself works out for the panes,
+// their order, their handles and their grips are covered by
+// paneLayout.test.js.
 
 // The CSS checks read the computed styles of live elements.  jsdom
 // matches no width feature of an @media prelude, so each layout's width
@@ -32,6 +26,7 @@ const PHONE = {
   media: /\(width < 900px\)|\(width <= 600px\)/,
 };
 const WIDTH_FALLBACK = 'var(--sidebar-w, var(--sidebar-default-w))';
+const MIN_W = 10;
 
 // One of each kind of transcript panel the chat thread renders.
 const TRANSCRIPT = [
@@ -89,45 +84,95 @@ function transcriptStyles(win) {
   }));
 }
 
-function testCssSidebarWidthIsOneFifthOfTheWindow() {
+function testCssSidePanelsArePanesOfTheGrid() {
   const win = styledPage(true, DESKTOP.media);
   const vars = win.getComputedStyle(win.document.body);
   assert.strictEqual(
     vars.getPropertyValue('--sidebar-min-w').trim(),
     `${MIN_W}px`,
-    `the docked panel resize floor must be the ${MIN_W}px sliver`,
+    `the least width of a side panel must be the ${MIN_W}px sliver`,
   );
   assert.strictEqual(
     vars.getPropertyValue('--sidebar-default-w').trim(),
     '20vw',
-    'the default width must be one fifth of the browser window (20vw)',
+    'until the page has laid the panes out a panel is a fifth of the window',
   );
   assert.ok(
     byId(win, 'sidebar').classList.contains('open'),
     'the desktop docks the panel open',
   );
-  const sidebar = computed(win, 'sidebar');
-  for (const padding of [sidebar.paddingLeft, sidebar.paddingRight]) {
-    assert.match(
-      padding,
-      /^min\(16px,.*\/\s*4\)/,
-      "the docked panel's horizontal padding must collapse with the " +
-        'panel so a 10px drag really renders 10px (border-box padding ' +
-        `would otherwise floor it at 32px) — got: ${padding}`,
-    );
+  // Each panel is an item of #app's grid, in the flow: it is no
+  // longer fixed over the page, so #app keeps no margin free for it.
+  for (const [id, area, fallback] of [
+    ['sidebar', 'sidebar', WIDTH_FALLBACK],
+    ['meta-panel', 'meta', 'var(--meta-w, var(--meta-panel-w))'],
+  ]) {
+    const panel = computed(win, id);
+    assert.strictEqual(panel.gridArea, area, id);
+    assert.strictEqual(panel.position, 'relative', id);
+    assert.strictEqual(panel.transform, 'none', id);
+    for (const padding of [panel.paddingLeft, panel.paddingRight]) {
+      assert.strictEqual(
+        padding,
+        `min(16px, calc(${fallback} / 4))`,
+        `the horizontal padding of #${id} must collapse with the panel ` +
+          'so a 10px drag really renders 10px (border-box padding ' +
+          'would otherwise floor it at 32px)',
+      );
+    }
   }
-  assert.strictEqual(
-    sidebar.width,
-    WIDTH_FALLBACK,
-    'the docked sidebar width must fall back to --sidebar-default-w',
-  );
-  assert.strictEqual(
-    computed(win, 'app').marginLeft,
-    WIDTH_FALLBACK,
-    '#app margin must be driven by the SAME width fallback',
-  );
+  for (const side of ['marginLeft', 'marginRight']) {
+    assert.strictEqual(computed(win, 'app')[side], '0px', side);
+  }
+  // The handles and the grips are columns and a row of the same grid.
+  for (const [selector, area] of [
+    ['#sidebar-resizer', 'hsidebar'],
+    ['#pane-resizer', 'hcontent'],
+    ['#meta-resizer', 'hmeta'],
+    ['.pane-grip[data-pane="sidebar"]', 'gsidebar'],
+    ['.pane-grip[data-pane="chat"]', 'gchat'],
+    ['.pane-grip[data-pane="content"]', 'gcontent'],
+    ['.pane-grip[data-pane="meta"]', 'gmeta'],
+  ]) {
+    const el = win.document.querySelector(selector);
+    assert.strictEqual(win.getComputedStyle(el).gridArea, area, selector);
+  }
   win.close();
-  console.log('PASS CSS sizes the docked sidebar to a fifth of the window');
+  console.log('PASS CSS makes the side panels panes of the grid');
+}
+
+function testCssShowsHandlesAndGripsOnTheDesktopOnly() {
+  const displays = win =>
+    Array.from(
+      win.document.querySelectorAll('.pane-handle, .pane-grip'),
+      el => win.getComputedStyle(el).display,
+    );
+  // A phone, and the desktop page before a content tab is open.
+  const phone = styledPage(false, PHONE.media);
+  assert.deepStrictEqual(displays(phone), Array(7).fill('none'));
+  phone.close();
+  const desktop = styledPage(true, DESKTOP.media);
+  const shown = () =>
+    Array.from(
+      desktop.document.querySelectorAll('.pane-handle, .pane-grip'),
+      el => [
+        el.id || 'grip-' + el.dataset.pane,
+        desktop.getComputedStyle(el).display !== 'none',
+      ],
+    );
+  const closed = Object.fromEntries(shown());
+  assert.deepStrictEqual(
+    Object.keys(closed).filter(name => !closed[name]),
+    ['grip-content', 'pane-resizer'],
+    'only the content pane, with no tab open, has neither grip nor handle',
+  );
+  send(desktop, {type: 'fileContent', path: '/ws/a.md', name: 'a.md', content: 'x'});
+  assert.ok(shown().every(([, on]) => on), 'a tab open: all seven show');
+  // A panel that fills the window hides them: there is one pane then.
+  byId(desktop, 'app').classList.add('kiss-expanded');
+  assert.deepStrictEqual(displays(desktop), Array(7).fill('none'));
+  desktop.close();
+  console.log('PASS CSS shows the handles and the grips on the desktop only');
 }
 
 function testCssDockedRulesRequireAnOpenSidebar() {
@@ -140,11 +185,6 @@ function testCssDockedRulesRequireAnOpenSidebar() {
   for (const win of [docked, undocked]) {
     byId(win, 'sidebar').classList.remove('open');
   }
-  assert.strictEqual(
-    computed(docked, 'app').marginLeft,
-    '0px',
-    'with the panel hidden #app must have no left offset',
-  );
   assert.deepStrictEqual(
     styleOf(docked, byId(docked, 'sidebar')),
     styleOf(undocked, byId(undocked, 'sidebar')),
@@ -223,27 +263,10 @@ function testCssComposerFullWidth() {
   console.log('PASS CSS composer spans the full chat page width');
 }
 
-function testDefaultSeededFromOneFifthOfTheWindow() {
-  const {win} = makePage({desktopMatches: true});
-  const resizer = win.document.getElementById('sidebar-resizer');
-  assert.strictEqual(
-    resizer.getAttribute('aria-valuenow'),
-    String(DEFAULT_W),
-    'default aria-valuenow must be one fifth of the window width',
-  );
-  assert.strictEqual(
-    sidebarW(win),
-    '',
-    'no inline --sidebar-w until the user resizes (CSS fallback rules)',
-  );
-  win.close();
-  console.log('PASS resize logic seeds its default from a fifth of the window');
-}
-
-testCssSidebarWidthIsOneFifthOfTheWindow();
+testCssSidePanelsArePanesOfTheGrid();
+testCssShowsHandlesAndGripsOnTheDesktopOnly();
 testCssDockedRulesRequireAnOpenSidebar();
 testCssSettingsPanelStaysNarrow();
 testCssChatPanelsNotRestyled();
 testCssComposerFullWidth();
-testDefaultSeededFromOneFifthOfTheWindow();
 console.log('All remoteDesktopWidths tests passed.');

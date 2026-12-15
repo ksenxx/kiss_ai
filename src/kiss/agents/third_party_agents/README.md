@@ -257,7 +257,7 @@ of channel identity (see `BaseChannelAgent` in `_channel_agent_utils.py`):
 - The gateway drives that backend through the channel protocol (`connect`,
   `poll_messages`, `send_message`, and `find_channel`, `join_channel`, `is_from_bot`,
   `strip_bot_mention`, `send_typing` and `disconnect`, for which `ToolMethodBackend`
-  has defaults) and four optional hooks.
+  has defaults) and five optional hooks.
   `poll_thread_messages(channel_id, thread_ts, oldest, limit)` returns the oldest
   replies of a thread from `oldest` on and the cursor past them; the gateway reads
   thread follow-ups through it and skips them where the backend has none (only Slack
@@ -270,12 +270,27 @@ of channel identity (see `BaseChannelAgent` in `_channel_agent_utils.py`):
   poll: messages that a poll handed out once and no tick has settled are parked there,
   and the backend returns them first (Signal, and the adapters built on
   `_account_inbox.InboxBackend`: QQ, SimpleX, Synology Chat, Webhook, Weixin and
-  Zalo). An adapter whose source hands a message over only once (a callback it has
+  Zalo). `poll_saved()` is called on the same adapters right after the first save of
+  the state that follows the poll, the one that parks the batch it just polled: what
+  the poll took from the account's `inbox.json` is still in that file until then, the
+  backend takes it out there, and a True result has the gateway save the state again,
+  without the record of what was taken. A tick that dies between the poll and that
+  save leaves those messages in the inbox, for a later poll; one that dies after that
+  save and before the backend has taken them out has them parked in the state, and
+  the gateway's next poll that succeeds removes them from the inbox before it takes
+  anything from it. An adapter whose
+  source hands a message over only once (a callback it has
   answered, a websocket event, a `signal-cli receive`) keeps what the tick's one poll
-  did not return in its account's `inbox.json`, where a later tick finds it, through
+  did not return in its account's `inbox.json` for a later poll, unless the inbox's
+  cap refuses or drops it or a poll discards it as another chat's message (Signal
+  parks its own chat's messages beyond the poll's limit in the gateway's state
+  instead, and they leave the inbox with the batch), through
   `_account_inbox`: `account_inbox`, a read and write-back of the
   file under its lock, and on top of it `keep_message`, which returns False for an
-  event that was not kept and so must not be acknowledged to its sender (the caveats
+  event that was not kept and so must not be acknowledged to its sender, and
+  `trim_inbox`, for a source that cannot be made to wait (Telegram's update stream, a
+  `signal-cli receive`, SimpleX's websocket): at the cap it drops the oldest messages
+  of chats no gateway watches before any message of a watched chat (the caveats
   under [example 19](#always-on-gateways) say what each adapter does).
 - A channel backend may also define `recent_messages(since, limit)` to return recent
   e-mails, chat messages or notifications since an epoch timestamp. A reader changes
@@ -608,7 +623,11 @@ call to the account in use), and a named Slack workspace's is `slack-<slug>-<has
 name takes the hosts, token endpoints and read/write rules of its `<service>`
 (`service_root`). Protocol v12 (`PROTOCOL_VERSION = 12` in `muse_auth/_common.py`; a
 running daemon of an older protocol is restarted) adds the `deadline` of a request,
-after which the daemon sends nothing for it. Protocol v11 added the optional `generation`
+after which the daemon sends nothing for it. At that moment the daemon also shuts
+down the connections it has open to the service for the request, whatever they are
+in the middle of (TLS setup, the response head, a redirect's body), so a server that
+sends its answer a byte at a time cannot hold the request past it
+(`muse_auth/bounded_http.py`). Protocol v11 added the optional `generation`
 argument of `clear_credentials`: given one, the entry is removed only while it is still
 of that generation. Disconnecting a `default` account whose tool left the entry
 (Muse-auth off) passes the generation read before the tool ran, so the vault entry of a
@@ -673,7 +692,19 @@ lock, a clear that fails at either step leaves the sign-in whole, and the daemon
 told the generation the clear read, so a sign-in stored after it stays. A token
 refresh waits for the provider without holding the vault, one refresh per entry at
 a time, and its result is stored only while the entry is still the one that was
-refreshed: a sign-in or clear that came meanwhile is not overwritten.
+refreshed: a sign-in or clear that came meanwhile is not overwritten. Each lookup of
+a token (one `resolve_token` call in `muse_auth/vault.py`) has a budget of 60 seconds
+(`REFRESH_SECONDS`) for the wait for a refresh that is under way and its own exchange
+with the token endpoint together, however slowly the endpoint answers. A request
+looks its token up before it is sent and again for each redirect hop that is
+authorized to carry the credential, with a new budget every time. When the budget of
+the first lookup runs out, the request fails with "credential resolution failed: the
+'<service>' token was not refreshed within 60s" or a timeout of the token exchange. A
+lookup that fails on a redirect hop, a timeout included, is reported as a denial
+instead: "the '<service>' credential changed mid-request; re-connect the agent
+backend and retry". If the request's own timeout (120 seconds when its caller names
+none) has run out by the end of that lookup, the daemon reports a timeout instead of
+the denial ("network boundary request failed: ...").
 The daemon starts on demand, and only for a request: a channel agent wires
 its vault-backed client on the first request it serves (under a per-agent lock, so
 concurrent first requests share one client), not when it is built for its tool list,
@@ -747,7 +778,7 @@ one, returns every message text whole.
 | ntfy pub-sub | `ntfy` | yes | `topic` (+ optional `server`, `token`), `ntfy/config.json` | `publish_notification`, `poll_topic` |
 | Phone control (Android companion app) | `phone` | yes | device IP + optional port/API key of the companion REST app, `phone/config.json` | `send_sms`, `make_call`, `end_call`, `list_sms_conversations`, `get_sms_messages`, `get_call_log`, `get_device_info`, `list_notifications`, `dismiss_notification`, `send_notification_reply` |
 | QQ bot platform | `qq` | yes | app id/secret (Ed25519 webhook), `qq/config.json` | `send_group_message`, `send_c2c_message` |
-| Signal (signal-cli) | `signal` | yes | link like Signal Desktop: `authenticate_signal()` runs `signal-cli link` and shows a QR code to scan from the phone, `finish_signal_auth` records the account; or an already registered signal-cli number, `signal/config.json` | `send_signal_message`, `receive_messages` (signal-cli prints straight into a file under `signal/received/`, one message per line, so what it printed is kept when it is stopped at the deadline or by a Stop of the call, when a byte is not UTF-8 and when a line is not JSON; every result with a message names that file and shows as many of its lines as fit in one result; the tool never deletes a file that holds a message, so delete the files in `signal/received/` that are no longer needed), `send_attachment`, `list_contacts` (each contact's `number`, saved `name`, `profile_name` and `username`), `update_contact` (saves or renames a contact, so it can be messaged by that name), `list_groups`, `create_group` (a group with the account's owner in it; returns its `group_id`). A recipient (and a gateway's `--channel`) may be a phone number, a group id (sent with `-g`) or the account's own number (Note to Self); since the gateway runs on a device linked to the owner's account, the owner's own messages from their phone in that group or Note to Self count as the owner's (allow-list `--allow-users` with the owner's number). A gateway's `receive` prints into a file `signal/received/gateway-*.jsonl` as well, read once signal-cli has ended or has been stopped at its 30 s deadline, so a stop loses no message that signal-cli had printed; the file is deleted, when it can be, as soon as all its lines have been handed to the gateway as printed; one that is still there is never read again and, unless it merely could not be deleted, holds what was not handed on as printed (a line that is not JSON or not UTF-8, a tick that was interrupted or killed) |
+| Signal (signal-cli) | `signal` | yes | link like Signal Desktop: `authenticate_signal()` runs `signal-cli link` and shows a QR code to scan from the phone, `finish_signal_auth` records the account; or an already registered signal-cli number, `signal/config.json` | `send_signal_message`, `receive_messages` (signal-cli prints straight into a file under `signal/received/`, one message per line, so what it printed is kept when it is stopped at the deadline or by a Stop of the call, when a byte is not UTF-8 and when a line is not JSON; every result with a message names that file and shows as many of its lines as fit in one result; the tool never deletes a file that holds a message, so delete the files in `signal/received/` that are no longer needed), `send_attachment`, `list_contacts` (each contact's `number`, saved `name`, `profile_name` and `username`), `update_contact` (saves or renames a contact, so it can be messaged by that name), `list_groups`, `create_group` (a group with the account's owner in it; returns its `group_id`). A recipient (and a gateway's `--channel`) may be a phone number, a group id (sent with `-g`) or the account's own number (Note to Self); since the gateway runs on a device linked to the owner's account, the owner's own messages from their phone in that group or Note to Self count as the owner's (allow-list `--allow-users` with the owner's number). A gateway's `receive` prints into a file `signal/received/gateway-*.jsonl` as well, read once signal-cli has ended or has been stopped at its 30 s deadline, so a stop loses no message that signal-cli had printed; the file is deleted, when it can be, once all its lines have been handed to the gateway as printed and the messages the gateway keeps are written to the account's `inbox.json` (a poll with no chat or no gateway state deletes it as it returns its messages); one that is still there is never read again. It may hold what was not handed on as printed (a line that is not JSON or not UTF-8, a tick that was interrupted or killed before its messages were in the inbox), but its presence alone does not show that: a file that could not be deleted, or a tick interrupted after the inbox was written and before the file was deleted, leaves one whose messages were all handed on |
 | SimpleX Chat | `simplex` | yes | local `simplex-chat -p 5225` WebSocket, `simplex/config.json` | `send_simplex_message`, `list_simplex_contacts`, `get_simplex_address` |
 | Slack | `slack` | yes | click-Allow sign-in through the KISS Slack app with PKCE (`authenticate_slack`, `finish_slack_auth`; rotating user token, refreshed by the Muse daemon or, with Muse off, by the agent itself); one credential set per workspace | `list_channels`, `read_messages`, `read_thread`, `post_message`, `update_message`, `delete_message`, `list_users`, `get_user_info`, `create_channel`, `invite_to_channel`, `add_reaction`, `search_messages`, `set_channel_topic`, `upload_file`, `get_channel_info` |
 | SMS / voice (Twilio) | `sms` | yes | account SID + auth token + from number, `sms/config.json` | `send_sms`, `send_mms`, `list_messages` (at most 1,000 a page; `page_token` takes the `next_page_token` of the previous result), `get_message`, `list_phone_numbers`, `get_account_info`, `send_whatsapp_message`, `create_call`, `list_calls`, `get_call`, `cancel_message` |
@@ -807,7 +838,19 @@ changing either ID without a new key blocks incoming webhook events until a key 
 given. Every embedded listener (the eight callback adapters and the OpenAI-compatible
 server below) drops a connection whose peer stays silent for 60 seconds in a read or
 a write, and LINE, QQ and the OpenAI-compatible server give a sender 30 seconds in
-all to send one request.
+all to send one request. None of them handles a body that ends before the length it
+announced: a request that got as far as its body is answered 400 (a wrong bearer
+token or an unknown route is refused before that). A valid `Content-Length` is one
+to ten decimal digits for all of them. Synology Chat's listener answers a call
+without one 400 and a call above 1 MiB 413, before it reads any of the body. A
+listener that is being stopped (a gateway tick that is ending, the OpenAI-compatible
+server shutting down) is marked stopped, and every handler looks at the mark when
+its read of a request's body ends: a request read before the mark is served to its
+end, one read after it is not handled and is answered 503, for the sender to send it
+again. On Linux and macOS the stop ends at once the reads of the connections whose
+handlers had registered them by then; a connection whose handler had only just
+started, and every connection on Windows, is read on within its usual timeouts and
+answered 503 once the body is in.
 
 ### Service APIs (10)
 
@@ -830,11 +873,17 @@ enforced server-side**: connections open with `default_transaction_read_only=on`
 read paths run under a 60 s server-side `statement_timeout` while `pg_execute` (write
 mode only) has none. Every connection waits at most 60 s for a lock (`lock_timeout`),
 so a statement that another session's open transaction blocks fails instead of
-waiting for ever, and stopping the task cancels the statement that is running. In
-read-only mode `pg_query` reads a `SELECT` or `VALUES` through a server-side cursor,
-so the server computes and sends at most `max_rows + 1` rows; a statement the server
-refuses as a cursor's query (`SHOW`, for one) runs directly, as every statement does
-in read-write mode, and its whole result is received before it is cut.
+waiting for ever, and stopping the task cancels the statement that is running.
+`pg_query` reads a `SELECT` or `VALUES` through a server-side cursor in both modes, so
+the server sends at most `max_rows + 1` rows. In read-only mode the query ends there:
+the server produces no further row. In read-write mode, where a query may write
+through a function it calls, the server runs the query to its end, and that rest of
+the run gets what the first rows left of the 60 s limit (at least 1 ms, so the whole
+run is not cut at exactly 60 s) rather than 60 s of its own: a query that needs
+longer fails with a statement timeout even though its first rows came in time. A
+statement the server refuses as a cursor's query
+(`SHOW`, `EXPLAIN`, and in read-write mode a write with `RETURNING`) runs directly,
+and its whole result is received before it is cut.
 `pg_query` always returns one complete JSON document: at most
 `max_rows` rows, each text cell (strings, and the `str` rendering of values JSON has no
 type for: bytes, decimals, timestamps, UUIDs) cut at 2,000 characters while `NULL`,
@@ -878,7 +927,12 @@ other way: its tools let a session call a remote agent).
   loopback `bind_host` and required on any other: `authenticate_a2a` refuses such an
   address without a token, and the server does not start on one; a
   20-messages-per-`contextId`-per-hour cap (per backend instance) stops ping-pong
-  loops; inbound JSON-RPC requests land in `a2a_audit.jsonl`. Config:
+  loops; inbound JSON-RPC requests land in `a2a_audit.jsonl`. A POST that passes the
+  token check must announce its length: one without a valid `Content-Length` is
+  answered 400, a body above 1 MiB 413, and a body that ends early 400 (`incomplete
+  request body`) instead of being read as a request; each of the three is audited
+  with `"ok": false`. The audit is best effort: when the log cannot be written, a
+  warning is logged instead and the request is answered all the same. Config:
   `a2a/config.json` (`bind_host`, default `127.0.0.1`, and `port`, default
   `18091`, set by `authenticate_a2a`; a `port` of `0` binds an OS-assigned port,
   and the card's `url` then advertises the port actually bound).
@@ -1466,12 +1520,23 @@ what the server sends between its connect and its one poll. All the callback ada
 except A2A (whose queue is in memory) keep every event they have accepted for the
 gateway in the account's `inbox.json`, at most 1,000 waiting, until a poll takes it
 (the event of a webhook `deliver_module` route is forwarded at once and never
-stored). A tick polls once and takes at most 50 messages of its chat, so one that
-arrives after that poll, or beyond the 50, is served by a later tick instead of
-being lost; an event that cannot be kept
+stored). A poll for one chat returns only that chat's messages. DingTalk and LINE
+take such a message out of the inbox with the poll that returns it; QQ, Synology
+Chat, Webhook, Weixin and Zalo only once the gateway has saved the state that parks
+it. The messages of other chats stay in the inbox for the gateways of their chats on
+LINE and Synology Chat; on DingTalk, QQ, Webhook, Weixin and Zalo the poll discards
+them. A tick polls once and takes at most 50 messages of its chat, so a message of
+that chat that arrives after that poll, or beyond the 50, stays in the inbox for a
+later tick, unless on those five adapters a poll for another chat discards it first;
+an event that cannot be kept
 (the inbox is full or cannot be read or written, or the sign-in was cleared or
 replaced meanwhile) is answered 503 for the sender to retry, and an `inbox.json`
-that is damaged is left as it is rather than overwritten. Clearing a sign-in removes
+that is damaged is left as it is rather than overwritten. A request whose body is
+read only after the tick has marked its listener stopped is not handled either and
+is answered 503: at once on Linux and macOS, where the stop ends the read of a
+connection whose handler had registered it, and otherwise (a handler that had only
+just started, every connection on Windows) once the rest of its body has arrived.
+Clearing a sign-in removes
 its inbox (also Signal's, SimpleX's and Telegram's), and so does replacing it with
 another bot, number or endpoint (DingTalk, QQ, Signal, SimpleX, Synology Chat,
 Telegram, Weixin, Zalo): what was received for the old sign-in is never handed on as
@@ -1499,12 +1564,23 @@ How the individual adapters keep their place between ticks:
 - **Telegram** gives a bot one stream of updates, and asking for it from an offset
   drops every earlier update for good. A gateway that watches one chat therefore
   keeps the messages of the bot's other chats in the account's `inbox.json` (at most
-  1,000, the oldest dropped first) before its cursor passes them, and the gateway of
-  each of those chats takes its messages from there.
+  1,000) before its cursor passes them, and the gateway of each of those chats takes
+  its messages from there. At the cap the oldest messages of chats no gateway watches
+  are dropped first, and those of a watched chat only when the watched chats alone
+  hold more than the cap. A chat counts as watched once a gateway for it has saved
+  its state, which its first tick does. Each trim logs one warning with the number of
+  messages it dropped and how many of them were of watched chats.
 - **Signal**'s `signal-cli receive` consumes what it returns in the same way: the
-  envelopes of other chats go to the account's `inbox.json` (at most 500, the oldest
-  dropped first), where the gateway of their chat finds them at its next poll.
-  SimpleX keeps the messages of its other chats in the account's inbox likewise.
+  envelopes of other chats that a gateway's poll has just received, the bot's own
+  messages excepted, go to the account's `inbox.json`, where the gateway of their
+  chat finds them at its next poll that succeeds. That needs a chat and a gateway
+  state: a poll with a chat and no state drops them with a warning. A `receive` that
+  could not be started or ended, or whose output could not be read, hands on nothing;
+  the exit status of `signal-cli` is not looked at, so what it printed is handled even
+  when it ended with an error. A poll keeps at most 500 envelopes of chats other than
+  its own there and drops by the same rule at the cap. SimpleX keeps the messages of
+  its other chats in the account's inbox likewise (at most 1,000 messages in all, the
+  same rule).
 - **Matrix** polls with the homeserver's `/sync` token as its cursor: only a token
   the homeserver refuses (HTTP 400 other than a rate limit) is dropped, for one full
   sync, while a sync that fails for any other reason (a 429, a proxy's 408, a
@@ -1544,13 +1620,21 @@ How the individual adapters keep their place between ticks:
   again, which are left out before the tick goes on from the id of the last message
   served.
 
-The polls of Signal, QQ, SimpleX, Synology Chat, Webhook, Weixin and Zalo hand out
-each message once: it leaves `signal-cli`'s queue, or the account's inbox, as it is
-returned. The batch such a poll returned therefore stays parked in the gateway's
-state until each of its messages is settled, and a tick that is stopped or dies
-midway has the rest served by the next tick; messages parked for a sign-in that was
-replaced since are dropped with a warning instead of being answered through the new
-sign-in.
+The sources of Signal, QQ, SimpleX, Synology Chat, Webhook, Weixin and Zalo hand over
+each message once. The batch a poll of theirs returned therefore stays parked in the
+gateway's state until each of its messages is settled, and what a tick that was
+stopped or died midway left unsettled is returned again by a later poll: the next
+one that succeeds, which need not be the next tick's (a Signal poll whose `receive`
+could not be started or ended, or whose output could not be read, returns nothing,
+the parked messages included). What the poll took from the account's inbox leaves it
+only after the state that parks it has been saved, so a tick that dies between its
+poll and that save leaves those messages in the inbox, where its chat's next poll that
+succeeds takes them again unless one of the caps above has dropped them meanwhile or,
+on QQ, Webhook, Weixin and Zalo, a poll for another chat has discarded them (of these
+adapters only Signal, SimpleX and Synology Chat keep the messages of other chats);
+Signal writes this chat's envelopes to the inbox as well, before it deletes the file
+`signal-cli` printed them into. Messages parked for a sign-in that was replaced since
+are dropped with a warning instead of being answered through the new sign-in.
 
 **20. What you can send *into* a gateway.** Once the gateway runs, the channel is a
 full chat surface: any prompt in this document works there, replies land in the same

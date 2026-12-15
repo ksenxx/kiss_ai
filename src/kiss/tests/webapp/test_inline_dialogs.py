@@ -59,7 +59,7 @@ from kiss.tests.webapp.test_workspace_sections import (
 
 # What stays in use beside whatever opens: the transcript, the composer
 # and a button of each docked panel.
-_BESIDE = ["#output", "#task-input", "#chats-refresh-btn", "#settings-btn"]
+_BESIDE = ["#output", "#task-input", "#chats-refresh-btn", "#autocommit-btn"]
 
 # The password view as the page: the children of #app that still have a
 # box beside it, how the view is positioned and painted, and whether a

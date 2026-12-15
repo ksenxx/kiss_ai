@@ -196,9 +196,11 @@ class ReplayCostAfterResult(unittest.TestCase):
         self.assertEqual(with_synthesized_events(list(events), _session(4.0)), events)
         replay = with_synthesized_events(list(events), _session(223.5))
         self.assertEqual(_header_cost(replay), 223.5)
-        # No event of the stream carries a cost: nothing is known to be stale.
+        # No event of the stream carries a cost: the header would show none, so the
+        # replay ends on the row's totals (cost audit 2026-12-15).
         bare = [_settings(), _result(None)]
-        self.assertEqual(with_synthesized_events(list(bare), _session(223.5)), bare)
+        replay = with_synthesized_events(list(bare), _session(223.5))
+        self.assertEqual(replay, [*bare, _usage(223.5)])
         # The page reads a usage event without a cost field from its text, so it does
         # not show the tokens of this one.
         unread = {"type": "usage_info", "text": "", "taskId": TASK, "total_tokens": 1200}

@@ -212,14 +212,14 @@ def shoot(page: Page, path: Path) -> None:
 
 
 def open_settings(page: Page) -> None:
-    """Open the settings sheet with its button on the strip under the right sidebar.
+    """Open the settings sheet with its row at the top of the left sidebar.
 
     On a narrow page that sidebar is a drawer: its button under the composer
     opens it first, and the click on Settings closes it again.
     """
     if not page.evaluate("() => document.body.classList.contains('remote-desktop')"):
-        page.click("#meta-drawer-btn")
-    page.click("#settings-btn")
+        page.click("#menu-btn")
+    page.click("#settings-row")
     page.wait_for_timeout(300)
 
 

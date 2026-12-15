@@ -43,7 +43,7 @@ const {
 } = require('./workdir_helpers');
 const {
   all,
-  showSection,
+  showPane,
   menuItem,
   rightClick,
   runMenuItem,
@@ -804,7 +804,7 @@ async function main() {
     const A = '/tmp/lit\\name/one';
     const B = '/tmp/lit\\name/two';
     send(win, {type: 'configData', config: {work_dir: A}});
-    showSection(win, 'meta-explorer');
+    showPane(win, 'meta-explorer-tab');
     answer(
       win,
       posted,
@@ -854,7 +854,7 @@ async function main() {
     });
     const WWD = 'C:\\Repo';
     send(win, {type: 'configData', config: {work_dir: WWD}});
-    showSection(win, 'meta-explorer');
+    showPane(win, 'meta-explorer-tab');
     answer(
       win,
       posted,
@@ -900,7 +900,7 @@ async function main() {
     const {win, posted, copied} = makePage();
     const A = '/tmp/lit\\name';
     send(win, {type: 'configData', config: {work_dir: A}});
-    showSection(win, 'meta-explorer');
+    showPane(win, 'meta-explorer-tab');
     answer(
       win,
       posted,

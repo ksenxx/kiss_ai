@@ -3,43 +3,11 @@
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
 //
-// Shared helpers of the remote-page panel-resize suites
-// (remoteSidebarResize, remoteMetaResize, remoteDesktopWidths): a remote
-// chat page with pointer capture stubbed, pointer-event dispatch, a drag
-// and the rendered width of a docked panel.
+// Pointer helpers shared by the suites that drag a separator: the
+// handles and grips of the desktop panes (paneLayout) and the
+// separators between the sections of the task-info panel
+// (metaPanelSections, metaPanelSectionsStack).
 'use strict';
-
-const {makePage, stubDesktop} = require('./simplify2_harness');
-
-/**
- * Build a remote chat page for a resize test.
- *
- * `opts.desktopMatches` (default true) is what the desktop media query
- * reports; `opts.stored` maps localStorage keys (e.g. 'kiss-sidebar-w')
- * to the values persisted before main.js runs.  Returns {win, captured,
- * released}: the pointer ids setPointerCapture / releasePointerCapture
- * were called with.
- */
-function makeResizePage(opts) {
-  const {desktopMatches = true, stored = {}} = opts || {};
-  let captured;
-  let released;
-  const {win} = makePage({
-    bodyClass: 'remote-chat',
-    beforeScripts: w => {
-      for (const [key, value] of Object.entries(stored)) {
-        w.localStorage.setItem(key, value);
-      }
-      ({captured, released} = stubDesktop(w, desktopMatches === true));
-    },
-  });
-  return {win, captured, released};
-}
-
-/** The inline value of a documentElement CSS variable such as '--sidebar-w'. */
-function panelW(win, cssVar) {
-  return win.document.documentElement.style.getPropertyValue(cssVar);
-}
 
 /** Dispatch a pointer-style MouseEvent of `type` on `el`; returns the event. */
 function pointer(win, el, type, props) {
@@ -63,4 +31,4 @@ function drag(win, resizer, x0, x1) {
   pointer(win, resizer, 'pointerup', {clientX: x1, pointerId: 1});
 }
 
-module.exports = {makeResizePage, panelW, pointer, drag};
+module.exports = {pointer, drag};

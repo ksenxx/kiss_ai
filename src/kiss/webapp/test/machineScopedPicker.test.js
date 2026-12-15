@@ -410,7 +410,7 @@ function edit(win, id, value) {
 test('the open settings sheet follows the drop-down, saving its edits where they were made', () => {
   const {win, posted} = pickerPage();
   let from = posted.length;
-  click(win, byId(win, 'settings-btn'));
+  click(win, byId(win, 'settings-row'));
   assert.deepStrictEqual(machinesOf(posted, from, 'getConfig'), ['(none)']);
   send(win, {
     type: 'configData',
@@ -470,7 +470,7 @@ test('the open settings sheet follows the drop-down, saving its edits where they
 
 test('the move drops an unsaved custom-model edit and the update status first', () => {
   const {win, posted} = pickerPage();
-  click(win, byId(win, 'settings-btn'));
+  click(win, byId(win, 'settings-row'));
   send(win, {type: 'configData', config: {}, apiKeys: {}, machine: 'laptop'});
   send(win, {
     type: 'myModelsData',
@@ -495,7 +495,7 @@ test('the move drops an unsaved custom-model edit and the update status first', 
 
 test("the changes typed into a custom-model edit wait for their machine when another surface's pick moves the sheet", () => {
   const {win, posted} = pickerPage();
-  click(win, byId(win, 'settings-btn'));
+  click(win, byId(win, 'settings-row'));
   send(win, {type: 'configData', config: {}, apiKeys: {}, machine: 'laptop'});
   const model = endpoint => ({name: 'm', endpoint, api_key: '', headers: ''});
   const laptopList = {type: 'myModelsData', models: [model('http://old/v1')]};
@@ -543,7 +543,7 @@ test("the changes typed into a custom-model edit wait for their machine when ano
   click(win, byId(win, 'settings-panel-close'));
   assert.ok(!byId(win, 'settings-panel').classList.contains('open'));
   send(win, laptopList);
-  click(win, byId(win, 'settings-btn'));
+  click(win, byId(win, 'settings-row'));
   assert.deepStrictEqual(boxes(), ['', '', 'none']);
   send(win, {type: 'machineChanged', machine: ''});
   send(win, laptopList);
@@ -658,7 +658,7 @@ test("saving a machine's settings asks for its models again", () => {
       .filter(m => m.type === 'saveConfig' || m.type === 'getModels')
       .map(m => m.type + ':' + (m.machine || ''));
   pickMachine(win, 'gpu-box');
-  click(win, byId(win, 'settings-btn'));
+  click(win, byId(win, 'settings-row'));
   send(win, {
     type: 'configData',
     forwarded: true,
@@ -673,7 +673,7 @@ test("saving a machine's settings asks for its models again", () => {
 
   // This daemon answers its own save with its list: nothing more.
   pickMachine(win, '');
-  click(win, byId(win, 'settings-btn'));
+  click(win, byId(win, 'settings-row'));
   send(win, {type: 'configData', config: {max_budget: 3}, apiKeys: {}, machine: 'laptop'});
   edit(win, 'cfg-max-budget', '4');
   from = posted.length;
@@ -683,7 +683,7 @@ test("saving a machine's settings asks for its models again", () => {
   // A move saves the edit to the machine left behind; the picker shows
   // the new machine and asks for that one's list only.
   pickMachine(win, 'gpu-box');
-  click(win, byId(win, 'settings-btn'));
+  click(win, byId(win, 'settings-row'));
   send(win, {
     type: 'configData',
     forwarded: true,
@@ -708,7 +708,7 @@ test("a machine's sheet shows and saves that machine's default model, among its 
       el => el.textContent.replace(/\u200e/g, ''),
     );
   pickMachine(win, 'gpu-box');
-  click(win, byId(win, 'settings-btn'));
+  click(win, byId(win, 'settings-row'));
   // gpu-box has yet to tell its models: the button names none and its
   // list is empty.  The list that comes fills both.
   assert.strictEqual(field.dataset.value, '');
@@ -804,7 +804,7 @@ test("a file tab's settings and picker stay on the machine the file is on", () =
   win._testApi.switchToTab(file.id);
   assert.strictEqual(win._testApi.getActiveTabId(), file.id);
   assert.deepStrictEqual(machinesOf(posted, from, 'getModels'), [], 'no needless ask');
-  click(win, byId(win, 'settings-btn'));
+  click(win, byId(win, 'settings-row'));
   assert.deepStrictEqual(machinesOf(posted, from, 'getConfig'), ['gpu-box']);
   assert.strictEqual(byId(win, 'settings-machine').textContent, 'Settings of gpu-box');
   win.close();

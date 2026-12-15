@@ -77,7 +77,7 @@ async function main() {
   test('Explorer: root listing, stale-token replies ignored, errors in place', () => {
     const {win, posted} = makePage();
     pinWorkspace(win);
-    showSection(win, 'meta-explorer');
+    showPane(win, 'meta-explorer-tab');
     const list = ofType(posted, 'listDir');
     assert.strictEqual(list.length, 1);
     assert.strictEqual(list[0].path, WD);
@@ -170,7 +170,7 @@ async function main() {
   test('Explorer: task news re-lists loaded folders only; empty folder note', () => {
     const {win, posted} = makePage();
     pinWorkspace(win);
-    showSection(win, 'meta-explorer');
+    showPane(win, 'meta-explorer-tab');
     const first = ofType(posted, 'listDir')[0];
     send(win, {
       type: 'dirListing',
@@ -229,6 +229,9 @@ async function main() {
   await test('Source Control: stale tokens ignored; diamond history on two lanes', async () => {
     const {win, posted} = makePage();
     pinWorkspace(win);
+    // The Explorer lists the root while its tab is picked; Source
+    // Control, picked next, takes its place.
+    showPane(win, 'meta-explorer-tab');
     showPane(win, 'meta-scm-tab');
     const st = ofType(posted, 'gitStatus');
     const lg = ofType(posted, 'gitLog');
@@ -358,11 +361,9 @@ async function main() {
         ),
     );
     assert.ok(diffTab, 'a diff tab titled like VS Code');
-    // The diff opening in the content pane slid the task-info panel off;
-    // the drawer brings it back without re-reading an unchanged workspace.
-    assert.ok(win.document.body.classList.contains('meta-hidden'));
-    click(win, byId(win, 'meta-drawer'));
-    assert.ok(!win.document.body.classList.contains('meta-hidden'));
+    // The diff opens in the content pane beside the task-info panel,
+    // which stays as it is: an unchanged workspace is not read again.
+    assert.ok(win.document.body.classList.contains('content-pane-open'));
     assert.strictEqual(ofType(posted, 'gitStatus').length, 1);
     // Section headers collapse their lists.
     const graphToggle = win.document.querySelector(
@@ -384,13 +385,13 @@ async function main() {
       'the debounced git re-read never came',
     );
     assert.strictEqual(ofType(posted, 'gitStatus').length, nSt + 1);
-    // The Explorer, on screen beside it, listed the root once at the
-    // workspace pin; task news re-lists loaded folders only and that
-    // listing was never answered.
+    // The Explorer listed the root once, while its tab was picked;
+    // task news re-lists loaded folders only and that listing was
+    // never answered.
     assert.strictEqual(
       ofType(posted, 'listDir').length,
       1,
-      'Explorer shown: the pin listing only',
+      'Explorer: the listing of its tab pick only',
     );
     // Expansion state survives the re-render.
     send(win, {
@@ -465,25 +466,48 @@ async function main() {
     win.close();
   });
 
-  test('Explorer and Source Control are the tabs of a collapsible section of the task-info panel (remote only)', () => {
+  test('Apps, Explorer and Source Control are the tabs of a collapsible section of the task-info panel (remote only)', () => {
     const {win, posted} = makePage({collapsed: 'meta-explorer'});
     const section = byId(win, 'meta-explorer');
     const toggle = section.querySelector('.meta-section-toggle');
+    const explorerTab = byId(win, 'meta-explorer-tab');
     const scmTab = byId(win, 'meta-scm-tab');
-    // What is on show of each view: its pane, and its own controls of
-    // the section's header.
+    // What is on show of each tab: its pane, and its own controls of
+    // the section's header (the Apps grid has none).
     const shown = () => ({
+      apps: [!byId(win, 'meta-launcher-pane').hidden],
       explorer: ['meta-explorer-pane', 'explorer-refresh'].map(
         id => !byId(win, id).hidden,
       ),
       scm: ['meta-scm-pane', 'scm-refresh'].map(id => !byId(win, id).hidden),
     });
-    const explorerShown = {explorer: [true, true], scm: [false, false]};
-    const scmShown = {explorer: [false, false], scm: [true, true]};
+    const appsShown = {
+      apps: [true],
+      explorer: [false, false],
+      scm: [false, false],
+    };
+    const explorerShown = {
+      apps: [false],
+      explorer: [true, true],
+      scm: [false, false],
+    };
+    const scmShown = {
+      apps: [false],
+      explorer: [false, false],
+      scm: [true, true],
+    };
     assert.ok(!section.hidden && section.closest('#meta-panel'));
-    assert.strictEqual(toggle.textContent, 'Explorer \u00b7 Source Control');
-    // The Explorer's tab is the picked one on a first visit.
-    assert.deepStrictEqual(shown(), explorerShown);
+    assert.strictEqual(
+      toggle.textContent,
+      'Apps \u00b7 Explorer \u00b7 Source Control',
+    );
+    // The tabs come in the order of the title, and the first, Apps, is
+    // the picked one on a first visit.
+    assert.deepStrictEqual(
+      rowsIn(win, '#meta-explorer-tabs .meta-tab').map(tab => tab.textContent),
+      ['Apps', 'Explorer', 'Source Control'],
+    );
+    assert.deepStrictEqual(shown(), appsShown);
     // The history panel holds the Chats view only.
     assert.ok(!byId(win, 'sidebar-tab-history-panel').hidden);
     // The section came back collapsed from the last visit.
@@ -500,10 +524,17 @@ async function main() {
     pinWorkspace(win);
     assert.strictEqual(ofType(posted, 'listDir').length, 0);
     assert.strictEqual(ofType(posted, 'gitStatus').length, 0);
-    // Expanding the section loads the view of the picked tab, the
-    // Explorer, for the pinned workspace.
+    // Expanding the section shows the pane of the picked tab, the Apps
+    // grid, which has nothing to ask the daemon for.
     showSection(win, 'meta-explorer');
     assert.ok(!section.classList.contains('collapsed'));
+    assert.deepStrictEqual(shown(), appsShown);
+    assert.strictEqual(ofType(posted, 'listDir').length, 0);
+    assert.strictEqual(ofType(posted, 'gitStatus').length, 0);
+    // The Explorer tab shows its pane and its controls instead of the
+    // grid, and loads its view for the pinned workspace.
+    click(win, explorerTab);
+    assert.deepStrictEqual(shown(), explorerShown);
     assert.strictEqual(ofType(posted, 'listDir').length, 1);
     assert.strictEqual(ofType(posted, 'listDir')[0].path, WD);
     assert.strictEqual(ofType(posted, 'gitStatus').length, 0);
@@ -610,7 +641,7 @@ async function main() {
   test('Explorer: an entry that turned from file into folder is a live folder', () => {
     const {win, posted} = makePage();
     pinWorkspace(win);
-    showSection(win, 'meta-explorer');
+    showPane(win, 'meta-explorer-tab');
     const first = ofType(posted, 'listDir')[0];
     send(win, {
       type: 'dirListing',
@@ -652,7 +683,7 @@ async function main() {
   test('Explorer: two folders resolving to one target stay separate nodes', () => {
     const {win, posted} = makePage();
     pinWorkspace(win);
-    showSection(win, 'meta-explorer');
+    showPane(win, 'meta-explorer-tab');
     const first = ofType(posted, 'listDir')[0];
     // The daemon canonicalizes symlinks: both aliases report the SAME
     // path for their children; the tree keys rows by the path it
@@ -702,7 +733,7 @@ async function main() {
     // folder it runs in.
     const {win, posted} = makePage();
     send(win, {type: 'configData', config: {work_dir: ''}});
-    showSection(win, 'meta-explorer');
+    showPane(win, 'meta-explorer-tab');
     assert.strictEqual(ofType(posted, 'listDir').length, 0);
     assert.strictEqual(
       byId(win, 'explorer-tree').textContent.trim(),

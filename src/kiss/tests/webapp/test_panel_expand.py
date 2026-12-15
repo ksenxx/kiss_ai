@@ -69,6 +69,7 @@ from kiss.tests.webapp.test_mobile_swipe_screens import (
 )
 from kiss.tests.webapp.test_phone_machine_dropdown import _IPHONE_UA
 from kiss.tests.webapp.test_workspace_sections import (
+    _show_view,
     browser,  # noqa: F401  (module fixture used by param name)
 )
 
@@ -560,13 +561,20 @@ def _open(browser, harness, width=1400, height=900, phone=False, storage=None): 
 
 def _wait_for_sub_panels(page) -> None:
     """Wait until the sub panels of the right sidebar hold what the daemon
-    sends them (the Explorer's tree, the skills, the connectors' sign-in
-    state).  The sidebar shares its height among the sub panels by what
-    they hold, so an answer that came during a measurement would move
-    the boxes under it.  As a drawer the sidebar asks for the tree when
-    it opens."""
-    page.wait_for_selector(".explorer-row.is-file", state="attached", timeout=30000)
+    sends them (the skills, the connectors' sign-in state).  The sidebar
+    shares its height among the sub panels by what they hold, so an
+    answer that came during a measurement would move the boxes under
+    it.  The workspace panel waits for nothing: it shows its Apps tab,
+    whose tiles are in the page from the start, and asks for the
+    Explorer's tree when that tab is picked (:func:`_show_explorer`)."""
     page.wait_for_function(f"() => !({_PANELS_WAIT_JS})()", timeout=60000)
+
+
+def _show_explorer(page) -> None:
+    """Pick the Explorer tab of the workspace panel and wait for the
+    tree of the workspace's files, which the daemon sends then."""
+    _show_view(page, "explorer")
+    page.wait_for_selector(".explorer-row.is-file", state="attached", timeout=30000)
 
 
 def _settle(page) -> None:
@@ -780,14 +788,18 @@ def test_every_panel_has_an_expand_button_at_the_end_of_its_header(
         for row in rows:
             # The header is exactly as high as it was before it held
             # the button, in the narrowest sidebar too: a title is one
-            # line, all of it in the default panel (280px and wider),
-            # its end cut off in a sidebar dragged narrow only.
+            # line, all of it where its row has the room and its end
+            # cut off where not, as in a sidebar dragged narrow.  The
+            # default panel (280px) has the room for every title but
+            # the longest, the workspace panel's (Apps · Explorer ·
+            # Source Control); the 320px panel for that one too.
             _assert_sub_panel_header(row)
             head_left, head_top, head_right, head_bottom = row["header"]
             assert head_top - 0.5 <= row["title"][1] and row["title"][3] <= head_bottom + 0.5, row
             if not dragged:
                 assert row["title"][2] - row["title"][0] >= 100, row
-                assert not row["titleIsCut"], row
+                cut = row["id"] == "meta-explorer" and width == 1400
+                assert row["titleIsCut"] == cut, row
 
         seen = page.evaluate(_OTHER_BUTTONS_JS)
         _assert_header_button(seen["side"], 32)
@@ -823,18 +835,22 @@ def test_sub_panel_fills_the_window_and_goes_back_where_it_was(
     browser, harness, chats  # noqa: F811
 ):
     """The sub panel under Task Info, which lists the machines; the
-    tabbed sub panels (Explorer · Source Control, whose tree scrolls;
-    Skills · Extensions · Plugins); the panels ``PanelExpand.expand``
-    is given (the pane of a tab that is not on show, a sub panel while
-    the chat view fills the window) and one the sidebar keeps folded.
+    tabbed sub panels (Apps · Explorer · Source Control, whose tree
+    scrolls; Skills · Extensions · Plugins); the panels
+    ``PanelExpand.expand`` is given (the pane of a tab that is not on
+    show, a sub panel while the chat view fills the window) and one the
+    sidebar keeps folded.
 
     The buttons of a sub panel name it as its own label does."""
     context, page = _open(browser, harness)
     try:
         # A list that scrolls, scrolled: the close must put it back.
+        # The Explorer's tree is the second of the workspace panel's
+        # three bodies, on show once its tab is picked.
+        _show_explorer(page)
         page.evaluate("() => { document.getElementById('explorer-tree').scrollTop = 40; }")
         before = _layout(page)
-        assert before["scroll"]["meta-explorer body 0"] == 40, before["scroll"]
+        assert before["scroll"]["meta-explorer body 1"] == 40, before["scroll"]
         assert before["folded"] == []
 
         # The sub panel under Task Info: closed by Escape, then by the button.
@@ -863,10 +879,12 @@ def test_sub_panel_fills_the_window_and_goes_back_where_it_was(
         _close(page, "Escape", users)
         _assert_same_layout(_layout(page), before)
 
-        # The tabbed panels: the pane on show fills the window, and the
-        # tabs go on working there, each in turn and the first again.
+        # The tabbed panels: the pane on show (the first of the tabs
+        # listed) fills the window, and the tabs go on working there,
+        # each in turn and the one that was on show again.
         for section, title, tabs in (
-            ("meta-explorer", "Explorer · Source Control", ("meta-explorer", "meta-scm")),
+            ("meta-explorer", "Apps · Explorer · Source Control",
+             ("meta-explorer", "meta-scm", "meta-launcher")),
             ("meta-skills", "Skills · Extensions · Plugins", ("meta-skills", "meta-extensions")),
         ):
             button = _section_btn(section)
@@ -889,23 +907,26 @@ def test_sub_panel_fills_the_window_and_goes_back_where_it_was(
             assert _cover(page, f"#{section}", button)["focused"]
 
         # The API is given the pane of a tab that is not on show (Source
-        # Control): its sub panel fills the window with that tab chosen,
-        # and the tab stays chosen after the close.
+        # Control, then Apps): its sub panel fills the window with that
+        # tab chosen, and the tab stays chosen after the close.
         explorer = _section_btn("meta-explorer")
-        page.evaluate("() => PanelExpand.expand(document.querySelector('#meta-scm-pane'))")
-        page.wait_for_selector("#meta-explorer.kiss-expanded", state="attached")
-        seen = _cover(page, "#meta-explorer", explorer)
-        _assert_fills_window(seen)
-        assert seen["label"] == "Close expanded Explorer · Source Control", seen
-        assert seen["contentBottom"] == pytest.approx(900 - seen["padBottom"], abs=1), seen
-        assert page.get_attribute("#meta-scm-tab", "aria-selected") == "true"
-        assert page.evaluate(_PANE_SHOWS_JS, "meta-scm-pane")
-        assert not page.evaluate(_PANE_SHOWS_JS, "meta-explorer-pane")
-        _close(page, "Escape", explorer)
-        assert page.get_attribute("#meta-scm-tab", "aria-selected") == "true"
-        page.click("#meta-explorer-tab")
-        page.wait_for_function(_PANE_SHOWS_JS, arg="meta-explorer-pane")
-        _assert_same_layout(_layout(page), before)
+        for chosen in ("meta-scm", "meta-launcher"):
+            page.evaluate(
+                "pane => PanelExpand.expand(document.getElementById(pane))", f"{chosen}-pane",
+            )
+            page.wait_for_selector("#meta-explorer.kiss-expanded", state="attached")
+            seen = _cover(page, "#meta-explorer", explorer)
+            _assert_fills_window(seen)
+            assert seen["label"] == "Close expanded Apps · Explorer · Source Control", seen
+            assert seen["contentBottom"] == pytest.approx(900 - seen["padBottom"], abs=1), seen
+            assert page.get_attribute(f"#{chosen}-tab", "aria-selected") == "true"
+            assert page.evaluate(_PANE_SHOWS_JS, f"{chosen}-pane")
+            assert not page.evaluate(_PANE_SHOWS_JS, "meta-explorer-pane")
+            _close(page, "Escape", explorer)
+            assert page.get_attribute(f"#{chosen}-tab", "aria-selected") == "true"
+            page.click("#meta-explorer-tab")
+            page.wait_for_function(_PANE_SHOWS_JS, arg="meta-explorer-pane")
+            _assert_same_layout(_layout(page), before)
 
         # The API is given a sub panel while the chat view fills the
         # window (which shows no sidebar then): the sub panel takes the
@@ -1069,14 +1090,15 @@ _DELIVER_JS = "data => window.dispatchEvent(new MessageEvent('message', {data}))
 _CLICK_JS = "selector => document.querySelector(selector).click()"
 
 # The panels that open in the flow of the page: the panel, its expand
-# button, its name, what opens it (a control to press or a message of
-# the daemon), what closes it, its own "x" (or None), and whether what
-# it holds reaches the window's bottom while it fills the window (the
-# box of the sign-in panel stands in the middle; the tips are measured
-# in their shadow tree).
+# button, its name, what opens it (a control, clicked by a script in
+# the page, which reaches the Settings row a phone keeps on its Chats
+# screen; or a message of the daemon), what closes it, its own "x" (or
+# None), and whether what it holds reaches the window's bottom while
+# it fills the window (the box of the sign-in panel stands in the
+# middle; the tips are measured in their shadow tree).
 _INLINE_PANELS = (
     ("#settings-panel", "#settings-panel > .kiss-expand-btn", "settings",
-     "#settings-btn", "#settings-panel-close", "#settings-panel-close", True),
+     "#settings-row", "#settings-panel-close", "#settings-panel-close", True),
     ("#tricks-panel", "#tricks-panel > .kiss-expand-btn", "promptlets",
      "#tricks-btn", "#tricks-panel-close", "#tricks-panel-close", True),
     ("#folder-picker", "#folder-picker .folder-picker-hdr > .kiss-expand-btn", "folder picker",

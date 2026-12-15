@@ -28,6 +28,10 @@
 // * a panel that names no model, fallback model or folder of its own
 //   shows the ones of the Settings sheet, written out, and follows
 //   them: nothing on the page says "Same as";
+// * a panel's "Sounds" (whether each chat sound plays, which sound,
+//   how loud, and a button that plays it) and "Notifications" show the
+//   project's own choices, else this browser's, which they follow; Save
+//   stores what differs from the browser;
 // * the chat header's project drop-down puts a chat in a project, and a
 //   chat in a project runs in the project's default working directory,
 //   whatever folder was picked for it in the header.
@@ -56,6 +60,7 @@ const {
 const {makeRunner, all, key} = require('./ui_antipattern_harness');
 const {currentDir, pick: pickWorkDir, CHOOSE} = require('./workdir_helpers');
 const {MACHINES} = require('./settings_helpers');
+const {installAudio} = require('./speech_helpers');
 const {
   windows,
   CONFIG,
@@ -75,6 +80,10 @@ const {
   optionLabels,
   setBox,
   boxes,
+  subpanel,
+  soundList,
+  volumeSlider,
+  setVolume,
   plain,
   CHOOSE_ROW,
   NEW_FOLDER_ROW,
@@ -134,8 +143,9 @@ test('Save sends what the user set with the pin and the daemon\u2019s answer clo
 
   press(win, panel, 'project-save');
   assert.ok(error.hidden);
-  // What the user set is sent.  The five check boxes and eleven keys
-  // left as they are, are not: they follow the product's settings.
+  // What the user set is sent.  The check boxes and the eleven keys
+  // left as they are, are not: they follow the product's settings,
+  // and those of "Sounds" and "Notifications" this browser's.
   assert.deepStrictEqual(plain(lastMsg(posted, 'saveProject')), {
     type: 'saveProject',
     project: {
@@ -212,6 +222,10 @@ test('Save sends what the user set with the pin and the daemon\u2019s answer clo
     chrome_bridge: false,
     send_sound: true,
     finish_sound: false,
+    // What this browser is notified of: the project has no say.
+    notify_finished: true,
+    notify_question: true,
+    notify_desktop: false,
     claude_code_use_subscription: true,
     codex_use_subscription: false,
   });
@@ -276,7 +290,7 @@ test('Save sends what the user set with the pin and the daemon\u2019s answer clo
   assert.strictEqual(newPanel(last).querySelector('.project-name').value, 'Site');
 });
 
-test('in the split layout, a new project saved or cancelled closes the Projects tab and takes the content window off the screen', () => {
+test('in the split layout, a new project saved or cancelled closes the Projects tab: the content pane leaves with its last tab and stays for another', () => {
   const {win, posted} = openPage(['projects.js'], true);
   const body = win.document.body;
   assert.ok(body.classList.contains('remote-desktop'));
@@ -288,7 +302,6 @@ test('in the split layout, a new project saved or cancelled closes the Projects 
   press(win, newPanel(host), 'project-cancel');
   assert.strictEqual(projectsTabs(win).length, 0);
   assert.ok(!body.classList.contains('content-pane-open'));
-  assert.ok(!body.classList.contains('content-pane-folded'), 'nothing to fold');
 
   // The same after the panel's model and folder were set, Cancel
   // pressed with the list of folders still open: the list does not go
@@ -321,8 +334,8 @@ test('in the split layout, a new project saved or cancelled closes the Projects 
   assert.strictEqual(shown(folderButton(newPanel(host))), '/work/ws');
   press(win, newPanel(host), 'project-cancel');
 
-  // Beside a file: the file stays open in the pane, which is folded
-  // away once the daemon has answered the save.
+  // Beside a file: once the daemon has answered the save the page's
+  // tab closes and the pane, still open, shows the file.
   send(win, {
     type: 'fileContent',
     tabId: win._testApi.getActiveTabId(),
@@ -342,16 +355,17 @@ test('in the split layout, a new project saved or cancelled closes the Projects 
     requestId: lastMsg(posted, 'saveProject').requestId,
   });
   assert.strictEqual(projectsTabs(win).length, 0);
-  assert.ok(body.classList.contains('content-pane-folded'));
-  assert.ok(!body.classList.contains('content-pane-open'));
+  assert.ok(body.classList.contains('content-pane-open'), 'the pane stays');
   assert.deepStrictEqual(
-    Array.from(win._testApi.openTabs().filter(t => t.isContentTab), t => t.title),
+    Array.from(
+      win.document.querySelectorAll(
+        '#content-tab-list .chat-tab.active .chat-tab-label',
+      ),
+      el => el.textContent,
+    ),
     ['notes.md'],
-    'the file is still open',
+    'the file is on show in it',
   );
-  // The pane's own button brings the file back.
-  click(win, byId(win, 'content-pane-show'));
-  assert.ok(body.classList.contains('content-pane-open'));
 });
 
 test('a panel\u2019s "Default model" opens the model list of the composer\u2019s picker under itself; a panel that names no model shows the Settings sheet\u2019s, written out, and follows it; searching is no edit, a pick is sent with Save and dropped by Cancel, and the list stays with the page when its panel goes', () => {
@@ -1171,20 +1185,95 @@ test('a setting left as it is follows the product\u2019s settings while the pane
   });
 });
 
-/** Whether the two sound boxes of `panel` are ticked: ["sent", "finished"]. */
-function soundBoxes(panel) {
-  return [boxes(panel).send_sound, boxes(panel).finish_sound];
+// The clips of the chat sounds, as the daemon's voice config names
+// them: the two there were before there was a choice, and the others
+// by their clip name.
+const SEND_CLIP = '/media/chat-send.mp3?v=abc123';
+const FINISH_CLIP = '/media/chat-receive.mp3?v=abc123';
+
+/** The URL the voice config gives the clip `name`. */
+function clipUrl(name) {
+  return '/media/sound-' + name + '.mp3?v=abc123';
 }
 
-test('a panel\u2019s two sound boxes show the project\u2019s own choice for each sound, else this browser\u2019s; a project saved with the one box there was shows that choice in both, and Save stores the two', () => {
-  // kissSounds.js keeps this browser's choice for each sound.
-  const scripts = ['projects.js', 'kissSounds.js'];
-  const {win, posted} = openPage(scripts);
+/**
+ * A page that plays the chat sounds (kissSounds.js keeps this
+ * browser's choice for each) on the recording players of
+ * speech_helpers: `players` lists them as the page makes them.
+ */
+function openSoundPage() {
+  let players;
+  const page = openPage(['projects.js', 'kissSounds.js'], false, win => {
+    const soundUrls = {};
+    for (const name of ['send-pop', 'receive-bell', 'receive-chime', 'receive-marimba'])
+      soundUrls[name] = clipUrl(name);
+    win.__VOICE__ = {
+      chatSendAudioUrl: SEND_CLIP,
+      chatReceiveAudioUrl: FINISH_CLIP,
+      soundUrls,
+    };
+    players = installAudio(win);
+  });
+  return Object.assign(page, {players});
+}
+
+/**
+ * What the "Sounds" of `panel` shows: whether a message sent sounds
+ * and which sound, the same for a chat finished, and the volume as
+ * the slider and the text beside it have it.
+ */
+function soundsShown(panel) {
+  return [
+    boxes(panel).send_sound,
+    soundList(panel, 'send_sound').value,
+    boxes(panel).finish_sound,
+    soundList(panel, 'finish_sound').value,
+    volumeSlider(panel).value + ' ' + panel.querySelector('.project-volume-value').textContent,
+  ];
+}
+
+/**
+ * What a row of a "Sounds" group is made of: what its box says, the
+ * name and the sounds of its list, and the name of its button.
+ */
+function soundRow(row) {
+  const [box, list] = row.querySelectorAll('label');
+  return [
+    box.textContent.trim(),
+    list.querySelector('.kiss-sr-only').textContent,
+    Array.from(list.querySelector('select').options, o => o.value + ' ' + o.textContent),
+    row.querySelector('button').getAttribute('aria-label'),
+  ];
+}
+
+/** Tick or untick the box `id` of the Settings sheet, as the user does. */
+function setSheetBox(win, id, on) {
+  byId(win, id).checked = on;
+  byId(win, id).dispatchEvent(new win.Event('change', {bubbles: true}));
+}
+
+/** Press Save in the panel of project `id`; the settings it sends. */
+function savedSettings(page, host, id) {
+  press(page.win, panelOf(host, id), 'project-save');
+  return plain(lastMsg(page.posted, 'saveProject').project.settings);
+}
+
+test('a panel\u2019s "Sounds" and "Notifications" fold like the groups of the keys; "Sounds" shows for each chat sound the project\u2019s own choice (whether it plays, which sound) and the project\u2019s volume, else this browser\u2019s; a project saved with the one box there was shows that choice in both boxes; Save stores what differs from the browser', () => {
+  const page = openSoundPage();
+  const {win} = page;
   send(win, {
     type: 'projects',
     projects: [
       project('plain', 'Plain'),
-      project('own', 'Own', {settings: {send_sound: true, finish_sound: false}}),
+      project('own', 'Own', {
+        settings: {
+          send_sound: true,
+          finish_sound: false,
+          send_sound_choice: 'pop',
+          finish_sound_choice: 'bell',
+          sound_volume: 40,
+        },
+      }),
       // Saved when one box stood for both sounds; the last was given
       // a box of its own for one of them since.
       project('old-quiet', 'Old quiet', {settings: {victory_sound: false}}),
@@ -1192,29 +1281,73 @@ test('a panel\u2019s two sound boxes show the project\u2019s own choice for each
       project('old-mixed', 'Old mixed', {
         settings: {victory_sound: true, finish_sound: false},
       }),
+      // Saved by a page that has a sound this one has not got.
+      project('newer', 'Newer', {settings: {finish_sound_choice: 'gong'}}),
     ],
   });
   const host = openProjects(win);
-  const shownIn = () =>
-    ['plain', 'own', 'old-quiet', 'old-loud', 'old-mixed'].map(id =>
-      soundBoxes(panelOf(host, id)),
-    );
-  const savedSettings = id => {
-    press(win, panelOf(host, id), 'project-save');
-    return plain(lastMsg(posted, 'saveProject').project.settings);
-  };
-  // This browser plays both sounds.
-  assert.deepStrictEqual(shownIn(), [
-    [true, true],
-    [true, false],
-    [false, false],
-    [true, true],
-    [true, false],
+  const plainPanel = panelOf(host, 'plain');
+
+  // The two groups are folded, and fold like the groups of the keys.
+  for (const title of ['Sounds', 'Notifications']) {
+    const {toggle, body} = subpanel(plainPanel, title);
+    const state = () => [
+      toggle.getAttribute('aria-expanded'),
+      toggle.classList.contains('expanded'),
+      body.hidden,
+    ];
+    assert.strictEqual(toggle.tagName, 'BUTTON');
+    assert.ok(toggle.querySelector('svg.config-subpanel-chevron'));
+    assert.deepStrictEqual(state(), ['false', false, true], title);
+    click(win, toggle);
+    assert.deepStrictEqual(state(), ['true', true, false], title);
+    click(win, toggle);
+    assert.deepStrictEqual(state(), ['false', false, true], title);
+  }
+  // "Sounds" has the volume, then the rows of the Settings sheet's for
+  // the two chat sounds: a box, the sounds to choose from, and a
+  // button that plays the one listed.
+  const sounds = subpanel(plainPanel, 'Sounds').body;
+  const slider = volumeSlider(plainPanel);
+  assert.strictEqual(slider.closest('label').firstChild.textContent, 'Volume');
+  assert.deepStrictEqual(
+    [slider.type, slider.min, slider.max, slider.step],
+    ['range', '0', '100', '5'],
+  );
+  const rows = Array.from(sounds.querySelectorAll('.config-sound-row'), soundRow);
+  assert.deepStrictEqual(rows[0], [
+    'Message sent',
+    'Sound of a message sent',
+    ['classic Classic', 'pop Pop', 'drop Drop', 'tap Tap', 'step Step'],
+    'Play the sound of a message sent',
   ]);
+  assert.deepStrictEqual(
+    rows,
+    all(win, '#sounds-body .config-sound-row').slice(0, 2).map(soundRow),
+    'as the Settings sheet has them',
+  );
+
+  // This browser plays both sounds, the classic ones, as loud as the
+  // clips are: what a project that has no say shows.
+  const shownIn = id => soundsShown(panelOf(host, id));
+  assert.deepStrictEqual(shownIn('plain'), [true, 'classic', true, 'classic', '100 100%']);
+  assert.deepStrictEqual(shownIn('own'), [true, 'pop', false, 'bell', '40 40%']);
+  assert.deepStrictEqual(
+    ['old-quiet', 'old-loud', 'old-mixed'].map(id => shownIn(id).filter(on => on === !!on)),
+    [
+      [false, false],
+      [true, true],
+      [true, false],
+    ],
+  );
+  // A sound this page has not got is not what the chats of the project
+  // play: the list shows this browser's.
+  assert.deepStrictEqual(shownIn('newer'), [true, 'classic', true, 'classic', '100 100%']);
+
   // Saved again, a project silenced with the one box stays silent for
   // both sounds, each under its own name.
   fill(win, panelOf(host, 'old-quiet'), '.project-description', 'No sounds');
-  assert.deepStrictEqual(savedSettings('old-quiet'), {
+  assert.deepStrictEqual(savedSettings(page, host, 'old-quiet'), {
     send_sound: false,
     finish_sound: false,
     api_keys: {},
@@ -1222,32 +1355,214 @@ test('a panel\u2019s two sound boxes show the project\u2019s own choice for each
   // One given the sounds with the one box, and one sound taken from
   // it now: that is all it differs in from this browser.
   setBox(win, panelOf(host, 'old-loud'), 'send_sound', false);
-  assert.deepStrictEqual(savedSettings('old-loud'), {send_sound: false, api_keys: {}});
-  assert.deepStrictEqual(savedSettings('old-mixed'), {finish_sound: false, api_keys: {}});
+  assert.deepStrictEqual(savedSettings(page, host, 'old-loud'), {
+    send_sound: false,
+    api_keys: {},
+  });
+  assert.deepStrictEqual(savedSettings(page, host, 'old-mixed'), {
+    finish_sound: false,
+    api_keys: {},
+  });
+  // A sound picked and a volume set are the project's own; the text
+  // beside the slider follows it as it moves.
+  pickOption(win, soundList(plainPanel, 'finish_sound'), 'bell');
+  setVolume(win, plainPanel, 55);
+  assert.strictEqual(plainPanel.querySelector('.project-volume-value').textContent, '55%');
+  assert.deepStrictEqual(savedSettings(page, host, 'plain'), {
+    finish_sound_choice: 'bell',
+    sound_volume: 55,
+    api_keys: {},
+  });
+  // Set to what this browser plays anyway, a choice is the project's
+  // no more: Save leaves it out, as it does the box that says what the
+  // browser's does.
+  const own = panelOf(host, 'own');
+  pickOption(win, soundList(own, 'finish_sound'), 'classic');
+  setVolume(win, own, 100);
+  assert.deepStrictEqual(savedSettings(page, host, 'own'), {
+    send_sound_choice: 'pop',
+    finish_sound: false,
+    api_keys: {},
+  });
+  // A sound this page has not got is kept for the pages that have it.
+  fill(win, panelOf(host, 'newer'), '.project-description', 'Kept');
+  assert.deepStrictEqual(savedSettings(page, host, 'newer'), {
+    finish_sound_choice: 'gong',
+    api_keys: {},
+  });
+});
 
-  // "Play message sent sound" is unticked in Settings: a panel shows
-  // it for the sound its project has no say on, at the next repaint.
-  const sent = byId(win, 'cfg-send-sound');
-  sent.checked = false;
-  sent.dispatchEvent(new win.Event('change', {bubbles: true}));
-  send(win, {type: 'configData', config: CONFIG, apiKeys: KEYS});
-  assert.deepStrictEqual(shownIn(), [
-    [false, true],
-    [true, false],
-    [false, false],
-    [false, true],
-    [true, false],
-  ]);
+test('the button of a row of "Sounds" plays the sound the row lists as loud as the panel\u2019s slider says; a panel follows the sounds of this browser as they change, in the Settings sheet or in another page; a page that plays no sounds lists none', () => {
+  const page = openSoundPage();
+  const {win, players} = page;
+  send(win, {
+    type: 'projects',
+    projects: [
+      project('plain', 'Plain'),
+      project('own', 'Own', {settings: {finish_sound_choice: 'bell', sound_volume: 40}}),
+      project('follower', 'Follower'),
+    ],
+  });
+  const host = openProjects(win);
+  const [plainPanel, own, follower] = ['plain', 'own', 'follower'].map(id => panelOf(host, id));
+  const play = (panel, sound) =>
+    click(win, panel.querySelector('.project-sound-preview[data-sound="' + sound + '"]'));
+  // What the page played since the last look: [clip, volume, plays].
+  const heard = () => players.splice(0).map(p => [p.src, p.volume, p.playCalls]);
+
+  play(own, 'finish_sound');
+  assert.deepStrictEqual(heard(), [[clipUrl('receive-bell'), 0.4, 1]]);
+  // What the form shows is what is heard, saved or not.
+  pickOption(win, soundList(own, 'finish_sound'), 'marimba');
+  setVolume(win, own, 55);
+  play(own, 'finish_sound');
+  assert.deepStrictEqual(heard(), [[clipUrl('receive-marimba'), 0.55, 1]]);
+  // A sound whose box is clear can be heard too.
+  setBox(win, plainPanel, 'send_sound', false);
+  play(plainPanel, 'send_sound');
+  assert.deepStrictEqual(heard(), [[SEND_CLIP, 1, 1]]);
+  assert.strictEqual(lastMsg(page.posted, 'saveProject'), null, 'a sound played saves nothing');
+
+  // A box, a list and the slider of the Settings sheet's "Sounds": a
+  // panel shows them at once for what its project has no say on.
+  assert.deepStrictEqual(soundsShown(follower), [true, 'classic', true, 'classic', '100 100%']);
+  setSheetBox(win, 'cfg-send-sound', false);
+  pickOption(win, byId(win, 'cfg-finish-sound-choice'), 'chime');
+  byId(win, 'cfg-sounds-volume').value = '30';
+  byId(win, 'cfg-sounds-volume').dispatchEvent(new win.Event('input', {bubbles: true}));
+  assert.deepStrictEqual(soundsShown(follower), [false, 'classic', true, 'chime', '30 30%']);
+  assert.deepStrictEqual(
+    soundsShown(own),
+    [false, 'classic', true, 'marimba', '55 55%'],
+    'what the user set in a panel stays',
+  );
+  // Another page of the browser mutes "Chat finished".
+  win.localStorage.setItem('kissFinishSound', 'off');
+  win.dispatchEvent(new win.StorageEvent('storage', {key: 'kissFinishSound'}));
+  assert.deepStrictEqual(soundsShown(follower), [false, 'classic', false, 'chime', '30 30%']);
   // A project that asks for the muted sound keeps that choice alone.
-  setBox(win, panelOf(host, 'plain'), 'send_sound', true);
-  assert.deepStrictEqual(savedSettings('plain'), {send_sound: true, api_keys: {}});
+  setBox(win, follower, 'send_sound', true);
+  assert.deepStrictEqual(savedSettings(page, host, 'follower'), {
+    send_sound: true,
+    api_keys: {},
+  });
+
   // A browser that muted the one box there was shows both unticked.
-  const muted = openPage(scripts);
+  const muted = openSoundPage();
   muted.win.localStorage.setItem('kissVictorySound', 'off');
   muted.win.dispatchEvent(new muted.win.StorageEvent('storage', {key: 'kissVictorySound'}));
   const mutedHost = openProjects(muted.win);
   click(muted.win, mutedHost.querySelector('.projects-new-btn'));
-  assert.deepStrictEqual(soundBoxes(newPanel(mutedHost)), [false, false]);
+  assert.deepStrictEqual(soundsShown(newPanel(mutedHost)), [
+    false,
+    'classic',
+    false,
+    'classic',
+    '100 100%',
+  ]);
+
+  // A page without kissSounds.js makes no sound: its panels list none
+  // and their buttons play nothing.
+  const silent = openPage();
+  const silentHost = openProjects(silent.win);
+  click(silent.win, silentHost.querySelector('.projects-new-btn'));
+  const bare = newPanel(silentHost);
+  assert.deepStrictEqual(soundsShown(bare), [true, '', true, '', '100 100%']);
+  assert.strictEqual(soundList(bare, 'send_sound').options.length, 0);
+  click(silent.win, bare.querySelector('.project-sound-preview'));
+});
+
+// What the line under "Also notify on the desktop" says in a browser
+// that has no notifications of the system, as jsdom.
+const NO_SYSTEM_NOTICES = 'This browser has no notifications of the system.';
+
+test('a panel\u2019s "Notifications" shows for each box the project\u2019s own choice, else this browser\u2019s, which it follows; Save stores what differs from the browser; the line under "Also notify on the desktop" says what the browser does about notifications of the system', () => {
+  const page = openPage();
+  const {win} = page;
+  send(win, {
+    type: 'projects',
+    projects: [
+      project('plain', 'Plain'),
+      project('own', 'Own', {
+        settings: {notify_finished: false, notify_question: false, notify_desktop: true},
+      }),
+      project('follower', 'Follower'),
+    ],
+  });
+  const host = openProjects(win);
+  const [plainPanel, own] = ['plain', 'own'].map(id => panelOf(host, id));
+  const SETTINGS = ['notify_finished', 'notify_question', 'notify_desktop'];
+  const notices = id => SETTINGS.map(setting => boxes(panelOf(host, id))[setting]);
+
+  // The boxes of the Settings sheet's "Notifications" for the chats.
+  const labels = Array.from(
+    subpanel(plainPanel, 'Notifications').body.querySelectorAll('label'),
+    label => label.textContent.trim(),
+  );
+  assert.deepStrictEqual(labels, [
+    'Notify when a chat finishes',
+    'Notify when a chat asks a question',
+    'Also notify on the desktop',
+  ]);
+  assert.deepStrictEqual(
+    labels,
+    ['cfg-notify-finished', 'cfg-notify-question', 'cfg-notify-desktop'].map(id =>
+      byId(win, id).closest('label').textContent.trim(),
+    ),
+  );
+  // This browser is told of a chat that finished and of a question,
+  // not on the desktop: what a project that has no say shows.
+  assert.deepStrictEqual(notices('plain'), [true, true, false]);
+  assert.deepStrictEqual(notices('own'), [false, false, true]);
+  // The line under "Also notify on the desktop" is the box's
+  // description, each panel's its own.  A project holds for every
+  // browser that shows its chats, so the box can be ticked where this
+  // browser has no such notifications.
+  const describedBy = panel => {
+    const box = panel.querySelector('input[data-setting="notify_desktop"]');
+    assert.ok(!box.disabled);
+    return win.document.getElementById(box.getAttribute('aria-describedby'));
+  };
+  for (const panel of [plainPanel, own]) {
+    const note = describedBy(panel);
+    assert.ok(panel.contains(note));
+    assert.deepStrictEqual(
+      [note.getAttribute('role'), note.hidden, note.textContent],
+      ['status', false, NO_SYSTEM_NOTICES],
+    );
+  }
+  assert.notStrictEqual(describedBy(plainPanel), describedBy(own));
+
+  // What differs from this browser is the project's own.
+  setBox(win, plainPanel, 'notify_finished', false);
+  setBox(win, plainPanel, 'notify_desktop', true);
+  assert.deepStrictEqual(savedSettings(page, host, 'plain'), {
+    notify_finished: false,
+    notify_desktop: true,
+    api_keys: {},
+  });
+  // Set back to what this browser does anyway, a box is the project's
+  // no more.
+  setBox(win, plainPanel, 'notify_desktop', false);
+  assert.deepStrictEqual(savedSettings(page, host, 'plain'), {
+    notify_finished: false,
+    api_keys: {},
+  });
+  setBox(win, own, 'notify_finished', true);
+  assert.deepStrictEqual(savedSettings(page, host, 'own'), {
+    notify_question: false,
+    notify_desktop: true,
+    api_keys: {},
+  });
+
+  // A box of the Settings sheet's "Notifications" unticked, here or in
+  // another page of the browser: a panel shows it at once for what
+  // its project has no say on.
+  setSheetBox(win, 'cfg-notify-question', false);
+  assert.deepStrictEqual(notices('follower'), [true, false, false]);
+  win.localStorage.setItem('kissNotifyFinished', 'off');
+  win.dispatchEvent(new win.StorageEvent('storage', {key: 'kissNotifyFinished'}));
+  assert.deepStrictEqual(notices('follower'), [false, false, false]);
 });
 
 test('an older daemon\u2019s refusal of a read the page issues on its own is not shown as an error, nor taken for the answer to something else; the refusal of a read the user asked for is', () => {

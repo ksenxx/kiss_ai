@@ -17,9 +17,9 @@ const {
   typeInto: typeIntoElement,
 } = require('./simplify2_harness');
 
-/** Click the tab bar's settings gear (asserting it is rendered). */
+/** Click the sidebar's Settings row (asserting it is rendered). */
 function openSettings(win) {
-  click(win, byId(win, 'settings-btn'));
+  click(win, byId(win, 'settings-row'));
 }
 
 /** Click the settings sheet's close button. */

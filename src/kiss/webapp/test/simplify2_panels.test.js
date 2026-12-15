@@ -50,8 +50,8 @@ function run() {
   tricksBtn.click();
   assert.ok(!isOpen(win, 'tricks-panel'), 'toggle button closes tricks panel');
 
-  const gear = doc.querySelector('#settings-btn');
-  assert.ok(gear, 'tab bar renders the settings gear button');
+  const gear = doc.querySelector('#settings-row');
+  assert.ok(gear, 'the sidebar renders the Settings row');
   const settingsPanel = doc.getElementById('settings-panel');
   assert.strictEqual(settingsPanel.getAttribute('role'), 'region');
   assert.strictEqual(settingsPanel.getAttribute('aria-label'), 'Settings');

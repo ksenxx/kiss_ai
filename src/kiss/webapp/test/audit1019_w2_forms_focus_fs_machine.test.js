@@ -40,7 +40,6 @@ const {
 const {
   all,
   key,
-  showSection,
   showPane,
   menuItem,
   rightClick,
@@ -186,7 +185,7 @@ function boot() {
     machine: 'laptop',
   });
   send(win, {type: 'machines', machines: MACHINES, checkedAt: 1});
-  showSection(win, 'meta-explorer');
+  showPane(win, 'meta-explorer-tab');
   answerListing(win, posted, '/work/ws', '', HOME_FILES);
   posted.length = 0;
   return made;

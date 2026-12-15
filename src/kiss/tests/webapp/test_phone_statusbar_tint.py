@@ -133,9 +133,10 @@ def test_strip_is_on_top_at_the_sampled_point_whatever_is_on_screen(browser, har
 
         # The Chats drawer is another colour than the chat, and it lies
         # under the point: the strip still is what the phone reads, and
-        # the drawer looks the same with the strip as without it.
+        # the drawer looks the same with the strip as without it.  The
+        # swipe rests before it lifts: a tap follows it.
         cdp = _touch_session(page)
-        _swipe_right(cdp)
+        _swipe_right(cdp, rest=True)
         _wait_screen(page, "chats")
         assert _sampled(page)["colour"] == _LIGHT
         drawer = page.evaluate(
@@ -147,20 +148,17 @@ def test_strip_is_on_top_at_the_sampled_point_whatever_is_on_screen(browser, har
         assert _top_band(page) == with_strip, "the strip paints over the page"
         page.evaluate(_SET_STRIP_VISIBILITY_JS, "")
 
-        # The task-info drawer over its scrim, then the panel its
-        # Settings button opens under the chat header.  The last swipe
-        # rests before it lifts: a tap follows it.
-        _swipe_left(cdp)
-        _wait_screen(page, "chat")
-        _swipe_left(cdp, rest=True)
-        _wait_screen(page, "info")
-        _sampled(page)
-        page.tap("#settings-btn")
+        # The sheet the Settings row of that drawer opens under the chat
+        # header, then the task-info drawer over its scrim.
+        page.tap("#settings-row")
         _wait_screen(page, "chat")
         expect(page.locator("#settings-panel")).to_be_visible()
         _sampled(page)
         page.tap("#settings-panel-close")
         expect(page.locator("#settings-panel")).to_be_hidden()
+        _swipe_left(cdp)
+        _wait_screen(page, "info")
+        _sampled(page)
     finally:
         context.close()
 

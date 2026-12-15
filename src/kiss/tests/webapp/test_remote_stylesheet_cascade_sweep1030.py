@@ -626,7 +626,7 @@ def test_restart_question_scrolls_with_the_settings_and_covers_nothing(page: Pag
     what followed it is back under the row."""
     page.set_viewport_size({"width": 1280, "height": 480})
     page.evaluate(_UNFOLD_VOICE_AND_SPEECH_JS)
-    page.click("#settings-btn")
+    page.click("#settings-row")
     page.wait_for_selector("#settings-panel.open")
     page.evaluate(_TASK_RUNS_JS)
     folded = page.evaluate(_RESTART_QUESTION_JS, _SETTINGS_SCROLLER)
