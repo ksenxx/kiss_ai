@@ -39,22 +39,22 @@ test('a question that waits for its answer is read whole', () => {
   askCall(page, 41);
   // The call is the current event, one line, until the daemon asks.
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 2 events',
     'Question Which branch?',
-    '#compact-live',
   ]);
   ask(page, 'q1');
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 2 events',
     'open: Question (answer in the chat box below)',
-    '#compact-live',
   ]);
   askDone(page);
   answer(page);
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 4 events',
     'Thinking',
-    '#compact-live',
   ]);
   assert.deepStrictEqual(inside(page).slice(2), ['open: Question', 'open: Response']);
 
@@ -65,14 +65,14 @@ test('a question that waits for its answer is read whole', () => {
   startTask(late);
   askCall(late, 42);
   send(late.win, {type: 'warning', message: 'slow network', tabId: late.tabId});
-  const closed = ['Trajectory 2 events', 'Warning: slow network', '#compact-live'];
+  const closed = ['#compact-live', 'Trajectory 2 events', 'Warning: slow network'];
   assert.deepStrictEqual(shape(late), closed);
   ask(late, 'q2');
   assert.deepStrictEqual(shape(late), [
+    '#compact-live',
     'Trajectory 1 event',
     'open: Question (answer in the chat box below)',
     'Warning: slow network',
-    '#compact-live',
   ]);
   // The daemon closes the question: its panel folds at once.
   askDone(late);
@@ -101,23 +101,23 @@ test('an answered question stays in sight until the daemon closes it', () => {
   // The answer is on its way: the panel stays where it stands, without
   // the hint of the answer box, also when the next event comes.
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 2 events',
     'open: Question',
-    '#compact-live',
   ]);
   tool(page, 2);
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 3 events',
     'open: Question',
     'Thinking',
-    '#compact-live',
   ]);
   // The daemon closes the question: its panel folds with the others.
   askDone(page);
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 4 events',
     'Thinking',
-    '#compact-live',
   ]);
 });
 
@@ -133,14 +133,14 @@ test('a question that waits stays whole on the page; the letter of an answered o
   send1({type: 'tool_result', name: 'Read', content: 'data'});
   askCall(page, 44);
   tool(page, 1);
-  assert.deepStrictEqual(shape(page), ['Trajectory 4 events', 'Thinking', '#compact-live']);
+  assert.deepStrictEqual(shape(page), ['#compact-live', 'Trajectory 4 events', 'Thinking']);
   assert.strictEqual(page.O.querySelectorAll(':scope > [data-gone]').length, 2);
   ask(page, 'q4');
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 3 events',
     'open: Question (answer in the chat box below)',
     'Thinking',
-    '#compact-live',
   ]);
 
   // The page missed the answer.  The daemon's replay for a page in
@@ -155,7 +155,7 @@ test('a question that waits stays whole on the page; the letter of an answered o
       {type: 'tool_call', name: 'Read', path: 'f2.txt'},
     ],
   });
-  assert.deepStrictEqual(shape(page), ['Trajectory 4 events', 'Read f2.txt', '#compact-live']);
+  assert.deepStrictEqual(shape(page), ['#compact-live', 'Trajectory 4 events', 'Read f2.txt']);
   win.document.getElementById('task-input').value = 'and the tests';
   click(win, win.document.getElementById('send-btn'));
   assert.strictEqual(ofType(page.posted, 'userAnswer').length, 0);
@@ -174,14 +174,14 @@ test('a question that waits stays whole on the page; the letter of an answered o
       {type: 'tool_call', name: 'Read', path: 'f4.txt'},
     ],
   });
-  assert.deepStrictEqual(shape(page), ['Trajectory 4 events', 'Read f4.txt', '#compact-live']);
+  assert.deepStrictEqual(shape(page), ['#compact-live', 'Trajectory 4 events', 'Read f4.txt']);
   assert.strictEqual(page.O.querySelectorAll(':scope > [data-gone]').length, 3);
   ask(page, 'q5');
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 3 events',
     'open: Question (answer in the chat box below)',
     'Read f4.txt',
-    '#compact-live',
   ]);
 });
 

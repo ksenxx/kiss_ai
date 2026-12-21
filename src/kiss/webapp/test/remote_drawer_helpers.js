@@ -11,7 +11,7 @@
 // to one.
 
 const assert = require('assert');
-const {send, ofType, lastMsg} = require('./simplify2_harness');
+const {send, ofType} = require('./simplify2_harness');
 
 // How often main.js polls for the task update while it is on screen.
 const POLL_MS = 5000;
@@ -21,9 +21,16 @@ function drawerOpen(win) {
   return win.document.getElementById('meta-panel').classList.contains('open');
 }
 
-/** Every getTaskUpdate message posted so far, oldest first. */
+/**
+ * Every getTaskUpdate poll posted so far, oldest first: what the
+ * progress on screen asks.  The page's word that the chat of a running
+ * task is on its screen or has left it is a getTaskUpdate too, told
+ * by its `visible`, and no poll (taskUpdatePolling.test.js covers it).
+ */
 function polls(wv) {
-  return ofType(wv.posted, 'getTaskUpdate');
+  return ofType(wv.posted, 'getTaskUpdate').filter(
+    m => m.visible === undefined,
+  );
 }
 
 /** How many getTaskUpdate polls the page has posted. */
@@ -33,7 +40,7 @@ function pollCount(wv) {
 
 /** The newest getTaskUpdate poll (asserting one has fired). */
 function lastPoll(wv) {
-  const poll = lastMsg(wv.posted, 'getTaskUpdate');
+  const poll = polls(wv).pop();
   assert.ok(poll, 'a getTaskUpdate poll must have fired');
   return poll;
 }

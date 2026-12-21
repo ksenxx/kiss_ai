@@ -36,6 +36,7 @@ import kiss.agents.sorcar.persistence as persistence
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
 from kiss.tests.conftest import (
+    join_orphan_sweeps,
     nproc_limit_lowered_to_one,
     thread_start_can_be_starved,
 )
@@ -130,8 +131,14 @@ def _every_call(frame_locals: dict[str, Any]) -> bool:
 
 @contextlib.contextmanager
 def _home_replaced_by_a_file() -> Iterator[None]:
-    """Make the daemon's home a file for the block: no history can be opened there."""
+    """Make the daemon's home a file for the block: no history can be opened there.
+
+    The server's startup threads are joined first: they write into the
+    home for a while after ``AgentServer()`` has returned, and a file one
+    of them creates while the tree is removed fails its ``rmdir``.
+    """
     home = persistence._KISS_DIR
+    join_orphan_sweeps()
     shutil.rmtree(home)
     home.write_text("")
     try:

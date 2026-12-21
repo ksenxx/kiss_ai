@@ -317,30 +317,52 @@ def test_task_stop_abandons_a_tool_that_survives_the_interrupt(
     ]
 
 
+SPENT_AT: list[float] = []
+"""When a tool of a test hit the budget (``time.monotonic()``).
+
+"At once" is counted from there, against a child that lingers for longer
+and a stall timeout longer still: how long a busy machine takes to start
+the processes that make the call says nothing about the wait the error ends.
+"""
+
+
+def spend_all(text: str) -> str:
+    """:func:`exhaust` the budget, noting when in :data:`SPENT_AT`.
+
+    Args:
+        text: Ignored.
+
+    Returns:
+        ``"spent"``.
+    """
+    SPENT_AT.append(time.monotonic())
+    return exhaust(text)
+
+
 def test_fatal_limit_on_the_bridge_ends_the_turn_at_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Codex hangs after a tool spent the whole budget: the turn is ended by the
     limit error without waiting for Codex (or its stall timeout)."""
     printer = _RecordingPrinter()
-    turns = [{"mcp_calls": [["exhaust", {"text": "all"}]], "text": "never", "hang": 30}]
+    turns = [{"mcp_calls": [["spend_all", {"text": "all"}]], "text": "never", "hang": 30}]
     _install_fake_codex(tmp_path, monkeypatch, turns)
     agent = KISSAgent("codex bridge limit")
     AGENT_UNDER_TEST.append(agent)
-    began = time.monotonic()
+    SPENT_AT.clear()
     with pytest.raises(BudgetExceededError, match="budget exceeded"):
         agent.run(
             model_name="codex/gpt-5.5",
             printer=printer,
             prompt_template=TASK,
-            tools=[structured_finish, exhaust],
+            tools=[structured_finish, spend_all],
             is_agentic=True,
             verbose=False,
         )
-    assert time.monotonic() - began < 10
+    assert time.monotonic() - SPENT_AT[0] < 10
     # The call that ran is in the trajectory and replayed into the model
     # conversation (with the limit error as its recorded outcome).
-    assert ("user", "[exhaust]: spent") in [(m["role"], m["content"]) for m in agent.messages]
+    assert ("user", "[spend_all]: spent") in [(m["role"], m["content"]) for m in agent.messages]
     tool_msgs = [m["content"] for m in agent.model.conversation if m["role"] == "tool"]
     assert len(tool_msgs) == 1 and "budget exceeded" in tool_msgs[0]
 
@@ -841,9 +863,22 @@ class _BridgeError:
         return self.bridge.error
 
 
+AT_ONCE = 1.0
+"""Seconds in which a wait has to end once the bridge has the error (:data:`SPENT_AT`).
+
+The waits look for it every 0.1 s (``_STOP_POLL_SECONDS``) or 0.01 s
+(``_EXIT_POLL_SECONDS``); the rest is for a busy machine, where up to
+0.5 s was measured (Windows, 16 busy loops on 4 processors).  A wait
+that looked every 2 s ends 1.7 s after the error on an idle machine:
+the tool hits the budget 0.3 s into the call, which the child makes as
+the wait begins.
+"""
+
+
 def _spend_slowly(call: dict[str, Any]) -> tuple[str, str]:
-    """Executor that hits the budget 0.3 s into every call."""
+    """Executor that hits the budget 0.3 s into every call, and notes when (:data:`SPENT_AT`)."""
     time.sleep(0.3)
+    SPENT_AT.append(time.monotonic())
     raise BudgetExceededError("spent on the bridge")
 
 
@@ -862,26 +897,26 @@ def _child_calling_the_bridge(bridge: ToolBridge, then: str) -> list[str]:
 def test_fatal_tool_error_ends_the_wind_down_wait() -> None:
     """The child closed stdout with a tool call in flight and lingers: the error the
     call raises ends ``raise_for_exit`` at once instead of a normal return."""
+    SPENT_AT.clear()
     with ToolBridge(NOOP_SCHEMA, _spend_slowly) as bridge:
-        child = _child_calling_the_bridge(bridge, "os.close(1)\ns.recv(4096)\ntime.sleep(2)\n")
-        began = time.monotonic()
+        child = _child_calling_the_bridge(bridge, "os.close(1)\ns.recv(4096)\ntime.sleep(8)\n")
         with _CLIProcess(child, "fake", timeout=20.0, caller_error=_BridgeError(bridge)) as proc:
             assert list(proc.lines()) == []
             with pytest.raises(BudgetExceededError, match="spent on the bridge"):
                 proc.raise_for_exit()
-        assert time.monotonic() - began < 1.5
+            ended = time.monotonic()  # the wait, not the stopping of the child after it
+        assert ended - SPENT_AT[0] < AT_ONCE
 
 
 def test_fatal_tool_error_ends_a_blocked_prompt_write() -> None:
     """The child never reads its prompt while its tool call hits the budget: the
     error ends ``send_prompt`` at once, and its writer with it, not a stall timeout."""
+    SPENT_AT.clear()
     with ToolBridge(NOOP_SCHEMA, _spend_slowly) as bridge:
         child = _child_calling_the_bridge(bridge, "s.recv(4096)\ntime.sleep(8)\n")
-        began = time.monotonic()
-        with (
-            _CLIProcess(child, "fake", timeout=1.5, caller_error=_BridgeError(bridge)) as proc,
-            pytest.raises(BudgetExceededError, match="spent on the bridge"),
-        ):
-            proc.send_prompt("x" * 1_000_000)
-        assert time.monotonic() - began < 1.2
+        with _CLIProcess(child, "fake", timeout=20.0, caller_error=_BridgeError(bridge)) as proc:
+            with pytest.raises(BudgetExceededError, match="spent on the bridge"):
+                proc.send_prompt("x" * 1_000_000)
+            ended = time.monotonic()  # the wait, not the stopping of the child after it
+        assert ended - SPENT_AT[0] < AT_ONCE
         assert proc._writer is not None and not proc._writer.is_alive()

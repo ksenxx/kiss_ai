@@ -918,7 +918,24 @@ let in without one, `historySignInTag`): a page kept for another
 sign-in is dropped unpainted (`ownHistoryCache`), and when the
 transport's `daemonStatus` finds the page under another sign-in than
 before, or under none once the daemon refused it or ended its
-session, the list is emptied (`noteHistorySignIn`).
+session, the list is emptied (`noteHistorySignIn`).  Since 12-20 the
+list keeps its place when live updates build it again
+(`media/main.js`): the view on screen built again, a refresh of its
+rows, gets its scroll offset back (unless the scroll to the task on
+screen, which had waited for the task's row, ran in the build),
+while another view (another
+search text, another tag, machine or WORKDIR filter, another
+grouping of the rows) starts at the list's top (`noteHistoryView`,
+`historyViewKey`).
+The list goes to the row of the task on screen, or to the header of
+the folded panel that holds the row, its project's or else its chat's
+(`historyShownFor`, `scrollIntoView({block: 'center'})`), when that
+task becomes another one, when its chat moves to another project,
+when it starts to run and when the view changes, never because a task
+ended, and not at all while the user is at the list, that is while
+their last key, press, turn of the wheel or touch was in it
+(`noteHistoryInUse`, `setHistoryActiveTask`): rows they scroll
+through, or one they press, stay where they are.
 
 Inheritance (`agent_dispatch.inherit_from_parent`) applies to every
 dispatched script that is not a channel, unless the call's `inherit`
@@ -1063,23 +1080,58 @@ gateway, a `base_url` in the model configuration, is read as
 written, so a regional id the catalog does not list takes neither
 alias nor effort from the name behind it; a `MY_MODELS.json` model
 with an endpoint of its own keeps the whole name it is registered
-under and equals only itself, whatever bundled model it resembles;
-the effort does, and it is the one the pair asks its provider for,
-read as the adapter built for the name reads it,
-`_model_and_effort`: a `reasoning_effort` in the model
+under and equals only itself, whatever bundled model it resembles,
+since 12-20 only in a run that goes to that endpoint (one given no
+model configuration, or framework flags alone, or a `base_url` that
+is the registered endpoint once one trailing `/` is dropped from
+each and all before the path, the scheme and the host, is in lower
+case, `_endpoint_url`, which makes nothing else alike: a default
+port written out, `:443`, is another endpoint), a registered name
+sent to another `base_url`
+being that gateway's model as any name sent there is, and one
+given a provider setting without a `base_url` the model its name
+stands for at that provider;
+the effort does, and it is the one the tool turns of the run ask
+the provider for, read as the agent and the adapter built for the
+name read it, `_model_and_effort`: since 12-20 the `run_effort` of
+the model configuration on a model whose entry carries a `thinking`
+level (`model_info.run_effort`, the rule `KISSAgent._turn_effort`
+sends by), else a `reasoning_effort` in the model
 configuration, else the setting in the provider's own spelling
 (`_asked_effort`: `reasoning.effort` for an OpenAI-compatible
 adapter, where a key holding only nulls asks for the provider's
 default, `output_config.effort` for the Anthropic, Bedrock and
-Claude Code adapters, a level or a budget of
-`thinking_config` for Gemini), else the catalog effort of the name,
+Claude Code adapters), else the catalog effort of the name,
 else, on the Codex CLI alone, the one a suffix the catalog does not
 list names, so `codex/gpt-6-astra-xhigh` runs at `xhigh` and
-`cc/opus-xhigh` is `cc/opus`; Gemini runs `xhigh` and `max` at the
+`cc/opus-xhigh` is `cc/opus`; a Gemini model's is, since 12-20, the
+level or the budget its adapter says its requests carry
+(`gemini_model.sent_thinking_config`): a `reasoning_effort` of
+`xhigh` or `max` is the
 model's top level, `xhigh` where the catalog lists an `-xhigh` alias
 of the model and `high` elsewhere,
 `model_info.gemini_top_thinking_level`, so since 12-19
-`gemini-4-neon-xhigh` and `gemini-4-neon-high` are two workers) is
+`gemini-4-neon-xhigh` and `gemini-4-neon-high` are two workers, and
+a level or a budget of the caller's own `thinking_config` counts as
+given; since 12-20 two runs of one model at one effort are still
+two workers when they ask for another amount of thinking beside it
+(`_thinking_of`: Anthropic's `thinking` parameter where it is not
+the model's default, `_claude_thinking`, and the `max_tokens` and
+`enabled` of a Responses request's `reasoning`, as OpenRouter takes
+them), and model, effort and thinking are those of the request's
+body: what the configuration's `extra_body` puts there (`model`,
+`reasoning`, `reasoning_effort`, `output_config`, `thinking`; for
+Gemini the `thinkingConfig` in the `extra_body` of `http_options`)
+stands for what the adapter wrote, a level the route lowers is the
+one it runs (`_level_run`: the Claude Code CLI and OpenRouter's
+OpenAI models run a level the model lacks at the highest one the
+catalog lists for it below, so `xhigh` on `cc/claude-opus-4-6` is
+`high`), a Chat Completions request with tools carries no effort of
+the adapter's to an endpoint known to refuse the two together
+(`_chat_tool_turn`), only one that `extra_body` puts in its body,
+and levels are compared in lower case, the name without the white
+space around it, which the model factory, `model_info.model`, drops
+since 12-20 as well) is
 the same model with less context (the benchmark
 trials of 2026-10-31 that fanned out passed 29% against 37% without),
 so inside a task it is refused (`fanout_guard.same_model_conflict`,
@@ -2380,7 +2432,8 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   and `LISTED_LANGUAGES_AUDIO_MODEL` (`"gemini-4-hydrogen-low"`) when
   languages are listed (naming those languages in its prompt and
   running `identify_language` in parallel on the audio after
-  `wake_samples`, unless its caller passed that request as `spoken`).
+  `wake_samples`, unless its caller passed that request as `spoken`,
+  which none does since 12-20).
   It makes at most two attempts.  The second appends
   `RETRY_EXTRA_TAIL_SECONDS` (1.0 s) of silence and runs on
   `DEFAULT_AUDIO_MODEL`; it follows a first attempt whose request
@@ -2426,21 +2479,25 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   recording holds words: one in which `gpt-transcribe` made out none
   is answered with empty text (the audio models write sentences of
   their own for a keyboard or a cough).  That answer is waited for
-  until `TRANSCRIBE_TIMEOUT_SECONDS`, 15.0 s, after it was asked: one
-  that has not come by then decides nothing, like a request that
-  fails, and a request whose turn has not come when the audio model
-  fails is not sent.
+  until `TRANSCRIBE_TIMEOUT_SECONDS`, 15.0 s, after it was asked, or
+  until the audio model's answer when that comes later: one that has
+  not come by then decides nothing, like a request that fails, and a
+  request whose turn on the pool has not come by then, or when the
+  audio model fails, is not sent.
   Wake-word commands (`voiceTranscribe` without `dictation`) call
   `dictation.transcribe_command`, which runs `transcribe_pcm` (its
-  prompt extended by `WAKE_WORD_PROMPT` when the recording begins with
-  the wake word's audio, so that the word is written in Latin letters
+  prompt extended by `WAKE_WORD_PROMPT`, in place of
+  `PRODUCT_NAME_PROMPT`, when the recording begins with
+  the wake word's audio, `expect_wake_prefix`, so that the word is
+  written in Latin letters
   whatever the language of the rest, and alone when nothing follows
   it) and,
   when `"en"` is in `voice_languages`, has `transcribe_english` hear
   the post-wake audio meanwhile.  That answer counts only when it has
   come by the time `transcribe_pcm` returns, the command text is
-  nonempty and in Latin letters (all of it, or most of at least
-  `FAST_PATH_WORDS`, 4, words) and its language is not `"en"` already:
+  nonempty and in Latin letters (all of it, or at least
+  `FAST_PATH_WORDS`, 4, of its words that are more than half of them,
+  `_is_mostly_latin`) and its language is not `"en"` already:
   the language
   becomes `"en"` when the English transcript, a leading wake phrase
   stripped (`strip_leading_wake_word`), has at least `FAST_PATH_WORDS`
@@ -5034,7 +5091,19 @@ SEA's own `tool_call_hook` need not restate:
   (`useful_tools._BASH`, `_popen_kwargs`: `shell=True` would run
   `/bin/sh`, dash on Debian, which expands no braces and has no
   arrays); a host without bash gets the platform shell, Windows
-  without Git Bash PowerShell.
+  without Git Bash PowerShell.  On Windows the command reaches Git
+  Bash in the environment variable `KISS_BASH_COMMAND` since 12-20
+  and no longer as the argument of `bash -c`, which Git Bash's MSYS
+  runtime cut at 8,186 characters, so bash ran the start of a longer
+  command and dropped the rest: the script `bash -c` gets instead
+  copies the variable, unsets it and `eval`s the copy
+  (`_RUN_BASH_COMMAND_ENV`), so the command and the programs it starts
+  do not find the variable in their environment.  A foreground
+  command, a background job and the probe that reads what a `sleep`
+  word means in the command's shell all start this way
+  (`useful_tools._for_whoever`, the one place `UsefulTools._spawn`,
+  `_spawn_job` and `_host_sleep_probe` take their arguments and
+  environment from).
 - **Polling in one call.**  `Bash(command, until="<regex>",
   poll_seconds=5, timeout_seconds=N)` re-runs a cheap read-only
   command (`grep DONE build.log; tail -3 build.log`) every
@@ -6298,7 +6367,8 @@ SEA's hooks, so a hook author knows what the model reads:
   families, OpenAI GPT-5.6+, and Bedrock GPT), and `pings`
   (`cache_gateway_pings`: extends `prompt_cache_keepalive` 240 s warm-up
   pings to Claude served via OpenRouter as well as direct Anthropic,
-  capped by `keep_alive_max_pings` and a 4-hour wall clock; through
+  capped per tool call by `keep_alive_max_pings`, at most 60 pings,
+  that is four hours of intervals; through
   OpenRouter a ping of a streamed step is itself streamed, because
   OpenRouter keeps the earlier turns' thinking blocks only in a request
   sent the way the step was,
@@ -6576,16 +6646,45 @@ the updater mirrors the level and effort aliases of its direct
 like a Bedrock id's twin, the dated key first), and
 `_thinking_scale_for` gives a `cc/claude-*` key the Anthropic ladder.
 The Gemini adapter sends the level as `thinking_config.thinking_level`
-(`GeminiModel._thinking_config`: a `reasoning_effort` replaces a
-configured level or budget, and the catalog level applies when the
-caller set neither), with `xhigh` and `max` sent as the model's top
+(`gemini_model.thinking_fields`, which `GeminiModel._thinking_config`
+calls since 12-20: a `reasoning_effort`, however it is cased,
+replaces a configured level or budget, without one a configured
+level goes out as given, and the level of the model's entry, the
+one it was built with or else the one registered for its name,
+applies when the caller set neither), with `xhigh` and `max` sent as
+the model's top
 level (`model_info.gemini_top_thinking_level`): `xhigh` when the
 catalog lists an `-xhigh` alias of the model, as it does for
-`gemini-4-neon`, `gemini-4-hydrogen` and `gemini-helium`, else `high`,
+`gemini-4-neon`, `gemini-4-hydrogen` and `gemini-helium` (since 12-20
+an entry of that name found as every entry is, `_lookup_model_info`,
+whose `thinking` is `xhigh`, so one added to `MY_MODELS.json` since
+the start counts), else `high`,
 since Google answers 400 to `xhigh` on a model that lacks it.  The
-sub-agent dispatch check (`model_families._model_and_effort`) maps
-`xhigh` and `max` through the same function, so `gemini-4-neon-xhigh`
-and `gemini-4-neon-high` are two workers.
+sub-agent dispatch check (`model_families._model_and_effort`) reads
+since 12-20 what the adapter says its requests carry
+(`gemini_model.sent_thinking_config`: those fields, then the
+`thinkingConfig` that the `extra_body` of the configuration's
+`http_options` puts in the body), so `gemini-4-neon-xhigh`
+and `gemini-4-neon-high` are two workers.  A tool turn of the
+OpenAI-compatible adapter on Chat Completions goes out without the
+adapter's own `reasoning_effort` argument to an endpoint known to
+refuse `tools` and `reasoning_effort` together (declared so for its
+vendor, or found so by an earlier turn) and with it to one of which
+nothing is known, which gets the request once more without that
+argument when it answers with a 400 that names `reasoning_effort`,
+the verdict kept in the process per endpoint and model
+(`OpenAICompatibleModel._create_chat_completion_adaptive`); since
+12-20 such a 400 that refuses the level sent and not the pair
+(`_rejects_effort_value`: the error code `invalid_value` or
+`unsupported_value`, or a message that says as much) is retried
+without the argument whenever the request still carried it and the
+turn was not stopped meanwhile, also to an endpoint known to
+accept the pair, and leaves no verdict, so
+one request runs the same way before and after the endpoint took
+another level.  Only the argument is left out: a
+`reasoning_effort` in the configuration's `extra_body` stays in the
+body of every request, and is the effort the dispatch check reads;
+a request whose only effort is that field is not retried.
 `_model_thinking_level` uses the loaded entry for a model of the
 bundled catalog and reads `$KISS_HOME/MY_MODELS.json` as it is now
 for a custom one (a name only that file lists, whose loaded entry
@@ -7022,7 +7121,19 @@ already built keeps the entry it was built with, and a registry edit
 of a bundled name still changes its catalog entry (prices, context
 length, flags) at the next start only, while its endpoint, key and
 headers are read from the file for each task
-(`custom_model_config`).  An entry
+(`custom_model_config`).  The model picker shows the prices found by
+that same rule since 12-20: `AgentServer._offered_models` fills the
+`inp` and `out` of the row of a loaded name from
+`model_info.get_model_prices`, as it did those of the custom
+endpoints' rows, the base
+input and output rates per 1M tokens of the entry `calculate_cost`
+bills the name by ($0 for a name without pricing), where it read the
+entry loaded at start until then, so the row of a custom model edited
+since the start kept the prices it was loaded with while its runs
+were billed at the new ones (a `cc/` or `codex/` row whose turns an
+API key would pay for carries the prices of that API model instead,
+or the label `API price` where the catalog does not hold it,
+`_api_billed_cli_prices`).  An entry
 named after a
 generated effort alias (`gpt-5.6-sol-xhigh` given its own endpoint)
 keeps the catalog's `alias_of` marker when it loads, since the panel
@@ -7899,7 +8010,19 @@ event of which carries a cost.
   and a poll is answered with the update the task has, if any,
   `TaskUpdateRunner.kept`), then whenever a poll, the sweep's or a
   page's, finds that the last run ended
-  `UPDATE_INTERVAL_S` (30 min) or more ago (`TaskUpdate.due_at`, the
+  `UPDATE_INTERVAL_S` (30 min) or more ago, or
+  `VISIBLE_UPDATE_INTERVAL_S` (5 min) or more ago while a page has the
+  task's chat on its screen (a page somebody can see says so of the
+  top-level chat it shows, `syncTaskSeen`: a `getTaskUpdate` with
+  `visible: true` once a minute, which `TaskUpdateRunner.seen` keeps
+  for `VISIBLE_LEASE_S`, 150 s, and one with `visible: false` when the
+  chat leaves the screen, also with its tab closed while the task goes
+  on; the word is kept per page, under the connection it came in on
+  and, for a tab bound to a machine, under the `viewer` that
+  `machine_task_update_reply` adds, so a page that leaves ends no word
+  but its own, and its `visible: false` runs nothing and is answered
+  with the interval that holds without it; `TaskUpdateRunner._interval`
+  decides between the two) (`TaskUpdate.due_at`, the
   reply's `dueAt`: until 2026-12-18 the interval was 5 min, and a run
   that estimated the time left made the next one due after half of
   that time, 60 s at least and those 5 min at most, which no estimate
@@ -7910,7 +8033,10 @@ event of which carries a cost.
   the top right corner of Task Info's progress block (`#meta-info-refresh`, shown only while there is progress
   to show and Compact mode is off) or, in Compact mode, on the one in
   the head of the Live card (`.compact-live-refresh`, which turns while
-  the report is written anew; both call `refreshTaskUpdate`) — and
+  the report is written anew; both call `refreshTaskUpdate`), or at
+  once when the user puts the chat of a running task on screen in the
+  place of another chat (`setMetaInfoTarget`: the page's word about
+  its screen then carries `refresh: true`) — and
   never twice at once; every run that ends, answered or failed, has
   the runner call `AgentServer._notify_history_changed` (its
   `on_update`), which broadcasts `tasks_updated`, and the history
@@ -9202,7 +9328,9 @@ event of which carries a cost.
   own timeout (`machines.REQUEST_TIMEOUT`, 8 s, unless the caller
   names another), and one that another request kept waiting that long
   is not sent and fails with `<name> (<address>) is busy: no <reply
-  type> within <timeout>s`, which does not count the machine as down;
+  type> within <timeout>s` (since 12-20 `... is busy: <command type>
+  not sent within <timeout>s` for a command that has no reply), which
+  does not count the machine as down;
   every
   request is stamped with a fresh `generation` and a reply that
   echoes one must echo this one, so a frame still on its way for an
@@ -9301,7 +9429,12 @@ event of which carries a cost.
   compares the wall and monotonic clocks and, once the host has slept
   `SLEEP_GAP` seconds (30) or more, shuts down every cached socket and
   clears the back-offs, so the first request after a wake dials afresh
-  instead of hanging for its whole budget on a dead socket; the `getMachines` report is cached for
+  instead of hanging for its whole budget on a dead socket, and a
+  request that shutdown catches on its socket fails with `<name>
+  (<address>): the host slept while waiting for <reply type>; try
+  again` (since 12-20 `while sending <command type>` for a command
+  that has no reply) and starts no back-off (`MachineLink.abandon`,
+  `_exchange`); the `getMachines` report is cached for
   `sidebar_panels.MACHINES_STATUS_TTL_SECONDS` (60), or
   `MACHINES_DOWN_TTL_SECONDS` (10) while any machine is unreachable,
   counted from the moment its pings began
@@ -9639,17 +9772,23 @@ event of which carries a cost.
   carried `user`, the daemon's OS user shown at the left of the strip
   under the Chats list, until 12-18: the strip names nobody since, and
   the reply has no such field; since 12-20 that strip is `#meta-footer`,
-  the last child of `#meta-panel`, at the bottom of the right sidebar
-  on every surface: `#app-refresh-btn`, which reloads the page and was
-  `#chats-refresh-btn` at the top of the Chats list, at its left end
-  and the five
-  appearance buttons `.sidebar-tool-btn` (theme toggle, high contrast,
-  auto light/dark mode and decrease/increase font size) at its right, sized 28 px
-  square around a 16 px SVG icon, 36 px on mobile, in `var(--icon)`
-  with no colour-transition fade and 0.35 opacity when disabled; the
-  Chats list has no strip under it and, on a phone
-  (`body.remote-mobile`), neither a close button nor an expand button
-  over it); since 12-16 a video or a sound file
+  the last child of `#meta-panel`, which stays at the bottom of the
+  right sidebar while the sections above it scroll, in the pane of a
+  window 900 px wide or more and on the card of a narrower one alike:
+  `#app-refresh-btn`, which reloads the page
+  (`window.location.reload()`) and was `#chats-refresh-btn` at the top
+  of the Chats list, at its left end and the five appearance buttons
+  of `.strip-tools` (theme toggle, high contrast, auto light/dark mode
+  and decrease/increase font size) at its right, all six a
+  `.sidebar-tool-btn`: 28 px square around a 16 px SVG icon, 36 px on
+  a phone or tablet (`body.remote-mobile`), in `var(--icon)`, their
+  colours changing without a fade, and at 0.35 opacity when disabled
+  (a font button whose step would leave 10 to 20 px,
+  `applyFontSize`); the strip wraps, so a panel without the room for
+  the six in one row gives the five a row of their own; the Chats
+  list has no strip under it and, on a phone or tablet in a window
+  under 900 px, neither a close button (`#sidebar-close`) nor an
+  expand button over it); since 12-16 a video or a sound file
   (a name `mimetypes` reads as `video/*` or `audio/*`,
   `web_server._stream_mime`, and a NUL byte in the first 8192 bytes:
   one without is text, a playlist say, and opens as text) is answered
@@ -9805,7 +9944,16 @@ event of which carries a cost.
   replaced); the picture viewer's picture is a path item of its file,
   not an upload.  A terminal takes only path items of the machine its
   shell runs on and types their shell-quoted paths
-  (`typeIntoTerminal`).  A drag that rests on a folded Explorer folder
+  (`typeIntoTerminal`).  A folder of the Explorer that is listed again
+  (the Explorer's refresh button, a file action of the page, the
+  daemon's task news, after which a task may have written files)
+  keeps the row of every entry that is still there, an open folder's
+  with its contents (`handleDirListing`), and since 12-20 a kept row
+  that is already in its place is not taken out of the document
+  either: every kept row went through a `DocumentFragment` and back
+  until then, which dropped a focused row's focus (given back
+  afterwards) and, in Firefox, the drag the mouse had been pressed on
+  a row for.  A drag that rests on a folded Explorer folder
   or on a tab that is not on show opens it after `DROP_OPEN_MS`
   (700 ms), the daemon's answer for a dropped file of a machine is
   awaited `DROPPED_FILE_TIMEOUT_MS` (60 s) at most, and pictures or
@@ -10100,8 +10248,13 @@ event of which carries a cost.
   (`sidebar_panels.apps_reply`: the probe when one is due, the channel
   jobs and the number are taken under one hold of `_apps_lock`, which
   `app_action` holds from before the action to the end of its reading;
-  a refresh's request is timed before it waits for the lock, so
-  refreshes that overlap share one probe, and an action's reading asks
+  a refresh's request is timed before it waits for the lock and is
+  answered by a probe that began after it (since 12-20, when a probe
+  came to be timed at its start; until then by one that had ended
+  after it), so refreshes that wait for the lock together share one
+  probe, while one asked during a probe has the apps probed again,
+  as that probe may have read the sign-ins before the change the
+  refresh is for, and an action's reading asks
   after the disconnect, so no probe begun before it answers it), and
   the page paints no apps of a reply of the run it shows with a lower
   serial than the one shown, since replies may arrive in another order
@@ -10120,21 +10273,36 @@ event of which carries a cost.
   add forms, and a row shows its run times in the viewer's own time
   zone, with the zone's name, `scheduleTimeText`, while the machine
   that runs the job evaluates a cron expression in its own local
-  time; since 12-20 a row (`scheduleRow`) is the job's name, its
-  running or paused badge, a fold button and a "…" button whose menu,
+  time; since 12-20 a row (`scheduleRow`) is the job's name, a
+  `running` badge while the job runs, else a `paused` one while it is
+  disabled, a fold button and a "…" button whose menu,
   the popover of a Chats row (`makeSidebarRowMenu`), holds edit, run
-  now, pause or resume, copy and delete, a `cronJobs` reply waiting
-  while a row's menu is open (`showCronJobs`); unfolded, the row
-  shows the prompt or the command verbatim, the next run and when the
-  last run ended (`lastEndedAt`, the job's `last_finished_at`, which
-  "run now" stamps too), and folded or not its last line says whether
-  the last run succeeded (`lastStatus` `ok` or `silent`), failed
-  (`error`) or was missed (`missed`, a run that was due and did not
-  start; any other status is shown as it is, with no mark), with a
+  now (disabled while the job runs), pause or resume, copy (the
+  prompt or the command, verbatim) and
+  delete, a `cronJobs` reply waiting while a row's menu is open
+  (`showCronJobs`), but for the reply to the removal that menu
+  confirmed (`panelRowMenuParks`); a row starts folded, with the
+  prompt, or the command after `$ `, as its tooltip, and stays as the
+  user set it until the page is reloaded (`scheduleUnfolded`, by job
+  id); unfolded, the row
+  shows that text, the next run and, for a job with an outcome, when
+  the last run ended (`lastEndedAt`, the job's `last_finished_at`, which
+  "run now" stamps too; its `last_run_at` for an outcome recorded
+  before the store kept that time, `sidebar_panels.cron_jobs_report`),
+  and folded or not its last line says `No finished run yet` before
+  the job's first outcome, else whether the last run succeeded
+  (`lastStatus` `ok`, or `silent` for a run with nothing to report)
+  or failed (`error`, which `cron_agent` also records for a job that
+  could not start and for one it disabled as malformed); the page
+  words a `missed` status too (`Last run missed`,
+  `SCHEDULE_LAST_RUN`), which `cron_agent` never records, and shows
+  any other status as it is, with no mark; the line ends in a
   "Show chat" link when the row carries
   `lastChatId`: the chat of `lastTaskId`, the daemon task of that run
   that `cron_agent._execute_job` stores as the job's `last_task_id`,
-  both empty for a command job and once the task has left the
+  both empty where the run had no task (a command job, a run that
+  ended before the daemon named its task, an `error` recorded for a
+  job that did not start) and once the task has left the
   history, and the link opens that chat at that task in the chat
   pane as a row of the Chats list does), so it closes the editor only on the reply to its own
   save whatever the order two saves of a job are answered in, and the
@@ -10195,15 +10363,24 @@ event of which carries a cost.
   therefore lists the folder when its tab is picked, not at page
   load), has nothing to load: its pane (`#meta-launcher-pane`) holds
   a grid (`#meta-launcher`, `.launcher-grid`) of tiles
-  (`.launcher-tile`, an icon over its name), `#terminal-btn`,
-  `#browser-btn` and `#office-btn`, each with the tooltip and the
+  (`.launcher-tile`, an icon over its name): `#terminal-btn` and
+  `#browser-btn`, each with the tooltip and the
   click handler it had as a button of the strip under the panel
-  (`#meta-footer`) until 12-14; that strip is gone since 12-15, when
+  (`#meta-footer`) until 12-14, and since 12-21 `#office-btn`,
+  `#connect-btn`, `#sdlc-btn` and `#simpleapp-btn`, which stand for
+  the features of the enterprise version (`data-enterprise` names
+  each: KISS Office, KISS Connect, SDLC, Baby TV) and at a click
+  show the notice that the feature is available in that version
+  (`onEnterpriseTileClick`; nothing is sent to the daemon, and
+  `bindButton` binds no other handler to such a tile; until 12-21
+  `#office-btn` sent `officeOpen`); that strip was gone from 12-15, when
   its last two buttons, `#autocommit-btn` and `#create-pr-btn`,
   became the lines Git commit and Create pull request of the `...`
   menu under the chat box (`#more-menu`, between Attach files and
-  iPhone Home Screen), and the sections fill the panel to its
-  bottom; the Task Info line's Chat id, Task id and Parent task
+  iPhone Home Screen), and the sections filled the panel to its
+  bottom, until 12-20, when `#meta-footer` came back under the
+  sections as the strip of the refresh and appearance buttons
+  (above); the Task Info line's Chat id, Task id and Parent task
   rows show since 12-15 the first 8 characters of an id
   (`metaIdText`), a known id being a button whose tooltip names the
   whole id and whose click, Enter or Space inserts the whole id
@@ -10215,7 +10392,9 @@ event of which carries a cost.
   `role="region"` at the top of the chat pane; since 12-14 it is opened,
   and closed by a second click, by `#settings-row`, the last of the
   three rows (`.sidebar-nav-row`: `#new-chat-row`, `#projects-row`,
-  `#settings-row`) between the refresh row and the search box of the
+  `#settings-row`) between the row of the panel's expand button
+  (`.sidebar-expand-row`; until 12-20 `.sidebar-refresh-row`, which
+  held the refresh button too) and the search box of the
   CHATS panel, `#settings-btn` of the strip under the side panel
   being gone; `#new-chat-row` opens a new chat as `#new-chat-btn`
   does; on a phone or in a narrow window a click on `#new-chat-row`
@@ -10231,7 +10410,15 @@ event of which carries a cost.
   `#meta-close` down by the same gap, so the first header row starts
   28 px under the window's top edge instead of 16 (`--space-4` plus
   `--space-3`), and lower by what a notch covers, the room of a touch
-  target for a finger that aims at it): a sideways
+  target for a finger that aims at it; since 12-21 a phone or tablet
+  (`body.remote-mobile`) hides the card's close button `#meta-close`,
+  as it hides `#sidebar-close`, keeps no room for it in the first
+  header and puts the focus on the card itself when the card opens
+  (`setMetaDrawerOpen`), while a narrow window on a computer keeps the
+  button and focuses it; and the buttons of `#meta-footer` on a phone
+  or tablet end 12 px above the card's bottom edge plus a fifth of
+  `safe-area-inset-bottom`, up from 1.6 px, which a screen under
+  400 px tall keeps): a sideways
   swipe turns one card along, the file
   skipped while no content tab is open (`onMobileSwipe`,
   `nextMobileScreen`, `turnCard`), and since 12-17 each card fills the
@@ -10268,7 +10455,31 @@ event of which carries a cost.
   chat and the file share one place in the page, so for a turn
   between them `#card-cover`, a card that wears the name of the one
   that comes, slides in over the one on view and gives way to it once
-  it covers the screen (`coverTurn`, `finishCardTurn`) — and
+  it covers the screen (`coverTurn`, `finishCardTurn`); since 12-20
+  the composer of a phone or tablet in such a window, once folded
+  away, leaves nothing along the bottom of the screen: no box, no row
+  of buttons and no `#bottom-strip`, only the button that brings them
+  back, `#input-drawer-btn` with its chevron pointing up, floating
+  over the lower right corner of the transcript, which ends that
+  36 px button and its two gaps further up
+  (`#input-area.drawer-collapsed` in `media/remote-codex.css` and
+  `media/main.css`; a file shown in the chat's place has no such
+  button), whether the user folded it with that button, the one fold
+  a reload restores (`inputDrawerUserSet`), or the page did because a
+  run it saw start is going in the chat on screen
+  (`syncMobileInputDrawer`, `foldOnPhone`: that fold ends with the
+  run, on a tablet 900px wide or more it keeps the row of buttons,
+  and once the user has pressed the button the page folds and
+  unfolds nothing by itself until "+" opens a new chat,
+  `showMobileNewChatComposer`); in every layout the composer's box
+  stands since then as
+  far from the sides of its pane as the transcript's column does
+  where the pane is 640px wide or more, and `--space-2` from them in
+  a narrower one (`--composer-inset`), the icon buttons of its row,
+  Send and Stop among them, are 28 px, 36 px under a finger (the
+  model picker in that row is 28 px tall and the handle that folds
+  an open composer 44 by 20 px, both as before), and a Send that
+  cannot be pressed is its icon alone at 0.35 opacity — and
   closing the sheet returns the
   focus to `#settings-row`, to `#menu-btn` where the row went away
   with its panel, and to `#new-chat-btn` on a phone
@@ -10305,7 +10516,15 @@ event of which carries a cost.
   CHATS panel, the chat
   view, the content pane, and those in-flow panels carry a button that
   makes the panel fill the window (`media/panelExpand.js`,
-  `window.PanelExpand`, the app's panels listed in its `watch` call):
+  `window.PanelExpand`, the app's panels listed in its `watch` call;
+  since 12-20 a phone or tablet in a window under 900px,
+  `body.remote-mobile`, whose cards fill the screen already, shows
+  none on the CHATS panel, the chat view and the content pane:
+  `media/remote-codex.css` hides the `.kiss-expand-btn` of
+  `.sidebar-expand-row`, `#app` and `#content-tab-bar` while its
+  `aria-expanded` is `false`, so a panel that fills the window keeps
+  the button that closes it, and the transcript keeps no room for a
+  button over its corner, `--corner-room: 0px` in `media/main.css`):
   the panel is not moved in the document but wears `kiss-expanded`
   (`<body>` wears `kiss-panel-expanded`) and hears a bubbling
   `kiss-panel-expand` event with `detail.expanded`; one panel fills
@@ -10319,7 +10538,8 @@ event of which carries a cost.
   of Expand contents and clear of every other button, 32 px on desktop
   and 40 px touch targets on phones, with `#tab-bar` padded to clear
   both where a content tab is shown in the chat's place
-  (`body.content-tab-open`); a click calls `onContentPaneClose()` ->
+  (`body.content-tab-open`), and the "×" alone on such a phone or
+  tablet since 12-20; a click calls `onContentPaneClose()` ->
   `closeContentTabsActiveLast()`, the same code as `Close All` of a
   content tab's menu, which takes the tabs of the pane in turn, the
   tab on screen last, and the pane closes when its last tab closes;
@@ -10673,7 +10893,9 @@ event of which carries a cost.
   `claims extracted: N`, says so when the numbers read are not 1 to N in order, a file
   in which it finds no such line or no numbered claim after it, such as a scan without
   a text layer, gets the one line `no numbered claims found: ...`, and a file it cannot
-  read an `error: ...` line), `/revise_and_review_paper` (writes a paper with
+  read an `error: ...` line, which on a host without Poppler is, since 12-20, the
+  `error: pdftotext not found: install poppler (brew install poppler)` that `read_paper`
+  and `read_patent` answer there), `/revise_and_review_paper` (writes a paper with
   `/write_paper`, has `/review_paper` review it fresh, and repeats until
   strong accept or no further improvement; task text carries `Writing:`
   and `Review:` instructions; a weakness the allowed
@@ -11287,7 +11509,8 @@ event of which carries a cost.
   command for its owner's only when the address is its own owner's,
   as it is when both daemons are signed in to one account, and a
   machine that is signed in nowhere takes it for its owner's unless
-  the frame says `isOwner: false`.  A command
+  the frame says `isOwner: false` or names a `tabUser`, the user of
+  a tab that is not the forwarding daemon's owner's.  A command
   that is not the owner's is refused, whatever it asks for, with
   `Only the owner of this machine can change this.`
   (`users.OWNER_ONLY`): a prompt goes back to its composer with that

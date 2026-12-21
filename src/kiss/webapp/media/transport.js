@@ -26,8 +26,9 @@
   // meanwhile (tab registry, transcript replays, tasks, settings).  A
   // reload would repaint the whole app from a blank page on every
   // blip — visible as flicker on a phone that drops the connection
-  // each time the browser is backgrounded.  This flag only picks the
-  // wording of the status surface ("Reconnecting" vs "starting").
+  // each time the browser is backgrounded.  This flag picks the
+  // wording of the status surface ("Reconnecting" vs "starting"), and
+  // a way of signing in may read it: the page was let in before.
   let _hadAuthThenClosed = false;
   // Reconnect backoff attempt count — reset to 0 once a session has
   // stayed up ``_STABLE_AFTER_MS``, so a fresh disconnect of a healthy

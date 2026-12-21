@@ -35,7 +35,19 @@
 //   running task shows it the moment it is on screen again or its
 //   task is replayed into it, before the daemon answers; never the
 //   update of another task, of an earlier run, or one the daemon has
-//   said is gone.
+//   said is gone;
+// * the page tells the daemon, in a getTaskUpdate that carries
+//   `visible`, that the chat of a running task is on its screen (at
+//   once for a run it joins, a minute in for a task that starts, and
+//   every minute from then on, whether or not the line is open) and
+//   that it has left (another tab, a hidden page), so that the daemon
+//   writes the progress of a task somebody looks at every five
+//   minutes; it says nothing of a sub-agent's tab, whose progress the
+//   daemon writes for the page that shows it only; and it asks for a
+//   report written now, once, when the
+//   user puts the chat of a running task on screen in the place of
+//   another, not for the chat already on screen (a page load, a
+//   reconnect), for a task that starts, or on a page nobody sees.
 //
 // The rest of the protocol (reply matching, rendering, refresh) is
 // test/remoteMetaPanelInfo.test.js.  The old editor-panel / Task Info
@@ -55,17 +67,26 @@ const {
 } = require('./simplify2_harness.js');
 
 const POLL_MS = 5000;
+// How often the page says again what is on its screen (TASK_SEEN_MS).
+const SEEN_MS = 60000;
 
 /**
- * The poll timers (the 5 s intervals) among the page's live intervals
- * as `fakeIntervals` records them, listed and fired on demand.
+ * The poll timers (the 5 s intervals) and the timers of the page's
+ * word about its screen (the one-minute intervals) among the page's
+ * live intervals as `fakeIntervals` records them, listed and fired on
+ * demand.
  */
 function pollControls(intervals) {
   const pollTimers = () => intervals.filter(iv => iv.ms === POLL_MS);
+  const seenTimers = () => intervals.filter(iv => iv.ms === SEEN_MS);
   return {
     pollTimers,
+    seenTimers,
     tickPolls() {
       for (const iv of pollTimers()) iv.cb(...iv.args);
+    },
+    tickSeen() {
+      for (const iv of seenTimers()) iv.cb(...iv.args);
     },
   };
 }
@@ -91,8 +112,39 @@ function desktopPage() {
   return Object.assign(page, timers);
 }
 
+/** The page's getTaskUpdate messages about its screen (`visible`). */
+function wordMsgs(page) {
+  return page.posted.filter(
+    m => m.type === 'getTaskUpdate' && m.visible !== undefined,
+  );
+}
+
+/** Those words, oldest first, as [tab, on screen, report asked for now]. */
+function words(page) {
+  return wordMsgs(page).map(m => [m.tabId, m.visible, !!m.refresh]);
+}
+
+/** The words the page said since the last look, as `words` lists them. */
+function said(page) {
+  const fresh = words(page).slice(page.heard || 0);
+  page.heard = (page.heard || 0) + fresh.length;
+  return fresh;
+}
+
+/** The polls of the progress on screen: every other getTaskUpdate. */
 function polls(page) {
-  return page.posted.filter(m => m.type === 'getTaskUpdate');
+  return page.posted.filter(
+    m => m.type === 'getTaskUpdate' && m.visible === undefined,
+  );
+}
+
+/** The page is hidden, or seen again (*state*), as the browser says it. */
+function setPageVisibility(win, state) {
+  Object.defineProperty(win.document, 'visibilityState', {
+    configurable: true,
+    get: () => state,
+  });
+  win.document.dispatchEvent(new win.Event('visibilitychange'));
 }
 
 /**
@@ -138,6 +190,7 @@ function testOpenLineFiresOneImmediatePoll() {
   startTask(win, root);
   assert.strictEqual(page.pollTimers().length, 0, 'folded: no poll timer');
   assert.strictEqual(polls(page).length, 0, 'a folded line asks nothing');
+  assert.deepStrictEqual(words(page), [], 'nor is a start told of');
   clickTaskInfo(win);
   assert.strictEqual(page.pollTimers().length, 1, 'one poll timer');
   // The 5 s interval has not ticked: only the immediate poll can exist.
@@ -167,6 +220,10 @@ function testOpenLineFiresOneImmediatePoll() {
     2,
     'a run joined under the open line fires exactly one immediate poll',
   );
+  // The daemon is told at once that the chat of that run is on
+  // screen: its progress may be due.  The chat was on screen before:
+  // no report is asked for.
+  assert.deepStrictEqual(words(page), [[root, true, false]]);
   // A task that STARTS there brings a transcript of its own, where
   // its line comes folded: the line of the task before folds at the
   // start and gives up its timer, so the start asks for nothing.
@@ -175,6 +232,7 @@ function testOpenLineFiresOneImmediatePoll() {
   assert.ok(line.classList.contains('collapsed'), 'a start folds the line');
   assert.strictEqual(page.pollTimers().length, 0, 'its timer goes');
   assert.strictEqual(polls(page).length, 2, 'the start asks for nothing');
+  assert.strictEqual(words(page).length, 1, 'and says nothing');
   win.close();
   console.log('  ok - an open line fires one immediate poll, a start none');
 }
@@ -404,19 +462,22 @@ function testRemoteBoundTabPollsItsMachine() {
   console.log('  ok - a remote-bound tab polls its machine for the update');
 }
 
-/** Answer the page's newest poll as the daemon does: *taskId* reports *text*. */
-function report(page, tabId, taskId, text) {
-  const asked = polls(page);
+/**
+ * Answer the page's newest poll, or its word *asked*, as the daemon
+ * does: *taskId* reports *text*, and a new report is being written
+ * where *running*.
+ */
+function report(page, tabId, taskId, text, asked, running) {
   send(page.win, {
     type: 'taskUpdate',
     tabId,
-    token: asked[asked.length - 1].token,
+    token: (asked || polls(page).pop()).token,
     taskId,
     exists: true,
-    sig: 'sig ' + text,
+    sig: 'sig ' + text + (running ? ' running' : ''),
     content: '<p>' + text + '</p>',
     error: '',
-    running: false,
+    running: !!running,
     cost: 0.01,
     updatedAt: Date.UTC(2026, 8, 22, 12, 0),
     dueAt: 0,
@@ -476,6 +537,15 @@ function testKeptUpdateShowsAtOnce() {
   assert.strictEqual(shown(page), 'A is halfway');
   assert.strictEqual(polls(page).length, before + 1);
   assert.strictEqual(polls(page)[before].knownSig, '');
+  // The switch asks for a report written now: while the daemon
+  // writes it, the kept one stands under "Updating…".
+  assert.deepStrictEqual(words(page).pop(), [a, true, true]);
+  report(page, a, 't-a', 'A is halfway', wordMsgs(page).pop(), true);
+  assert.strictEqual(shown(page), 'A is halfway');
+  assert.strictEqual(
+    win.document.getElementById('meta-info-status').textContent,
+    'Updating\u2026',
+  );
   api.switchToTab(b);
   assert.strictEqual(shown(page), 'B has started');
 
@@ -578,12 +648,195 @@ function testKeptUpdateShowsAtOnce() {
   console.log('  ok - the last update of a running task shows at once');
 }
 
+function testPageTellsTheDaemonWhatIsOnScreen() {
+  const page = desktopPage();
+  const win = page.win;
+  const api = win._testApi;
+  const a = api.getActiveTabId();
+  api.endLaunch();
+  assert.strictEqual(page.seenTimers().length, 0, 'an idle page says nothing');
+  // A task that starts is told of a minute in and every minute from
+  // then on, under its folded line, which asks nothing itself.
+  startTask(win, a);
+  page.tickSeen();
+  page.tickSeen();
+  assert.deepStrictEqual(said(page), [
+    [a, true, false],
+    [a, true, false],
+  ]);
+  assert.strictEqual(polls(page).length, 0, 'the folded line asks nothing');
+  // The daemon answers the word as it answers a poll: the report is
+  // there when the line opens.
+  report(page, a, 't-a', 'told', wordMsgs(page).pop());
+  clickTaskInfo(win);
+  assert.strictEqual(shown(page), 'told');
+
+  // Another chat comes on screen: the daemon is told that this one
+  // left, and nothing of a chat that runs no task.
+  api.createNewTab();
+  assert.deepStrictEqual(said(page), [[a, false, false]]);
+  assert.strictEqual(page.seenTimers().length, 0, 'no word of an idle chat');
+  // Back on the running chat it is told at once (and asked for the
+  // report of a switch), then every minute.
+  api.switchToTab(a);
+  page.tickSeen();
+  assert.deepStrictEqual(said(page), [
+    [a, true, true],
+    [a, true, false],
+  ]);
+  // The user looks at a sub-agent of the task in its own tab.  The
+  // daemon writes the progress of no sub-agent by itself: it is told
+  // that the task's chat left the screen, and nothing of the tab that
+  // came.  The task's chat is one switched to when it is back.
+  const sub = a + '__sub_s1';
+  send(win, {
+    type: 'openSubagentTab',
+    tab_id: sub,
+    parent_tab_id: a,
+    description: 'sub 1',
+    task_id: 's1',
+    taskIndex: 0,
+  });
+  send(win, {type: 'status', running: true, tabId: sub});
+  api.switchToTab(sub);
+  assert.deepStrictEqual(said(page), [[a, false, false]]);
+  assert.strictEqual(page.seenTimers().length, 0, 'no word of a sub-agent');
+  api.switchToTab(a);
+  assert.deepStrictEqual(said(page), [[a, true, true]]);
+
+  // The task runs on a machine the tab is bound to: its daemon is the
+  // one to tell, and the one told hears that the chat left.  A page
+  // nobody sees shows nothing, and says so; seen again, it says that
+  // at once.
+  send(win, {type: 'tabMachine', tabId: a, machine: 'gpu-box'});
+  page.tickSeen();
+  assert.deepStrictEqual(said(page), [[a, true, false]]);
+  assert.strictEqual(wordMsgs(page).pop().machine, 'gpu-box');
+  setPageVisibility(win, 'hidden');
+  assert.deepStrictEqual(said(page), [[a, false, false]]);
+  assert.strictEqual(wordMsgs(page).pop().machine, 'gpu-box');
+  assert.strictEqual(page.seenTimers().length, 0, 'a hidden page is quiet');
+  setPageVisibility(win, 'visible');
+  assert.deepStrictEqual(said(page), [[a, true, false]]);
+  assert.strictEqual(wordMsgs(page).pop().machine, 'gpu-box');
+
+  // Nothing is said of a task that is over.
+  send(win, {type: 'status', running: false, tabId: a});
+  page.tickSeen();
+  assert.deepStrictEqual(said(page), []);
+  assert.strictEqual(page.seenTimers().length, 0, 'the end ends the word');
+  win.close();
+  console.log('  ok - the page tells the daemon what is on its screen');
+}
+
+function testOnlyASwitchToARunningTaskRefreshes() {
+  const page = desktopPage();
+  const win = page.win;
+  const api = win._testApi;
+  const joins = (tabId, startTs) =>
+    send(win, {type: 'status', running: true, attached: true, startTs, tabId});
+  const chat = id => ({tabId: id, chatId: 'c-' + id, title: id, workDir: ''});
+  // A page load: the daemon's snapshot puts the saved chat on screen
+  // in the place of the page's placeholder, and its run is joined.
+  // The daemon is told of it; no report is asked for.
+  send(win, {type: 'tabs_state', tabs: [chat('a'), chat('b')]});
+  assert.strictEqual(api.getActiveTabId(), 'a');
+  joins('a', 1000);
+  assert.deepStrictEqual(said(page), [['a', true, false]]);
+  api.switchToTab('a');
+  assert.deepStrictEqual(said(page), [], 'the chat on screen is no switch');
+  // An outage: nothing can be said.  Nor is anything asked for when
+  // the daemon is back and announces the run again.
+  send(win, {type: 'daemonStatus', connected: false});
+  page.tickSeen();
+  send(win, {type: 'daemonStatus', connected: true});
+  joins('a', 1000);
+  assert.deepStrictEqual(said(page), []);
+  page.tickSeen();
+  assert.deepStrictEqual(said(page), [['a', true, false]]);
+  // The page that just came up moves by itself to the task that
+  // started last: the daemon is told what left the screen and what
+  // came, and no report is asked for.
+  joins('b', 2000);
+  assert.strictEqual(api.getActiveTabId(), 'b');
+  assert.deepStrictEqual(said(page), [
+    ['a', false, false],
+    ['b', true, false],
+  ]);
+
+  // The user opens a chat from the Chats list in a new tab: the run
+  // it joins is the task switched to, and its report is asked for,
+  // once.
+  api.createNewTab();
+  const c = api.getActiveTabId();
+  assert.deepStrictEqual(said(page), [['b', false, false]]);
+  joins(c, 3000);
+  page.tickSeen();
+  assert.deepStrictEqual(said(page), [
+    [c, true, true],
+    [c, true, false],
+  ]);
+  // A task that starts in a new chat is none the user switched to.
+  api.createNewTab();
+  const d = api.getActiveTabId();
+  send(win, {type: 'tabMachine', tabId: d, machine: 'gpu-box'});
+  startTask(win, d, 4000);
+  page.tickSeen();
+  assert.deepStrictEqual(said(page), [
+    [c, false, false],
+    [d, true, false],
+  ]);
+  // The chat on screen is closed (here on another device) while its
+  // task goes on: the daemon that was told of it is told that it left
+  // the screen, and the running chat that takes the screen is one
+  // switched to.
+  const open = [chat('a'), chat('b'), chat(c), chat(d)];
+  send(win, {type: 'tabs_state', tabs: open});
+  send(win, {type: 'tabs_state', tabs: open.slice(0, 3)});
+  assert.strictEqual(api.getActiveTabId(), 'a');
+  assert.deepStrictEqual(said(page), [
+    [d, false, false],
+    ['a', true, true],
+  ]);
+  assert.strictEqual(wordMsgs(page).at(-2).machine, 'gpu-box');
+
+  // A change of tab on a page nobody sees is no switch.
+  setPageVisibility(win, 'hidden');
+  api.switchToTab('b');
+  setPageVisibility(win, 'visible');
+  assert.deepStrictEqual(said(page), [
+    ['a', false, false],
+    ['b', true, false],
+  ]);
+  // A switch made during an outage is said, with nothing else, once
+  // the daemon can be told.
+  send(win, {type: 'daemonStatus', connected: false});
+  api.switchToTab(c);
+  send(win, {type: 'daemonStatus', connected: true});
+  assert.deepStrictEqual(said(page), []);
+  page.tickSeen();
+  assert.deepStrictEqual(said(page), [[c, true, true]]);
+  // A switch to a chat whose task is over asks for nothing.
+  send(win, {type: 'status', running: false, tabId: 'b'});
+  api.switchToTab('b');
+  assert.deepStrictEqual(said(page), [[c, false, false]]);
+  // That chat's next task starts with the chat on screen, and the
+  // page hears of the run only later (it was cut off at the start):
+  // nobody switched to it.
+  joins('b', Date.now() + 60000);
+  assert.deepStrictEqual(said(page), [['b', true, false]]);
+  win.close();
+  console.log('  ok - only a switch to a running task asks for its report');
+}
+
 function main() {
   testOpenLineFiresOneImmediatePoll();
   testPollGoesQuietWhenOwnerStopsBehindContentTab();
   testSwitchToIdleTabFiresNoPoll();
   testRemoteBoundTabPollsItsMachine();
   testKeptUpdateShowsAtOnce();
+  testPageTellsTheDaemonWhatIsOnScreen();
+  testOnlyASwitchToARunningTaskRefreshes();
   console.log('taskUpdatePolling: all passed.');
 }
 

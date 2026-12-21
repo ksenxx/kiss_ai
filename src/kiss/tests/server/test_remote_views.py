@@ -31,6 +31,7 @@ covered by :mod:`kiss.tests.server.test_remote_bound_tab_browser_pages`.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import http.server
 import os
 import re
@@ -44,17 +45,21 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from kiss.agents.sorcar import machines as mach
 from kiss.agents.sorcar import web_stealth
+from kiss.agents.sorcar.local_endpoint import LOCAL_ENDPOINT_FILE
 from kiss.core.user_config import save_config
 from kiss.server.browser_tab import BrowserTabService
 from kiss.server.remote_views import RemoteViews, RemoteViewStream, namespaced, split_tab_id
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.conftest import find_free_port
-from kiss.tests.remote_daemon import start_remote_daemon
+from kiss.tests.remote_daemon import RemoteDaemon, start_remote_daemon
 from kiss.tests.server.frame_picture import picture
 from kiss.tests.server.pause import Pause, Pauses
 from kiss.tests.server.test_terminal_tab_service import session_count
+from kiss.tests.server.test_user_browser_relay import Peer
 from kiss.tests.server.two_client_harness import Client, TwoClientHarness
 
 _PLAYWRIGHT_CACHE = Path.home() / ".cache" / "ms-playwright"
@@ -1022,3 +1027,77 @@ class RemoteViewsTest(TwoClientHarness):
         for client in (b, c):
             self.wait_event(client, "closeBrowserTab", timeout=60, tab_id=again, machine="box")
         self.wait_for(lambda: not self._views()._streams, timeout=30, what="lost stream dropped")
+
+
+def _own_page(daemon: RemoteDaemon, stack: contextlib.ExitStack) -> Peer:
+    """Connect a page of the daemon's own machine, closed when *stack* ends."""
+    page = Peer.local(daemon.home / LOCAL_ENDPOINT_FILE)
+    stack.callback(page.close)
+    return page
+
+
+def _registered_on(page: Peer) -> str:
+    """Ask the daemon of *page* until it names a machine registered on it; return that name."""
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        page.send({"type": "getMachines"})
+        time.sleep(0.2)
+        for answer in page.of_kind("machines"):
+            for row in answer["machines"]:
+                if not row["local"]:
+                    return str(row["name"])
+    raise AssertionError(f"no machine was registered: {page.of_kind('machines')}")
+
+
+def _opened_on(page: Peer, machine: str, url: str) -> str:
+    """Open *url* in the browser of *machine* from *page*; return the page's id of the tab."""
+    page.send({"type": "browserOpen", "url": url, "machine": machine})
+    return str(page.wait("openBrowserTab", timeout=120, focus=True, machine=machine)["tab_id"])
+
+
+def _relayed_tabs(page: Peer) -> set[str]:
+    """Return the id of every tab of another machine that *page* was told anything of."""
+    return {str(f["tab_id"]) for f in list(page.frames) if f.get("machine") and f.get("tab_id")}
+
+
+@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers are not installed")
+def test_two_machines_that_show_each_other_s_pages_show_each_page_once(tmp_path: Path) -> None:
+    """Each of two machines with a stream to the other shows the other's page, and shows it once.
+
+    ``left`` adds ``right``, which registers ``left`` in turn, and a page of each opens a
+    page in the browser of the other: each daemon then has a stream to the other and tells
+    its own surfaces what the other's browser shows.  What a daemon tells its surfaces of
+    another machine is no page of its own browser.  A stream that took it for one showed it
+    back where it came from (``browser__1@left@right``), where the other stream did the
+    same: a tab more on every surface of both machines with every trip, without end.
+    """
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    env = {"KISS_HEADLESS": "1", "KISS_BROWSER_HOME": base + "/"}
+    with contextlib.ExitStack() as stack:
+        stack.callback(httpd.server_close)
+        stack.callback(httpd.shutdown)
+        left = start_remote_daemon(tmp_path / "left", password="pw-mutual", env=env)
+        stack.callback(left.stop)
+        right = start_remote_daemon(tmp_path / "right", password="pw-mutual", env=env)
+        stack.callback(right.stop)
+        left_page, right_page = _own_page(left, stack), _own_page(right, stack)
+        left_page.send({
+            "type": "machineAction", "action": "add", "name": "right",
+            "address": right.url, "machinePassword": "pw-mutual",
+        })
+        assert left_page.wait("machines", action="add")["error"] == ""
+        left_name = _registered_on(right_page)
+
+        of_right = _opened_on(left_page, "right", base + "/of-right")
+        of_left = _opened_on(right_page, left_name, base + "/of-left")
+        assert (of_right, of_left) == ("browser__1@right", f"browser__1@{left_name}")
+        # Both streams are open.  A page that moves on is told to the surfaces of the
+        # other machine once more, after everything the two opens were told there.
+        go = {"type": "browserNavigate", "action": "go", "url": base + "/next"}
+        for page, tab_id in ((left_page, of_right), (right_page, of_left)):
+            page.send({**go, "tab_id": tab_id})
+            page.wait("browserState", timeout=60, tab_id=tab_id, title="/next")
+        assert _relayed_tabs(left_page) == {of_right}
+        assert _relayed_tabs(right_page) == {of_left}

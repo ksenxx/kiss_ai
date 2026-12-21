@@ -41,7 +41,9 @@ from kiss.agents.sorcar.agent_dispatch import run_agents_parallel
 from kiss.core.models.model_info import get_available_models
 from kiss.tests.server.two_client_harness import Client, TwoClientHarness
 
-PARENT_PROMPT = "fan out one asking child zq7"
+# It asks for a sub-agent in so many words: one sub-task on the parent's own model and
+# effort is refused otherwise (``fanout_guard.same_model_conflict``).
+PARENT_PROMPT = "fan out one asking sub-agent zq7"
 CHILD_MARK = "ASKINGCHILD"
 QUESTION = "Which colour should the child use? (zq7)"
 ANSWER = "teal zq7"
@@ -77,6 +79,8 @@ class RunAgentChildAskTwoClientsTest(TwoClientHarness):
                 or getattr(self_agent, "work_dir", ".") or ".",
             )
             prompt = str(kwargs.get("prompt_template", ""))
+            # As ``RelentlessAgent.run`` does: the fan-out guard reads the caller's task.
+            self_agent.task_description = prompt
             if CHILD_MARK in prompt:
                 # The daemon's real question callback: it publishes the
                 # question to every watcher and blocks for the answer.

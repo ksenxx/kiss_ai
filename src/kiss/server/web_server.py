@@ -8138,6 +8138,10 @@ class RemoteAccessServer:
         answered ``{"error": users.OWNER_ONLY, "code": "owner_only"}``
         and no call is made, except for a channel's call
         (``simpleapp.for_anyone``), which shows nothing of the owner's.
+        That one is made in the guest's name: the channels remember the
+        screens that came on each user's TV apart, the owner's under no
+        name.  A token whose session names no user any more makes no
+        call rather than one in the owner's name.
 
         Args:
             websocket: The page's connection.
@@ -8153,11 +8157,12 @@ class RemoteAccessServer:
         if not self._frame_password_accepted(frame, auth.kind, conn_state):
             await self._shut_out(websocket)
             return
-        if auth.token and not simpleapp.for_anyone(frame):
+        guest = self._session_user(auth.token) if auth.token else ""
+        if auth.token and not (guest and simpleapp.for_anyone(frame)):
             reply = {"error": users.OWNER_ONLY, "code": "owner_only"}
         else:
             reply = await asyncio.get_running_loop().run_in_executor(
-                _SIMPLEAPP_EXECUTOR, simpleapp.answer, self._local_endpoint_file, frame,
+                _SIMPLEAPP_EXECUTOR, simpleapp.answer, self._local_endpoint_file, frame, guest,
             )
         if auth.kind == "remote" and self._session_ended(conn_state):
             await self._shut_out(websocket)
@@ -11285,8 +11290,11 @@ class RemoteAccessServer:
         :class:`~kiss.server.task_update.TaskUpdateRunner` owns the updates: this poll makes it
         run the agent when the tab's task has no update yet (so from
         the task's start), when the update is
-        :data:`~kiss.server.task_update.UPDATE_INTERVAL_S` old, or when
-        the poll carries ``refresh: true`` (the panel's refresh button);
+        :data:`~kiss.server.task_update.UPDATE_INTERVAL_S` old
+        (:data:`~kiss.server.task_update.VISIBLE_UPDATE_INTERVAL_S`
+        while a page has the task's chat on its screen), or when
+        the poll carries ``refresh: true`` (the panel's refresh button,
+        or the user putting the chat on screen in the place of another);
         the reply reflects the state right after that decision, so a
         poll that starts a run answers ``running: true`` at once and
         the answer itself arrives with a later poll, while a poll that
@@ -11333,9 +11341,23 @@ class RemoteAccessServer:
         read the task; ``refresh`` counts for those who may send the
         task a message (its own user, or ``full`` on it).
 
+        ``visible`` is the page's word about its screen, for a task
+        that runs and has its row
+        (:meth:`~kiss.server.task_update.TaskUpdateRunner.seen`):
+        ``true`` says that the tab's chat is on it, which the page
+        repeats every minute, and the poll that carries it runs an
+        update that is due by the shorter interval; ``false`` says
+        that the chat has left it, which runs nothing, with a
+        ``refresh`` or without, and is answered with the update the
+        task has and the interval that holds without that page.  The
+        word is kept under the connection it came in on and, where a
+        daemon forwards the words of its pages over one link, under
+        the page it names (``viewer``): a page ends no word but its own.
+
         Args:
             cmd: The parsed ``getTaskUpdate`` command (``tabId``,
-                optional ``knownSig``, ``token``, ``refresh``).
+                optional ``knownSig``, ``token``, ``refresh``,
+                ``visible``, ``viewer``).
             endpoint: The requesting WSS connection.
         """
         from kiss.agents.sorcar.sorcar_agent import _persisted_task_id
@@ -11344,6 +11366,7 @@ class RemoteAccessServer:
         known_sig = self._cmd_str(cmd, "knownSig")
         token = self._cmd_str(cmd, "token")
         force = bool(cmd.get("refresh"))
+        visible = cmd.get("visible")
         reply: dict[str, Any] = {
             "type": "taskUpdate",
             "tabId": tab_id,
@@ -11387,15 +11410,22 @@ class RemoteAccessServer:
                     if named else None
                 )
             elif named and not await asyncio.to_thread(task_end_ms, task_id):
+                if isinstance(visible, bool):
+                    viewer = f"{self._cmd_str(cmd, 'connId')}/{self._cmd_str(cmd, 'viewer')}"
+                    await asyncio.to_thread(
+                        agent_server.task_updates.seen, task_id, viewer, visible,
+                    )
                 # The update is part of the task: its agent runs for the
                 # user the task runs for (a guest's in that guest's
                 # context, whoever asks), and only who may send the task
-                # a message has it run ahead of its time.
+                # a message has it run ahead of its time.  Nothing is run
+                # for the word that the chat has left the sender's screen.
                 force = force and not await asyncio.to_thread(
                     agent_server._drive_refusal, agent_server._sender(cmd), tab_id, state,
                 )
                 update = await asyncio.to_thread(
                     self._poll_task_update, state.tab_id, task_id, agent, force,
+                    visible is not False,
                 )
             else:
                 # The task has no row yet, or the row named is finished: a
@@ -11412,13 +11442,13 @@ class RemoteAccessServer:
         await self._reply_direct(endpoint, reply, "getTaskUpdate")
 
     def _poll_task_update(
-        self, tab_id: str, task_id: str, agent: Any, force: bool = False,
+        self, tab_id: str, task_id: str, agent: Any, force: bool = False, start: bool = True,
     ) -> TaskUpdate:
         """Poll as the user running the task, whether or not a panel is open."""
         runner = self._agent_server._tab_viewer(tab_id)
         ctx = None if runner.owner else user_store.context(runner.user)
         with user_context.use(ctx):
-            return self._agent_server.task_updates.poll(task_id, agent, force)
+            return self._agent_server.task_updates.poll(task_id, agent, force, start)
 
     async def _task_eta_sweep_loop(self) -> None:
         """Run :meth:`_sweep_task_estimates` every :data:`_TASK_ETA_SWEEP_S` seconds."""

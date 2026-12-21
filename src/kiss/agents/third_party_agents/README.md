@@ -71,7 +71,11 @@ and sign-ins), so the **same plain-language prompts work everywhere**:
    name starts at one of the first eight words of the transcript — "sorcar", a
    spelling it is heard as ("sorkar", "sarkar", "soccer", "sir car", ...) or any
    single word one edit away from it — and cuts everything up to and including
-   it before running the rest, so background talk and sound-alikes are dropped.
+   it before running the rest; a transcript without the name is dropped, so
+   background talk and sound-alikes go nowhere. The exception is speech
+   identified as a language other than English: its transcript may leave the
+   name out or spell it in that language's script ("हे सरकार"), which the check
+   does not read, so it runs as written on the word of the two recognizers.
    Every task spoken after the wake word runs in one dedicated voice chat, whichever
    chat is on screen (its id is `voice_chat_id` in `~/.kiss/config.json`, drawn on
    first use and shared by every surface of the daemon). Words spoken while that
@@ -1041,10 +1045,13 @@ it, sweeping every 30 s (`_TASK_ETA_SWEEP_S` in `src/kiss/server/web_server.py`,
 `AgentServer.task_updates`: a top-level task's first run starts with the first sweep or
 page poll that finds the task active under its own history row (a poll that comes earlier
 is answered with a placeholder, `starting_update`), the next run is due
-30 minutes (`UPDATE_INTERVAL_S`) after the last run ended (failed runs included), and the
+30 minutes (`UPDATE_INTERVAL_S`) after the last run ended (failed runs included), or 5
+minutes (`VISIBLE_UPDATE_INTERVAL_S`) after it while a page has the task's chat on its
+screen (the page says so once a minute, `visible: true`), and the
 refresh button at the top right of the Task Info line's progress block or, with the web
 app's Compact mode on, of the transcript's Live card starts one at once unless one is in
-flight (`refresh: true`, honoured for a viewer who may drive the task).
+flight, as does putting the chat of a running task on screen in the place of another chat
+(`refresh: true`, honoured for a viewer who may drive the task).
 The sweep skips
 sub-agents' tasks and side channels, so a sub-agent's task still gets a run only when a
 page polls for it. Each run has a $1 budget (`UPDATE_BUDGET_USD`; it ends once that is
@@ -1334,8 +1341,22 @@ like the output logs. A prompt job's unfinished daemon task is remembered on the
 (`running_task_id`, `cron_agent._claimed_task_id`), so the job is not launched
 again while that task runs. A run whose thread could not start is recorded on the
 job (`last_status` `error`, `last_summary` `could not start: <error>`) rather than
-left as a silent gap in the log. A command job runs in its own process group with an
-empty stdin (nobody answers an unattended command) and a marker variable
+left as a silent gap in the log. An outcome recorded on the job is stored with the
+time it was recorded (`last_finished_at`) and with the daemon task of a prompt job's
+run (`last_task_id`, empty for a command job and for a run that ended before the
+daemon named a task). A run whose job's prompt, command or schedule was edited
+meanwhile is not recorded on the edited job, which keeps the outcome it had: the
+result is delivered and logged like any other. `last_run_at` is the time a tick
+claimed the job's last scheduled occurrence, just before the launch (also one whose
+thread then could not start); a `run_now` leaves it alone. An unfolded row of the
+Schedule panel shows the time of the job's outcome as `Last run: <time>`:
+`last_finished_at` or, for an outcome recorded before jobs had that field,
+`last_run_at` (no line when that is unset too, as on a job only ever run with
+`run_now`). Every row's last line (`Last run succeeded` or `Last run failed`;
+`No finished run yet` while the job has no outcome) offers **Show chat** when
+`last_task_id` is set and the history still has that task. A command job
+runs in its own process group with an empty stdin (nobody answers an unattended
+command) and a marker variable
 `KISS_CRON_RUN_<hex>=1` in its environment that no other process has: when the run
 times out or is stopped, the descendants that left the process group and the parent
 chain (a

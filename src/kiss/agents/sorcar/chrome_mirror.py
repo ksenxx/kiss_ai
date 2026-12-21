@@ -39,6 +39,17 @@ MAX_BACKLOG = 16 * 1024 * 1024
 _COMMAND_SECS = 30.0
 # The actions the extension answers with the tab they worked in: its id, URL and title.
 _TAB_ACTIONS = ("open_tab", "navigate", "activate_tab")
+# Chrome's words for a tab whose page holds a frame of an extension other than the one
+# that asks for its debugger, and what the Browser tab says before them: they tell a user
+# neither what is in the way nor that it ends by itself.  Chrome takes the debugger back
+# from a tab that gets such a frame and gives it again once the frame is gone.  Nothing is
+# said of the agent: on a page that forbids eval its actions need the same debugger.
+_OTHER_EXTENSION = "Cannot access a chrome-extension:// URL of different extension"
+_NO_PICTURE = (
+    "No live picture for now: this Chrome tab holds a frame of another extension (a password"
+    " manager's pop-up, for example), and Chrome lets no other extension watch such a tab."
+    " The picture comes by itself once that frame is gone."
+)
 
 
 def _tell(callback: Callable[..., None], *args: Any) -> None:
@@ -47,6 +58,13 @@ def _tell(callback: Callable[..., None], *args: Any) -> None:
         callback(*args)
     except Exception:
         logger.warning("A viewer of a Chrome tab failed on what it was told", exc_info=True)
+
+
+def _in_plain_words(refusal: str) -> str:
+    """Chrome's *refusal* of a tab's debugger, after what it means where its words do not say."""
+    if _OTHER_EXTENSION in refusal:
+        return f"{_NO_PICTURE} (Chrome: {refusal})"
+    return refusal
 
 
 class _Feed:
@@ -231,7 +249,9 @@ class ChromeTabSession:
             TabGoneError: Chrome has no such tab (any more).
             MirrorError: The session is attached already, no extension
                 is connected, or Chrome refused (the tab shows a page
-                that may not be debugged); the message is Chrome's.
+                that may not be debugged); the message is Chrome's,
+                after what it means when the page holds a frame of
+                another extension (:data:`_NO_PICTURE`).
         """
         with self._lock:
             old = self._feed
@@ -250,7 +270,7 @@ class ChromeTabSession:
             except ChromeTabGoneError as e:
                 raise tab_mirror.TabGoneError(str(e)) from e
             except ChromeBridgeError as e:
-                raise tab_mirror.MirrorError(str(e)) from e
+                raise tab_mirror.MirrorError(_in_plain_words(str(e))) from e
             # The session's before the viewer is told anything: an event can
             # outrun the attach, and a viewer may send from what it is told.
             self._feed = feed

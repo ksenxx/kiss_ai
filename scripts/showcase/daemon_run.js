@@ -167,7 +167,9 @@
   // web_server.py: _handle_get_task_update; task_update.py:
   // TaskUpdate.payload; main.js: renderTaskUpdateEvent, renderTaskUpdate.
   // A poll past the due time or a press on refresh has the report written:
-  // the one of the phase the task is in.
+  // the one of the phase the task is in.  The page's word about its screen
+  // (`visible`) is a poll here, also where it asks for a report because the
+  // user came back to the chat from another: the film's schedule is its own.
   function getTaskUpdate(command) {
     const reply = {
       type: 'taskUpdate', tabId: command.tabId, token: command.token || '', taskId: '',
@@ -176,7 +178,8 @@
     if (!run || run.ended || command.tabId !== run.tabId) return reply;
     const now = Date.now();
     const reports = live.updates.filter(function (update) { return update.fromStep <= run.at; });
-    if (reports.length && (command.refresh || now >= updateDue())) {
+    const pressed = command.refresh && command.visible === undefined;
+    if (reports.length && (pressed || now >= updateDue())) {
       run.update = {at: now, report: reports.pop()};
     }
     const at = run.update ? run.update.at : 0;

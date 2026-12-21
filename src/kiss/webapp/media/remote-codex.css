@@ -352,11 +352,21 @@ body.remote-chat.remote-mobile .sidebar-tool-btn {
    mouse; a finger gets twice that, which the card gives up. */
 body.remote-chat.remote-mobile .recommendation-step { flex-basis: var(--space-8); }
 
-/* On a phone or tablet the side panel's strip sits a fifth as far
-   above the bottom edge of the screen as main.css puts it (its 8px
-   plus the bottom safe-area inset). */
+/* On a phone or tablet the buttons of the side panel's strip end 12px
+   above the panel's bottom edge, which on a phone is the bottom edge
+   of the screen, and a fifth of the bottom safe-area inset further up
+   where the screen has one (main.css keeps its 8px and the whole
+   inset under them).  A screen under 400px tall (a phone on its side)
+   has no room to spare under them: there the strip sits a fifth as
+   far above the edge as main.css puts it. */
 body.remote-chat.remote-mobile #meta-footer {
   padding-bottom: calc((var(--space-2) + env(safe-area-inset-bottom, 0px)) / 5);
+}
+
+@media (height >= 400px) {
+  body.remote-chat.remote-mobile #meta-footer {
+    padding-bottom: calc(var(--space-3) + env(safe-area-inset-bottom, 0px) / 5);
+  }
 }
 
 /* The buttons of the composer's row are the icon buttons of that box
@@ -732,6 +742,102 @@ body.remote-chat .meta-section-resizer:not(.static):focus-visible::after {
    to (the task's progress, the list of its properties) is set in
    main.css, which alone styles the chat thread. */
 
+/* The sticky task prompt hangs over the thread, not in it (main.css
+   draws it for a mouse: its label on a line of its own over three
+   lines of the text).  On a phone or tablet it is two lines in all:
+   "Task:" is written before the text, on the text's first line (a
+   no-break space keeps a long first word beside it), and the text is
+   cut after its second line (after its first in a short chat).  The
+   bubble of a narrow panel is wider than the panel (main.js gives it
+   the panel's width), for the label and the toggle to leave the
+   first line room for a word.  A
+   text that is cut gets a toggle at the bubble's top right (main.js:
+   updateStickyTask), a finger's 36px as the composer's buttons are,
+   which stays under the finger while the bubble opens and folds; its
+   chevron, a bordered square turned 45deg, points down on the folded
+   bubble and up on the open one.  Open (.sticky-task-open), the
+   bubble shows the whole text, which scrolls inside it past half of
+   the chat's height (--sticky-task-cap, which main.js keeps) and
+   passes none of that scroll on to the page. */
+body.remote-chat.remote-mobile .sticky-task {
+  display: flex;
+  align-items: flex-start;
+  min-width: min(200px, 100%);
+}
+
+body.remote-chat.remote-mobile .sticky-task[hidden] { display: none; }
+
+body.remote-chat.remote-mobile .sticky-task-body {
+  flex: 1;
+  min-width: 0;
+}
+
+body.remote-chat.remote-mobile .sticky-task-h { display: none; }
+
+body.remote-chat.remote-mobile .sticky-task-text {
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  padding-top: var(--space-1-5);
+}
+
+body.remote-chat.remote-mobile .sticky-task-text::before {
+  content: 'Task:\00a0';
+  color: var(--dim);
+}
+
+body.remote-chat.remote-mobile .sticky-task-body:hover > .sticky-task-text::before { color: var(--fg); }
+
+body.remote-chat.remote-mobile .sticky-task-brief .sticky-task-text {
+  -webkit-line-clamp: 1;
+  line-clamp: 1;
+}
+
+body.remote-chat.remote-mobile .sticky-task-open .sticky-task-text {
+  display: block;
+  -webkit-line-clamp: none;
+  line-clamp: none;
+  max-height: var(--sticky-task-cap);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+body.remote-chat.remote-mobile .sticky-task-toggle {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  margin: var(--space-2-5) var(--space-1) 0 calc(-1 * var(--space-2));
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-md);
+  background: none;
+  color: var(--icon);
+  cursor: pointer;
+}
+
+body.remote-chat.remote-mobile .sticky-task-toggle[hidden] { display: none; }
+
+body.remote-chat.remote-mobile .sticky-task-toggle:hover {
+  background: var(--hover-strong);
+  color: var(--fg);
+}
+
+body.remote-chat.remote-mobile .sticky-task-toggle::before {
+  content: '';
+  width: var(--space-2);
+  height: var(--space-2);
+  border-right: 1.5px solid;
+  border-bottom: 1.5px solid;
+  transform: translateY(-25%) rotate(45deg);
+  transition: transform var(--dur-base) var(--ease);
+}
+
+body.remote-chat.remote-mobile .sticky-task-toggle[aria-expanded="true"]::before {
+  transform: translateY(25%) rotate(225deg);
+}
+
 /*
  * Mobile mode: the task-info panel is a CARD that fills the screen and
  * slides in from the RIGHT over the chat — the mirror image of the
@@ -773,6 +879,13 @@ body.remote-chat .meta-section-resizer:not(.static):focus-visible::after {
     transform: translateX(0);
     transition-delay: 0s;
   }
+
+  /* A phone's open card, whose close button is hidden (below), holds
+     the keyboard focus itself until a control of it does (main.js
+     setMetaDrawerOpen), with no ring: around a card that fills the
+     window a ring is a line beside the edge it slides in with, and
+     out of sight once it is there. */
+  body.remote-chat.remote-mobile #meta-panel:focus-visible { outline: none; }
 
   /* The chats are the card on the other side: main.css's drawer, as
      wide as the screen. */
@@ -825,11 +938,13 @@ body.remote-chat .meta-section-resizer:not(.static):focus-visible::after {
 
   /* A phone or tablet (body.remote-mobile, set by main.js) swipes
      between the chats, the chat, the file and the task info, so the
-     composer's two drawer buttons go, and the "x" of the chats with
-     them.  A narrow mouse-only window keeps them: it cannot swipe. */
+     composer's two drawer buttons go, and the "x" of the chats and
+     that of the task info with them.  A narrow mouse-only window
+     keeps them: it cannot swipe. */
   body.remote-chat.remote-mobile #menu-btn,
   body.remote-chat.remote-mobile #meta-drawer-btn,
-  body.remote-chat.remote-mobile #sidebar-close {
+  body.remote-chat.remote-mobile #sidebar-close,
+  body.remote-chat.remote-mobile #meta-close {
     display: none;
   }
 
@@ -901,9 +1016,10 @@ body.remote-chat .meta-section-resizer:not(.static):focus-visible::after {
   body.remote-chat.remote-mobile #input-area.drawer-collapsed ~ #bottom-strip { display: none; }
 }
 
-/* The panel's close button: the drawer's dismiss on a phone or a
-   narrow window (which sets `display`; main.css hides it elsewhere,
-   and the desktop's docked panel has none).
+/* The panel's close button: the drawer's dismiss in a narrow window
+   on a computer (the block above sets `display`, and takes it back
+   on a phone or tablet, which swipes the card away; main.css hides
+   it elsewhere, and the desktop's docked panel has none).
    It sits over the first section's header row, which keeps its text
    clear of it.  Its box ends with that row (the panel's 16px padding
    plus the row, --meta-hdr-row from main.css) and the glyph sits on
@@ -930,7 +1046,7 @@ body.remote-chat #meta-close:hover {
   background: var(--hover-strong);
 }
 
-body.remote-chat:not(.remote-desktop) #meta-panel > .meta-section:first-of-type > .meta-section-hdr {
+body.remote-chat:not(.remote-desktop, .remote-mobile) #meta-panel > .meta-section:first-of-type > .meta-section-hdr {
   padding-right: var(--space-10);
 }
 

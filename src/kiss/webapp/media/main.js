@@ -424,8 +424,9 @@
   // figures and settings.  Each task of the thread on
   // screen has one.  The line of the tab's own task is #task-info
   // (chat.html), one element for the page, whose rows the page keeps
-  // up to date (updateMetaTaskDetails).  It stands with the Timeline
-  // line before the Live card while the task runs in compact mode
+  // up to date (updateMetaTaskDetails).  While the task runs in
+  // compact mode it stands after the task's text, with the Timeline
+  // line, before the Live card and the task's Trajectory line
   // (placeCompactCard), else after the task's Trajectory panel, or
   // after the task's text in a transcript without one (syncTaskInfo),
   // and there it stays once the task is over.  A chat with no task
@@ -1067,22 +1068,22 @@
   // ---- Compact mode ----
   //
   // In compact mode the transcript of a running task reads, under the
-  // task's text, as the one line of its Trajectory panel ("Trajectory
-  // 41 events"), the one line of its current event (the last panel,
-  // folded), the lines of the chat (the Task Info line, the Timeline
-  // line and, once the task has made a picture, the Artifacts line,
-  // each folded until the reader opens it) and the Live card, which
-  // says of a running task how long it
+  // task's text, as the lines of the chat (the Task Info line, the
+  // Timeline line and, once the task has made a picture, the
+  // Artifacts line, each folded until the reader opens it), the Live
+  // card, which says of a running task how long it
   // has run, the time it has left, its model, steps and cost, and its
-  // progress report.  The Timeline line opens to the chart the
+  // progress report, then the one line of its Trajectory panel
+  // ("Trajectory 41 events") and the one line of its current event
+  // (the last panel, folded).  The Timeline line opens to the chart the
   // `/timeline` agent draws of the task's sub-agents, one bar each
   // over time; the daemon draws it anew every half minute while the
   // line is open.  Each new event folds the one before it into the
   // Trajectory line.  A picture the current event shows stays under
   // its line until the next event arrives (the Artifacts line keeps
   // every picture the task's tool calls made), and the answer to the
-  // reader's last `/ask` stands whole between those lines and the
-  // card until the next answer takes its place.
+  // reader's last `/ask` stands whole between the lines of the chat
+  // and the card until the next answer takes its place.
   // The result of a session that ended for the task to continue in the
   // next one ("Status: Continue") is an event of the running task like
   // the others: the Trajectory line stands for it.
@@ -1138,8 +1139,8 @@
   // Whether the task update on hand is being renewed (renderTaskUpdate):
   // the card's refresh button turns meanwhile.
   let compactUpdating = false;
-  // The Live card: one element for the page, standing under the
-  // current event of the transcript on screen (syncCompactMode).
+  // The Live card: one element for the page, standing after the
+  // lines of the chat in the transcript on screen (syncCompactMode).
   const compactCard = mkCompactCard();
   // The progress report of the last task update: sanitized markup, ''
   // while there is none (renderTaskUpdate).
@@ -1409,8 +1410,8 @@
    * session that ended for the task to continue (it has no line to
    * fold to: the Trajectory line stands for it at once) and the
    * answers to the reader's `/ask` questions, which are no events of
-   * the task: the newest reads whole under the current event, the
-   * ones before it are the Trajectory line's.
+   * the task: the newest reads whole above the Live card, the ones
+   * before it are the Trajectory line's.
    *
    * @param {Array<Element>} panels The event panels, in order.
    * @param {number} from The index to look back from.
@@ -1498,7 +1499,7 @@
    * anew from the transcript as it is.  Each event panel is one of
    * three things.  Kept: shown as it is (compactKeeps); the answer to
    * the reader's last `/ask` is one, marked `compact-answer`, which
-   * the style sheet shows after the rows.  A row: shown as its one
+   * the style sheet shows before the Live card.  A row: shown as its one
    * line; the current event is one (the last panel, messages that
    * wait for the agent, what a `summary` call left behind it and the
    * `/ask` answers aside), and so is the Thinking panel the model
@@ -1525,9 +1526,10 @@
    * One pass over the transcript's own panels, on every event of a
    * running task: it asks nothing of the panels' contents.
    *
-   * @returns {?Element} The element the Live card stands after: the
-   *   last event panel; in a transcript with none, the Trajectory
-   *   panel, else the task's text; null in one with none of them.
+   * @returns {?Element} The first of the task's events on the page,
+   *   which the lines of the chat and the Live card stand before
+   *   (placeCompactCard): the Trajectory panel, or the first event
+   *   panel in a transcript without one; null in one with no event.
    */
   function compactSweep() {
     const parts = trajectoryParts(O, true);
@@ -1615,11 +1617,7 @@
       'compact-open',
       !!panel && !panel.classList.contains('collapsed'),
     );
-    return (
-      outside[outside.length - 1] ||
-      panel ||
-      O.querySelector(':scope > .task-panel')
-    );
+    return panel || outside[0] || null;
   }
 
   /**
@@ -2133,48 +2131,39 @@
   }
 
   /**
-   * Stand what the transcript on screen got after the Live card, up
-   * to *anchor*, before the Task Info line: the events that came
-   * since the lines of the chat and the card were stood there
-   * (placeCompactCard).  The events go before the lines, not the
-   * lines after the events: a browser takes the keyboard, a marked
-   * text and an open list from an element that is moved, and tells a
-   * box that the keyboard left it, which the Max budget row's box
-   * takes for its user being done with the amount (onMetaBudgetBlur).
-   * A transcript without the lines, or with nothing after the card,
-   * stays as it is, and so does one whose *anchor* stands before the
-   * card: the range from the card to it is empty.
-   *
-   * @param {Element} anchor The element the lines are to follow.
-   */
-  function compactTakeArrivals(anchor) {
-    if (taskInfoLine.parentNode !== O || !compactCard.nextElementSibling)
-      return;
-    const arrived = document.createRange();
-    arrived.setStartAfter(compactCard);
-    arrived.setEndAfter(anchor);
-    taskInfoLine.before(arrived.extractContents());
-  }
-
-  /**
    * Stand the lines of the chat and, after them, the Live card in
-   * the transcript on screen after *anchor* (compactSweep): the Task
-   * Info line of the tab's own task, the lines that follow it
-   * (placeTaskLines), then the card, painted for the present moment.
-   * Lines that stand there stay where they are while the task's
-   * events arrive (compactTakeArrivals).  A transcript with nothing
-   * to stand them after shows none of them (parkTaskInfo).
+   * the transcript on screen, between the task's text and the task's
+   * events: the Task Info line of the tab's own task after the text,
+   * the lines that follow it (placeTaskLines), then the card, painted
+   * for the present moment.  The task's Trajectory line and its
+   * events follow the card, where each new event arrives: lines that
+   * stand there are not moved while the task runs.  A browser takes
+   * the keyboard, a marked text and an open list from an element
+   * that is moved, and tells a box that the keyboard left it, which
+   * the Max budget row's box takes for its user being done with the
+   * amount (onMetaBudgetBlur).  A transcript without its task's text
+   * (a task the page caught running, of which it saw no `clear`) has
+   * them before *first*, or none of them while it has no event
+   * either (parkTaskInfo).
    *
-   * @param {?Element} anchor The element they follow, or null.
+   * @param {?Element} first The first of the task's events on the
+   *   page (compactSweep), or null.
    */
-  function placeCompactCard(anchor) {
-    if (!anchor) {
+  function placeCompactCard(first) {
+    const text = O.querySelector(':scope > .task-panel');
+    if (text) {
+      placeTaskInfo(text);
+    } else if (!first) {
       parkTaskInfo();
       compactCard.remove();
       return;
+    } else if (compactCard.nextElementSibling !== first) {
+      // The card does not stand before *first* yet, so neither do
+      // the lines before the card.
+      if (taskInfoLine.parentNode === taskInfoHome)
+        setChatLineOpen(taskInfoLine, taskInfoOpened);
+      moveTaskInfo(O, first);
     }
-    compactTakeArrivals(anchor);
-    placeTaskInfo(anchor);
     const last = placeTaskLines();
     if (last.nextElementSibling !== compactCard) last.after(compactCard);
     paintCompactCard();
@@ -2235,8 +2224,8 @@
    * the first progress report's word for its task), else the one
    * tasks start in (compactStart); the menu line says it.  While the
    * tab's task runs with the mode on, the transcript on screen shows
-   * the mode's view (compactSweep) with the Timeline line and the
-   * Live card after its last event; otherwise the view comes off
+   * the mode's view (compactSweep) with the lines of the chat and
+   * the Live card after its task's text; otherwise the view comes off
    * (compactOff) and the lines of the chat stand where a transcript
    * without it has them (syncTaskInfo): so it does while a content
    * tab is shown in the
@@ -4990,11 +4979,12 @@
 
   // The buttons of the strip under the task-info panel's sections
   // (#meta-footer: appearance, text size); the tiles of that panel's Apps
-  // tab (terminal, browser, office) and the rows over the Chats list
-  // ("+ New", Settings).  One that opens a
+  // tab (terminal, browser, office, connect) and the rows over the
+  // Chats list ("+ New", Settings).  One that opens a
   // tab, a chat or a sheet first leaves the drawer it is in on a
   // phone or a narrow window, which would cover what it opens; a
-  // docked panel stays (closeMetaDrawer, closeSidebar).
+  // docked panel stays (closeMetaDrawer, closeSidebar).  A tile that
+  // opens nothing does not leave its drawer (onEnterpriseTileClick).
 
   /** Close the task-info drawer of a phone or a narrow window. */
   function closeMetaDrawer() {
@@ -5012,6 +5002,29 @@
   function onTerminalClick() {
     closeMetaDrawer();
     openTerminalTab();
+  }
+
+  /**
+   * A tile of the Apps tab that stands for a feature that only the
+   * enterprise version has (data-enterprise names the feature; the
+   * page of a release holds such tiles where that version has the
+   * working ones): say so, and where to ask.  Nothing is opened, so
+   * the drawer the tile is in stays, under the notice.  The notice
+   * stays until it is dismissed, for its address to be copied, and
+   * has one id: the tile pressed last is the one it is about.
+   * @param {Event} e The click on the tile.
+   */
+  function onEnterpriseTileClick(e) {
+    showNotification({
+      id: 'enterprise-feature',
+      severity: 'info',
+      sticky: true,
+      message:
+        e.currentTarget.dataset.enterprise +
+        ' is available in the enterprise version of ' +
+        PRODUCT_NAME +
+        '. For details, contact kisssorcar@gmail.com.',
+    });
   }
 
   /** Ask the daemon for the link that shows KISS Office to this page's user. */
@@ -5404,13 +5417,17 @@
   /**
    * Bind a click handler to the button *id* (of a strip, the Apps
    * grid, the rows over the Chats list); a page without the button (a
-   * trimmed test page) binds nothing.
+   * trimmed test page) binds nothing.  Nor is the handler bound to a
+   * tile that stands for a feature of the enterprise version
+   * (data-enterprise, on the page of a release, where the working
+   * tile of that id is not): such a tile says what it stands for
+   * (onEnterpriseTileClick).
    * @param {string} id The button's element id.
    * @param {function(Event): void} handler The click handler.
    */
   function bindButton(id, handler) {
     const btn = document.getElementById(id);
-    if (btn) btn.addEventListener('click', handler);
+    if (btn && !btn.dataset.enterprise) btn.addEventListener('click', handler);
   }
 
   // Arrow-key navigation for the tablist (WAI-ARIA tabs pattern,
@@ -12931,10 +12948,13 @@
   // (src/kiss/agents/seas/eta/eta_sea.py) short answer to "what has
   // this task done so far, and what are its partial results?" for the
   // task running in the visible tab. The daemon shares this update
-  // with the sidebar. It runs /eta automatically every 30 minutes or
-  // when the user presses Refresh. The client checks for the latest
-  // result every META_INFO_POLL_MS while the task runs and something
-  // on screen shows it (taskUpdateWanted);
+  // with the sidebar. It runs /eta automatically every 5 minutes
+  // while a page has the task's chat on its screen (the page says so,
+  // syncTaskSeen) and every 30 minutes otherwise, when the user
+  // presses Refresh, and when the user puts the chat on screen in the
+  // place of another (setMetaInfoTarget). The client checks for the
+  // latest result every META_INFO_POLL_MS while the task runs and
+  // something on screen shows it (taskUpdateWanted);
   // the reply's sig makes an unchanged update cost one small message
   // per poll, and a run in flight renders as the block's "updating"
   // state: so does a task that starts, before the daemon has an id to
@@ -12951,9 +12971,23 @@
   const metaDrawerBtn = document.getElementById('meta-drawer-btn');
   const metaCloseBtn = document.getElementById('meta-close');
   const META_INFO_POLL_MS = 5000;
+  // How often the page says again that the chat of a running task is
+  // on its screen (syncTaskSeen).  The daemon lets that word run out
+  // after two and a half of these (VISIBLE_LEASE_S in
+  // src/kiss/server/task_update.py).
+  const TASK_SEEN_MS = 60000;
   let metaInfoSig = '';
   // The poll target: the visible chat tab.
   let metaInfoTabId = '';
+  // That tab itself, as it was adopted: what it was is asked of it
+  // once it has left the screen, closed or not (setMetaInfoTarget).
+  let metaInfoTab = null;
+  // When the user put the polled tab on screen in the place of
+  // another chat (this page's clock, ms), while the daemon has not
+  // been told of the task the tab ran by then (setMetaInfoTarget):
+  // the word that tells it asks for the task's progress written now
+  // (sayTaskSeen).  0 with no such switch to tell of.
+  let metaInfoSwitchedAt = 0;
   // Generation token, bumped on every target switch and echoed by the
   // daemon: replies are matched against it, so a late reply for a
   // former target never paints over the current one.
@@ -13289,21 +13323,44 @@
    * its own, once the tab that comes is on screen (syncCompactMode):
    * a request here as well would ask twice.
    *
+   * A change of tab on a page somebody looks at is the user's switch
+   * where one chat left the screen for another: a click on a tab, a
+   * chat opened from the Chats list, the chat on screen closed.  The
+   * tab that left is then still open, or was closed as a chat of the
+   * daemon's; the placeholder that a page load retires is neither.
+   * Nor is a move the page makes by itself while it launches, to the
+   * task that started last (switchToLatestRunningTab), the user's.
+   * The progress of the task the new tab runs is then written anew,
+   * as the refresh button has it written: the word that tells the
+   * daemon of the chat now on screen asks for it (syncTaskSeen), at
+   * once for a tab known to run a task, else when the run the tab
+   * joins is announced, a run that was going by the time the tab
+   * came on screen (syncMetaInfoRunning).
+   *
    * @param {boolean} [refresh] Forwarded to that first poll (the refresh
    *   button pressed right after a tab switch must still run the agent).
    */
   function setMetaInfoTarget(refresh) {
     const tabId = chatTargetTabId();
     if (tabId === metaInfoTabId) return;
+    const left = metaInfoTab;
+    const tab = getTab(tabId);
     metaInfoTabId = tabId;
+    metaInfoTab = tab;
     metaInfoSig = '';
     metaInfoGen++;
-    const tab = getTab(tabId);
     metaInfoFresh = !(tab && tab.isRunning);
     metaInfoTask = '';
     metaInfoOf = '';
+    const switched =
+      document.visibilityState === 'visible' &&
+      !!left &&
+      (tabs.includes(left) || !isPlaceholderTab(left)) &&
+      !launchSwitchAllowed();
+    metaInfoSwitchedAt = switched ? Date.now() : 0;
     renderTaskUpdate(null);
     showCachedTaskUpdate();
+    syncTaskSeen();
     if (refresh || metaInfoTimer !== null) requestTaskUpdate(refresh);
   }
 
@@ -13398,6 +13455,11 @@
    * hides right away — a late reply for the finished task no longer
    * matches the bumped generation — and when one starts, the first
    * poll fires immediately instead of waiting out the interval.
+   * Either way the daemon is told what the screen shows now
+   * (syncTaskSeen).  A task that starts in the tab is none the user
+   * switched to (setMetaInfoTarget): its first report is on its way
+   * as it is.  Nor is one that started once the tab was on screen
+   * and that the page hears of later, as after an outage.
    *
    * @param {boolean} running Whether the visible tab is now running.
    */
@@ -13406,7 +13468,11 @@
     if (running === metaInfoSawRunning) return;
     metaInfoSawRunning = running;
     if (running) {
+      if (metaInfoFresh || polledRunStart() > metaInfoSwitchedAt) {
+        metaInfoSwitchedAt = 0;
+      }
       showCachedTaskUpdate();
+      syncTaskSeen();
       // A running poll timer (the update is on screen) polls right
       // away instead of waiting out the interval.
       if (metaInfoTimer !== null) requestTaskUpdate();
@@ -13416,6 +13482,7 @@
       metaInfoFresh = true;
       metaInfoTask = '';
       renderTaskUpdate(null);
+      syncTaskSeen();
     }
   }
 
@@ -13540,6 +13607,92 @@
     }
   }
 
+  // The tab whose running task has its chat on this page's screen,
+  // '' for none (syncTaskSeen), whether a daemon was told so, and
+  // the machine whose daemon it was ('' for this one).
+  let taskSeenTabId = '';
+  let taskSeenTold = false;
+  let taskSeenMachine = '';
+  // The timer that tells it every TASK_SEEN_MS, null with no such tab.
+  let taskSeenTimer = null;
+
+  /**
+   * Tell the daemon that the chat of the running task of tab
+   * `taskSeenTabId`, the polled one, is on this page's screen.  The
+   * word is a `getTaskUpdate` of its own (`visible`), whatever the
+   * progress block shows: the daemon writes the progress of a task
+   * whose chat is on a screen anew every five minutes, of any other
+   * every half hour, and one that is older is due at once
+   * (TaskUpdateRunner.seen in src/kiss/server/task_update.py).  Its
+   * answer is that of a poll, and is painted like one.  The first
+   * word after the user's switch to the tab asks for a report written
+   * now (setMetaInfoTarget).  A page that cannot reach the daemon
+   * says nothing: the word that comes due once it can says it all.
+   */
+  function sayTaskSeen() {
+    if (!daemonConnected) return;
+    taskSeenMachine = tabBoundMachine(taskSeenTabId);
+    api.getTaskUpdate({
+      tabId: taskSeenTabId,
+      knownSig: metaInfoSig,
+      token: String(metaInfoGen),
+      refresh: metaInfoSwitchedAt > 0,
+      visible: true,
+      machine: taskSeenMachine,
+    });
+    metaInfoSwitchedAt = 0;
+    taskSeenTold = true;
+  }
+
+  /**
+   * Keep the daemon told of the running task whose chat is on this
+   * page's screen: that of the polled tab, while it runs one and
+   * somebody can see the page.  A sub-agent's tab is none to tell
+   * of: the daemon keeps the progress of no sub-agent's task by
+   * itself, and writes it for a page that shows it, as that page
+   * asks (requestTaskUpdate).  The daemon is told every
+   * TASK_SEEN_MS (sayTaskSeen), and at once of a task that was
+   * running before its chat came on screen: its progress may be due.
+   * That of a task that starts here is not for five minutes, and the
+   * daemon has no name yet to keep the word under: the first repeat
+   * tells of it.  The daemon is told at once as well when a chat it
+   * was told of leaves the screen while its task goes on: for
+   * another tab, with a page that is hidden, or with its tab, which
+   * was closed (the task of a closed tab runs on).  A task that
+   * ended needs no word, and a page that goes away without one stops
+   * repeating it, which the daemon takes for the same after a while.
+   * Called whenever the polled tab, its running state or the page's
+   * visibility changes.
+   */
+  function syncTaskSeen() {
+    const tab = getTab(metaInfoTabId);
+    const tabId =
+      tab &&
+      tab.isRunning &&
+      !tab.isSubagentTab &&
+      document.visibilityState === 'visible'
+        ? metaInfoTabId
+        : '';
+    if (tabId === taskSeenTabId) return;
+    const left = getTab(taskSeenTabId);
+    if (taskSeenTold && (!left || left.isRunning) && daemonConnected) {
+      api.getTaskUpdate({
+        tabId: taskSeenTabId,
+        visible: false,
+        machine: taskSeenMachine,
+      });
+    }
+    clearInterval(taskSeenTimer);
+    taskSeenTimer = null;
+    taskSeenTabId = tabId;
+    taskSeenTold = false;
+    if (!tabId) return;
+    taskSeenTimer = setInterval(sayTaskSeen, TASK_SEEN_MS);
+    if (!metaInfoFresh) sayTaskSeen();
+  }
+
+  document.addEventListener('visibilitychange', syncTaskSeen);
+
   /**
    * Open or close the mobile task-info drawer (remote < 900px): the
    * right-hand twin of the history drawer, a card that fills the
@@ -13572,12 +13725,20 @@
     }
     // Focus follows the drawer: opening lands on its close button,
     // closing hands focus back to the toggle instead of stranding it
-    // on an off-screen control.  A phone hides the toggle (see
-    // body.remote-mobile), so there focus goes to the footer button
-    // beside its place; the textbox would raise the soft keyboard.
+    // on an off-screen control.  A phone hides both (see
+    // body.remote-mobile): there opening lands on the drawer itself,
+    // which can take the focus while it is open and no longer (the
+    // docked desktop panel never can), and closing hands focus to
+    // the footer button beside the toggle's place; the textbox would
+    // raise the soft keyboard.
     try {
       if (open && !wasOpen) {
-        if (metaCloseBtn) metaCloseBtn.focus();
+        if (isMobileRemote) {
+          metaPanel.tabIndex = -1;
+          metaPanel.focus();
+        } else if (metaCloseBtn) {
+          metaCloseBtn.focus();
+        }
       } else if (!open && wasOpen) {
         const back = isMobileRemote
           ? document.getElementById('new-chat-btn')
@@ -13589,6 +13750,9 @@
         ) {
           back.focus();
         }
+        // Last: a browser takes the focus off the drawer at once when
+        // it can no longer hold it.
+        metaPanel.removeAttribute('tabindex');
       }
     } catch (_e) {
       // Focus is best-effort (detached nodes, jsdom quirks).
@@ -20349,7 +20513,11 @@
       .forEach(r => {
         keep.set(r.dataset.explorerPath, r);
       });
-    const fresh = document.createDocumentFragment();
+    // The listing's rows (each folder's with its children container),
+    // in its order: the kept ones, and the new ones, which are made
+    // outside the document.
+    const rows = [];
+    const made = document.createDocumentFragment();
     entries.forEach(entry => {
       if (!entry || typeof entry.name !== 'string' || !entry.name) return;
       // Rows are keyed by the path AS THIS TREE NAMES IT (parent as
@@ -20374,8 +20542,8 @@
           // elsewhere since (away from the ancestor it cycled back
           // to) is judged afresh on its next expansion.
           if (oldNode && real) oldNode.realPath = real;
-          fresh.appendChild(old);
-          if (oldNode) fresh.appendChild(oldNode.kids);
+          rows.push(old);
+          if (oldNode) rows.push(oldNode.kids);
           return;
         }
         // The entry changed kind (file <-> folder): the old row and
@@ -20383,8 +20551,8 @@
         dropExplorerSubtree(node.root, childPath);
         old.remove();
       }
-      createExplorerRow(
-        fresh,
+      const row = createExplorerRow(
+        made,
         {
           name: entry.name,
           path: childPath,
@@ -20395,6 +20563,8 @@
         },
         depth,
       );
+      rows.push(row);
+      if (entry.isDir) rows.push(row.nextSibling);
     });
     // Rows for entries that disappeared take their sub-trees with them.
     // A Rename... box lives in the entry's own row: the entry gone, the
@@ -20407,13 +20577,26 @@
       }
       r.remove();
     });
+    const listed = new Set(rows);
     Array.from(kids.childNodes).forEach(n => {
-      if (n !== editing) kids.removeChild(n);
+      if (n !== editing && !listed.has(n)) kids.removeChild(n);
     });
-    kids.appendChild(fresh);
-    // Moving a focused row (or the name box inside one) through the
-    // fragment dropped its focus: give it back, with the box's
-    // selection, before the blur handler's deferred commit can run.
+    // The rows take the listing's order, after a New File... box that
+    // is still there.  One already in its place stays in the
+    // document: taken out of it, even to be put straight back, a row
+    // loses the focus and, in Firefox, the drag the mouse was pressed
+    // on it for.
+    let next =
+      editing && editing.parentNode === kids && !listed.has(editing)
+        ? editing.nextSibling
+        : kids.firstChild;
+    rows.forEach(n => {
+      if (n === next) next = next.nextSibling;
+      else kids.insertBefore(n, next);
+    });
+    // A focused row (or the name box inside one) that moved lost its
+    // focus: give it back, with the box's selection, before the blur
+    // handler's deferred commit can run.
     if (
       focusedInKids &&
       focusedInKids.isConnected &&
@@ -20426,7 +20609,7 @@
         focusedInKids.setSelectionRange(start, end);
     }
     // One tab stop in the tree: the focused row when there is one
-    // (rows re-attached from the fragment kept a stale tabIndex).  A
+    // (a row that was kept has the tabIndex it had before).  A
     // focused row whose entry disappeared took the focus out of the
     // tree with it: this folder's row takes both, as on an error.
     let focusedRow =
@@ -31950,24 +32133,57 @@
   // the task's text stays in sight at the top of the chat, and gives
   // way to the next task's as that one scrolls in.  The panel itself
   // is not made `position: sticky`: a long text is cut to three lines
-  // while it is held, which would move the transcript under its
-  // reader; the panels of the tab's own task have no container whose
-  // end would end the stay; and the page measures the panel to place
-  // the chat (putTaskRegionAtTop, readerAnchor), which a stuck panel
-  // answers with where it is stuck.  A copy stands in instead,
-  // outside the scroller, so that neither the transcript's layout nor
-  // its scroll lock knows of it: `.sticky-task`, a button that hangs
-  // from a row of no height right before #output (main.css).
+  // (to two in the mobile mode) while it is held, which would move
+  // the transcript under its reader; the panels of the tab's own task
+  // have no container whose end would end the stay; and the page
+  // measures the panel to place the chat (putTaskRegionAtTop,
+  // readerAnchor), which a stuck panel answers with where it is
+  // stuck.  A copy stands in instead, outside the scroller, so that
+  // neither the transcript's layout nor its scroll lock knows of it:
+  // `.sticky-task`, a bubble that hangs from a row of no height right
+  // before #output (main.css).  The bubble holds two buttons: its
+  // label and text, a press on which scrolls to the task, and a
+  // toggle that shows in the mobile mode alone (remote-codex.css),
+  // where the bubble is two lines in all and the toggle opens it on
+  // the whole text (setStickyTaskOpen).
   const stickyTaskAnchor = mkEl('div', 'sticky-task-anchor');
-  const stickyTask = mkEl('button', 'sticky-task');
-  stickyTask.type = 'button';
-  stickyTask.title = 'Scroll to the start of this task';
+  const stickyTask = mkEl('div', 'sticky-task');
   stickyTask.hidden = true;
+  const stickyTaskBody = mkEl('button', 'sticky-task-body');
+  stickyTaskBody.type = 'button';
+  stickyTaskBody.title = 'Scroll to the start of this task';
   const stickyTaskText = mkEl('span', 'sticky-task-text');
-  stickyTask.appendChild(mkEl('span', 'sticky-task-h')).textContent = 'Task';
-  stickyTask.appendChild(stickyTaskText);
+  stickyTaskBody.appendChild(mkEl('span', 'sticky-task-h')).textContent =
+    'Task';
+  stickyTaskBody.appendChild(stickyTaskText);
+  const stickyTaskToggle = mkEl('button', 'sticky-task-toggle');
+  stickyTaskToggle.type = 'button';
+  stickyTask.append(stickyTaskBody, stickyTaskToggle);
   stickyTaskAnchor.appendChild(stickyTask);
   if (O.parentNode) O.parentNode.insertBefore(stickyTaskAnchor, O);
+
+  // Whether the reader opened the sticky task prompt.
+  let stickyTaskOpen = false;
+
+  /**
+   * Open the sticky task prompt on the whole text of its task, which
+   * scrolls inside it past half of the chat's height (`sticky-task-open`,
+   * remote-codex.css), or fold it to the lines it shows of that text,
+   * from the first.  The toggle says what its next press does.
+   *
+   * @param {boolean} open Whether the prompt shows the whole text.
+   */
+  function setStickyTaskOpen(open) {
+    stickyTaskOpen = open;
+    stickyTask.classList.toggle('sticky-task-open', open);
+    stickyTaskToggle.setAttribute('aria-expanded', String(open));
+    stickyTaskToggle.setAttribute(
+      'aria-label',
+      open ? 'Show less of the task' : 'Show the whole task',
+    );
+    stickyTaskText.scrollTop = 0;
+  }
+  setStickyTaskOpen(false);
 
   /**
    * The task panel that opens *region* (getTaskRegions): the first row
@@ -32013,7 +32229,9 @@
    * does not show while it is (`task-held`, main.css): the prompt
    * hangs under the room the transcript keeps for the chat view's
    * button, and the panel would show a second time through that room
-   * on its way out.  The panel noted before shows again.
+   * on its way out.  The panel noted before shows again, and a
+   * prompt that stands for none is open no more: the reader opened
+   * it on the task it showed.
    *
    * @param {Element|null} panel The panel, null for none.
    */
@@ -32021,6 +32239,7 @@
     if (panel === heldTaskPanel) return;
     if (heldTaskPanel) heldTaskPanel.classList.remove('task-held');
     if (panel) panel.classList.add('task-held');
+    else setStickyTaskOpen(false);
     heldTaskPanel = panel;
   }
 
@@ -32034,9 +32253,16 @@
    * offset leaves, shows itself, and so does one under that edge (a
    * neighbour's container starts above its panel).  The start of the
    * next region pushes the prompt out through the top.  A chat too
-   * short to spare a third of its height for three lines of the text
-   * shows one line of it (`sticky-task-brief`), and one too short for
-   * that none.
+   * short to spare a third of its height for the lines the prompt
+   * shows of the text (three, two in the mobile mode) shows one line
+   * of it (`sticky-task-brief`), and one too short for that none.
+   * The toggle shows beside a text that those lines cut, not beside
+   * the one line.  A prompt the reader opened is measured as it
+   * stands, its text no higher than half of the chat
+   * (`--sticky-task-cap`), and keeps its place however short the chat
+   * gets and whatever starts under it: it goes when its panel shows
+   * again or when another task's region covers the chat's top edge,
+   * and that task's text comes folded.
    */
   function updateStickyTask() {
     const view = O.getBoundingClientRect();
@@ -32048,21 +32274,34 @@
       holdTaskPanel(null);
       return;
     }
+    // The reader opened the prompt on the task it showed.
+    if (stickyTaskOpen && panel !== heldTaskPanel) setStickyTaskOpen(false);
     const real = panel.getBoundingClientRect();
     const text = panel.dataset.rawText;
     if (stickyTaskText.textContent !== text) stickyTaskText.textContent = text;
     stickyTask.style.width = real.width + 'px';
     stickyTask.style.right = view.right - real.right + 'px';
-    stickyTask.classList.remove('sticky-task-brief');
-    const brief = stickyTask.offsetHeight * 3 > view.height;
-    stickyTask.classList.toggle('sticky-task-brief', brief);
+    stickyTask.style.setProperty('--sticky-task-cap', view.height / 2 + 'px');
+    if (!stickyTaskOpen) {
+      // Whether the lines cut the text is seen at the bubble's whole
+      // width: beside the toggle they would cut it sooner.  The
+      // toggle leaves the bubble's row for that and stays on the
+      // page: hidden, it would lose the keyboard.
+      stickyTask.classList.remove('sticky-task-brief');
+      stickyTaskToggle.style.position = 'absolute';
+      const cut = stickyTaskText.scrollHeight > stickyTaskText.clientHeight + 1;
+      const brief = stickyTask.offsetHeight * 3 > view.height;
+      stickyTaskToggle.style.position = '';
+      stickyTask.classList.toggle('sticky-task-brief', brief);
+      stickyTaskToggle.hidden = brief || !cut;
+    }
     const height = stickyTask.offsetHeight;
-    const shift = Math.min(0, at.end - top - height);
+    const shift = stickyTaskOpen ? 0 : Math.min(0, at.end - top - height);
     stickyTask.hidden =
       real.top >= top - 1 ||
       real.bottom > top + height - 1 ||
       shift <= -height ||
-      height * 3 > view.height;
+      (!stickyTaskOpen && height * 3 > view.height);
     holdTaskPanel(stickyTask.hidden ? null : panel);
     stickyTask.style.transform = 'translateY(' + shift + 'px)';
     // What the push moved above the chat's top edge does not show.
@@ -32070,8 +32309,8 @@
   }
 
   /**
-   * A click on the sticky task prompt: the chat scrolls to the task's
-   * own panel, where the whole text shows.
+   * A click on the text of the sticky task prompt: the chat scrolls
+   * to the task's own panel, where the whole text shows.
    */
   function onStickyTaskClick() {
     // A scripted click reaches a hidden button too.
@@ -32080,13 +32319,25 @@
   }
 
   /**
+   * A press on the toggle of the sticky task prompt: the prompt opens
+   * on the whole text, or folds again, and is placed anew (a folded
+   * one is measured, pushed and hidden as one that was never opened).
+   */
+  function onStickyTaskToggle() {
+    setStickyTaskOpen(!stickyTaskOpen);
+    updateStickyTask();
+  }
+
+  /**
    * The wheel turned over the sticky task prompt, which lies over the
    * transcript but outside its scroller: the transcript scrolls all
    * the same.  The distance is in pixels in every browser as long as
-   * the event's `deltaMode` is not read first.
+   * the event's `deltaMode` is not read first.  Over an open prompt
+   * the wheel is the prompt's: it scrolls the text, and the
+   * transcript stays.
    */
   function onStickyTaskWheel(e) {
-    O.scrollTop += e.deltaY;
+    if (!stickyTaskOpen) O.scrollTop += e.deltaY;
   }
 
   // Where the finger that drags the sticky task prompt was last.
@@ -32095,11 +32346,13 @@
   /** A finger put on the sticky task prompt, or dragged: as the wheel. */
   function onStickyTaskTouch(e) {
     const y = e.touches[0].clientY;
-    if (e.type === 'touchmove') O.scrollTop += stickyTaskTouchY - y;
+    if (e.type === 'touchmove' && !stickyTaskOpen)
+      O.scrollTop += stickyTaskTouchY - y;
     stickyTaskTouchY = y;
   }
 
-  stickyTask.addEventListener('click', onStickyTaskClick);
+  stickyTaskBody.addEventListener('click', onStickyTaskClick);
+  stickyTaskToggle.addEventListener('click', onStickyTaskToggle);
   stickyTask.addEventListener('wheel', onStickyTaskWheel, {passive: true});
   stickyTask.addEventListener('touchstart', onStickyTaskTouch, {passive: true});
   stickyTask.addEventListener('touchmove', onStickyTaskTouch, {passive: true});
@@ -32776,10 +33029,6 @@
           // too, and the transcript above the digest holds only the
           // task's own text.
           let sib = c.previousElementSibling;
-          // Compact mode's view stands after the last event: the lines
-          // of the chat, the Task Info line first, then the Live card
-          // (placeCompactCard).  They are no events.
-          if (sib === compactCard) sib = taskInfoLine.previousElementSibling;
           while (sib) {
             if (
               sib.dataset.summaryPreserved ||
@@ -33601,7 +33850,7 @@
     streamEnd(ctx, ev, target);
     // compactmode-coverage:start
     // The event may have changed what compact mode shows: a row's
-    // line, a panel it keeps, the place of the Live card.
+    // line, a panel it keeps, what the Trajectory line counts.
     if (compactMode) syncCompactMode();
     // compactmode-coverage:end
     saveLiveStreamCtx(ctx);
@@ -37621,7 +37870,7 @@
         }
         setLaunchPhase(phaseContainer, ev.text || '');
         // The line is an event of the transcript while it shows: in
-        // compact mode the current one, above the Live card.
+        // compact mode the current one.
         syncCompactMode();
         break;
       }
@@ -37715,8 +37964,8 @@
           setTaskSettings(null);
           showSpinner();
           // The new transcript is on screen: compact mode's Live card
-          // stands under its task's text until the first event, and
-          // keeps the task update polled (syncMetaInfoPolling).
+          // stands under its task's text, and keeps the task update
+          // polled (syncMetaInfoPolling).
           syncCompactMode();
         } else if (clearTab) {
           forgetPendingFileLinks(clearTab.id);
@@ -40457,7 +40706,7 @@
     // retrybar-coverage:end
     const div = settleWorktreeResult(O, ev);
     // The result is the transcript's last panel: compact mode's current
-    // event, above the Live card.
+    // event.
     syncCompactMode();
     if (div) autoScrollLatestEventPanel(div);
   }
@@ -41224,6 +41473,11 @@
       .forEach(btn => btn.addEventListener('click', onFontStepClick));
     bindButton('terminal-btn', onTerminalClick);
     bindButton('browser-btn', onBrowserClick);
+    // The tiles a release has for the features of the enterprise
+    // version; that version has the working tiles, bound below.
+    document
+      .querySelectorAll('.launcher-tile[data-enterprise]')
+      .forEach(tile => tile.addEventListener('click', onEnterpriseTileClick));
     bindButton('office-btn', onOfficeClick);
     bindButton('connect-btn', onConnectClick);
     // @@singularity:view-button-bind@@

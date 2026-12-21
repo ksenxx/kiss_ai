@@ -13,8 +13,8 @@ asynchronous ``KeyboardInterrupt`` (``PyThreadState_SetAsyncExc``):
   "everything committed" (:class:`TestCleanupStatusFailure`);
 * a git child (a commit behind a slow hook) must not outlive the Stop
   and land later (:class:`TestStopKillsGitChild`);
-* a Stop right after ``git stash push`` must still pop the stash
-  (:class:`TestStopDuringStashCreation`), and the merge's own entry,
+* a Stop during or right after ``git stash push`` must still pop the
+  stash (:class:`TestStopDuringStashCreation`), and the merge's own entry,
   not one the user pushed meanwhile (:class:`TestUserStashDuringMerge`);
 * the no-baseline squash path must undo a half-applied merge
   (:class:`TestStopDuringSquashApply`);
@@ -52,7 +52,7 @@ from kiss.tests.agents.sorcar.test_audit1020_merge_stop_stash import (
     _MergeThread,
 )
 from kiss.tests.conftest import posix_only
-from kiss.tests.lock_injection import inject
+from kiss.tests.lock_injection import inject, inject_stop
 from kiss.tests.server.pause import Pause, Pauses
 
 AGENT_EDIT = "a\nB-agent\nc\n"
@@ -74,6 +74,18 @@ def _install_hook(repo: Path, hooks: Path, name: str, body: str) -> None:
         ["git", "-C", str(repo), "config", "core.hooksPath", str(hooks)],
         check=True,
     )
+
+
+def _let_go_after_a_second(release: Path, merger: _MergeThread) -> None:
+    """An *after_stop*: the git that waits for *release* is let go a second after the Stop.
+
+    A Stop that ends git rather than wait for it does so within a slice
+    of the wait on git (0.1 s), the git still held: the second is for
+    that, and the merge is over before it has passed.  A Stop that
+    waits finds its git held all that second, and let go after it.
+    """
+    merger.join(1.0)
+    release.touch()
 
 
 class _MergeStopHarness:
@@ -101,13 +113,19 @@ class _MergeStopHarness:
                 pass
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
-    def _merge_stopped_when(self, moment, *, before_stop=None) -> None:
-        """Run the merge on a thread and inject the Stop once *moment()* is true.
+    def _merge_stopped_when(self, moment, *, before_stop=None, after_stop=None) -> None:
+        """Run the merge on a thread and deliver the runner's Stop once *moment()* is true.
+
+        The Stop goes through the product's injector, as the runner's
+        does: a merge thread inside ``call_without_injection`` (the
+        start of a git, the stash push) raises it as that call ends.
 
         Args:
             moment: Polled every 0.5 ms; the Stop is delivered when it
                 returns True.
             before_stop: Optional callable run just before the Stop.
+            after_stop: Optional callable run with the merge thread once
+                the Stop is delivered, before the merge is waited for.
         """
         merger = _MergeThread(self.agent.merge)
         merger.start()
@@ -118,7 +136,9 @@ class _MergeStopHarness:
             time.sleep(0.0005)
         if before_stop is not None:
             before_stop()
-        assert inject(merger) == 1
+        assert inject_stop(merger) == 1
+        if after_stop is not None:
+            after_stop(merger)
         merger.join(timeout=30)
         assert not merger.is_alive()
         assert isinstance(merger.raised, KeyboardInterrupt), repr(merger.raised)
@@ -219,16 +239,57 @@ class TestStopKillsGitChild(_MergeStopHarness):
 
 
 class TestStopDuringStashCreation(_MergeStopHarness):
-    """A Stop as ``git stash push`` finishes still gives the user's notes back."""
+    """A Stop while ``git stash push`` runs or finishes still gives the user's notes back."""
 
     def test_stash_taken_by_an_interrupted_push_is_popped(self) -> None:
         notes = self.repo / "notes.txt"
         notes.write_text(USER_NOTES)
 
-        # ``git stash push -u`` removes the untracked notes last; the
-        # Stop lands while that push is exiting or in the ref read
-        # right after it, before ``stash_if_dirty`` could return True.
+        # ``git stash push -u`` removes the untracked notes before its
+        # hard reset; the Stop is delivered while that push still runs
+        # or in the ref read right after it, and is raised before
+        # ``stash_if_dirty`` could return True.
         self._merge_stopped_when(lambda: not notes.exists())
+
+        self._assert_main_untouched()
+        assert self.agent._merge_conflict_warning is None
+
+    @_SH_HOOKS
+    def test_a_push_still_at_work_is_not_cut_half_way(self) -> None:
+        """A Stop delivered while ``git stash push`` runs is raised once the push has ended.
+
+        Ended half-way, the push had stored its entry with the notes
+        still in the tree (a moment later: taken out, with a tracked
+        edit left in, or with the ``index.lock`` of its hard reset left
+        behind, the signal having come as git created the file).  No
+        ``git stash apply`` gives such an entry back: it stayed in the
+        stash, and the user was told to pop what no pop restores.
+        """
+        notes = self.repo / "notes.txt"
+        notes.write_text(USER_NOTES)
+        release = self.tmpdir / "release"
+        # Git runs this hook for each ref it has written.  The push
+        # lingers in it once, its entry stored and the notes not yet
+        # taken, until the test lets it go: however late the Stop is
+        # delivered, the push is still at work then.  (The count ends
+        # the hook of a test that was killed, when git's own timeout
+        # would.)
+        _install_hook(
+            self.repo,
+            self.hooks,
+            "reference-transaction",
+            f'if [ "$1" = committed ] && [ ! -e {self.ready} ] && grep -q " refs/stash$"; then\n'
+            f"    touch {self.ready}; i=0\n"
+            f"    while [ ! -e {release} ] && [ $i -lt 15000 ]; do sleep 0.02; i=$((i+1)); done\n"
+            "fi",
+        )
+
+        try:
+            self._merge_stopped_when(
+                self.ready.exists, after_stop=functools.partial(_let_go_after_a_second, release),
+            )
+        finally:
+            release.touch()  # a merge whose Stop was never delivered is let go too
 
         self._assert_main_untouched()
         assert self.agent._merge_conflict_warning is None

@@ -186,8 +186,10 @@ async function main() {
     const sheet = byId(win, 'settings-panel');
     // The apps are tiles of the Apps tab, the first of its section and
     // the one on show: an icon over the app's name, named for a screen
-    // reader and on hover.
-    const tiles = stripButtons(win, 'meta-launcher');
+    // reader and on hover.  These are the first three; what a press
+    // of Office and of the tiles after it does is in
+    // sidebarFooterStripViewButtons.test.js.
+    const tiles = stripButtons(win, 'meta-launcher').slice(0, 3);
     assert.deepStrictEqual(tiles.map(buttonName), APP_TILES);
     assert.deepStrictEqual(
       tiles.map(tile => tile.querySelector('.launcher-tile-name').textContent),
@@ -228,26 +230,14 @@ async function main() {
       {type: 'browserOpen', url: ''},
     ]);
 
+    clickInInfoDrawer('theme-btn');
+    assert.ok(info.classList.contains('open'), 'the theme button leaves it');
+
     clickInInfoDrawer('terminal-btn');
     assert.ok(!info.classList.contains('open'), 'Terminal closed it');
     await settle();
     assert.strictEqual(xterm.terminals.length, 1);
     assert.strictEqual(ofType(posted, 'terminalOpen').length, 1);
-
-    // The office is asked for in the palette of the page: the one on
-    // show (which the hour may choose), then the other one.
-    const shown = win.document.body.classList.contains('light-theme')
-      ? ['light', 'dark']
-      : ['dark', 'light'];
-    clickInInfoDrawer('office-btn');
-    assert.ok(!info.classList.contains('open'), 'Office closed it');
-    clickInInfoDrawer('theme-btn');
-    assert.ok(info.classList.contains('open'), 'the theme button leaves it');
-    clickInInfoDrawer('office-btn');
-    assert.deepStrictEqual(
-      plain(ofType(posted, 'officeOpen')),
-      shown.map(theme => ({type: 'officeOpen', theme})),
-    );
 
     // The "..." menu's repository lines: a commit reports in the
     // transcript, which the drawer would cover; a pull request reports

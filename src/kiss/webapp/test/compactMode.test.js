@@ -5,11 +5,11 @@
 
 // Compact mode of the chat transcript (media/main.js, compactSweep).
 // With the mode on, a running task reads, under its text, as four
-// things: the one line of its Trajectory panel ("Trajectory 41
-// events"), the one line of its current event, the Timeline line and
-// the Live card, which says of a running task the time it has run and
-// has left, with a bar, its model, steps and cost, and its progress
-// report.  The Timeline line opens to the chart of the task's
+// things: the Timeline line, the Live card, which says of a running
+// task the time it has run and has left, with a bar, its model, steps
+// and cost, and its progress report, then the one line of its
+// Trajectory panel ("Trajectory 41 events") and the one line of its
+// current event.  The Timeline line opens to the chart of the task's
 // sub-agents, which the daemon draws anew every half minute.
 // Each new event folds the one before it into the Trajectory.  The
 // "Compact mode" line of the "..." menu under the chat textbox turns
@@ -20,9 +20,8 @@
 // wide), and anywhere once the menu line has turned it on; elsewhere a
 // complex task goes into it with its first progress report.  A picture
 // the current event shows stays under its line until the next event,
-// the answer to the last `/ask` reads whole between that line and the
-// card, and the card's refresh button has the progress report written
-// anew.
+// the answer to the last `/ask` reads whole above the card, and the
+// card's refresh button has the progress report written anew.
 //
 // The tests drive the real page (chat.html + main.js) through window
 // messages, as the daemon does; setInterval and Date.now are the
@@ -316,29 +315,29 @@ test('a browser that keeps no setting holds the choice for the page', () => {
   startTask(page);
   tool(page, 1);
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 2 events',
     'Thinking',
-    '#compact-live',
   ]);
   click(win, btn);
   assert.strictEqual(btn.getAttribute('aria-checked'), 'false');
   assert.strictEqual(card(page), null);
 });
 
-test('a running task reads as its Trajectory line, its current event and the Live card', () => {
+test('a running task reads as the Live card, its Trajectory line and its current event', () => {
   const page = makePage({stored: 'on'});
   const {win, tabId} = page;
   startTask(page);
-  // The first event: nothing is folded yet, the card stands under it.
-  assert.deepStrictEqual(shape(page), ['Prompt do something', '#compact-live']);
+  // The first event: nothing is folded yet, the card stands above it.
+  assert.deepStrictEqual(shape(page), ['#compact-live', 'Prompt do something']);
   assert.strictEqual(pollCount(page), 1, 'the card asks once as it comes');
   send(win, {type: 'thinking_start', tabId});
   send(win, {type: 'thinking_delta', text: 'planning the work', tabId});
   // The line of the current event follows the words streamed into it.
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 1 event',
     'Thinking planning the work',
-    '#compact-live',
   ]);
   send(win, {
     type: 'tool_call',
@@ -348,25 +347,25 @@ test('a running task reads as its Trajectory line, its current event and the Liv
     tabId,
   });
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 2 events',
     'Bash list files',
-    '#compact-live',
   ]);
   // In the Trajectory the Thinking panel is open again, as it is
   // without the mode: only its time as the current event folded it.
   assert.deepStrictEqual(inside(page), ['Prompt do something', 'open: Thinking']);
   send(win, {type: 'tool_result', name: 'Bash', content: 'a.txt', tabId});
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 3 events',
     'Thinking',
-    '#compact-live',
   ]);
   say(page, 'Now the second file.');
   tool(page, 1);
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 5 events',
     'Thinking',
-    '#compact-live',
   ]);
   assert.deepStrictEqual(inside(page), [
     'Prompt do something',
@@ -380,8 +379,8 @@ test('a running task reads as its Trajectory line, its current event and the Liv
   assert.ok(traj.classList.contains('collapsed'), 'the Trajectory is one line');
   assert.strictEqual(
     traj.previousElementSibling,
-    page.O.querySelector(':scope > .task-panel'),
-    "the Trajectory stands under the task's text",
+    page.O.querySelector(':scope > #compact-live'),
+    'the Trajectory line stands right after the Live card',
   );
 
   // The end of the task: its text, its Trajectory and its result, as
@@ -527,9 +526,9 @@ test('the mode switched mid-run folds what is there, and unfolds it when it goes
   const plain = outline(page.O);
   click(win, btn);
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 4 events',
     'Thinking',
-    '#compact-live',
   ]);
   assert.ok(pollCount(page) > 0, 'the card that came on screen polls');
   // Off again at once: the transcript is the one the mode found.
@@ -537,9 +536,10 @@ test('the mode switched mid-run folds what is there, and unfolds it when it goes
   assert.deepStrictEqual(outline(page.O), plain);
   click(win, btn);
   say(page, 'Next the third file.');
-  assert.deepStrictEqual(shape(page).slice(1), [
-    'Thinking Next the third file.',
+  assert.deepStrictEqual(shape(page), [
     '#compact-live',
+    'Trajectory 4 events',
+    'Thinking Next the third file.',
   ]);
 
   // Off: the card and the Trajectory line go, and every event is in
@@ -579,9 +579,9 @@ test('the mode switched mid-run folds what is there, and unfolds it when it goes
   // On again, to the end of the task.
   click(win, btn);
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 1 event',
     'Thinking',
-    '#compact-live',
   ]);
   finishTask(page);
   assert.strictEqual(rows(page.O)[1], 'Trajectory 1 event');
@@ -604,11 +604,11 @@ test('a message that waits for the agent stays in sight and folds where it stood
   // The waiting messages stand whole under the line of the current
   // event, with their Force and Delete buttons.
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 2 events',
     'Thinking',
     'open: Message',
     'open: Message',
-    '#compact-live',
   ]);
   assert.strictEqual(
     page.O.querySelectorAll(':scope > .steer-waiting .steer-actions').length,
@@ -616,11 +616,11 @@ test('a message that waits for the agent stays in sight and folds where it stood
   );
   tool(page, 2);
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 3 events',
     'open: Message',
     'open: Message',
     'Thinking',
-    '#compact-live',
   ]);
   // The agent takes the second one first: each folds where it was
   // typed, before the events that passed it.
@@ -634,9 +634,9 @@ test('a message that waits for the agent stays in sight and folds where it stood
   tool(page, 3);
   settle(page, 'p-1');
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 6 events',
     'Thinking',
-    '#compact-live',
   ]);
   assert.deepStrictEqual(inside(page), [
     'Prompt do something',
@@ -656,10 +656,10 @@ test('an open /ask answer and a panel the user opened stay until they are folded
   tool(page, 1);
   send(win, {type: 'ask_answer', question: 'why?', text: '<p>because</p>', success: true, tabId});
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 2 events',
     'Thinking',
     'open: Answer why?',
-    '#compact-live',
   ]);
   tool(page, 2);
   // The user opens the line of a tool that runs, to watch it.
@@ -669,11 +669,11 @@ test('an open /ask answer and a panel the user opened stay until they are folded
   send(win, {type: 'tool_result', name: 'Bash', content: 'built', tabId});
   tool(page, 3);
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 4 events',
     'open: Answer why?',
     'open: Bash',
     'Thinking',
-    '#compact-live',
   ]);
   // Folded by their headers, they go with the next event, each to
   // where it stood.
@@ -681,9 +681,9 @@ test('an open /ask answer and a panel the user opened stay until they are folded
   click(win, bash.querySelector('.collapse-header'));
   tool(page, 4);
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 7 events',
     'Thinking',
-    '#compact-live',
   ]);
   assert.deepStrictEqual(inside(page), [
     'Prompt do something',
@@ -706,9 +706,9 @@ test('the events the Trajectory line stands for read as without the mode, one cl
   // without the mode, until the fold of the older panels reaches it.
   send(win, {type: 'tool_result', is_error: true, content: 'boom', tabId});
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 2 events',
     'Thinking',
-    '#compact-live',
   ]);
   assert.deepStrictEqual(inside(page), ['Prompt do something', 'open: Failed']);
   tool(page, 1);
@@ -733,10 +733,10 @@ test('the events the Trajectory line stands for read as without the mode, one cl
   click(win, failed.querySelector('.collapse-header'));
   click(win, traj.querySelector('.collapse-header'));
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 3 events',
     'open: Failed',
     'Thinking',
-    '#compact-live',
   ]);
   assert.ok(isDisplayed(win, failed));
   assert.ok(!isDisplayed(win, folded(page)[1]), 'the others are folded');
@@ -753,7 +753,7 @@ test('a summary call folds the steps it recounts, as without the mode', () => {
   send(win, {type: 'tool_call', name: 'summary', description: 'Two files read.', tabId});
   // The summary is the current event.  Its digest took every step the
   // Trajectory line stood for: the line is back with the next event.
-  assert.deepStrictEqual(shape(page), ['summary (click to expand)', '#compact-live']);
+  assert.deepStrictEqual(shape(page), ['#compact-live', 'summary (click to expand)']);
   assert.strictEqual(trajectory(page), null);
   const first = panelTitled(page, 'summary');
   assert.deepStrictEqual(digest(first), [
@@ -770,17 +770,17 @@ test('a summary call folds the steps it recounts, as without the mode', () => {
   click(win, btn);
   send(win, {type: 'tool_result', name: 'summary', content: 'ok', tabId});
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 1 event',
     'Thinking',
-    '#compact-live',
   ]);
   // The next summary reaches back to the first, which the line stands for.
   tool(page, 3);
   summary(page);
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 2 events',
     'Thinking',
-    '#compact-live',
   ]);
   const both = folded(page);
   assert.strictEqual(both.length, 2);
@@ -802,10 +802,10 @@ test('a summary call folds the steps it recounts, as without the mode', () => {
   assert.strictEqual(trajectory(open), null);
   send(open.win, {type: 'tool_result', name: 'summary', content: 'ok', tabId: open.tabId});
   assert.deepStrictEqual(shape(open), [
+    '#compact-live',
     'open: Trajectory',
     'summary (click to expand)',
     'Thinking',
-    '#compact-live',
   ]);
   // It says nothing of the task that takes the tab next, even one that
   // starts while the mode is off: that task's line is folded.
@@ -814,9 +814,9 @@ test('a summary call folds the steps it recounts, as without the mode', () => {
   click(open.win, open.btn);
   tool(open, 2);
   assert.deepStrictEqual(shape(open), [
+    '#compact-live',
     'Trajectory 2 events',
     'Thinking',
-    '#compact-live',
   ]);
 });
 
@@ -835,11 +835,11 @@ test('the digest takes a panel the user kept open to its place and leaves waitin
   // The opened panel is in the digest where it stood, before the step
   // that passed it; the messages still wait, after the summary.
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 1 event',
     'open: Message',
     'open: Message',
     'Thinking',
-    '#compact-live',
   ]);
   assert.deepStrictEqual(digest(folded(page)[0]), [
     'Prompt do something',
@@ -873,7 +873,7 @@ test('the card goes with the tab on screen; a tab in the background is folded on
   // The reader opens the Trajectory line before looking elsewhere.
   click(win, trajectory(page).querySelector('.collapse-header'));
   const opened = shape(page);
-  assert.strictEqual(opened[0], 'open: Trajectory');
+  assert.strictEqual(opened[1], 'open: Trajectory');
 
   // A second tab, three minutes later: no task runs there, no card,
   // and nothing asks for a task update.
@@ -896,7 +896,7 @@ test('the card goes with the tab on screen; a tab in the background is folded on
   assert.deepStrictEqual(card(page), NEW_CARD);
   // Its Trajectory line is folded, though the first tab's is open.
   tool(page, 5, second);
-  assert.deepStrictEqual(shape(page), ['Trajectory 2 events', 'Thinking', '#compact-live']);
+  assert.deepStrictEqual(shape(page), ['#compact-live', 'Trajectory 2 events', 'Thinking']);
 
   // Meanwhile the first tab's task goes on, off screen: its events are
   // rendered but not folded, and a summary recounts its steps.
@@ -909,11 +909,11 @@ test('the card goes with the tab on screen; a tab in the background is folded on
   // The line is open still, though the digest took the event it stood
   // before when the tab left the screen.
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'open: Trajectory',
     'summary (click to expand)',
     'Read f4.txt',
     'Thinking',
-    '#compact-live',
   ]);
   assert.deepStrictEqual(inside(page), ['summary (click to expand)', 'Read f4.txt']);
   assert.deepStrictEqual(digest(folded(page)[0]), [
@@ -948,13 +948,13 @@ test('a task that runs on after an end folds into the Trajectory it has', () => 
   send(win, {type: 'status', running: false, tabId});
   assert.deepStrictEqual(shape(page), ['Trajectory 3 events']);
   send(win, {type: 'status', running: true, tabId, startTs: page.now - 2 * MIN});
-  // No event stands outside the Trajectory: the card is under its line.
-  assert.deepStrictEqual(shape(page), ['Trajectory 3 events', '#compact-live']);
+  // No event stands outside the Trajectory: its line follows the card.
+  assert.deepStrictEqual(shape(page), ['#compact-live', 'Trajectory 3 events']);
   tool(page, 2);
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 3 events',
     'Thinking',
-    '#compact-live',
   ]);
   assert.deepStrictEqual(inside(page), [
     'Prompt do something',
@@ -995,15 +995,15 @@ test('a Trajectory the daemon still holds keeps its count when a digest empties 
   tool(page, 1);
   tool(page, 2);
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 5 events',
     'Thinking',
-    '#compact-live',
   ]);
   send(win, {type: 'tool_call', name: 'summary', description: 'Two files.', tabId});
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 3 events',
     'summary (click to expand)',
-    '#compact-live',
   ]);
   assert.deepStrictEqual(digest(panelTitled(page, 'summary')), [
     'Read f1.txt',
@@ -1030,16 +1030,16 @@ test('a running task opened from its stored events is folded the same way', () =
     ],
   });
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 2 events',
     'Read f2.txt',
-    '#compact-live',
   ]);
   // The live stream goes on where the stored events ended.
   send(win, {type: 'tool_result', name: 'Read', content: 'data', tabId});
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 3 events',
     'Thinking',
-    '#compact-live',
   ]);
 });
 
@@ -1052,7 +1052,11 @@ test('Save chat leaves the card out, and its banner is the current event', () =>
   // The reader has the Trajectory line open, and so it stays.
   click(page.win, trajectory(page).querySelector('.collapse-header'));
   const view = shape(page);
-  assert.deepStrictEqual(view.slice(0, 2), ['open: Trajectory', 'Prompt do something']);
+  assert.deepStrictEqual(view.slice(0, 3), [
+    '#compact-live',
+    'open: Trajectory',
+    'Prompt do something',
+  ]);
   const msg = shareWithTasks(page, []);
   assert.ok(msg.html.includes('f1.txt'), 'the transcript on screen is exported');
   // The copy is of the transcript as it reads without the mode: no
@@ -1070,11 +1074,11 @@ test('Save chat leaves the card out, and its banner is the current event', () =>
   // still writes into keeps its line above it, and tells its words.
   const all = shape(page);
   assert.strictEqual(all.length, 4);
-  assert.strictEqual(all[1], 'Thinking');
-  assert.ok(all[2].includes('chat-a.html'), 'the banner is the current event');
-  assert.strictEqual(all[3], '#compact-live');
+  assert.strictEqual(all[0], '#compact-live');
+  assert.strictEqual(all[2], 'Thinking');
+  assert.ok(all[3].includes('chat-a.html'), 'the banner is the current event');
   send(page.win, {type: 'text_delta', text: 'Next, the tests.', tabId: page.tabId});
-  assert.strictEqual(shape(page)[1], 'Thinking Next, the tests.');
+  assert.strictEqual(shape(page)[2], 'Thinking Next, the tests.');
   // Both fold in the order they came in once the model calls a tool.
   tool(page, 2);
   const folded = inside(page);
@@ -1096,10 +1100,10 @@ test('a summary call stays the current event and reaches past a message that sti
   // mode.  The call is the current event, not the message the agent
   // has read, which folds past it.
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 1 event',
     'summary (click to expand)',
     'open: Message',
-    '#compact-live',
   ]);
   send(win, {type: 'tool_result', name: 'summary', content: 'ok', tabId});
   assert.deepStrictEqual(inside(page), ['summary (click to expand)', 'open: Message']);
@@ -1133,7 +1137,7 @@ test('a Trajectory the user opened during the run is one line again at the end',
   assert.ok(ended[2].classList.contains('rc'), 'the result follows');
 });
 
-test('an event with no header is one line, and the result of a commit stands above the card', () => {
+test('an event with no header is one line, and the result of a commit is the current event', () => {
   const page = makePage({stored: 'on'});
   const {win, tabId} = page;
   loadMainCss(win);
@@ -1141,12 +1145,12 @@ test('an event with no header is one line, and the result of a commit stands abo
   // The line of a launch phase is the current event while it shows.
   send(win, {type: 'launch_phase', text: 'Preparing worktree', tabId});
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 1 event',
     'Preparing worktree',
-    '#compact-live',
   ]);
   send(win, {type: 'launch_phase', text: '', tabId});
-  assert.deepStrictEqual(shape(page), ['Prompt do something', '#compact-live']);
+  assert.deepStrictEqual(shape(page), ['#compact-live', 'Prompt do something']);
   assert.strictEqual(trajectory(page), null);
 
   const wraps = el => win.getComputedStyle(el).whiteSpace;
@@ -1162,19 +1166,20 @@ test('an event with no header is one line, and the result of a commit stands abo
   assert.strictEqual(wraps(out), 'pre-wrap');
   // The line of a commit in progress is an event like any other: the
   // next one folds it.  The commit's result is the transcript's last
-  // panel when it comes: the current event, above the card.
+  // panel when it comes: the current event, at the end of the chat.
   send(win, {type: 'worktree_progress', message: 'Committing', tabId});
-  assert.deepStrictEqual(shape(page).slice(-2), ['Committing', '#compact-live']);
+  assert.strictEqual(shape(page).pop(), 'Committing');
   tool(page, 2);
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 6 events',
     'Thinking',
-    '#compact-live',
   ]);
   send(win, {type: 'worktree_result', success: true, message: 'Saved changes', tabId});
-  assert.deepStrictEqual(shape(page).slice(-2), ['Saved changes', '#compact-live']);
+  assert.strictEqual(shape(page).pop(), 'Saved changes');
   send(win, {type: 'autocommit_done', success: false, message: 'Commit failed', tabId});
-  assert.deepStrictEqual(shape(page).slice(-2), ['Commit failed', '#compact-live']);
+  assert.strictEqual(shape(page).pop(), 'Commit failed');
+  assert.strictEqual(shape(page)[0], '#compact-live', 'under the card, as every event');
 });
 
 test('the line of the current event follows words written a frame later', () => {
@@ -1184,9 +1189,9 @@ test('the line of the current event follows words written a frame later', () => 
   page.frames.run();
   page.frames.run();
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 1 event',
     'Thinking First words',
-    '#compact-live',
   ]);
 });
 
@@ -1206,6 +1211,9 @@ test('a task that replaces a running one starts with its own progress', () => {
   send(win, {type: 'setTaskText', text: 'another task', tabId});
   send(win, {type: 'clear', tabId, chat_id: 'chat-' + tabId});
   assert.deepStrictEqual(card(page), NEW_CARD);
+  // No event of the new task yet: the lines of the chat and the card
+  // stand under its text.
+  assert.deepStrictEqual(shape(page), ['#compact-live']);
   assert.notStrictEqual(lastPoll(page).token, old.token, 'the new task is polled anew');
   replyToPoll(win, old, {content: 'A late reply for the old task.', sig: 'late'});
   assert.strictEqual(card(page).report, NO_REPORT, 'the late reply is dropped');
@@ -1241,25 +1249,25 @@ test('a task that replaces a running one starts with its own progress', () => {
   tool(caught, 1);
   assert.deepStrictEqual(sight(caught), [
     '#welcome',
+    '#compact-live',
     'Trajectory 2 events',
     'Thinking',
-    '#compact-live',
   ]);
   // The line the reader opened there is open again when the mode is back,
   click(caught.win, trajectory(caught).querySelector('.collapse-header'));
   click(caught.win, caught.btn);
   assert.strictEqual(trajectory(caught), null);
   click(caught.win, caught.btn);
-  assert.strictEqual(sight(caught)[1], 'open: Trajectory');
+  assert.strictEqual(sight(caught)[2], 'open: Trajectory');
   // and when its tab is, though a summary took its first event meanwhile.
   caught.win._testApi.createNewTab();
   summary(caught);
   caught.win._testApi.switchToTab(caught.tabId);
   assert.deepStrictEqual(sight(caught), [
+    '#compact-live',
     'open: Trajectory',
     'summary (click to expand)',
     'Thinking',
-    '#compact-live',
   ]);
   const before = lastPoll(caught);
   replaceTask(caught);
@@ -1355,8 +1363,7 @@ test('a file shown in place of the chat takes the view and its poll with it', ()
   assert.strictEqual(pollCount(page), asked);
   // The chat is back: so are its view and the poll of its card.
   win._testApi.switchToTab(tabId);
-  assert.deepStrictEqual(shape(page).slice(0, view.length - 1), view.slice(0, -1));
-  assert.strictEqual(shape(page).pop(), '#compact-live');
+  assert.deepStrictEqual(shape(page).slice(0, view.length), view);
   assert.strictEqual(pollCount(page), asked + 1);
 
   // A task that replaces the chat's while a file is shown takes none
@@ -1375,7 +1382,7 @@ test('a file shown in place of the chat takes the view and its poll with it', ()
   });
   replaceTask(page);
   win._testApi.switchToTab(tabId);
-  assert.deepStrictEqual(shape(page), ['Prompt another task', '#compact-live']);
+  assert.deepStrictEqual(shape(page), ['#compact-live', 'Prompt another task']);
   assert.strictEqual(card(page).report, NO_REPORT);
   assert.notStrictEqual(lastPoll(page).token, held.token);
   replyToPoll(win, held, {content: 'A late reply for the old task.'});
@@ -1427,7 +1434,8 @@ test('with its marks off, the transcript is the one the page has without the mod
   variedRun(plain);
   variedRun(compact);
   assert.ok(marks(compact) > 0, 'setup: the view is on the transcript');
-  assert.deepStrictEqual(shape(compact).slice(-2), ['Thinking', '#compact-live']);
+  assert.strictEqual(shape(compact)[0], '#compact-live');
+  assert.strictEqual(shape(compact).pop(), 'Thinking');
   // The mode switched off mid-run leaves the plain transcript.
   click(compact.win, compact.btn);
   assert.strictEqual(marks(compact), 0);
@@ -1490,10 +1498,10 @@ test('a picture the current event shows stays in sight until the next event', ()
   // since.
   const line = 'screenshot path: shot.png saved /w/shot.png';
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 2 events',
     line,
     'Thinking',
-    '#compact-live',
   ]);
   const shot = panelTitled(page, 'screenshot');
   const strip = shot.querySelector(':scope > .tr-images');
@@ -1508,9 +1516,9 @@ test('a picture the current event shows stays in sight until the next event', ()
   // that shows a picture is without the mode.
   send(win, {type: 'text_delta', text: 'The page looks right.', tabId});
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 3 events',
     'Thinking The page looks right.',
-    '#compact-live',
   ]);
   assert.ok(!isDisplayed(win, strip));
   assert.deepStrictEqual(inside(page).slice(-1), ['open: screenshot']);
@@ -1536,7 +1544,8 @@ test('a picture the current event shows stays in sight until the next event', ()
   assert.ok(!isDisplayed(win, read.querySelector(':scope > .tc-b')));
 
   // The answer to an /ask is no event of the task: the picture stays
-  // under its line, above the answer, until the task's next event.
+  // under its line until the task's next event.  The answer reads
+  // above the card, the task's events under it.
   const asked = makePage({stored: 'on'});
   loadMainCss(asked.win);
   startTask(asked);
@@ -1545,17 +1554,17 @@ test('a picture the current event shows stays in sight until the next event', ()
   const kept = panelTitled(asked, 'screenshot').querySelector(':scope > .tr-images');
   assert.ok(isDisplayed(asked.win, kept));
   assert.deepStrictEqual(seen(asked), [
+    'open: Answer why?',
+    '#compact-live',
     'Trajectory 1 event',
     line,
     'Thinking',
-    'open: Answer why?',
-    '#compact-live',
   ]);
   tool(asked, 1);
   assert.ok(!isDisplayed(asked.win, kept));
 });
 
-test("the answer to the reader's last /ask reads whole under the current event, until the next answer", () => {
+test("the answer to the reader's last /ask reads whole above the Live card, until the next answer", () => {
   const page = makePage({stored: 'on'});
   const {win} = page;
   loadMainCss(win);
@@ -1567,23 +1576,30 @@ test("the answer to the reader's last /ask reads whole under the current event, 
   tool(page, 2);
   tool(page, 3);
   // The events that came after the answer stand after it in the
-  // transcript; the style sheet makes the transcript a column and
-  // shows the answer between the line of the current event and the
-  // card.
+  // transcript, which the card heads; the style sheet makes the
+  // transcript a column and shows the answer between the lines of
+  // the chat and the card.
   assert.strictEqual(laidOut(), 'flex');
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 4 events',
     'open: Answer why?',
     'Thinking',
-    '#compact-live',
   ]);
   assert.deepStrictEqual(seen(page), [
-    'Trajectory 4 events',
-    'Thinking',
     'open: Answer why?',
     '#compact-live',
+    'Trajectory 4 events',
+    'Thinking',
   ]);
   const first = panelTitled(page, 'Answer');
+  const order = el => Number(win.getComputedStyle(el).order);
+  const column = Array.from(page.O.children).sort((a, b) => order(a) - order(b));
+  assert.deepStrictEqual(
+    [taskInfo(page), timeline(page), first].map(el => column.indexOf(el)),
+    [1, 2, 3],
+    "the lines of the chat stand under the task's text, the answer after them",
+  );
   assert.ok(isDisplayed(win, first.querySelector('.ask-answer-body')));
   assert.strictEqual(first.querySelector('.ask-answer-body').textContent, 'because');
 
@@ -1592,10 +1608,10 @@ test("the answer to the reader's last /ask reads whole under the current event, 
   // without the mode.
   askAnswer(page, 'how far?', 'halfway');
   assert.deepStrictEqual(seen(page), [
-    'Trajectory 5 events',
-    'Thinking',
     'open: Answer how far?',
     '#compact-live',
+    'Trajectory 5 events',
+    'Thinking',
   ]);
   assert.ok(!isDisplayed(win, first));
   assert.deepStrictEqual(inside(page), [
@@ -1606,25 +1622,25 @@ test("the answer to the reader's last /ask reads whole under the current event, 
     'Read f3.txt',
   ]);
   // A message that waits for the agent stands in sight too, among the
-  // events; the answer stays under them.
+  // events; the answer stays above the card.
   steer(page, 'also the tests', 'p-1', true);
   assert.deepStrictEqual(seen(page), [
+    'open: Answer how far?',
+    '#compact-live',
     'Trajectory 5 events',
     'Thinking',
     'open: Message',
-    'open: Answer how far?',
-    '#compact-live',
   ]);
   // An answer that follows another with no event between them takes
   // its place the same way: the line of the current event stays the
   // task's, and the Trajectory line stands for the answer before.
   askAnswer(page, 'and then?', 'the tests');
   assert.deepStrictEqual(seen(page), [
+    'open: Answer and then?',
+    '#compact-live',
     'Trajectory 6 events',
     'Thinking',
     'open: Message',
-    'open: Answer and then?',
-    '#compact-live',
   ]);
   // Folded by its header, the answer is the Trajectory line's at once;
   // opened again there, it reads whole in its place until the next
@@ -1632,26 +1648,26 @@ test("the answer to the reader's last /ask reads whole under the current event, 
   const then = panelTitled(page, 'Answer');
   click(win, then.querySelector('.collapse-header'));
   assert.deepStrictEqual(seen(page), [
+    '#compact-live',
     'Trajectory 7 events',
     'Thinking',
     'open: Message',
-    '#compact-live',
   ]);
   click(win, then.querySelector('.collapse-header'));
   assert.deepStrictEqual(seen(page), [
+    'open: Answer and then?',
+    '#compact-live',
     'Trajectory 6 events',
     'Thinking',
     'open: Message',
-    'open: Answer and then?',
-    '#compact-live',
   ]);
   askAnswer(page, 'what else?', 'nothing');
   assert.deepStrictEqual(seen(page), [
+    'open: Answer what else?',
+    '#compact-live',
     'Trajectory 7 events',
     'Thinking',
     'open: Message',
-    'open: Answer what else?',
-    '#compact-live',
   ]);
   assert.ok(!isDisplayed(win, then));
   // The task ends: every answer is where it was given.
@@ -1666,7 +1682,7 @@ test('the result of a session that ended to continue is under the Trajectory lin
   loadMainCss(win);
   startTask(page);
   tool(page, 1);
-  assert.deepStrictEqual(shape(page), ['Trajectory 2 events', 'Thinking', '#compact-live']);
+  assert.deepStrictEqual(shape(page), ['#compact-live', 'Trajectory 2 events', 'Thinking']);
   // The session hands the task on to the next one.  Its result is no
   // result of the task, which runs on: the Trajectory line stands for
   // it like the events before it (the Thinking panel no words came
@@ -1674,16 +1690,16 @@ test('the result of a session that ended to continue is under the Trajectory lin
   // event follows that.
   nextSession(page, 'One file is read.');
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 3 events',
     'Prompt Continue the task',
-    '#compact-live',
   ]);
   const handed = page.O.querySelector(':scope > .rc');
   assert.ok(handed.textContent.includes('Status: Continue'), 'setup: the result of the session');
   assert.ok(!isDisplayed(win, handed));
   assert.strictEqual(folded(page).indexOf(handed), 2, 'where it was given, after the events');
   tool(page, 2);
-  assert.deepStrictEqual(shape(page), ['Trajectory 5 events', 'Thinking', '#compact-live']);
+  assert.deepStrictEqual(shape(page), ['#compact-live', 'Trajectory 5 events', 'Thinking']);
 
   // Opened, the line shows it whole, where it was given.
   const line = trajectory(page).querySelector('.collapse-header');
@@ -1697,7 +1713,7 @@ test('the result of a session that ended to continue is under the Trajectory lin
   // ends the task is the task's: it is in sight when it comes.
   nextSession(page, 'Two files are read.');
   tool(page, 3);
-  assert.deepStrictEqual(shape(page), ['Trajectory 8 events', 'Thinking', '#compact-live']);
+  assert.deepStrictEqual(shape(page), ['#compact-live', 'Trajectory 8 events', 'Thinking']);
   send(win, {type: 'result', summary: '<p>All read.</p>', success: true, tabId: page.tabId});
   const results = page.O.querySelectorAll(':scope > .rc');
   assert.strictEqual(results.length, 3);
@@ -1716,7 +1732,11 @@ test('the result of a session that ended to continue is under the Trajectory lin
     tabId: page.tabId,
   });
   assert.strictEqual(page.O.querySelectorAll(':scope > .rc').length, 1);
-  assert.deepStrictEqual(shape(page).slice(0, 2), ['Trajectory 5 events', 'Read f3.txt']);
+  assert.deepStrictEqual(shape(page).slice(0, 3), [
+    '#compact-live',
+    'Trajectory 5 events',
+    'Read f3.txt',
+  ]);
 
   // A task stopped in a later session reads as it does without the
   // mode: its Trajectory holds the events, and the result of the
@@ -1763,9 +1783,9 @@ test('a complex task goes into the mode with its first progress report, and the 
   update(page, {content: 'Half of the files are **read**.'});
   assert.strictEqual(btn.getAttribute('aria-checked'), 'true');
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 2 events',
     'Thinking',
-    '#compact-live',
   ]);
   assert.strictEqual(card(page).report, 'Half of the files are read.');
   assert.deepStrictEqual(card(page).chips, ['test-model']);
@@ -1776,7 +1796,7 @@ test('a complex task goes into the mode with its first progress report, and the 
   assert.strictEqual(btn.getAttribute('aria-checked'), 'false');
   win._testApi.switchToTab(tabId);
   assert.strictEqual(btn.getAttribute('aria-checked'), 'true');
-  assert.strictEqual(shape(page).pop(), '#compact-live');
+  assert.strictEqual(shape(page)[0], '#compact-live');
 
   // The menu line turns the mode off again for this task: a later
   // report leaves it as the reader has it, and nothing asks for one.
@@ -1901,9 +1921,9 @@ test('a report that arrives while a file is shown takes the chat into the mode',
   // Back in the chat the task reads in the mode.
   win._testApi.switchToTab(tabId);
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 2 events',
     'Thinking',
-    '#compact-live',
   ]);
   assert.strictEqual(card(page).report, 'Half of the files are read.');
 });
@@ -1916,12 +1936,12 @@ test('in the mobile layout every task starts in the mode', () => {
     assert.ok(!win.document.body.classList.contains('remote-desktop'), 'setup: a narrow window');
     assert.strictEqual(btn.getAttribute('aria-checked'), 'true');
     startTask(page);
-    assert.deepStrictEqual(shape(page), ['Prompt do something', '#compact-live']);
+    assert.deepStrictEqual(shape(page), ['#compact-live', 'Prompt do something']);
     tool(page, 1);
     assert.deepStrictEqual(shape(page), [
+      '#compact-live',
       'Trajectory 2 events',
       'Thinking',
-      '#compact-live',
     ]);
     // The menu line turns it off for the task on screen.
     click(win, btn);
@@ -1931,7 +1951,7 @@ test('in the mobile layout every task starts in the mode', () => {
     finishTask(page);
     startTask(page);
     assert.strictEqual(btn.getAttribute('aria-checked'), 'true');
-    assert.deepStrictEqual(shape(page), ['Prompt do something', '#compact-live']);
+    assert.deepStrictEqual(shape(page), ['#compact-live', 'Prompt do something']);
     click(win, btn);
     win._testApi.createNewTab();
     assert.strictEqual(btn.getAttribute('aria-checked'), 'true');
@@ -1943,7 +1963,7 @@ test('in the mobile layout every task starts in the mode', () => {
   const {win, btn} = page;
   startTask(page);
   tool(page, 1);
-  const compact = ['Trajectory 2 events', 'Thinking', '#compact-live'];
+  const compact = ['#compact-live', 'Trajectory 2 events', 'Thinking'];
   assert.deepStrictEqual(shape(page), compact);
   page.widen(true);
   assert.ok(win.document.body.classList.contains('remote-desktop'), 'setup: a wide window');
@@ -2074,13 +2094,13 @@ test("the Timeline line opens to the chart of the task's sub-agents, drawn anew 
   const hdr = timelineHeader(page);
   const body = line.querySelector('.compact-timeline-b');
   // Folded, it is the line of a tool call after the Task Info line,
-  // which follows the current event's: no panel of the task, so no
-  // pass over the panels folds or copies it.
+  // which follows the task's text: no panel of the task, so no pass
+  // over the panels folds or copies it.
   assert.strictEqual(row(line), 'Timeline');
   assert.strictEqual(line.previousElementSibling, taskInfo(page));
   assert.strictEqual(
     taskInfo(page).previousElementSibling,
-    panelTitled(page, 'Thinking'),
+    page.O.querySelector(':scope > .task-panel'),
   );
   assert.strictEqual(hdr.className, 'tc-h collapse-header');
   assert.strictEqual(hdr.firstElementChild.className, 'tc-h-name');
@@ -2154,7 +2174,7 @@ test("the Timeline line opens to the chart of the task's sub-agents, drawn anew 
   tool(page, 2);
   advance(page, 2 * TIMELINE_MS);
   assert.strictEqual(timelineAsks(page).length, 5);
-  assert.deepStrictEqual(shape(page), ['Trajectory 4 events', 'Thinking', '#compact-live']);
+  assert.deepStrictEqual(shape(page), ['#compact-live', 'Trajectory 4 events', 'Thinking']);
 
   // Opened again it shows the chart it had of the task and asks for
   // the one of now at once.
@@ -2480,9 +2500,9 @@ test('what the Trajectory line stands for leaves the page; opening the line has 
   // The line counts what it counts for a task whose events all stay,
   // and holds none of them: an empty panel keeps the place of each.
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 4 events',
     'Read f2.txt',
-    '#compact-live',
   ]);
   assert.deepStrictEqual(gone(page), ['fold', 'fold', 'keep "use tabs"', 'fold']);
   assert.deepStrictEqual(resumes(page), []);
@@ -2503,13 +2523,13 @@ test('what the Trajectory line stands for leaves the page; opening the line has 
   ]);
   replayed(page, T1_EVENTS);
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'open: Trajectory',
     'Prompt do something',
     'Read named.txt',
     'open: Message',
     'Read f1.txt',
     'Read f2.txt',
-    '#compact-live',
   ]);
   assert.strictEqual(lazyNote(trajectory(page)), null);
   // While the line is open nothing leaves the page.
@@ -2522,9 +2542,9 @@ test('what the Trajectory line stands for leaves the page; opening the line has 
   // Folded again, it all does, and no request is made.
   toggleTrajectory(page);
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 2 events',
     'Thinking',
-    '#compact-live',
   ]);
   // The panel of the last tool call stays whole: a result still to
   // come is written into it.
@@ -2537,9 +2557,9 @@ test('what the Trajectory line stands for leaves the page; opening the line has 
   assert.strictEqual(resumes(page).length, 2);
   replayed(page, T1_EVENTS);
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 4 events',
     'Read f2.txt',
-    '#compact-live',
   ]);
 
   // Without the mode the transcript shows every event: the page asks
@@ -2568,9 +2588,9 @@ test('what the Trajectory line stands for leaves the page; opening the line has 
   send(win, {type: 'tool_result', name: 'Read', content: 'data', tabId});
   tool(page, 1);
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 3 events',
     'Thinking',
-    '#compact-live',
   ]);
 });
 
@@ -2594,9 +2614,9 @@ test('a summary call whose steps left the page reads them from the daemon by its
     {type: 'tool_call', name: 'Read', path: 'f9.txt'},
   ]);
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 7 events',
     'Read f9.txt',
-    '#compact-live',
   ]);
   assert.deepStrictEqual(gone(page), [
     'fold',
@@ -2613,9 +2633,9 @@ test('a summary call whose steps left the page reads them from the daemon by its
   // the daemon: its digest holds none, and is the second of the task.
   send(win, {type: 'tool_call', name: 'summary', description: 'One file.', tabId});
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 6 events',
     'summary (click to expand)',
-    '#compact-live',
   ]);
   // The message typed since stands below the call, as one in sight does.
   assert.deepStrictEqual(gone(page), [
@@ -2706,7 +2726,11 @@ test('a task whose folded events left the page reads as one that keeps them all'
     {type: 'system_output', text: 'one\ntwo\n'},
   ]);
   assert.deepStrictEqual(gone(asked[0]), ['fold', 'answer keep']);
-  assert.deepStrictEqual(seen(asked[0]).slice(0, 1), ['Trajectory 2 events']);
+  assert.deepStrictEqual(seen(asked[0]).slice(0, 3), [
+    'open: Answer how far?',
+    '#compact-live',
+    'Trajectory 2 events',
+  ]);
 
   // Two calls made at once: both results are written into the panel
   // of the last call, the second, a picture, after the first came:
@@ -2750,12 +2774,12 @@ test('the letter of an answer or of an answered question stands for a panel that
     'asked keep moved',
     'answer keep',
   ]);
-  const view = ['Trajectory 6 events', 'Bash ls', 'open: Answer how far?', '#compact-live'];
+  const view = ['open: Answer how far?', '#compact-live', 'Trajectory 6 events', 'Bash ls'];
   assert.deepStrictEqual(seen(page), view);
   // The answers are no steps of the task: the command is its current
   // event, and stays so when its output comes, which its line tells.
   send(win, {type: 'system_output', text: 'one\ntwo\n', tabId});
-  view[1] = 'Bash ls one two';
+  view[3] = 'Bash ls one two';
   assert.deepStrictEqual(seen(page), view);
   // The next summary call leaves the answer since the last one out of
   // its digest, as it leaves one in sight.
@@ -2781,15 +2805,15 @@ test('the line the reader opened is open in every replay of its task, until they
   const {win, tabId} = page;
   const api = win._testApi;
   const open = [
+    '#compact-live',
     'open: Trajectory',
     'Prompt do something',
     'Read named.txt',
     'open: Message',
     'Read f1.txt',
     'Read f2.txt',
-    '#compact-live',
   ];
-  const shut = ['Trajectory 4 events', 'Read f2.txt', '#compact-live'];
+  const shut = ['#compact-live', 'Trajectory 4 events', 'Read f2.txt'];
   startTask(page);
   named(page, 't1');
   send(win, {type: 'tool_result', name: 'Read', content: 'data', tabId});
@@ -2801,9 +2825,9 @@ test('the line the reader opened is open in every replay of its task, until they
   // take the reader's click: the task is asked for again, whole.
   replayed(page, T1_COMPACT);
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 3 events',
     'Thinking',
-    '#compact-live',
   ]);
   assert.strictEqual(resumes(page).length, 2);
   // Each of the two answers finds the line open.
@@ -2821,9 +2845,9 @@ test('the line the reader opened is open in every replay of its task, until they
   toggleTrajectory(page);
   replayed(page, T1_COMPACT);
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 3 events',
     'Thinking',
-    '#compact-live',
   ]);
   assert.strictEqual(resumes(page).length, 2);
 
@@ -2946,10 +2970,10 @@ test('Save chat of a transcript whose events left the page copies the task the d
   assert.deepStrictEqual(gone(page), []);
   saved(page);
   assert.deepStrictEqual(shape(page), [
+    '#compact-live',
     'Trajectory 5 events',
     'Thinking',
     'Note: Chat page saved to /w/reports/chat-a.html',
-    '#compact-live',
   ]);
   assert.deepStrictEqual(gone(page), ['fold', 'fold', 'keep "use tabs"', 'fold']);
 

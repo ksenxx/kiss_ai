@@ -294,10 +294,15 @@ class TwoDaemonsCase(IsolatedAsyncioTestCase):
         await self.server.start_async()
         self.reader, self.writer = await open_local_connection(self.server)
         self.addCleanup(self.writer.close)
-        added = await self._ask({
+        await self._send({
             "type": "machineAction", "action": "add", "name": "box",
             "address": self.remote.url, "machinePassword": "pw-remote",
-        }, "machines")
+        })
+        # The add's own answer, not the push of the registry watch (the same
+        # type with no action), which on a loaded machine comes first.
+        added = await self._next()
+        while added.get("type") != "machines" or added.get("action") != "add":
+            added = await self._next()
         self.assertEqual(added["error"], "")
 
     async def _send(self, cmd: dict[str, Any]) -> None:

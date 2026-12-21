@@ -617,6 +617,29 @@ def test_things_of_the_explorer_dropped_on_the_chat(page: Page, live: _LiveServe
     assert page.evaluate("document.querySelector('.drop-hint').textContent") == ""
 
 
+def test_a_row_pressed_while_the_explorer_is_listed_again_is_dragged(
+    page: Page, live: _LiveServer
+) -> None:
+    """News of a task lists the Explorer's folders again; a drag that has begun goes on.
+
+    Firefox gives up the drag of an element that left the document
+    between the press and the move that begins the drag: a listing
+    leaves the rows it keeps where they are.
+    """
+    root = live.tmp_path
+    x, y = _centre(page, _row(root / "notes.txt"))
+    page.mouse.move(x, y)
+    page.mouse.down()
+    # The listing shows a file made since, below the row under the mouse.
+    (root / "zebra.txt").write_text("made since\n")
+    live.server._printer.broadcast({"type": "tasks_updated"})
+    page.wait_for_selector(_row(root / "zebra.txt"))
+    page.mouse.move(x + 6, y + 6, steps=3)
+    page.mouse.move(*_centre(page, "#task-input"), steps=12)
+    page.mouse.up()
+    _wait_for_chips(page, [str(root / "notes.txt")])
+
+
 def test_rows_of_the_explorer_dropped_on_a_folder_move_or_are_copied(
     page: Page, live: _LiveServer
 ) -> None:

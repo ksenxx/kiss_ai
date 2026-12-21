@@ -866,9 +866,11 @@ def test_the_gate_runs_its_checks_with_the_trials_original_shell(tmp_path: Path)
         # (A timer that cannot start after the spawn needs the thread limit to drop
         # between the two, which no test can arrange without a test double; the
         # `finally` of `host_digest` kills and reaps the copy on that path too.)
+        # The timers before it may count one more than those after it: the cancelled
+        # timer of the copy above, whose thread is still on its way out.
         timers = {t for t in threading.enumerate() if isinstance(t, threading.Timer)}
         assert harness.host_digest(harness.shell_path, save=shell / "sub" / "copy") is None
-        assert {t for t in threading.enumerate() if isinstance(t, threading.Timer)} == timers
+        assert {t for t in threading.enumerate() if isinstance(t, threading.Timer)} <= timers
         # a copy still running at its deadline is killed, not waited for: the daemon
         # would stream a sparse terabyte for tens of minutes.  Not asked of Docker Desktop:
         # its daemon streams on to the end for a copy that was killed, hours here, and holds

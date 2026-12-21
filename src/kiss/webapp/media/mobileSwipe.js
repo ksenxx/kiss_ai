@@ -40,6 +40,14 @@
 //   * a text selection made during the touch (long-press then drag)
 //     is a selection, not a swipe.
 //
+// A page may take the element the finger went down on out of the
+// document while the finger is down (it redraws what is under it).  The
+// browser then sends the rest of that touch to the element alone, and
+// nothing bubbles to the document, so the detector listens at the
+// element too, for as long as it follows the touch, and hears there
+// what the document did not: the finger is followed to its end, and
+// each of its moves counts once.
+//
 // A page that passes `onDrag` also hears the finger on its way: once
 // it is DRAG_SLOP_PX sideways of where it went down, and clearly more
 // sideways than up or down, every move calls `onDrag(dx, e)` with the
@@ -150,20 +158,35 @@
    *   while the finger drags sideways.  `onDragEnd`: called when that
    *   drag is over, with whether the finger lifted from a touch that
    *   was all its own.
-   *   The listeners live as long as *root* (a page installs once).
+   *   The listeners live as long as *root* (a page installs once);
+   *   those at the element a finger went down on, as long as the
+   *   detector follows that touch.
    */
   function install(root, onSwipe, options) {
     const ignore = (options && options.ignore) || '';
     const scrollPositions = (options && options.scrollPositions) || (() => []);
     const onDrag = options && options.onDrag;
     const onDragEnd = (options && options.onDragEnd) || (() => {});
+    const opts = {capture: true, passive: true};
     let touch = null;
+
+    /** Forget the touch, and listen at its target no more.  Returns
+     *  what was kept of it: null when no touch was followed. */
+    function forget() {
+      const start = touch;
+      touch = null;
+      if (start) {
+        for (const type of Object.keys(afterRemoval)) {
+          start.target.removeEventListener(type, onRemovedTarget, opts);
+        }
+      }
+      return start;
+    }
 
     /** Forget the touch; a drag reported for it ends here. */
     function cancel() {
-      const dragging = touch && touch.dragging;
-      touch = null;
-      if (dragging) onDragEnd(false);
+      const start = forget();
+      if (start && start.dragging) onDragEnd(false);
     }
 
     function onStart(e) {
@@ -187,6 +210,7 @@
         ? root.elementFromPoint(t.clientX, t.clientY)
         : null;
       touch = {
+        target,
         x: t.clientX,
         y: t.clientY,
         at: Date.now(),
@@ -196,6 +220,10 @@
         armed: false,
         dragging: false,
       };
+      // On the target until the touch is forgotten (forget).
+      for (const type of Object.keys(afterRemoval)) {
+        target.addEventListener(type, onRemovedTarget, opts);
+      }
     }
 
     /** Whether the finger of the touch *start* did something else than
@@ -256,8 +284,7 @@
     }
 
     function onEnd(e) {
-      const start = touch;
-      touch = null;
+      const start = forget();
       if (!start) return;
       const lifted =
         !e.touches.length && e.changedTouches.length === 1 && !used(start);
@@ -276,7 +303,20 @@
       if (start.dragging) onDragEnd(lifted);
     }
 
-    const opts = {capture: true, passive: true};
+    // What hears the rest of a touch whose target has left the
+    // document: the browser sends it to that target alone, not through
+    // *root*.  An event that did come through *root* was heard there,
+    // also when the page has taken the target out of the document
+    // since (in its onDrag, say): it is not heard here again.
+    const afterRemoval = {
+      touchmove: onMove,
+      touchend: onEnd,
+      touchcancel: cancel,
+    };
+    function onRemovedTarget(e) {
+      if (!e.composedPath().includes(root)) afterRemoval[e.type](e);
+    }
+
     root.addEventListener('touchstart', onStart, opts);
     root.addEventListener('touchmove', onMove, opts);
     root.addEventListener('scroll', onScroll, opts);

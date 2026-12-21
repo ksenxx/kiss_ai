@@ -1580,7 +1580,10 @@ def machine_task_update_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
     command is sent to it minus ``machine`` and this daemon's
     ``connId``, on the ``panels`` link lane the sidebar subpanels' polls
     use, so a submit to the machine never waits behind it.  The reply
-    comes back stamped ``machine``.
+    comes back stamped ``machine``.  The pages of this daemon share
+    that link, and the machine keeps a page's word about its screen
+    (``visible``) under the page that said it: ``viewer`` names the
+    page, by its connection here.
 
     Returns:
         The machine's ``taskUpdate``, or an ``exists: false`` one (the
@@ -1593,6 +1596,7 @@ def machine_task_update_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
         "taskId": "", "exists": False, "sig": "", "content": "",
         "etaAt": 0, "etaLowAt": 0, "etaHighAt": 0,
     })
+    cmd = {**cmd, "viewer": str(cmd.get("connId") or "")}
     return _machine_reply(name, cmd, "taskUpdate", refused, lane="panels")
 
 

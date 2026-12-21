@@ -50,6 +50,7 @@ from kiss.core.processes import (
     start_process_group,
     terminate_process_group,
 )
+from kiss.core.tool_interrupt import call_without_injection
 
 logger = logging.getLogger(__name__)
 
@@ -1885,6 +1886,18 @@ class GitWorktreeOps:
         unstaged changes (including new files) are saved, under a
         message of its own: :meth:`stash_pop` finds the entry by it.
 
+        A Stop injected while the push runs is raised once the push has
+        ended (:func:`~kiss.core.tool_interrupt.call_without_injection`),
+        not by ending git as :func:`_git` otherwise does.  The push
+        stores its entry first and takes the changes out of the tree
+        afterwards (``git clean``, then ``git reset --hard``): ended in
+        between, it leaves an entry that no ``git stash apply`` gives
+        back, the changes it holds being still in the way; and ended
+        as its reset creates ``index.lock``, it leaves that file (git
+        removes on a signal only the lock files it has registered,
+        which it does after creating them), on which every later git
+        command of the checkout fails.
+
         Args:
             repo: Git repo root path.
 
@@ -1902,7 +1915,9 @@ class GitWorktreeOps:
             return None
         label = f"kiss: auto-stash before merge {uuid.uuid4().hex[:12]}"
         _merge_stash_labels[repo] = label
-        result = _git("stash", "push", "--include-untracked", "-m", label, cwd=repo)
+        result = call_without_injection(
+            _git, "stash", "push", "--include-untracked", "-m", label, cwd=repo,
+        )
         if result.returncode != 0:
             return None
         return True if GitWorktreeOps.stash_ref(repo) else None

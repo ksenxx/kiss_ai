@@ -1847,9 +1847,14 @@ class ServerApi:
                 ctx.endpoint, forwarder, machine, cmd,
                 refetch_history=name in self.history_writes,
             )
-            if name in self.own_actions or (name == "getTaskUpdate" and cmd.get("refresh")):
+            if name in self.own_actions or (
+                name == "getTaskUpdate" and (cmd.get("refresh") or "visible" in cmd)
+            ):
                 # A user's own action (the Task update's refresh button
-                # and the share button's history fetch included), never
+                # and the share button's history fetch included) or the
+                # page's word that a task's chat is on its screen or
+                # has left it (``visible``; the first is said once a
+                # minute, the second once), never
                 # dropped; slow (the device login's CLI and the tunnel
                 # server's sign-in may take a
                 # minute to print its code, the share's reply may be
@@ -3265,10 +3270,14 @@ class ServerApi:
         time it has left.  The agent runs as a sub-agent of the task,
         in the task's chat, and its cost counts towards the task.  A
         poll starts a run when the task has none yet or the last one
-        ended 30 minutes ago, and a poll with ``refresh: true`` (the
-        update's refresh button) starts one at once when none is in
-        flight and the sender may send the task a message (a reader's
-        refresh is answered like a plain poll).  The daemon polls
+        ended 30 minutes ago (5 minutes ago while a page has the
+        task's chat on its screen, which the page says with
+        ``visible: true`` once a minute and takes back with
+        ``visible: false``), and a poll with ``refresh: true`` (the
+        update's refresh button, or the user putting the chat on
+        screen in the place of another) starts one at once when none
+        is in flight and the sender may send the task a message (a
+        reader's refresh is answered like a plain poll).  The daemon polls
         every running top-level task itself as well, so the page's
         poll mostly fetches an update the daemon already has.  The
         direct ``taskUpdate`` reply goes back
@@ -3280,7 +3289,8 @@ class ServerApi:
 
         Args:
             cmd: The ``getTaskUpdate`` command (``tabId``, optional
-                ``knownSig``, ``token``, ``refresh``, ``machine``).
+                ``knownSig``, ``token``, ``refresh``, ``visible``,
+                ``machine``).
             ctx: The transport context of the current call.
         """
         await self._backend._handle_get_task_update(cmd, ctx.endpoint)

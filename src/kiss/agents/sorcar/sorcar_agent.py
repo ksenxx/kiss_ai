@@ -2524,10 +2524,12 @@ class SorcarAgent(RelentlessAgent):
 
     @locked(MODEL_SWITCH_LOCK)
     def _store_model_switch(
-        self, model_name: str, owns_endpoint: bool, model_config: dict[str, Any],
+        self, model_name: str, owns_endpoint: bool, model_config: dict[str, Any] | None,
     ) -> None:
-        """Store the model ``set_model`` switched to, its endpoint record and its configuration.
+        """Store the model the agent goes on with, its endpoint record and its configuration.
 
+        The model ``set_model`` switched to, or the one a task starts on
+        (``ChatSorcarAgent.run``, before the task's row exists).
         In one hold of ``MODEL_SWITCH_LOCK``: a sub-task started on another
         thread (a background ``run_agent`` job, a task update, a merge)
         reads the three under the same lock, so it never takes one
@@ -2666,6 +2668,7 @@ class SorcarAgent(RelentlessAgent):
         docker_image: str | None,
         printer: Printer | None = None,
         verbose: bool | None = None,
+        model_config: dict[str, Any] | None = None,
     ) -> None:
         # :meth:`run` resolved the model once for the whole run; a
         # direct ``RelentlessAgent.run`` call (tests) resolves here.
@@ -2686,6 +2689,7 @@ class SorcarAgent(RelentlessAgent):
             docker_image=docker_image,
             printer=printer,
             verbose=verbose if verbose is not None else False,
+            model_config=model_config,
         )
         # The usage epoch is the run's from here on, so the classifier's
         # spend counts against the budget from the first session.

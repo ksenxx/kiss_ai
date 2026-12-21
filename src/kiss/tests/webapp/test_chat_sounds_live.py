@@ -155,6 +155,8 @@ _CHAT_NOTICES_JS = """Array.from(
     Array.from(notice.querySelectorAll('.kiss-notification-action'), b => b.textContent),
   ],
 )"""
+# Whether the page has the tab of an id open, on screen or behind another.
+_HAS_TAB_JS = "id => window._testApi.openTabs().some(tab => tab.id === id)"
 # How many pages of the browser hold the lock of a page that has the focus.
 _FOCUS_LOCKS_JS = (
     "navigator.locks.query().then(state =>"
@@ -165,6 +167,9 @@ _FOCUS_LOCKS_JS = (
 ALLOWED = "The browser allows this site to notify you."
 # What the tab of the chat is titled after: the task typed into it.
 TASK = "Say hello"
+# How long the daemons may take over what the fake model's task or a
+# closed tab asks of them: a fraction of a second on a quiet machine.
+SETTLES_WITHIN = 60.0
 # The task of the chat that asks a question, the question, and how a
 # notification tells of it: the chat and what it asks, cut to 140 characters.
 ASKING = "Paint the hall"
@@ -409,6 +414,49 @@ class TestChatSoundsLive(RemoteTabsHarness):
         await page.keyboard.press("Enter")
         await self._run_until_idle(tab)
 
+    async def _run_until_idle(self, tab_id: str) -> list[dict[str, Any]]:
+        """Collect *tab_id*'s frames up to the end of its run, due within ``SETTLES_WITHIN``.
+
+        The harness's own wait counts frames, and the daemon's heartbeat
+        every 15 s is one: a task the daemon never ran kept a test
+        waiting until the suite's timeout ended pytest, and with it
+        every test that was still to run.
+        """
+        try:
+            async with asyncio.timeout(SETTLES_WITHIN):
+                return await super()._run_until_idle(tab_id)
+        except TimeoutError:
+            raise AssertionError(
+                f"the daemon told no end of a run in tab {tab_id} within {SETTLES_WITHIN:.0f} s",
+            ) from None
+
+    async def _closed_everywhere(self, tab: str) -> None:
+        """Wait until *tab*, which its page has closed, is closed on the daemon and on "box".
+
+        A page that leaves a chat with nothing going on in it for a new
+        one closes the chat's tab on every device (``retireIdleChat`` in
+        ``main.js``), and the daemon has "box" close it too.  A task
+        sent to the tab while that close is on its way is not carried
+        out: the close wins (``RemoteTabs.expect_bind``,
+        ``AgentServer._close_tab``).  Another surface learns of the
+        close as the harness connection does, from the daemon's
+        ``tabs_state`` without the tab; what "box" has is asked of it.
+        A failure names the one of the two that still had the tab.
+        """
+        holder = "the daemon (no tabs_state without the tab came)"
+        try:
+            async with asyncio.timeout(SETTLES_WITHIN):
+                while tab in [t["tabId"] for t in (await self._until("tabs_state"))["tabs"]]:
+                    pass
+                holder = '"box" (its registry still lists the tab)'
+                while tab in await self._remote_tabs_state():
+                    await asyncio.sleep(0.1)
+        except TimeoutError:
+            raise AssertionError(
+                f"tab {tab}, closed by its page, was still open on {holder}"
+                f" after {SETTLES_WITHIN:.0f} s",
+            ) from None
+
     def _assert_sounded(self, log: MediaLog, count: int, url: str) -> None:
         """*count* finishes sounded on *log*'s page, each once.
 
@@ -648,12 +696,20 @@ class TestChatSoundsLive(RemoteTabsHarness):
                 self.assertEqual(await page.evaluate(_CHAT_NOTICES_JS), [])
 
                 # 3. The user opens another chat and turns to another tab
-                #    of the browser.  The first chat finishes a task: the
-                #    system shows it, as the window does, and a press on
-                #    the notification shows the chat.
+                #    of the browser.  The page closes the chat it left on
+                #    every device, unless something of it is still going
+                #    on: while a sub-agent of the chat still writes the
+                #    update of its task, the chat stays open behind the
+                #    new one.  Once a close has landed, the first chat is
+                #    given a task (a closed chat opens again, behind the
+                #    other one).  It finishes: the system shows it, as
+                #    the window does, and a press on the notification
+                #    shows the chat.
                 await page.click("#new-chat-row")
                 other = str(await page.evaluate("window._testApi.getActiveTabId()"))
                 self.assertNotEqual(other, chat)
+                if not await page.evaluate(_HAS_TAB_JS, chat):
+                    await self._closed_everywhere(chat)
                 await _real_focus(page)
                 elsewhere = await context.new_page()
                 await self._leave(page, elsewhere)

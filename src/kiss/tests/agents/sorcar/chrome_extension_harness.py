@@ -675,17 +675,27 @@ class ExtensionChromium:
         raise AssertionError(f"no DevTools session for target {target_id}")
 
     def _unpacked_extension(self) -> str:
-        """The id of the one extension loaded from a folder, as chrome://extensions knows it."""
+        """The id of the one extension loaded from a folder, as chrome://extensions knows it.
+
+        The page is asked until it lists one.  A call the browser refuses is
+        answered without a list, the reason in ``chrome.runtime.lastError``:
+        on a machine busy with other tests the page that had just loaded
+        got such an answer once, and reading the missing list as one failed
+        the fixture.  The reason is asked for instead, the call is made
+        again like that of a page not loaded yet, and a refusal that stays
+        is what the failure at the deadline shows.
+        """
         unpacked = (
             "globalThis.chrome && chrome.management"
-            " ? new Promise((done) => chrome.management.getAll(done)).then((all) =>"
-            " all.filter((e) => e.installType === 'development').map((e) => e.id))"
+            " ? new Promise((done) => chrome.management.getAll((all) => done(all"
+            " ? all.filter((e) => e.installType === 'development').map((e) => e.id)"
+            " : String((chrome.runtime.lastError || {}).message))))"  # refused: the reason
             " : []"  # the page has not loaded yet
         )
         deadline = time.monotonic() + 15
         while True:
             found = self._evaluate(self._manager, unpacked)
-            if len(found) == 1:
+            if isinstance(found, list) and len(found) == 1:
                 return str(found[0])
             assert time.monotonic() < deadline, f"unpacked extensions in the browser: {found}"
             time.sleep(0.02)

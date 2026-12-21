@@ -16,7 +16,6 @@ index report and the page write really flow through tool results.
 from __future__ import annotations
 
 import contextlib
-import ctypes
 import errno
 import io
 import os
@@ -58,6 +57,7 @@ from kiss.agents.sorcar.sea_apply import apply_sea
 from kiss.core.config import kiss_home
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.memoryfield.pages import MemoryDir
+from kiss.core.tool_interrupt import inject_async_exception
 from kiss.core.tool_verdict import ALLOW
 from kiss.core.utils import rmtree_force
 from kiss.tests.agents.seas.conftest import git, run_sea
@@ -1584,9 +1584,10 @@ def test_a_stalled_git_stream_ends_at_its_deadline_or_a_stop(tmp_path: Path) -> 
         reader = threading.Thread(target=_drain, args=(index.read_blobs(clone, [blob]), ended_by))
         reader.start()
         fetch = silent.accept()[0]  # git waits for the remote now
-        ctypes.pythonapi.PyThreadState_SetAsyncExc(
-            ctypes.c_ulong(reader.ident or 0), ctypes.py_object(KeyboardInterrupt)
-        )
+        # Injected as the task's Stop is (``task_runner``): a reader that is still in the call
+        # that started git raises it once it holds the child.  Set on the thread directly, it
+        # was raised before the child's pid was kept anywhere, and git lived on with its fetch.
+        inject_async_exception(reader.ident or 0, KeyboardInterrupt)
         reader.join(30)
         assert not reader.is_alive() and isinstance(ended_by[0], KeyboardInterrupt)
         assert _closed_by_peer(fetch)

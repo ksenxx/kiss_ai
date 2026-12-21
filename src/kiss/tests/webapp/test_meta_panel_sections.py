@@ -500,12 +500,16 @@ def _start_running_task(page: Page) -> dict[str, Any]:
 
     A phone-sized window starts a task in compact mode, where the Live
     card of the transcript tells the progress and asks for it; the
-    reader takes the task out of the mode first, so the line does."""
+    reader takes the task out of the mode first, so the line does.
+
+    The page's word that the chat of a running task is on its screen is
+    a ``getTaskUpdate`` too, told by its ``visible``, and no poll."""
     asked = page.evaluate(
         """() => {
           const deliver = data =>
             window.dispatchEvent(new MessageEvent('message', {data}));
-          const polls = () => window.__posted.filter(m => m.type === 'getTaskUpdate');
+          const polls = () => window.__posted.filter(
+            m => m.type === 'getTaskUpdate' && m.visible === undefined);
           deliver({type: 'daemonStatus', connected: true});
           deliver({type: 'setTaskText', text: 'Compare the two parsers'});
           deliver({type: 'clear'});

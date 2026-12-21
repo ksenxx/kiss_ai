@@ -911,10 +911,11 @@ def _parent_model_config(
 
 
 MODEL_SWITCH_LOCK = threading.RLock()
-"""Held by an agent's ``set_model`` tool while it stores the model name, endpoint record and
-model configuration it switched to, and by a reader on another thread while it reads them:
-a sub-task is started on its own thread (a background ``run_agent`` job, a task update, an
-interactive merge) and must get one model's name, endpoint and record, never a mix."""
+"""Held by an agent while it stores the model name, endpoint record and model configuration it
+goes on with (its ``set_model`` tool, the start of a task), and by a reader on another thread
+while it reads them: a sub-task is started on its own thread (a background ``run_agent`` job, a
+task update, an interactive merge) and must get one model's name, endpoint and record, never a
+mix."""
 
 
 @locked(MODEL_SWITCH_LOCK)

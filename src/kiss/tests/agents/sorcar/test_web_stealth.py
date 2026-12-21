@@ -1670,6 +1670,10 @@ def test_sync_api_fails_fast_once_the_driver_has_exited():
 
 def test_cloudflare_style_challenge_is_waited_out(tool, server):
     """An interstitial that clears on its own yields the real page, no note."""
+    # Launches the browser when this test is the module's first in its
+    # process: the clock is for the challenge, and a launch alone took
+    # most of the 12 s on a machine busy with other tests.
+    tool.go_to_url(f"{server}/inert")
     start = time.monotonic()
     tree = tool.go_to_url(f"{server}/challenge/{time.time_ns()}")
     assert tree.startswith("Page: Real content")
@@ -1679,6 +1683,7 @@ def test_cloudflare_style_challenge_is_waited_out(tool, server):
 
 def test_persistent_block_is_reported_with_a_note(tool, server):
     """An interstitial that never clears is described plainly to the agent."""
+    tool.go_to_url(f"{server}/inert")  # launches the browser when this test runs alone
     start = time.monotonic()
     tree = tool.go_to_url(f"{server}/blocked")
     elapsed = time.monotonic() - start
@@ -1821,6 +1826,7 @@ def test_press_and_hold_bar_is_held_like_a_person(tool, server):
     the button was down and how often the pointer moved meanwhile (a
     resting hand drifts; a pointer frozen on one pixel is a script).
     """
+    tool.go_to_url(f"{server}/inert")  # launches the browser when this test runs alone
     start = time.monotonic()
     tree = tool.go_to_url(f"{server}/press-hold?need=1")
     assert tree.startswith("Page: Real content"), tree[:300]
@@ -1874,6 +1880,7 @@ def test_press_and_hold_two_step_variant_is_pressed_again(tool, server):
     after the first (a cleared bar reloads the page within ~2 s; pressing
     inside that window threw away a real pass).
     """
+    tool.go_to_url(f"{server}/inert")  # launches the browser when this test runs alone
     start = time.monotonic()
     tree = tool.go_to_url(f"{server}/press-hold?need=2")
     assert tree.startswith("Page: Real content"), tree[:300]
@@ -1883,6 +1890,7 @@ def test_press_and_hold_two_step_variant_is_pressed_again(tool, server):
 
 def test_press_and_hold_gives_up_after_two_holds(tool, server):
     """A bar that keeps asking is held twice at most, then the page is reported."""
+    tool.go_to_url(f"{server}/inert")  # launches the browser when this test runs alone
     start = time.monotonic()
     tree = tool.go_to_url(f"{server}/press-hold?need=3")
     elapsed = time.monotonic() - start
@@ -1900,6 +1908,7 @@ def test_press_and_hold_gives_up_after_two_holds(tool, server):
 
 def test_press_and_hold_page_without_a_bar_is_reported(tool, server):
     """The block page without its widget (nothing to press) is waited out and reported."""
+    tool.go_to_url(f"{server}/inert")  # launches the browser when this test runs alone
     start = time.monotonic()
     tree = tool.go_to_url(f"{server}/press-hold-bare")
     elapsed = time.monotonic() - start
@@ -1940,6 +1949,7 @@ def test_press_and_hold_button_narrower_than_its_widget_is_held(tool, server):
     edge.  Holding the middle of the element, as the tool did until
     30 Oct 2026, lands on empty frame and the page never clears.
     """
+    tool.go_to_url(f"{server}/inert")  # launches the browser when this test runs alone
     start = time.monotonic()
     tree = tool.go_to_url(f"{server}/press-hold-wide?need=1")
     assert tree.startswith("Page: Real content"), tree[:300]
@@ -2042,6 +2052,7 @@ def test_press_and_hold_bar_is_held_until_it_is_full(tool, server):
     and a moment more (a person sees the bar say so first), and that one
     hold clears the page.
     """
+    tool.go_to_url(f"{server}/inert")  # launches the browser when this test runs alone
     start = time.monotonic()
     tree = tool.go_to_url(f"{server}/press-hold-accessible?need=1&fill=11500")
     elapsed = time.monotonic() - start
@@ -2432,6 +2443,7 @@ def test_zone_is_known_where_it_cannot_be_remembered_in_a_file(
 
 def test_anubis_proof_of_work_gets_its_longer_wait(tool, server):
     """An Anubis page that takes 16 s (more than the 12 s most vendors get) still clears."""
+    tool.go_to_url(f"{server}/inert")  # launches the browser when this test runs alone
     start = time.monotonic()
     tree = tool.go_to_url(f"{server}/anubis?t={int(start)}")
     elapsed = time.monotonic() - start
@@ -2639,6 +2651,7 @@ def test_reddit_block_page_is_reported_without_a_wait(tool, server, path, wordin
     ``.json`` API); the note says so, names the login way out, and the
     page's own tree follows -- not "did not clear within 0s".
     """
+    tool.go_to_url(f"{server}/inert")  # launches the browser when this test runs alone
     start = time.monotonic()
     tree = tool.go_to_url(f"{server}{path}")
     elapsed = time.monotonic() - start

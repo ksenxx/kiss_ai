@@ -602,6 +602,31 @@ def delete_custom_model(name: str) -> str | None:
     return None
 
 
+def _trimmed_name(model_name: str, my_models: dict[str, Any]) -> str:
+    """Return *model_name* without the spaces around it, unless the registry holds it as given.
+
+    Spaces around a name are not part of it: untrimmed, the name matched
+    no entry (no effort, no prices) and was sent to the provider as it
+    stood.  A ``MY_MODELS.json`` key written by hand with spaces around
+    it is that model's name, which the picker lists as it stands:
+    trimmed, it matched no entry either, and a call sent to its endpoint
+    had no price.
+
+    The one rule of :func:`custom_model_config`, which routes a call by
+    the name, and :func:`model`, which prices the call under it: a name
+    only one of them trimmed went to the default provider at the prices
+    of the registered endpoint.
+
+    Args:
+        model_name: A model name as a caller gave it.
+        my_models: The registry as the caller read it.
+
+    Returns:
+        The name both look the model up under.
+    """
+    return model_name if model_name in my_models else model_name.strip()
+
+
 def _registered_endpoint(
     model_name: str, my_models: dict[str, dict[str, Any]]
 ) -> tuple[str, dict[str, Any]] | None:
@@ -653,8 +678,9 @@ def custom_model_config(
     looked up by its own name only (explicit wins).
 
     Args:
-        model_name: The model name to look up (the exact JSON key, or a
-            generated thinking alias of one).
+        model_name: The model name to look up (the JSON key, or a
+            generated thinking alias of one), spaces around it aside
+            (:func:`_trimmed_name`).
         registered: The registry as the caller read it; read here when
             omitted.
 
@@ -668,7 +694,7 @@ def custom_model_config(
 
     if registered is None:
         registered = _read_my_models()
-    found = _registered_endpoint(model_name, registered)
+    found = _registered_endpoint(_trimmed_name(model_name, registered), registered)
     if found is None or not model_access.custom_model_usable(found[0]):
         return None
     entry = found[1]
@@ -3048,9 +3074,7 @@ def model(
     # entry of the model: an edit that lands meanwhile cannot leave a
     # gateway's id billed at the prices of its bundled twin.
     registered = _read_my_models()
-    # Spaces around a name are not part of it: untrimmed, the name matched no
-    # entry (no effort, no prices) and was sent to the provider as it stood.
-    model_name = model_name.strip()
+    model_name = _trimmed_name(model_name, registered)
     bare = _strip_provider_prefix(model_name)
     if (
         bare != model_name

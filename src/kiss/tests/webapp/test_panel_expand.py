@@ -587,6 +587,12 @@ def _open(browser, harness, width=1400, height=900, phone=False, storage=None): 
         "document.getElementById('meta-workdir').textContent.length > 1", timeout=30000,
     )
     page.wait_for_selector(_section_btn("meta-users"), state="attached")
+    # The Recommendations sub panel comes on show with the daemon's first
+    # answer about it, whatever that holds (renderRecommendations in
+    # main.js): a layout measured before it is a sub panel short.
+    page.wait_for_function(
+        "() => !document.getElementById('meta-recommendations').hidden", timeout=30000,
+    )
     if page.evaluate("document.body.classList.contains('remote-desktop')"):
         _wait_for_sub_panels(page)
     # A notification over the top of the page would take the presses
@@ -627,11 +633,20 @@ def _section_btn(section_id: str) -> str:
     return f"#{section_id} > .meta-section-hdr > .kiss-expand-btn"
 
 
+# No task of the chat is on its way into the transcript.  One is fetched
+# when the transcript rests near an edge (prefetchNeighbourTask in
+# main.js), and a row at that edge says so until the daemon answers:
+# the row then goes, and with it its height from the scroll range.
+_NO_FETCH_JS = "() => !document.getElementById('adjacent-loader')"
+
+
 def _layout(page) -> dict:
     """The page's boxes, scroll positions and folded sub panels, once
-    they have stopped moving (the same over two frames)."""
+    they have stopped moving: the same over two frames, with no task on
+    its way into the transcript (``_NO_FETCH_JS``)."""
     seen = None
     for _ in range(50):
+        page.wait_for_function(_NO_FETCH_JS, timeout=30000)
         _settle(page)
         last, seen = seen, dict(page.evaluate(_LAYOUT_JS))
         if seen == last:
@@ -871,6 +886,9 @@ def _open_long_chat(page) -> None:
         "() => { const o = document.getElementById('output'); o.scrollTop = o.scrollHeight; }"
     )
     _settle(page)
+    # At its end the transcript asks for the chat's next task: the end
+    # is past the row that says so until the daemon has answered.
+    page.wait_for_function(_NO_FETCH_JS, timeout=30000)
 
 
 @pytest.mark.parametrize(
@@ -1526,8 +1544,8 @@ def test_phone_buttons_are_finger_sized_and_a_drawer_panel_fills_the_window(
         # The side panel's drawer: its headers are as short as on a desk
         # (the title's line, or the icon buttons), every header's
         # button takes a finger 9px to each side of what it shows, and
-        # the press area of the first one keeps clear of the drawer's
-        # own close button.  Recommendations is one of them once the
+        # the first one stands over the next: a phone's drawer shows no
+        # close button to keep clear of.  Recommendations is one of them once the
         # daemon has answered, with no suggestion stored, and the first
         # header lies 28px under the window's top (12px more than the
         # card's padding), where a finger takes it and not the edge of
@@ -1544,12 +1562,9 @@ def test_phone_buttons_are_finger_sized_and_a_drawer_panel_fills_the_window(
         for row in rows:
             _assert_sub_panel_header(row, finger=True)
             assert not row["titleIsCut"], row
-        close = page.locator("#meta-close").bounding_box()
-        close_box = [
-            close["x"], close["y"], close["x"] + close["width"], close["y"] + close["height"],
-        ]
-        assert close_box[2] <= 390, close_box
-        assert not _overlap(rows[0]["press"], close_box), (rows[0], close_box)
+        assert page.get_by_role("button", name="Close side panel").count() == 0
+        first, second = rows[0]["button"], rows[1]["button"]
+        assert first[0::2] == pytest.approx(second[0::2], abs=_SAME), rows[:2]
 
         # The drawer is a card as wide as the window, slid in by a
         # transform; the panel in it fills the window all the same.

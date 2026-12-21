@@ -39,6 +39,7 @@ import tempfile
 import threading
 import time
 import unittest
+from functools import partial
 from pathlib import Path
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
@@ -48,6 +49,7 @@ from websockets.asyncio.client import connect
 
 from kiss.agents.seas.task_update import task_update_sea
 from kiss.agents.sorcar import eta_observations
+from kiss.agents.sorcar.agent_dispatch import model_snapshot
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.eta_observations import instant, target_text
 from kiss.agents.sorcar.persistence import (
@@ -57,7 +59,7 @@ from kiss.agents.sorcar.persistence import (
     _save_task_extra,
 )
 from kiss.agents.sorcar.sea_commands import load_sea
-from kiss.agents.sorcar.sorcar_agent import _agent_usage
+from kiss.agents.sorcar.sorcar_agent import SorcarAgent, _agent_usage
 from kiss.core.base import SYSTEM_PROMPT, SYSTEM_PROMPT_LITE
 from kiss.core.user_config import CONFIG_PATH, save_config
 from kiss.server import agent_state, task_update
@@ -82,6 +84,7 @@ from kiss.tests.server.parallel_agent_harness import (
     StandInModelServer,
     finish_response,
     tool_call_response,
+    tool_names,
 )
 
 
@@ -124,6 +127,12 @@ def _wait_until(predicate: Any, timeout: float = 10.0) -> None:
         if time.time() > deadline:
             raise AssertionError("condition not met in time")
         time.sleep(0.01)
+
+
+def _age_report(runner: TaskUpdateRunner, task_id: str, seconds: float) -> None:
+    """Make the last report of *task_id* *seconds* older than it is."""
+    with runner._lock:
+        runner._updates[task_id].finished_at -= seconds
 
 
 class TestTaskUpdateRunner(unittest.TestCase):
@@ -288,6 +297,82 @@ class TestTaskUpdateRunner(unittest.TestCase):
         self.assertTrue(back.running)
         sea.release(("c-back", 0.0))
         _wait_until(lambda: runner.poll(task_c, parent).text == "c-back")
+
+    def test_report_on_a_screen_is_due_after_five_minutes_and_unseen_after_thirty(self) -> None:
+        """A page's word that it shows the task's chat shortens the interval while it holds."""
+        sea = _ScriptedSea()
+        runner = TaskUpdateRunner(run_sea=sea)
+        parent = object()
+        task_id = "task-on-a-screen"
+        self._running(task_id)
+        runner.poll(task_id, parent)
+        sea.release(("r1", 0.0))
+        _wait_until(lambda: not runner.poll(task_id, parent).running)
+
+        # Six minutes old and on nobody's screen: the report waits half an hour.
+        _age_report(runner, task_id, 6 * 60)
+        unseen = runner.poll(task_id, parent)
+        self.assertFalse(unseen.running)
+        self.assertEqual(unseen.due_at, unseen.finished_at + 1800.0)
+        # A page puts the chat on its screen: that report is due at once.
+        runner.seen(task_id, "a", True)
+        shown = runner.poll(task_id, parent)
+        self.assertTrue(shown.running)
+        self.assertEqual(shown.due_at, shown.finished_at + 300.0)
+        self.assertEqual(shown.payload()["dueAt"], int(shown.due_at * 1000))
+        _wait_until(lambda: len(sea.calls) == 2)
+        sea.release(("r2", 0.0))
+        _wait_until(lambda: runner.poll(task_id, parent).text == "r2")
+
+        # While the page goes on showing the chat the report stays for
+        # five minutes, and no longer.
+        _age_report(runner, task_id, 4 * 60)
+        self.assertFalse(runner.poll(task_id, parent).running)
+        _age_report(runner, task_id, 60)
+        self.assertTrue(runner.poll(task_id, parent).running)
+        _wait_until(lambda: len(sea.calls) == 3)
+        sea.release(("r3", 0.0))
+        _wait_until(lambda: runner.poll(task_id, parent).text == "r3")
+
+        # A page that went away without a word: its last one runs out,
+        # and a six-minute-old report waits again.
+        _age_report(runner, task_id, 6 * 60)
+        with runner._lock:
+            runner._seen[task_id]["a"] -= task_update.VISIBLE_LEASE_S
+        gone = runner.poll(task_id, parent)
+        self.assertFalse(gone.running)
+        self.assertEqual(gone.due_at, gone.finished_at + 1800.0)
+        with runner._lock:
+            self.assertNotIn(task_id, runner._seen)
+        # A page that says the chat left its screen ends its own word at
+        # once, and no other page's: the chat is unseen when the last left.
+        runner.seen(task_id, "a", True)
+        runner.seen(task_id, "b", True)
+        runner.seen(task_id, "b", False)
+        self.assertTrue(runner.poll(task_id, parent).running)
+        _wait_until(lambda: len(sea.calls) == 4)
+        sea.release(("r4", 0.0))
+        _wait_until(lambda: runner.poll(task_id, parent).text == "r4")
+        _age_report(runner, task_id, 6 * 60)
+        runner.seen(task_id, "a", False)
+        runner.seen(task_id, "a", False)
+        unseen = runner.poll(task_id, parent)
+        self.assertFalse(unseen.running)
+        self.assertEqual(unseen.due_at, unseen.finished_at + 1800.0)
+        # Nothing more is run for a task that is over: what it keeps
+        # is fresh for the half hour, whoever last looked.
+        runner.seen(task_id, "a", True)
+        kept = runner.kept(task_id)
+        assert kept is not None
+        self.assertEqual(kept.due_at, kept.finished_at + 1800.0)
+        runner.seen(task_id, "a", False)
+        # Half an hour old, the report is due whoever looks.
+        _age_report(runner, task_id, 24 * 60)
+        self.assertTrue(runner.poll(task_id, parent).running)
+        _wait_until(lambda: len(sea.calls) == 5)
+        sea.release(("r5", 0.0))
+        _wait_until(lambda: runner.poll(task_id, parent).text == "r5")
+        self.assertEqual(len(sea.calls), 5)
 
     def test_concurrent_first_polls_create_one_update_and_one_run(self) -> None:
         """Simultaneous first polls (several surfaces showing one tab) share one update."""
@@ -898,9 +983,12 @@ def test_task_updates_keep_the_half_hour_interval_for_every_estimate(tmp_path: P
 
         # A failed run (the task was stopped under it, so its child asked
         # the model nothing) keeps the answer and its estimate, but is not
-        # retried before the whole interval.
+        # retried before the whole interval.  It ends microseconds after its
+        # start, and the fingerprint tells two ends apart by the millisecond:
+        # it starts 2 ms after the end of the run before it.
         stop_event = threading.Event()
         stop_event.set()
+        _wait_until(lambda: time.time() >= near.finished_at + 0.002)
         failed = _run_update(runner, task_id, parent, stop_event)[2]
         assert failed.error == "The task was stopped before this update finished."
         assert failed.text == "<p>B.</p>"
@@ -1070,6 +1158,116 @@ def test_run_task_update_sea_adds_its_spend_to_a_finished_parents_row(
     assert rows[1]["parent_task_id"] == task_id
     # Not ALSO banked on the live counters: the row is the single account.
     assert _agent_usage(parent)[0] == pytest.approx(budget_before)
+
+
+def _finish_at_once(requests: list[dict[str, Any]], request: dict[str, Any]) -> dict[str, Any]:
+    """Record *request* and end the run that sent it at its first step."""
+    requests.append(request)
+    return finish_response("<p>Reading parser.py.</p>")
+
+
+def _update_at_allocation(
+    runner: TaskUpdateRunner, agent: ChatSorcarAgent, task_id: str, _chat_id: str,
+) -> None:
+    """Poll *task_id* and wait for the update that poll starts.
+
+    As a run's ``_on_task_id_allocated`` this is the first poll after the
+    allocation of the task's row: the earliest a page's ``getTaskUpdate``
+    or the daemon's sweep starts the task's first update, while the run
+    has still to set itself up.
+    """
+    runner.poll(task_id, agent)
+    _wait_until(lambda: not runner.poll(task_id, agent).running, timeout=60.0)
+
+
+class _SnapshotAfterReset(ChatSorcarAgent):
+    """Records what a side channel takes from the agent once ``_reset`` has run."""
+
+    def _reset(self, *args: Any, **kwargs: Any) -> None:
+        super()._reset(*args, **kwargs)
+        self.after_reset = model_snapshot(self)
+
+
+def test_update_started_at_the_row_allocation_asks_the_tasks_model(tmp_path: Path) -> None:
+    """The first poll after a task's row is allocated runs the update on that task's model.
+
+    One agent runs two tasks, as a tab's does, each on a model and an
+    endpoint of its own.  The run stored its model on the agent only in
+    ``RelentlessAgent._reset``, after its set-up: the first task's update
+    asked the daemon's default model at the default provider (the agent
+    named no model yet), the second task's asked the first task's model
+    at the first task's endpoint.  ``_reset`` then took the endpoint
+    away again until the run stored it a few statements later.
+    """
+    runner = TaskUpdateRunner()
+    agent = _SnapshotAfterReset("task-update-at-allocation")
+    printer = CapturePrinter()
+    asked: dict[str, list[dict[str, Any]]] = {STANDIN_MODEL: [], MODEL: []}
+    servers = {
+        model: StandInModelServer(partial(_finish_at_once, requests))
+        for model, requests in asked.items()
+    }
+    try:
+        for model, server in servers.items():
+            agent.run(
+                prompt_template=f"Parse the log with {model}",
+                model_name=model,
+                model_config=server.model_config,
+                work_dir=str(tmp_path),
+                printer=printer,
+                web_tools=False,
+                is_parallel=False,
+                append_basic_tools=False,
+                _on_task_id_allocated=partial(_update_at_allocation, runner, agent),
+            )
+            # The task's endpoint was asked by the task's update (the ``/eta``
+            # child: the run with the ``task_context`` tool), for the task's model.
+            update_calls = [r["model"] for r in asked[model] if "task_context" in tool_names(r)]
+            assert update_calls == [model]
+            update = runner.kept(agent.last_task_id)
+            assert update is not None
+            assert (update.text, update.error) == ("<p>Reading parser.py.</p>", "")
+            assert agent.after_reset[:2] == (model, server.model_config)
+    finally:
+        for server in servers.values():
+            server.stop()
+
+
+class _PlainSnapshotAfterReset(SorcarAgent):
+    """A non-chat agent that records what a side channel takes from it once ``_reset`` has run."""
+
+    def _reset(self, *args: Any, **kwargs: Any) -> None:
+        super()._reset(*args, **kwargs)
+        self.after_reset = model_snapshot(self)
+
+
+def test_a_reused_agent_names_the_new_runs_endpoint_from_its_reset_on(tmp_path: Path) -> None:
+    """``_reset`` stores a run's model and its endpoint together.
+
+    A side channel, or a Stop between ``_reset`` and the rest of the set-up,
+    must never see the new run's model with the previous run's endpoint.
+    """
+    agent = _PlainSnapshotAfterReset("reset-stores-the-endpoint")
+    servers = {
+        model: StandInModelServer(partial(_finish_at_once, []))
+        for model in (STANDIN_MODEL, MODEL)
+    }
+    try:
+        for model, server in servers.items():
+            agent.run(
+                prompt_template=f"Parse the log with {model}",
+                model_name=model,
+                model_config=server.model_config,
+                work_dir=str(tmp_path),
+                printer=CapturePrinter(),
+                web_tools=False,
+                is_parallel=False,
+                append_basic_tools=False,
+            )
+            assert agent.after_reset[:2] == (model, server.model_config)
+    finally:
+        for server in servers.values():
+            server.stop()
 
 
 class TestGetTaskUpdateOverWss(IsolatedAsyncioTestCase):
@@ -1420,6 +1618,103 @@ class TestGetTaskUpdateOverWss(IsolatedAsyncioTestCase):
             # ... and the next run waits the whole interval (whole milliseconds).
             wait_ms = last["dueAt"] - last["updatedAt"]
             self.assertLessEqual(abs(wait_ms - task_update.UPDATE_INTERVAL_S * 1000), 1)
+        finally:
+            state.task_thread = None
+            await ws.close()
+
+    async def _finish_run(self, task_id: str, run: int, answer: str) -> None:
+        """Let the *run*-th run of the update agent, once started, end with *answer*."""
+        await asyncio.to_thread(_wait_until, lambda: len(self.sea.calls) == run)
+        self.sea.release((answer, 0.0))
+        runner = self.server._agent_server.task_updates
+        await asyncio.to_thread(
+            _wait_until, lambda: runner.poll(task_id, self._agents[task_id]).text == answer,
+        )
+
+    async def test_page_says_what_is_on_its_screen_and_a_switch_runs_once(self) -> None:
+        """``visible`` sets the interval, a switch runs one update, a chat that left runs none."""
+        task_id = self._register_task("t-seen")
+        state = agent_state.find_by_tab("t-seen")
+        assert state is not None
+        state.admitted_by = self.server._agent_server._admission
+        state.task_thread = threading.current_thread()
+        runner = self.server._agent_server.task_updates
+        poll = {"tabId": "t-seen", "token": "1"}
+        ws = await self._connect()
+        try:
+            self.assertIs((await self._poll(ws, poll))["running"], True)
+            await self._finish_run(task_id, 1, "<p>one</p>")
+            # Six minutes old and on nobody's screen: neither a page's
+            # poll nor the daemon's sweep has the report written anew.
+            _age_report(runner, task_id, 6 * 60)
+            unseen = await self._poll(ws, poll)
+            await asyncio.to_thread(self.server._sweep_task_estimates)
+            self.assertIs(unseen["running"], False)
+            self.assertAlmostEqual(unseen["dueAt"] - unseen["updatedAt"], 30 * 60_000, delta=1)
+            self.assertEqual(len(self.sea.calls), 1)
+            # The page says that the chat is on its screen: the report
+            # is due at once, and five minutes after each run from then on.
+            shown = await self._poll(ws, {**poll, "visible": True})
+            self.assertIs(shown["running"], True)
+            self.assertAlmostEqual(shown["dueAt"] - shown["updatedAt"], 5 * 60_000, delta=1)
+            await asyncio.to_thread(_wait_until, lambda: len(self.sea.calls) == 2)
+            # The user puts the chat on screen in the place of another
+            # while that run is in flight: the switch joins it.
+            joined = await self._poll(ws, {**poll, "visible": True, "refresh": True})
+            self.assertIs(joined["running"], True)
+            await self._finish_run(task_id, 2, "<p>two</p>")
+            self.assertEqual(len(self.sea.calls), 2)
+            # A switch to a fresh report has it written anew, once.
+            switched = await self._poll(ws, {**poll, "visible": True, "refresh": True})
+            self.assertIs(switched["running"], True)
+            self.assertEqual(switched["content"], "<p>two</p>")
+            await self._finish_run(task_id, 3, "<p>three</p>")
+            self.assertEqual(len(self.sea.calls), 3)
+            # On a screen, the daemon's own sweep has it written anew
+            # after five minutes.
+            _age_report(runner, task_id, 5 * 60)
+            await asyncio.to_thread(self.server._sweep_task_estimates)
+            await self._finish_run(task_id, 4, "<p>four</p>")
+            # A second page shows the chat as well, and leaves it: the
+            # first page's word holds, and the sweep goes on by it.
+            other = await self._connect()
+            try:
+                await self._poll(other, {**poll, "visible": True})
+                parted = await self._poll(other, {**poll, "visible": False})
+            finally:
+                await other.close()
+            self.assertAlmostEqual(parted["dueAt"] - parted["updatedAt"], 5 * 60_000, delta=1)
+            _age_report(runner, task_id, 5 * 60)
+            await asyncio.to_thread(self.server._sweep_task_estimates)
+            await self._finish_run(task_id, 5, "<p>five</p>")
+            # The chat leaves the last screen: that word runs nothing,
+            # not even with a refresh, and its answer already says that
+            # the report waits half an hour again.
+            left = await self._poll(ws, {**poll, "visible": False, "refresh": True})
+            self.assertIs(left["running"], False)
+            self.assertEqual(left["content"], "<p>five</p>")
+            self.assertAlmostEqual(left["dueAt"] - left["updatedAt"], 30 * 60_000, delta=1)
+            _age_report(runner, task_id, 6 * 60)
+            after = await self._poll(ws, poll)
+            self.assertIs(after["running"], False)
+            self.assertAlmostEqual(after["dueAt"] - after["updatedAt"], 30 * 60_000, delta=1)
+            # Nor does that word start a report that is due: the next
+            # poll does, a page's or the sweep's.
+            _age_report(runner, task_id, 25 * 60)
+            parting = await self._poll(ws, {**poll, "visible": False})
+            self.assertIs(parting["running"], False)
+            self.assertEqual(len(self.sea.calls), 5)
+            # The run is over while a page shows its chat: what the
+            # task keeps is told as it is, fresh for the half hour.
+            back = await self._poll(ws, {**poll, "visible": True})
+            self.assertIs(back["running"], True)
+            await self._finish_run(task_id, 6, "<p>six</p>")
+            state.followup_queue_closed = True
+            over = await self._poll(ws, {**poll, "visible": True})
+            self.assertIs(over["running"], False)
+            self.assertEqual(over["content"], "<p>six</p>")
+            self.assertAlmostEqual(over["dueAt"] - over["updatedAt"], 30 * 60_000, delta=1)
+            self.assertEqual(len(self.sea.calls), 6)
         finally:
             state.task_thread = None
             await ws.close()

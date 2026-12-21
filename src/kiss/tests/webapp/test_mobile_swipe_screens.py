@@ -35,6 +35,7 @@ the same touch events and native scrolling a finger would.
 from __future__ import annotations
 
 import base64
+import functools
 import http.server
 import os
 import threading
@@ -42,6 +43,7 @@ import time
 from pathlib import Path
 
 import pytest
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from kiss.agents.sorcar import machines as mach
 from kiss.agents.sorcar import persistence, web_stealth
@@ -219,10 +221,28 @@ def _swipe_right(cdp, y: float = _Y, rest: bool = False) -> None:
     _quick_drag(cdp, (_LEFT_X, y), (_RIGHT_X, y), between=_rest if rest else None)
 
 
+# What a page shows that did not turn to the screen a test waits for:
+# the screen on view, how long the document saw the last finger down
+# (null: it never heard that finger lift), the cards a finger left in
+# mid-drag, the tabs and the notices.
+_STUCK_JS = f"""() => ({{
+  screen: ({_SCREEN_JS})(),
+  fingerDownMs: window.__fingerDownMs,
+  dragged: [...document.querySelectorAll('.card-dragged')].map(el => el.id),
+  tabs: [...document.querySelectorAll('#tab-list .chat-tab')].map(t => t.textContent.trim()),
+  notices: [...document.querySelectorAll('.kiss-notification')].map(n => n.textContent.trim()),
+}})"""
+
+
 def _wait_screen(page, screen: str) -> None:
-    page.wait_for_function(
-        "s => (" + _SCREEN_JS + ")() === s", arg=screen, timeout=10000,
-    )
+    try:
+        page.wait_for_function(
+            "s => (" + _SCREEN_JS + ")() === s", arg=screen, timeout=10000,
+        )
+    except PlaywrightTimeoutError:
+        raise AssertionError(
+            f"the screen never became {screen!r}: {page.evaluate(_STUCK_JS)}"
+        ) from None
     # Let the drawer transition settle before the next finger.
     page.wait_for_timeout(400)
 
@@ -266,6 +286,29 @@ def _open_mobile(browser, harness):
     context, page, _ = _open_page_mobile(browser, harness)
     _dismiss_toasts(page)
     return context, page, _touch_session(page)
+
+
+def _redraw_under_the_finger(page) -> None:
+    """The chat redraws: what the finger went down on leaves the document."""
+    page.evaluate("document.getElementById('welcome').remove()")
+    _rest()
+
+
+def test_a_swipe_goes_on_when_the_page_redraws_what_is_under_the_finger(browser, harness):
+    """The browser sends the rest of a touch whose target left the
+    document to that target alone: the swipe still turns the card, and
+    no card stays where the finger left it."""
+    context, page, cdp = _open_mobile(browser, harness)
+    try:
+        assert page.evaluate(
+            f"document.elementFromPoint({_RIGHT_X}, {_Y}).closest('#welcome') !== null"
+        )
+        _drag(cdp, (_RIGHT_X, _Y), (_LEFT_X, _Y),
+              between=functools.partial(_redraw_under_the_finger, page))
+        _wait_screen(page, "info")
+        assert page.locator(".card-dragged").count() == 0
+    finally:
+        context.close()
 
 
 def test_without_a_file_the_swipes_step_chats_chat_info(browser, harness):

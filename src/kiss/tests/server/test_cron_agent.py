@@ -176,14 +176,20 @@ def test_kiss_web_daemon_runs_scheduler_thread(tmp_path: Path) -> None:
             assert load_jobs()[1]["prompt"] == "/recommendations now"
             assert load_jobs()[1]["schedule"] == "0 */6 * * *"
         finally:
-            for _ in range(200):
-                if server._shutdown_future is not None:
-                    break
-                await asyncio.sleep(0.05)
-            assert server._shutdown_future is not None
-            if not server._shutdown_future.done():
-                server._shutdown_future.set_result(None)
-            await task
+            try:
+                for _ in range(200):
+                    if server._shutdown_future is not None:
+                        break
+                    await asyncio.sleep(0.05)
+                assert server._shutdown_future is not None
+                if not server._shutdown_future.done():
+                    server._shutdown_future.set_result(None)
+                await task
+            finally:
+                # ``_serve_async`` only unwinds the listeners and the scheduler.  The rest of
+                # the daemon is ``stop_async``'s to end: left alone, it kept the file of the
+                # tabs of this process's home, and no daemon of a later test wrote that file.
+                await server.stop_async()
         for _ in range(200):
             if _cron_thread() is None:
                 return

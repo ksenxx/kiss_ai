@@ -13,7 +13,9 @@ at a time and for eight in all: an office that does not answer shows it.
 The office also serves KISS Connect, where a user signs the connectors
 in: its token endpoint is one a sign-in may renew at, and a release,
 which has no KISS Connect, says so to the commands of its tab.
-Nothing is mocked.
+The tests that press the tile need the whole product's: a release has
+one in its place that asks the daemon for nothing
+(``test_released_page.py``).  Nothing is mocked.
 
 One branch is not reached: the daemon's thread for an ``officeOpen`` that
 cannot start (``RuntimeError`` when the process is out of threads), which
@@ -60,6 +62,10 @@ from kiss.tests.webapp.test_remote_terminal_tab import (
 from kiss.tests.webapp.test_workspace_sections import _show_view
 
 BIN = os.environ.get("OFFICE_BIN_DIR", "")
+# On the tests that press the Office tile: it is the working one.
+the_tile_opens_the_office = pytest.mark.skipif(
+    not singularity.installed(), reason="the Office tile of a release asks the daemon for nothing",
+)
 WEB = Path(__file__).resolve().parents[4] / "singularity" / "office" / "web"
 USER = "ada@example.com"
 SANDBOX = (
@@ -252,6 +258,7 @@ def test_a_release_has_no_kiss_connect_and_says_so(tmp_path: Path) -> None:
     ]
 
 
+@the_tile_opens_the_office
 def test_office_button_without_a_sign_in_says_why(browser, harness: ExplorerHarness) -> None:  # noqa: F811
     context, page = _open_page(browser, harness)
     try:
@@ -265,6 +272,7 @@ def test_office_button_without_a_sign_in_says_why(browser, harness: ExplorerHarn
         context.close()
 
 
+@the_tile_opens_the_office
 @pytest.mark.skipif(not BIN, reason="needs OFFICE_BIN_DIR: the kiss-relay and kiss-office binaries")
 def test_office_button_opens_the_office_in_a_sandboxed_frame(
     browser, harness: ExplorerHarness, office: str,  # noqa: F811
@@ -338,6 +346,7 @@ async def _front(
     writer.close()
 
 
+@the_tile_opens_the_office
 @pytest.mark.skipif(not BIN, reason="needs OFFICE_BIN_DIR: the kiss-relay and kiss-office binaries")
 def test_an_office_of_the_pages_own_origin_is_not_framed(
     browser, harness: ExplorerHarness, office: str, monkeypatch: pytest.MonkeyPatch,  # noqa: F811

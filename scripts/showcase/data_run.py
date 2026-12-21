@@ -592,11 +592,12 @@ def _live(lines: list[_Timeline]) -> list[Event]:
 # after the task starts, then every ten minutes, and whenever the refresh button is
 # pressed.  That schedule is the film's own: under it the task's first report comes with
 # the press on refresh of the Task Info scene (the real daemon runs the first one with
-# the task's first poll and the next after UPDATE_INTERVAL_S, task_update.py).  What a
-# report says depends on how far the task is.  Each: the phase of the live script from
-# whose first step the report holds, what writing it costs, the seconds the report says
-# are left (at least, most likely, at most: the range the /eta agent states, which the
-# panel shows as it is), and the report.
+# the task's first poll, the next five minutes later while the task's chat is on a
+# screen and half an hour later otherwise, and one when the user comes back to the chat
+# from another: task_update.py).  What a report says depends on how far the task is.
+# Each: the phase of the live script from whose first step the report holds, what
+# writing it costs, the seconds the report says are left (at least, most likely, at
+# most: the range the /eta agent states, which the panel shows as it is), and the report.
 FIRST_UPDATE_S = 60
 UPDATE_INTERVAL_S = 600
 UPDATES = (

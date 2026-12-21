@@ -505,6 +505,9 @@ _MOBILE_LAYOUT_JS = """
 """
 
 
+_DRAWER_OPEN_JS = "() => document.getElementById('meta-panel').classList.contains('open')"
+
+
 def _open_mobile_page(browser: Browser, url: str) -> Page:
     """Open the remote page below the 900px desktop breakpoint."""
     page = browser.new_page(
@@ -570,8 +573,9 @@ def test_mobile_drawer_slides_in_from_the_right_and_dismisses(
     remote_url: str,
 ) -> None:
     """The footer button slides the card in over the chat, which it
-    covers (focus on the close button); the close button and Escape
-    each dismiss it, handing focus back to the toggle."""
+    covers (focus on the close button, which a narrow window on a
+    computer keeps, in the card's top right corner); the close button
+    and Escape each dismiss it, handing focus back to the toggle."""
     page = _open_mobile_page(browser, remote_url)
     try:
         page.click("#meta-drawer-btn")
@@ -589,6 +593,13 @@ def test_mobile_drawer_slides_in_from_the_right_and_dismisses(
         )
         assert layout["btnExpanded"] == "true", layout
         assert layout["focusedId"] == "meta-close", layout
+        # The button ends 12px from the card's right edge and starts
+        # 16px under its top.
+        close = page.get_by_role("button", name="Close side panel").bounding_box()
+        assert close is not None
+        assert [_MOBILE_WIDTH - close["x"] - close["width"], close["y"]] == pytest.approx(
+            [12, 16], abs=1,
+        ), close
 
         # Dismissal 1: the drawer's own close button.
         page.click("#meta-close")
@@ -602,16 +613,14 @@ def test_mobile_drawer_slides_in_from_the_right_and_dismisses(
             f"closing must hand focus back to the toggle: {layout}"
         )
 
-        # Dismissal 2: Escape.
-        page.click("#meta-drawer-btn")
-        page.wait_for_function(
-            "() => document.getElementById('meta-panel')"
-            ".classList.contains('open')"
-        )
+        # Dismissal 2: Escape, with the focus on a control further into
+        # the card, which the keyboard opens and Tab walks.
+        page.keyboard.press("Enter")
+        page.wait_for_function(_DRAWER_OPEN_JS)
+        page.keyboard.press("Tab")
+        assert page.evaluate("document.activeElement.matches('#meta-panel :not(#meta-close)')")
         page.keyboard.press("Escape")
-        page.wait_for_function(
-            "() => !document.getElementById('meta-panel')"
-            ".classList.contains('open')"
-        )
+        page.wait_for_function(f"() => !({_DRAWER_OPEN_JS})()")
+        assert page.evaluate("document.activeElement.id") == "meta-drawer-btn"
     finally:
         page.close()

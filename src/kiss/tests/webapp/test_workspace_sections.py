@@ -528,15 +528,15 @@ def test_apps_tab_is_a_grid_of_tiles_and_the_chats_rows_open_a_chat_and_the_sett
         apps_tab.click()
         assert apps_tab.get_attribute("aria-selected") == "true"
         assert page.locator("#meta-launcher").is_visible()
-        # The apps are its tiles (Connect, SDLC and Baby TV in the whole
-        # product only), none of them a line of the composer's "..." menu
-        # or a button of the panel's strip.
+        # The apps are its tiles (in a release the four after Browser
+        # stand for the features of the enterprise version), none of them
+        # a line of the composer's "..." menu or a button of the panel's
+        # strip.
         tiles = page.evaluate(_APP_TILES_JS)
-        apps = [["terminal-btn", "Terminal"], ["browser-btn", "Browser"], ["office-btn", "Office"]]
-        private = [
+        assert [[t["id"], t["name"]] for t in tiles] == [
+            ["terminal-btn", "Terminal"], ["browser-btn", "Browser"], ["office-btn", "Office"],
             ["connect-btn", "Connect"], ["sdlc-btn", "SDLC"], ["simpleapp-btn", "Baby TV"],
         ]
-        assert [[t["id"], t["name"]] for t in tiles] in (apps, [*apps, *private])
         assert page.locator("#more-menu, #meta-footer").locator(
             ".launcher-tile, #terminal-btn, #browser-btn, #office-btn, #connect-btn, #sdlc-btn, "
             "#simpleapp-btn",

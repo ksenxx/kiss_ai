@@ -8,11 +8,16 @@ A release has no ``singularity`` package, and a daemon started with
 ``KISS_SINGULARITY=0`` runs as a release does: it serves the web app's
 media files as they are released, where a comment line stands for each
 part of a private feature.  The page must be a whole program without
-those parts.  The test opens it in a browser: it loads without an
+those parts.  The first test opens it in a browser: it loads without an
 error, shows the composer and the Machines section of a machine with
 one user, has the apps of a release as the tiles of its Apps tab and
 no element of a private panel, and asks the daemon for no file but
-the released ones.
+the released ones.  Four of those tiles stand for features that only
+the enterprise version has (KISS Office, KISS Connect, SDLC, Baby TV).
+The second test presses each on a phone, where the side panel is a
+card that fills the window: a notice over the card says that the
+feature is of the enterprise version and where to ask, and the card
+stays.
 
 Not driven by a test: what is not counted as the page's error when a
 network link of the machine comes or goes during the load (the
@@ -38,6 +43,7 @@ from playwright.sync_api import (
     Page,
     Request,
     Response,
+    ViewportSize,
     sync_playwright,
 )
 
@@ -70,6 +76,39 @@ PRIVATE_ELEMENTS = (
 
 # Those of the selectors given that match an element of the page.
 PRESENT = "selectors => selectors.filter(selector => document.querySelector(selector))"
+
+# The tiles of the Apps tab of a release, in order, each with the name
+# it gives the feature of the enterprise version it stands for.
+APP_TILES = [
+    ["terminal-btn", ""], ["browser-btn", ""], ["office-btn", "KISS Office"],
+    ["connect-btn", "KISS Connect"], ["sdlc-btn", "SDLC"], ["simpleapp-btn", "Baby TV"],
+]
+
+# The window of a phone, where the side panel is a card that fills it.
+PHONE: ViewportSize = {"width": 390, "height": 844}
+
+# What the page shows after a press of such a tile: the one notice,
+# once it has come in (its kind, its text, and whether it can be read:
+# all of it in the window, with nothing over its middle), whether the
+# side panel's card is still open under it, and the frames.
+PRESSED = """
+() => {
+  const [notice] = document.querySelectorAll('.kiss-notification');
+  notice.getAnimations().forEach(animation => animation.finish());
+  const box = notice.getBoundingClientRect();
+  const middle = document.elementFromPoint(
+    box.left + box.width / 2, box.top + box.height / 2);
+  return {
+    notices: document.querySelectorAll('.kiss-notification').length,
+    kind: notice.className,
+    text: notice.querySelector('.kiss-notification-message').textContent,
+    readable: box.left >= 0 && box.top >= 0 && box.right <= innerWidth &&
+      box.bottom <= innerHeight && notice.contains(middle),
+    card: document.getElementById('meta-panel').classList.contains('open'),
+    frames: document.querySelectorAll('iframe').length,
+  };
+}
+"""
 
 # The settings of the Chats panel's Filter and group menu: of its rows,
 # top to bottom, and of its submenus.
@@ -132,13 +171,14 @@ def note_answer(answers: list[tuple[int, str]], response: Response) -> None:
 
 
 def open_chat_page(
-    browser: Browser, daemon: RemoteDaemon,
+    browser: Browser, daemon: RemoteDaemon, viewport: ViewportSize | None = None,
 ) -> tuple[Page, list[str], list[tuple[int, str]]]:
     """Open *daemon*'s chat page in *browser* and wait until the daemon has answered it.
 
     Args:
         browser: The browser to open the page in.
         daemon: The daemon whose page it is.
+        viewport: The size of the page's window; the browser's own when not given.
 
     Returns:
         The page, with the composer on show, the daemon's model named
@@ -146,7 +186,7 @@ def open_chat_page(
         (the list grows while the page lives); and the status and path
         of every answer to a request of the page.
     """
-    page = browser.new_context(ignore_https_errors=True).new_page()
+    page = browser.new_context(ignore_https_errors=True, viewport=viewport).new_page()
     problems: list[str] = []
     answers: list[tuple[int, str]] = []
     lost: list[str] = []
@@ -194,10 +234,11 @@ def test_the_page_without_the_private_features_is_whole(
     assert section.locator(".meta-tabs").count() == 0
     assert page.evaluate(PRESENT, list(PRIVATE_ELEMENTS)) == []
     # The Apps tab of the workspace section holds the apps of a release,
-    # a tile each.
+    # a tile each; four stand for a feature of the enterprise version.
     assert page.eval_on_selector_all(
-        "#meta-launcher .launcher-tile", "tiles => tiles.map(tile => tile.id)",
-    ) == ["terminal-btn", "browser-btn", "office-btn"]
+        "#meta-launcher .launcher-tile",
+        "tiles => tiles.map(tile => [tile.id, tile.dataset.enterprise || ''])",
+    ) == APP_TILES
     # The Filter and group menu has the rows of a release, each with its submenu.
     assert page.evaluate(FILTER_SETTINGS) == {
         "rows": RELEASED_SETTINGS, "submenus": RELEASED_SETTINGS,
@@ -211,3 +252,27 @@ def test_the_page_without_the_private_features_is_whole(
     )
     assert "main.js" in media and "main.css" in media
     assert [name for name in media if not (MEDIA_DIR / name).is_file()] == []
+
+
+def test_a_tile_of_an_enterprise_feature_says_so_over_the_card_of_a_phone(
+    browser: Browser, released_daemon: RemoteDaemon,
+) -> None:
+    """A press of each such tile shows the notice over the side panel's card and opens nothing."""
+    page, problems, _ = open_chat_page(browser, released_daemon, PHONE)
+    page.click("#meta-drawer-btn")
+    page.wait_for_selector("#meta-panel.open")
+    # A first load of a version shows the section of the apps folded.
+    if page.locator("#meta-explorer.collapsed").count():
+        page.click("#meta-explorer .meta-section-toggle")
+    for tile, feature in APP_TILES[2:]:
+        page.click(f"#{tile}")
+        assert page.evaluate(PRESSED) == {
+            "notices": 1,
+            "kind": "kiss-notification kiss-notification-info",
+            "text": (
+                f"{feature} is available in the enterprise version of KISS Sorcar. "
+                "For details, contact kisssorcar@gmail.com."
+            ),
+            "readable": True, "card": True, "frames": 0,
+        }, tile
+    assert problems == []

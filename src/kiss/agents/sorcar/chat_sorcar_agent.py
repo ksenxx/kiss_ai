@@ -1296,6 +1296,10 @@ class ChatSorcarAgent(SorcarAgent):
         # earlier task of this agent reaches this one.
         locked_call(self._budget_lock, setattr, self, "_budget_task", None)
         self.max_budget = resolved_budget
+        # And so does its model: a side channel runs on the agent's model
+        # at the agent's endpoint (``model_snapshot``), which until
+        # ``_reset`` would be those of this agent's previous run, or none.
+        self._store_model_switch(resolved_model, owns_endpoint, model_config)
         # ``super().run`` binds the printer from the *printer* argument
         # (``None`` gives a fresh console printer or none, never the one
         # an earlier run left in ``self.printer``), so the setup and

@@ -503,25 +503,30 @@ def git_status(work_dir: str) -> dict[str, Any]:
         status`` cannot tell, a branch named ``(detached)`` from a
         detached HEAD, ``git worktree list`` tells for the same
         commit.)  On failure ``{"error": <message>}``.
+
+        Where several users share the machine, who else can write a
+        repository is read once for the whole reply
+        (:func:`kiss.core.guest.one_look`), not once per git command.
     """
-    repo = repo_root(work_dir)
-    if not repo:
-        return {"error": f"Not a git repository: {work_dir}"}
-    status = _porcelain_status(repo)
-    if status.returncode != 0:
-        return {"error": status.stderr.strip() or "git status failed"}
-    current = parse_porcelain_status(status.stdout, repo)
-    worktrees = git_worktrees(repo)
-    for wt in worktrees:
-        if wt["current"]:
-            current = _on_its_branch(wt, current)
-            wt.update(current)
-            continue
-        other = _porcelain_status(wt["path"])
-        if other.returncode != 0:
-            wt["error"] = other.stderr.strip() or "git status failed"
-            continue
-        wt.update(_on_its_branch(wt, parse_porcelain_status(other.stdout, wt["path"])))
+    with guest.one_look():
+        repo = repo_root(work_dir)
+        if not repo:
+            return {"error": f"Not a git repository: {work_dir}"}
+        status = _porcelain_status(repo)
+        if status.returncode != 0:
+            return {"error": status.stderr.strip() or "git status failed"}
+        current = parse_porcelain_status(status.stdout, repo)
+        worktrees = git_worktrees(repo)
+        for wt in worktrees:
+            if wt["current"]:
+                current = _on_its_branch(wt, current)
+                wt.update(current)
+                continue
+            other = _porcelain_status(wt["path"])
+            if other.returncode != 0:
+                wt["error"] = other.stderr.strip() or "git status failed"
+                continue
+            wt.update(_on_its_branch(wt, parse_porcelain_status(other.stdout, wt["path"])))
     return {
         "repo": repo,
         "branch": "HEAD" if current["detached"] else current["branch"],

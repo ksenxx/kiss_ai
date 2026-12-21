@@ -22,6 +22,12 @@
 //     where it started as the finger lifts;
 //   * a selection made during the touch is a selection;
 //   * touchcancel forgets the touch;
+//   * a finger whose target the page takes out of the document is
+//     followed to its end: the rest of that touch goes to the target
+//     alone, where nothing bubbles to the document.  A move the
+//     document heard counts once, also when the page took the target
+//     out while it was told of that move, and once the touch is over
+//     nothing is heard at its target any more;
 //   * a page that asks (`onDrag`, `onDragEnd`) hears the finger drag
 //     sideways: from DRAG_SLOP_PX (10) on, how far past it, until the
 //     finger lifts (after the swipe, when it was one) or the touch
@@ -476,8 +482,97 @@ function testPreviewBootstrap() {
   ]);
 }
 
+function testTargetThatLeavesTheDocument() {
+  const win = makePage(
+    '<!DOCTYPE html><body><span id="lifted">a</span><span id="taken">b</span>' +
+      '<div id="outer"><span id="inner">c</span></div><span id="redrawn">d</span>' +
+      '<span id="ended">e</span><span id="cancelled">f</span><span id="replaced">g</span>' +
+      '<div id="page"></div></body>',
+  );
+  const doc = win.document;
+  const heard = [];
+  let redrawOnDrag = false;
+  win.MobileSwipe.install(doc, dir => heard.push(dir), {
+    onDrag: (dx, e) => {
+      heard.push(dx);
+      if (redrawOnDrag) e.target.remove();
+    },
+    onDragEnd: lifted => heard.push(lifted ? 'lifted' : 'cancelled'),
+  });
+  // The page redraws what is under the finger: the element it went
+  // down on leaves the document, and gets the rest of the touch.
+  const dragAfterRemoval = target => {
+    heard.length = 0;
+    touchEvent(win, 'touchstart', target, [point(300, 100)]);
+    target.remove();
+    touchEvent(win, 'touchmove', target, [point(200, 100)]);
+    touchEvent(win, 'touchmove', target, [point(200, 100)]);
+  };
+  const lifted = doc.getElementById('lifted');
+  dragAfterRemoval(lifted);
+  touchEvent(win, 'touchend', lifted, [], [point(200, 100)]);
+  assert.deepStrictEqual(heard, [-90, 'left', 'lifted'], 'the drag and the swipe go on');
+  const taken = doc.getElementById('taken');
+  dragAfterRemoval(taken);
+  touchEvent(win, 'touchcancel', taken, [], [point(200, 100)]);
+  assert.deepStrictEqual(heard, [-90, 'cancelled'], 'the system taking the finger ends the drag');
+  // A finger on what is inside an element another finger went down on
+  // before, in a part of the page that left: each of its moves counts
+  // once (a drag begins with the second).
+  const outer = doc.getElementById('outer');
+  const inner = doc.getElementById('inner');
+  drag(win, outer, 300, 100, 300, 100);
+  heard.length = 0;
+  touchEvent(win, 'touchstart', inner, [point(300, 100)]);
+  outer.remove();
+  touchEvent(win, 'touchmove', inner, [point(200, 100)]);
+  assert.deepStrictEqual(heard, [], 'one move inside an earlier target is one move');
+  touchEvent(win, 'touchmove', inner, [point(200, 100)]);
+  touchEvent(win, 'touchend', inner, [], [point(200, 100)]);
+  assert.deepStrictEqual(heard, [-90, 'left', 'lifted'], 'and that finger is followed to its end');
+
+  // The page redraws what is under the finger when it is told of a
+  // drag: the move it was told of came through the document, and is
+  // not heard again at the target, which has left the document by then.
+  const redrawn = doc.getElementById('redrawn');
+  redrawOnDrag = true;
+  heard.length = 0;
+  touchEvent(win, 'touchstart', redrawn, [point(300, 100)]);
+  touchEvent(win, 'touchmove', redrawn, [point(200, 100)]);
+  touchEvent(win, 'touchmove', redrawn, [point(150, 100)]);
+  assert.strictEqual(redrawn.isConnected, false, 'the page took the target out');
+  touchEvent(win, 'touchend', redrawn, [], [point(150, 100)]);
+  assert.deepStrictEqual(heard, [-140, 'left', 'lifted'], 'a move the document heard is one move');
+  redrawOnDrag = false;
+
+  // The detector listens at a target while it follows the touch that
+  // went down on it, and no longer: once that touch has ended, was
+  // cancelled or gave way to a new one, what the element is sent is no
+  // move of the finger that is followed now.
+  const page = doc.getElementById('page');
+  const over = {
+    ended: el => touchEvent(win, 'touchend', el, [], [point(300, 100)]),
+    cancelled: el => touchEvent(win, 'touchcancel', el, []),
+    replaced: () => {},
+  };
+  for (const [id, end] of Object.entries(over)) {
+    const el = doc.getElementById(id);
+    touchEvent(win, 'touchstart', el, [point(300, 100)]);
+    end(el);
+    touchEvent(win, 'touchstart', page, [point(300, 100)]);
+    el.remove();
+    heard.length = 0;
+    touchEvent(win, 'touchmove', el, [point(200, 100)]);
+    touchEvent(win, 'touchmove', el, [point(200, 100)]);
+    touchEvent(win, 'touchend', el, [], [point(200, 100)]);
+    assert.deepStrictEqual(heard, [], `nothing is heard at the target of a touch that is ${id}`);
+    touchEvent(win, 'touchend', page, [], [point(300, 100)]);
+  }
+}
+
 testSwipeRules();
 testIgnoreAndScrollers();
 testDragReports();
 testPreviewBootstrap();
+testTargetThatLeavesTheDocument();
 console.log('audit1012_media_mobile_swipe.test.js passed');

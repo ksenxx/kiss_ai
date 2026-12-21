@@ -17,8 +17,11 @@ once it is the daemon's bundled copy: at once where the daemon runs
 from the checkout that was edited, after the next install elsewhere.
 :class:`TaskUpdateRunner` keeps one update per task. The daemon polls
 for running top-level tasks even when no panel is open. The first poll
-starts a run; subsequent polls share the answer for half an hour unless
-the user explicitly refreshes it. Only one run can be in flight per task.
+starts a run; subsequent polls share the answer for five minutes while
+a page has the task's chat on its screen and for half an hour while
+none has (:meth:`TaskUpdateRunner.seen`), unless the user explicitly
+refreshes it or puts the chat on screen in the place of another. Only
+one run can be in flight per task.
 
 The time left is the last sentence of the answer.  It is cut out of the
 text the panel shows (:func:`_split_estimate`) and published as three
@@ -53,9 +56,17 @@ from kiss.server.json_printer import stamp_event_ts
 
 log = logging.getLogger(__name__)
 
-# How long an update stays fresh before a poll triggers the next run.  A
-# task's first update waits for nothing: its first poll runs it.
+# How long an update stays fresh before a poll triggers the next run,
+# while no page has the task's chat on its screen.  A task's first
+# update waits for nothing: its first poll runs it.
 UPDATE_INTERVAL_S = 30 * 60.0
+# How long it stays fresh while a page has the task's chat on its screen.
+VISIBLE_UPDATE_INTERVAL_S = 5 * 60.0
+# How long a page's word that it shows a task's chat holds.  The page
+# repeats it every minute (``TASK_SEEN_MS`` in ``media/main.js``): two
+# may be lost before the chat counts as unseen, and a page that went
+# away without a word leaves it unseen after this long.
+VISIBLE_LEASE_S = 150.0
 # USD cap of one run.
 UPDATE_BUDGET_USD = 1.0
 # Updates of tasks that stopped being polled are dropped after this long.
@@ -85,6 +96,8 @@ class TaskUpdate:
         cost: USD spent by the last run.
         running: Whether a run is in flight.
         polled_at: ``time.time()`` of the last poll (for pruning).
+        interval: How long the update stays fresh, in seconds, as the
+            last poll found it (:meth:`TaskUpdateRunner._interval`).
     """
 
     text: str = ""
@@ -96,11 +109,12 @@ class TaskUpdate:
     cost: float = 0.0
     running: bool = False
     polled_at: float = 0.0
+    interval: float = UPDATE_INTERVAL_S
 
     @property
     def due_at(self) -> float:
         """Return the next automatic update time, or zero before the first answer."""
-        return self.finished_at + UPDATE_INTERVAL_S if self.finished_at else 0.0
+        return self.finished_at + self.interval if self.finished_at else 0.0
 
     @property
     def sig(self) -> str:
@@ -120,7 +134,8 @@ class TaskUpdate:
         (``running``), so a task that is seconds old does not look like a
         task without an update.  ``dueAt`` (epoch milliseconds) is the
         time before which no unforced run starts, ``0`` until the first
-        run has ended.
+        run has ended: five minutes after the last run while a page
+        has the task's chat on its screen, half an hour otherwise.
         ``etaAt``, ``etaLowAt`` and ``etaHighAt`` (epoch milliseconds)
         are the estimated finish and its plausible range, all ``0``
         without an estimate; the panel counts down to them.  Each is
@@ -1001,15 +1016,22 @@ class TaskUpdateRunner:
         self._run_sea = run_sea
         self._on_update = on_update
         self._updates: dict[str, TaskUpdate] = {}
+        # ``time.time()`` of the last word of each page that it has the
+        # task's chat on its screen (:meth:`seen`), by task id and page.
+        self._seen: dict[str, dict[str, float]] = {}
         self._lock = threading.Lock()
 
-    def poll(self, task_id: str, parent_agent: Any, force: bool = False) -> TaskUpdate:
+    def poll(
+        self, task_id: str, parent_agent: Any, force: bool = False, start: bool = True,
+    ) -> TaskUpdate:
         """Return the update for *task_id*, starting a run when one is due.
 
         A run is due while none has ended yet (a task's first poll runs
-        its first update), once the last one ended
-        :data:`UPDATE_INTERVAL_S` or more ago, or when *force* is set
-        (the panel's refresh button); a run already in flight is
+        its first update), once the last one ended the task's interval
+        or more ago (:meth:`_interval`: five minutes while a page has
+        its chat on screen, half an hour otherwise), or when *force* is
+        set (the panel's refresh button, or the user putting the chat
+        on screen in the place of another); a run already in flight is
         never doubled.  None starts for a task that is not running by
         now: one that ended, or was stopped and released, since the
         caller looked (:func:`_run_stop_event`).
@@ -1021,16 +1043,19 @@ class TaskUpdateRunner:
             task_id: The running task's persisted id.
             parent_agent: The running task's agent (the run's parent).
             force: Start a run now even if the update is fresh.
+            start: Whether this poll may start a run at all: not that
+                of a page saying that the chat has left its screen.
 
         Returns:
             A snapshot of the task's update state.
         """
         now = time.time()
-        stop_event = _live_run_event(task_id)
+        stop_event = _live_run_event(task_id) if start else None
         with self._lock:
             self._prune(now)
             upd = self._updates.setdefault(task_id, TaskUpdate())
             upd.polled_at = now
+            upd.interval = self._interval(task_id, now)
             if stop_event is not None and (force or now >= upd.due_at) and not upd.running:
                 # ``running`` is set only once the thread exists (a
                 # failed ``start()`` under thread exhaustion would
@@ -1050,7 +1075,8 @@ class TaskUpdateRunner:
         """Return the update *task_id* has, starting no run.
 
         This is what the panel is told of a task whose run is over:
-        nothing more is run for it.
+        nothing more is run for it, so what it has stays fresh for
+        :data:`UPDATE_INTERVAL_S`, whatever page showed its chat last.
 
         Args:
             task_id: The task's persisted id.
@@ -1061,16 +1087,64 @@ class TaskUpdateRunner:
         """
         with self._lock:
             upd = self._updates.get(task_id)
-            return dataclasses.replace(upd) if upd is not None else None
+            if upd is None:
+                return None
+            return dataclasses.replace(upd, interval=UPDATE_INTERVAL_S)
+
+    def seen(self, task_id: str, viewer: str, visible: bool) -> None:
+        """Record the word of page *viewer* that it has the chat of *task_id* on its screen, or not.
+
+        While the word of any page holds, the task's update is written
+        anew every :data:`VISIBLE_UPDATE_INTERVAL_S` instead of every
+        :data:`UPDATE_INTERVAL_S` (:meth:`_interval`); the poll that
+        follows the word finds an older update due at once.  A word
+        holds for :data:`VISIBLE_LEASE_S`: a page repeats it while it
+        shows the chat, so one that goes away without saying so (a
+        crash, a lost connection) leaves the chat unseen once its last
+        word has run out.  A page that says the chat left its screen
+        ends its own word at once, and no other page's: the chat is
+        unseen when no page's word holds.
+
+        Args:
+            task_id: The running task's persisted id.
+            viewer: The page, by a name that no other page has.
+            visible: Whether the page has the task's chat on its screen.
+        """
+        with self._lock:
+            viewers = self._seen.setdefault(task_id, {})
+            if visible:
+                viewers[viewer] = time.time()
+            else:
+                viewers.pop(viewer, None)
+            if not viewers:
+                del self._seen[task_id]
+
+    def _interval(self, task_id: str, now: float) -> float:
+        """Return how long an update of *task_id* stays fresh at *now*.
+
+        The one place that decides between the two intervals:
+        :data:`VISIBLE_UPDATE_INTERVAL_S` while a page's word that it
+        shows the task's chat holds (:meth:`seen`), else
+        :data:`UPDATE_INTERVAL_S`.
+        """
+        words = self._seen.get(task_id, {}).values()
+        visible = any(now - at < VISIBLE_LEASE_S for at in words)
+        return VISIBLE_UPDATE_INTERVAL_S if visible else UPDATE_INTERVAL_S
 
     def _prune(self, now: float) -> None:
-        """Drop idle updates nobody polled for :data:`_PRUNE_AFTER_S`."""
+        """Drop idle updates nobody polled for :data:`_PRUNE_AFTER_S`, and words that ran out."""
         stale = [
             tid for tid, upd in self._updates.items()
             if not upd.running and now - upd.polled_at >= _PRUNE_AFTER_S
         ]
         for tid in stale:
             del self._updates[tid]
+        for tid, viewers in list(self._seen.items()):
+            held = {v: at for v, at in viewers.items() if now - at < VISIBLE_LEASE_S}
+            if held:
+                self._seen[tid] = held
+            else:
+                del self._seen[tid]
 
     def _run(self, task_id: str, parent_agent: Any, stop_event: threading.Event) -> None:
         """Thread body: run the agent and record its answer and its estimate."""

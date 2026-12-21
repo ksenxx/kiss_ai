@@ -568,19 +568,27 @@ def test_stop_sent_while_the_child_is_forked_takes_the_child_down(
 
 
 def _slow_exec_env(root: str, seconds: float) -> dict[str, str]:
-    """An environment whose ``PATH`` takes a child about *seconds* to search for ``sleep``.
+    """An environment whose ``PATH`` takes a child started in *root* about *seconds* to search.
 
     Each entry ahead of the real one leads through thirty symbolic
     links of 1600 path components each to a directory without
     ``sleep``, a millisecond or so per failed ``execve``, and is
-    repeated until the search lasts *seconds*.
+    repeated until the search lasts *seconds*.  An entry is the name
+    of the last link, relative to *root*: Linux takes no environment
+    string of more than 131,072 bytes, the ``execve`` of the real
+    ``sleep`` fails with a longer ``PATH`` (``E2BIG``), and entries
+    with the whole path of the folder reach that at some 3,400.
 
     A lookup is timed on this thread's CPU clock: on a machine with
     more runnable processes than cores the wall clock also counts the
     time the thread waited for a core, the entries came out several
     times too few and the child's search then ended in under a second
-    (Linux full run of 2026-11-30).  The search needs *seconds* of CPU
-    time, so it lasts at least that long whatever the load.
+    (Linux full run of 2026-11-30).  The CPU clock still counts what a
+    lookup loses to the core's other hardware thread: with that thread
+    busy a lookup costs 2.6 times as much, and a search sized by such
+    a sample ends that much sooner once the thread is idle (0.96 s for
+    two seconds, Linux full run of 2026-12-20).  Whoever needs the
+    search to last checks how long it did.
     """
     os.mkdir(os.path.join(root, "d"))
     hop = "d/../" * 800
@@ -592,7 +600,7 @@ def _slow_exec_env(root: str, seconds: float) -> dict[str, str]:
     lookup = partial(os.path.exists, os.path.join(slow, "sleep"))
     per_lookup = min(timeit.repeat(lookup, number=5, repeat=5, timer=time.thread_time)) / 5
     real = os.path.dirname(shutil.which("sleep") or "")
-    return {"PATH": os.pathsep.join([slow] * int(seconds / per_lookup) + [real])}
+    return {"PATH": os.pathsep.join(["s29"] * int(seconds / per_lookup) + [real])}
 
 
 def _wait_in_fork(worker: threading.Thread) -> subprocess.Popen[Any]:
@@ -606,6 +614,37 @@ def _wait_in_fork(worker: threading.Thread) -> subprocess.Popen[Any]:
             return proc
         assert time.monotonic() < deadline, "the worker never forked a child"
         time.sleep(0.001)
+
+
+def _stop_in_a_slow_exec(run: Callable[..., object], seconds: float) -> tuple[float, float]:
+    """Stop *run* while its child searches a ``PATH`` sized for *seconds*: the child is gone.
+
+    The child was killed, as only one that got as far as ``sleep`` is: a child whose
+    ``execve`` failed ends by itself, with 255.
+
+    Returns:
+        How long the Stop took to send, and how long the worker went on from the moment it
+        was seen in the fork: the rest of the search, the Stop raised, the child taken down.
+    """
+    with tempfile.TemporaryDirectory() as root:
+        worker = _Worker(partial(run, env=_slow_exec_env(root, seconds), cwd=root))
+        worker.start()
+        proc = _wait_in_fork(worker)
+        started = time.monotonic()
+        try:
+            assert inject_async_exception(worker.ident or 0, KeyboardInterrupt) == 1
+            sent = time.monotonic() - started
+            worker.join(30)
+            held = time.monotonic() - started
+            assert not worker.is_alive(), "the task thread hung after the Stop"
+            _assert_stopped_child_is_gone(worker, proc)
+            assert proc.returncode < 0, f"the child ended by itself, with {proc.returncode}"
+            return sent, held
+        finally:
+            if proc.pid is not None and proc.returncode is None:
+                kill_process_tree(proc)
+                worker.join(10)
+                proc.wait(10)
 
 
 @pytest.mark.skipif(
@@ -624,25 +663,18 @@ def test_stop_sent_seconds_before_the_exec_ends_takes_the_child_down(
     executable on a slow mount does.  The injector waited for such a
     spawn for a second and then set the Stop anyway: raised as the
     fork returned, it lost the child.
+
+    A search that ended within that second all the same (its ``PATH``
+    came out too short, see :func:`_slow_exec_env`) shows nothing
+    about the wait: the round is played again with a search twice as
+    long.  The child is gone after every round.
     """
-    with tempfile.TemporaryDirectory() as root:
-        worker = _Worker(partial(run, env=_slow_exec_env(root, 2.0)))
-        worker.start()
-        proc = _wait_in_fork(worker)
-        started = time.monotonic()
-        try:
-            assert inject_async_exception(worker.ident or 0, KeyboardInterrupt) == 1
-            sent = time.monotonic() - started
-            worker.join(30)
-            held = time.monotonic() - started
-            assert not worker.is_alive(), "the task thread hung after the Stop"
-            _assert_stopped_child_is_gone(worker, proc)
-            assert sent < 1 < held, f"sent in {sent:.2f}s, raised {held:.2f}s after it was sent"
-        finally:
-            if proc.pid is not None and proc.returncode is None:
-                kill_process_tree(proc)
-                worker.join(10)
-                proc.wait(10)
+    sent, held = _stop_in_a_slow_exec(run, 2.0)
+    for seconds in (4.0, 8.0):
+        if held > 1:
+            break
+        sent, held = _stop_in_a_slow_exec(run, seconds)
+    assert sent < 1 < held, f"sent in {sent:.2f}s, raised {held:.2f}s after it was sent"
 
 
 @pytest.mark.parametrize(

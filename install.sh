@@ -1586,7 +1586,9 @@ xml_unescape() {
 
 write_kiss_web_plist() {
     # Write LaunchAgent $1 running kiss-web $2 in work dir $3 with logs
-    # under $4.  The daemon resolves
+    # under $4.  ProcessType Interactive: without it launchd coalesces the
+    # timers of the daemon's whole process tree, and a 20 ms wait takes
+    # 120-170 ms.  The daemon resolves
     # its state dir from $KISS_HOME, so a KISS_HOME set for this install
     # must reach the service too.
     local plist="$1" kiss_web="$2" workdir="$3" home="$4" kiss_home_entry=""
@@ -1614,6 +1616,8 @@ write_kiss_web_plist() {
     <true/>
     <key>ThrottleInterval</key>
     <integer>5</integer>
+    <key>ProcessType</key>
+    <string>Interactive</string>
     <key>StandardOutPath</key>
     <string>$(xml_escape "$home")/kiss-web-stdout.log</string>
     <key>StandardErrorPath</key>

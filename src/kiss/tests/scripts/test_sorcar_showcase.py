@@ -33,6 +33,8 @@ from typing import Any
 
 import pytest
 
+from kiss.core import singularity
+
 SCRIPTS = Path(__file__).resolve().parents[4] / "scripts"
 PICTURES = (
     "KISS-Sorcar-showcase.png",
@@ -49,11 +51,17 @@ BROKEN_PAGE = (
 )
 # The areas of the fake daemon that a release has data of.
 RELEASED_AREAS = ["composer", "content", "history", "panels", "run"]
-# Prints the areas that the fake daemon behind the showcase's chat page has data of.
-ASK_THE_PAGE_FOR_ITS_AREAS = (
-    "from kiss.tests.scripts.test_sorcar_showcase import _rehearsal\n"
+# The tiles of the Apps grid that the tour shows: of a release, and of the page with the
+# private features, which has the tiles of their apps after them.
+RELEASED_TILES = ["terminal-btn", "browser-btn"]
+PRIVATE_TILES = [*RELEASED_TILES, "connect-btn", "sdlc-btn", "simpleapp-btn"]
+# Prints the areas that the fake daemon behind the showcase's chat page has data of,
+# then the tiles that the page's Apps grid shows.
+ASK_THE_PAGE_FOR_ITS_AREAS_AND_TILES = (
+    "from kiss.tests.scripts.test_sorcar_showcase import _rehearsal, _shown_tiles\n"
     "with _rehearsal() as film:\n"
     "    print(sorted(film.app.evaluate('() => Object.keys(window.__daemon.data)')))\n"
+    "    print(_shown_tiles(film))\n"
 )
 
 
@@ -122,6 +130,12 @@ def _rehearsal() -> Iterator[Any]:
         server.shutdown()
         server.server_close()
     assert complaints.found == []
+
+
+def _shown_tiles(film: Any) -> list[str]:
+    """Bring the Apps grid of *film*'s chat page on show and return the ids of its visible tiles."""
+    grid = _script_module("showcase.storyboard").show_view(film, "launcher")
+    return [tile.get_attribute("id") for tile in grid.locator(".launcher-tile:visible").all()]
 
 
 def _editor_cdn_answers() -> bool:
@@ -351,19 +365,29 @@ def test_the_share_button_saves_the_chat_on_show_as_a_page() -> None:
     assert world.CHECKOUT_TASK in page
 
 
-def test_the_page_of_a_release_gets_the_data_of_its_own_areas_alone() -> None:
+def test_the_page_of_a_release_gets_its_own_areas_and_shows_its_own_apps_alone() -> None:
     """In a process started as a release is (``KISS_SINGULARITY=0``) the page gets no private area.
 
     An installation with private features (``kiss.core.singularity``) adds the
     areas that show them; a release has neither those features nor their areas.
+    Its Apps grid has a tile in the place of each app of those features, which
+    opens nothing: the tour leaves these tiles out (``app_page.LEFT_OUT``).
     """
     pytest.importorskip("playwright.sync_api")
     done = subprocess.run(
-        [sys.executable, "-c", ASK_THE_PAGE_FOR_ITS_AREAS],
+        [sys.executable, "-c", ASK_THE_PAGE_FOR_ITS_AREAS_AND_TILES],
         env={**os.environ, "KISS_SINGULARITY": "0"},
         capture_output=True, text=True, timeout=300, check=False,
     )
     if "Chromium is not installed" in done.stderr:
         pytest.skip("Playwright's Chromium is not installed")
     assert done.returncode == 0, done.stderr
-    assert done.stdout.strip() == str(RELEASED_AREAS)
+    assert done.stdout.splitlines() == [str(RELEASED_AREAS), str(RELEASED_TILES)]
+
+
+@pytest.mark.skipif(not singularity.installed(), reason="a release has no private features")
+def test_the_page_with_the_private_features_shows_their_apps_but_not_the_office() -> None:
+    """Its Apps grid shows Terminal, Browser and the private apps' tiles, and no Office tile."""
+    with _rehearsal() as film:
+        shown = _shown_tiles(film)
+    assert shown == PRIVATE_TILES

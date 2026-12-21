@@ -236,7 +236,10 @@ function running(page) {
  * lines of the chat.  Where those stand is checked here.  With the
  * Live card: the Task Info line, the Timeline line and, only in a
  * transcript whose task has made a picture, the Artifacts line, in
- * that order, right before the card.  Without the card: the Task
+ * that order, right after the task's text and right before the card,
+ * which the task's Trajectory line and its events follow (so they
+ * do in a transcript without the task's text, where no event stands
+ * before the lines).  Without the card: the Task
  * Info line right after the task's Trajectory panel, or after the
  * task's text in a transcript without one (none while a file is
  * shown in the place of the chat); a task that is over has the
@@ -263,6 +266,20 @@ function inSight(page) {
       want.map((_, i) => card - want.length + i),
       'the lines stand right before the Live card, in that order',
     );
+    const head = kids.slice(0, card - want.length);
+    const text = page.O.querySelector(':scope > .task-panel');
+    if (text) {
+      assert.strictEqual(
+        head[head.length - 1],
+        text,
+        "the lines stand right after the task's text",
+      );
+    } else {
+      assert.ok(
+        !head.some(el => el.matches('.ev, .llm-panel')),
+        "without the task's text the lines stand before the task's events",
+      );
+    }
   } else {
     const anchor =
       page.O.querySelector(':scope > .trajectory') ||

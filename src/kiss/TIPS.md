@@ -8,7 +8,7 @@ If the Update button in settings fails, run the full installation command again.
 curl -fsSL https://raw.githubusercontent.com/ksenxx/kiss_ai/main/scripts/install.sh | bash
 ```
 
-If you have `Claude Code` or `Codex` subscription and if they are already authenticated, you will see `cc/*` or `codex/*` models in the model picker.  You can use them to get started quickly without API keys, but API keys with the `bestrouter` model are highly recommended for serious work. For simplicity, you should get an `openrouter` API key. 
+If you have `Claude Code` or `Codex` subscription and if they are already authenticated, you will see `cc/*` or `codex/*` models in the model picker.  You can use them to get started quickly without API keys, but API keys with the `orbestrouter` model are highly recommended for serious work. For simplicity, you should get an `openrouter` API key. 
 
 For **enterprise and team support**, please contact [kisssorcar@gmail.com](kisssorcar@gmail.com). 
 

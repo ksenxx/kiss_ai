@@ -56,6 +56,7 @@ export default [
         location: "readonly",
         console: "readonly",
         fetch: "readonly",
+        AbortSignal: "readonly",
         crypto: "readonly",
         acquireTransport: "readonly",
         createSorcarApi: "readonly",

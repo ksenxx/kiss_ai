@@ -2107,7 +2107,12 @@ class TabRegistry:
         return changed
 
     def _fill_let_go_file(self, user: str, kept: list[dict[str, str]]) -> None:
-        """Holding ``_file``: give *kept* back in a file this registry does not write."""
+        """Holding ``_file``: give *kept* back in a file this registry does not write.
+
+        Where nothing was kept the file is left alone, whoever serves it: it lacks nothing.
+        """
+        if not kept:
+            return
         lock = exclusive_file_lock(self._path.with_name(self._path.name + ".lock"), blocking=False)
         with lock as free:
             if not free:

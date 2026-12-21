@@ -12,12 +12,17 @@ Compact mode marks the panels of the running transcript and leaves
 them where they are (``compactSweep`` in ``media/main.js``); the style
 sheet does the rest.  What only a browser's layout can tell:
 
+* The Live card stands under the task's text and the lines of the
+  chat, above the line of the task's Trajectory panel, which the line
+  of the current event follows, in a desktop window and on a phone.
+  A transcript taller than the chat rests at its end, where the
+  task's newest step is in sight.
 * While the answer to the reader's last ``/ask`` is shown, the
-  transcript is a column: the answer reads whole between the line of
-  the current event and the Live card, though events came after it,
-  and every part keeps the left edge, the width and the height it has
-  as a block.  With no answer to show the transcript is the block it
-  is without the mode.
+  transcript is a column: the answer reads whole between the lines of
+  the chat and the Live card, though it stands among the events,
+  which follow the card, and every part keeps the left edge, the
+  width and the height it has as a block.  With no answer to show the
+  transcript is the block it is without the mode.
 * A picture the current event shows is in sight under its folded line;
   of words that show one, the paragraph of the picture alone.
 * The Live card's refresh button ends the card's head, and a click on
@@ -31,8 +36,8 @@ sheet does the rest.  What only a browser's layout can tell:
   and the box of a tool call's line, its title in the weight and
   colour of a tool's name and the rest in those of the argument after
   it; so do the folded steps of a finished task, on a phone too.
-* The lines of the chat stand between the line of the current event
-  and the Live card, each one line until it is opened: Task Info,
+* The lines of the chat stand between the task's text and the Live
+  card, each one line until it is opened: Task Info,
   Timeline and, once the task has made a picture, Artifacts.  Task Info
   opens to the list of the task's figures and settings.  Artifacts
   opens to the task's pictures, oldest first, each over the line that
@@ -79,6 +84,10 @@ from kiss.tests.webapp.test_workspace_sections import (
 # A task that runs in the chat on screen, as the daemon tells of one:
 # its start, a call, the answer to an `/ask` (when asked for), another
 # call, and a screenshot call whose result shows the picture given.
+# With the answer, the task starts with the output and the picture of
+# a call the page never had (a transcript loaded in pieces leaves
+# calls out): they stand in the transcript by themselves, in no panel
+# of an event.
 _RUN_TASK_JS = """([png, answered]) => {
   const tabId = window._testApi.getActiveTabId();
   const send = data => window.dispatchEvent(new MessageEvent('message', {data}));
@@ -90,6 +99,9 @@ _RUN_TASK_JS = """([png, answered]) => {
   send({type: 'setTaskText', text: 'Convert the files', tabId});
   send({type: 'clear', tabId, chat_id: 'chat-' + tabId});
   send({type: 'prompt', text: 'Convert the files', tabId});
+  if (answered)
+    send({type: 'tool_result', content: 'output of a lost call', is_error: false,
+          images: [{path: '/w/lost.png', mime: 'image/png', b64: png}], tabId});
   read(1);
   if (answered)
     send({type: 'ask_answer', question: 'How far is it?',
@@ -120,6 +132,8 @@ _LAYOUT_JS = """() => {
     : el.classList.contains('compact-artifacts') ? 'artifacts'
     : el.classList.contains('ask-answer') ? 'answer'
     : el.classList.contains('llm-panel') ? 'thinking'
+    : el.classList.contains('bash-panel') ? 'output'
+    : el.classList.contains('tr-images') ? 'pictures'
     : el.classList.contains('tc') ? 'call' : el.className;
   const parts = () => Array.from(O.children)
     .filter(el => el.getClientRects().length)
@@ -158,6 +172,24 @@ _SAY_WITH_PICTURE_JS = """() => {
 _PARAGRAPHS_JS = """() => Array.from(
   document.querySelectorAll('#output > .llm-panel.compact-line p'),
   p => [p.textContent.trim(), !!p.querySelector('img'), p.getClientRects().length > 0])"""
+
+# Where the chat rests: whether its transcript is taller than its box
+# and at its end, the box, and the last part of the transcript that is
+# laid out, with whether it is a step of the task.
+_CHAT_END_JS = """() => {
+  const O = document.getElementById('output');
+  const box = el => {
+    const r = el.getBoundingClientRect();
+    return {top: r.top, bottom: r.bottom};
+  };
+  const last = Array.from(O.children).filter(el => el.getClientRects().length).pop();
+  return {
+    taller: O.scrollHeight > O.clientHeight,
+    atEnd: O.scrollTop + O.clientHeight >= O.scrollHeight - 1,
+    chat: box(O),
+    last: Object.assign({step: last.matches('.ev, .llm-panel')}, box(last)),
+  };
+}"""
 
 
 # Count the daemon's messages by their type, as the page hears them
@@ -236,6 +268,13 @@ def _sizes(shot_parts: list[dict]) -> dict[str, list[float]]:
     }
 
 
+def _assert_stacked(laid_out: list[dict]) -> None:
+    """Each part of *laid_out* starts where the part above it ends, or
+    lower: none covers another."""
+    for above, below in zip(laid_out, laid_out[1:]):
+        assert below["top"] >= above["bottom"], (above, below)
+
+
 def _polls(sent: list[dict]) -> list[dict]:
     """The requests for the task update among the frames *sent*."""
     return [frame for frame in sent if frame.get("type") == "getTaskUpdate"]
@@ -257,7 +296,7 @@ def _assert_picture_and_refresh(shot: dict, call: dict, width: int) -> None:
     assert head["top"] <= refresh["top"] and refresh["bottom"] <= head["bottom"], shot
 
 
-def test_the_answer_reads_between_the_current_event_and_the_card(browser, harness):
+def test_the_card_stands_above_the_trajectory_line_and_the_answer_above_the_card(browser, harness):
     context, page, sent = _open(browser, harness, viewport={"width": 1200, "height": 900})
     try:
         page.evaluate(_RUN_TASK_JS, [_picture(), True])
@@ -266,21 +305,30 @@ def test_the_answer_reads_between_the_current_event_and_the_card(browser, harnes
         shot = _layout(page)
         assert shot["checked"] == "true" and shot["display"] == "flex", shot
         laid_out, block = shot["laidOut"], shot["block"]
+        # Under the task's text stand the lines of the chat (Task
+        # Info, Timeline and, the task having made a picture,
+        # Artifacts), then the Live card, the Trajectory line and the
+        # line of the current event, each under the one before it.
         # The answer was given before the second call: as a block it
-        # stands there; the column shows it last but the card, after
-        # the lines of the chat: Task Info, Timeline and, the task
-        # having made a picture, Artifacts.
-        lines = ["call", "thinking", "info", "timeline", "artifacts"]
-        assert _parts(block) == ["task", "trajectory", "answer", *lines, "card"]
-        assert _parts(laid_out) == ["task", "trajectory", *lines, "answer", "card"]
-        for above, below in zip(laid_out, laid_out[1:]):
-            assert below["top"] >= above["bottom"], (above, below)
+        # stands there, among the events; the column shows it between
+        # the lines of the chat and the card.  The output and the
+        # picture of the lost call are no event panels, and stay
+        # under the card with the events all the same.
+        lines = ["info", "timeline", "artifacts"]
+        lost = ["output", "pictures"]
+        assert _parts(block) == [
+            "task", *lines, "card", "trajectory", *lost, "answer", "call", "thinking",
+        ]
+        assert _parts(laid_out) == [
+            "task", *lines, "answer", "card", "trajectory", *lost, "call", "thinking",
+        ]
+        _assert_stacked(laid_out)
 
         assert _sizes(laid_out) == _sizes(block), shot
         # As far from the card as an open panel is in a block.
-        answer, card = laid_out[-2], laid_out[-1]
+        answer, card = laid_out[4], laid_out[5]
         assert card["top"] - answer["bottom"] == pytest.approx(10, abs=0.5), shot
-        _assert_picture_and_refresh(shot, laid_out[2], 1200)
+        _assert_picture_and_refresh(shot, laid_out[9], 1200)
 
         # The refresh button asks the daemon to write the report now.
         asked = len(_polls(sent))
@@ -305,14 +353,16 @@ def test_the_mobile_layout_starts_a_task_in_compact_mode(browser, harness):
         shot = _layout(page)
         assert shot["checked"] == "true", shot
         # No answer to show: the transcript is the block it is without
-        # the mode, the card under the current event.
+        # the mode, the card above the Trajectory line, which the line
+        # of the current event follows.
         assert shot["display"] == "block", shot
         assert _parts(shot["laidOut"]) == [
-            "task", "trajectory", "call", "thinking", "info", "timeline", "artifacts", "card",
+            "task", "info", "timeline", "artifacts", "card", "trajectory", "call", "thinking",
         ]
+        _assert_stacked(shot["laidOut"])
         assert _sizes(shot["laidOut"]) == _sizes(shot["block"]), shot
         assert [p["top"] for p in shot["laidOut"]] == [p["top"] for p in shot["block"]], shot
-        _assert_picture_and_refresh(shot, shot["laidOut"][2], 390)
+        _assert_picture_and_refresh(shot, shot["laidOut"][6], 390)
 
         # Past 900px the page takes its desktop layout: the task reads
         # as the browser's setting has it (off).  Narrow again, it is
@@ -333,6 +383,22 @@ def test_the_mobile_layout_starts_a_task_in_compact_mode(browser, harness):
             ["The page looks right.", False, False],
             ["", True, True],
         ]
+
+        # With the Task Info line open, in a window 480px high, the
+        # transcript is taller than the chat, which still follows its
+        # end: the task's next step arrives there, in sight, after the
+        # card.
+        page.click("#output > #task-info > .collapse-header")
+        page.set_viewport_size({"width": 390, "height": 480})
+        page.wait_for_function("() => window.innerHeight === 480")
+        step = [event for events in _call("Read", path="/w/next.txt") for event in events]
+        page.evaluate(_SEND_JS, step)
+        _settled(page)
+        rests = page.evaluate(_CHAT_END_JS)
+        assert rests["taller"] and rests["atEnd"], rests
+        chat, last = rests["chat"], rests["last"]
+        assert last["step"], rests
+        assert chat["top"] <= last["top"] and last["bottom"] <= chat["bottom"], rests
     finally:
         context.close()
 
@@ -768,10 +834,11 @@ def test_the_chat_lines_stand_before_the_card_and_stay_when_the_task_is_over(bro
         _settled(page)
         plain = page.evaluate(_CHAT_LINES_JS)
         # A task that has made no picture: the Task Info line and the
-        # Timeline line, each one line, then the card.
-        assert _names(plain["parts"])[-3:] == ["info", "timeline", "card"], plain
-        assert "artifacts" not in _names(plain["parts"]), plain
-        _assert_one_line_each(plain["parts"][-3:-1], plain)
+        # Timeline line, each one line, then the card, under the
+        # task's text and above the Trajectory line and the event.
+        assert _names(plain["parts"]) == ["info", "timeline", "card", "trajectory", "event"], plain
+        _assert_stacked([part["box"] for part in plain["parts"]])
+        _assert_one_line_each(plain["parts"][:2], plain)
 
         # Its first picture stands the Artifacts line, folded, between
         # the Timeline line and the card; a second one leaves it so.
@@ -786,8 +853,8 @@ def test_the_chat_lines_stand_before_the_card_and_stay_when_the_task_is_over(bro
         ))
         _settled(page)
         folded = page.evaluate(_CHAT_LINES_JS)
-        assert _names(folded["parts"])[-4:] == ["info", "timeline", "artifacts", "card"], folded
-        _assert_one_line_each(folded["parts"][-4:-1], folded)
+        assert _names(folded["parts"])[:4] == ["info", "timeline", "artifacts", "card"], folded
+        _assert_one_line_each(folded["parts"][:3], folded)
         assert folded["pictures"] == [] and folded["rows"] == [], folded
 
         # Opened, it shows the task's pictures, oldest first, one under
@@ -805,7 +872,7 @@ def test_the_chat_lines_stand_before_the_card_and_stay_when_the_task_is_over(bro
         assert [login["drawn"], plot["drawn"]] == [640, 240], opened
         assert login["says"] == f"The login form \u00b7 login.png \u00b7 {first_time}", opened
         assert plot["says"] == f"Bash \u00b7 plot.png \u00b7 {second_time}", opened
-        artifacts, card = opened["parts"][-2:]
+        artifacts, card = opened["parts"][2:4]
         assert artifacts["name"] == "artifacts" and artifacts["open"], opened
         assert login["box"]["bottom"] <= plot["box"]["top"], opened
         assert 250 < login["picture"]["height"] <= 262, opened
@@ -818,7 +885,7 @@ def test_the_chat_lines_stand_before_the_card_and_stay_when_the_task_is_over(bro
         page.click("#output > .compact-artifacts figure:first-child img")
         full = page.evaluate(_CHAT_LINES_JS)
         assert full["pictures"][0]["full"] and full["pictures"][0]["picture"]["height"] > 390, full
-        _assert_pictures_inside(full, full["parts"][-2], 1200)
+        _assert_pictures_inside(full, full["parts"][2], 1200)
         page.click("#output > .compact-artifacts figure:first-child img")
         assert not page.evaluate(_CHAT_LINES_JS)["pictures"][0]["full"]
 
@@ -828,8 +895,8 @@ def test_the_chat_lines_stand_before_the_card_and_stay_when_the_task_is_over(bro
         page.set_viewport_size({"width": 390, "height": 844})
         page.wait_for_function("() => window.innerWidth === 390")
         phone = page.evaluate(_CHAT_LINES_JS)
-        assert _names(phone["parts"])[-4:] == ["info", "timeline", "artifacts", "card"], phone
-        _assert_pictures_inside(phone, phone["parts"][-2], 390)
+        assert _names(phone["parts"])[:4] == ["info", "timeline", "artifacts", "card"], phone
+        _assert_pictures_inside(phone, phone["parts"][2], 390)
         assert not phone["pageScrolls"], phone
         page.set_viewport_size({"width": 1200, "height": 900})
         page.wait_for_function("() => window.innerWidth === 1200")
@@ -839,7 +906,7 @@ def test_the_chat_lines_stand_before_the_card_and_stay_when_the_task_is_over(bro
         # The task's progress is the Live card's to tell in this mode.
         page.click("#output > #task-info > .collapse-header")
         listed = page.evaluate(_CHAT_LINES_JS)
-        info, timeline = listed["parts"][-4:-2]
+        info, timeline = listed["parts"][:2]
         assert info["name"] == "info" and info["open"], listed
         labels = [row["says"].split(":")[0] for row in listed["rows"]]
         assert labels[:4] == ["Tokens", "Cost", "Steps", "Time"] and "Task id" in labels, listed
@@ -891,13 +958,13 @@ def test_the_chat_lines_stand_before_the_card_and_stay_when_the_task_is_over(bro
 # What the reader holds in the lines of the chat: the line whose header
 # the keyboard is on, what the Max budget row's box holds while the
 # keyboard is in it, the text that is marked and what that row says;
-# and how many steps the transcript shows before the lines.
+# and how many steps the transcript shows after the lines.
 _READER_HOLDS_JS = """() => {
   const el = document.activeElement;
   const line = el.closest('.chat-line');
   const info = document.getElementById('task-info');
   let steps = 0;
-  for (let ev = info.previousElementSibling; ev; ev = ev.previousElementSibling)
+  for (let ev = info.nextElementSibling; ev; ev = ev.nextElementSibling)
     if (ev.classList.contains('tc')) steps++;
   return {
     header: line && el === line.firstElementChild
@@ -906,20 +973,20 @@ _READER_HOLDS_JS = """() => {
     marked: String(getSelection()),
     budget: document.getElementById('meta-max-budget').textContent,
     steps,
-    order: Array.from(document.getElementById('output').children).slice(-3).map(part => part.id
+    order: Array.from(document.getElementById('output').children).slice(1, 4).map(part => part.id
       || ['task-info', 'compact-timeline'].find(name => part.classList.contains(name))),
   };
 }"""
 
 
 def test_the_lines_of_the_chat_stay_as_the_reader_holds_them(browser, harness):
-    """The lines of the chat follow the task's last event, and an event
+    """The lines of the chat stand under the task's text, and an event
     that arrives leaves them as their reader holds them: the keyboard
     on a header, a text marked in a row, and the Max budget row's box
     with the keyboard in it and what was typed so far, which is taken
     for the amount when Enter says so and no earlier.  The box is as
-    much its reader's while the page moves the Task Info line: the
-    mode's view goes, and comes, between two digits."""
+    much its reader's while the mode's view goes, and comes, between
+    two digits."""
     context, page, _ = _open(browser, harness, viewport={"width": 1200, "height": 900})
     try:
         page.evaluate("() => document.getElementById('compact-btn').click()")
@@ -929,7 +996,7 @@ def test_the_lines_of_the_chat_stay_as_the_reader_holds_them(browser, harness):
         _composer_asks_no_more(page)
 
         def held_after_a_step() -> dict:
-            """What the reader holds once one more step stands before the lines."""
+            """What the reader holds once one more step stands after the lines."""
             steps = page.evaluate(_READER_HOLDS_JS)["steps"]
             page.evaluate(_SEND_JS, step)
             held: dict = page.evaluate(_READER_HOLDS_JS)
@@ -959,9 +1026,9 @@ def test_the_lines_of_the_chat_stay_as_the_reader_holds_them(browser, harness):
         page.keyboard.type("7")
         typing = held_after_a_step()
         assert [typing["box"], typing["budget"]] == ["7", ""], typing
-        # The view goes (the line moves under the task's text) and
-        # comes back (the line moves to the end) with no press of the
-        # reader's: the page's own click, as its first report makes it.
+        # The view goes and comes back, the line staying under the
+        # task's text, with no press of the reader's: the page's own
+        # click, as its first report makes it.
         for view in ("detached", "attached"):
             page.evaluate("() => document.getElementById('compact-btn').click()")
             page.wait_for_selector("#compact-live", state=view)

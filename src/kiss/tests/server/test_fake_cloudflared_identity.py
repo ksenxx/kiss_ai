@@ -47,10 +47,14 @@ class TestFakeCloudflaredIdentity(unittest.TestCase):
     def test_long_lived_fake_is_recognised_by_bare_name_spawn(self) -> None:
         """A running fake matches ``_looks_like_cloudflared``; a plain python does not."""
         marker = self.dir / "started"
+        unfinished = self.dir / "starting"
         install_fake_cloudflared(
             self.dir,
-            "import pathlib, sys, time\n"
-            f"pathlib.Path({str(marker)!r}).write_text(' '.join(sys.argv[1:]))\n"
+            "import os, pathlib, sys, time\n"
+            # Named ``started`` only once it is whole: the wait below reads the file the
+            # moment it exists, and a file being written exists before it holds anything.
+            f"pathlib.Path({str(unfinished)!r}).write_text(' '.join(sys.argv[1:]))\n"
+            f"os.replace({str(unfinished)!r}, {str(marker)!r})\n"
             "time.sleep(60)\n",
         )
         proc = subprocess.Popen(

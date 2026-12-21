@@ -825,7 +825,11 @@ async function main() {
     assert.deepStrictEqual(standing(page), VIEW);
     tool(page, 1);
     assert.deepStrictEqual(standing(page), VIEW);
-    assert.strictEqual(shape(page).pop(), '#compact-live', 'right before the card');
+    assert.deepStrictEqual(
+      shape(page),
+      ['#compact-live', 'Trajectory 2 events', 'Thinking'],
+      "under the task's text: the lines, the card, then the task's events",
+    );
     assert.strictEqual(
       win.document.querySelector('.compact-artifacts'),
       null,
@@ -845,7 +849,7 @@ async function main() {
       png('/w/shots/login.png'),
     ]);
     assert.deepStrictEqual(standing(page), VIEW_WITH_PICTURES);
-    assert.strictEqual(shape(page).pop(), '#compact-live');
+    assert.strictEqual(shape(page)[0], '#compact-live');
     const line = artifacts(page);
     assert.strictEqual(line.className, 'chat-line compact-artifacts collapsed');
     const hdr = line.firstElementChild;
@@ -870,7 +874,7 @@ async function main() {
     tool(page, 2);
     makes(page, {name: 'screenshot'}, [png('/w/shots/home.png')]);
     assert.deepStrictEqual(standing(page), VIEW_WITH_PICTURES);
-    assert.strictEqual(shape(page).pop(), '#compact-live');
+    assert.strictEqual(shape(page)[0], '#compact-live');
     assert.strictEqual(artifacts(page), line);
     assert.strictEqual(win.document.querySelectorAll('.compact-artifacts').length, 1);
     assert.strictEqual(body.childElementCount, 0);
@@ -1262,7 +1266,7 @@ async function main() {
     // prompt and the calls that read a file.  The call that took the
     // screenshot is whole, out of sight like them (the last call is
     // whole too: its result may still come).
-    assert.strictEqual(shape(page)[0], 'Trajectory 6 events');
+    assert.strictEqual(shape(page)[1], 'Trajectory 6 events');
     assert.deepStrictEqual(steps(page), ['gone', 'gone', 'screenshot', 'gone', 'gone', 'Read']);
     const shot = pictures(page)[0];
     assert.ok(!isDisplayed(win, shot.closest('.tc')), 'folded away with the other steps');

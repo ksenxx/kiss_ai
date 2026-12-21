@@ -28,6 +28,7 @@ from typing import Any
 import pytest
 
 from kiss.agents.seas.sync import sync_sea
+from kiss.core.utils import atomic_write_text
 from kiss.tests.agents.seas.conftest import commit, git, hermetic_git_env, remote_and_clones
 from kiss.tests.agents.seas.sea_contract import tool_names, tool_result_text, tool_results
 from kiss.tests.server.test_run_agent_machine import (
@@ -60,13 +61,20 @@ class TestSyncOnMachines(TwoDaemonsCase):
         await super().asyncSetUp()
         # The box has a machine of its own besides this one, whose key adding the
         # box registered there (without it the box refuses this machine's link):
-        # the sub-task must sync neither.
+        # the sub-task must sync neither.  The registry is swapped in whole, as
+        # the box's daemon writes it.  That daemon is running and this one may be
+        # pinging it just now: the registry watch's push pings every machine, as
+        # the add's reply did, and may follow that reply, at which the set-up
+        # went on.  Written in place, the file was empty for an instant, in
+        # which the box knew no machine and shut this one's link out; run_agent
+        # was then refused for the 30 seconds of that link's back-off ("no longer
+        # admits this machine", a run of the whole suite, 2026-12-21).
         registry = self.remote.home / "machines.json"
         entries = json.loads(registry.read_text())
         entries["machines"].append(
             {"name": "back", "url": "https://127.0.0.1:1", "password": "", "ssh": ""},
         )
-        registry.write_text(json.dumps(entries))
+        atomic_write_text(registry, json.dumps(entries))
 
     def _clones(self) -> tuple[Path, Path, str, str]:
         """A bare origin with ``main``, clones ``mine``/``theirs``/``colleague``.
@@ -94,11 +102,13 @@ class TestSyncOnMachines(TwoDaemonsCase):
         finds the checkout among these.  Written after the daemon
         started: it reads the file on every lookup and rewrites it only
         when a tab adopts a directory, which no step of the test does.
+        Swapped in whole, as the registry is in the set-up: the daemon
+        never reads a file that is being written.
         """
         config = self.remote.home / "config.json"
         data = json.loads(config.read_text()) if config.exists() else {}
         data["recent_work_dirs"] = [{"path": str(d), "ts": 1.0} for d in dirs]
-        config.write_text(json.dumps(data))
+        atomic_write_text(config, json.dumps(data))
 
     async def test_sync_runs_on_the_box_then_here_then_on_the_box_again(self) -> None:
         mine, theirs, pushed, own = self._clones()

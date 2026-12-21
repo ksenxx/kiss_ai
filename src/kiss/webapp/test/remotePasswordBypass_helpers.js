@@ -56,7 +56,9 @@ function buildDom(opts) {
     runScripts: 'outside-only',
     pretendToBeVisual: true,
   };
-  if (!opts.opaqueOrigin) jsdomOpts.url = 'https://example.test/';
+  // A page of the tunnel (https), unless `url` names another address
+  // the daemon serves it at.
+  if (!opts.opaqueOrigin) jsdomOpts.url = opts.url || 'https://example.test/';
   if (opts.silent) jsdomOpts.virtualConsole = new VirtualConsole();
   if (opts.reloads) {
     // jsdom cannot navigate: every window.location.reload() surfaces

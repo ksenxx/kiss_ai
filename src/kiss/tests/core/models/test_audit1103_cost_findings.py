@@ -94,6 +94,25 @@ def test_an_explicit_alias_entry_wins_over_its_base(
     assert custom_model_config("gpt-6-astra-high") is None
 
 
+def test_a_padded_name_runs_against_the_endpoint_it_is_priced_by(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The endpoint of a call is looked up under the name ``model`` prices the call by."""
+    name = "gpt-6-astra-gateway"  # a name of the user's own that also routes to OpenAI by prefix
+    written = " my-gateway-model "  # a key written by hand: the picker lists it as it stands
+    assert name not in MODEL_INFO
+    _registry(monkeypatch, tmp_path, {name: CUSTOM, written: CUSTOM})
+    monkeypatch.setattr(model_info.config_module.DEFAULT_CONFIG, "OPENAI_API_KEY", "sk-test")
+    sent_as = {f" {name} ": name, f"{name}\n": name, f"\t{name}-xhigh": f"{name}-xhigh"}
+    for given, sent in {**sent_as, written: written}.items():
+        built = model(given, model_config=custom_model_config(given))
+        assert isinstance(built, OpenAICompatibleModel)
+        # A padded name was sent to api.openai.com at the gateway's prices; the
+        # written key, trimmed, matched no entry: its gateway's call had no price.
+        assert (built.model_name, built.base_url) == (sent, ENDPOINT), given
+        assert calculate_cost(built, 100_000, 1_000) == pytest.approx(0.00715)
+
+
 # --- 2. harbor-prefixed registered endpoint model --------------------------------
 
 

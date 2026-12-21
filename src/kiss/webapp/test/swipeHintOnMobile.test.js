@@ -72,6 +72,23 @@ function dismissals(posted) {
   return posted.filter(m => m && m.type === 'dismissNotice');
 }
 
+/** A finger swipes right across *target*, a card of the phone layout. */
+function swipeRight(win, target) {
+  for (const [type, x] of [
+    ['touchstart', 100],
+    ['touchmove', 300],
+    ['touchend', 300],
+  ]) {
+    const e = new win.Event(type, {bubbles: true, cancelable: true});
+    const point = [{clientX: x, clientY: 100}];
+    Object.defineProperty(e, 'touches', {
+      value: type === 'touchend' ? [] : point,
+    });
+    Object.defineProperty(e, 'changedTouches', {value: point});
+    target.dispatchEvent(e);
+  }
+}
+
 async function runTests() {
   {
     // A phone on the phone layout: the class, the hint, the box.
@@ -176,8 +193,9 @@ async function runTests() {
   }
 
   {
-    // Closing the side panel's drawer on a phone: the toggle is hidden,
-    // so focus goes to the footer's New chat button instead.
+    // Closing the side panel's drawer on a phone, with a swipe (its
+    // close button is hidden there): the toggle is hidden too, so focus
+    // goes to the footer's New chat button instead.
     const {win} = phonePage({ua: PHONE_UA, desktop: false});
     try {
       const doc = win.document;
@@ -186,17 +204,13 @@ async function runTests() {
         () => doc.getElementById('meta-panel').classList.contains('open'),
         'drawer opens',
       );
-      assert.strictEqual(doc.activeElement.id, 'meta-close');
-      // The drawer and the button that closes it say what they are.
-      assert.strictEqual(
-        doc.getElementById('meta-panel').getAttribute('aria-label'),
-        'Side panel',
-      );
+      // The open drawer has the focus, and says what it is.
+      assert.strictEqual(doc.activeElement.id, 'meta-panel');
       assert.strictEqual(
         doc.activeElement.getAttribute('aria-label'),
-        'Close side panel',
+        'Side panel',
       );
-      doc.getElementById('meta-close').click();
+      swipeRight(win, doc.getElementById('meta-panel'));
       await waitFor(
         () => !doc.getElementById('meta-panel').classList.contains('open'),
         'drawer closes',
@@ -208,7 +222,9 @@ async function runTests() {
   }
 
   {
-    // A desktop browser keeps handing focus back to the toggle.
+    // A desktop browser, which cannot swipe, keeps the drawer's close
+    // button: it has the focus in the open drawer, says what it is,
+    // and closing with it hands focus back to the toggle.
     const {win} = phonePage({ua: DESKTOP_UA, desktop: false});
     try {
       const doc = win.document;
@@ -216,6 +232,11 @@ async function runTests() {
       await waitFor(
         () => doc.getElementById('meta-panel').classList.contains('open'),
         'drawer opens',
+      );
+      assert.strictEqual(doc.activeElement.id, 'meta-close');
+      assert.strictEqual(
+        doc.activeElement.getAttribute('aria-label'),
+        'Close side panel',
       );
       doc.getElementById('meta-close').click();
       await waitFor(

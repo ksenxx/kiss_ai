@@ -916,6 +916,7 @@ class RelentlessAgent(Base):
         docker_image: str | None,
         printer: Printer | None = None,
         verbose: bool | None = None,
+        model_config: dict[str, Any] | None = None,
     ) -> None:
         self.work_dir = resolve_work_dir(work_dir)
         Path(self.work_dir).mkdir(parents=True, exist_ok=True)
@@ -924,6 +925,10 @@ class RelentlessAgent(Base):
         self.max_steps = max_steps if max_steps is not None else 10000
         self._begin_run_budget(max_budget)
         self.model_name = model_name if model_name is not None else DEFAULT_MODEL_NAME
+        # With the name, never after it: a side channel reading the agent's
+        # model (``model_snapshot``) must not pair the run's model with the
+        # previous run's endpoint, nor with none.
+        self.model_config = model_config
         self.verbose = verbose
         # One atomic ledger swap resets the three counters AND the
         # banked-session marks together (see reset_usage): a
@@ -937,7 +942,6 @@ class RelentlessAgent(Base):
         self.docker_manager = None
         self.task_description = ""
         self.system_prompt = ""
-        self.model_config = None
         self.pre_step_hook = None
         self.tool_call_guard = None
         self.helper_charge_hook = None
@@ -2124,9 +2128,9 @@ class RelentlessAgent(Base):
             docker_image,
             printer,
             verbose,
+            model_config,
         )
         self.system_prompt = system_prompt
-        self.model_config = model_config
         self.llm_call_hook = llm_call_hook
         self.tool_call_hook = tool_call_hook
         self.llm_response_hook = llm_response_hook

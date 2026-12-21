@@ -130,8 +130,9 @@
          figures and settings (main.js, "The Task Info line").  It is
          one element for the page: main.js stands it in the transcript
          on screen, in the part of the tab's own task.  While the task
-         runs in compact mode it stands with the Timeline line, before
-         the Live card; otherwise after the task's Trajectory panel,
+         runs in compact mode it stands after the task's text, with
+         the Timeline line, before the Live card and the task's
+         Trajectory line; otherwise after the task's Trajectory panel,
          or after the task's text where there is none, and there it
          stays once the task is over.  A chat with no task yet has it
          at the head of its welcome page (#welcome), where its rows
@@ -142,7 +143,10 @@
          (taskInfoRows in main.js).
          Task Progress (#meta-info) shows the running task's /eta
          report. The daemon shares each report with the sidebar and
-         updates it every 30 minutes or when the user presses Refresh.
+         updates it every 5 minutes while a page has the task's chat on
+         its screen, every 30 minutes otherwise, when the user presses
+         Refresh, and when the user puts the chat on screen in the place
+         of another.
          main.js polls getTaskUpdate while the report is on screen and
          counts down to the estimated finish in #meta-info-eta between
          updates.  While there is nothing to
@@ -338,10 +342,10 @@
                   <span class="more-item-label">iPhone Home Screen</span>
                 </button>
                 <!-- Compact mode (main.js, compactSweep): a running
-                     task reads as its Trajectory line, the line of its
-                     current event and its progress.  The last line of
-                     the menu: a setting under the menu's actions. -->
-                <button id="compact-btn" class="toggle-btn more-menu-item" role="menuitemcheckbox" aria-checked="false" data-tooltip="Compact mode: a running task shows its Trajectory line, its current event and its progress" aria-label="Compact mode">
+                     task reads as its progress, its Trajectory line
+                     and the line of its current event.  The last line
+                     of the menu: a setting under the menu's actions. -->
+                <button id="compact-btn" class="toggle-btn more-menu-item" role="menuitemcheckbox" aria-checked="false" data-tooltip="Compact mode: a running task shows its progress, its Trajectory line and its current event" aria-label="Compact mode">
                   <span class="more-item-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="8 3 12 7 16 3"/><line x1="4" y1="12" x2="20" y2="12"/><polyline points="8 21 12 17 16 21"/></svg></span>
                   <span class="more-item-label">Compact mode</span>
                 </button>
@@ -627,10 +631,12 @@
            another is picked, is a grid of tiles (.launcher-grid),
            each an icon over its name.  #terminal-btn and #browser-btn
            open a tab on the machine and in the folder of the chat on
-           screen, and #office-btn opens KISS Office (documents and
-           files) as a tab.  Last come the tiles that leave this page
-           for another view of the same daemon (data-href), in a
-           release that has one.
+           screen.  The four after them stand for the features that
+           only the enterprise version has, which each names in
+           data-enterprise (KISS Office, KISS Connect, SDLC, Baby TV):
+           pressed, such a tile says so and where to ask (main.js,
+           onEnterpriseTileClick).  The enterprise version puts its
+           own tiles, which open these features, in their place.
            The Explorer tab is the workspace's folders and files as an
            expandable tree (listDir -> dirListing).  A file click goes
            through openFile, so it opens as a content tab.  The Source
@@ -660,8 +666,12 @@
           <div id="meta-launcher" class="launcher-grid meta-section-body">
             <button type="button" id="terminal-btn" class="launcher-tile" data-tooltip="Open a terminal on the machine running {{PRODUCT_NAME}} as a tab" aria-label="Open terminal"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg><span class="launcher-tile-name">Terminal</span></button>
             <button type="button" id="browser-btn" class="launcher-tile" data-tooltip="Open the browser of the machine running {{PRODUCT_NAME}} as a tab" aria-label="Open browser"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg><span class="launcher-tile-name">Browser</span></button>
-            <button type="button" id="office-btn" class="launcher-tile" data-tooltip="Open KISS Office (documents and files) as a tab" aria-label="Open KISS Office"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="16" y2="17"/></svg><span class="launcher-tile-name">Office</span></button>
             <!-- @@singularity:view-buttons@@ -->
+            <button type="button" id="office-btn" class="launcher-tile" data-enterprise="KISS Office" data-tooltip="KISS Office (documents and files): in the enterprise version" aria-label="KISS Office"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="16" y2="17"/></svg><span class="launcher-tile-name">Office</span></button>
+            <button type="button" id="connect-btn" class="launcher-tile" data-enterprise="KISS Connect" data-tooltip="KISS Connect (sign the connectors in): in the enterprise version" aria-label="KISS Connect"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg><span class="launcher-tile-name">Connect</span></button>
+            <button type="button" id="sdlc-btn" class="launcher-tile" data-enterprise="SDLC" data-tooltip="SDLC (one ticket-numbered chat from the first idea to the release): in the enterprise version" aria-label="SDLC"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="6" r="2.5"/><circle cx="5" cy="18" r="2.5"/><circle cx="19" cy="12" r="2.5"/><path d="M7.5 6h3a6 6 0 0 1 6 6"/><path d="M7.5 18h3a6 6 0 0 0 6-6"/></svg><span class="launcher-tile-name">SDLC</span></button>
+            <button type="button" id="simpleapp-btn" class="launcher-tile" data-enterprise="Baby TV" data-tooltip="Baby TV (the simple view of {{PRODUCT_NAME}}): in the enterprise version" aria-label="Baby TV"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="7" width="20" height="15" rx="2"/><polyline points="17 2 12 7 7 2"/><line x1="9" y1="12.5" x2="9.01" y2="12.5"/><line x1="15" y1="12.5" x2="15.01" y2="12.5"/><path d="M9 16.5s1.1 1.5 3 1.5 3-1.5 3-1.5"/></svg><span class="launcher-tile-name">Baby TV</span></button>
+            <!-- @@singularity:view-buttons-end@@ -->
           </div>
         </div>
         <div id="meta-explorer-pane" class="meta-pane" role="tabpanel" aria-labelledby="meta-explorer-tab" hidden>

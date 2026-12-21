@@ -27,10 +27,13 @@ no card.
 The fingers are real touch sequences dispatched through the Chrome
 DevTools protocol.  Chromium hands a move to the page with the next
 frame, and two moves made within one frame as a single one, so every
-move waits until the document under the finger has seen it.
+move waits until the document under the finger has seen it, and comes
+a moment after the one before it (``_MOVE_GAP_S``).
 """
 
 from __future__ import annotations
+
+import time
 
 from kiss.tests.server.test_explorer_scm_commands import (
     harness,  # noqa: F401  (module fixture used by param name)
@@ -59,6 +62,13 @@ _WINDOW = {"x": 0, "y": 0, "width": _WIDTH, "height": 844}
 _SLOP = 10
 # A finger down this long is past mobileSwipe.js's SWIPE_MAX_MS: no swipe.
 _TOO_SLOW_MS = 1700
+# What a finger waits before each move, so that its moves are as far
+# apart in time as a real finger's that are this far apart in space.
+# Chromium's scroll prediction resamples moves stamped under 20 ms
+# apart, and its headless Windows build then scrolls by nothing for a
+# move that reaches a busy page late (the update is resampled twice,
+# the second time to 0): a zoomed page did not pan under such a finger.
+_MOVE_GAP_S = 0.05
 
 # Counts the touch moves a document has seen, before its detector does.
 _COUNT_MOVES_JS = """() => {
@@ -91,9 +101,11 @@ def _touch(cdp, kind: str, *at: tuple[float, float]) -> None:
 
 
 def _move(cdp, doc, x: float) -> None:
-    """The finger moves to x = *x*, and *doc* (the page, or the frame of
-    the preview the finger is on) has seen that move."""
+    """The finger moves to x = *x*, :data:`_MOVE_GAP_S` after what it did
+    before, and *doc* (the page, or the frame of the preview the finger
+    is on) has seen that move."""
     seen = doc.evaluate(_COUNT_MOVES_JS)
+    time.sleep(_MOVE_GAP_S)
     _touch(cdp, "touchMove", (x, _Y))
     doc.wait_for_function("n => window.__moves > n", arg=seen, timeout=10000)
 

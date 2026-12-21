@@ -25,6 +25,7 @@ from kiss.tests.server.test_explorer_scm_commands import (
 )
 from kiss.tests.webapp.test_mobile_swipe_screens import (
     _swipe_left,
+    _swipe_right,
     _touch_session,
     _wait_screen,
 )
@@ -107,15 +108,35 @@ def test_phone_hides_drawer_buttons_and_hints_the_swipe(browser, harness):
         assert page.locator(TOAST).count() == 0
 
         # Closing the task-info drawer (a finger opened it, focus sits on
-        # its close button) hands focus to the footer's New chat button,
-        # not to the hidden toggle and not to the textbox.
+        # the drawer, whose close button a phone hides) hands focus to
+        # the footer's New chat button, not to the hidden toggle and not
+        # to the textbox.
         cdp = _touch_session(page)
         _swipe_left(cdp)
         _wait_screen(page, "info")
-        assert page.evaluate("document.activeElement.id") == "meta-close"
+        assert page.locator("#meta-close").is_visible() is False
+        assert page.evaluate("document.activeElement.id") == "meta-panel"
         page.keyboard.press("Escape")
         _wait_screen(page, "chat")
         assert page.evaluate("document.activeElement.id") == "new-chat-btn"
+
+        # A swipe sends the drawer back as one brought it, and the
+        # focus with it.
+        _swipe_left(cdp)
+        _wait_screen(page, "info")
+        assert page.evaluate("document.activeElement.id") == "meta-panel"
+        _swipe_right(cdp)
+        _wait_screen(page, "chat")
+        assert page.evaluate("document.activeElement.id") == "new-chat-btn"
+
+        # The phone is turned to its wide side under the open drawer:
+        # the docked panel is given the focus and does not take it.
+        _swipe_left(cdp)
+        _wait_screen(page, "info")
+        page.set_viewport_size({"width": 1000, "height": 700})
+        page.wait_for_selector("body.remote-desktop", state="attached")
+        page.evaluate("document.getElementById('meta-panel').focus()")
+        assert page.evaluate("document.activeElement.id") != "meta-panel"
     finally:
         context.close()
 

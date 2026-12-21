@@ -1810,9 +1810,10 @@ body.remote-chat:not(.light-theme) .welcome-logo-dark { display: block; }
 .trajectory.collapsed > :not(.trajectory-h, .panel-copy-btn) { display: none; }
 
 /* Compact mode (compactSweep in main.js): the transcript of a running
-   task is the line of its Trajectory panel, the line of its current
-   event, the Timeline line and the Live card under them.  The events
-   the Trajectory line stands for (.compact-folded) stay where they
+   task is the lines of the chat and the Live card under its text,
+   then the line of its Trajectory panel and the line of its current
+   event.  The events the Trajectory line stands for
+   (.compact-folded) stay where they
    are, out of sight while the panel is folded; opened (the transcript
    is then .compact-open), it shows them under its header, as they
    read without the mode, set in as far as the events a finished
@@ -1861,21 +1862,27 @@ body.remote-chat:not(.light-theme) .welcome-logo-dark { display: block; }
 /* The answer to the reader's last `/ask` (.compact-answer) reads
    whole between the lines of the chat and the Live card, wherever it
    stands among the events: while there is one, the transcript is a
-   column whose parts keep their size, with the answer and the card
-   last.  The margins of a column's parts do not collapse as a
-   block's do: the answer leaves the distance to the card to the
-   card's own margin. */
+   column whose parts keep their size, with the card and the task's
+   events last: its event panels, and the output and the pictures of
+   a tool whose call the page never had (.bash-panel, .tr-images),
+   which stand in the transcript by themselves.  The margins of a
+   column's parts do not collapse as a block's do: the answer leaves
+   the distance to the card to the card's own margin. */
 #output.compact-mode:has(> .compact-answer) { display: flex; flex-direction: column; }
 #output.compact-mode:has(> .compact-answer) > * { flex: none; }
-#output.compact-mode > .compact-answer { order: 1; margin-bottom: var(--space-0-5); }
-#output.compact-mode > .compact-live { order: 2; }
+#output.compact-mode > .compact-answer { margin-bottom: var(--space-0-5); }
+
+#output.compact-mode > :is(.compact-live, .ev, .llm-panel, .bash-panel, .tr-images):not(.task-panel, .compact-answer) {
+  order: 1;
+}
 
 /* A line of the chat (mkChatLine in main.js): a tool call's line
    that opens to a body in the card, folded until its reader opens
    it.  The Task Info line of a task opens to the task's progress and
    the list of its figures and settings; the Timeline line and the
    Artifacts line stand after it: in the view of a running task,
-   before the Live card, and after a task that is over. */
+   between the task's text and the Live card, and after a task that
+   is over. */
 .chat-line > .tc-h { cursor: pointer; user-select: none; }
 
 .chat-line-b { padding: var(--space-1) var(--space-3) var(--space-1-5); }
@@ -7794,23 +7801,36 @@ code { font-family: var(--font-mono); }
    short chat: .sticky-task-brief), and opaque, for the transcript
    scrolls under it: the bubble's wash over the chat's canvas.  The
    row comes before the transcript, whose panels float their copy
-   buttons at --z-float: it stands a step above them. */
+   buttons at --z-float: it stands a step above them.  The bubble's
+   label and text are one button (.sticky-task-body: a press scrolls
+   to the task), which fills it for a mouse.  In the mobile mode
+   (remote-codex.css) the bubble is two lines in all, beside a toggle
+   that opens it on the whole text; a mouse has no toggle. */
 .sticky-task-anchor { position: relative; z-index: var(--z-float-top); flex: none; height: 0; }
 body.remote-chat.remote-desktop .sticky-task-anchor { grid-area: chat; align-self: start; }
 
 .sticky-task {
   position: absolute; top: var(--corner-room, 0); right: 0;
-  display: block; margin: 0; padding: 0;
+  display: block;
   border: 1px solid;
   border-color: var(--border);
   border-radius: var(--radius-xl);
   background: linear-gradient(var(--bubble-user-tint), var(--bubble-user-tint)), var(--bg);
-  color: var(--fg); font: inherit; text-align: left; cursor: pointer;
   box-shadow: var(--shadow-md);
   overflow: hidden;
 }
 .sticky-task[hidden] { display: none; }
-.sticky-task:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+
+/* The bubble wears the focus ring of the button in it: a ring round
+   the button itself would be cut at the bubble's corners. */
+.sticky-task-body {
+  display: block; width: 100%; margin: 0; padding: 0; border: 0;
+  background: none; color: var(--fg); font: inherit; text-align: left; cursor: pointer;
+}
+.sticky-task-body:focus-visible { outline: none; }
+.sticky-task:has(> .sticky-task-body:focus-visible) { outline: 1px solid var(--accent); outline-offset: -1px; }
+
+.sticky-task-toggle { display: none; }
 
 /* The panel the prompt stands for (holdTaskPanel in main.js) leaves
    through the room over the prompt: it neither shows there a second
@@ -7824,7 +7844,7 @@ body.remote-chat.remote-desktop .sticky-task-anchor { grid-area: chat; align-sel
   padding: var(--space-1-5) var(--space-8) 0 var(--space-3);
   font-size: var(--fs-md); line-height: 1.5; color: var(--dim);
 }
-.sticky-task:hover > .sticky-task-h { color: var(--fg); }
+.sticky-task-body:hover > .sticky-task-h { color: var(--fg); }
 
 /* The text's foot is a margin: a padding would show the fourth line in it. */
 .sticky-task-text {
@@ -7834,7 +7854,7 @@ body.remote-chat.remote-desktop .sticky-task-anchor { grid-area: chat; align-sel
   font-size: var(--fs-lg); line-height: 1.5;
   white-space: pre-wrap; word-break: break-word;
 }
-.sticky-task-brief > .sticky-task-text { -webkit-line-clamp: 1; line-clamp: 1; }
+.sticky-task-brief .sticky-task-text { -webkit-line-clamp: 1; line-clamp: 1; }
 
 /* The result line of an auto-commit or worktree merge, and the live
    "Staging changes… / Generating commit message… / Committing…" line

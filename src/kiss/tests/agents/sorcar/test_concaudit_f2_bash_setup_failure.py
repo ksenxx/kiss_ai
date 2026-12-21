@@ -539,11 +539,15 @@ def test_tool_stop_before_the_launch_has_a_log_stays_that_stop(tmp_path: Path) -
     try:
         with pytest.raises(tool_interrupt.ToolCallInterrupted):
             tools.Bash(f"exec -a {tag} sleep 30", "tagged sleep", background=True)
+    finally:
+        sys.settrace(None)
+        # The call has ended, as its caller would record: the Stop's watchdog must not
+        # force the interrupt into the checks below once its grace period runs out.
+        tool_interrupt.unregister_tool_call(token)
+    try:
         assert tools._jobs == {} and list(tmp_path.rglob("*.log")) == []
         assert _tagged_processes(tag) == []
     finally:
-        sys.settrace(None)
-        tool_interrupt.unregister_tool_call(token)
         subprocess.run(["pkill", "-f", tag], check=False)
 
 

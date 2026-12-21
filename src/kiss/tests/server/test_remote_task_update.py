@@ -21,6 +21,12 @@ owns the update.  Checked here:
   at once (``running: true``), and the next one is due thirty minutes
   after that one ended (the model answers the update while it holds
   the task's own call, so its endpoint serves calls side by side);
+* the page's word about its screen (``visible``) is forwarded like the
+  poll: the next update is due five minutes after the last while the
+  tab's chat is on a screen, and thirty again once the last page that
+  showed it has said that the chat left it, which the answer to that
+  word already tells (the machine keeps the word of each page of this
+  daemon apart);
 * the full protocol round-trips: a poll naming the ``sig`` of the
   finished update is answered ``unchanged: true``;
 * a poll without the stamp stays local and answers ``exists: false``
@@ -32,16 +38,20 @@ owns the update.  Checked here:
   daemon run its update agent for the task again (``running: true``).
 
 The bound on forwards in flight (a repeated timer poll of one tab is
-dropped while its predecessor waits on the machine, a refresh never) is
+dropped while its predecessor waits on the machine, a refresh and the
+page's word about its screen never) is
 :mod:`kiss.tests.server.test_audit1018_panel_forward_dedup`.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 from http.server import ThreadingHTTPServer
+from typing import Any
 
+from kiss.tests.local_ws import open_local_connection
 from kiss.tests.server.test_remote_tabs import SUMMARY, RemoteTabsHarness, _FinishingModel
 
 
@@ -87,6 +97,44 @@ class TestRemoteTaskUpdate(RemoteTabsHarness):
                     }, "taskUpdate")
             self.assertEqual((done["content"], done["error"]), (SUMMARY, ""))
             self.assertEqual(done["dueAt"] - done["updatedAt"], 30 * 60_000)
+
+            # The page says that the tab's chat is on its screen: box, told
+            # so, holds the update fresh for five minutes only.  Told that
+            # the chat has left the screen, it holds it for the half hour
+            # again, as the next poll shows.
+            seen = await self._ask({
+                "type": "getTaskUpdate", "tabId": tab, "token": "t1", "visible": True,
+                "machine": "box",
+            }, "taskUpdate")
+            self.assertEqual(seen["dueAt"] - seen["updatedAt"], 5 * 60_000)
+            # A second page of this daemon shows the chat as well, and
+            # leaves it.  Box gets every page's word over this daemon's
+            # one link, and still holds the first page's.
+            reader, writer = await open_local_connection(self.server)
+            self.addCleanup(writer.close)
+            parted: dict[str, Any] = {}
+            for visible in (True, False):
+                word = {"type": "getTaskUpdate", "tabId": tab, "visible": visible, "machine": "box"}
+                writer.write(json.dumps(word).encode("utf-8") + b"\n")
+                await writer.drain()
+                parted = {}
+                while parted.get("type") != "taskUpdate":
+                    parted = json.loads(await asyncio.wait_for(reader.readline(), timeout=90))
+            self.assertEqual(parted["dueAt"] - parted["updatedAt"], 5 * 60_000)
+            still = await self._ask({
+                "type": "getTaskUpdate", "tabId": tab, "token": "t1", "machine": "box",
+            }, "taskUpdate")
+            self.assertEqual(still["dueAt"] - still["updatedAt"], 5 * 60_000)
+            # The chat leaves the last screen: the answer to that word
+            # says the half hour already.
+            left = await self._ask({
+                "type": "getTaskUpdate", "tabId": tab, "visible": False, "machine": "box",
+            }, "taskUpdate")
+            self.assertEqual(left["dueAt"] - left["updatedAt"], 30 * 60_000)
+            unseen = await self._ask({
+                "type": "getTaskUpdate", "tabId": tab, "token": "t1", "machine": "box",
+            }, "taskUpdate")
+            self.assertEqual(unseen["dueAt"] - unseen["updatedAt"], 30 * 60_000)
 
             again = await self._ask({
                 "type": "getTaskUpdate", "tabId": tab, "token": "t2",

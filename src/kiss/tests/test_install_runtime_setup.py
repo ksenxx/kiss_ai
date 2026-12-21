@@ -1819,6 +1819,11 @@ def test_plist_escapes_xml_special_characters(sandbox: Sandbox) -> None:
     assert "<string>/work/&lt;dir&gt;</string>" in text
     assert "<string>/home/&quot;q&quot;/kiss-web-stdout.log</string>" in text
     assert "<key>KISS_HOME</key>\n        <string>/home/it&apos;s</string>" in text
+    # launchd coalesces the timers of a job that is not Interactive.
+    assert "<key>ProcessType</key>\n    <string>Interactive</string>" in text
+    if shutil.which("plutil"):
+        lint = subprocess.run(["plutil", "-lint", str(plist)], capture_output=True, text=True)
+        assert lint.returncode == 0, lint.stdout + lint.stderr
 
 
 def test_unit_escapes_percent_and_backslash(sandbox: Sandbox) -> None:

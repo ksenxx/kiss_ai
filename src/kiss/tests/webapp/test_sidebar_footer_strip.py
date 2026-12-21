@@ -27,8 +27,9 @@ A REAL browser (Playwright Chromium) drives a REAL
 * the apps (Terminal, Browser, Office) are tiles of the panel's Apps
   tab, inside the panel over the strip, filled under a pointer and
   not under a phone's hover (Git commit and Create pull request are
-  lines of the composer's "..." menu); on a phone the strip's space
-  under its buttons is a fifth of the desktop's 8px;
+  lines of the composer's "..." menu); on a phone the strip's buttons
+  end 12px above the bottom edge of the screen, and 1.6px above it on
+  a screen under 400px tall;
 * the High contrast and Auto mode buttons are on/off buttons: in each
   of the four palettes a press switches Auto mode on and the next one
   off, and a button that is on is painted unlike one that is off, also
@@ -552,14 +553,23 @@ def test_strip_on_a_phone(browser, harness, chats):
         expect(page.locator("#new-chat-btn")).to_be_focused()
 
         # The strip is the bottom of the task-info screen: one row of
-        # 36px touch targets.
+        # 36px touch targets, which end 12px above the bottom edge of
+        # the screen.
         _swipe_left(cdp, rest=True)
         _wait_screen(page, "info")
         lay = _strip(page, 36, docked=False)
-        assert page.evaluate(_STRIP_BOTTOM_PAD) == "1.6px"
+        assert page.evaluate(_STRIP_BOTTOM_PAD) == "12px"
+        assert {button[4] for button in lay["buttons"]} == {844 - 12}
         assert lay["rows"] == 1
         for button in page.locator("#meta-footer button").all():
             expect(button).to_be_in_viewport(ratio=1)
+        # A card under 400px tall (the phone on its side) has no room
+        # to spare under the buttons: the strip sits a fifth as far
+        # above the edge as main.css puts it, as before.
+        page.set_viewport_size({"width": 740, "height": 300})
+        assert page.evaluate(_STRIP_BOTTOM_PAD) == "1.6px"
+        page.set_viewport_size({"width": 390, "height": 844})
+        assert page.evaluate(_STRIP_BOTTOM_PAD) == "12px"
         page.tap('[data-font-step="1"]')
         assert page.evaluate(_ROOT_PX) == "14px"
 

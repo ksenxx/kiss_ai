@@ -223,6 +223,38 @@ def test_a_viewer_gets_the_picture_and_acts_in_the_tab_which_is_debugged_only_me
     assert len(_events(printer, "openBrowserTab")) == 1 and not _events(printer, "closeBrowserTab")
 
 
+def test_a_tab_that_holds_a_frame_of_another_extension_says_why_it_has_no_picture(
+    serving: tuple[AgentServer, ConnPrinter], chrome: _Chrome
+) -> None:
+    """Chrome gives no extension the debugger of a tab whose page holds a frame of another one.
+
+    A password manager's pop-up over a sign-in form is such a frame.
+    Chrome's words for it tell a user neither what is in the way nor
+    that it ends by itself, so the Browser tab says both before them.
+    An action that needs no debugger (the page allows eval) runs in the
+    tab meanwhile, and the picture comes once the frame is gone.
+    """
+    server, printer = serving
+    tab = _do("open_tab", url=chrome.site + "/blank")["id"]
+    shown = _opened(printer)["tab_id"]
+    chromes = "Cannot access a chrome-extension:// URL of different extension"
+    # No such extension is installed: Chrome takes the frame for one of another all the same.
+    theirs = "chrome-extension://" + "a" * 32 + "/menu.html"
+    add = f"document.body.appendChild(document.createElement('iframe')).src = '{theirs}'; 1"
+    assert _do("evaluate", tabId=tab, script=add) == 1
+    _wait(lambda: _debugger_refusal(chrome, tab) == chromes, "Chrome to see the frame")
+    viewer = _Viewer(server, printer, shown, "c1")
+    viewer.show(500, 400)
+    told = _wait(lambda: _events(printer, "browserError", tab_id=shown), "the refusal")[0]["text"]
+    assert told.startswith("No live picture for now") and "frame of another extension" in told
+    assert "comes by itself once that frame is gone. (Chrome: " in told
+    assert told.endswith(f"(Chrome: {chromes})") and not viewer.frames()
+    green = "document.querySelector('iframe').remove(); document.body.style.background = '#0f0'; 1"
+    assert _do("evaluate", tabId=tab, script=green) == 1
+    _wait(lambda: any(map(_is_green, viewer.frames())), "the page")
+    assert len(_events(printer, "openBrowserTab")) == 1 and not _events(printer, "closeBrowserTab")
+
+
 def test_a_closed_chrome_tab_closes_its_browser_tab_and_a_closed_browser_tab_stays_closed(
     serving: tuple[AgentServer, ConnPrinter], chrome: _Chrome
 ) -> None:

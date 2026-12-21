@@ -12,7 +12,8 @@
 //    sub-folders it removes, as a successful re-listing does, so a later
 //    refresh does not ask the daemon to list folders no longer in the tree;
 // 2. a Rename box whose entry vanished mid-edit is cancelled with its row,
-//    so a now-empty folder paints its "(empty)" note.
+//    so a now-empty folder paints its "(empty)" note;
+// 3. a row that a re-listing keeps is not taken out of the document.
 
 const assert = require('assert');
 const {
@@ -322,7 +323,70 @@ function testRelistingWithoutTheFocusedRowKeepsFocusInTheTree() {
   console.log('  ok - a re-listing without the focused row keeps the focus');
 }
 
+// Nightly 2026-12-20: a re-listing took every row it kept out of the
+// document and put it back.  Firefox gives up the drag of a row that
+// left the document after the press, so a drag that began while news
+// of a task listed the Explorer again did nothing.  A kept row stays
+// in the document: beside rows that come and go, and beside a row
+// under a Rename box whose entry turned into a folder.
+function testRelistingLeavesKeptRowsInTheDocument() {
+  const {win, posted} = makeExplorerPage();
+  const lst = () => listings(posted);
+  const relist = entries => {
+    click(win, win.document.getElementById('explorer-refresh'));
+    answer(win, lst()[lst().length - 1], entries);
+  };
+  answer(win, lst()[0], [{name: 'a'}, {name: 'b'}, {name: 'c'}]);
+  const [a, b, c] = ['a', 'b', 'c'].map(name => row(win, WD + '/' + name));
+  const kids = a.parentNode;
+  const watch = new win.MutationObserver(() => {});
+  watch.observe(kids, {childList: true});
+  const taken = () =>
+    watch.takeRecords().flatMap(record => Array.from(record.removedNodes));
+  const names = () =>
+    Array.from(kids.children, r => r.querySelector('.explorer-name').textContent);
+
+  relist([{name: 'a'}, {name: 'b'}, {name: 'c'}]);
+  assert.deepStrictEqual(taken(), [], 'BUG - an unchanged listing moved rows');
+
+  relist([{name: '0'}, {name: 'a'}, {name: 'b2'}, {name: 'c'}, {name: 'd'}]);
+  assert.deepStrictEqual(taken(), [b], 'only the row that is gone leaves');
+  assert.deepStrictEqual(names(), ['0', 'a', 'b2', 'c', 'd']);
+  assert.strictEqual(row(win, WD + '/a'), a);
+  assert.strictEqual(row(win, WD + '/c'), c);
+
+  const b2 = row(win, WD + '/b2');
+  b2.focus();
+  b2.dispatchEvent(
+    new win.KeyboardEvent('keydown', {
+      key: 'F2',
+      bubbles: true,
+      cancelable: true,
+    }),
+  );
+  assert.ok(b2.querySelector('.explorer-input'), 'rename box on b2');
+  taken();
+  relist([
+    {name: '0'},
+    {name: 'a'},
+    {name: 'b2', isDir: true},
+    {name: 'c'},
+    {name: 'd'},
+  ]);
+  assert.deepStrictEqual(
+    taken(),
+    [b2],
+    'BUG - rows beside the one that changed kind were moved',
+  );
+  assert.ok(row(win, WD + '/b2').classList.contains('is-dir'));
+  assert.strictEqual(kids.children[1], a);
+  assert.strictEqual(kids.children[kids.children.length - 2], c);
+  win.close();
+  console.log('  ok - a re-listing leaves the rows it keeps in the document');
+}
+
 testErrorRelistingDropsSubfolders();
+testRelistingLeavesKeptRowsInTheDocument();
 testRelistingWithoutTheFocusedRowKeepsFocusInTheTree();
 testErrorRelistingKeepsEditedFolder();
 testVanishedRenameRowIsCancelled();

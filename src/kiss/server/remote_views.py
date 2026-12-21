@@ -51,7 +51,10 @@ local ones, with two differences:
   and forwarded as it is; the stream remembers which connection opened
   it.
 * **Every relayed event is stamped ``machine``**, so a surface labels
-  the tab with the machine.  A ``ready`` is answered with one
+  the tab with the machine, and a stream passes over what its machine
+  stamped: a page of yet another machine shown there, not one of the
+  machine's own (:meth:`RemoteViewStream._relay_frame`).  A ``ready``
+  is answered with one
   ``browserTabs`` snapshot flagged ``remote`` listing the pages of
   every machine (each stamped), against which the surface reconciles
   all its remote browser tabs, those of machines whose stream is gone
@@ -259,7 +262,17 @@ class RemoteViewStream(MachineStream):
             self.send({"type": _PAGES_REQUEST})
 
     def _relay_frame(self, msg: dict[str, Any], text: str) -> None:
-        """Deliver one decoded frame of the machine's terminals and pages."""
+        """Deliver one decoded frame of the machine's terminals and pages.
+
+        A frame stamped ``machine`` is not of them: the machine relays
+        it from another machine (this one, maybe) to its own surfaces,
+        and a stream is sent what they are.  Relayed once more it would
+        be a page of the machine here (``browser__1@other@machine``),
+        and two daemons with a stream to each other would hand it back
+        and forth without end, a tab more on every surface each time.
+        """
+        if "machine" in msg:
+            return
         kind = str(msg.get("type") or "")
         if kind in TERMINAL_EVENTS:
             self._relay_terminal(msg)
